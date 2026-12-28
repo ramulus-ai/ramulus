@@ -6,6 +6,7 @@
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/index.tsx",
+    "./computer-live": "./src/computer/live-ui.ts",
     "./fixtures": "./src/fixtures/index.ts",
     "./shortcuts": "./src/state/shortcuts.ts",
     "./effort-tiers.css": "./src/styles/effort-tiers.css",

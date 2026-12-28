@@ -38,6 +38,7 @@ import {
 import { type DragEvent, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { hostCanControlComputer } from "../computer/host-helpers.ts";
 import { liveEntryLabel, liveSessionsForEntry } from "../computer/live-entry.ts";
+import { computerLiveUiEnabled } from "../computer/live-ui.ts";
 import { formatUserError } from "../errors.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
 import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
@@ -777,7 +778,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const allBrowserSessions = useHostTree((s) => (atOpen ? s.browserSessions : undefined));
   const allComputerSessions = useHostTree((s) => (atOpen ? s.computerSessions : undefined));
   const liveCount = useHostTree((s) =>
-    hidden || !p.agentId
+    !computerLiveUiEnabled() || hidden || !p.agentId
       ? 0
       : liveSessionsForEntry(s.computerSessions, { workspaceId: p.workspaceId, agentId: p.agentId }).length,
   );
@@ -3324,7 +3325,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                     : undefined
                 }
                 liveEntry={
-                  liveOrigin
+                  computerLiveUiEnabled() && liveOrigin
                     ? { origin: liveOrigin, count: liveCount, busy: launchingLive, open: handleLiveEntry }
                     : undefined
                 }

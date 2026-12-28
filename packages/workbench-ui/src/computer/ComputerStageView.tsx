@@ -3,7 +3,9 @@
 // - Workbench split-pane `computer:<sessionId>` tabs (`surface="workbench"`)
 // Reuses <ComputerCanvas>, <GestureCursorEngine>, <FloatingGestureDock>, <ComputerAnnotationDock>,
 // <ComputerHudBar> and <ComputerCoPilotDrawer>.
+
 import { entityCopyItems } from "../model/entity-copy.ts";
+import { computerLiveUiEnabled } from "./live-ui.ts";
 import "./computer.css";
 import { type ComputerStreamConnection, type HostSourceSummary, newCommandId } from "@ramulus/client";
 import {
@@ -333,8 +335,10 @@ export function ComputerStageView({
   const confirmedLeaseId = useRef<string | null>(null);
   const automaticLeaseId = useRef<string | null>(null);
   leaseRef.current = lease;
+  // Existing shares still need the ordinary viewer, handoff and emergency controls.
+  const isLiveSession = computerLiveUiEnabled() && session?.mode === "live";
   const firstPreviewMs = useRef(2000);
-  firstPreviewMs.current = session?.mode === "live" ? 650 : 2000;
+  firstPreviewMs.current = isLiveSession ? 650 : 2000;
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const computerRef = useRef(computer);
@@ -378,7 +382,6 @@ export function ComputerStageView({
     canView && !isHidden && hostConnection === "live" && !!session && session.state !== "closed" && !stopped;
   const streamActive = viewerAvailable && !pageHidden;
   const livePicture = streamActive && streamStatus === "live" && pictureFitsTarget;
-  const isLiveSession = session?.mode === "live";
   const projectedLeaseId = session?.controller.kind === "human" ? session.controller.leaseId : null;
   const liveInput = useMemo(
     () =>
@@ -1428,7 +1431,7 @@ export function ComputerStageView({
     if (!canControl || target.id === session?.targetId) return;
     const prevSession = session;
     try {
-      if (prevSession?.mode === "live") {
+      if (isLiveSession && prevSession) {
         const ok = await api.overlays.confirm({
           title: t("computer.targetSwitch"),
           body: [
@@ -1449,7 +1452,7 @@ export function ComputerStageView({
       });
       if (onSessionReplaced) onSessionReplaced(next);
       else api.replaceKey(computerKey(sessionId), computerKey(next.id));
-      if (prevSession && prevSession.ownerKind !== "agent" && !prevSession.agentId) {
+      if (prevSession && prevSession.mode !== "live" && prevSession.ownerKind !== "agent" && !prevSession.agentId) {
         void computer.closeSession(prevSession.id).catch(() => {});
       }
     } catch (err) {
@@ -1785,7 +1788,7 @@ export function ComputerStageView({
   ]);
 
   const task = useLiveTask({
-    session,
+    session: isLiveSession ? session : null,
     hostName: hostSource?.name || t("computer.route.local"),
     computer,
     loop: liveLoop,
@@ -2121,6 +2124,7 @@ export function ComputerStageView({
   // call controls for a running stream and leave recovery in the frame.
   const showLiveModeBar = sharing && !stopped && session?.state !== "closed" && canView;
   const showLiveStart =
+    computerLiveUiEnabled() &&
     !sharing &&
     streamActive &&
     !recovering &&

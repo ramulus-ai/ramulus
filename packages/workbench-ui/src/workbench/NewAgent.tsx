@@ -1,5 +1,6 @@
 // New-Agent draft tab: nothing exists until the first send, which
 // issues agent.create and turns this tab into the Agent's conversation in place.
+import { computerLiveUiEnabled } from "../computer/live-ui.ts";
 import "./new-agent-orchestration.css";
 import { cacheScopeKey, type HostStore, newCommandId } from "@ramulus/client";
 import {
@@ -1559,6 +1560,7 @@ export function NewAgentDraft({
           const active = document.activeElement;
           if (active instanceof HTMLElement && stage?.contains(active)) active.blur();
         }
+        const staleLiveDraft = prefs.guidanceScenario === "computer_live" && !computerLiveUiEnabled();
         return {
           type: "agent.create",
           commandId,
@@ -1580,9 +1582,9 @@ export function NewAgentDraft({
           ...(!isAllBuiltinSkillsEnabled(effectiveBuiltinSkills) || prefs.builtinSkills
             ? { builtinSkills: effectiveBuiltinSkills }
             : {}),
-          ...(prefs.guidanceScenario ? { guidanceScenario: prefs.guidanceScenario } : {}),
+          ...(!staleLiveDraft && prefs.guidanceScenario ? { guidanceScenario: prefs.guidanceScenario } : {}),
           ...(prefs.browserSessionId ? { browserSessionId: prefs.browserSessionId } : {}),
-          ...(prefs.computerSessionId ? { computerSessionId: prefs.computerSessionId } : {}),
+          ...(!staleLiveDraft && prefs.computerSessionId ? { computerSessionId: prefs.computerSessionId } : {}),
           ...(r.prefs.perm !== "read-only" && allowedPeerHostIds.length ? { allowedPeerHostIds } : {}),
           ...(authOverride ? { authBindingOverride: authOverride.target } : expectedDefault ? { expectedDefault } : {}),
         };

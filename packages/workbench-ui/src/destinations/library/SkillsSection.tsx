@@ -28,6 +28,7 @@ import { Disclosure } from "../../ui/Disclosure.tsx";
 import { useDialogDismiss, useOverlays } from "../../ui/overlays.tsx";
 import { WizardToggleList, WizardToggleRow } from "../../ui/Wizard.tsx";
 import { localizeBuiltinSkillMeta } from "./builtin-l10n.ts";
+import { applyVisibleSkillChanges, isVisibleBuiltinSkill } from "./builtin-skills.ts";
 import { useInitialTargets } from "./InitialTargets.tsx";
 import { extractSkillEmoji, LibraryItemIcon } from "./LibraryItemIcon.tsx";
 import { SkillFilesModal, SkillMarkdownDocument } from "./SkillFilesModal.tsx";
@@ -827,7 +828,10 @@ export function useBuiltinSkillSearch(enabled: boolean, search: string) {
     (signal) => (list ? list(signal) : Promise.resolve([])),
     { staleTimeMs: 60_000, tags: ["library:skills"] },
   );
-  const builtins = useMemo(() => (data ?? []).filter((s) => s.source === "builtin"), [data]);
+  const builtins = useMemo(
+    () => (data ?? []).filter((s) => s.source === "builtin" && isVisibleBuiltinSkill(s.name)),
+    [data],
+  );
   const matches = useMemo(
     () =>
       search
@@ -990,7 +994,8 @@ export function BuiltinSkillsSection({
   };
 
   const canEditDefaults = !management.remote || management.trust?.domains.includes("defaults");
-  const updateBuiltinPolicy = async (nextPolicy: ReturnType<typeof normalizeBuiltinSkillsPolicy>) => {
+  const updateBuiltinPolicy = async (changes: ReturnType<typeof normalizeBuiltinSkillsPolicy>) => {
+    const nextPolicy = applyVisibleSkillChanges(builtinPolicy, changes);
     if (management.remote) {
       if (canEditDefaults)
         openManagement(api, { task: { kind: "defaults", expected: builtinPolicy, value: nextPolicy } });

@@ -7,6 +7,7 @@ import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
+import * as studio from "../studio/entry.ts";
 import { OverlayProvider } from "../ui/overlays.tsx";
 import { Workbench } from "../Workbench.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
@@ -30,6 +31,7 @@ describe("NewAgentDraft", () => {
   it("shows orchestration controls and starts a conversation from Personal Space", async () => {
     const baseClient = createFixtureClient({ script: false, latencyMs: 0 });
     const commandSpy = vi.spyOn(baseClient, "command");
+    const openStudio = vi.spyOn(studio, "openVideoStudio").mockResolvedValue(undefined);
     const hostStore = createHostStore(baseClient, { reconnectDelayMs: 50 });
     const uiStore = createUiStore(null);
     const i18n = createI18n("en");
@@ -94,15 +96,12 @@ describe("NewAgentDraft", () => {
         </I18nProvider>,
       );
       fireEvent.click(screen.getByRole("menuitem", { name: i18n.t("composer.attach.tools") }));
-      fireEvent.click(screen.getByRole("menuitem", { name: i18n.t("computer.liveEntry.start") }));
+      expect(screen.queryByRole("menuitem", { name: i18n.t("computer.liveEntry.start") })).toBeNull();
+      fireEvent.click(screen.getByRole("menuitem", { name: i18n.t("studio.title") }));
+      expect(openStudio).toHaveBeenCalledOnce();
       expect(closeMenu).toHaveBeenCalledOnce();
       menu.unmount();
-      await waitFor(() =>
-        expect(api.overlays.dialog).toHaveBeenCalledWith(
-          expect.any(Function),
-          expect.objectContaining({ title: i18n.t("computer.settings.mode.live.title") }),
-        ),
-      );
+      expect(api.overlays.dialog).not.toHaveBeenCalled();
       expect(commandSpy.mock.calls.some(([type]) => type === "agent.create")).toBe(false);
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       await waitFor(() => {
@@ -110,6 +109,7 @@ describe("NewAgentDraft", () => {
         expect(createCall?.[1]).toMatchObject({ workspaceId: ws.id, text: prompt });
       });
     } finally {
+      openStudio.mockRestore();
       uiStore.dispose();
       hostStore.stop();
       baseClient.dispose();

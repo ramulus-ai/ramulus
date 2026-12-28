@@ -1,4 +1,5 @@
 // Computer settings keep everyday sharing and privacy controls separate from diagnostics.
+
 import {
   type ComputerLiveCredentialsStatus,
   type ComputerLiveCredentialsUpdateRequest,
@@ -6,10 +7,10 @@ import {
   type ComputerSettings,
   DEFAULT_COMPUTER_SETTINGS,
 } from "@ramulus/core";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { Icon, Kbd } from "../icons.tsx";
+import { Icon, type IconName, Kbd } from "../icons.tsx";
 import { Row, Seg, SetSection } from "../settings/controls.tsx";
 import { useShell } from "../shell/context.ts";
 import { useUi } from "../state/ui-store.ts";
@@ -25,8 +26,8 @@ import { ComputerTelemetryDrawer } from "./ComputerTelemetryDrawer.tsx";
 import { openComputerWizard } from "./ComputerWizard.tsx";
 import { cursorHotspotOffset, VectorCursorSvg } from "./GestureCursorEngine.tsx";
 import { liveNotesKey } from "./live-notes.ts";
-
-const SLIDER_SAVE_DEBOUNCE_MS = 200;
+import { computerLiveUiEnabled } from "./live-ui.ts";
+import { ProtectedApps } from "./ProtectedApps.tsx";
 
 interface ComputerLiveCredentialsClientExt {
   getLiveCredentials?: (signal?: AbortSignal) => Promise<ComputerLiveCredentialsStatus>;
@@ -146,11 +147,10 @@ function recommendedTuning(settings: ComputerSettings): ComputerSettings {
     "losslessRefreshEnabled",
     "losslessDelayMs",
   ]);
-  const live = restoreFields(settings.live ?? defaults.live, defaults.live, [
-    "physicalPreemptThresholdPx",
-    "aiVisionMaxFps",
-    "aiVisionMaxEdge",
-  ]);
+  const live =
+    computerLiveUiEnabled() && settings.live
+      ? restoreFields(settings.live, defaults.live, ["physicalPreemptThresholdPx", "aiVisionMaxFps", "aiVisionMaxEdge"])
+      : settings.live;
   const advanced = restoreFields(settings.advanced, defaults.advanced, [
     "transportLock",
     "queueDepth",
@@ -160,12 +160,45 @@ function recommendedTuning(settings: ComputerSettings): ComputerSettings {
     "axMaxElements",
     "idleEncoderReleaseS",
   ]);
-  if (streaming === settings.streaming && live === (settings.live ?? defaults.live) && advanced === settings.advanced)
-    return settings;
+  if (streaming === settings.streaming && live === settings.live && advanced === settings.advanced) return settings;
   return { ...settings, streaming, live, advanced };
 }
 
-export function ComputerSettingsSection({ connected }: { connected: boolean }) {
+function PreferenceGroup({
+  icon,
+  title,
+  value,
+  setting,
+  children,
+}: {
+  icon: IconName;
+  title: string;
+  value: string;
+  setting: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="comp-set-block comp-set-drawer">
+      <Disclosure
+        variant="section"
+        className="set-disc-in-group comp-pref"
+        summary={
+          <>
+            <Icon name={icon} cls="sm" />
+            <span>{title}</span>
+          </>
+        }
+        trailing={value}
+      >
+        <div className="comp-adv-body" data-setting={setting} tabIndex={-1}>
+          {children}
+        </div>
+      </Disclosure>
+    </div>
+  );
+}
+
+export function ComputerSettingsSection({ connected, hostKey }: { connected: boolean; hostKey?: string | null }) {
   const api = useShell();
   const t = useT();
   const storeSettings = useHostTree((s) => s.computerSettings ?? DEFAULT_COMPUTER_SETTINGS);
@@ -173,10 +206,12 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-  const showDiagnostics = usePanelVisible() && diagnosticsOpen;
+  const showDiagnostics = usePanelVisible() && diagnosticsOpen && computerLiveUiEnabled();
   const recommended = recommendedTuning(settings);
-  const [newBlockedApp, setNewBlockedApp] = useState("");
-  const [telemetry, setTelemetry] = useState<ComputerStreamTelemetry | null>(() => getLatestComputerTelemetry());
+  // A paired device can view and open sessions but only the local operator can edit Host settings.
+  const readOnly = !!api.host.client.deviceGrant;
+  const canEdit = connected && !readOnly;
+  const [telemetry, setTelemetry] = useState<ComputerStreamTelemetry | null>(null);
   const [previewCursor, setPreviewCursor] = useState({ x: 0.56, y: 0.48, rot: 0, clicked: false });
   const [liveCreds, setLiveCreds] = useState<ComputerLiveCredentialsStatus>(DEFAULT_LIVE_CREDENTIALS);
   const [credProvider, setCredProvider] = useState<ComputerLiveRunnerProvider>("auto");
@@ -191,6 +226,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
   const [registeredShortcut, setRegisteredShortcut] = useState<string | null>(null);
   const [launchShortcut, setLaunchShortcut] = useState<string | null>(null);
   useEffect(() => {
+    if (!computerLiveUiEnabled()) return;
     let active = true;
     void api.platform.computerLive
       ?.getLaunchShortcut?.()
@@ -204,26 +240,23 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
   }, [api.platform.computerLive]);
   const prevPreviewXRef = useRef(0.56);
   const mountedRef = useRef(true);
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewTiltTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveSeqRef = useRef(0);
   const inFlightCountRef = useRef(0);
-  const pendingDebouncedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
       if (previewClickTimerRef.current) clearTimeout(previewClickTimerRef.current);
       if (previewTiltTimerRef.current) clearTimeout(previewTiltTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
-    // Avoid overwriting active slider drags or newer local edits while a save is pending/in-flight.
-    if (pendingDebouncedRef.current || inFlightCountRef.current > 0) return;
+    // Keep newer optimistic edits while an earlier save is in flight.
+    if (inFlightCountRef.current > 0) return;
     setSettings(storeSettings);
   }, [storeSettings]);
 
@@ -233,8 +266,11 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
     return subscribeComputerTelemetry(setTelemetry);
   }, [showDiagnostics]);
 
-  const persistNow = (next: ComputerSettings, seq: number) => {
-    if (!connected) return;
+  const commit = (next: ComputerSettings) => {
+    if (!canEdit) return;
+    settingsRef.current = next;
+    setSettings(next);
+    const seq = ++saveSeqRef.current;
     inFlightCountRef.current += 1;
     void api.host.client.computer
       .updateSettings(next)
@@ -253,50 +289,21 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
       });
   };
 
-  const commit = (next: ComputerSettings, opts?: { debounce?: boolean }) => {
-    if (!connected) return;
-    settingsRef.current = next;
-    setSettings(next);
-    const seq = ++saveSeqRef.current;
-    if (debounceTimerRef.current) {
-      clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-    if (opts?.debounce) {
-      pendingDebouncedRef.current = true;
-      debounceTimerRef.current = setTimeout(() => {
-        debounceTimerRef.current = null;
-        pendingDebouncedRef.current = false;
-        if (!mountedRef.current || seq !== saveSeqRef.current) return;
-        persistNow(settingsRef.current, seq);
-      }, SLIDER_SAVE_DEBOUNCE_MS);
-      return;
-    }
-    pendingDebouncedRef.current = false;
-    persistNow(next, seq);
-  };
-
   // The SDK applies Host events before notifying React in a batch. An edit in that
   // interval must preserve the newer snapshot, including privacy and access rules.
   const settingsForEdit = () => {
-    if (pendingDebouncedRef.current || inFlightCountRef.current > 0) return settingsRef.current;
+    if (inFlightCountRef.current > 0) return settingsRef.current;
     const latest = api.host.getState().computerSettings;
     return latest && latest !== storeSettings ? latest : settingsRef.current;
   };
-  const patchGroup = <K extends keyof ComputerSettings>(
-    key: K,
-    patch: Partial<ComputerSettings[K]>,
-    opts?: { debounce?: boolean },
-  ) => {
+  const patchGroup = <K extends keyof ComputerSettings>(key: K, patch: Partial<ComputerSettings[K]>) => {
     const current = settingsForEdit();
-    commit({ ...current, [key]: { ...(current[key] ?? DEFAULT_COMPUTER_SETTINGS[key]), ...patch } }, opts);
+    commit({ ...current, [key]: { ...(current[key] ?? DEFAULT_COMPUTER_SETTINGS[key]), ...patch } });
   };
   const patchIsolation = (p: Partial<ComputerSettings["isolation"]>) => patchGroup("isolation", p);
   const patchStreaming = (p: Partial<ComputerSettings["streaming"]>) => patchGroup("streaming", p);
-  const patchMobile = (p: Partial<ComputerSettings["mobile"]>, opts?: { debounce?: boolean }) =>
-    patchGroup("mobile", p, opts);
-  const patchSafety = (p: Partial<ComputerSettings["safety"]>, opts?: { debounce?: boolean }) =>
-    patchGroup("safety", p, opts);
+  const patchMobile = (p: Partial<ComputerSettings["mobile"]>) => patchGroup("mobile", p);
+  const patchSafety = (p: Partial<ComputerSettings["safety"]>) => patchGroup("safety", p);
   const patchCursor = (p: Partial<ComputerSettings["cursor"]>) => patchGroup("cursor", p);
   const patchLive = (p: Partial<ComputerSettings["live"]>) => patchGroup("live", p);
   const live = settings.live ?? DEFAULT_COMPUTER_SETTINGS.live;
@@ -306,7 +313,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
     const shortcut = live.globalEmergencyShortcut?.trim();
     const setEmergencyShortcut = api.platform.computerLive?.setEmergencyShortcut;
     setRegisteredShortcut(null);
-    if (!connected || !shortcut || typeof setEmergencyShortcut !== "function") return;
+    if (!canEdit || !shortcut || typeof setEmergencyShortcut !== "function") return;
     let current = true;
     void setEmergencyShortcut(shortcut)
       .then((result) => {
@@ -316,11 +323,11 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
     return () => {
       current = false;
     };
-  }, [api.platform.computerLive, connected, live.globalEmergencyShortcut]);
+  }, [api.platform.computerLive, canEdit, live.globalEmergencyShortcut]);
 
   // Load masked Live Realtime credentials status (zero raw secrets ever returned by Host).
   useEffect(() => {
-    if (!connected) return;
+    if (!computerLiveUiEnabled() || !connected) return;
     const client = api.host.client.computer as typeof api.host.client.computer & ComputerLiveCredentialsClientExt;
     if (typeof client.getLiveCredentials !== "function") return;
     const ctrl = new AbortController();
@@ -450,22 +457,33 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
     liveCreds.openai.configured || liveCreds.gemini.configured || liveCreds.openVlm.configured,
   );
   const emergencyKbd = formatShortcutForKbd(live.globalEmergencyShortcut);
-
-  return (
+  const emergency =
+    registeredShortcut || live.doubleEscEmergencyStop ? (
+      <div className="comp-safety-strip" data-testid="computer-safety-defaults-strip">
+        <Icon name="shield" cls="xs" />
+        <span>{t("computer.mode.emergencyStop")}</span>
+        {registeredShortcut ? <Kbd k={formatShortcutForKbd(registeredShortcut)} size="sm" /> : null}
+        {live.doubleEscEmergencyStop ? (
+          <span className="comp-live-rehearsal-kbd">
+            <Kbd k="Esc" size="sm" /> <Kbd k="Esc" size="sm" />
+          </span>
+        ) : null}
+      </div>
+    ) : null;
+  const pickTarget = () => openComputerWizard(api, { hostKey: hostKey ?? null });
+  const liveControls = computerLiveUiEnabled() ? (
     <SetSection
       setting="computer.settings.title"
       title={t("computer.settings.dualMode")}
       actions={
         <div className="comp-set-head-acts">
-          <button type="button" className="btn sm ghost" disabled={!connected} onClick={openLiveSetupWizard}>
+          <button type="button" className="btn sm ghost" disabled={!canEdit} onClick={openLiveSetupWizard}>
             <Icon name="sliders" cls="xs" />
             <span>{t("computer.settings.mode.live.setup")}</span>
           </button>
         </div>
       }
     >
-      {!connected ? <div className="set-empty-card">{t("computer.offline")}</div> : null}
-
       <div className="comp-set-block" data-setting="computer.settings.dualMode">
         <div
           className="comp-dual-grid"
@@ -485,13 +503,13 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
                 className="switch"
                 aria-checked={live.enabled}
                 aria-label={t("computer.settings.mode.live.toggle")}
-                disabled={!connected}
+                disabled={!canEdit}
                 onClick={handleToggleLive}
               />
             </div>
             <p className="comp-dual-desc">{t("computer.settings.mode.live.desc")}</p>
             <div className="comp-dual-foot">
-              <button type="button" className="btn sm primary" disabled={!connected} onClick={quickLaunchLive}>
+              <button type="button" className="btn sm primary" disabled={!canEdit} onClick={quickLaunchLive}>
                 <Icon name="sparkles" cls="xs" />
                 <span>{t("computer.liveBar.startLive")}</span>
               </button>
@@ -506,26 +524,14 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
             </div>
             <p className="comp-dual-desc">{t("computer.settings.mode.background.desc")}</p>
             <div className="comp-dual-foot">
-              <button type="button" className="btn sm" disabled={!connected} onClick={() => openComputerWizard(api)}>
+              <button type="button" className="btn sm" disabled={!canEdit} onClick={pickTarget}>
                 <Icon name="panels" cls="xs" />
                 <span>{t("computer.settings.playbook.bgCta")}</span>
               </button>
             </div>
           </div>
         </div>
-
-        {registeredShortcut || live.doubleEscEmergencyStop ? (
-          <div className="comp-safety-strip" data-testid="computer-safety-defaults-strip">
-            <Icon name="shield" cls="xs" />
-            <span>{t("computer.mode.emergencyStop")}</span>
-            {registeredShortcut ? <Kbd k={formatShortcutForKbd(registeredShortcut)} size="sm" /> : null}
-            {live.doubleEscEmergencyStop ? (
-              <span className="comp-live-rehearsal-kbd">
-                <Kbd k="Esc" size="sm" /> <Kbd k="Esc" size="sm" />
-              </span>
-            ) : null}
-          </div>
-        ) : null}
+        {emergency}
       </div>
 
       <div
@@ -543,7 +549,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
               ["normal", t("computer.livePrefs.normal")],
               ["fast", t("computer.livePrefs.fast")],
             ]}
-            disabled={!connected}
+            disabled={!canEdit}
             onChange={(actionSpeed) => patchLive({ actionSpeed })}
           />
         </Row>
@@ -772,145 +778,6 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
         </div>
       </div>
 
-      {/* Card 3 — Sensitive Apps Blackout List (clean privacy blocklist at top level) */}
-      <div className="comp-set-block" data-setting="computer.settings.safety.blocklist" tabIndex={-1}>
-        <h4 className="comp-set-subhead">{t("computer.settings.safety.blocklist")}</h4>
-        <div className="comp-blocklist-box">
-          <div className="comp-blocklist-chips">
-            {settings.safety.sensitiveAppBlocklist.map((app) => (
-              <span key={app} className="tag comp-app-chip">
-                <span>{app}</span>
-                <button
-                  type="button"
-                  disabled={!connected}
-                  aria-label={`${t("common.delete")} ${app}`}
-                  onClick={() =>
-                    patchSafety({
-                      sensitiveAppBlocklist: settingsForEdit().safety.sensitiveAppBlocklist.filter((a) => a !== app),
-                    })
-                  }
-                >
-                  <Icon name="x" cls="xs" />
-                </button>
-              </span>
-            ))}
-          </div>
-          <form
-            className="comp-blocklist-add"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const trimmed = newBlockedApp.trim();
-              const blocked = settingsForEdit().safety.sensitiveAppBlocklist;
-              if (!connected || !trimmed || blocked.includes(trimmed)) return;
-              patchSafety({ sensitiveAppBlocklist: [...blocked, trimmed] });
-              setNewBlockedApp("");
-            }}
-          >
-            <input
-              type="text"
-              className="input"
-              value={newBlockedApp}
-              disabled={!connected}
-              aria-label={t("computer.settings.safety.blocklistAdd")}
-              placeholder={t("computer.settings.safety.blocklistPlaceholder")}
-              onChange={(e) => setNewBlockedApp(e.currentTarget.value)}
-            />
-            <button type="submit" className="btn sm" disabled={!connected || !newBlockedApp.trim()}>
-              {t("computer.settings.safety.blocklistAdd")}
-            </button>
-          </form>
-        </div>
-      </div>
-
-      <div className="comp-set-block comp-set-drawer">
-        <Disclosure variant="section" className="set-disc-in-group" summary={t("computer.settings.safety")}>
-          <div className="comp-adv-body" data-setting="computer.settings.safety" tabIndex={-1}>
-            <div className="comp-adv-group" data-setting="computer.settings.isolation" tabIndex={-1}>
-              <h5 className="comp-adv-subhead">{t("computer.settings.isolation")}</h5>
-              <WizardOptionGroup mode="radio" layout="grid" label={t("computer.settings.isolation.mode")}>
-                {(["background_only", "allow_foreground"] as const).map((mode) => (
-                  <WizardOptionCard
-                    key={mode}
-                    mode="radio"
-                    compact
-                    icon={mode === "background_only" ? "shield" : "monitor"}
-                    title={t(`computer.settings.isolation.${mode}`)}
-                    description={t(`computer.settings.isolation.${mode}Desc`)}
-                    disabled={!connected}
-                    selected={settings.isolation.mode === mode}
-                    onSelect={() => patchIsolation({ mode })}
-                  />
-                ))}
-              </WizardOptionGroup>
-            </div>
-            <Row title={t("computer.settings.safety.scopeMode")}>
-              <Seg
-                label={t("computer.settings.safety.scopeMode")}
-                disabled={!connected}
-                value={settings.safety.scopeMode}
-                options={[
-                  ["smart", t("computer.settings.safety.scope.smart")],
-                  ["allowlist_only", t("computer.settings.safety.scope.allowlist_only")],
-                  ["disabled", t("computer.settings.safety.scope.disabled")],
-                ]}
-                onChange={(scopeMode) => patchSafety({ scopeMode })}
-              />
-            </Row>
-            <Row title={t("computer.settings.safety.rateLimit")}>
-              <RangeSlider
-                label={t("computer.settings.safety.rateLimit")}
-                disabled={!connected}
-                min={20}
-                max={300}
-                step={10}
-                value={settings.safety.maxActionsPerMinute}
-                defaultValue={120}
-                onChange={(maxActionsPerMinute) => patchSafety({ maxActionsPerMinute }, { debounce: true })}
-              />
-            </Row>
-            <WizardToggleList>
-              <WizardToggleRow
-                icon="code"
-                title={t("computer.settings.safety.allowScript")}
-                disabled={!connected}
-                checked={settings.safety.allowQuickJsScript}
-                onChange={(allowQuickJsScript) => patchSafety({ allowQuickJsScript })}
-              />
-              <WizardToggleRow
-                icon="hand"
-                title={t("computer.settings.safety.autoHandoff")}
-                disabled={!connected}
-                checked={settings.safety.autoHandoffOnSensitive}
-                onChange={(autoHandoffOnSensitive) => patchSafety({ autoHandoffOnSensitive })}
-              />
-              <WizardToggleRow
-                icon="shield"
-                title={t("computer.settings.safety.confirmHighRisk")}
-                description={t("computer.settings.safety.confirmHighRiskDesc")}
-                disabled={!connected}
-                checked={settings.safety.confirmHighRiskActions ?? false}
-                onChange={(confirmHighRiskActions) => patchSafety({ confirmHighRiskActions })}
-              />
-              <WizardToggleRow
-                icon="lock"
-                title={t("computer.settings.safety.privacyCurtain")}
-                description={t("computer.settings.safety.privacyCurtainDesc")}
-                disabled={!connected}
-                checked={settings.safety.privacyCurtainOnPhysical ?? false}
-                onChange={(privacyCurtainOnPhysical) => patchSafety({ privacyCurtainOnPhysical })}
-              />
-              <WizardToggleRow
-                icon="film"
-                title={t("computer.settings.safety.autoRecord")}
-                disabled={!connected}
-                checked={settings.safety.autoRecordAgentSessions}
-                onChange={(autoRecordAgentSessions) => patchSafety({ autoRecordAgentSessions })}
-              />
-            </WizardToggleList>
-          </div>
-        </Disclosure>
-      </div>
-
       <div className="comp-set-block comp-set-drawer">
         <Disclosure variant="section" className="set-disc-in-group" summary={t("computer.settings.live")}>
           <div
@@ -923,7 +790,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
               <Seg
                 className="comp-stream-scope"
                 label={t("computer.settings.live.blackoutMode")}
-                disabled={!connected}
+                disabled={!canEdit}
                 value={live.blackoutMode}
                 options={[
                   ["exclude_and_mask", t("computer.settings.live.blackout.exclude_and_mask")],
@@ -948,7 +815,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
                 title={t("computer.settings.live.doubleEsc")}
                 description={t("computer.settings.live.doubleEscDesc")}
                 checked={live.doubleEscEmergencyStop}
-                disabled={!connected}
+                disabled={!canEdit}
                 onChange={(doubleEscEmergencyStop) => patchLive({ doubleEscEmergencyStop })}
               />
               <WizardToggleRow
@@ -956,7 +823,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
                 title={t("computer.settings.live.voiceBargeIn")}
                 description={t("computer.settings.live.voiceBargeInDesc")}
                 checked={live.voiceBargeIn}
-                disabled={!connected}
+                disabled={!canEdit}
                 onChange={(voiceBargeIn) => patchLive({ voiceBargeIn })}
               />
               <WizardToggleRow
@@ -964,14 +831,14 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
                 title={t("computer.settings.live.realtimeDirect")}
                 description={t("computer.settings.live.realtimeDirectDesc")}
                 checked={live.allowRealtimeModelDirect}
-                disabled={!connected}
+                disabled={!canEdit}
                 onChange={(allowRealtimeModelDirect) => patchLive({ allowRealtimeModelDirect })}
               />
             </WizardToggleList>
             <Row title={t("computer.settings.live.clickPacing")}>
               <Seg
                 label={t("computer.settings.live.clickPacing")}
-                disabled={!connected}
+                disabled={!canEdit}
                 value={live.clickPacing}
                 options={[
                   ["instant", t("computer.settings.live.clickPacing.instant")],
@@ -988,394 +855,10 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
         <Disclosure
           variant="section"
           className="set-disc-in-group"
-          summary={t("computer.settings.group.displayAndStream")}
-        >
-          <div className="comp-adv-body" data-setting="computer.settings.streaming" tabIndex={-1}>
-            <Row title={t("computer.settings.streaming.quality")}>
-              <Seg
-                label={t("computer.settings.streaming.quality")}
-                disabled={!connected}
-                value={settings.streaming.qualityPreset}
-                options={[
-                  ["auto", t("computer.quality.auto")],
-                  ["sharp", t("computer.quality.sharp")],
-                  ["smooth", t("computer.quality.smooth")],
-                  ["saver", t("computer.quality.saver")],
-                ]}
-                onChange={(qualityPreset) => patchStreaming({ qualityPreset })}
-              />
-            </Row>
-            <Row title={t("computer.settings.streaming.remoteAccess")}>
-              <Seg
-                className="comp-stream-scope"
-                label={t("computer.settings.streaming.remoteAccess")}
-                disabled={!connected}
-                value={settings.streaming.remoteAccess}
-                options={[
-                  ["local_only", t("computer.settings.streaming.remote.local_only")],
-                  ["lan_tailscale", t("computer.settings.streaming.remote.lan_tailscale")],
-                  ["relay", t("computer.settings.streaming.remote.relay")],
-                ]}
-                onChange={(remoteAccess) =>
-                  patchStreaming({
-                    remoteAccess,
-                    ...(remoteAccess !== "relay" && { allowPublicDirect: false, allowManagedTurn: false }),
-                  })
-                }
-              />
-            </Row>
-            {settings.streaming.remoteAccess === "relay" ? (
-              <WizardToggleList>
-                <WizardToggleRow
-                  icon="shield"
-                  title={t("computer.direct.allow")}
-                  description={t("computer.direct.description")}
-                  checked={settings.streaming.allowPublicDirect}
-                  disabled={!connected}
-                  onChange={(allowPublicDirect) => patchStreaming({ allowPublicDirect })}
-                />
-                <WizardToggleRow
-                  icon="shield"
-                  title={t("computer.turn.allow")}
-                  description={t("computer.turn.confirm")}
-                  checked={settings.streaming.allowManagedTurn}
-                  disabled={!connected}
-                  onChange={(allowManagedTurn) => patchStreaming({ allowManagedTurn })}
-                />
-              </WizardToggleList>
-            ) : null}
-          </div>
-        </Disclosure>
-      </div>
-
-      <div className="comp-set-block comp-set-drawer">
-        <Disclosure
-          variant="section"
-          className="set-disc-in-group"
-          summary={t("computer.settings.group.cursorAndTouch")}
-        >
-          <div className="comp-adv-body" inert={!connected} data-setting="computer.settings.cursor" tabIndex={-1}>
-            <section
-              className="comp-cursor-preview"
-              aria-label={t("computer.settings.cursor.previewTitle")}
-              onPointerMove={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                const nx = Math.max(0.08, Math.min(0.92, (e.clientX - r.left) / Math.max(1, r.width)));
-                const ny = Math.max(0.15, Math.min(0.85, (e.clientY - r.top) / Math.max(1, r.height)));
-                const dx = nx - prevPreviewXRef.current;
-                prevPreviewXRef.current = nx;
-                const nextRot = settings.cursor.rotate ? Math.max(-0.08, Math.min(0.08, dx * 0.9)) : 0;
-                setPreviewCursor((prev) => ({
-                  ...prev,
-                  x: nx,
-                  y: ny,
-                  rot: nextRot,
-                }));
-                if (previewTiltTimerRef.current) {
-                  clearTimeout(previewTiltTimerRef.current);
-                  previewTiltTimerRef.current = null;
-                }
-                if (nextRot !== 0) {
-                  previewTiltTimerRef.current = setTimeout(() => {
-                    previewTiltTimerRef.current = null;
-                    if (mountedRef.current) setPreviewCursor((prev) => (prev.rot === 0 ? prev : { ...prev, rot: 0 }));
-                  }, 120);
-                }
-              }}
-              onPointerDown={() => {
-                setPreviewCursor((prev) => ({ ...prev, clicked: true }));
-                if (previewClickTimerRef.current) clearTimeout(previewClickTimerRef.current);
-                previewClickTimerRef.current = setTimeout(() => {
-                  previewClickTimerRef.current = null;
-                  if (mountedRef.current) setPreviewCursor((prev) => ({ ...prev, clicked: false }));
-                }, 280);
-              }}
-            >
-              <div className="comp-cursor-preview-copy">
-                <b>{t("computer.settings.cursor.previewTitle")}</b>
-                <span>{t("computer.settings.cursor.previewHint")}</span>
-              </div>
-              <div
-                className={`comp-agent-cursor is-preview${settings.cursor.float ? " has-float" : ""}${settings.cursor.halo ? " has-halo" : ""}${previewCursor.clicked ? " is-clicking" : ""}`}
-                style={{
-                  left: `${previewCursor.x * 100}%`,
-                  top: `${previewCursor.y * 100}%`,
-                  transform: `translate(-${cursorHotspotOffset("default").x}px, -${cursorHotspotOffset("default").y}px)`,
-                }}
-              >
-                {settings.cursor.halo ? (
-                  <span
-                    className="comp-agent-halo"
-                    style={{
-                      left: `${cursorHotspotOffset("default").x}px`,
-                      top: `${cursorHotspotOffset("default").y}px`,
-                      ["--comp-agent-halo-color" as string]: "var(--comp-agent-accent, #2f6b55)",
-                    }}
-                  />
-                ) : null}
-                <span
-                  className="comp-agent-arrow"
-                  style={{
-                    transformOrigin: `${cursorHotspotOffset("default").x}px ${cursorHotspotOffset("default").y}px`,
-                    transform: `rotate(${settings.cursor.rotate ? previewCursor.rot : 0}rad) scale(${previewCursor.clicked ? 0.88 : 1})`,
-                  }}
-                >
-                  <VectorCursorSvg shape="default" color="var(--comp-agent-accent, #2f6b55)" variant="agent" />
-                </span>
-                <AgentCursorBadge
-                  mode={settings.cursor.badge}
-                  label={t("computer.cursor.example")}
-                  action={previewCursor.clicked ? "click" : "move"}
-                  nx={previewCursor.x}
-                  ny={previewCursor.y}
-                  color="var(--brand-accent)"
-                />
-              </div>
-            </section>
-
-            <Row title={t("computer.settings.cursor.colorMode")}>
-              <Seg
-                label={t("computer.settings.cursor.colorMode")}
-                value={settings.cursor.colorMode}
-                options={[
-                  ["theme_adaptive", t("computer.settings.cursor.color.theme_adaptive")],
-                  ["multi_agent", t("computer.settings.cursor.color.multi_agent")],
-                ]}
-                onChange={(colorMode) => patchCursor({ colorMode })}
-              />
-            </Row>
-            <Row title={t("computer.settings.cursor.motionStyle")}>
-              <Seg
-                label={t("computer.settings.cursor.motionStyle")}
-                value={settings.cursor.motionStyle}
-                options={[
-                  ["signature_arc", t("computer.settings.cursor.motion.signature_arc")],
-                  ["snappy", t("computer.settings.cursor.motion.snappy")],
-                  ["soft_spring", t("computer.settings.cursor.motion.soft_spring")],
-                  ["quiet", t("computer.settings.cursor.motion.quiet")],
-                ]}
-                onChange={(motionStyle) => patchCursor({ motionStyle })}
-              />
-            </Row>
-            <Row title={t("computer.settings.cursor.idle")}>
-              <Seg
-                label={t("computer.settings.cursor.idle")}
-                value={settings.cursor.idle ?? "normal"}
-                options={[
-                  ["short", t("set.host.autoResume.seconds", { n: 15 })],
-                  ["normal", t("set.host.autoResume.seconds", { n: 30 })],
-                  ["control", t("computer.settings.cursor.control")],
-                ]}
-                onChange={(idle) => patchCursor({ idle })}
-              />
-            </Row>
-            <Row title={t("computer.settings.cursor.badge")}>
-              <Seg
-                label={t("computer.settings.cursor.badge")}
-                value={settings.cursor.badge}
-                options={[
-                  ["compact", t("computer.settings.cursor.badge.compact")],
-                  ["detailed", t("computer.settings.cursor.badge.detailed")],
-                  ["hidden", t("computer.settings.cursor.badge.hidden")],
-                ]}
-                onChange={(badge) => patchCursor({ badge })}
-              />
-            </Row>
-            <WizardToggleList>
-              <WizardToggleRow
-                icon="sparkles"
-                title={t("computer.settings.cursor.float")}
-                checked={settings.cursor.float}
-                onChange={(float) => patchCursor({ float })}
-              />
-              <WizardToggleRow
-                icon="target"
-                title={t("computer.settings.cursor.halo")}
-                checked={settings.cursor.halo}
-                onChange={(halo) => patchCursor({ halo })}
-              />
-              <WizardToggleRow
-                icon="rotate"
-                title={t("computer.settings.cursor.rotate")}
-                checked={settings.cursor.rotate}
-                onChange={(rotate) => patchCursor({ rotate })}
-              />
-              <WizardToggleRow
-                icon="read"
-                title={t("computer.settings.cursor.captureExclusion")}
-                checked={settings.cursor.captureExclusion}
-                onChange={(captureExclusion) => patchCursor({ captureExclusion })}
-              />
-            </WizardToggleList>
-
-            <div className="comp-adv-group" data-setting="computer.settings.mobile" tabIndex={-1}>
-              <h5 className="comp-adv-subhead">{t("computer.settings.mobile")}</h5>
-              <Row title={t("computer.settings.mobile.defaultMode")}>
-                <Seg
-                  label={t("computer.settings.mobile.defaultMode")}
-                  value={settings.mobile.defaultMode}
-                  options={[
-                    ["touchpad", t("computer.gesture.mode.touchpad")],
-                    ["direct", t("computer.gesture.mode.direct")],
-                    ["pan_zoom", t("computer.gesture.mode.pan_zoom")],
-                  ]}
-                  onChange={(defaultMode) => patchMobile({ defaultMode })}
-                />
-              </Row>
-              <Row title={t("computer.settings.mobile.sensitivity")}>
-                <RangeSlider
-                  label={t("computer.settings.mobile.sensitivity")}
-                  min={0.5}
-                  max={2.5}
-                  step={0.1}
-                  value={settings.mobile.sensitivity}
-                  defaultValue={1.0}
-                  formatValue={(v) => `${v.toFixed(1)}×`}
-                  onChange={(sensitivity) => patchMobile({ sensitivity }, { debounce: true })}
-                />
-              </Row>
-              <Row title={t("computer.settings.mobile.longPress")}>
-                <Seg
-                  label={t("computer.settings.mobile.longPress")}
-                  value={settings.mobile.longPressAction}
-                  options={[
-                    ["loupe", t("computer.settings.mobile.longPress.loupe")],
-                    ["right_click", t("computer.settings.mobile.longPress.right_click")],
-                  ]}
-                  onChange={(longPressAction) => patchMobile({ longPressAction })}
-                />
-              </Row>
-              <Row title={t("computer.settings.mobile.haptics")}>
-                <Seg
-                  label={t("computer.settings.mobile.haptics")}
-                  value={settings.mobile.haptics}
-                  options={[
-                    ["medium", t("computer.settings.mobile.haptics.medium")],
-                    ["light", t("computer.settings.mobile.haptics.light")],
-                    ["off", t("computer.settings.mobile.haptics.off")],
-                  ]}
-                  onChange={(haptics) => patchMobile({ haptics })}
-                />
-              </Row>
-              <Row title={t("computer.settings.mobile.threeTap")}>
-                <Seg
-                  label={t("computer.settings.mobile.threeTap")}
-                  value={settings.mobile.threeFingerTap}
-                  options={[
-                    ["middle_click", t("computer.settings.mobile.threeTap.middle_click")],
-                    ["keyboard", t("computer.settings.mobile.threeTap.keyboard")],
-                    ["toggle_mode", t("computer.settings.mobile.threeTap.toggle_mode")],
-                  ]}
-                  onChange={(threeFingerTap) => patchMobile({ threeFingerTap })}
-                />
-              </Row>
-              <Row title={t("computer.settings.mobile.threeSwipe")}>
-                <Seg
-                  label={t("computer.settings.mobile.threeSwipe")}
-                  value={settings.mobile.threeFingerSwipeX}
-                  options={[
-                    ["history", t("computer.settings.mobile.threeSwipe.history")],
-                    ["tabs", t("computer.settings.mobile.threeSwipe.tabs")],
-                    ["none", t("computer.settings.mobile.threeSwipe.none")],
-                  ]}
-                  onChange={(threeFingerSwipeX) => patchMobile({ threeFingerSwipeX })}
-                />
-              </Row>
-              <WizardToggleList>
-                <WizardToggleRow
-                  icon="cursor"
-                  title={t("computer.settings.mobile.ballistics")}
-                  checked={settings.mobile.ballistics}
-                  onChange={(ballistics) => patchMobile({ ballistics })}
-                />
-                <WizardToggleRow
-                  icon="arrowDown"
-                  title={t("computer.settings.mobile.naturalScroll")}
-                  checked={settings.mobile.naturalScroll}
-                  onChange={(naturalScroll) => patchMobile({ naturalScroll })}
-                />
-                <WizardToggleRow
-                  icon="bolt"
-                  title={t("computer.settings.mobile.inertialScroll")}
-                  checked={settings.mobile.inertialScroll}
-                  onChange={(inertialScroll) => patchMobile({ inertialScroll })}
-                />
-                <WizardToggleRow
-                  icon="target"
-                  title={t("computer.settings.mobile.magnetism")}
-                  checked={settings.mobile.targetMagnetism}
-                  onChange={(targetMagnetism) => patchMobile({ targetMagnetism })}
-                />
-                <WizardToggleRow
-                  icon="shield"
-                  title={t("computer.settings.mobile.leftEdgeGuard")}
-                  checked={settings.mobile.leftEdgeGuard}
-                  onChange={(leftEdgeGuard) => patchMobile({ leftEdgeGuard })}
-                />
-                <WizardToggleRow
-                  icon="panels"
-                  title={t("computer.settings.mobile.edgePanning")}
-                  checked={settings.mobile.edgePanning}
-                  onChange={(edgePanning) => patchMobile({ edgePanning })}
-                />
-                <WizardToggleRow
-                  icon="keyboard"
-                  title={t("computer.settings.mobile.keyboardPan")}
-                  checked={settings.mobile.keyboardAwarePan}
-                  onChange={(keyboardAwarePan) => patchMobile({ keyboardAwarePan })}
-                />
-                <WizardToggleRow
-                  icon="read"
-                  title={t("computer.settings.mobile.followCamera")}
-                  checked={settings.mobile.followAgentCamera}
-                  onChange={(followAgentCamera) => patchMobile({ followAgentCamera })}
-                />
-                <WizardToggleRow
-                  icon="target"
-                  title={t("computer.settings.mobile.smartFocusZoom")}
-                  description={t("computer.settings.mobile.smartFocusZoomDesc")}
-                  checked={settings.mobile.smartFocusZoom ?? true}
-                  onChange={(smartFocusZoom) => patchMobile({ smartFocusZoom })}
-                />
-                <WizardToggleRow
-                  icon="sparkles"
-                  title={t("computer.settings.mobile.touchHalo")}
-                  checked={settings.mobile.touchHalo}
-                  onChange={(touchHalo) => patchMobile({ touchHalo })}
-                />
-                <WizardToggleRow
-                  icon="play"
-                  title={t("computer.settings.mobile.clickRipple")}
-                  checked={settings.mobile.clickRipple}
-                  onChange={(clickRipple) => patchMobile({ clickRipple })}
-                />
-              </WizardToggleList>
-            </div>
-          </div>
-        </Disclosure>
-      </div>
-
-      <div className="comp-set-block comp-set-drawer">
-        <Disclosure
-          variant="section"
-          className="set-disc-in-group"
           onToggle={setDiagnosticsOpen}
           summary={t("computer.settings.advanced")}
         >
           <div className="comp-adv-body" data-setting="computer.settings.advanced" tabIndex={-1}>
-            {recommended !== settings ? (
-              <Row title={t("computer.settings.advanced.lead")}>
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={!connected}
-                  onClick={() => commit(recommendedTuning(settingsForEdit()))}
-                >
-                  <Icon name="reset" cls="xs" />
-                  <span>{t("computer.settings.advanced.reset")}</span>
-                </button>
-              </Row>
-            ) : null}
             {/* Live Stream Telemetry & Full-Stage Diagnostics HUD */}
             <div className="comp-telemetry-card" data-testid="computer-diagnostics-hud">
               <div className="comp-telemetry-head">
@@ -1489,5 +972,395 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
         </Disclosure>
       </div>
     </SetSection>
+  ) : null;
+
+  return (
+    <>
+      {!connected ? <div className="set-empty-card">{t("computer.offline")}</div> : null}
+      {liveControls ?? (
+        <div className="set-group comp-share" data-setting="computer.settings.dualMode" tabIndex={-1}>
+          <svg className="comp-share-art" viewBox="0 0 88 68" aria-hidden="true">
+            <rect
+              x="14"
+              y="6"
+              width="63"
+              height="44"
+              rx="9"
+              fill="currentColor"
+              opacity=".15"
+              transform="rotate(8 45 28)"
+            />
+            <g transform="rotate(-5 40 35)">
+              <rect
+                x="6"
+                y="12"
+                width="65"
+                height="46"
+                rx="9"
+                fill="var(--stage-card)"
+                stroke="currentColor"
+                strokeWidth="2"
+              />
+              <path d="M7 26h63" stroke="currentColor" strokeWidth="1.5" opacity=".45" />
+              <circle cx="15" cy="19.5" r="1.8" fill="currentColor" />
+              <circle cx="21" cy="19.5" r="1.8" fill="currentColor" opacity=".6" />
+              <circle cx="27" cy="19.5" r="1.8" fill="currentColor" opacity=".35" />
+              <rect x="13" y="32" width="16" height="20" rx="4" fill="currentColor" opacity=".18" />
+              <path d="M36 36h19m-19 8h11" stroke="currentColor" strokeLinecap="round" strokeWidth="3" opacity=".42" />
+            </g>
+            <path
+              d="M55 34 83 46 72 49 79 58 73 63 66 53 62 63Z"
+              stroke="var(--stage-card)"
+              strokeWidth="3"
+              strokeLinejoin="round"
+              fill="var(--text)"
+            />
+          </svg>
+          <div className="comp-share-copy">
+            <b>{t("computer.settings.sharing")}</b>
+            {emergency}
+          </div>
+          <button type="button" className="btn primary" disabled={!connected} onClick={pickTarget}>
+            {t("computer.settings.launchWizard")}
+          </button>
+        </div>
+      )}
+      {readOnly && connected ? <p className="set-note">{t("computer.settings.readOnly")}</p> : null}
+
+      <SetSection title={t("computer.settings.safety")} setting="computer.settings.safety">
+        <div className="comp-set-block comp-access" data-setting="computer.settings.isolation" tabIndex={-1}>
+          <WizardToggleRow
+            title={t("computer.settings.safety.agentControl")}
+            checked={settings.safety.scopeMode === "smart"}
+            disabled={!canEdit}
+            onChange={(allowed) => patchSafety({ scopeMode: allowed ? "smart" : "disabled" })}
+          />
+          {settings.safety.scopeMode === "allowlist_only" ? (
+            <p className="set-note comp-legacy-scope" role="status">
+              {t("computer.settings.safety.legacyAllowlist")}
+            </p>
+          ) : null}
+          {settings.safety.scopeMode !== "disabled" && (
+            <WizardOptionGroup mode="radio" layout="grid" label={t("computer.settings.isolation.mode")}>
+              {(["background_only", "allow_foreground"] as const).map((mode) => (
+                <WizardOptionCard
+                  key={mode}
+                  mode="radio"
+                  compact
+                  icon={mode === "background_only" ? "shield" : "monitor"}
+                  title={t(`computer.settings.isolation.${mode}`)}
+                  description={t(`computer.settings.isolation.${mode}Desc`)}
+                  disabled={!canEdit}
+                  selected={settings.isolation.mode === mode}
+                  onSelect={() => patchIsolation({ mode })}
+                />
+              ))}
+            </WizardOptionGroup>
+          )}
+        </div>
+        <ProtectedApps
+          apps={settings.safety.sensitiveAppBlocklist}
+          disabled={!canEdit}
+          edit={(change) => {
+            const current = settingsForEdit();
+            const sensitiveAppBlocklist = change(current.safety.sensitiveAppBlocklist);
+            if (sensitiveAppBlocklist !== current.safety.sensitiveAppBlocklist) {
+              commit({ ...current, safety: { ...current.safety, sensitiveAppBlocklist } });
+            }
+          }}
+        />
+        <PreferenceGroup
+          icon="shield"
+          title={t("computer.settings.safety.permissions")}
+          value={t(
+            settings.safety.confirmHighRiskActions
+              ? "computer.settings.safety.reviewOn"
+              : "computer.settings.safety.reviewOff",
+          )}
+          setting="computer.settings.safety.permissions"
+        >
+          <WizardToggleList>
+            <WizardToggleRow
+              icon="shield"
+              title={t("computer.settings.safety.confirmHighRisk")}
+              description={t("computer.settings.safety.confirmHighRiskDesc")}
+              disabled={!canEdit}
+              checked={settings.safety.confirmHighRiskActions ?? false}
+              onChange={(confirmHighRiskActions) => patchSafety({ confirmHighRiskActions })}
+            />
+            <WizardToggleRow
+              icon="hand"
+              title={t("computer.settings.safety.autoHandoff")}
+              disabled={!canEdit}
+              checked={settings.safety.autoHandoffOnSensitive}
+              onChange={(autoHandoffOnSensitive) => patchSafety({ autoHandoffOnSensitive })}
+            />
+            <WizardToggleRow
+              icon="code"
+              title={t("computer.settings.safety.allowScript")}
+              disabled={!canEdit}
+              checked={settings.safety.allowQuickJsScript}
+              onChange={(allowQuickJsScript) => patchSafety({ allowQuickJsScript })}
+            />
+          </WizardToggleList>
+        </PreferenceGroup>
+      </SetSection>
+
+      <SetSection title={t("computer.settings.preferences")}>
+        <PreferenceGroup
+          icon="monitor"
+          title={t("computer.settings.group.displayAndStream")}
+          value={`${t(`computer.quality.${settings.streaming.qualityPreset}`)} · ${t(`computer.settings.streaming.remote.${settings.streaming.remoteAccess}`)}`}
+          setting="computer.settings.streaming"
+        >
+          <Row title={t("computer.settings.streaming.quality")}>
+            <Seg
+              label={t("computer.settings.streaming.quality")}
+              disabled={!canEdit}
+              value={settings.streaming.qualityPreset}
+              options={[
+                ["auto", t("computer.quality.auto")],
+                ["sharp", t("computer.quality.sharp")],
+                ["smooth", t("computer.quality.smooth")],
+                ["saver", t("computer.quality.saver")],
+              ]}
+              onChange={(qualityPreset) => patchStreaming({ qualityPreset })}
+            />
+          </Row>
+          <Row title={t("computer.settings.streaming.remoteAccess")}>
+            <Seg
+              className="comp-stream-scope"
+              label={t("computer.settings.streaming.remoteAccess")}
+              disabled={!canEdit}
+              value={settings.streaming.remoteAccess}
+              options={[
+                ["local_only", t("computer.settings.streaming.remote.local_only")],
+                ["lan_tailscale", t("computer.settings.streaming.remote.lan_tailscale")],
+                ["relay", t("computer.settings.streaming.remote.relay")],
+              ]}
+              onChange={(remoteAccess) =>
+                patchStreaming({
+                  remoteAccess,
+                  ...(remoteAccess !== "relay" && { allowPublicDirect: false, allowManagedTurn: false }),
+                })
+              }
+            />
+          </Row>
+          {settings.streaming.remoteAccess === "relay" ? (
+            <WizardToggleList>
+              <WizardToggleRow
+                icon="shield"
+                title={t("computer.direct.allow")}
+                description={t("computer.direct.description")}
+                checked={settings.streaming.allowPublicDirect}
+                disabled={!canEdit}
+                onChange={(allowPublicDirect) => patchStreaming({ allowPublicDirect })}
+              />
+              <WizardToggleRow
+                icon="shield"
+                title={t("computer.turn.allow")}
+                description={t("computer.turn.confirm")}
+                checked={settings.streaming.allowManagedTurn}
+                disabled={!canEdit}
+                onChange={(allowManagedTurn) => patchStreaming({ allowManagedTurn })}
+              />
+            </WizardToggleList>
+          ) : null}
+          {recommended !== settings ? (
+            <Row title={t("computer.settings.advanced.lead")}>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!canEdit}
+                onClick={() => commit(recommendedTuning(settingsForEdit()))}
+              >
+                <Icon name="reset" cls="xs" />
+                <span>{t("computer.settings.advanced.reset")}</span>
+              </button>
+            </Row>
+          ) : null}
+        </PreferenceGroup>
+
+        <PreferenceGroup
+          icon="cursor"
+          title={t("computer.settings.cursor")}
+          value={`${t("computer.settings.cursor.badge")} · ${t(`computer.settings.cursor.badge.${settings.cursor.badge}`)}`}
+          setting="computer.settings.cursor"
+        >
+          <section
+            className="comp-cursor-preview"
+            aria-label={t("computer.settings.cursor.previewTitle")}
+            onPointerMove={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              const nx = Math.max(0.08, Math.min(0.92, (e.clientX - r.left) / Math.max(1, r.width)));
+              const ny = Math.max(0.15, Math.min(0.85, (e.clientY - r.top) / Math.max(1, r.height)));
+              const dx = nx - prevPreviewXRef.current;
+              prevPreviewXRef.current = nx;
+              const nextRot = settings.cursor.rotate ? Math.max(-0.08, Math.min(0.08, dx * 0.9)) : 0;
+              setPreviewCursor((prev) => ({
+                ...prev,
+                x: nx,
+                y: ny,
+                rot: nextRot,
+              }));
+              if (previewTiltTimerRef.current) {
+                clearTimeout(previewTiltTimerRef.current);
+                previewTiltTimerRef.current = null;
+              }
+              if (nextRot !== 0) {
+                previewTiltTimerRef.current = setTimeout(() => {
+                  previewTiltTimerRef.current = null;
+                  if (mountedRef.current) setPreviewCursor((prev) => (prev.rot === 0 ? prev : { ...prev, rot: 0 }));
+                }, 120);
+              }
+            }}
+            onPointerDown={() => {
+              setPreviewCursor((prev) => ({ ...prev, clicked: true }));
+              if (previewClickTimerRef.current) clearTimeout(previewClickTimerRef.current);
+              previewClickTimerRef.current = setTimeout(() => {
+                previewClickTimerRef.current = null;
+                if (mountedRef.current) setPreviewCursor((prev) => ({ ...prev, clicked: false }));
+              }, 280);
+            }}
+          >
+            <div className="comp-cursor-preview-copy">
+              <b>{t("computer.settings.cursor.previewTitle")}</b>
+              <span>{t("computer.settings.cursor.previewHint")}</span>
+            </div>
+            <div
+              className={`comp-agent-cursor is-preview${settings.cursor.float ? " has-float" : ""}${settings.cursor.halo ? " has-halo" : ""}${previewCursor.clicked ? " is-clicking" : ""}`}
+              style={{
+                left: `${previewCursor.x * 100}%`,
+                top: `${previewCursor.y * 100}%`,
+                transform: `translate(-${cursorHotspotOffset("default").x}px, -${cursorHotspotOffset("default").y}px)`,
+              }}
+            >
+              {settings.cursor.halo ? (
+                <span
+                  className="comp-agent-halo"
+                  style={{
+                    left: `${cursorHotspotOffset("default").x}px`,
+                    top: `${cursorHotspotOffset("default").y}px`,
+                    ["--comp-agent-halo-color" as string]: "var(--comp-agent-accent, var(--brand-accent))",
+                  }}
+                />
+              ) : null}
+              <span
+                className="comp-agent-arrow"
+                style={{
+                  transformOrigin: `${cursorHotspotOffset("default").x}px ${cursorHotspotOffset("default").y}px`,
+                  transform: `rotate(${settings.cursor.rotate ? previewCursor.rot : 0}rad) scale(${previewCursor.clicked ? 0.88 : 1})`,
+                }}
+              >
+                <VectorCursorSvg
+                  shape="default"
+                  color="var(--comp-agent-accent, var(--brand-accent))"
+                  variant="agent"
+                />
+              </span>
+              <AgentCursorBadge
+                mode={settings.cursor.badge}
+                label={t("computer.cursor.example")}
+                action={previewCursor.clicked ? "click" : "move"}
+                nx={previewCursor.x}
+                ny={previewCursor.y}
+                color="var(--brand-accent)"
+              />
+            </div>
+          </section>
+          <Row title={t("computer.settings.cursor.badge")}>
+            <Seg
+              disabled={!canEdit}
+              label={t("computer.settings.cursor.badge")}
+              value={settings.cursor.badge}
+              options={[
+                ["compact", t("computer.settings.cursor.badge.compact")],
+                ["detailed", t("computer.settings.cursor.badge.detailed")],
+                ["hidden", t("computer.settings.cursor.badge.hidden")],
+              ]}
+              onChange={(badge) => patchCursor({ badge })}
+            />
+          </Row>
+          <Row title={t("computer.settings.cursor.idle")}>
+            <Seg
+              disabled={!canEdit}
+              label={t("computer.settings.cursor.idle")}
+              value={settings.cursor.idle ?? "normal"}
+              options={[
+                ["short", t("set.host.autoResume.seconds", { n: 15 })],
+                ["normal", t("set.host.autoResume.seconds", { n: 30 })],
+                ["control", t("computer.settings.cursor.control")],
+              ]}
+              onChange={(idle) => patchCursor({ idle })}
+            />
+          </Row>
+          <WizardToggleList>
+            <WizardToggleRow
+              disabled={!canEdit}
+              icon="target"
+              title={t("computer.settings.cursor.halo")}
+              checked={settings.cursor.halo}
+              onChange={(halo) => patchCursor({ halo })}
+            />
+          </WizardToggleList>
+        </PreferenceGroup>
+
+        <PreferenceGroup
+          icon="hand"
+          title={t("computer.settings.mobile")}
+          value={t(`computer.gesture.mode.${settings.mobile.defaultMode}`)}
+          setting="computer.settings.mobile"
+        >
+          <Row title={t("computer.settings.mobile.defaultMode")}>
+            <Seg
+              disabled={!canEdit}
+              label={t("computer.settings.mobile.defaultMode")}
+              value={settings.mobile.defaultMode}
+              options={[
+                ["touchpad", t("computer.gesture.mode.touchpad")],
+                ["direct", t("computer.gesture.mode.direct")],
+                ["pan_zoom", t("computer.gesture.mode.pan_zoom")],
+              ]}
+              onChange={(defaultMode) => patchMobile({ defaultMode })}
+            />
+          </Row>
+          <Row title={t("computer.settings.mobile.sensitivity")}>
+            <RangeSlider
+              deferWhileDragging
+              disabled={!canEdit}
+              label={t("computer.settings.mobile.sensitivity")}
+              min={0.5}
+              max={2.5}
+              step={0.1}
+              value={settings.mobile.sensitivity}
+              defaultValue={1.0}
+              formatValue={(v) => `${v.toFixed(1)}×`}
+              onChange={(sensitivity) => patchMobile({ sensitivity })}
+            />
+          </Row>
+          <Row title={t("computer.settings.mobile.longPress")}>
+            <Seg
+              disabled={!canEdit}
+              label={t("computer.settings.mobile.longPress")}
+              value={settings.mobile.longPressAction}
+              options={[
+                ["loupe", t("computer.settings.mobile.longPress.loupe")],
+                ["right_click", t("computer.settings.mobile.longPress.right_click")],
+              ]}
+              onChange={(longPressAction) => patchMobile({ longPressAction })}
+            />
+          </Row>
+          <WizardToggleList>
+            <WizardToggleRow
+              disabled={!canEdit}
+              icon="arrowDown"
+              title={t("computer.settings.mobile.naturalScroll")}
+              checked={settings.mobile.naturalScroll}
+              onChange={(naturalScroll) => patchMobile({ naturalScroll })}
+            />
+          </WizardToggleList>
+        </PreferenceGroup>
+      </SetSection>
+    </>
   );
 }

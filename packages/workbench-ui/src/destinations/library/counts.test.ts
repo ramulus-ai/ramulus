@@ -238,7 +238,11 @@ describe("computeLibrarySectionCounts", () => {
       entries: [],
       activeInstructionSetId: "default",
       inventory,
-      skillsCatalog: [makeSkillPkg("ramulus-core"), makeSkillPkg("ramulus-spec")],
+      skillsCatalog: [
+        makeSkillPkg("ramulus-core"),
+        makeSkillPkg("ramulus-spec"),
+        makeSkillPkg("ramulus-computer-live"),
+      ],
       profilesCatalog: [makeProfilePkg("reviewer"), makeProfilePkg("builder"), makeProfilePkg("coordinator")],
       suitesCatalog: [makeSuitePkg("parallel-fanout"), makeSuitePkg("pipeline")],
       managedPlugins,

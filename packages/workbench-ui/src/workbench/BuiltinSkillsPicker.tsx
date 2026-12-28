@@ -21,6 +21,7 @@ import {
 } from "@ramulus/core";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { localizeBuiltinSkillMeta } from "../destinations/library/builtin-l10n.ts";
+import { applyVisibleSkillChanges, isVisibleBuiltinSkill } from "../destinations/library/builtin-skills.ts";
 import { runCommand, useOptionalHostStore, useOptionalHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
@@ -113,7 +114,7 @@ export function resolveBuiltinSkillItems(
       description: pkg.description ?? "",
     });
   }
-  return out;
+  return out.filter((item) => isVisibleBuiltinSkill(item.name));
 }
 
 export interface BuiltinSkillsPopoverProps {
@@ -181,7 +182,7 @@ export function BuiltinSkillsPopover(p: BuiltinSkillsPopoverProps) {
 
   const commitPolicy = useCallback(
     (nextRaw: BuiltinSkillsPolicy, haptic: "selection" | "light" = "selection") => {
-      const next = normalizeBuiltinSkillsPolicy(nextRaw);
+      const next = applyVisibleSkillChanges(policy, nextRaw);
       const prev = policy;
       if (builtinSkillsPoliciesEqual(prev, next, allNames)) return;
       triggerHaptic(api.platform, api.ui, haptic);
@@ -230,7 +231,7 @@ export function BuiltinSkillsPopover(p: BuiltinSkillsPopoverProps) {
     setSavingGlobal(true);
     try {
       const baseSettings = liveLibrarySettings ?? hostStore.getState().librarySettings ?? DEFAULT_LIBRARY_SETTINGS;
-      const normalized = normalizeBuiltinSkillsPolicy(policy);
+      const normalized = applyVisibleSkillChanges(baseSettings.builtinSkills, policy);
       if (management.remote) {
         openManagement(api, {
           task: { kind: "defaults", expected: baseSettings.builtinSkills, value: normalized },

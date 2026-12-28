@@ -1,7 +1,9 @@
 // Unified live token & context-window usage ring (.ring + live .pop breakdown + optimistic queued compact)
 // grounded in real Agent.lastContextUsage / Agent.usage and shared `agentContextDetail` telemetry.
+
 import { type Agent, type AgentContextDetail, type ContextUsage, pendingFollowUps } from "@ramulus/core";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { isVisibleBuiltinSkill } from "../destinations/library/builtin-skills.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
@@ -250,7 +252,8 @@ function ContextRingPopover({
   const acc = detail?.accounting ?? null;
   const effectiveCostUsd = stats.costUsd ?? acc?.totalCostUsd ?? null;
   const totalSkillsCount = detail
-    ? detail.capabilities.customSkills.length + detail.capabilities.builtinSkillsCount
+    ? detail.capabilities.customSkills.length +
+      detail.capabilities.builtinSkillNames.filter(isVisibleBuiltinSkill).length
     : 0;
   const kpiPills: Array<{ key: string; label: string; tone?: "ok" | "warn" }> = [];
   if (acc && acc.turnCount > 0) {

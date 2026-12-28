@@ -18,7 +18,7 @@ import {
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRef, StrictMode, useEffect, useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
@@ -50,7 +50,7 @@ import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { Workbench } from "../Workbench.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
-import { BuiltinSkillsPopover } from "../workbench/BuiltinSkillsPicker.tsx";
+import { BuiltinSkillsPopover, resolveBuiltinSkillItems } from "../workbench/BuiltinSkillsPicker.tsx";
 import { workbenchDest } from "../workbench/index.tsx";
 import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { invalidateCachedVoiceStatus } from "../workbench/voice-stt-router.ts";
@@ -59,12 +59,13 @@ import { ComputerLiveCard } from "./ComputerLiveCard.tsx";
 import { ComputerSettingsSection } from "./ComputerSettingsSection.tsx";
 import { ComputerTabView } from "./ComputerTabView.tsx";
 import { ComputerTelemetryDrawer, summarizeLoopTelemetry } from "./ComputerTelemetryDrawer.tsx";
-import { ComputerWizard } from "./ComputerWizard.tsx";
+import { ComputerWizard, openComputerWizard } from "./ComputerWizard.tsx";
 import * as computerAudio from "./computer-audio.ts";
 import { DEFAULT_STICKY_MODIFIERS, FloatingGestureDock } from "./FloatingGestureDock.tsx";
 import { GestureCursorEngine, type GestureCursorHandle } from "./GestureCursorEngine.tsx";
 import { getSessionThumbnail, recordSessionThumbnail } from "./host-helpers.ts";
 import { liveNotesKey, liveStartOptions } from "./live-notes.ts";
+import * as liveUi from "./live-ui.ts";
 import { warmLiveAgent } from "./live-warm.ts";
 import { useLiveAudio } from "./use-live-audio.ts";
 
@@ -1529,6 +1530,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
   });
 
   it("keeps Live off when the user cancels a quick start from Settings", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const changed = vi.fn();
     render(
       <TestHarness
@@ -2093,7 +2095,156 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     expect(document.body.textContent).not.toMatch(/macOS|Host Mac/i);
   });
 
-  it("keeps consent with remote viewing, hides encoder controls and only loads diagnostics on demand", async () => {
+  it("keeps Live hidden on an opted-in Host without reading its credentials or accepting stale launch requests", async () => {
+    let shell!: ShellApi;
+    const credentials = vi.fn();
+    render(
+      <TestHarness
+        onReady={(api) => {
+          shell = api;
+        }}
+        customizeClient={(client) => {
+          client.computer.getLiveCredentials = credentials;
+        }}
+      >
+        <ComputerSettingsSection connected />
+        <ComputerTabView sessionId="cs-fx-1" />
+      </TestHarness>,
+    );
+    await waitFor(() => expect(shell.host.getState().connection).toBe("live"));
+    const computer = shell.host.client.computer;
+    await act(async () => {
+      const settings = await computer.getSettings();
+      await computer.updateSettings({ ...settings, live: { ...settings.live, enabled: true } });
+    });
+    await waitFor(() => expect(shell.host.getState().computerSettings?.live.enabled).toBe(true));
+    expect(screen.getByRole("button", { name: "Choose window or screen" })).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: "Enable Live Co-Presence" })).toBeNull();
+    expect(screen.queryByTestId("computer-live-engine-card")).toBeNull();
+    expect(screen.queryByTestId("computer-live-promote")).toBeNull();
+    expect(document.querySelector('[data-setting="computer.settings.live"]')).toBeNull();
+    expect(credentials).not.toHaveBeenCalled();
+    act(() => {
+      openComputerWizard(shell, { liveSubMode: "act" });
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const skills = resolveBuiltinSkillItems(await shell.host.client.listSkills!()).map((skill) => skill.name);
+    expect(skills).toContain("ramulus-computer");
+    expect(skills).not.toContain("ramulus-computer-live");
+  });
+
+  it("keeps built-in protections fixed and only edits distinct custom app names", async () => {
+    let shell!: ShellApi;
+    render(
+      <TestHarness
+        onReady={(api) => {
+          shell = api;
+        }}
+      >
+        <ComputerSettingsSection connected />
+      </TestHarness>,
+    );
+    await waitFor(() => expect(shell.host.getState().connection).toBe("live"));
+    const { computer } = shell.host.client;
+    const saved = await computer.getSettings();
+    const originals = [" 1PASSWORD ", "Personal Notes", " personal NOTES "];
+    await act(async () => {
+      await computer.updateSettings({
+        ...saved,
+        safety: {
+          ...saved.safety,
+          sensitiveAppBlocklist: originals,
+          scopeMode: "allowlist_only",
+          maxActionsPerMinute: 47,
+        },
+      });
+    });
+    await screen.findByRole("button", { name: "Delete Personal Notes" });
+    expect(screen.getByText(/Keychain Access, 1Password/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /delete.*1password/i })).toBeNull();
+    expect(screen.getByText(/older allowlist mode/i)).toBeTruthy();
+    const save = vi.spyOn(computer, "updateSettings");
+    const add = screen.getByRole("button", { name: "Add app" });
+    fireEvent.click(add);
+    const input = screen.getByRole("textbox", { name: "Add app" });
+    expect(document.activeElement).toBe(input);
+    for (const value of [" keYchain access ", "personal notes"]) {
+      fireEvent.change(input, { target: { value } });
+      expect(within(input.closest("form")!).getByRole("status").textContent).toBe("Already protected");
+      fireEvent.submit(input.closest("form")!);
+    }
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(document.activeElement).toBe(add);
+    fireEvent.click(add);
+    const appName = screen.getByRole("textbox", { name: "Add app" });
+    fireEvent.change(appName, { target: { value: "  Private Mail  " } });
+    fireEvent.keyDown(appName, { key: "Enter", isComposing: true });
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.keyDown(appName, { key: "Enter" });
+    await waitFor(() =>
+      expect(shell.host.getState().computerSettings?.safety.sensitiveAppBlocklist).toEqual([
+        ...originals,
+        "Private Mail",
+      ]),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete Personal Notes" }));
+    await waitFor(() =>
+      expect(shell.host.getState().computerSettings?.safety).toMatchObject({
+        sensitiveAppBlocklist: [" 1PASSWORD ", "Private Mail"],
+        scopeMode: "allowlist_only",
+        maxActionsPerMinute: 47,
+      }),
+    );
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it("rolls back a rejected protection edit and leaves existing exclusions intact", async () => {
+    const save = vi.fn().mockRejectedValue(new Error("Protection update rejected"));
+    render(
+      <TestHarness
+        customizeClient={(client) => {
+          client.computer.updateSettings = save;
+        }}
+      >
+        <ComputerSettingsSection connected />
+      </TestHarness>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add app" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Private Notes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add app" }));
+    await screen.findByText("Protection update rejected");
+    expect(screen.queryByRole("button", { name: "Delete Private Notes" })).toBeNull();
+    expect(screen.getByText(/Keychain Access, 1Password/)).toBeTruthy();
+  });
+
+  it.each(["offline", "paired"] as const)(
+    "keeps %s settings read-only without blocking a connected viewer",
+    (state) => {
+      render(
+        <TestHarness
+          customizeClient={(client) => {
+            if (state === "paired") client.deviceGrant = vi.fn();
+          }}
+        >
+          <ComputerSettingsSection connected={state === "paired"} />
+        </TestHarness>,
+      );
+      const launch = screen.getByRole("button", { name: "Choose window or screen" });
+      expect(launch.hasAttribute("disabled")).toBe(state === "offline");
+      if (state === "paired")
+        expect(screen.getByText("Change these settings on the computer being shared.")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Add app" }).hasAttribute("disabled")).toBe(true);
+      expect(
+        screen.getByRole("switch", { name: "Allow Agents to control this computer" }).hasAttribute("disabled"),
+      ).toBe(true);
+      fireEvent.click(screen.getByText("Touch gestures").closest("summary")!);
+      expect(screen.getByRole("slider").hasAttribute("disabled")).toBe(true);
+    },
+  );
+
+  it("keeps relay consent explicit and omits technical settings and diagnostics", async () => {
     const { container } = render(
       <TestHarness>
         <ComputerSettingsSection connected />
@@ -2102,14 +2253,20 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     expect(container.querySelectorAll("select")).toHaveLength(0);
     expect(screen.getByText(/Interactive cursor preview/i)).toBeTruthy();
     expect(container.textContent).not.toMatch(
-      /HEVC|Encoder queue depth|Max AX elements|AI vision max frame rate|Restore performance defaults/i,
+      /HEVC|Encoder queue depth|Max AX elements|AI vision max frame rate|Restore performance defaults|Connection diagnostics|Max Agent actions|Auto-record Agent|Hide the local display|3-finger|Pointer acceleration|Exclude overlay|Allowlist Only/i,
     );
     fireEvent.click(screen.getByText("Quality and remote access").closest("summary")!);
     expect(screen.getByRole("group", { name: "Quality preset" })).toBeTruthy();
     expect(screen.queryByText("Allow TURN video trial")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Allow relay" }));
     expect(await screen.findByText("Allow TURN video trial")).toBeTruthy();
-    expect(screen.getByText("Allow Viewer NAT traversal")).toBeTruthy();
+    fireEvent.click(screen.getByRole("switch", { name: "Allow Viewer NAT traversal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Local only" }));
+    expect(screen.queryByText("Allow Viewer NAT traversal")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Allow relay" }));
+    expect(screen.getByRole("switch", { name: "Allow Viewer NAT traversal" }).getAttribute("aria-checked")).toBe(
+      "false",
+    );
     expect(screen.queryByTestId("computer-loop-telemetry")).toBeNull();
   });
 
@@ -2153,7 +2310,6 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
         streaming: { ...saved.streaming, qualityPreset: "saver" },
       }),
     );
-    fireEvent.click(screen.getByText("Connection diagnostics").closest("summary")!);
     fireEvent.click(await screen.findByRole("button", { name: "Restore performance defaults" }));
     await waitFor(() =>
       expect(host.getState().computerSettings).toEqual({
@@ -2164,7 +2320,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
           encoderPreference: defaults.streaming.encoderPreference,
         },
         advanced: { ...saved.advanced, queueDepth: defaults.advanced.queueDepth },
-        live: { ...saved.live, aiVisionMaxFps: defaults.live.aiVisionMaxFps },
+        live: saved.live,
       }),
     );
     expect(screen.queryByText("Restore performance defaults")).toBeNull();
@@ -2324,6 +2480,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
   );
 
   it("keeps a real handoff actionable and returns to shared Live without taking control once resolved", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     let capturedApi: ShellApi | null = null;
     const item: ItemOf<"computer_activity"> = {
       id: "ca-1",
@@ -3228,11 +3385,14 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       </TestHarness>,
     );
 
-    fireEvent.click(screen.getByText("Agent access and safety").closest("summary")!);
+    const access = screen.getByRole("switch", { name: "Allow Agents to control this computer" });
+    fireEvent.click(access);
+    expect(screen.queryByRole("radio", { name: /background only/i })).toBeNull();
+    fireEvent.click(access);
 
     const section = container.querySelector<HTMLElement>('[data-setting="computer.settings.isolation"]')!;
     expect(section.querySelectorAll('[role="radio"]')).toHaveLength(2);
-    expect(section.querySelector('[aria-checked="true"]')?.textContent).toMatch(/background only/i);
+    expect(section.querySelector('[role="radio"][aria-checked="true"]')?.textContent).toMatch(/background only/i);
     expect(container.querySelectorAll("select")).toHaveLength(0);
     const foreground = screen.getByRole("radio", { name: /allow foreground/i });
     fireEvent.click(foreground);
@@ -3477,6 +3637,10 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
 });
 
 describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
+  beforeEach(() => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
+  });
+
   it("summarizeLoopTelemetry computes P50/P95/Avg and converts microsecond capture/blackout/encode timings to ms", () => {
     const empty = summarizeLoopTelemetry([]);
     expect(empty.count).toBe(0);

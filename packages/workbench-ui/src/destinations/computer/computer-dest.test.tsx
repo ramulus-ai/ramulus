@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveRemoteOsKind } from "../../computer/host-helpers.ts";
+import * as liveUi from "../../computer/live-ui.ts";
 import { createFixtureClient } from "../../fixtures/fixture-client.ts";
 import { webPlatform } from "../../platform.ts";
 import { chooseDestinationMenuItem } from "../../shell/navigation.test-support.ts";
@@ -33,6 +34,7 @@ function setViewport(width: number, height: number) {
 
 afterEach(async () => {
   cleanup();
+  vi.restoreAllMocks();
   // Fleet probes are shared across mounts. Let the previous fixture finish writing its
   // status before resetting the snapshot for the next Host with the same local key.
   await waitFor(() => {
@@ -181,6 +183,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
       expect(button?.disabled).toBe(false);
       return button!;
     });
+    expect(screen.queryByTestId("computer-device-live")).toBeNull();
     fireEvent.click(action);
     expect(await screen.findByRole("radio", { name: /Ramulus Preview/i })).toBeTruthy();
     expect(start).not.toHaveBeenCalled();
@@ -188,6 +191,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
   });
 
   it("opens Live from a device in Act and leaves sharing and settings unchanged on cancellation", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const start = vi.spyOn(client.computer, "openSession");
     const settings = vi.spyOn(client.computer, "updateSettings");
@@ -243,6 +247,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
   });
 
   it("lets the operator choose a Live window when a device hosts two sessions", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const a = await client.computer.openSession("win:101", { mode: "live", liveSubMode: "guide" });
     const b = await client.computer.openSession("display:901", { mode: "live", liveSubMode: "guide" });
@@ -273,6 +278,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
   });
 
   it("rejects an offered session when its window was replaced before confirmation", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const a = await client.computer.openSession("win:101", { mode: "live" });
     await client.computer.openSession("display:901", { mode: "live" });
@@ -304,6 +310,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
   });
 
   it("keeps the Live intent when a device needs system permissions and the operator returns", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const ready = await client.computer.status();
     const probe = vi.spyOn(client.computer, "status").mockResolvedValue({
@@ -339,6 +346,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
   });
 
   it("returns directly to the one Live session without opening or restarting a session", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     setViewport(390, 844);
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const session = await client.computer.openSession("win:101", { mode: "live", liveSubMode: "guide" });
@@ -542,6 +550,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
   });
 
   it("refreshes on a new device grant and drops disabled, disconnected or revoked targets", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const status = vi.spyOn(client.computer, "status");
     const base = createHostStore(client);

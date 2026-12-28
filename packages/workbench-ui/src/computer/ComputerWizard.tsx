@@ -1,5 +1,7 @@
 // Guided Setup & Permission Wizard (.dlg.wiz) for opening a Ramulus Computer V2 session.
+
 import { readComposerMemory } from "../model/host-composer-memory.ts";
+import { computerLiveUiEnabled } from "./live-ui.ts";
 import "./computer.css";
 import type { ComputerStatus } from "@ramulus/client";
 import type {
@@ -54,6 +56,7 @@ export interface ComputerWizardProps {
 }
 
 export function openComputerWizard(api: ShellApi, opts?: Omit<ComputerWizardProps, "close">) {
+  if (opts?.liveSubMode && !computerLiveUiEnabled()) return;
   const targetPaneId = resolveCreationTargetPaneId(api, opts?.paneId);
   return api.overlays.dialog(
     (close) => (

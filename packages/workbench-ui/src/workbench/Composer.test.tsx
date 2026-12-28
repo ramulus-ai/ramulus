@@ -226,7 +226,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     }
   });
 
-  it("keeps phone tools in a single strip with voice, Live, queue and stop alongside the draft", async () => {
+  it("keeps phone tools in a single strip with voice, queue and stop alongside the draft", async () => {
     const prevWidth = window.innerWidth;
     const prevHeight = window.innerHeight;
     const viewport = (width: number, height: number) => {
@@ -275,7 +275,8 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       expect(composer.querySelector(".composer-live-btn")).toBeNull();
       fireEvent.click(composer.querySelector<HTMLButtonElement>("[data-composer-add]")!);
       fireEvent.click(await screen.findByRole("menuitem", { name: "工具与命令" }));
-      expect(await screen.findByRole("menuitem", { name: "实时协同" })).toBeTruthy();
+      expect(await screen.findByRole("menuitem", { name: "视频工作室" })).toBeTruthy();
+      expect(screen.queryByRole("menuitem", { name: "实时协同" })).toBeNull();
       fireEvent.keyDown(document, { key: "Escape" });
       expect(screen.getByRole("menuitem", { name: "工具与命令" })).toBeTruthy();
       fireEvent.keyDown(document, { key: "Escape" });

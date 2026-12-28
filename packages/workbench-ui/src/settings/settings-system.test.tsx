@@ -171,7 +171,14 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target?.startsWith("set.companion."))).toBe(false);
     expect(searchSettings("vault", baseCtx).some((h) => h.page === "providers")).toBe(true);
     expect(searchSettings("黑名单", baseCtx).some((h) => h.target === "computer.settings.safety.blocklist")).toBe(true);
-    expect(searchSettings("紧急停止", baseCtx).some((h) => h.target === "computer.settings.live")).toBe(true);
+    expect(searchSettings("紧急停止", baseCtx).some((h) => h.target === "computer.settings.dualMode")).toBe(true);
+    expect(searchSettings("实时协同", baseCtx).some((h) => h.target === "computer.settings.live")).toBe(false);
+    expect(searchSettings("高风险", baseCtx).some((h) => h.target === "computer.settings.safety.permissions")).toBe(
+      true,
+    );
+    for (const keyword of ["rate limit", "telemetry", "录制", "连接诊断"]) {
+      expect(searchSettings(keyword, baseCtx).some((h) => h.page === "computer")).toBe(false);
+    }
     expect(searchSettings("hevc", baseCtx).some((h) => h.page === "computer")).toBe(false);
     expect(searchSettings("nerd font", baseCtx).some((h) => h.target === "set.typo.nerdFallback")).toBe(false);
     expect(searchSettings("终端", baseCtx).some((h) => h.page === "editor")).toBe(true);

@@ -8,6 +8,7 @@ import { computerSessionTitle } from "../workbench/model/runtime-sessions.ts";
 import { type ComputerWizardProps, openComputerWizard, sameComputerTarget } from "./ComputerWizard.tsx";
 import { computerSessionOwnerKey, hostCanControlComputer } from "./host-helpers.ts";
 import { liveSessionsForEntry, useLivePickerFocus } from "./live-entry.ts";
+import { computerLiveUiEnabled } from "./live-ui.ts";
 
 type LiveEntry = Pick<ComputerWizardProps, "agentId" | "liveDraft" | "workspaceId" | "hostKey" | "paneId"> & {
   onDeviceSession?: (id: string) => void;
@@ -78,6 +79,7 @@ function choose(api: ShellApi, title: string, options: Option[], select: (id: st
 /** Reuse only a session the operator could identify when the menu opened.
  * Starting, choosing and returning never grant input or turn on a microphone. */
 export function openLiveEntry(api: ShellApi, entry: LiveEntry) {
+  if (!computerLiveUiEnabled()) return;
   const { hostKey, workspaceId, agentId, liveDraft, paneId, onDeviceSession } = entry;
   const { host } = api;
   const state = host.getState();

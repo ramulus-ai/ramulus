@@ -2379,18 +2379,93 @@ button.comp-hud-stop {
   margin-bottom: 2px;
 }
 
-.comp-blocklist-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--inset);
+.set-group.comp-share {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 16px;
+  margin-top: 20px;
+  padding: 18px 20px;
+  background:
+    linear-gradient(110deg, color-mix(in oklab, var(--status-accepted) 8%, transparent), transparent 76%),
+    var(--settings-card, var(--stage-card));
 }
 
-.comp-blocklist-head {
-  font-size: var(--text-caption);
-  font-weight: 500;
+:root[data-tier="mobile"] .set-page-head:not(:has(.set-page-actions)) + .comp-share {
+  margin-top: 0;
+}
+
+.comp-share-art {
+  width: 78px;
+  color: var(--status-accepted);
+}
+
+.comp-share-copy {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.comp-share-copy > b {
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+}
+
+.comp-share .comp-safety-strip {
+  padding: 0;
+  font-size: var(--text-meta);
+  gap: 6px;
+}
+
+.comp-share > .btn {
+  height: auto;
+  min-height: 38px;
+  padding: 8px 18px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.comp-access > .wiz-row,
+.comp-set-block.comp-protected > .set-row {
+  min-height: 0;
+  padding: 0;
+}
+
+.comp-access .wiz-row-t b,
+.comp-protected .rt b {
+  font-size: var(--text-control);
+  font-weight: var(--weight-medium);
+}
+
+.comp-access .wiz-opt-t .ell {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.comp-access .wiz-opt.compact {
+  padding: 12px;
+  box-shadow: none;
+}
+
+.comp-fixed-apps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: color-mix(in oklab, var(--text) 4%, transparent);
+  color: var(--settings-label);
+  font-size: var(--text-meta);
+  line-height: 1.5;
+}
+
+.comp-fixed-apps > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: var(--weight-medium);
+  color: var(--text);
 }
 
 .comp-blocklist-chips {
@@ -2399,28 +2474,164 @@ button.comp-hud-stop {
   gap: 6px;
 }
 
-.comp-app-chip button {
-  display: inline-grid;
-  place-items: center;
-  color: var(--secondary);
+.comp-app-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 4px;
+  padding-inline-start: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.comp-app-chip .ibtn {
+  width: 28px;
+  height: 28px;
+  flex: none;
 }
 
 .comp-blocklist-add {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px 8px;
   align-items: center;
 }
 
 .comp-blocklist-add .input {
-  flex: 1 1 160px;
+  flex: 1 1 140px;
   min-width: 0;
-  height: 30px;
-  font-size: var(--text-caption);
+  height: 34px;
 }
 
-.comp-blocklist-add > .btn {
+.comp-blocklist-add > .set-sub {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.comp-pref .rm-disc-sum {
+  column-gap: 12px;
+}
+
+.comp-pref > .rm-disc-sum > .rm-disc-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.comp-pref .rm-disc-label > .i {
+  color: var(--secondary);
   flex: none;
+}
+
+.comp-pref > .rm-disc-sum > .rm-disc-trail {
+  font-size: var(--text-meta);
+  font-weight: 400;
+  color: var(--settings-label);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 52%;
+  text-align: end;
+}
+
+.comp-pref[open] > .rm-disc-sum > .rm-disc-trail {
+  display: none;
+}
+
+.comp-pref > .rm-disc-sum > .rm-disc-chev {
+  order: 1;
+}
+
+.comp-pref[open] > .rm-disc-sum > .rm-disc-chev {
+  margin-inline-start: auto;
+}
+
+.comp-pref .comp-adv-body > .wiz-rows:only-child {
+  background: transparent;
+  border: 0;
+}
+
+.comp-pref .comp-adv-body > .wiz-rows:only-child .wiz-row {
+  padding-inline: 0;
+}
+
+.comp-pref .comp-adv-body:has(> .wiz-rows:only-child) {
+  padding-block: 2px;
+}
+
+@container settings (max-width: 560px) {
+  .set-group.comp-share {
+    grid-template-columns: auto 1fr;
+    gap: 12px;
+    padding: 16px;
+  }
+
+  .comp-share-art {
+    width: 60px;
+  }
+
+  .comp-share > .btn {
+    grid-column: 1 / -1;
+    min-height: 42px;
+  }
+
+  .comp-access .wiz-opts.grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .comp-pref .set-row:has(.ctl > .seg) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .comp-pref .set-row > .ctl > .seg {
+    width: 100%;
+  }
+
+  .comp-pref .set-row > .ctl > .seg > button[aria-pressed] {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    height: auto;
+    line-height: 1.25;
+    padding: 6px;
+    flex: 1;
+    min-height: 34px;
+  }
+}
+
+@container settings (max-width: 430px) {
+  .rm-disc.comp-pref:not([open]) > .rm-disc-sum {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 2px;
+  }
+
+  .rm-disc.comp-pref:not([open]) > .rm-disc-sum > .rm-disc-trail {
+    grid-column: 1;
+    max-width: none;
+    margin-inline-start: 26px;
+    text-align: start;
+  }
+
+  .comp-pref:not([open]) > .rm-disc-sum > .rm-disc-chev {
+    grid-area: 1 / 2 / 3 / 3;
+  }
+
+  .comp-protected .set-row .ctl {
+    align-self: flex-start;
+  }
+}
+
+@media (pointer: coarse) {
+  .comp-app-chip .ibtn {
+    width: 42px;
+    height: 42px;
+  }
 }
 
 .comp-cursor-preview {
@@ -3655,33 +3866,6 @@ button.comp-hud-stop {
 .comp-set-drawer .rm-disc-chev {
   color: var(--settings-label);
 }
-.comp-set-drawer .comp-adv-body[inert] {
-  opacity: 0.6;
-}
-
-.comp-adv-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 10px;
-  margin-top: 4px;
-  border-top: 1px solid var(--hairline);
-}
-
-.comp-adv-group:first-child {
-  padding-top: 0;
-  margin-top: 0;
-  border-top: 0;
-}
-
-.comp-adv-subhead {
-  margin: 0;
-  font-size: var(--text-caption);
-  font-weight: var(--weight-semibold);
-  color: var(--secondary);
-  letter-spacing: 0.01em;
-}
-
 .comp-live-custom-disc {
   margin-top: 2px;
 }

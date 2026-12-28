@@ -1,5 +1,6 @@
 // Act 1 · Device Deck: warm, generous-radius spatial gallery of paired Remote Computers & Local Host.
 // Surfaces live route/RTT, OS + hardware encoder, active sessions & Handoff alerts, and 1-tap Enter Desktop.
+
 import { type HostSourceSummary, newCommandId } from "@ramulus/client";
 import { type BrowserSession, type ComputerSession, splitHostScope } from "@ramulus/core";
 import { type ReactNode, useEffect, useId, useState } from "react";
@@ -7,6 +8,7 @@ import { openComputerWizard } from "../../computer/ComputerWizard.tsx";
 import { getSessionThumbnail, subscribeSessionThumbnails } from "../../computer/host-helpers.ts";
 import { openLiveEntry } from "../../computer/LiveEntry.tsx";
 import { liveEntryLabel, liveSessionsForEntry } from "../../computer/live-entry.ts";
+import { computerLiveUiEnabled } from "../../computer/live-ui.ts";
 import { formatUserError } from "../../errors.ts";
 import { runCommand, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
@@ -245,7 +247,7 @@ export function ComputerDeviceDeck() {
     const encText = encoderLabel(status?.encoders);
     const displays = targets.filter((target) => target.kind === "display");
     const primaryDisplay = displays.find((target) => target.id === "primary") ?? displays[0];
-    const liveSessions = liveSessionsForEntry(sessions);
+    const liveSessions = computerLiveUiEnabled() ? liveSessionsForEntry(sessions) : [];
     const liveSessionCount = liveSessions.length;
     const openLive = () => openLiveEntry(api, { hostKey: source.key, onDeviceSession: enterSession });
     const desktopSession = sessions.find((s) => s.mode !== "live" && s.state !== "stopped");
@@ -366,7 +368,7 @@ export function ComputerDeviceDeck() {
                 <span className="tag att">{t("computer.dest.handoffBadge")}</span>
               ) : null}
             </div>
-            {isOnline && canView && canControl && (status?.ready || permsMissing) ? (
+            {computerLiveUiEnabled() && isOnline && canView && canControl && (status?.ready || permsMissing) ? (
               <button
                 type="button"
                 className="btn sm comp-deck-live"
@@ -453,7 +455,9 @@ export function ComputerDeviceDeck() {
                             {name}
                           </span>
                           <span className="comp-deck-sess-state">
-                            {sess.mode === "live" ? <> {t("computer.loopTelemetry.mode.live")} · </> : null}
+                            {computerLiveUiEnabled() && sess.mode === "live" ? (
+                              <> {t("computer.loopTelemetry.mode.live")} · </>
+                            ) : null}
                             {t(`computer.state.${sess.state}`)}
                           </span>
                         </span>

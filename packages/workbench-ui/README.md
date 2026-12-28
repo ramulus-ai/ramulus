@@ -284,6 +284,15 @@ On Desktop, **Browser menu → Passkey sign-in** and the login handoff bar offer
 
 Computer resumes an active session or opens a picker with no target preselected. A user can share one existing window or an entire display. Viewer zoom and resizing change the local presentation, not the Host display mode.
 
+The offscreen decoder reports superseded frames separately from decoder losses. A playback reset releases queued surfaces and cancels pending recovery.
+
+Emergency Stop blocks input and clears the local picture immediately. While confirmation is pending, the view cannot resume. If the Host does not confirm, retry the stop. After confirmation, Resume session restores viewing without restarting Live or turning on the microphone.
+
+The Workbench temporarily hides Computer Live actions, settings and the built-in Live skill. Ordinary Computer controls remain available. Existing shares open in the regular viewer with handoff and emergency stop. The Workbench and Desktop share [`computerLiveUiEnabled()`](src/computer/live-ui.ts) and leave Host preferences intact.
+
+<details>
+<summary>Retained Computer Live implementation (UI currently disabled)</summary>
+
 Start Live from a device in **Computer** or from **+ → Tools & commands** in the composer. A conversation with an active Live session offers a return action directly in **+**. The microphone button stays dedicated to dictation. The desktop shortcut follows the focused pane. A conversation returns to its own Live session. A device offers sessions on that computer. A single match opens directly. For multiple matches, choose a window. Stopped sessions never restart through these actions.
 
 On a device with multiple workspaces, choose which project to use before opening a new share. In a conversation, the picker already knows the workspace and Agent. A new conversation can carry the selected executor, model, effort and permissions. Draft text, mentions and attachments stay in the composer.
@@ -296,8 +305,6 @@ In Live conversations, **Return to Live** reopens a shared Act window without pi
 
 For local Live windows with lossless refresh enabled, a click, keystroke or scroll that produces no new frame within 350 ms requests a sharp refresh. The viewer coalesces bursts, limits requests to one per second and cancels pending refreshes when the stream paints, disconnects or becomes hidden.
 
-The offscreen decoder reports superseded frames separately from decoder losses. A playback reset releases queued surfaces and cancels pending recovery.
-
 Standard mode sends a protected image with each explicit instruction and saves it in the selected chat. Without a configured model the viewer stays in preview. Choose Codex or Pi with image input and steering, then select a model. On a compatible Host, the active turn also receives protected view changes and action outcomes until it ends or sharing stops. The Host can combine rapid changes. A short Viewer gesture lets you edit the shared window before the Agent checks it again. A full takeover keeps control with you. Older Hosts send only the requested still. The first request creates the new Agent. A bound idle Agent can change models in place. For realtime providers the microphone sends audio directly, so the transcript never generates a duplicate instruction. Type directly in the Live toolbar. Scroll longer replies to read earlier lines. Open Controls for the conversation, model and connection diagnostics. Changing windows retains the task and its current access level. Moving to the background can steer the same running turn on a supported window. Check the conversation for the actual result.
 
 A reply to an earlier Live instruction cannot clear newer drafts. With the microphone on, consecutive final transcripts can follow the previous voice command once the Host confirms its Agent and turn. Edits, rejected commands and uncertain receipts interrupt this sequence. Check retained drafts before sending. If a standard request has an unknown outcome, check its original receipt before continuing or discard the local draft. Discarding a draft does not cancel an action already received by the Host.
@@ -307,8 +314,6 @@ A visible Standard Live viewer shares the conversation’s subscription to strea
 When speech resumes while a command is in flight, the Workbench waits for the latest final transcript and the outstanding speech notifications before sending queued speech. Consecutive unedited finals from the same open microphone travel together in order with one current snapshot. If queued speech exceeds 4,000 characters, capture stops and the drafts remain available for review. Muting breaks automatic delivery. During first-time Agent creation, an open microphone can stay connected for up to ten seconds while the selected Agent appears in the workspace. Sending waits for its identity and image capability to be confirmed.
 
 A later instruction can include earlier images as part of native conversation history. Stopping Live prevents further Live input. Existing conversation attachments remain in the chat.
-
-Emergency Stop blocks input and clears the local picture immediately. While confirmation is pending, the view cannot resume. If the Host does not confirm, retry the stop. After confirmation, Resume session restores viewing without restarting Live or turning on the microphone.
 
 Starting or restarting sharing leaves the microphone off. Enable it from the Live toolbar for speech and captions. A pause, hidden tab or background transfer releases the microphone. Only the keyboard dictation control can type a transcript into the target.
 
@@ -325,6 +330,8 @@ During Live sharing, open **Controls → Connection & quality → Live stream te
 Computer settings keep action speed separate from confirmation. Instructions and memory contain only text the operator enters. They are saved locally per Host, data epoch, grant and workspace and apply at the next explicit Live start. Clearing memory preserves earlier conversations and their attachments.
 
 With **Fast** action speed and the default AI vision setting of 5 FPS, the Workbench requests up to 15 FPS for the next Realtime share. This also applies when switching the shared target. Other frame-rate settings stay in effect. The request leaves saved settings and Standard mode unchanged. Rapid screen changes may increase bandwidth and model usage.
+
+</details>
 
 The browser capture dock measures elements in guest viewport CSS pixels and projects their bounds through page zoom and device-frame fit. A locked selection follows its original DOM node while the page scrolls or relayouts. Grab mode immediately copies element details on click-lock and `↑`/`↓` DOM stepping by default (configurable via `autoCopyOnGrab`), and also accepts `C`, `Ctrl+C` and `Cmd+C` to copy the current selection.
 

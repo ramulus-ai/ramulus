@@ -29,6 +29,7 @@ import type {
   SystemPermissionsSnapshot,
   WindowAction,
 } from "@ramulus/workbench-ui";
+import { computerLiveUiEnabled } from "@ramulus/workbench-ui/computer-live";
 import { defaultShortcutPrefs, sanitizeShortcutPrefs } from "@ramulus/workbench-ui/shortcuts";
 import {
   app,
@@ -1526,6 +1527,7 @@ handle(COMPUTER_LIVE_SAFETY_CHANNELS.setEmergencyShortcut, (_win, accelerator: u
 );
 handle("computer:live-launch-shortcut", () => (liveLaunchRegistered ? liveLaunchShortcut : null));
 handle(LIVE_CAPSULE_RENDERER_CHANNELS.show, (win, rawState?: unknown) => {
+  if (!computerLiveUiEnabled()) throw new Error("live_capsule_inactive");
   const patch = rawState as LiveCapsuleStatePatch | undefined;
   const target = liveTarget(patch?.sessionId);
   if (!target || target.sessionId !== patch?.sessionId) throw new Error("live_capsule_inactive");
@@ -3115,7 +3117,7 @@ if (shouldStartDesktop) {
         quickEntryController.registerShortcut(shellPrefs.quickEntryShortcut);
       }
       computerLiveSafety.registerDefaultShortcut();
-      registerLiveLaunch();
+      if (computerLiveUiEnabled()) registerLiveLaunch();
       studioWindows.start();
       if (
         !localPreview &&

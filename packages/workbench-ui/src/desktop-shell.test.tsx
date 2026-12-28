@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
+
 import { createHostStore } from "@ramulus/client";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as liveUi from "./computer/live-ui.ts";
 import { preloadCompanionSurfaces } from "./destinations/companion-views.tsx";
 import { useComputerDestStore } from "./destinations/computer/store.ts";
 import { createFixtureClient } from "./fixtures/index.ts";
@@ -196,6 +198,7 @@ function createMockDesktopHarness(opts?: {
 
 describe("Desktop Live shortcut", () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     useComputerDestStore.setState({
       route: { view: "deck" },
       warmSessionIds: [],
@@ -242,7 +245,47 @@ describe("Desktop Live shortcut", () => {
     };
   }
 
+  it("ignores an older Desktop's Live shortcut and restores its session as a regular viewer", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const session = await client.computer.openSession("win:101", {
+      mode: "live",
+      liveSubMode: "act",
+      workspaceId: "w-main",
+      agentId: "a-wiki",
+    });
+    await client.computer.updateSession!(session.id, { customTitle: "Existing share" });
+    const status = vi.spyOn(client.computer, "getLiveLoopStatus");
+    const view = setup(client);
+    try {
+      await waitFor(() => expect(view.store.getState().connection).toBe("live"));
+      await view.press();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.querySelector(".comp-tab")).toBeNull();
+      chooseDestinationMenuItem(/^电脑/);
+      const label = await screen.findByText(
+        "Existing share",
+        { selector: ".comp-deck-sess-chip .ell" },
+        { timeout: 5000 },
+      );
+      const viewer = label.closest("button")!;
+      expect(screen.queryByTestId("computer-device-live")).toBeNull();
+      expect(viewer.textContent).not.toContain("实时");
+      fireEvent.click(viewer);
+      await waitFor(() => expect(document.querySelector(".comp-l1-bar")).toBeTruthy(), { timeout: 5000 });
+      expect(useComputerDestStore.getState().route).toMatchObject({ sessionId: session.id });
+      expect(screen.queryByTestId("computer-live-bar")).toBeNull();
+      expect(screen.queryByTestId("computer-live-promote")).toBeNull();
+      expect(screen.queryByTestId("computer-live-loop-toggle")).toBeNull();
+      expect(status).not.toHaveBeenCalled();
+      expect(view.start).not.toHaveBeenCalled();
+      expect(view.loop).not.toHaveBeenCalled();
+    } finally {
+      view.dispose();
+    }
+  });
+
   it("opens one picker for the focused file's workspace in a cross-project split and allows reopening after cancel", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const group = splitWith(
       createGroup(["agent:a-wiki"]),
@@ -282,6 +325,7 @@ describe("Desktop Live shortcut", () => {
   });
 
   it("returns to the current Agent's exact session and leaves the focused Live tab in place", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     await client.computer.openSession("display:901", { mode: "live", workspaceId: "w-main", agentId: "a-review" });
     const current = await client.computer.openSession("win:101", {
@@ -306,6 +350,7 @@ describe("Desktop Live shortcut", () => {
   });
 
   it("reuses the Live pane beside a conversation while preserving its draft", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const session = await client.computer.openSession("win:101", {
       mode: "live",
@@ -343,6 +388,7 @@ describe("Desktop Live shortcut", () => {
   });
 
   it("hands the visible conversation to the new Live session without sending the typed draft", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const command = vi.spyOn(client, "command");
     const live = setup(client);
@@ -385,6 +431,7 @@ describe("Desktop Live shortcut", () => {
   });
 
   it("drops a stale deck shortcut after navigation, then starts from the visible desktop's own project", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const desktop = await client.computer.openSession("display:901", { workspaceId: "w-book" });
     const live = setup(client);
@@ -416,6 +463,7 @@ describe("Desktop Live shortcut", () => {
   });
 
   it("keeps the restored capsule across destination changes and eviction of older viewers", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const current = await client.computer.openSession("win:101", {
       mode: "live",
@@ -466,6 +514,7 @@ describe("Desktop Live shortcut", () => {
   });
 
   it("uses Computer's own route on the device deck and keeps a visible Live session there", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const current = await client.computer.openSession("win:101", { mode: "live", workspaceId: "w-book" });
     const live = setup(client);

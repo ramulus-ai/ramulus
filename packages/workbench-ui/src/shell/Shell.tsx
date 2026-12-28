@@ -20,6 +20,7 @@ import {
 } from "react";
 import { useCompanionChromeSummary } from "../companion/companion-ref.ts";
 import { useLiveCapsule } from "../computer/live-capsule.ts";
+import { computerLiveUiEnabled } from "../computer/live-ui.ts";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { ConnectionTag, LocalHostRecoveryBanner } from "../host/ConnectionControls.tsx";
 import { useHostTree } from "../host.tsx";
@@ -1085,11 +1086,11 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   useEffect(() => {
     const de = api.platform.desktopEvents;
     if (!de) return;
-    const liveShortcut = createLiveShortcut(api);
+    const liveShortcut = computerLiveUiEnabled() ? createLiveShortcut(api) : null;
     const unsubMenu = de.onMenuAction?.((action) => {
       switch (action) {
         case "computer-live":
-          void liveShortcut.run();
+          void liveShortcut?.run();
           return;
         case "open-settings":
           api.openSettings("general");
@@ -1147,7 +1148,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       );
     });
     return () => {
-      liveShortcut.dispose();
+      liveShortcut?.dispose();
       unsubMenu?.();
       unsubWebview?.();
     };

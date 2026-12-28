@@ -2,6 +2,8 @@
 // virtualized search, create/rename/duplicate/delete/context-menu + dirty & Git badges),
 // 变更 and Agent 结构.
 
+import { visibleGuidanceScenario } from "../computer/live-ui.ts";
+import { isVisibleBuiltinSkill } from "../destinations/library/builtin-skills.ts";
 import { entityCopyItems, fileCopyItems } from "../model/entity-copy.ts";
 import { fileRevealItems } from "../model/file-reveal.ts";
 import "./inspector-body.css";
@@ -2668,9 +2670,11 @@ const AgentStructure = memo(function AgentStructure({
 
       {adoption
         ? (() => {
-            const scenario = adoption.guidanceScenario ?? "default";
+            const scenario = visibleGuidanceScenario(adoption.guidanceScenario ?? "default");
             const customSkills = adoption.skills.filter((sk) => sk.source !== "builtin");
-            const builtinSkills = adoption.skills.filter((sk) => sk.source === "builtin");
+            const builtinSkills = adoption.skills.filter(
+              (sk) => sk.source === "builtin" && isVisibleBuiltinSkill(sk.name),
+            );
             const hasDetails =
               Boolean(adoption.suite) ||
               Boolean(adoption.profile) ||

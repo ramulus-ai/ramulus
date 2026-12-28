@@ -3,6 +3,7 @@
 // Step 2: Privacy Shield (permissions readiness, protected sensitive apps, Exclude+Mask vs Mask only)
 // Step 3: Live Engine — Play Now Without Keys (Standard mode ready hero + optional collapsed Realtime API upgrade)
 // Step 4: 3-Second Kill-Switch Rehearsal (interactive Esc x 2 + concise summary + Enable Live Co-Presence CTA)
+import { computerLiveUiEnabled } from "./live-ui.ts";
 import "./computer.css";
 import type { ComputerStatus } from "@ramulus/client";
 import {
@@ -81,6 +82,7 @@ export function openComputerLiveWizard(
     onConfirm(nextSettings: ComputerSettings): Promise<void> | void;
   },
 ) {
+  if (!computerLiveUiEnabled()) return;
   return api.overlays.dialog(
     (close) => <ComputerLiveWizard close={close} settings={opts.settings} onConfirm={opts.onConfirm} />,
     { title: api.t("computer.liveWizard.title"), cls: "wiz" },

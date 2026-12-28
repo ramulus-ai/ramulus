@@ -13,6 +13,7 @@ import { useHostStore, useHostTree } from "../../host.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
 import { aggregateNativeInventory, canonicalAssetSlug } from "./aggregate.ts";
 import { isNativePluginManaged } from "./bring-in.ts";
+import { isVisibleBuiltinSkill } from "./builtin-skills.ts";
 import { useLibraryScope, useLibrarySettings } from "./shared.tsx";
 
 import { rawLibraryId } from "./target-catalog.ts";
@@ -71,7 +72,8 @@ export function computeLibrarySectionCounts({
     ),
   );
   const builtinSkills = (skillsCatalog ?? []).filter(
-    (s) => s.source === "builtin" && !managedSkillSlugs.has(canonicalAssetSlug(s.name)),
+    (s) =>
+      s.source === "builtin" && isVisibleBuiltinSkill(s.name) && !managedSkillSlugs.has(canonicalAssetSlug(s.name)),
   );
 
   // MCP Servers: managed + discovered unmanaged

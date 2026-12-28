@@ -53,9 +53,14 @@ Windows 11 22H2 及更新版本可在「设置 → 外观 → 氛围底布」中
 
 工作台通过受信任的桌面桥接接口发送自定义快捷键。桌面端移除已失效的菜单快捷键，并通过 `@ramulus/workbench-ui/shortcuts` 仅转发内嵌网页中匹配浏览器、标签页和全局操作的按键。其余组合键留给网页或系统处理。
 
-桌面端尝试为实时协同注册 `CommandOrControl+Shift+Space`。注册成功后，快捷键可打开实时协同的目标选择器，或聚焦当前浮窗的输入框。快捷键不会选择屏幕或开启麦克风。浮窗显示时不激活窗口，主动输入时才临时获取焦点。提交、关闭输入框、失焦或停止时会释放焦点。文字指令与麦克风操作只发往持有当前运行的工作台渲染进程。紧急停止使用独立快捷键。
-
 macOS 桌面端将锁定版本的 Sherpa 和 ONNX Runtime 动态库与语音桥接模块一起打包。本地打包后，使用签名的可执行文件验证桥接模块能否加载。语音模型保留在托管语音目录。
+
+桌面端暂时不注册实时协同启动快捷键，也不显示实时协同浮窗。独立的全局急停快捷键仍可停止本机 Host 上所有打开的电脑会话，包括后台会话。桌面端和工作台共用 [显示开关](../../packages/workbench-ui/src/computer/live-ui.ts)。
+
+<details>
+<summary>保留的实时协同快捷键和浮窗实现（当前界面已关闭）</summary>
+
+桌面端尝试为实时协同注册 `CommandOrControl+Shift+Space`。注册成功后，快捷键可打开实时协同的目标选择器，或聚焦当前浮窗的输入框。快捷键不会选择屏幕或开启麦克风。浮窗显示时不激活窗口，主动输入时才临时获取焦点。提交、关闭输入框、失焦或停止时会释放焦点。文字指令与麦克风操作只发往持有当前运行的工作台渲染进程。紧急停止使用独立快捷键。
 
 浮窗左侧是目标菜单，右侧固定麦克风和停止键。输入指令后才显示发送键。开始收音后，麦克风图标变成波形。点击提示文字直接输入，按 Enter 发送或按 Esc 收起。点击菜单中的共享目标可返回对应的查看器，也可选择转入后台。输入时停止键保持原位，字幕跟随最新内容，停止未确认时保留重试入口。
 
@@ -64,6 +69,8 @@ macOS 桌面端将锁定版本的 Sherpa 和 ONNX Runtime 动态库与语音桥�
 文字提交后要等所属工作台返回匹配的回执才会清除原句。等待期间的新编辑会保留。若发送结果未确认，请回工作台核对。草稿和待核对的回执仅属于本次实时运行。
 
 浮窗只急停当前显示的会话。独立的全局急停快捷键会停止本机 Host 上所有未关闭的会话，包括后台会话。工作台无响应时，主进程仍可发起这两种操作。停止配对设备上的会话前会核对当前授权，失败时不会转发到其他 Host。
+
+</details>
 
 桌面端客户端挂载 `@ramulus/workbench-ui`，仅其自身渲染进程的主帧可调用 preload 桥接。沙箱化的 GenUI 与带脚本 HTML 预览 iframe 通过独立的主进程自定义协议 `ramulus-sandbox://frame/<token>`（`src/main/sandbox-frame.ts`）提供服务，具备不可预测的 192 位令牌、有界 LRU 内存缓存、活跃令牌 `will-frame-navigate` 白名单以及不可绕过的上限 CSP（`connect-src 'none'; object-src 'none'; frame-src 'none'`），确保打包构建中的非受信任预览脚本与 `<base href>` 正常工作，同时不削弱主渲染进程严格的 `script-src 'self'; base-uri 'none'` CSP。preload 桥接提供本机 Host 连接、受限的本机服务管理操作、系统目录选择器、已注册本地 Workspace 目录的 Finder 定位、HTTP(S) 外链打开、通过 `systemPermissions` 探测/申请/局域网探测桥接（`src/main/system-permissions.ts`）跳转白名单内的 macOS 隐私与通知设置面板（`microphone` / `camera` / `screen_recording` / `accessibility` / `full_disk_access` / `automation` / `local_network` / `notifications`），并配合内置原生 SwiftUI/AppKit 悬浮拖入授权助手（`native/macos/permission-guide/main.swift`、`src/main/permission-guide.ts`，macOS 上经 `scripts/build-permission-guide.ts` 编译并签名标识为 `dev.ramulus.desktop.permission-guide`），无需任何前置系统权限即可停靠在系统设置列表下方辅助完成辅助功能、屏幕录制与完全磁盘访问授权、内嵌 Computer 守护进程管理与刷新（`refreshComputerRuntime`、`src/main/computer.ts`）及干净重启；提供中英双语（`en` / `zh-CN`）原生外壳界面，完整覆盖应用程序菜单（`src/main/menu.ts`，将 `⌘W`/`⌘R`/`⌘+`/`⌘-`/`⌘0` 的归属权保留给 Workbench 而不劫持用户自定义快捷键）、多 DPI 自适应托盘图标（macOS 使用 `ramulus-tray*-template.png` / `@2x.png`，Windows 使用浅/深自适应图标及任务栏 `flashFrame`，Linux 使用 AppIndicator 菜单）搭配左键第 4 层毛玻璃托盘浮窗（`src/main/tray-panel.ts`）与右键本地化原生菜单（`src/main/tray.ts`）、悬浮快捷入口伴随窗口（`src/main/quick-entry.ts`）、原生对话框与更新状态（主进程通过 `app.getPreferredSystemLanguages()` / `app.getLocale()` 在渲染进程水合前预解析系统语言，并与 Workbench 语言实时同步；macOS 系统权限文案则由 `build/en.lproj/InfoPlist.strings` 与 `build/zh-Hans.lproj/InfoPlist.strings` 提供双语本地化）；支持基于 `webFrame.setZoomFactor` 的原生显示缩放并联动主进程重排 macOS 窗口红绿灯位置（`ramulus:set-window-zoom`，启动挂载前预应用）、多显示器窗口几何状态持久化（`src/main/window-bounds.ts`）、带标签去重、紧急提醒弹跳/闪烁以及点击直达 Agent/Companion/计划深链的原生系统通知，以及经过加固的内嵌 Browser 控制器（`src/main/browser.ts`），锁死沙箱化 `<webview>` 客体（`persist:ramulus-browser-*` 分区、剥离客体 preload、禁止 Node 访问、校验受控客体 IPC，并将非编辑类快捷键安全转发回 Workbench），用于实时页面捕获、隔离世界元素审查、外观模拟、Cookie/扩展管理及本地开发服务发现。
 

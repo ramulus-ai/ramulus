@@ -1,4 +1,4 @@
-// Settings › Computer: dedicated lazy page for Ramulus Computer settings (isolation, streaming, safety, cursor & tuning).
+// Settings › Computer: dedicated lazy page for Ramulus Computer settings (screen sharing, access, display and input).
 import type { HostStore } from "@ramulus/client";
 import { useMemo } from "react";
 import { ComputerSettingsSection } from "../computer/ComputerSettingsSection.tsx";
@@ -32,12 +32,17 @@ export function ComputerPage({ hostKey, setHostKey }: { hostKey: string; setHost
     <>
       <PageHead
         title={t("set.computer")}
-        lead={t("computer.settings.lead")}
-        actions={<HostPicker sources={sources} value={effectiveKey} onChange={setHostKey} />}
+        actions={
+          sources && sources.length > 1 && <HostPicker sources={sources} value={effectiveKey} onChange={setHostKey} />
+        }
       />
       <HostProvider store={scopedHost}>
         <ShellContext.Provider value={scopedApi}>
-          <ComputerSettingsSection key={effectiveKey} connected={connected} />
+          <ComputerSettingsSection
+            key={effectiveKey}
+            connected={connected}
+            hostKey={activeSource && !activeSource.local ? effectiveKey : null}
+          />
         </ShellContext.Provider>
       </HostProvider>
     </>

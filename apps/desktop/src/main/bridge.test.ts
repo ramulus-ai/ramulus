@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { LocalHostReview } from "@ramulus/host-service";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as liveUi from "@ramulus/workbench-ui/computer-live";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RamulusDesktopBridge } from "../preload/index.ts";
 
 interface TestFrame {
@@ -1582,7 +1583,20 @@ describe("Desktop renderer bridge", () => {
     ]);
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("leaves the Live shortcut unregistered and rejects stale capsule requests", async () => {
+    await expect(bridge.computerLive.getLaunchShortcut()).resolves.toBeNull();
+    await expect(bridge.computerLive.showCapsule({ sessionId: "old-share", status: "act" })).rejects.toThrow(
+      "live_capsule_inactive",
+    );
+    expect(native.liveCapsuleWin.showInactive).not.toHaveBeenCalled();
+  });
+
   it("keeps an unconfirmed Live stop reachable across renderer loss until the scoped retry succeeds", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const capsule = native.liveCapsuleWin;
     const stop = native.effects.computerEmergencyStop;
     const sessionId = "live-lost";
@@ -1626,6 +1640,7 @@ describe("Desktop renderer bridge", () => {
   });
 
   it("stops only the visible capsule session if its owner is gone, and ignores a stale hide from another pane", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     const win = native.liveCapsuleWin;
     const send = native.win.webContents.send;
     const stop = native.effects.computerEmergencyStop;
@@ -1672,6 +1687,7 @@ describe("Desktop renderer bridge", () => {
   });
 
   it("bridges Computer Live capsule lifecycle and global emergency stop shortcut safely", async () => {
+    vi.spyOn(liveUi, "computerLiveUiEnabled").mockReturnValue(true);
     native.liveCapsuleWin.showInactive.mockClear();
     native.liveCapsuleWin.focus.mockClear();
     native.liveCapsuleWin.hide.mockClear();

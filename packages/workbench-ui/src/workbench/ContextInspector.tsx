@@ -3,6 +3,7 @@
 // L1 Executive window & interactive segmented composition bar -> L2 Startup rules (expandable drawers),
 // Capabilities (Skill popovers + MCP/Hook drawers), Turn trajectory sparkline, Filterable Top consumers
 // (click-to-jump in adjacent Conversation pane), and Interactive Scope guardrails.
+
 import {
   type AgentContextDetail,
   type ContextConsumerItem,
@@ -17,6 +18,8 @@ import {
   type Workspace,
 } from "@ramulus/core";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { visibleGuidanceScenario } from "../computer/live-ui.ts";
+import { isVisibleBuiltinSkill } from "../destinations/library/builtin-skills.ts";
 import { formatUserError } from "../errors.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
@@ -436,6 +439,10 @@ export const ContextInspector = memo(function ContextInspector({
     () => Math.max(1, ...(detail?.topConsumers ?? []).map((c) => c.estimatedTokens)),
     [detail?.topConsumers],
   );
+  const builtinNames = useMemo(
+    () => detail?.capabilities.builtinSkillNames.filter(isVisibleBuiltinSkill) ?? [],
+    [detail?.capabilities.builtinSkillNames],
+  );
   const builtinDetailByName = useMemo(() => {
     const map = new Map<string, { description: string; referenceCount: number }>();
     for (const sk of detail?.capabilities.builtinSkillDetails ?? []) {
@@ -833,7 +840,7 @@ export const ContextInspector = memo(function ContextInspector({
                       const isOpen = expandedRuleKey === srcKey;
                       const srcTag =
                         src.kind === "l0_guidance" && src.meta
-                          ? t(`right.scenario.${src.meta}` as "right.scenario.default")
+                          ? t(`right.scenario.${visibleGuidanceScenario(src.meta)}` as "right.scenario.default")
                           : t(`context.src.${src.kind}` as "context.src.workspace_file");
                       const profileSlug = src.kind === "profile" ? (src.label.split("@")[0] ?? src.label) : null;
 
@@ -1047,7 +1054,7 @@ export const ContextInspector = memo(function ContextInspector({
                     </>
                   ) : null}
 
-                  {detail.capabilities.builtinSkillsCount > 0 ? (
+                  {builtinNames.length > 0 ? (
                     <Disclosure
                       variant="card"
                       className="ctxi-disc"
@@ -1055,13 +1062,13 @@ export const ContextInspector = memo(function ContextInspector({
                         <span className="ctxi-disc-head">
                           <span className="ctxi-disc-title">{t("context.builtinRouterTitle")}</span>
                           <span className="ctxi-pill is-ok num">
-                            {t("context.builtinRouterPill", { n: detail.capabilities.builtinSkillsCount })}
+                            {t("context.builtinRouterPill", { n: builtinNames.length })}
                           </span>
                         </span>
                       }
                     >
                       <div className="ctxi-chip-wrap">
-                        {detail.capabilities.builtinSkillNames.map((name) => {
+                        {builtinNames.map((name) => {
                           const info = builtinDetailByName.get(name);
                           return (
                             <button

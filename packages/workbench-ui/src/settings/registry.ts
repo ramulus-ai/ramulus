@@ -1,8 +1,10 @@
 // Single declarative registry of Settings pages and searchable controls.
 // Shared by Settings navigation, Settings instant search, and the Command Palette.
+
 import type { ExecutorInfo } from "@ramulus/core";
 import type { MessageKey } from "@ramulus/i18n";
 import { LANGUAGE_SEARCH_KEYWORDS } from "@ramulus/i18n/runtime";
+import { computerLiveUiEnabled } from "../computer/live-ui.ts";
 import type { T } from "../i18n.tsx";
 import type { IconName } from "../icons.tsx";
 import type { PlatformKind } from "../platform.ts";
@@ -1792,7 +1794,7 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     label: "computer.settings.mobile",
     anchor: "computer.settings.mobile",
     scope: "host",
-    keywords: ["touchpad", "trackpad", "gesture", "sensitivity", "触控板", "手势"],
+    keywords: ["touchpad", "trackpad", "gesture", "sensitivity", "scroll", "触控板", "手势", "灵敏度", "滚动"],
   },
   {
     id: "host.computer.safety",
@@ -1800,7 +1802,23 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     label: "computer.settings.safety",
     anchor: "computer.settings.safety",
     scope: "host",
-    keywords: ["rate limit", "handoff", "record", "安全护栏", "录制", "交接"],
+    keywords: ["agent control", "access", "控制", "权限", "安全护栏"],
+  },
+  {
+    id: "host.computer.permissions",
+    page: "computer",
+    label: "computer.settings.safety.permissions",
+    anchor: "computer.settings.safety.permissions",
+    scope: "host",
+    keywords: ["handoff", "high-risk", "scripts", "password", "confirm", "交接", "高风险", "脚本", "密码", "确认"],
+  },
+  {
+    id: "host.computer.emergency",
+    page: "computer",
+    label: "computer.mode.emergencyStop",
+    anchor: "computer.settings.dualMode",
+    scope: "host",
+    keywords: ["emergency stop", "double esc", "紧急停止"],
   },
   {
     id: "host.computer.blocklist",
@@ -1808,31 +1826,35 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     label: "computer.settings.safety.blocklist",
     anchor: "computer.settings.safety.blocklist",
     scope: "host",
-    keywords: ["blocklist", "denylist", "excluded apps", "黑名单", "不共享"],
+    keywords: ["blocklist", "denylist", "excluded apps", "privacy", "黑名单", "不共享", "隐私"],
   },
-  {
-    id: "host.computer.live",
-    page: "computer",
-    label: "computer.settings.live",
-    anchor: "computer.settings.live",
-    scope: "host",
-    keywords: ["blackout", "privacy", "emergency stop", "double esc", "隐私", "紧急停止", "遮罩"],
-  },
+  ...(computerLiveUiEnabled()
+    ? [
+        {
+          id: "host.computer.advanced",
+          page: "computer",
+          label: "computer.settings.advanced",
+          anchor: "computer.settings.advanced",
+          scope: "host",
+          keywords: ["telemetry", "webrtc", "fps", "latency", "diagnostics", "帧率", "遥测", "延迟"],
+        } satisfies SettingItemDef,
+        {
+          id: "host.computer.live",
+          page: "computer",
+          label: "computer.settings.live",
+          anchor: "computer.settings.live",
+          scope: "host",
+          keywords: ["blackout", "privacy", "emergency stop", "double esc", "隐私", "紧急停止", "遮罩"],
+        } satisfies SettingItemDef,
+      ]
+    : []),
   {
     id: "host.computer.cursor",
     page: "computer",
     label: "computer.settings.cursor",
     anchor: "computer.settings.cursor",
     scope: "host",
-    keywords: ["cursor", "halo", "badge", "motion", "光标", "光环"],
-  },
-  {
-    id: "host.computer.advanced",
-    page: "computer",
-    label: "computer.settings.advanced",
-    anchor: "computer.settings.advanced",
-    scope: "host",
-    keywords: ["telemetry", "webrtc", "fps", "latency", "diagnostics", "帧率", "遥测", "延迟"],
+    keywords: ["cursor", "halo", "badge", "idle", "光标", "光环", "标记"],
   },
   {
     id: "host.diagCmd",

@@ -1,4 +1,5 @@
 // Thread Live Card (--radius-card: 22px) for `computer_activity` items.
+import { computerLiveUiEnabled } from "./live-ui.ts";
 import "./computer.css";
 import "../workbench/orchestration-cards.css";
 import { cacheScopeKey } from "@ramulus/client";
@@ -179,6 +180,7 @@ export function ComputerLiveCard({
   // Reopen the shared target without converting a gesture into a pinned lease.
   // A real handoff always keeps its reason and resolution controls.
   if (
+    computerLiveUiEnabled() &&
     liveSession?.mode === "live" &&
     liveSession.liveSubMode === "act" &&
     autoTakeOver &&

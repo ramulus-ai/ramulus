@@ -80,19 +80,22 @@ function TestShell({
   );
 }
 
+const visibleSkills = BUILTIN_GENERAL_SKILL_SLUGS.filter((s) => s !== "ramulus-computer-live");
+
 describe("BuiltinSkillsPicker", () => {
   it("opens popover from NewAgent tray chip, toggles individual and master switches, and resets/saves global default", async () => {
     const onChange = vi.fn();
     render(<Harness onChangeSpy={onChange} />);
 
-    const total = BUILTIN_GENERAL_SKILL_SLUGS.length;
+    const total = visibleSkills.length;
     const trigger = screen.getByRole("button", {
       name: new RegExp(`Built-in skills: ${total} of ${total} enabled`, "i"),
     });
     fireEvent.click(trigger);
 
     const dialog = await screen.findByRole("dialog");
-    for (const slug of BUILTIN_GENERAL_SKILL_SLUGS) {
+    expect(dialog.querySelector('[data-builtin-toggle="ramulus-computer-live"]')).toBeNull();
+    for (const slug of visibleSkills) {
       expect(dialog.querySelector(`[data-builtin-toggle="${slug}"]`)).toBeTruthy();
     }
 
@@ -137,14 +140,17 @@ describe("BuiltinSkillsPicker", () => {
   });
 
   it("keeps all toggles off when the draft disables built-in skills", async () => {
-    render(<Harness initialPolicy={{ enabled: false, disabled: [] }} />);
-    const total = BUILTIN_GENERAL_SKILL_SLUGS.length;
+    const onChange = vi.fn();
+    render(<Harness initialPolicy={{ enabled: false, disabled: [] }} onChangeSpy={onChange} />);
+    const total = visibleSkills.length;
     const chip = screen.getByRole("button", { name: new RegExp(`Built-in skills: 0 of ${total} enabled`, "i") });
     expect(chip.className).toContain("is-off");
     fireEvent.click(chip);
     const dialog = await screen.findByRole("dialog");
     const skillToggles = [...dialog.querySelectorAll("[data-builtin-toggle]")];
-    expect(skillToggles).toHaveLength(BUILTIN_GENERAL_SKILL_SLUGS.length);
+    expect(skillToggles).toHaveLength(visibleSkills.length);
     expect(skillToggles.every((toggle) => toggle.getAttribute("aria-checked") === "false")).toBe(true);
+    fireEvent.click(screen.getByRole("switch", { name: /Toggle all built-in skills/i }));
+    expect(onChange).toHaveBeenLastCalledWith({ enabled: true, disabled: ["ramulus-computer-live"] });
   });
 });

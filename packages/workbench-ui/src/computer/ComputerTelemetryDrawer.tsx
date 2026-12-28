@@ -1,10 +1,12 @@
 // L3 AI-Computer Closed-Loop Telemetry panel embedded inside ComputerSettingsSection's Advanced <Disclosure>.
 // Computes P50 / P95 / Avg step latency, stage breakdown bars, and recent steps list.
+
 import type { ComputerLoopTelemetryEntry } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
+import { computerLiveUiEnabled } from "./live-ui.ts";
 
 export interface LoopTelemetrySummary {
   count: number;
@@ -116,7 +118,7 @@ export function ComputerTelemetryDrawer({
       .then((res) => {
         if (!mountedRef.current || ctrl.signal.aborted) return;
         const list = Array.isArray(res) ? res : (res?.entries ?? []);
-        setEntries(list);
+        setEntries(computerLiveUiEnabled() ? list : list.filter((entry) => entry.mode !== "live"));
       })
       .catch(() => {
         if (!mountedRef.current || ctrl.signal.aborted) return;
