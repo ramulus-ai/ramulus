@@ -37,6 +37,7 @@ const mitCredits = new Map([
   ["valuable@0.1.1", "Copyright (c) 2021 Valuable Contributors"],
   ["rquickjs-core@0.15.0", "Copyright (c) 2020 Mees Delzenne\nCopyright (c) 2025 Rquickjs Contributors"],
   ["rquickjs-sys@0.15.0", "Copyright (c) 2020 Mees Delzenne\nCopyright (c) 2025 Rquickjs Contributors"],
+  ["bun-types@1.4.2", "Definitions by: Bun Contributors <https://github.com/oven-sh/bun/graphs/contributors>"],
 ]);
 
 function missingText(pkg, dir) {
