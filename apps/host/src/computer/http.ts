@@ -1,5 +1,6 @@
 // HTTP routes for Ramulus Computer V2 mounted at `/api/computer/*`.
 // Stateless L1 handler delegating domain/security/media logic to `ComputerCoordinator` & `MediaBroker`.
+import { randomUUID } from "node:crypto";
 import {
   type CompanionTokenPrincipal,
   ComputerControlBatchRequest,
@@ -369,12 +370,14 @@ export function computerHttpRoutes(host: HostInstance, opts?: { relay?: boolean 
       });
     }
     const relayLite = isRelaySurface && host.remoteAccess.isFreeRelayTier();
-    const stream = mediaBroker.openHttpStream(sessionId, actor, c.req.raw.signal, { relayLite });
+    const viewerId = randomUUID();
+    const stream = mediaBroker.openHttpStream(sessionId, actor, c.req.raw.signal, { relayLite, viewerId });
     return c.newResponse(stream, 200, {
       "content-type": "application/octet-stream",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
       "x-ramulus-stream": "1",
+      "x-ramulus-viewer-id": viewerId,
       ...(relayLite ? { "x-ramulus-relay-lite": "1" } : {}),
     });
   });
@@ -382,6 +385,10 @@ export function computerHttpRoutes(host: HostInstance, opts?: { relay?: boolean 
   app.post("/sessions/:id/control", limitBody(CONTROL_BODY_BYTES), async (c) => {
     const parsed = ComputerControlEnvelope.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "bad_request", "Invalid computer control envelope");
+    if (parsed.data.type === "overlay.viewer") {
+      const ok = mediaBroker.setHttpViewerAnnotations(c.req.param("id"), actorFrom(c), parsed.data);
+      return c.json({ ok });
+    }
     return c.json(await computer.dispatchControl(c.req.param("id"), parsed.data, actorFrom(c), c.req.raw.signal));
   });
 

@@ -13,7 +13,15 @@ const supplement = (file) => text(join(import.meta.dirname, "licenses", file));
 
 // Upstream archive tags and license files must move together.
 const runtimePins = json(join(import.meta.dirname, "runtime-pins.json"));
-export const toolVersions = { uv: runtimePins.uv.version, rg: runtimePins.rg.version };
+export const toolVersions = { uv: runtimePins.uv.version, rg: runtimePins.rg.version, jq: runtimePins.jq.version };
+
+// Keep the original --version line in the package manifest. jq prints jq-X.Y.Z.
+export function matchesToolVersion(id, line) {
+  if (!Object.hasOwn(toolVersions, id) || typeof line !== "string") return false;
+  if (id === "jq") return line === `jq-${toolVersions.jq}`;
+  const [name, version] = line.split(/\s+/);
+  return name === (id === "rg" ? "ripgrep" : id) && version === toolVersions[id];
+}
 
 // Some published archives omit the monorepo license. Keep grants scoped to
 // reviewed versions. MIT's permission and warranty text accompanies every build.
@@ -141,8 +149,7 @@ function desktopFiles(output, notices) {
   for (const [id, entry] of Object.entries(manifest.runtimes)) {
     const version = toolVersions[id];
     const name = id === "rg" ? "ripgrep" : id;
-    if (!version || entry.version?.split(/\s+/)[1] !== version)
-      throw new Error(`Unreviewed runtime ${id} ${entry.version}`);
+    if (!matchesToolVersion(id, entry.version)) throw new Error(`Unreviewed runtime ${id} ${entry.version}`);
     notices.set(`${name} ${version}`, supplement(`${name}-${version}.txt`));
     if (id === "rg") {
       notices.set(

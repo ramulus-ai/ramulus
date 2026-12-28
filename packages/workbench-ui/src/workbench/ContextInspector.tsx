@@ -18,7 +18,7 @@ import {
 } from "@ramulus/core";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
-import { runCommand, useHostStore, useHostTree } from "../host.tsx";
+import { runCommand, useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { AgentMark, Icon, type IconName } from "../icons.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
@@ -1654,6 +1654,7 @@ function WorkspaceOnlyContext({
 }) {
   const api = useShell();
   const t = useT();
+  useEnsureDeferredSnapshot(true, "library");
   const library = useHostTree((s) => s.library);
 
   const adopted = useMemo(() => {

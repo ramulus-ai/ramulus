@@ -126,6 +126,7 @@ import {
   type ExecutorId,
   ExecutorInfo,
   ExecutorModelsCatalog,
+  ExecutorSetup,
   FileContent,
   FileCreateResult,
   FileEntry,
@@ -178,6 +179,7 @@ import {
   HostProof,
   HostWorktreeDiscoverySettings,
   type HostWorktreeDiscoverySettingsUpdate,
+  hasSnapshotGroup,
   type IdentityRequest,
   InstructionSetPreview,
   type InviteRequest,
@@ -310,7 +312,9 @@ import {
   SlashCommandCatalog,
   SlashCommandsStreamEvent,
   type Snapshot,
+  SnapshotDeferredPart,
   SnapshotDeferredSlices,
+  type SnapshotGroup,
   SoftwareStreamEvent,
   Spec,
   SpecFilesResponse,
@@ -1075,6 +1079,16 @@ export interface FilePlayback extends MediaPlaybackInfo {
   readPart(index: number, signal: AbortSignal): Promise<ArrayBuffer>;
 }
 
+export type ConditionalBody<T> = { etag: string; value: T; bytes: number };
+
+export const SNAPSHOT_CACHE_WAIT_MS = 60;
+export type RestoringTail = { agentId: string; cacheMiss: () => boolean };
+
+export interface ConditionalRead<T> {
+  initial?: ConditionalBody<T>;
+  onCache?: (body: ConditionalBody<T>) => void;
+}
+
 export interface HostClient {
   readonly baseUrl: string;
   /** Updates the target origin (e.g. when the local Host switches ports) and invalidates origin-scoped token/ETag caches. */
@@ -1083,8 +1097,9 @@ export interface HostClient {
   observedIdentity?(): { hostId: string | null; dataEpoch: string | null };
   /** Returns the active route kind (`"lan" | "tailscale" | "relay"`) when managed by a remote Host transport. */
   getRouteKind?(): RouteKind | null;
-  /** Join the remote transport's authenticated route selection before assembling a cache-dependent read. */
-  prepareRoute?(): Promise<void>;
+  /** Join route selection. A confirmed cold tail can be queued during the authenticated snapshot.
+   * Its response is still gated on successful route verification. */
+  prepareRoute?(tail?: RestoringTail): Promise<void>;
   /** Whether the active Relay route requires conservative background and media request budgets. */
   isRelayMetered?(): boolean;
   /** Smoothed time to ordinary HTTP response headers, in milliseconds. */
@@ -1699,6 +1714,7 @@ export interface HostClient {
       reports?: "latest" | "all";
       compact?: boolean;
       deferHeavy?: boolean;
+      deferSetup?: boolean;
       archivedLimit?: number;
       initialEtag?: string;
       initialValue?: Snapshot;
@@ -1714,12 +1730,22 @@ export interface HostClient {
   /** Fetch secondary heavy/churny snapshot slices deferred by `?deferHeavy=1` (`GET /api/snapshot/deferred`). */
   snapshotDeferred?(
     signal?: AbortSignal,
-    options?: {
+    options?: ConditionalRead<SnapshotDeferredSlices> & {
       reports?: "latest" | "all";
       onSeq?: (seq: number) => void;
       expectedHost?: Snapshot["host"];
     },
   ): Promise<SnapshotDeferredSlices>;
+  /** Read just the requested groups, accepting a complete reply from older Hosts. */
+  snapshotSections?(
+    groups: readonly SnapshotGroup[],
+    signal?: AbortSignal,
+    options?: ConditionalRead<SnapshotDeferredPart> & {
+      onSeq?: (seq: number) => void;
+      expectedHost?: Snapshot["host"];
+    },
+  ): Promise<SnapshotDeferredPart>;
+  executorSetup?(signal?: AbortSignal, expectedHost?: Snapshot["host"]): Promise<ExecutorSetup[]>;
   /** Fetch the full model catalog for all executors on demand (hydrates `modelsOmitted` compact snapshots). */
   executorModels?(executor?: string, signal?: AbortSignal): Promise<ExecutorModelsCatalog>;
   /** Sends one command. A supplied commandId belongs to this same command and input only. */
@@ -2752,15 +2778,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
     schema: S,
     path: string,
     init?: AccessInit & { cacheKeyPath?: string; onSeq?: (seq: number) => void; expectedHost?: Snapshot["host"] },
+    persistence?: ConditionalRead<z.infer<S>>,
   ): Promise<z.infer<S>> {
     const generation = conditionalGeneration;
     const keyPath = init?.cacheKeyPath ?? path;
     const key = etagKey(keyPath);
-    const cached = etagCache.get(key);
-    if (cached?.immutable) {
+    const memory = etagCache.get(key);
+    if (memory?.immutable) {
       touchEtag(key);
-      return cached.value as z.infer<S>;
+      return memory.value as z.infer<S>;
     }
+    const cached = memory ?? persistence?.initial;
     const headers = new Headers(init?.headers);
     if (cached?.etag && !headers.has("if-none-match")) {
       headers.set("if-none-match", cached.etag);
@@ -2784,13 +2812,25 @@ export function createHostClient(options: HostClientOptions): HostClient {
         throw new HostRequestError(409, "snapshot_instance_changed", "Host changed during snapshot hydration");
       }
     }
+    if (
+      res.status === 304 &&
+      persistence?.initial &&
+      cached &&
+      res.headers.has("etag") &&
+      res.headers.get("etag") !== cached.etag
+    ) {
+      dropEtag(key);
+      return jsonConditional(schema, path, init, persistence.onCache ? { onCache: persistence.onCache } : {});
+    }
     if (init?.onSeq) {
       const rawSeq = res.headers.get("x-ramulus-seq");
       const seq = rawSeq ? Number(rawSeq) : Number.NaN;
       if (Number.isSafeInteger(seq) && seq >= 0) init.onSeq(seq);
     }
     if (res.status === 304 && cached) {
-      touchEtag(key);
+      if (memory) touchEtag(key);
+      else if (generation === conditionalGeneration && !init?.signal?.aborted)
+        setEtagCache(key, cached.etag, cached.value, cached.bytes);
       const seqHeader = res.headers.get("x-ramulus-seq");
       const nextSeq = seqHeader !== null ? Number.parseInt(seqHeader, 10) : Number.NaN;
       if (
@@ -2817,6 +2857,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const immutable = cacheControl.includes("immutable");
     const targetKey = etagKey(keyPath);
     setEtagCache(targetKey, etag, parsed, text.length * 2);
+    persistence?.onCache?.({ etag, value: parsed, bytes: text.length * 2 });
     if (immutable) {
       const saved = etagCache.get(targetKey);
       if (saved) saved.immutable = true;
@@ -4674,7 +4715,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const isSignal = opts !== undefined && "aborted" in opts;
       const signal = isSignal ? opts : opts?.signal;
       const fresh = !isSignal && Boolean(opts?.fresh);
-      const url = fresh ? `${SystemDoctorRoutes.doctor}?fresh=1` : SystemDoctorRoutes.doctor;
+      const url = `${SystemDoctorRoutes.doctor}?catalog=2${fresh ? "&fresh=1" : ""}`;
       return json(SystemDoctorReport, url, operator(signal));
     },
     installManagedRuntime: (input, signal) =>
@@ -4682,7 +4723,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         ...operator(signal, "POST", input),
         timeoutMs: 300_000,
       }),
-    getNativeCliTools: (signal) => json(NativeCliReport, SystemDoctorRoutes.nativeCli, operator(signal)),
+    getNativeCliTools: (signal) => json(NativeCliReport, `${SystemDoctorRoutes.nativeCli}?catalog=2`, operator(signal)),
     nativeDevices: {
       list: (signal) => json(NativeInventory, NativeRoutes.inventory, operator(signal)),
       async *video(id, avd, signal) {
@@ -5411,6 +5452,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       if (opts?.reports === "all") params.set("reports", "all");
       if (opts?.compact) params.set("compact", "1");
       if (opts?.deferHeavy) params.set("deferHeavy", "1");
+      if (opts?.deferSetup) params.set("deferSetup", "1");
       if (opts?.archivedLimit !== undefined) params.set("archivedLimit", String(opts.archivedLimit));
       const qs = params.toString();
       const path = qs ? `${Routes.snapshot}?${qs}` : Routes.snapshot;
@@ -5460,7 +5502,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       // local read a longer bounded window before paying for a second round trip.
       let seed = opts?.initialEtag && opts.initialValue ? { etag: opts.initialEtag, value: opts.initialValue } : null;
       if (!seed && opts?.readInitialSnapshot && earlyResponse?.status !== 200 && generation === conditionalGeneration) {
-        seed = await opts.readInitialSnapshot(earlyResponse?.status === 304 ? 120 : 60);
+        seed = await opts.readInitialSnapshot(earlyResponse?.status === 304 ? 120 : SNAPSHOT_CACHE_WAIT_MS);
       }
       signal?.throwIfAborted();
       const bypassCache = generation !== conditionalGeneration || opts?.isCurrentCacheScope?.() === false;
@@ -5519,12 +5561,33 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     snapshotDeferred: (signal, opts) => {
       const path = opts?.reports === "all" ? `${Routes.snapshotDeferred}?reports=all` : Routes.snapshotDeferred;
-      return jsonConditional(SnapshotDeferredSlices, path, {
-        signal: signal ?? null,
-        ...(opts?.onSeq ? { onSeq: opts.onSeq } : {}),
-        ...(opts?.expectedHost ? { expectedHost: opts.expectedHost } : {}),
-      });
+      return jsonConditional(
+        SnapshotDeferredSlices,
+        path,
+        {
+          signal: signal ?? null,
+          ...(opts?.onSeq ? { onSeq: opts.onSeq } : {}),
+          ...(opts?.expectedHost ? { expectedHost: opts.expectedHost } : {}),
+        },
+        opts,
+      );
     },
+    snapshotSections: (groups, signal, opts) =>
+      jsonConditional(
+        SnapshotDeferredPart.refine((part) => groups.every((group) => hasSnapshotGroup(part, group))),
+        `${Routes.snapshotDeferred}?groups=${groups.join(",")}`,
+        {
+          signal: signal ?? null,
+          ...(opts?.onSeq ? { onSeq: opts.onSeq } : {}),
+          ...(opts?.expectedHost ? { expectedHost: opts.expectedHost } : {}),
+        },
+        opts,
+      ),
+    executorSetup: (signal, expectedHost) =>
+      jsonConditional(ExecutorSetup.array(), `${Routes.snapshotDeferred}?groups=setup`, {
+        signal: signal ?? null,
+        ...(expectedHost ? { expectedHost } : {}),
+      }),
     executorModels: (executor, signal) => {
       const path =
         executor === undefined

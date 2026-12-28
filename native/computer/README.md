@@ -42,6 +42,8 @@ The native CDP adapter compares `semantic_v2` layout bounds with the viewport in
 
 ## Agent cursors
 
+On X11, the cursor and live annotations need RandR and an input-transparent SHAPE window. When the overlay cannot start, the daemon reports `liveAnnotations: false` and declines annotation requests. Desktop capture and input remain independent. A fresh Computer status check updates this capability without restarting the driver.
+
 The Host sends optional `cursor.configure` notifications before input on the same control connection. Task cursors use the minimal badge by default, keeping the name hidden while moving and revealing it on hover. A detailed badge can still show action context, and the label can be explicitly hidden. Each session has its own badge mode, idle timeout, halo, rotation and float settings. A null presentation or disconnect removes the overlay. Display metadata never replaces the session key. Older daemons ignore this notification.
 
 ## Architecture

@@ -454,7 +454,7 @@ function GraphFilterPopoverContent({
 }
 
 export function GraphView({ coordinationId, paneId }: { coordinationId: string; paneId?: string }) {
-  useEnsureDeferredSnapshot(true);
+  useEnsureDeferredSnapshot(true, "activity");
   const api = useShell();
   const host = useHostStore();
   const t = useT();

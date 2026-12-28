@@ -87,6 +87,7 @@ describe("stageManagedRuntimes", () => {
       bun: fakeBunScript,
       uv: "#!/bin/sh\necho uv 0.8.3\n",
       rg: "#!/bin/sh\necho ripgrep 14.1.1\n",
+      jq: "#!/bin/sh\necho jq-1.8.2\n",
     };
     for (const [name, script] of Object.entries(fakeBins)) {
       const p = join(srcDir, name);
@@ -102,7 +103,7 @@ describe("stageManagedRuntimes", () => {
       allowScriptBinaries: true,
     });
 
-    expect(result.staged).toEqual(["uv", "rg"]);
+    expect(result.staged).toEqual(["uv", "rg", "jq"]);
     expect(result.missing).toEqual([]);
     expect(existsSync(join(result.binDir, "bunx"))).toBe(false);
     expect(existsSync(join(result.binDir, "npx"))).toBe(false);
@@ -113,6 +114,14 @@ describe("stageManagedRuntimes", () => {
     expect(manifest.runtimes.bun).toBeUndefined();
     expect(manifest.runtimes.uv?.version).toBe("uv 0.8.3");
     expect(manifest.runtimes.rg?.version).toBe("ripgrep 14.1.1");
+    expect(manifest.runtimes.jq).toEqual({
+      file: "bin/jq",
+      sha256: createHash("sha256")
+        .update(readFileSync(join(srcDir, "jq")))
+        .digest("hex"),
+      version: "jq-1.8.2",
+      shims: [],
+    });
     expect(manifest.runtimes.uv?.sha256).toBe(
       createHash("sha256")
         .update(readFileSync(join(srcDir, "uv")))
@@ -121,12 +130,16 @@ describe("stageManagedRuntimes", () => {
     expect(manifest.runtimes.uv?.shims).toEqual(["bin/uvx"]);
     expect(statSync(join(result.binDir, "uv")).mode & 0o111).toBeGreaterThan(0);
     expect(statSync(join(result.binDir, "uvx")).mode & 0o111).toBeGreaterThan(0);
+    writeFileSync(join(srcDir, "jq"), "#!/bin/sh\necho jq-1.8.2-dev\n");
+    expect(() =>
+      stageManagedRuntimes(resDir, { stageRuntimesDir: srcDir, requireBundled: true, allowScriptBinaries: true }),
+    ).toThrow(/missing managed runtime binaries \(jq\)/);
   });
 
   it("stages only approved Windows tools and excludes Git and Bun", () => {
     const srcDir = makeTempDir("ramulus-rt-win-src-");
     const resDir = makeTempDir("ramulus-rt-win-res-");
-    for (const exe of ["bun.exe", "uv.exe", "rg.exe", "git.exe"]) {
+    for (const exe of ["bun.exe", "uv.exe", "rg.exe", "jq.exe", "git.exe"]) {
       writeFileSync(join(srcDir, exe), makeFakePeBuf("x64"));
     }
 
@@ -138,9 +151,10 @@ describe("stageManagedRuntimes", () => {
       probeVersion: false,
     });
 
-    expect(result.staged).toEqual(["uv", "rg"]);
+    expect(result.staged).toEqual(["uv", "rg", "jq"]);
     expect(result.missing).toEqual([]);
     expect(existsSync(join(result.binDir, "git.exe"))).toBe(false);
+    expect(existsSync(join(result.binDir, "jq.exe"))).toBe(true);
     expect(existsSync(join(result.binDir, "bun.exe"))).toBe(false);
     expect(existsSync(join(result.binDir, "npx.cmd"))).toBe(false);
     expect(readFileSync(join(result.binDir, "uvx.cmd"), "utf8")).toContain('"%~dp0uv.exe" tool run %*');
@@ -160,7 +174,7 @@ describe("stageManagedRuntimes", () => {
     }
 
     // 1. Self-forwarding Ramulus shims earlier on PATH (exact failure mode from packaging inside Ramulus)
-    for (const name of ["uv", "uvx", "rg"]) {
+    for (const name of ["uv", "uvx", "rg", "jq"]) {
       const p = join(ramulusShimDir, name);
       writeFileSync(p, `#!/bin/sh\nexec '/Applications/Ramulus.app/Contents/Resources/runtimes/bin/${name}' "$@"\n`, {
         mode: 0o755,
@@ -169,14 +183,14 @@ describe("stageManagedRuntimes", () => {
     }
 
     // 2. Generic shell wrapper shims (e.g. mise/asdf)
-    for (const name of ["uv", "rg"]) {
+    for (const name of ["uv", "rg", "jq"]) {
       const p = join(miseShimDir, name);
       writeFileSync(p, `#!/bin/sh\nexec mise exec -- ${name} "$@"\n`, { mode: 0o755 });
       chmodSync(p, 0o755);
     }
 
     // 3. Wrong-arch Mach-O binaries (x64 when packaging arm64)
-    for (const name of ["uv", "rg"]) {
+    for (const name of ["uv", "rg", "jq"]) {
       const p = join(wrongArchDir, name);
       writeFileSync(p, makeFakeMachOBuf("x64"), { mode: 0o755 });
       chmodSync(p, 0o755);
@@ -184,7 +198,7 @@ describe("stageManagedRuntimes", () => {
 
     // 4. Genuine arm64 Mach-O binaries later on PATH + a bogus shell shim sibling uvx
     const realArm64 = makeFakeMachOBuf("arm64");
-    for (const name of ["uv", "rg"]) {
+    for (const name of ["uv", "rg", "jq"]) {
       const p = join(realBinDir, name);
       writeFileSync(p, realArm64, { mode: 0o755 });
       chmodSync(p, 0o755);
@@ -209,9 +223,9 @@ describe("stageManagedRuntimes", () => {
     });
     expect(warnSpy).toHaveBeenCalled();
 
-    expect(result.staged).toEqual(["uv", "rg"]);
+    expect(result.staged).toEqual(["uv", "rg", "jq"]);
     expect(result.missing).toEqual([]);
-    for (const name of ["uv", "rg"]) {
+    for (const name of ["uv", "rg", "jq"]) {
       const stagedPath = join(result.binDir, name);
       expect(inspectNativeExecutable(stagedPath)).toEqual({ format: "macho", arches: ["arm64"] });
       expect(detectRuntimeShim(stagedPath).isShim).toBe(false);
@@ -269,7 +283,7 @@ describe("stageManagedRuntimes", () => {
       probeVersion: false,
     });
     expect(devResult.staged).toEqual([]);
-    expect(devResult.missing).toEqual(["uv", "rg"]);
+    expect(devResult.missing).toEqual(["uv", "rg", "jq"]);
     expect(warnSpy).toHaveBeenCalled();
 
     expect(() =>
@@ -316,7 +330,7 @@ describe("stageManagedRuntimes", () => {
     writeFileSync(computerBin, makeFakeMachOBuf("arm64"), { mode: 0o755 });
     chmodSync(computerBin, 0o755);
 
-    for (const name of ["uv", "rg"]) {
+    for (const name of ["uv", "rg", "jq"]) {
       const p = join(srcDir, name);
       writeFileSync(p, makeFakeMachOBuf("arm64"), { mode: 0o755 });
       chmodSync(p, 0o755);
@@ -340,6 +354,20 @@ describe("stageManagedRuntimes", () => {
       }),
     ).not.toThrow();
 
+    const manifestPath = join(resDir, "runtimes", "manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as StagedRuntimesManifest;
+    const verify = () => verifyPackagedResources(resDir, { platform: "darwin", arch: "arm64", requireRuntimes: true });
+    const jq = manifest.runtimes.jq;
+    if (!jq) throw new Error("Expected bundled jq");
+    delete manifest.runtimes.jq;
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    expect(verify).toThrow(/missing required entries: jq/);
+    manifest.runtimes.jq = { ...jq, file: "bin/rg" };
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    expect(verify).toThrow(/entry "jq" is malformed/);
+    manifest.runtimes.jq = jq;
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+
     // Arch mismatch fails loudly (e.g. packaging arm64 binaries for x64)
     expect(() =>
       verifyPackagedResources(resDir, {
@@ -355,8 +383,6 @@ describe("stageManagedRuntimes", () => {
     const selfLoop = "#!/bin/sh\nexec '/Applications/Ramulus.app/Contents/Resources/runtimes/bin/uv' \"$@\"\n";
     writeFileSync(uvPath, selfLoop, { mode: 0o755 });
     chmodSync(uvPath, 0o755);
-    const manifestPath = join(resDir, "runtimes", "manifest.json");
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as StagedRuntimesManifest;
     if (manifest.runtimes.uv) {
       manifest.runtimes.uv.sha256 = createHash("sha256").update(selfLoop).digest("hex");
     }

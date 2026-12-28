@@ -228,6 +228,9 @@ catalogs:
     intl-messageformat:
       specifier: 12.2.1
       version: 12.2.1
+    jsqr:
+      specifier: 1.4.0
+      version: 1.4.0
     katex:
       specifier: 0.19.1
       version: 0.19.1
@@ -920,6 +923,9 @@ importers:
       fflate:
         specifier: 'catalog:'
         version: 0.8.4
+      jsqr:
+        specifier: 'catalog:'
+        version: 1.4.0
       katex:
         specifier: 'catalog:'
         version: 0.19.1
@@ -3885,6 +3891,9 @@ packages:
   json-schema-to-ts@3.1.1:
     resolution: {integrity: sha512-+DWg8jCJG2TEnpy7kOm/7/AxaYoaRbjVB4LFZLySZlWn8exGs3A4OLJR966cVvU26N7X9TWxl+Jsw7dzAqKT6g==}
     engines: {node: '>=16'}
+
+  jsqr@1.4.0:
+    resolution: {integrity: sha512-dxLob7q65Xg2DvstYkRpkYtmKm2sPJ9oFhrhmudT1dZvNFFTlroai3AWSpLey/w5vMcLBXRgOJsbXpdN9HzU/A==}
 
   json5@2.2.3:
     resolution: {integrity: sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg==}
@@ -8118,6 +8127,8 @@ snapshots:
     dependencies:
       '@babel/runtime': 7.29.16
       ts-algebra: 2.0.0
+
+  jsqr@1.4.0: {}
 
   json5@2.2.3: {}
 

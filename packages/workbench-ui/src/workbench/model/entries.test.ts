@@ -109,6 +109,23 @@ describe("final work summaries", () => {
     expect(collapseCompletedWork(entries)).toEqual(entries);
   });
 
+  it("holds only the last group through a possible final reply until execution resumes", () => {
+    const turns = [turn("a", 1, "running")];
+    const steps = [prompt, tool("a"), tool("a"), progress, tool("a"), tool("a")];
+    const messages = [reply, prose("a", true)];
+    const raw = buildEntries(turns, [...steps, ...messages]);
+    expect(raw.map((e) => e.k)).toEqual(["user", "process", "prose", "process", "prose", "prose", "live"]);
+    expect(raw[1]).not.toHaveProperty("precedesReply");
+    const group = raw[3];
+    expect(group).toMatchObject({ precedesReply: true, active: false });
+    expect(group?.k === "process" && sameEntry(group, { ...group, precedesReply: false })).toBe(false);
+    const settled = buildEntries([done], [...steps, reply]);
+    expect(settled[3]).toMatchObject({ precedesReply: true });
+    expect(collapseCompletedWork(settled, { busyTurnId: "a" })[3]).toBe(settled[3]);
+    const resumed = buildEntries(turns, [...steps, reply, tool("a", "running")]);
+    expect(resumed[3]).not.toHaveProperty("precedesReply");
+  });
+
   it("waits for late tool, child, question and approval updates even after the turn completes", () => {
     const child: ItemOf<"subagent"> = {
       ...base("a"),
@@ -234,6 +251,12 @@ describe("item → entry mapping", () => {
       mentions: [],
       computerLiveInput: true,
     };
+    const running = buildEntries([turn("t", 1, "running")], [live, think("t"), tool("t", "running")]);
+    const status = running.at(-1);
+    if (status?.k !== "live") throw new Error("Missing live status");
+    expect(status.detailProcessId).toBe(running[1]?.id);
+    expect(status.computerLive).toBe(true);
+    expect(sameEntry(status, { ...status, computerLive: false })).toBe(false);
     const entries = buildEntries(
       [turn("t", 1, "completed")],
       [live, think("t"), tool("t"), user("t"), tool("t"), tool("t"), prose("t")],
@@ -410,7 +433,7 @@ describe("item → entry mapping", () => {
     expect(live?.k === "live" && live.activity.kind).toBe("replying");
     expect(live?.k === "live" && Boolean(live.detailVisibleAbove)).toBe(false);
 
-    // A grouped tool is visible only if the reader opens its group.
+    // The live strip tracks the group so its detail only appears while folded.
     const activeToolEntries = buildEntries(
       [turn("t2", 2, "running")],
       [user("t2"), think("t2"), tool("t2", "running", "execute")],

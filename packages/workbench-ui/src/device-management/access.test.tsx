@@ -1,12 +1,15 @@
 import { createResourceCache, HostRequestError, type HostStore } from "@ramulus/client";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { createI18n } from "@ramulus/i18n";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useUnmanagedNativeSummary } from "../destinations/library/bring-in.ts";
 import { useLibrarySectionCounts } from "../destinations/library/counts.ts";
 import { HostProvider, useHostStore } from "../host.tsx";
+import { I18nProvider } from "../i18n.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useDeviceAccess } from "./access.ts";
+import { DevicePanel } from "./DevicePanel.tsx";
 
 vi.mock("../destinations/library/shared.tsx", () => ({
   useLibrarySettings: () => ({}),
@@ -175,4 +178,114 @@ it("clears management at expiry without granting a new session", async () => {
   });
   expect(result.current.trust).toBeNull();
   expect(deviceGrant).toHaveBeenCalledTimes(2);
+});
+
+const tablet = { id: "tablet-id", name: "Tablet", scope: "full", capabilities: ["read", "operate"], management: null };
+
+function showAccess(deviceGrant: ReturnType<typeof vi.fn>, extra = {}) {
+  const deviceManagement = vi.fn();
+  const { store, wrapper } = fixture({ deviceGrant, deviceManagement }, { host: { name: "Office" }, ...extra });
+  const recheck = vi.fn();
+  Object.assign(store, { recheck });
+  const close = vi.fn();
+  render(
+    <I18nProvider i18n={createI18n("en")}>
+      <DevicePanel focus="defaults" close={close} />
+    </I18nProvider>,
+    { wrapper },
+  );
+  return { close, deviceManagement, recheck };
+}
+
+it("shows the missing permission and rechecks defaults without opening a management session or applying changes", async () => {
+  const deviceGrant = vi.fn().mockResolvedValue(tablet);
+  const { close, deviceManagement } = showAccess(deviceGrant);
+  expect(await screen.findByText("Skill defaults are read-only")).toBeTruthy();
+  expect(screen.getByText(/each conversation/)).toBeTruthy();
+  expect(screen.getByText("On Office")).toBeTruthy();
+  expect(screen.getByText("Edit permissions for Tablet")).toBeTruthy();
+  expect(screen.getByText("First enable “Host administration”.")).toBeTruthy();
+  expect(screen.getByText(/Change built-in defaults and groups/)).toBeTruthy();
+  const check = screen.getByRole("button", { name: "Check again" });
+  fireEvent.click(check);
+  expect(await screen.findByText(/Access is still limited/)).toBeTruthy();
+  deviceGrant.mockResolvedValue({
+    ...tablet,
+    capabilities: [...tablet.capabilities, "admin"],
+    management: { domains: ["defaults"], expiresAt: Date.now() + 60_000 },
+  });
+  fireEvent.click(check);
+  expect(await screen.findByText("You can now edit skill defaults")).toBeTruthy();
+  expect(deviceGrant).toHaveBeenCalledTimes(3);
+  expect(deviceManagement).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("distinguishes a new invitation from editing a device and does not promise conversation changes without operate", async () => {
+  showAccess(vi.fn().mockResolvedValue({ ...tablet, capabilities: ["read"], scope: "selected_workspaces" }));
+  expect(await screen.findByText("Pair Tablet again")).toBeTruthy();
+  expect(screen.getByText(/Full access/)).toBeTruthy();
+  expect(screen.queryByText(/each conversation|Edit permissions/)).toBeNull();
+});
+
+it("retries the selected offline Host without claiming a permission denial or probing its grant", async () => {
+  const deviceGrant = vi.fn();
+  const { recheck } = showAccess(deviceGrant, { connection: "reconnecting" });
+  expect(screen.getByText("Disconnected from Office")).toBeTruthy();
+  expect(screen.queryByText(/read-only|Authorized devices/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+  await waitFor(() => expect(recheck).toHaveBeenCalledOnce());
+  expect(deviceGrant).not.toHaveBeenCalled();
+});
+
+it("keeps a rejected session separate from a dropped connection", () => {
+  const deviceGrant = vi.fn();
+  showAccess(deviceGrant, { connection: "unauthorized" });
+  expect(screen.getByText("Access to Office has changed")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Retry|Check again/ })).toBeNull();
+  expect(deviceGrant).not.toHaveBeenCalled();
+});
+
+it("targets only the selected offline device connection and stops offering retries if the Host changes", async () => {
+  const { store, wrapper } = fixture(
+    {},
+    {
+      connection: "live",
+      hostSources: ["a", "b"].map((key) => ({
+        key,
+        name: key,
+        enabled: true,
+        local: false,
+        connection: "reconnecting",
+      })),
+    },
+  );
+  const recheck = vi.fn();
+  Object.assign(store, { directory: { recheck } });
+  const i18n = createI18n("en");
+  const panel = (hostId: string) => (
+    <I18nProvider i18n={i18n}>
+      <DevicePanel hostId={hostId} close={vi.fn()} />
+    </I18nProvider>
+  );
+  const { rerender } = render(panel("b"), { wrapper });
+  fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+  await waitFor(() => expect(recheck).toHaveBeenCalledWith("b", { reason: "manual" }));
+  rerender(panel("a"));
+  expect(screen.getByText("You switched Hosts")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Retry connection" })).toBeNull();
+});
+
+it("allows a failed permission read to recover, but does not retry a denial", async () => {
+  const deviceGrant = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("timeout"))
+    .mockRejectedValue(new HostRequestError(403, "denied", ""));
+  const { recheck } = showAccess(deviceGrant);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Access to Office has changed")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Retry|Check again/ })).toBeNull();
+  expect(deviceGrant).toHaveBeenCalledTimes(2);
+  expect(recheck).not.toHaveBeenCalled();
 });

@@ -34,6 +34,12 @@ Host 发现兼容的本地 SDK 镜像后，用 `avdmanager` 创建全新设备�
 
 仅管理会话可访问 `GET /api/system/cli/native`。Host 检查 PATH、Android SDK 的 platform-tools 及当前选用的 Xcode 开发工具，只在 macOS 上运行带超时的系统查询。响应不含文件路径、凭据或设备标识。
 
+可选的 `catalog=2` 查询参数额外返回 delta 和批量安装能力。未指定该参数时，Host 返回原有七项工具和兼容的计划及进度。检测不会运行 PATH 中的任意命令。Host 每批最多并行安装三项独立工具。对同一个 Android SDK 的写入按顺序执行，选中的启动器通过验证后才安装依赖它的组件。缺少 GitHub CLI 或 delta 时，Host 可通过 Homebrew 或 WinGet 的固定包标识补装。Host 逐项复查并验证新装命令。明确失败时继续处理独立项，结果不明时停止派发，等待已启动的任务结束。
+
+`GET /api/system/doctor?catalog=2` 在原有的 ripgrep（rg）等运行时之外增加 jq。默认响应保留原有五项，兼容旧版客户端。桌面版和独立 Host 发行包内含 rg 和 jq。诊断会检查版本，尊重显式指定的路径，并在随包文件丢失或恢复时同步私有目录中的命令入口。随包文件不可用时可回退到已托管或系统安装的版本。在支持的平台上，托管安装器还可以根据 `scripts/runtime-pins.json` 锁定的 SHA-256 校验文件并补装 jq。
+
+托管运行时镜像传输失败时可回到官方源重试。启用新版本时先复检可执行文件，再清理旧副本。语音识别和合成模型共用两个下载名额。语音镜像首次请求失败时可从官方源重新下载。校验和不匹配或模型文件不完整时不切换来源。替换已有目录前先验证所需的模型文件。
+
 主机在发送时执行[账号选择与故障切换规则](../../docs/zh-CN/product/ai-account-center.md)，核对版本、收费授权及上下文交接授权，记录每轮尝试的路由。
 
 主机将单次交接与确认命令的成功回执及操作者绑定。只有该操作者直接提交的 `agent.send` 才能领取授权。接纳消息时，主机在同一事务中创建轮次并清除待用授权，打开会话和派发前都会核对目标。中断的轮次不能把授权留给下一轮。即便对话存在待用授权，需要复核的计划任务仍保持暂停。
@@ -322,8 +328,11 @@ Host 在启动时扫描溢出落盘的工具日志。其每 10 分钟执行一�
 
 对话分页接口支持可选的 `maxBytes` 存储 JSON 字节预算，从请求边界或中心轮次出发保持连续的完整轮次区间；单个超大锚点轮次、实时更新与待发后续消息允许超出该预算，响应游标完整覆盖实际返回区间。
 
+直连时，Host 在不带凭据的身份质询响应头 `x-ramulus-instance-id` 中返回已签名的进程实例 ID。已授权设备的会话分页响应也包含该标头，包括条件读取命中的 `304` 响应。客户端据此核对并行冷启动读取与认证请求是否来自同一进程。每个会话请求仍需独立校验授权和工作区可见性。
+
 - `GET /api/agents/:id/checkpoints` 接受闭区间参数 `fromTurn` 与 `toTurn`，按该窗口内已索引的轮次读取文件检查点；两项均省略时返回完整列表。
 - **静默检查点、非本地 SSE 裁剪与 RTT 自适应增量合并**：轮次进行中的条目刷新通过 `checkpointItem()` 持久化，不写入 `events` 表也不广播整条对象；`saveItem()` 则在语义里程碑上持久化发出事件。实时文本增量按 `16ms`（`local`/`lan`）、`60ms`（`constrained`）或客户端按实测 RTT 上报的 `deltaWindowMs`（`?deltaMs=` / `POST /api/events/focus`）节流合并，并在任意 `saveItem()` 前严格刷出；`POST /api/events/focus` 配合 `15s` 心跳注释，将流式增量收敛至当前活跃浏览的会话。对于非本地流（`profile !== "local"`），`GET /api/events` 还会抑制非聚焦会话的持久化 `turn.upserted`/`item.upserted`/`item.removed` 帧（折叠为 `host.cursor` 推进游标，同时始终保留 `agent.upserted` 以及 `permission_request`/`question` 类 `item.upserted` 帧，使手机端 Hub 待处理预览零额外 HTTP 实时更新）、压缩已终结 `tool_call` 的 `item.upserted` 与 `executors.updated` 帧，并将回放上限限制为 400 条事件（超出返回 `410` 触发重同步）。凡经由 Relay、非回环套接字或反向代理转发头（`Forwarded`、`X-Forwarded-*`、`CF-Visitor`，如 Tailscale Serve）到达的请求，均会全局优先启用 Brotli（`br`，文本模式 4 级）与 gzip 压缩；`/api/snapshot`、`/api/snapshot/deferred`、`/api/executors/models` 与静态 Web/H5 资产（`webDist`）进一步维护有界内存压缩缓冲缓存。
+- 启用 `compact=1&deferHeavy=1` 时可追加 `deferSetup=1`，用各执行器的摘要替代登录表单与环境诊断。`GET /api/snapshot/deferred?groups=setup` 经相同权限校验后返回详情。延迟加载接口也可接收以逗号分隔的 `activity`、`accounts` 和 `library` 子集。各组合独立校验，省略 `groups` 时返回原有的完整数据。
 - **精简快照、二级延迟切片、结构解耦 ETag `304`、懒加载模型目录与分页精简对话**：`GET /api/snapshot` 支持 `?compact=1&deferHeavy=1&archivedLimit=N`，内嵌按设备/Agent/Companion 可见性严格裁剪的轻量 `pendingPreviews`（按 `agentId` 索引的待处理审批与提问预览，消除手机端 Hub N+1 拉取会话风暴），将 `executors` 裁剪为默认与活跃模型（标记 `modelsOmitted: true` 与 `modelCount`）、剥离已归档 Agent 的沉重历史会话/用量字段、按上限截取归档列表同时保留精确 `archivedAgentTotal`，并在开启 `deferHeavy=1` 时将高体积/高频变动的二级切片（`library`、`reports`、`runs`、`vaultCredentials`、`agentProfiles`、`executorBindings`、`specs` 及超出 25 条的旧已读 `notifications`）推迟至 `GET /api/snapshot/deferred`（支持 ETag `304` 与 `br`/`gzip`，快照标记 `deferredSlices: true`）。其 `ETag`（`W/"<baseHash>"`）与全局 `seq` 解耦并在 `200`/`304 Not Modified` 中一并返回 `X-Ramulus-Seq`（经 CORS 暴露），确保纯聊天消息与次级切片变动不会使核心快照缓存失效；完整模型列表通过 `GET /api/executors/models`（支持 ETag `304` 与 `br`/`gzip`）按需水合。`GET /api/agents/:id/conversation` 支持 `beforeTurn`、`aroundTurn`、`afterTurn`、`limit`、`compact=1` 与 `sinceSeq`（同时支持 `unchanged: true` 快路径与 `incremental=1` 增量响应，仅返回变更回合/条目及 `removedItemIds`），对空闲会话及历史 `beforeTurn` 分页提供结构 `ETag` `304` + `X-Ramulus-Seq`，并返回 `hasNewer` 与 `newestTurnIndex` 以支持双向轮次窗口跳转（在会话已归档或传入 `includeAgent=1` 时附带 `agent` 摘要）。所有对话读取都会在读时将超大的旧版整文件 `oldText`/`newText` 差异压缩为统一补丁并计算精确的 `addedLines`/`removedLines`；开启 `compact=1` 时还会省略已终结 `tool_call` 的大体积差异补丁、输出与入参（标记 `detailOmitted: true`）同时保留折叠行统计与预览元数据，展开时通过 `GET /api/agents/:id/items/:itemId` 按需水合。`GET /api/companions/:companionId/messages` 同样返回 `seq`、支持 `?sinceSeq=&incremental=1`（`unchanged: true` / `incremental: true`）并提供与全局 `seq` 解耦的弱 ETag `304`（附 `X-Ramulus-Seq`）；最近页签（`/api/continuity/recent-tabs`）、通知列表（`/api/notifications`）、斜杠命令目录（`/api/workspaces/:id/slash-commands`）、Companion 详情读接口与历史会话/状态（`/api/history/sessions`、`/api/history/status`）亦统一支持弱内容 ETag `304 Not Modified`。超过 40 KiB 的工具输出仅在 SQLite 中保存首尾预览，完整日志溢出至 `<dataDir>/outputs/<agentId>/<itemId>.log`，并通过 `GET /api/agents/:id/items/:itemId/output` 增量读取。
 - **内容寻址附件与 GenUI 卡片**：`HEAD/GET /api/workspaces/:id/attachments/hash/:sha256`、`POST /api/workspaces/:id/attachments`（multipart 或 JSON）与 `GET /api/attachments/:id?variant=thumb|full`（严格校验 Host/工作区权限，支持 `ETag`/`304`、`Cache-Control: private, max-age=31536000, immutable` 与 SVG 沙箱 CSP）将二进制对象内容寻址存储于 `<dataDir>/attachments/<prefix>/<sha256>`，配备 24 小时引用计数安全孤儿垃圾回收，并在 Codex、Claude Code、ACP 与 Pi 适配器间完整转发原生多模态附件。Host 托管的内联视觉表达（`ramulus-genui`）通过 `POST/GET /api/agents/:id/genui` 与 `POST/GET /api/companions/:companionId/genui` 发布不可变 HTML 表面（受 `genui.publish` 能力与失效关闭的 Agent/Companion 归属边界保护，上限 512 KiB，支持 `opId` 幂等），并通过 `GET /api/genui/:id`（支持 `ETag`/`304`、分叉祖先可见性及 `<dataDir>/genui/<prefix>/<sha256>.html` 内容寻址存储）提供读取。
 
@@ -464,6 +473,14 @@ Host 在组合根中注册带版本的 Agent 与 Computer 扩展。在 macOS、W
 采集期间若出现更新的画面或共享窗口移动，标准模式可在准备指令前重新读取一次受保护的画面。实时模式丢弃过期样本，按设定频率继续采集。助手需要重新确认目标和用户已经完成的步骤。系统不会重放基于旧画面的输入。
 
 Computer 会话绑定已有目标。Host 不会在打开会话时创建屏幕或移动窗口，也不会把失效的目标恢复到其他显示器。参见[目标选择与升级](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)。
+
+Linux 上的 Computer 不可用且 Host 自动启动已关闭时，状态可通过 `startupBlocker` 说明原因。已连接的驱动优先。重新连接时仍遵循启动设置。Linux 驱动刚启动且进程存活、仍在等待套接字就绪时，Host 最多会在 45 秒内返回 `starting: true`。只有 IPC 握手成功后才会开放输入。
+
+Browser 查询状态时刷新可执行文件检测，不会启动浏览器。无头浏览器启动失败后，Host 将该后端标为不可用，直至重试成功或可执行文件路径改变。此时仍可使用已连接的桌面桥接。
+
+Linux 独立包也可通过 Firefox WebDriver BiDi 提供带鉴权的 `desktop_bridge`。启动器会先在隔离的浏览器中完成检查，再发布服务端点。每个活跃的 Ramulus 浏览器配置使用独立的 Firefox 进程，关闭最后一个会话后会释放该进程。检测规则和关闭方式见 [Linux Browser 配置](../../scripts/npm/host/README.zh-CN.md)。
+
+当驱动返回 `liveAnnotations: false` 且媒体服务支持画面内标注时，Host 会报告 `viewerAnnotations`。实时引导只向当前画面已就绪、具有控制权限且已登记对应几何版本的客户端发送临时标记。没有匹配的客户端时，发送会失败。两种标注均不可用时仍可使用语言引导。未提供 `liveAnnotations` 的旧驱动仍沿用原有回执。
 
 实时协同捕获窗口画面时，如果原生驱动未提供显示器标识，Host 会明确返回 `displayId: null`。在 macOS 上，Host 会在取帧和启动实时协同前复用驱动权限检查结果。缺少录屏权限时返回 `computer_permissions_required`。仅当旧驱动缺少取帧方法时才走兼容路径。取帧遭到拒绝后不会再次请求截图。
 

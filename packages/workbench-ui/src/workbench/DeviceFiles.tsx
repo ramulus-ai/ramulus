@@ -132,9 +132,8 @@ export function DeviceFiles({ devices, instance, id, avd, visible, dropped, cons
           "upload",
           AbortSignal.timeout(105000),
           receipt,
-          undefined,
-          (stage) => {
-            if (!signal.aborted && stage !== "cancelled") setPhase(stage);
+          ({ transfer }) => {
+            if (!signal.aborted && transfer && transfer !== "cancelled") setPhase(transfer);
           },
         );
         if (result.state === "ok") api.overlays.toast(t("mobileTools.uploaded", { name }));

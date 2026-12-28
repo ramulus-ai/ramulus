@@ -1,11 +1,12 @@
 import { HostRequestError, newCommandId } from "@ramulus/client";
 import { type ManagementRequest, type ManagementResult, type ManagementTask, taskDomain } from "@ramulus/core";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
-import { useLocale, useT } from "../i18n.tsx";
+import { useT } from "../i18n.tsx";
+import { Icon, type IconName } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
-import { Disclosure } from "../ui/Disclosure.tsx";
 import { useDialogDismiss } from "../ui/overlays.tsx";
 import { WizardFooter, WizardHead, WizardSection, WizardStep } from "../ui/Wizard.tsx";
+import { AccessNotice, DevicePermissions } from "./AccessNotice.tsx";
 import { useDeviceAccess } from "./access.ts";
 import { DeviceResources } from "./DeviceResources.tsx";
 import { Activity, message, TimeLeft, useNow } from "./shared.tsx";
@@ -14,19 +15,26 @@ type Props = {
   hostId?: string | undefined;
   task?: ManagementTask | undefined;
   section?: string | undefined;
+  focus?: "defaults" | undefined;
   saved?: (() => void) | undefined;
 };
 export function openManagement(api: ReturnType<typeof useShell>, props: Props = {}) {
   api.overlays.dialog((close) => <DevicePanel {...props} close={close} />, {
-    title: api.t("management.title"),
+    title: api.t(props.task ? "management.title" : "management.deviceAccess"),
     cls: "wiz",
   });
 }
-export function AccessButton({ hostId }: Props) {
+export function AccessButton({ hostId, focus, icon }: Pick<Props, "hostId" | "focus"> & { icon?: IconName }) {
   const api = useShell();
   const t = useT();
   return (
-    <button type="button" className="btn sm" onClick={() => openManagement(api, { hostId })}>
+    <button
+      type="button"
+      className="btn sm device-access-trigger"
+      aria-haspopup="dialog"
+      onClick={() => openManagement(api, { hostId, focus })}
+    >
+      {icon ? <Icon name={icon} cls="xs" /> : null}
       {t("management.access")}
     </button>
   );
@@ -37,62 +45,34 @@ type Access = ReturnType<typeof useDeviceAccess>;
 export function DevicePanel(props: Props & { close?: () => void }) {
   const t = useT();
   const access = useDeviceAccess(props.hostId);
-  const locale = useLocale();
   const [target] = useState(() => access.source?.key);
   const moved = !!props.close && target !== access.source?.key;
-  const { trust, state } = access;
+  const { trust } = access;
   const sectionAllowed =
     !props.section ||
     trust?.domains.includes("inventory") ||
     (props.section === "files"
       ? trust?.domains.includes("instructions")
       : (props.section === "plugins" || props.section === "market") && trust?.domains.includes("install"));
-  const permitted =
-    trust && !moved && sectionAllowed && (!props.task || trust.domains.includes(taskDomain(props.task)));
-  const explanation =
-    state === "loading" ? "loading" : state === "unsupported" ? "legacy" : state === "ready" ? "scope" : state;
+  const domain = props.task ? taskDomain(props.task) : props.focus;
+  const permitted = !moved && sectionAllowed && (!domain || trust?.domains.includes(domain));
+  if (props.focus || !permitted || !trust || !access.client?.deviceManagement) {
+    return (
+      <AccessNotice
+        key={moved ? "moved" : access.state}
+        access={access}
+        moved={moved}
+        domain={props.section ? "inventory" : domain}
+        close={props.close}
+      />
+    );
+  }
   return (
     <div className={props.close ? "wiz-form" : "device-section"}>
-      <WizardStep stepKey={trust?.revision ?? state}>
-        <WizardHead
-          title={t("management.from", { host: access.name })}
-          sub={
-            moved
-              ? t("management.changed")
-              : permitted
-                ? access.grant?.name
-                : t(`management.${explanation}`, { host: access.name })
-          }
-        />
-        {props.close && access.grant && !props.task && !moved ? (
-          <Disclosure variant="section" summary={t("host.permissionScope")}>
-            <div className="device-stack">
-              <p>
-                {access.grant.name} ·{" "}
-                {new Intl.ListFormat(locale).format(access.grant.capabilities.map((c) => t(`host.cap.${c}`)))}
-              </p>
-              {trust ? (
-                <>
-                  <p>{new Intl.ListFormat(locale).format(trust.domains.map((d) => t(`management.${d}`)))}</p>
-                  <p className="dim">
-                    {t("management.until", { date: new Date(trust.expiresAt).toLocaleString(locale) })}
-                  </p>
-                </>
-              ) : access.grant.scope !== "full" ||
-                !access.grant.capabilities.includes("admin") ||
-                !access.grant.capabilities.includes("operate") ? (
-                <p>{t("management.limited")}</p>
-              ) : null}
-            </div>
-          </Disclosure>
-        ) : null}
-        {permitted && trust && access.client?.deviceManagement ? (
-          <TrustedPanel {...props} access={access} key={trust.revision} />
-        ) : !moved && access.refresh && (state === "offline" || state === "ready") ? (
-          <button className="btn sm" type="button" onClick={() => void access.refresh?.()}>
-            {t("management.refresh")}
-          </button>
-        ) : null}
+      <WizardStep stepKey={trust.revision}>
+        <WizardHead title={t("management.from", { host: access.name })} sub={access.grant?.name} />
+        {props.close && !props.task ? <DevicePermissions access={access} /> : null}
+        <TrustedPanel {...props} access={access} key={trust.revision} />
       </WizardStep>
       {props.close ? <WizardFooter onCancel={props.close} cancelLabel={t("common.close")} /> : null}
     </div>

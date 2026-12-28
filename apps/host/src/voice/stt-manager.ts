@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import {
   createReadStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -48,6 +49,7 @@ import {
 } from "@ramulus/core";
 import { resolveExecutablesOnPath } from "../runtime/manager.ts";
 import type { Repo } from "../storage/repo.ts";
+import { openVoiceDownload } from "./download.ts";
 import { kokoroModelForSpeech } from "./kokoro.ts";
 import { installQwen, qwenDownloadBytes, qwenInstalled, qwenWav, streamQwen } from "./qwen-tts.ts";
 import { QwenWorker } from "./qwen-worker.ts";
@@ -186,6 +188,53 @@ function extractWavDataChunk(bytes: Buffer): Buffer | null {
   return null;
 }
 
+// FFmpeg may insert metadata between the PCM format and data chunks.
+function* qwenWavSegments(path: string, workDir: string) {
+  const limit = 25 * 32_000;
+  if (statSync(path).size <= limit + 44) {
+    yield path;
+    return;
+  }
+  const wav = readFileSync(path);
+  const pcm = extractWavDataChunk(wav);
+  if (
+    !pcm ||
+    pcm.length <= limit ||
+    pcm.length % 2 ||
+    wav.toString("ascii", 12, 16) !== "fmt " ||
+    wav.readUInt16LE(20) !== 1 ||
+    wav.readUInt16LE(22) !== 1 ||
+    wav.readUInt32LE(24) !== 16_000 ||
+    wav.readUInt16LE(34) !== 16
+  ) {
+    yield path;
+    return;
+  }
+
+  // Minimize RMS over 100 ms windows in the last two seconds. Prefer the latest tie.
+  const window = 3200;
+  const segment = join(workDir, "segment.wav");
+  let start = 0;
+  while (start < pcm.length) {
+    const end = Math.min(start + limit, pcm.length);
+    let cut = end;
+    if (end < pcm.length) {
+      let lowest = Infinity;
+      for (let offset = end - window; offset >= end - 64_000; offset -= window) {
+        let energy = 0;
+        for (let i = offset; i < offset + window; i += 2) energy += pcm.readInt16LE(i) ** 2;
+        if (energy < lowest) {
+          lowest = energy;
+          cut = offset + window / 2;
+        }
+      }
+    }
+    writeFileSync(segment, wrapPcm16kMonoWav(pcm.subarray(start, cut)), { mode: 0o600 });
+    yield segment;
+    start = cut;
+  }
+}
+
 export function wrapPcm16kMonoWav(pcm: Buffer): Buffer {
   const header = Buffer.alloc(44);
   header.write("RIFF", 0, "ascii");
@@ -232,9 +281,10 @@ function isArchiveFilename(fileName: string): boolean {
   return lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") || lower.endsWith(".tar.gz") || lower.endsWith(".tgz");
 }
 
-function directoryByteSize(dir: string): { hasOnnx: boolean; bytes: number } {
+function directoryByteSize(dir: string): { hasOnnx: boolean; hasTokens: boolean; bytes: number } {
   let bytes = 0;
   let hasOnnx = false;
+  let hasTokens = false;
   const stack = [dir];
   while (stack.length > 0) {
     const cur = stack.pop();
@@ -248,19 +298,20 @@ function directoryByteSize(dir: string): { hasOnnx: boolean; bytes: number } {
     for (const name of entries) {
       const full = join(cur, name);
       try {
-        const st = statSync(full);
+        const st = lstatSync(full);
         if (st.isDirectory()) {
           stack.push(full);
         } else if (st.isFile()) {
           bytes += st.size;
-          if (name.endsWith(".onnx") || name.endsWith(".bin")) hasOnnx = true;
+          if (st.size > 0 && name.endsWith(".onnx")) hasOnnx = true;
+          if (st.size > 0 && name === "tokens.txt") hasTokens = true;
         }
       } catch {
         // ignore
       }
     }
   }
-  return { hasOnnx, bytes };
+  return { hasOnnx, hasTokens, bytes };
 }
 
 function normalizeStoredVoiceConfig(raw: unknown): VoiceConfig {
@@ -289,6 +340,8 @@ export class LocalVoiceManager {
   readonly #sherpa: SherpaRuntimeManager;
   readonly #platform: NodeJS.Platform;
   readonly #now: () => number;
+  #activeDownloads = 0;
+  readonly #waitingDownloads: (() => void)[] = [];
   readonly #downloads = new Map<string, DownloadProgressState>();
   readonly #inFlight = new Map<string, Promise<LocalSttModelStatus>>();
   readonly #ttsInFlight = new Map<string, Promise<LocalTtsModelStatus>>();
@@ -300,17 +353,18 @@ export class LocalVoiceManager {
   readonly #qwenWorker = new QwenWorker();
   #qwenInference: Promise<void> = Promise.resolve();
   #qwenRequests = 0;
-  readonly #qwenLifetime = new AbortController();
+  readonly #lifetime = new AbortController();
 
   async close(): Promise<void> {
-    this.#qwenLifetime.abort();
+    this.#lifetime.abort();
     await Promise.allSettled([
       this.#asrWorker.close(),
       this.#onlineWorker.close(),
       this.#ttsWorker.close(),
       this.#qwenWorker.close(),
       this.#qwenInference,
-      this.#ttsInFlight.get(QWEN_TTS_MODEL_ID),
+      ...this.#inFlight.values(),
+      ...this.#ttsInFlight.values(),
     ]);
   }
 
@@ -485,14 +539,17 @@ export class LocalVoiceManager {
     return join(this.#ttsModelsDir, spec.dirName);
   }
 
-  #isSttInstalledOnDisk(spec: LocalSttModelSpec): { installed: boolean; bytes: number; path: string } {
-    const target = this.#sttTargetPath(spec);
+  #isSttInstalledOnDisk(spec: LocalSttModelSpec, target = this.#sttTargetPath(spec)) {
     if (spec.dirName) {
       try {
         const st = statSync(target);
         if (st.isDirectory()) {
           const info = directoryByteSize(target);
-          if (info.bytes > 0 && info.hasOnnx && hasRecognitionFiles(spec, target)) {
+          if (
+            info.hasOnnx &&
+            (spec.modelKind !== "sense_voice" || info.hasTokens) &&
+            hasRecognitionFiles(spec, target)
+          ) {
             return { installed: true, bytes: info.bytes, path: target };
           }
         }
@@ -512,8 +569,7 @@ export class LocalVoiceManager {
     return { installed: false, bytes: 0, path: target };
   }
 
-  #isTtsInstalledOnDisk(spec: LocalTtsModelSpec): { installed: boolean; bytes: number; path: string } {
-    const target = this.#ttsTargetPath(spec);
+  #isTtsInstalledOnDisk(spec: LocalTtsModelSpec, target = this.#ttsTargetPath(spec)) {
     if (spec.kind === "qwen_mlx") {
       const installed = qwenInstalled(target);
       return { installed, bytes: installed ? qwenDownloadBytes : 0, path: target };
@@ -522,7 +578,7 @@ export class LocalVoiceManager {
       const st = statSync(target);
       if (st.isDirectory()) {
         const info = directoryByteSize(target);
-        if (info.bytes > 0 && info.hasOnnx && (spec.kind !== "kokoro" || kokoroModelFiles(target))) {
+        if (info.hasOnnx && info.hasTokens && (spec.kind !== "kokoro" || kokoroModelFiles(target))) {
           return { installed: true, bytes: info.bytes, path: target };
         }
       }
@@ -662,6 +718,21 @@ export class LocalVoiceManager {
     }
   }
 
+  // STT and TTS share one FIFO. Hand a released slot directly to the
+  // next job so a burst of selections cannot run all extractors together.
+  async #withDownloadSlot<T>(run: () => Promise<T>): Promise<T> {
+    if (this.#activeDownloads >= 2) await new Promise<void>((resolve) => this.#waitingDownloads.push(resolve));
+    else this.#activeDownloads++;
+    try {
+      this.#lifetime.signal.throwIfAborted();
+      return await run();
+    } finally {
+      const next = this.#waitingDownloads.shift();
+      if (next) next();
+      else this.#activeDownloads--;
+    }
+  }
+
   async #downloadArtifact(input: {
     progressKey: string;
     id: string;
@@ -670,9 +741,10 @@ export class LocalVoiceManager {
     dirName: string | null;
     sizeMb: number;
     url: string;
+    officialUrl: string;
+    validate?: (dir: string) => boolean;
     sha256: string | null;
     expectedBytes?: number;
-    signal?: AbortSignal;
     onProgress?: (bytes: number) => void;
   }): Promise<void> {
     mkdirSync(input.baseDir, { recursive: true, mode: 0o700 });
@@ -706,12 +778,15 @@ export class LocalVoiceManager {
     this.#downloads.set(input.progressKey, progress);
 
     try {
-      const headers: Record<string, string> = {};
-      if (existingPartBytes > 0) {
-        headers.Range = `bytes=${existingPartBytes}-`;
-      }
-      const res = await this.#fetchFn(input.url, { headers, ...(input.signal ? { signal: input.signal } : {}) });
-      if (!res.ok && res.status !== 206) {
+      const res = await openVoiceDownload(
+        this.#fetchFn,
+        input.url,
+        input.officialUrl,
+        existingPartBytes,
+        this.#lifetime.signal,
+      );
+      if (!res.ok) {
+        await res.body?.cancel();
         throw new VoiceError(
           503,
           "download_failed",
@@ -720,18 +795,6 @@ export class LocalVoiceManager {
       }
 
       const resumed = res.status === 206 && existingPartBytes > 0;
-      if (
-        input.expectedBytes &&
-        res.status === 206 &&
-        !res.headers.get("content-range")?.startsWith(`bytes ${existingPartBytes}-`)
-      ) {
-        await res.body?.cancel();
-        throw new VoiceError(
-          503,
-          "download_failed",
-          "The model server returned an unexpected byte range. Retry the download.",
-        );
-      }
       const startOffset = resumed ? existingPartBytes : 0;
       const contentLengthHeader = res.headers.get("content-length");
       const parsedLength = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : Number.NaN;
@@ -782,7 +845,10 @@ export class LocalVoiceManager {
         throw new VoiceError(400, "empty_download", `Downloaded file for '${input.id}' was empty`);
       }
 
-      if (input.expectedBytes && progress.downloadedBytes !== input.expectedBytes) {
+      if (
+        (input.expectedBytes && progress.downloadedBytes !== input.expectedBytes) ||
+        (rangeTotal && progress.downloadedBytes !== rangeTotal)
+      ) {
         throw new VoiceError(503, "download_failed", "The model download was interrupted. Retry to resume.");
       }
       if (input.sha256) {
@@ -801,12 +867,17 @@ export class LocalVoiceManager {
         }
       }
 
+      this.#lifetime.signal.throwIfAborted();
       if (input.dirName && isArchiveFilename(input.fileName)) {
         progress.progressPercent = 94;
         const stageDir = join(input.baseDir, `.extract-${input.id}-${Date.now()}`);
         try {
           await this.#extractArchiveFn(partPath, stageDir);
           const extractedRoot = resolveExtractedRoot(stageDir);
+          this.#lifetime.signal.throwIfAborted();
+          if (input.validate && !input.validate(extractedRoot)) {
+            throw new VoiceError(400, "incomplete_model", `Incomplete voice model '${input.id}'`);
+          }
           const backupDir = `${targetPath}.old-${Date.now()}`;
           const hadOld = existsSync(targetPath);
           if (hadOld) renameSync(targetPath, backupDir);
@@ -850,7 +921,7 @@ export class LocalVoiceManager {
     const existing = this.#inFlight.get(spec.id);
     if (existing) return existing;
 
-    const promise = this.#performSttDownload(spec, mirrorOverride).finally(() => {
+    const promise = this.#withDownloadSlot(() => this.#performSttDownload(spec, mirrorOverride)).finally(() => {
       this.#inFlight.delete(spec.id);
     });
     this.#inFlight.set(spec.id, promise);
@@ -889,6 +960,8 @@ export class LocalVoiceManager {
       dirName: spec.dirName,
       sizeMb: spec.sizeMb,
       url,
+      officialUrl: spec.officialUrl,
+      validate: (dir) => this.#isSttInstalledOnDisk(spec, dir).installed,
       sha256: spec.sha256,
     });
 
@@ -953,7 +1026,7 @@ export class LocalVoiceManager {
     const existing = this.#ttsInFlight.get(spec.id);
     if (existing) return existing;
 
-    const promise = this.#performTtsDownload(spec, mirrorOverride).finally(() => {
+    const promise = this.#withDownloadSlot(() => this.#performTtsDownload(spec, mirrorOverride)).finally(() => {
       this.#ttsInFlight.delete(spec.id);
     });
     this.#ttsInFlight.set(spec.id, promise);
@@ -995,6 +1068,8 @@ export class LocalVoiceManager {
         dirName: spec.dirName,
         sizeMb: spec.sizeMb,
         url,
+        officialUrl: spec.officialUrl,
+        validate: (dir) => this.#isTtsInstalledOnDisk(spec, dir).installed,
         sha256: spec.sha256,
       });
 
@@ -1041,7 +1116,7 @@ export class LocalVoiceManager {
         url,
         env: this.#getEnv(),
         exec: this.#execFileFn,
-        signal: this.#qwenLifetime.signal,
+        signal: this.#lifetime.signal,
         progress: (bytes) => {
           progress.downloadedBytes = bytes;
           progress.progressPercent = Math.min(99, Math.floor((100 * bytes) / qwenDownloadBytes));
@@ -1058,7 +1133,7 @@ export class LocalVoiceManager {
             url: source,
             sha256,
             onProgress,
-            signal: this.#qwenLifetime.signal,
+            officialUrl: spec.officialUrl + source.slice(url.length),
           }),
       });
       if (existsSync(target)) rmSync(target, { recursive: true });
@@ -1376,30 +1451,40 @@ export class LocalVoiceManager {
       const wavPath = await this.#ensureWavInput(input, workDir, true);
       const { args, config: recognizer } = this.#recognizer(activeSpec, language, config.terms);
       const worker = this.#workerOptions(sherpaBin);
-      const json = worker
-        ? await this.#recognitionWorker(activeSpec).run(
-            { ...worker, config: recognizer },
-            { wav: wavPath },
-            input.signal,
-          )
-        : null;
-      input.signal?.throwIfAborted();
-      const executable = activeSpec.modelKind === "x_asr" ? this.#sherpa.resolveOnlineAsrBinary()?.path : sherpaBin;
-      if (json === null && !executable)
-        throw new VoiceError(503, "stt_binary_unavailable", "Missing Sherpa online recognizer");
-      const { stdout, stderr } =
-        json !== null
-          ? { stdout: json, stderr: "" }
-          : await this.#execFileFn(executable ?? sherpaBin, [...args, "--debug=false", wavPath], {
-              env: this.#sherpa.buildExecEnv(executable ?? sherpaBin),
-              timeout: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
-              maxBuffer: 4 * 1024 * 1024,
-              signal: input.signal,
-            });
-      const parsed = parseSherpaAsrOutput(stdout, stderr, input.onTokenTiming);
+      let text = "";
+      let detectedLanguage: string | null = null;
+      const segments = activeSpec.modelKind === "qwen_asr" ? qwenWavSegments(wavPath, workDir) : [wavPath];
+      for (const segment of segments) {
+        input.signal?.throwIfAborted();
+        const json = worker
+          ? await this.#recognitionWorker(activeSpec).run(
+              { ...worker, config: recognizer },
+              { wav: segment },
+              input.signal,
+            )
+          : null;
+        input.signal?.throwIfAborted();
+        const executable = activeSpec.modelKind === "x_asr" ? this.#sherpa.resolveOnlineAsrBinary()?.path : sherpaBin;
+        if (json === null && !executable)
+          throw new VoiceError(503, "stt_binary_unavailable", "Missing Sherpa online recognizer");
+        const { stdout, stderr } =
+          json !== null
+            ? { stdout: json, stderr: "" }
+            : await this.#execFileFn(executable ?? sherpaBin, [...args, "--debug=false", segment], {
+                env: this.#sherpa.buildExecEnv(executable ?? sherpaBin),
+                timeout: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
+                maxBuffer: 4 * 1024 * 1024,
+                signal: input.signal,
+              });
+        const parsed = parseSherpaAsrOutput(stdout, stderr, input.onTokenTiming);
+        detectedLanguage ??= parsed.language;
+        if (!parsed.text) continue;
+        if (/[\p{Script=Latin}\d.!?]$/u.test(text) && /^[\p{Script=Latin}\d]/u.test(parsed.text)) text += " ";
+        text += parsed.text;
+      }
       return {
-        text: this.#normalizeDictation(parsed.text, config.terms),
-        language: parsed.language ?? (language === "auto" ? null : language),
+        text: this.#normalizeDictation(text, config.terms),
+        language: detectedLanguage ?? (language === "auto" ? null : language),
         durationMs: Math.max(0, this.#now() - startedAt),
         engine: "sherpa_onnx",
         modelId: activeSpec.id,
@@ -1442,7 +1527,7 @@ export class LocalVoiceManager {
         style: config.ttsQwenStyle,
         env: this.#getEnv(),
         worker: this.#qwenWorker,
-        signal: signal ? AbortSignal.any([signal, this.#qwenLifetime.signal]) : this.#qwenLifetime.signal,
+        signal: signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal,
         enqueue: (task) => {
           this.#qwenRequests++;
           const done = this.#qwenInference.then(task).finally(() => {

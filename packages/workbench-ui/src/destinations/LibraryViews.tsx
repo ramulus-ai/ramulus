@@ -1,5 +1,5 @@
 import { useDeviceAccess, useTarget } from "../device-management/access.ts";
-import { DevicePanel, openManagement } from "../device-management/DevicePanel.tsx";
+import { AccessButton, DevicePanel, openManagement } from "../device-management/DevicePanel.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import "./library.css";
 import { ProjectCopy } from "./library/ConfigurationReview.tsx";
@@ -127,7 +127,7 @@ function formatSectionCountTip(
 }
 
 export function LibraryBody() {
-  useEnsureDeferredSnapshot(true);
+  useEnsureDeferredSnapshot(true, "library", "accounts");
   const api = useShell();
   const t = useT();
   const { allCompanions } = useCompanionsDirectory();
@@ -1915,12 +1915,18 @@ const ResourcePage = memo(function ResourcePage({
               {t("library.count.builtin", { count: headerBuiltinCount })}
             </span>
           ) : null}
+          {!selectMode && management.remote && currentHost && !management.trust ? (
+            <AccessButton
+              icon={management.state === "ready" ? "lock" : "info"}
+              focus={kind === "skill" ? "defaults" : undefined}
+            />
+          ) : null}
         </div>
         {!selectMode ? (
           <div className="acts">
-            {management.remote && currentHost ? (
-              <button className="btn sm" type="button" onClick={() => openManagement(api)}>
-                {t(management.trust ? "management.manage" : "management.access")}
+            {management.remote && currentHost && management.trust ? (
+              <button className="btn sm" type="button" aria-haspopup="dialog" onClick={() => openManagement(api)}>
+                {t("management.manage")}
               </button>
             ) : null}
             {supportsAssignment && scope.workspace ? (
@@ -1978,7 +1984,7 @@ const ResourcePage = memo(function ResourcePage({
       ) : null}
       {connection !== "live" && connection !== "connecting" ? (
         <div className="notice" role="status">
-          {t("library.offline")}
+          {t(management.remote && connection === "unauthorized" ? "management.denied" : "library.offline")}
         </div>
       ) : null}
 
@@ -2702,7 +2708,7 @@ function CompanionDirectoryPage() {
 }
 
 export function LibraryPage() {
-  useEnsureDeferredSnapshot(true);
+  useEnsureDeferredSnapshot(true, "library", "accounts");
   const api = useShell();
   const t = useT();
   const host = useHostStore();

@@ -117,7 +117,7 @@ export function MobileCompanionHeader({
             followWork
             state={pose}
             motion="hero"
-            size={86}
+            size={80}
             patted={patted}
             patTier={patTier}
             squished={squished}

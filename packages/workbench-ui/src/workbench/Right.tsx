@@ -26,6 +26,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { endSession as endComputerSession } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { type T, useT } from "../i18n.tsx";
@@ -2468,9 +2469,7 @@ const AgentStructure = memo(function AgentStructure({
                         .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
                       return;
                     }
-                    void api.host.client.computer
-                      ?.closeSession(sess.id)
-                      .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
+                    if (sess.computer) void endComputerSession(api, sess.computer);
                   }}
                 >
                   <Icon name="x" cls="xs" />

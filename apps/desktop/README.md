@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Releases and app updates](../../docs/en/engineering/releases.md)
 
-Desktop ships license and copyright notices in `Resources/legal/` (`resources/legal/` on Windows and Linux). Release installers include uv, uvx and ripgrep. Use an existing Bun or Git installation, or install Bun and Windows MinGit on demand through runtime management. Initial downloads require a network connection.
+Desktop ships license and copyright notices in `Resources/legal/` (`resources/legal/` on Windows and Linux). Release installers include uv, uvx, ripgrep (rg) and jq. Use an existing Bun or Git installation, or install Bun and Windows MinGit on demand through runtime management. Initial downloads require a network connection.
 
 Native media and attachment I/O (`src/main/file-io.ts`) exposes trusted-renderer-only `saveFile`, `copyFile`, `copyImage`, and `revealPath` bridges: saving defaults to atomic deduplicated writes into OS Downloads (with an actionable Reveal toast) and supports **Save as…** via native dialogs, copying local files and attachments writes OS file pasteboard references (`text/uri-list` → macOS `NSFilenamesPboardType` / Windows `CF_HDROP`) plus composite PNG bitmaps for images, local workspace files bypass HTTP/renderer memory via verified `realpath` containment, remote direct Hosts stream strictly from allowlisted `/media-stream/` tickets, and **Reveal in file manager** works for registered local workspace files, Companion workspace files, and session-saved downloads while blocking symlink escapes and untrusted paths.
 

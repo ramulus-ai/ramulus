@@ -1036,6 +1036,16 @@
   animation: tp-enter var(--motion-surface) var(--ease-expo);
   transform-origin: bottom center;
 }
+/* A new draft is centered in its pane. Budget half the space left after
+   the composer, including clearance for the gap and the tab strip. */
+.newwrap .composer .mention-pop.trigger-pop {
+  max-height: max(144px, calc((100cqh - 100%) / 2 - var(--space-4)));
+}
+@container (height < 540px) {
+  .newwrap .trigger-pop .tp-foot {
+    display: none;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .composer .mention-pop.trigger-pop {
     animation: none;
@@ -1193,13 +1203,7 @@
   text-align: center;
 }
 .trigger-pop .mi.mention-row.tp-item {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-height: 40px;
-  padding: 6px 10px;
-  gap: 10px;
-  border-radius: var(--radius-nav);
+  gap: 8px;
   text-align: left;
   transition:
     background var(--motion-feedback) var(--ease-standard),

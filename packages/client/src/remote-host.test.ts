@@ -13,6 +13,7 @@ import {
   type RemoteHostBinding,
   type RouteKind,
   Routes,
+  type Snapshot,
 } from "@ramulus/core";
 import * as transport from "@ramulus/relay-transport";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -99,6 +100,25 @@ const ROUTES: [HostRoute, HostRoute, HostRoute] = [
   { kind: "tailscale", origin: "https://remote.tailnet.ts.net:4317" },
   { kind: "relay", origin: "wss://relay.example.invalid", hostPublicKey: "K".repeat(43), accessToken: "R".repeat(43) },
 ];
+
+function savedTree(binding: RemoteHostBinding): Snapshot {
+  return {
+    seq: 7,
+    host: {
+      id: binding.hostId,
+      dataEpoch: binding.dataEpoch,
+      kind: "local",
+      name: "Host",
+      status: "online",
+      version: "1",
+    },
+    projects: [],
+    workspaces: [],
+    agents: [],
+    executors: [],
+    library: [],
+  };
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -631,6 +651,197 @@ describe("createRemoteHostConnection Happy Eyeballs, single-RTT probe, failover 
     await expect(conn.client.prepareRoute()).rejects.toMatchObject({ code: "host_identity_changed" });
     expect(proofs).toBe(2);
     expect(conn.path()).toBeNull();
+  });
+
+  it("lets a late snapshot join a saved conversation's LAN proof after the public challenge", async () => {
+    const { binding, signProof } = await makeKeyAndBinding([{ kind: "lan", origin: "http://127.0.0.1:4317" }]);
+    const challenge = deferred<void>();
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      const url = new URL(input);
+      paths.push(url.pathname);
+      const headers = new Headers(init.headers);
+      const nonce = url.searchParams.get("nonce")!;
+      if (!headers.has("authorization")) {
+        expect(url.searchParams.has("initialRead")).toBe(false);
+        expect(headers.has("if-none-match")).toBe(false);
+        await challenge.promise;
+        return Response.json(await signProof(nonce));
+      }
+      expect(url.searchParams.get("initialRead")).toBe(Routes.snapshot);
+      expect(url.searchParams.get("archivedLimit")).toBe("15");
+      expect(headers.get("if-none-match")).toBe('"warm"');
+      const proof = await signProof(nonce, { sessionOk: true });
+      return new Response(null, {
+        status: 304,
+        headers: { [RELAY_INITIAL_PROOF]: b64u(new TextEncoder().encode(JSON.stringify(proof))), "x-ramulus-seq": "9" },
+      });
+    });
+    const conn = createRemoteHostConnection(binding, defaultRouteFetch);
+    cleanup.push(() => conn.stop());
+    const dial = conn.client.prepareRoute();
+    await vi.waitFor(() => expect(paths).toHaveLength(1));
+    const read = conn.client.snapshot(undefined, {
+      compact: true,
+      deferHeavy: true,
+      archivedLimit: 15,
+      initialEtag: '"warm"',
+      initialValue: savedTree(binding),
+    });
+    challenge.resolve();
+    await dial;
+    await expect(read).resolves.toMatchObject({ seq: 9 });
+    expect(paths).toEqual([HostAccessRoutes.proof, HostAccessRoutes.proof]);
+  });
+
+  it.each(["validator", "no snapshot"])("bounds restore coalescing on a saved HTTPS route (%s)", async (scenario) => {
+    const { binding, signProof } = await makeKeyAndBinding([ROUTES[1]]);
+    const reads: (string | null)[] = [];
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      const url = new URL(input);
+      reads.push(url.searchParams.get("initialRead"));
+      expect(url.pathname).toBe(HostAccessRoutes.proof);
+      const proof = await signProof(url.searchParams.get("nonce")!, { sessionOk: true });
+      if (scenario === "no snapshot") return Response.json(proof);
+      expect(new Headers(init.headers).get("if-none-match")).toBe('"tree"');
+      return new Response(null, {
+        status: 304,
+        headers: { [RELAY_INITIAL_PROOF]: b64u(new TextEncoder().encode(JSON.stringify(proof))) },
+      });
+    });
+    const conn = createRemoteHostConnection(binding, defaultRouteFetch);
+    cleanup.push(() => conn.stop());
+    const dial = conn.client.prepareRoute({ agentId: "saved", cacheMiss: () => false });
+    await Promise.resolve();
+    expect(reads).toEqual([]);
+    if (scenario === "validator") {
+      const tree = await conn.client.snapshot(undefined, {
+        compact: true,
+        initialEtag: '"tree"',
+        initialValue: savedTree(binding),
+      });
+      expect(tree.seq).toBe(7);
+    }
+    await dial;
+    expect(reads).toEqual([scenario === "validator" ? Routes.snapshot : null]);
+    expect(conn.path()).toBe("tailscale");
+  });
+
+  it.each(["cold", "legacy", "cache pending", "restart", "rejected", "cancel", "network"])(
+    "gates a saved LAN tail on the winning authenticated snapshot (%s)",
+    async (scenario) => {
+      const { binding, signProof } = await makeKeyAndBinding([{ kind: "lan", origin: "http://192.168.1.22:4317" }]);
+      const challenge = deferred<void>();
+      const auth = deferred<void>();
+      const requested = deferred<void>();
+      const calls: string[] = [];
+      const signals: AbortSignal[] = [];
+      const id = "saved";
+      const controller = new AbortController();
+      vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+        const url = new URL(input);
+        const headers = new Headers(init.headers);
+        const nonce = url.searchParams.get("nonce")!;
+        if (!headers.has("authorization")) {
+          calls.push("challenge");
+          expect(url.pathname).toBe(HostAccessRoutes.proof);
+          expect(url.searchParams.has("initialRead")).toBe(false);
+          await challenge.promise;
+          const response = Response.json(await signProof(nonce));
+          if (scenario !== "legacy") response.headers.set("x-ramulus-instance-id", "inst-1");
+          return response;
+        }
+        expect(headers.get("authorization")).toBe(`Ramulus-Device ${binding.token}`);
+        if (url.pathname === HostAccessRoutes.proof) {
+          calls.push("snapshot");
+          expect(url.searchParams.get("initialRead")).toBe(Routes.snapshot);
+          requested.resolve();
+          await auth.promise;
+          const proof = await signProof(nonce, { sessionOk: scenario !== "rejected" });
+          return new Response(null, {
+            status: 304,
+            headers: { [RELAY_INITIAL_PROOF]: b64u(new TextEncoder().encode(JSON.stringify(proof))) },
+          });
+        }
+        expect(url.pathname).toBe(Routes.conversation(id));
+        calls.push("tail");
+        signals.push(init.signal!);
+        const stale = scenario === "restart" && signals.length === 1;
+        return Response.json(
+          { agentId: id, turns: [], items: [], seq: stale ? 1 : 8 },
+          {
+            headers: {
+              "x-ramulus-host-id": binding.hostId,
+              "x-ramulus-data-epoch": binding.dataEpoch,
+              "x-ramulus-instance-id": stale ? "retired" : "inst-1",
+            },
+          },
+        );
+      });
+      const conn = createRemoteHostConnection(binding, defaultRouteFetch);
+      cleanup.push(() => conn.stop());
+      let published = false;
+      const tail = conn.client
+        .prepareRoute({ agentId: id, cacheMiss: () => scenario !== "cache pending" })
+        .then(() =>
+          conn.client.conversation(id, { compact: true, limit: 6, maxBytes: 65536, signal: controller.signal }),
+        )
+        .then((result) => {
+          published = true;
+          return result;
+        });
+      const snapshot = conn.client.snapshot(undefined, {
+        compact: true,
+        initialEtag: '"tree"',
+        initialValue: savedTree(binding),
+      });
+      const results = Promise.allSettled([snapshot, tail]);
+      await vi.waitFor(() => expect(calls).toEqual(["challenge"]));
+      challenge.resolve();
+      await requested.promise;
+      const parallel = scenario !== "legacy" && scenario !== "cache pending";
+      if (parallel) await vi.waitFor(() => expect(signals).toHaveLength(1));
+      expect(calls).toEqual(parallel ? ["challenge", "snapshot", "tail"] : ["challenge", "snapshot"]);
+      expect(published).toBe(false);
+      expect(conn.path()).toBeNull();
+      if (scenario === "cancel") controller.abort();
+      if (scenario === "network") conn.notifyNetworkChange();
+      auth.resolve();
+      const [tree, conversation] = await results;
+      if (scenario === "rejected" || scenario === "network") {
+        expect(tree.status).toBe("rejected");
+        expect(conversation.status).toBe("rejected");
+        expect(conn.path()).toBeNull();
+        expect(signals[0]?.aborted).toBe(true);
+        expect(published).toBe(false);
+        return;
+      }
+      if (tree.status === "rejected") throw tree.reason;
+      expect(tree.value.seq).toBe(7);
+      if (scenario === "cancel") {
+        expect(conversation.status).toBe("rejected");
+        expect(signals[0]?.aborted).toBe(true);
+      } else {
+        expect(conversation).toMatchObject({ status: "fulfilled", value: { seq: 8 } });
+      }
+      expect(signals).toHaveLength(scenario === "restart" ? 2 : 1);
+    },
+  );
+
+  it("ignores WAN estimates only for loopback and still honors explicit saving", async () => {
+    vi.stubGlobal("navigator", { connection: { effectiveType: "2g" } });
+    const loopback = { kind: "lan", origin: "http://localhost:4317" } as const;
+    const { binding } = await makeKeyAndBinding([loopback]);
+    const conn = createRemoteHostConnection(binding, defaultRouteFetch);
+    const mixed = createRemoteHostConnection({ ...binding, routes: [loopback, ROUTES[0]] }, defaultRouteFetch);
+    cleanup.push(
+      () => conn.stop(),
+      () => mixed.stop(),
+    );
+    expect(conn.linkQuality().constrained).toBe(false);
+    expect(mixed.linkQuality().constrained).toBe(true);
+    conn.setLowBandwidthMode("on");
+    expect(conn.linkQuality().reason).toBe("manual");
   });
 
   it("shares the startup identity check with reads and respects stop and revocation", async () => {

@@ -817,8 +817,11 @@ export class PersistentIpcClient extends EventEmitter<PersistentIpcEvents> {
 
   // ── Typed JSON-RPC helpers ──
 
-  hello(signal?: AbortSignal): Promise<DaemonHelloInfo> {
-    return this.call("daemon.hello", {}, signal);
+  async hello(signal?: AbortSignal): Promise<DaemonHelloInfo> {
+    const socket = this.controlSocket;
+    const hello = await this.call<DaemonHelloInfo>("daemon.hello", {}, signal);
+    if (socket && this.controlSocket === socket && this.isConnected()) this.cachedHello = hello;
+    return hello;
   }
 
   configure(settings: ComputerSettings, signal?: AbortSignal): Promise<unknown> {

@@ -262,7 +262,7 @@ const repeatableSteps = new Set([
   "Install dependencies (locked prebuilds on macOS/Windows)",
   "Install Linux native build and packaging dependencies",
   "Build Computer driver and Windows UIA helper",
-  "Stage pinned uv, uvx, and ripgrep from runtime-pins.json",
+  "Stage pinned uv, uvx, ripgrep, and jq from runtime-pins.json",
   "Prepare Desktop bundle resources",
   "Build same-origin Web and Desktop JS",
   "Build the remote Nightly PWA from the pinned revision",

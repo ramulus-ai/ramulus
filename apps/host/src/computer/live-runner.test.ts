@@ -3531,6 +3531,35 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
     });
   });
 
+  it("keeps Live guidance available without advertising or sending unavailable annotations", async () => {
+    const { coordinator, handles, ipc, open } = liveHarness();
+    const hello = ipc.helloInfo();
+    hello.capabilities.liveAnnotations = false;
+    vi.spyOn(ipc, "helloInfo").mockReturnValue(hello);
+    const { id } = await open();
+    const status = await coordinator.startLiveLoop(id, {}, HUMAN_ACTOR);
+    expect(status.running).toBe(true);
+    expect(handles[0]?.config.tools?.map(({ name }) => name)).toEqual(["computer_act", "computer_handoff_bg"]);
+    expect(handles[0]?.config.systemInstruction).toContain("On-screen annotations are unavailable");
+    await expect(
+      coordinator.upsertAnnotations(
+        id,
+        { annotations: [{ id: "guide", kind: "circle", nx: 0.1, ny: 0.3 }] },
+        HUMAN_ACTOR,
+      ),
+    ).rejects.toMatchObject({ code: "computer_unavailable" });
+    expect(ipc.overlayUpserts).toEqual([]);
+    await coordinator.stopLiveLoop(id, HUMAN_ACTOR);
+    coordinator.attachMediaBroker({ closeSession: () => {}, viewerAnnotations: () => false });
+    await coordinator.startLiveLoop(id, { viewerAnnotations: true }, HUMAN_ACTOR);
+    expect(handles[1]?.config.tools?.map(({ name }) => name)).toContain("computer_annotate");
+    expect(handles[1]?.config.systemInstruction).toContain("only in the Ramulus Live view");
+    await coordinator.stopLiveLoop(id, HUMAN_ACTOR);
+    hello.capabilities.liveAnnotations = true;
+    await coordinator.startLiveLoop(id, {}, HUMAN_ACTOR);
+    expect(handles[2]?.config.tools?.map(({ name }) => name)).toContain("computer_annotate");
+  });
+
   it("accepts realtime text once for the initiating operator and run, including concurrent delivery retries", async () => {
     const { coordinator, handles, open } = liveHarness();
     const { id } = await open();

@@ -95,7 +95,7 @@ export function createDesktopHostClient(options: DesktopLocalHostClientOptions):
       const isSignal = opts !== undefined && "aborted" in opts;
       const signal = isSignal ? opts : opts?.signal;
       const fresh = !isSignal && Boolean(opts?.fresh);
-      return requestJson<SystemDoctorReport>(fresh ? "/api/system/doctor?fresh=1" : "/api/system/doctor", {
+      return requestJson<SystemDoctorReport>(`/api/system/doctor?catalog=2${fresh ? "&fresh=1" : ""}`, {
         operator: true,
         signal,
       });

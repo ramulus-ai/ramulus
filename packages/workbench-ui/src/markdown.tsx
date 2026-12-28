@@ -153,6 +153,10 @@ type MarkdownLinks = TokensList["links"];
 const EMPTY_LINKS: MarkdownLinks = Object.create(null);
 
 const MAX_LIVE_INK_SPANS = 48;
+// Keep a short run during literal appends. Settled spans are transparent
+// to selection and are flattened together instead of editing the prefix
+// and reading native selection on every new fade.
+const INK_COMPACT_BATCH = 12;
 const INK_SETTLE_FALLBACK_MS = 320;
 // Share the very beginning of a fade across adjacent deliveries. The text
 // still updates on every reveal, including on high-refresh-rate displays.
@@ -1876,6 +1880,10 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
   const out = run.slice();
   const doc = parent.ownerDocument ?? document;
   const now = Date.now();
+  const settled = (span: HTMLSpanElement) => {
+    const start = inkStartedAt.get(span);
+    return forceSettled || start === undefined || span.dataset.settled === "1" || now - start >= INK_SETTLE_FALLBACK_MS;
+  };
   let selActive: boolean | undefined;
   let inkCount = 0;
   for (const n of out) {
@@ -1889,10 +1897,7 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
       i++;
       continue;
     }
-    const bornAt = inkStartedAt.get(node);
-    const isSettled =
-      forceSettled || bornAt === undefined || node.dataset.settled === "1" || now - bornAt >= INK_SETTLE_FALLBACK_MS;
-    if (!isSettled && inkCount <= MAX_LIVE_INK_SPANS) {
+    if (inkCount <= MAX_LIVE_INK_SPANS && !settled(node)) {
       i++;
       continue;
     }
@@ -1905,7 +1910,22 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
       i++;
       continue;
     }
-    const text = node.textContent ?? "";
+    let text = node.textContent ?? "";
+    // A single characterData mutation on the (potentially long) base
+    // Text is enough for a whole contiguous batch. Leave selected runs
+    // to the per-node budget and endpoint checks above.
+    if (!selActive) {
+      let end = i + 1;
+      while (end < out.length) {
+        const next = out[end];
+        if (!next || !isInkSpan(next) || !settled(next)) break;
+        text += next.textContent ?? "";
+        parent.removeChild(next);
+        end++;
+      }
+      inkCount -= end - i - 1;
+      out.splice(i + 1, end - i - 1);
+    }
     const prev = i > 0 ? out[i - 1] : null;
     if (prev && prev.nodeType === 3) {
       (prev as Text).appendData(text);
@@ -1987,7 +2007,7 @@ export function appendParagraphText(host: HTMLElement, previous: string, html: s
   }
   const run: Node[] = [];
   for (let node = paragraph.lastChild; node && isTextOrInk(node); node = node.previousSibling) run.push(node);
-  if (run.length) compactTextRun(paragraph, run.reverse());
+  if (run.length >= INK_COMPACT_BATCH) compactTextRun(paragraph, run.reverse());
   appendTextSlice(paragraph, paragraph.lastChild, delta, animate);
   return true;
 }

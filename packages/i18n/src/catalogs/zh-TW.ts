@@ -1,4 +1,5 @@
 import { deviceMessages } from "./device-messages.ts";
+import { installMessages } from "./install-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Traditional Chinese (zh-TW) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
@@ -9,6 +10,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const zhTW: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...installMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -4421,6 +4423,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "在對話旁開啟檔案、差異和相關內容，重複使用旁側窗格。手動分割保留原佈局。",
   "set.general.openModeTabSub": "在目前窗格中開啟分頁；僅在手動觸發時才分割版面。",
   "set.general.conversation": "對話",
+  "set.general.autoExpandToolGroups": "執行時自動展開工具群組",
+  "set.general.autoExpandToolGroupsSub": "每組結束後自動收合，手動展開或正在查看的群組除外。",
   "set.general.collapseCompletedWork": "完成後收合工作過程",
   "set.general.collapseCompletedWorkSub": "將進度更新和執行步驟彙整在最終回覆上方，點一下即可展開。",
   "set.general.closeTabsOnArchive": "封存時關閉對話分頁",
@@ -4641,8 +4645,11 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "computer.dest.title": "電腦",
   "computer.dest.subtitle": "連線至已配對的遠端電腦或本機顯示器，享受無干擾的沉浸式桌面體驗。",
   "computer.dest.pairDevice": "配對電腦",
+  "computer.dest.hostsOnline": "主機在線",
+  "computer.dest.noDisplay": "主機沒有可用的桌面工作階段。請從本機圖形桌面啟動主機，或設定虛擬桌面。",
+  "computer.dest.autostartDisabled": "已關閉自動啟動。請在主機上啟動 Computer 服務，或重新開啟自動啟動。",
   "computer.dest.devices": "裝置",
-  "computer.dest.liveSessions": "進行中桌面",
+  "computer.dest.liveSessions": "桌面工作階段",
   "computer.dest.myDevices": "我的電腦",
   "computer.dest.thisDevice": "本機電腦",
   "computer.dest.remoteDevice": "遠端",
@@ -4668,7 +4675,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "computer.dest.displayCount": "{count} 部顯示器",
   "computer.dest.displays": "顯示器",
   "computer.dest.windows": "視窗",
-  "computer.dest.noSessions": "目前沒有進行中的桌面",
+  "computer.dest.noSessions": "目前沒有桌面工作階段",
   "computer.dest.noSessionsHint": "從「裝置」選擇任一台電腦，即可開啟沉浸式工作階段。",
   "computer.dest.emptyDevicesTitle": "尚無可用的電腦",
   "computer.dest.emptyDevicesBody": "配對遠端 Mac、Windows 或 Linux Host，即可隨時隨地控制其桌面。",
@@ -4680,6 +4687,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "computer.dest.serviceNotInstalledBody": "此 Host 尚未安裝或不支援 Ramulus Computer 執行環境。",
   "computer.dest.startService": "啟動服務",
   "computer.dest.startingService": "正在啟動…",
+  "computer.dest.serviceStartingBody": "桌面服務正在啟動，連線成功後會自動更新。",
   "computer.dest.recheckService": "重新檢查",
   "computer.dest.handoffBadge": "待接手",
   "computer.scale.title": "畫面縮放",
@@ -4806,6 +4814,10 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "computer.wizard.fgOnly": "僅限前景輸入",
   "computer.wizard.currentSpace": "目前桌面空間",
   "computer.wizard.shareLive": "共享",
+  "computer.wizard.liveGuideInViewer":
+    "即時模式會向模型分享畫面，標準模式只在提問時傳送截圖。引導標記只會顯示在 Ramulus 的即時畫面中。",
+  "computer.wizard.liveGuideWithoutAnnotations":
+    "即時模式會向模型分享畫面，標準模式只在提問時傳送截圖。目前桌面不支援螢幕標註，助手會用語言引導你操作。",
   "computer.wizard.liveGuideHint":
     "即時模式會向模型分享畫面。執行任務時，Codex 或 Pi 會收到畫面變化和操作結果。助理標示，由你操作。",
   "computer.wizard.liveActHint":
@@ -5179,7 +5191,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "ob.platform.tablet": "平板檢視 · 彈性浮動面板",
   "ob.welcome.eyebrow": "本地優先的 Agent 工作台",
   "ob.welcome.title": "歡迎使用 Ramulus",
-  "ob.welcome.lead": "在沉靜流暢的工作台中，原生連接並編排你的 Agents。專案、檔案與執行狀態皆保留在你信任的 Host 上。",
+  "ob.welcome.lead": "在同一個工作台管理多個 Agent。專案和檔案都留在你的 Host 上。",
   "ob.welcome.p1Title": "原生 Agent，統一協作體驗",
   "ob.welcome.p1Desc":
     "讓 Claude Code、Codex、OpenCode、Pi 等原生 Agent 並肩運作，核准、提問、計畫與程式碼差異一目了然。",
@@ -5190,6 +5202,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "ob.welcome.start": "開始導覽體驗",
   "ob.welcome.fine": "只需 5 個快速步驟，隨時可略過或從左下角重新開啟。",
   "ob.welcome.patHint": "輕點一下夥伴打聲招呼",
+  "ob.welcome.accountHint": "登入後可免掃碼連線其他裝置。沒有帳號也能繼續。",
   "ob.atmo.title": "打造自在耐看的使用氛圍",
   "ob.atmo.lead": "語言、主題色票與淺色／深色外觀會立即套用至整個視窗，之後也能隨時在「設定 › 外觀」微調。",
   "ob.atmo.lang": "介面語言",
@@ -7262,6 +7275,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "host.pair.cameraResume": "繼續預覽",
   "host.pair.cameraScanTitle": "掃描 Host QR 碼",
   "host.pair.cameraScanHint": "將相機對準電腦上顯示的邀請 QR 碼。",
+  "host.pair.cameraSlowHint": "仍未識別？請靠近一些、減少反光，或從相簿選擇 QR 圖片。",
   "host.pair.browserLinkNotice":
     "這看起來像是瀏覽器配對連結（/pair#…），僅適用於同源 Web/H5。若要配對遠端 Host，請在該 Host 的「設定 › 裝置配對」中建立裝置邀請。",
   "host.pair.openInBrowser": "在瀏覽器中開啟連結",
@@ -7478,6 +7492,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "sys.runtime.uv.desc": "用於 Python MCP 伺服器與獨立指令碼的 Python 與 uvx 工具鏈",
   "sys.runtime.rg.name": "ripgrep (rg)",
   "sys.runtime.rg.desc": "高速工作區與程式碼全文搜尋引擎",
+  "sys.runtime.jq.name": "jq",
+  "sys.runtime.jq.desc": "篩選 JSON 資料並擷取欄位",
   "sys.runtime.git.name": "Git",
   "sys.runtime.git.desc": "版本控制、差異比對、Git Worktree 與 Skills 安裝",
   "sys.runtime.ffmpeg.name": "FFmpeg",
@@ -11758,6 +11774,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "conn.cachedFreshness": "快取檢視中 · 上次同步 {age} · 輸入與核准將自動暫存",
   "remoteStart.heroTitle": "歡迎使用 Ramulus",
   "remoteStart.heroBody": "連上你的電腦，隨時與 Agent 對話。",
+  "remoteStart.accountHint": "登入後可免掃碼連線。不登入也能直接配對電腦。",
   "remoteStart.pairComputer": "配對電腦",
   "remoteStart.runHere": "在這台電腦上執行",
   "remoteStart.npmGuide": "npm 與 PWA 指南",

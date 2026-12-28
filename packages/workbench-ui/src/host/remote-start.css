@@ -14,12 +14,20 @@
   display: flex;
   flex: none;
   flex-direction: column;
-  width: min(100%, 604px);
+  width: min(100%, 1056px);
   min-width: 0;
   margin: auto;
   padding: 32px 24px;
   container: remote-start / inline-size;
   overflow-wrap: anywhere;
+}
+
+.rs-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+  width: min(100%, 496px);
+  margin-inline: auto;
 }
 
 .rs-hero {
@@ -30,8 +38,17 @@
   gap: 8px;
 }
 
-.rs-hero .rs-mark {
-  margin-bottom: 10px;
+.rs-portrait {
+  --welcome-mascot-size: clamp(96px, 17vh, 152px);
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: var(--welcome-mascot-size);
+  margin-bottom: 6px;
+}
+
+.rs-hero .welcome-account {
+  margin-top: 14px;
 }
 
 .rs-hero > :is(h2, h3) {
@@ -86,7 +103,6 @@
 }
 
 .rs-options {
-  margin-top: 32px;
   padding: 5px;
   border-radius: var(--radius-card);
   background: var(--raised);
@@ -211,7 +227,29 @@
   align-items: center;
 }
 
-@container remote-start (width < 500px) {
+/* The available pane can be much smaller than the window after docking. */
+@container remote-start (width >= 520px) {
+  .rs-layout {
+    width: 100%;
+    grid-template-columns: minmax(264px, 1fr) minmax(0, 1.08fr);
+    gap: clamp(20px, 5cqi, 56px);
+    align-items: center;
+  }
+
+  .rs-portrait {
+    --welcome-mascot-size: clamp(120px, 22vh, 184px);
+  }
+}
+
+@container remote-stage (height >= 880px) and (width <= 900px) {
+  .rs-layout {
+    width: min(100%, 496px);
+    grid-template-columns: minmax(0, 1fr);
+    gap: 32px;
+  }
+}
+
+@container remote-start (width < 720px) {
   .rs-connect .btn {
     padding-inline: 12px;
   }
@@ -235,17 +273,12 @@
     gap: 6px;
   }
 
-  .rs-hero .rs-mark {
-    width: 60px;
-    height: 60px;
-  }
-
   .rs-hero > :is(h2, h3) {
     font-size: var(--text-heading);
   }
 
-  .rs-options {
-    margin-top: 22px;
+  .rs-layout {
+    gap: 18px;
   }
 
   .rs-links {
@@ -262,19 +295,17 @@
     padding-block: 16px;
   }
 
-  .rs-hero .rs-mark {
-    width: 52px;
-    height: 52px;
-    margin-bottom: 0;
-  }
-
   .rs-connect,
   .rs-links {
     margin-top: 8px;
   }
 
-  .rs-options {
-    margin-top: 18px;
+  .rs-layout {
+    gap: 18px;
+  }
+
+  .rs-portrait {
+    --welcome-mascot-size: 108px;
   }
 }
 
@@ -282,8 +313,14 @@
   padding: 14px 6px;
 }
 
+.mob-nohost-card .rs-option,
+.mob-nohost-card .rs-reservation.rm-disc > .rm-disc-sum {
+  min-height: 50px;
+  padding-block: 8px;
+}
+
 /* Resizing an empty desktop pane can keep the mobile detail view active.
-   Leave room for the floating connection control above the brand mark. */
+   Leave room for the floating connection control above the portrait. */
 .app[data-tier="mobile"] .rs-stage-wrap {
   padding-top: 44px;
 }
@@ -297,14 +334,32 @@
   min-height: 44px;
 }
 
-@media (max-height: 500px) {
-  .mob-nohost-card .rs-mark {
-    width: 48px;
-    height: 48px;
+@media (max-height: 600px) {
+  /* Keep the actionable pairing hint clear of the floating navigation bar. */
+  .mob-nohost-card .rs-hero:has(.welcome-account) > p {
+    display: none;
+  }
+
+  .mob-nohost-card .rs-layout {
+    align-items: start;
+  }
+
+  .mob-nohost-card .rs-portrait {
+    --welcome-mascot-size: clamp(52px, 40vh - 76px, 96px);
     margin-bottom: 0;
   }
 
-  .mob-nohost-card .rs-connect {
+  .mob-nohost-card .rs-hero {
+    gap: 4px;
+  }
+
+  .mob-nohost-card .rs-hero h2 {
+    font-size: var(--text-heading);
+  }
+
+  .mob-nohost-card .rs-connect,
+  .mob-nohost-card .welcome-account {
+    gap: 6px;
     margin-top: 4px;
   }
 }
@@ -322,7 +377,7 @@
   box-shadow: var(--elevation-raised);
 }
 
-.rs-local + .rs-options {
+.rs-options + .rs-local {
   margin-top: 12px;
 }
 

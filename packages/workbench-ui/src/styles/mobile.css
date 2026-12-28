@@ -4750,8 +4750,8 @@ button.mob-title-btn:active {
 }
 
 .pop.is-sheet.agent-picker .mi.opt.ap-row {
-  min-height: 52px;
-  padding: 9px 12px 9px 10px;
+  min-height: 48px;
+  padding: 7px 12px 7px 10px;
 }
 
 .pop.is-sheet.agent-picker .ap-foot-btn {
@@ -4765,8 +4765,8 @@ button.mob-title-btn:active {
 }
 
 .pop.is-sheet.perm-picker .mi.opt.pp-row {
-  min-height: 56px;
-  padding: 10px 12px 10px 10px;
+  min-height: 52px;
+  padding: 8px 12px 8px 10px;
 }
 
 .pop.is-sheet.perm-picker .pp-foot-btn {
@@ -4781,20 +4781,17 @@ button.mob-title-btn:active {
 }
 .pop.is-sheet.attach-pop .mi.opt {
   min-height: 48px;
-  padding: 10px;
-  gap: 12px;
+  padding: 8px 10px;
+  gap: 10px;
 }
 .pop.is-sheet.attach-pop .mi-icon-slot {
-  --mi-icon-slot-size: 36px;
+  --mi-icon-slot-size: 32px;
 }
 
 @media (max-height: 500px) {
   .pop.is-sheet.attach-pop .mi.opt {
     min-height: 44px;
     padding-block: 6px;
-  }
-  .pop.is-sheet.attach-pop .mi.opt > .mi-icon-slot {
-    --mi-icon-slot-size: 32px;
   }
 }
 
@@ -4860,8 +4857,8 @@ button.mob-title-btn:active {
 }
 
 .pop.is-sheet.target-picker .mi.opt.tpk-row {
-  min-height: 54px;
-  padding: 9px 12px 9px 10px;
+  min-height: 50px;
+  padding: 7px 12px 7px 10px;
 }
 
 .pop.is-sheet.target-picker .mi.opt.tpk-row.is-wt-child {
@@ -5298,11 +5295,6 @@ button.mob-title-btn:active {
   .app[data-tier="mobile"][data-kb-open="true"] .conv .composer {
     --composer-reserved: 130px;
   }
-}
-/* The welcome pane may be much shorter than the stage in a split. Reserve
-   space for the send row, attached tray and (when expanded) formatting bar. */
-.app[data-kb-open="true"] .new-agent-scroll {
-  container-type: size;
 }
 /* A stacked pane can still be short after dismissal. Leave room for the
    workspace picker and send row when the original divider returns. */

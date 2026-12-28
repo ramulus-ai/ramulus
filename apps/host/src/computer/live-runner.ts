@@ -168,6 +168,7 @@ export interface LiveRealtimeSessionAdapter {
 export type LiveRealtimeAdapterFactory = (kind: LiveRealtimeProviderKind) => LiveRealtimeSessionAdapter;
 
 export interface ComputerLiveRunnerBridge {
+  supportsLiveAnnotations?(session: ComputerSession, expectedViewer: boolean): boolean | "viewer";
   getLiveControls?(sessionId: string, actor: ComputerActor, signal: AbortSignal): Promise<LiveControl[] | undefined>;
   getSession(sessionId: string, actor: ComputerActor): ComputerSession;
   getSettings(): ComputerSettings;
@@ -414,7 +415,11 @@ function isSupersededView(error: unknown) {
   return reason?.status === 409 && (reason.code === "stale_frame_nack" || reason.code === "stale_epoch");
 }
 
-function buildLiveRunnerSystemInstruction(session: ComputerSession, custom?: string): string {
+function buildLiveRunnerSystemInstruction(
+  session: ComputerSession,
+  annotations: boolean | "viewer",
+  custom?: string,
+): string {
   const base = [
     `You are Ramulus Computer Live Co-Presence assisting on "${session.target.label}" (${session.targetId}).`,
     `Current sub-mode: ${session.liveSubMode ?? "guide"}.`,
@@ -427,7 +432,11 @@ function buildLiveRunnerSystemInstruction(session: ComputerSession, custom?: str
     "Use the incoming views and viewUpdate observations to track changes without polling. The view field compares image bytes. controlsChanged independently compares available control samples. A viewUpdate supplements only its forFrameSeq. Ignore older updates, keep using the actual image anchor and never treat a passive update as a user request.",
     "afterInput links a view to the input receipt and its source frame. observationPending means that the new view has not arrived. A sent input, a changed image or an unchanged view alone cannot prove success or justify repeating an action. Verify the intended effect.",
     "A duringInput frame arrived while the driver was processing the referenced input. Use it to locate the next target and prepare silently. Wait for the receipt and verify the visible result before acting on that plan.",
-    "In guide sub-mode, ONLY use computer_annotate / computer_clear_annotations and speak briefly; NEVER inject OS clicks.",
+    annotations === "viewer"
+      ? "Guide marks appear only in the Ramulus Live view. Use computer_annotate and computer_clear_annotations there. If no viewer is available, briefly describe the control and its location instead. Never inject input in guide sub-mode."
+      : annotations
+        ? "In guide sub-mode, ONLY use computer_annotate / computer_clear_annotations and speak briefly; NEVER inject OS clicks."
+        : "On-screen annotations are unavailable. In guide sub-mode, describe the next control and its location briefly, then wait for the user. Never inject input in guide sub-mode.",
     "In act sub-mode, anchor clicks to the latest frameAnchor, prefer minimal verified actions, and immediately yield on user speech or physical mouse movement.",
     "Screen changes, stale_frame_nack and stale_epoch require a fresh view of the same share. After brief Viewer input ends, re-identify the target, check what the human completed and continue unfinished work. Never replay an uncertain action. Yield to explicit takeover, approval, handoff, preemption or stop.",
     "Use computer_handoff_bg when long unattended work can continue in the background.",
@@ -2174,7 +2183,8 @@ export class ComputerLiveRunnerManager {
     signal?: AbortSignal,
   ): Promise<boolean> {
     const adapter = this.adapterFactory(provider);
-    const systemInstruction = buildLiveRunnerSystemInstruction(session, loop.req.instructions);
+    const annotations = this.bridge.supportsLiveAnnotations?.(session, loop.req.viewerAnnotations === true) ?? true;
+    const systemInstruction = buildLiveRunnerSystemInstruction(session, annotations, loop.req.instructions);
     const connectSignal = signal ? AbortSignal.any([loop.abort.signal, signal]) : loop.abort.signal;
 
     for (let i = startIndex; i < loop.slots.length; i++) {
@@ -2189,7 +2199,9 @@ export class ComputerLiveRunnerManager {
           ...(slot.apiKey ? { apiKey: slot.apiKey } : {}),
           ...(endpointUrl ? { endpointUrl } : {}),
           systemInstruction,
-          tools: [...LIVE_RUNNER_TOOLS],
+          tools: LIVE_RUNNER_TOOLS.filter(
+            ({ name }) => annotations || (name !== "computer_annotate" && name !== "computer_clear_annotations"),
+          ),
           ...(loop.req.voice ? { voice: loop.req.voice } : {}),
           inputSampleRateHz: 16_000,
           outputSampleRateHz: 24_000,

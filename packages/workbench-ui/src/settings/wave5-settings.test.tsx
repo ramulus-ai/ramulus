@@ -163,6 +163,32 @@ describe("Wave 5 Settings Pages (Voice, Usage, Data Portability & About)", () =>
     }
   });
 
+  it("downloads selected recognition and read-aloud models together without selecting installed packs", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const stt = vi.fn(fixture.downloadVoiceModel!.bind(fixture));
+    const tts = vi.fn(fixture.downloadTtsModel!.bind(fixture));
+    const app = mountWithClient({ ...fixture, downloadVoiceModel: stt, downloadTtsModel: tts });
+    try {
+      const dlg = await openSettingsPage("语音与朗读");
+      fireEvent.click(await within(dlg).findByRole("button", { name: "批量下载" }));
+      const picker = within(await screen.findByRole("dialog", { name: "批量下载" }));
+      expect(picker.queryByText(/SenseVoice/)).toBeNull();
+      act(() => {
+        picker.getByRole("checkbox", { name: /X-ASR/ }).click();
+        picker.getByRole("checkbox", { name: /Kokoro v1.0/ }).click();
+      });
+      fireEvent.click(picker.getByRole("button", { name: "下载所选（2）" }));
+      await waitFor(() => expect(stt).toHaveBeenCalledTimes(1));
+      expect(tts).toHaveBeenCalledTimes(1);
+      expect(stt.mock.calls[0]?.[0]).toBe("x-asr-160ms");
+      expect(tts.mock.calls[0]?.[0]).toBe(KOKORO_EN_TTS_MODEL_ID);
+      expect(tts.mock.calls[0]?.[3]).toEqual({ background: true });
+    } finally {
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+
   it("renders TTS engine cards & all offline STT models in VoiceSettingsPage and handles mirror, download, set-active & delete", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     if (

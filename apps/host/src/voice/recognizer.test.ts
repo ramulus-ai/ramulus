@@ -140,6 +140,9 @@ it("caps canonical ASR hotwords without leaking aliases", () => {
   const { args, config } = recognizerFor(model, "model", "auto", terms);
   const options = (config.modelConfig as unknown as { qwen3Asr: { hotwords: string } }).qwen3Asr;
   expect(options.hotwords.split(",")).toHaveLength(VOICE_ASR_HOTWORDS_MAX);
+  expect(options).toMatchObject({ maxTotalLen: 2048, maxNewTokens: 512 });
+  expect(args).toContain("--qwen3-asr-max-total-len=2048");
+  expect(args).toContain("--qwen3-asr-max-new-tokens=512");
   expect(options.hotwords).toContain("Term0");
   expect(options.hotwords).not.toContain("别名0");
   expect(args.join(" ")).not.toContain("Term0");

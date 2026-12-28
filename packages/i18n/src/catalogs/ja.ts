@@ -1,4 +1,5 @@
 import { deviceMessages } from "./device-messages.ts";
+import { installMessages } from "./install-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Japanese (ja) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
@@ -9,6 +10,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const ja: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...installMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -4581,6 +4583,9 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "会話の隣でファイルや差分を開き、そのペインを再利用します。手動の分割は維持します。",
   "set.general.openModeTabSub": "タブを現在のペインで開きます。手動で操作した場合のみ画面を分割します。",
   "set.general.conversation": "会話",
+  "set.general.autoExpandToolGroups": "実行中のツールグループを自動で展開",
+  "set.general.autoExpandToolGroupsSub":
+    "実行後にグループを閉じます。手動で開いたグループや手順を確認中のグループは開いたままになります。",
   "set.general.collapseCompletedWork": "完了後に作業過程を折りたたむ",
   "set.general.collapseCompletedWorkSub": "進捗と作業手順を最終回答の上にまとめます。クリックすると展開できます。",
   "set.general.closeTabsOnArchive": "アーカイブ時に会話タブを閉じる",
@@ -4811,8 +4816,13 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "computer.dest.title": "PC",
   "computer.dest.subtitle": "ペアリング済みのリモートマシンやローカル画面に接続し、集中できる没入環境で操作できます。",
   "computer.dest.pairDevice": "PC をペアリング",
+  "computer.dest.hostsOnline": "オンラインのホスト",
+  "computer.dest.noDisplay":
+    "デスクトップを利用できません。ローカルのデスクトップからホストを起動するか、仮想デスクトップを設定してください。",
+  "computer.dest.autostartDisabled":
+    "自動起動はオフです。ホストで Computer を起動するか、自動起動を有効にしてください。",
   "computer.dest.devices": "デバイス",
-  "computer.dest.liveSessions": "アクティブなデスクトップ",
+  "computer.dest.liveSessions": "デスクトップセッション",
   "computer.dest.myDevices": "自分の PC",
   "computer.dest.thisDevice": "この PC",
   "computer.dest.remoteDevice": "リモート",
@@ -4839,7 +4849,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "computer.dest.displayCount": "ディスプレイ {count} 台",
   "computer.dest.displays": "ディスプレイ",
   "computer.dest.windows": "ウィンドウ",
-  "computer.dest.noSessions": "アクティブなデスクトップはありません",
+  "computer.dest.noSessions": "デスクトップセッションはありません",
   "computer.dest.noSessionsHint": "「デバイス」から任意の PC を選択して、イマーシブセッションを開始できます。",
   "computer.dest.emptyDevicesTitle": "利用可能な PC がまだありません",
   "computer.dest.emptyDevicesBody":
@@ -4854,6 +4864,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
     "この Host には Ramulus Computer ランタイムがインストールされていないか、サポートされていません。",
   "computer.dest.startService": "サービスを起動",
   "computer.dest.startingService": "起動中…",
+  "computer.dest.serviceStartingBody": "デスクトップサービスを起動しています。接続すると自動的に更新されます。",
   "computer.dest.recheckService": "再確認",
   "computer.dest.handoffBadge": "操作が必要",
   "computer.scale.title": "画面のスケーリング",
@@ -4991,6 +5002,10 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "computer.wizard.fgOnly": "前面のみ",
   "computer.wizard.currentSpace": "現在の操作スペース",
   "computer.wizard.shareLive": "共有",
+  "computer.wizard.liveGuideInViewer":
+    "リアルタイムではこの画面をモデルと共有し、標準では質問ごとにスクリーンショットを送信します。ガイドの印は Ramulus のライブ画面にのみ表示されます。",
+  "computer.wizard.liveGuideWithoutAnnotations":
+    "リアルタイムではこの画面をモデルと共有し、標準では質問ごとにスクリーンショットを送信します。この環境では画面上に印を付けられないため、エージェントが言葉で操作を案内します。",
   "computer.wizard.liveGuideHint":
     "Live は画面をモデルと共有します。作業中は Codex または Pi が画面の変化と操作結果を受け取り、操作はあなたが行います。",
   "computer.wizard.liveActHint":
@@ -5384,7 +5399,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "ob.welcome.eyebrow": "ローカルファーストの Agent ワークベンチ",
   "ob.welcome.title": "Ramulus へようこそ",
   "ob.welcome.lead":
-    "ネイティブの Agent をひとつの穏やかで表現豊かなワークベンチに接続し、連携させましょう。プロジェクト、ファイル、実行状態はすべて信頼する Host 上に保たれます。",
+    "ひとつのワークベンチで複数の Agent を連携させましょう。プロジェクトとファイルは Host に残ります。",
   "ob.welcome.p1Title": "ネイティブ Agent をひとつの体験に",
   "ob.welcome.p1Desc":
     "Claude Code、Codex、OpenCode、Pi などを並べて実行し、承認や質問、プラン、差分をわかりやすく管理できます。",
@@ -5397,6 +5412,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "ob.welcome.start": "ガイドツアーを始める",
   "ob.welcome.fine": "全 5 ステップの簡単な案内です。いつでもスキップでき、左下から何度でも見直せます。",
   "ob.welcome.patHint": "パートナーをタップしてあいさつ",
+  "ob.welcome.accountHint": "サインインすると QR コードなしで端末を接続できます。アカウントがなくても続けられます。",
   "ob.atmo.title": "心地よく使える雰囲気を整える",
   "ob.atmo.lead":
     "言語、カラーパレット、ライト／ダーク外観はウィンドウ全体にすぐ反映され、あとから「設定 › 外観」でいつでも変更できます。",
@@ -7609,6 +7625,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.pair.cameraResume": "プレビューを再開",
   "host.pair.cameraScanTitle": "Host の QR コードをスキャン",
   "host.pair.cameraScanHint": "パソコンに表示された招待用 QR コードにカメラを向けてください。",
+  "host.pair.cameraSlowHint": "まだ読み取れませんか？近づけるか、反射を減らすか、QR 写真を選んでください。",
   "host.pair.browserLinkNotice":
     "これはブラウザー用ペアリングリンク（/pair#…）で、同一オリジンの Web/H5 専用です。リモート Host をペアリングするには、その Host の「設定 › デバイスペアリング」でデバイス招待を作成してください。",
   "host.pair.openInBrowser": "ブラウザーでリンクを開く",
@@ -7839,6 +7856,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "sys.runtime.uv.desc": "Python MCP サーバーや隔離スクリプト向けの Python & uvx ツールチェーン",
   "sys.runtime.rg.name": "ripgrep (rg)",
   "sys.runtime.rg.desc": "高速なワークスペース・コード全文検索エンジン",
+  "sys.runtime.jq.name": "jq",
+  "sys.runtime.jq.desc": "JSON データを絞り込み、フィールドを抽出",
   "sys.runtime.git.name": "Git",
   "sys.runtime.git.desc": "バージョン管理、差分比較、Git Worktree、Skills インストール",
   "sys.runtime.ffmpeg.name": "FFmpeg",
@@ -12367,6 +12386,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "conn.cachedFreshness": "キャッシュ表示中 · {age}に同期 · 入力は自動で待機",
   "remoteStart.heroTitle": "Ramulus へようこそ",
   "remoteStart.heroBody": "パソコンを接続して、ここから Agent とやり取りできます。",
+  "remoteStart.accountHint":
+    "サインインすると QR コードの読み取りが不要です。アカウントがなくてもパソコンをペアリングできます。",
   "remoteStart.pairComputer": "パソコンをペアリング",
   "remoteStart.runHere": "このパソコンで実行",
   "remoteStart.npmGuide": "npm と PWA のガイド",

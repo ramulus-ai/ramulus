@@ -166,6 +166,9 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     const baseCtx = { t, isVirtualKb: false, isTouch: false, executors, shortcuts: defaultShortcutPrefs() };
 
     expect(searchSettings("折叠", baseCtx).some((h) => h.target === "set.general.collapseCompletedWork")).toBe(true);
+    expect(searchSettings("工具组", baseCtx)).toContainEqual(
+      expect.objectContaining({ target: "set.general.autoExpandToolGroups", page: "general", scope: "synced" }),
+    );
     expect(searchSettings("发送键", baseCtx).some((h) => h.target === "set.general.sendKey")).toBe(true);
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target === "set.notify.section")).toBe(true);
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target?.startsWith("set.companion."))).toBe(false);
@@ -212,6 +215,19 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(prefs.sendBusy).toBe("steer");
     expect(prefs.syncEnabled).toBe(false);
     expect(prefs).not.toHaveProperty("draftSyncEnabled");
+  });
+
+  it("syncs live tool groups independently and tolerates older or invalid snapshots", () => {
+    const prefs = defaultPrefs();
+    expect(prefs.autoExpandToolGroups).toBe(false);
+    const doc = extractSyncedPrefs({ ...prefs, autoExpandToolGroups: true, collapseCompletedWork: false });
+    const local = applySyncedPrefs(prefs, doc);
+    expect(local.autoExpandToolGroups).toBe(true);
+    expect(local.collapseCompletedWork).toBe(false);
+    for (const data of [{ collapseCompletedWork: true }, { autoExpandToolGroups: "false" }]) {
+      expect(applySyncedPrefs(local, { ...doc, data }).autoExpandToolGroups).toBe(true);
+    }
+    expect(applySyncedPrefs(local, { ...doc, data: { autoExpandToolGroups: false } }).autoExpandToolGroups).toBe(false);
   });
 
   it("defaults to folding completed work and preserves a disabled choice across older snapshots", () => {
@@ -855,6 +871,25 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(screen.getByRole("dialog", { name: "快捷键速查" })).toBe(sheet);
       fireEvent.keyDown(window, { key: "Escape" });
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "快捷键速查" })).toBeNull());
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("offers independent switches for live groups and the final summary", async () => {
+    const app = mountWorkbench();
+    try {
+      const page = within(await openGeneralSettings());
+      const live = await page.findByRole("switch", { name: "执行时自动展开工具组" });
+      const final = page.getByRole("switch", { name: "完成后收起工作过程" });
+      const states = () => [live, final].map((el) => el.getAttribute("aria-checked"));
+      expect(states()).toEqual(["false", "true"]);
+      fireEvent.click(live);
+      expect(states()).toEqual(["true", "true"]);
+      fireEvent.click(final);
+      expect(states()).toEqual(["true", "false"]);
+      fireEvent.click(live);
+      expect(states()).toEqual(["false", "false"]);
     } finally {
       app.dispose();
     }

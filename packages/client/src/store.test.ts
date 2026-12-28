@@ -1767,8 +1767,8 @@ describe("store", () => {
     store.start();
     await waitForState(store, (s) => s.connection === "live");
     await store.loadConversation("a1");
-    expect(queries[0]?.get("limit")).toBe("10");
-    expect(queries[0]?.get("maxBytes")).toBe(String(512 * 1024));
+    expect(queries[0]?.get("limit")).toBe("6");
+    expect(queries[0]?.get("maxBytes")).toBe(String(64 * 1024));
   });
 
   it("reports a failed adjacent page and consumes a prefetched page only when requested", async () => {
@@ -3542,10 +3542,10 @@ describe("store", () => {
     store.start();
     await waitForState(store, (s) => s.connection === "live");
 
-    // 1. Initial load over Tailscale uses LAN budgets (15 turns, 1 MiB) and compact=1.
+    // 1. An uncached tail over Tailscale uses the smaller LAN window and compact=1.
     await store.loadConversation("a1");
-    expect(convQueries[0]?.get("limit")).toBe("15");
-    expect(convQueries[0]?.get("maxBytes")).toBe(String(1024 * 1024));
+    expect(convQueries[0]?.get("limit")).toBe("10");
+    expect(convQueries[0]?.get("maxBytes")).toBe(String(128 * 1024));
     expect(convQueries[0]?.get("compact")).toBe("1");
 
     // 2. Concurrent loadConversationItem calls deduplicate to 1 HTTP request and hydrate in place.
@@ -3601,6 +3601,105 @@ describe("store", () => {
     { id: "m-2", label: "M2", efforts: ["medium"], defaultEffort: "medium", isDefault: false },
     { id: "m-3", label: "M3", efforts: [], defaultEffort: null, isDefault: false },
   ];
+
+  it("shares setup reads and accepts only a matching revision without replacing account or model state", async () => {
+    const info = {
+      ...compactExec,
+      deferredSetup: "new",
+      auth: {
+        state: "authenticated" as const,
+        topology: "single-account" as const,
+        accounts: [],
+        activeAccountId: "current",
+        canSwitchAccount: false,
+        canLogout: true,
+        supportsIsolatedProfiles: false,
+        methods: [],
+        manualCommand: null,
+        lastCheckedAt: 100,
+      },
+    };
+    const method = {
+      id: "login",
+      channel: "protocol_oauth",
+      label: "Sign in",
+      description: null,
+      provider: null,
+      remoteCompatible: false,
+      fields: [],
+    };
+    const calls: string[] = [];
+    const client = createHostClient({
+      baseUrl: "https://host.test",
+      fetch: async (input) => {
+        calls.push(new URL(String(input)).search);
+        return Response.json([{ id: info.id, revision: calls.length === 1 ? "old" : "new", methods: [method] }]);
+      },
+    });
+    const store = createHostStore(client, { cachedTree: { ...snapshot, executors: [info] } });
+    await Promise.all([store.ensureExecutorSetup?.("local"), store.ensureExecutorSetup?.("local")]);
+    expect(store.getState().executors[0]).toMatchObject({ deferredSetup: "new", auth: { methods: [] } });
+    await store.ensureExecutorSetup?.("local");
+    await store.ensureExecutorSetup?.("local");
+    expect(calls).toEqual(["?groups=setup", "?groups=setup"]);
+    expect(store.getState().executors[0]?.deferredSetup).toBeUndefined();
+    expect(store.getState().executors[0]).toMatchObject({
+      readiness: info.readiness,
+      auth: { ...info.auth, methods: [method] },
+    });
+    store.dispose?.();
+  });
+
+  it.each(["v1", "v2"])(
+    "reuses setup through a compact refresh only for an unchanged revision (%s)",
+    async (revision) => {
+      const sse = eventStream();
+      let reads = 0;
+      const client = createHostClient({
+        baseUrl: "https://host.test",
+        fetch: async (input) => {
+          const url = new URL(String(input));
+          if (url.pathname === "/api/events") return sse.response();
+          if (url.pathname === "/api/snapshot")
+            return Response.json({
+              ...snapshot,
+              deferredSlices: true,
+              executors: [{ ...compactExec, deferredSetup: revision }],
+            });
+          if (url.searchParams.get("groups") !== "setup") throw Error("unexpected read");
+          reads++;
+          return Response.json([{ id: "codex", revision: reads === 1 ? "v1" : revision, methods: [] }]);
+        },
+      });
+      const store = createHostStore(client, {
+        cachedTree: { ...snapshot, executors: [{ ...compactExec, deferredSetup: "v1" }] },
+      });
+      stores.add(store);
+      await store.ensureExecutorSetup?.("local");
+      store.start();
+      await waitForState(store, (state) => state.connection === "live");
+      expect(store.getState().executors[0]?.deferredSetup).toEqual(revision === "v1" ? undefined : revision);
+      await store.ensureExecutorSetup?.("local");
+      expect(reads).toBe(revision === "v1" ? 1 : 2);
+    },
+  );
+
+  it("drops pending setup details when their grant is revoked", async () => {
+    const response = deferred<Response>();
+    const client = createHostClient({ baseUrl: "https://host.test", fetch: () => response.promise });
+    const store = createHostStore(client, {
+      cachedTree: {
+        ...snapshot,
+        executors: [{ ...compactExec, deferredSetup: "v1" }],
+      },
+    });
+    const read = store.ensureExecutorSetup?.("local");
+    store.invalidate?.("revoked");
+    response.resolve(Response.json([{ id: "codex", revision: "v1", methods: [] }]));
+    await read;
+    expect(store.getState().executors).toEqual([]);
+    store.dispose?.();
+  });
 
   it("reopens a catalog without a request only for the same grant and model revision", async () => {
     const cache = createClientCacheStorage({ disableIdb: true });
@@ -3798,7 +3897,7 @@ describe("store", () => {
           const headers = new Headers(init?.headers);
           if (url.pathname === "/api/snapshot") {
             expect(url.searchParams.get("compact")).toBe("1");
-            expect(url.searchParams.get("archivedLimit")).toBe("30");
+            expect(url.searchParams.get("archivedLimit")).toBe("15");
             if (headers.get("if-none-match") === 'W/"struct-etag-1"') {
               snapshot304s++;
               return new Response(null, {

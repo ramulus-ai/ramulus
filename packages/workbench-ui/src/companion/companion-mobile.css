@@ -1,8 +1,8 @@
 /* A single phone conversation has one floating identity. The two side controls
    stay at the safe edges as the name capsule grows to fit live activity. */
 .app[data-companion-talk] {
-  --talk-face: 86px;
-  --talk-overlap: 20px;
+  --talk-face: 80px;
+  --talk-overlap: 16px;
   --talk-top: calc(var(--mob-top-pad-t) + var(--talk-face) - var(--talk-overlap) + 44px);
   --talk-glass: var(--mob-glass-bg-strong, var(--glass-pop));
 }
@@ -93,7 +93,6 @@
 }
 .companion-mobile-portrait {
   position: relative;
-  z-index: 1;
   width: var(--talk-face);
   height: var(--talk-face);
   background: transparent;
@@ -109,12 +108,14 @@
   display: none;
 }
 .companion-mobile-identity {
+  /* Keep the overlapping edge of the name tappable above the portrait. */
   isolation: isolate;
   position: relative;
+  gap: 4px;
   max-width: min(100%, 11em);
   height: 44px;
   margin-top: calc(-1 * var(--talk-overlap));
-  padding: 1px 14px 0;
+  padding-inline: 12px;
   font-size: var(--text-title);
   line-height: var(--leading-control);
   font-weight: var(--weight-medium);
@@ -124,7 +125,7 @@
   content: "";
   box-shadow: var(--elevation-raised);
   position: absolute;
-  inset: 3px 0;
+  inset: 6px 0;
   z-index: -1;
 }
 .companion-mobile-identity:active {
@@ -268,9 +269,6 @@
     font-size: var(--text-nav);
     min-width: 0;
   }
-  .companion-mobile-person .companion-mobile-identity::before {
-    inset-block: 5px;
-  }
 }
 
 .app[data-companion-talk] .dock.companion-composer-dock {
@@ -313,11 +311,16 @@
     [data-has-materials]
   ) {
   --composer-rest-control: 44px;
-  min-height: 52px;
+  --composer-rest-pad: 1px;
   margin-inline: 0;
-  padding: 3px 5px;
+  padding: var(--composer-rest-pad) 4px;
   & > .composer-surface {
     border-radius: var(--radius-pill);
+  }
+  /* The 44px buttons already fill the resting row's touch area. */
+  & .cbar [data-composer-add]::before,
+  & .cbar :is(.voice-btn, .send, .stopb)::after {
+    inset: 0;
   }
   & .cbar :is([data-composer-add], .voice-btn) .i {
     width: 23px;

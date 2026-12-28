@@ -24,7 +24,7 @@ function PlansTop() {
 }
 
 function usePlansTabInfo(key: string): TabInfo {
-  useEnsureDeferredSnapshot(true);
+  useEnsureDeferredSnapshot(true, "activity");
   const t = useT();
   const type = keyType(key);
   const arg = keyArg(key);

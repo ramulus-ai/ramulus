@@ -30,6 +30,7 @@ import {
 } from "@ramulus/core";
 import { useEffect, useRef } from "react";
 import { exportPreferencesBundle, parsePreferencesBundle, type UiStore } from "../state/ui-store.ts";
+import { isSaveDataEnabled } from "../workbench/rich/image-policy.ts";
 import { ensureFreshCloudSession, getRecentCloudDirectoryHosts, setCloudSyncSnapshot } from "./use-cloud-account.ts";
 
 /** Namespaces backed by real producers and restore/apply flows in the Workbench UI (omits unimplemented dead toggles). */
@@ -350,6 +351,9 @@ async function runCloudCycle(
       }
 
       if (enabledSet.has("library")) {
+        const before = hostStore.getState();
+        if (before.connection === "live" && before.deferredSlicesHydrated === false && !isSaveDataEnabled())
+          await hostStore.ensureDeferredSnapshot?.(options.signal).catch(() => {});
         const hostState = hostStore.getState();
         if (hostState.connection === "live" && hostState.deferredSlicesHydrated === true) {
           const currentHostId = hostState.host?.id ?? null;

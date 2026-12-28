@@ -24,7 +24,7 @@ Nightly Host 随包提供的同源 Web 和 `nightly.ramulus.app` 单独构建的
 
 支持两种自动启动模式：
 - **同源 Host 模式**：由 Host 直接托管（`/` 或 `/pair#<code>`）时，通过同源 HTTP/SSE 连接该 Host。
-- **零安装远程 Relay 模式**：由 `@ramulus/relay` 托管（`<meta name="ramulus-web-mode" content="remote">`）、使用 `VITE_RAMULUS_WEB_MODE=remote` 构建或经通用邀请链接（`/invite#<payload>`）打开时，在浏览器内挂载 `createHostDirectoryStore` + `defaultRouteFetch`（`@ramulus/relay-transport`），无需安装 Tailscale 或原生手机 App 即可经由局域网、Tailscale 或 Relay 端到端加密通信。尚未配对时，入口页提供 PWA 安装、账号登录、电脑上的 npm 启动命令、设备配对、桌面下载与演示。演示按需加载样例数据，仅保存在内存。
+- **零安装远程 Relay 模式**：由 `@ramulus/relay` 托管（`<meta name="ramulus-web-mode" content="remote">`）、使用 `VITE_RAMULUS_WEB_MODE=remote` 构建或经通用邀请链接（`/invite#<payload>`）打开时，在浏览器内挂载 `createHostDirectoryStore` + `defaultRouteFetch`（`@ramulus/relay-transport`），无需安装 Tailscale 或原生手机 App 即可经由局域网、Tailscale 或 Relay 端到端加密通信。尚未配对时，网页版和已安装的 PWA 会在首屏展示伙伴和可选的 GitHub、Google、邮箱登录方式。不登录也能配对电脑或体验示例项目。页面还提供桌面端下载，在电脑上显示 npm 启动命令，在支持安装的浏览器中显示 PWA 安装入口。演示按需加载样例数据，仅保存在内存。
 
 在 ramulus.app 中打开“设置 → 我的 Host”，选择已配对的电脑，进入“维护 Host”。目标 Host 检查自己的发布渠道。刷新网页应用和切换 Host 版本相互独立。旧版本需要先在目标电脑升级一次。[开启权限和恢复操作](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)
 
@@ -42,7 +42,7 @@ Nightly Host 随包提供的同源 Web 和 `nightly.ramulus.app` 单独构建的
 
 运行 `pnpm start:web` 可在 Host 上验证生产构建产物与浏览器配对流程。如需构建合成 UI 夹具页，运行 `pnpm --filter @ramulus/web build:fixtures` 生成 `dist-fixtures/`，再将 `RAMULUS_WEB_DIST` 显式设为该目录的绝对路径即可托管访问。
 
-生产版 HTML 预加载核心模块和当前语言包。常规同源访问会提前发起一次快照请求，在支持超时的环境中限时 30 秒。存储的校验器必须同时匹配查询路径和当前配对范围。远程页面、分享、配对、邀请及带片段的链接跳过这次读取。
+生产版 HTML 预加载核心模块和当前语言包。常规同源访问会提前发起一次快照请求，在支持超时的环境中限时 30 秒。HTML 和 SDK 统一使用精简请求，localhost 也一样。首份快照最多包含 15 个归档 Agent，其余次要数据在空闲或首次使用时补齐。打开设置时再加载登录表单，即使在 localhost 上，资料库正文也留到相关视图或同步需要时再取。若存储的校验器同时匹配查询路径和当前配对范围，HTML 会在模块加载期间提前打开现有的树和会话数据库，记录由 SDK 校验范围后使用。远程页面、分享、配对、邀请及带片段的链接跳过这次读取。
 
 Service Worker 校验 HTML 中精确的构建标记。提示更新就绪前，它会缓存入口、远程和移动外壳、配对与欢迎页、键盘支持、已有会话以及 Nightly 专用的首次设置页。安装时会一并缓存静态依赖和样式，更新上一版已缓存的语言包，每批处理 6 项，复用哈希相同的资源。安装失败会丢弃未完成的缓存。根页面导航先返回缓存，再在后台检查更新；当文档标记变化时通过 `waitUntil` 保持 Worker 存活直至 `registration.update()` 完成。关闭省流模式时，激活后可预热当前语言包、编辑器、新建 Agent 模块及其静态依赖。其他懒加载分包在首次使用时缓存。API、配对和邀请请求绕过 Worker。
 

@@ -103,6 +103,35 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(ref.current!.getTokens()).toEqual([{ kind: "file", ref: "src/a.ts", label: "alias" }]);
   });
 
+  it("reports each caret edit once and keeps paths, mixed symbols and repeated trigger rules intact", () => {
+    const ref = createRef<ComposerEditorHandle>();
+    const onTriggerChange = vi.fn();
+    render(
+      <ComposerEditor
+        ref={ref}
+        value=""
+        placeholder="Type..."
+        ariaLabel="Editor"
+        onChange={() => {}}
+        onTriggerChange={onTriggerChange}
+      />,
+    );
+    for (const [text, expected] of [
+      ["看看 @src/a", { kind: "@", query: "src/a", atStart: false }],
+      ["@b", null],
+      [" /review", { kind: "/", query: "review" }],
+      ["/next", null],
+      [" #diff", { kind: "#", query: "diff" }],
+      [" ##", null],
+      ["\n~~~\n@hidden", null],
+    ] as const) {
+      onTriggerChange.mockClear();
+      ref.current!.insertText(text);
+      expect(onTriggerChange).toHaveBeenCalledTimes(1);
+      expect(onTriggerChange).toHaveBeenCalledWith(expected ? expect.objectContaining(expected) : null);
+    }
+  });
+
   it("inserts atomic InlineToken chips, serializes losslessly, and deletes atomically on Backspace", () => {
     const ref = createRef<ComposerEditorHandle>();
     const onChange = vi.fn();
@@ -191,6 +220,75 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(exact).toBeGreaterThan(loose);
     expect(loose).toBeGreaterThan(0);
     expect(miss).toBe(-1);
+  });
+
+  it("folds tablet web replies when the pane is short and keeps the same editor while it grows", async () => {
+    const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("iPad");
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const input = await screen.findByRole("textbox", { name: "消息输入" });
+      const composer = input.closest<HTMLElement>(".composer")!;
+      const pane = composer.closest<HTMLElement>(".pane-body")!;
+      const app = composer.closest<HTMLElement>(".app")!;
+      Object.defineProperty(composer, "clientWidth", { configurable: true, value: 670 });
+      Object.defineProperty(pane, "clientHeight", { configurable: true, value: 523 });
+      app.dataset.tier = "medium-dock";
+      await waitFor(() => expect(composer.dataset.compact).toBe("auto"));
+      act(() => input.focus());
+      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "保留草稿" }));
+      expect(composer.dataset.expanded).toBe("true");
+
+      Object.defineProperty(pane, "clientHeight", { configurable: true, value: 980 });
+      app.dataset.tier = "medium-sheet";
+      await waitFor(() => expect(composer.dataset.compact).toBe("off"));
+      expect(document.activeElement).toBe(input);
+      expect(input.textContent).toBe("保留草稿");
+    } finally {
+      cleanup();
+      store.stop();
+      client.dispose();
+      ua.mockRestore();
+    }
+  });
+
+  it("keeps the expanded counter and preview in sync with the current draft while typing", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      const input = await screen.findByRole("textbox", { name: "消息输入" });
+      const composer = input.closest<HTMLElement>(".composer")!;
+      const write = (detail: string) => fireEvent(input, new CustomEvent("ramulus:set-value", { detail }));
+      write("one\ntwo\nthree\nfour");
+      fireEvent.click(within(composer).getByRole("button", { name: "展开编辑区" }));
+      const preview = within(composer).getByRole("button", { name: "预览" }) as HTMLButtonElement;
+      const meta = composer.querySelector(".composer-mode-meta")!;
+      const previous = meta.textContent;
+      const pickers = composer.querySelectorAll('input[type="file"]');
+      expect(pickers).toHaveLength(3);
+      const changes = new MutationObserver(vi.fn());
+      for (const picker of pickers) changes.observe(picker, { attributeFilter: ["name", "type"] });
+      write("  ");
+      expect(preview.disabled).toBe(true);
+      write("**latest**\nsecond");
+      expect(preview.disabled).toBe(false);
+      expect(meta.textContent).not.toBe(previous);
+      fireEvent.click(preview);
+      expect(composer.querySelector(".composer-preview-pane strong")?.textContent).toBe("latest");
+      fireEvent.click(within(composer).getByRole("button", { name: "编辑" }));
+      expect(input.textContent).toContain("**latest**");
+      expect(changes.takeRecords()).toHaveLength(0);
+      changes.disconnect();
+      const retained = composer.querySelectorAll('input[type="file"]');
+      for (const [index, picker] of pickers.entries()) expect(retained[index]).toBe(picker);
+    } finally {
+      cleanup();
+      store.stop();
+      client.dispose();
+    }
   });
 
   it("opens a compact draft without leaving the message being read", async () => {
@@ -326,13 +424,21 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       expect(document.querySelector(".composer .stopb")).not.toBeNull();
     });
 
+    // Plain edits do not change the toolbar. Queue must still read the newest
+    // draft, including changes made after the send button became available.
+    const attributes = new MutationObserver(() => {});
+    attributes.observe(input, { attributes: true, attributeFilter: ["data-empty"] });
+    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "追加检查一下图片灯箱和置顶状态" }));
+    expect(attributes.takeRecords()).toHaveLength(0);
+    attributes.disconnect();
+
     // Submitting 3 follow-ups via the Queue button renders all 3 rows directly in the cap (no header or collapse bar)
     fireEvent.click(document.querySelector(".composer .send-alt[data-how='queue']")!);
     await waitFor(() => {
       const dock = document.querySelector(".queue-dock");
       expect(dock).not.toBeNull();
       expect(dock?.querySelector(".queue-head")).toBeNull();
-      expect(dock?.textContent).toContain("追加检查一下图片灯箱");
+      expect(dock?.textContent).toContain("追加检查一下图片灯箱和置顶状态");
     });
 
     fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "第二条待发送指令" }));
@@ -373,6 +479,35 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(critPct).toBeGreaterThanOrEqual(90);
     expect(typeof ContextRing).toBe("object");
     expect(I18nProvider).toBeDefined();
+  });
+
+  it("inserts multiline text once and keeps the next keystroke after the last blank line", () => {
+    const ref = createRef<ComposerEditorHandle>();
+    const onChange = vi.fn();
+    const { container } = render(
+      <ComposerEditor ref={ref} value="" placeholder="Type..." ariaLabel="Editor" onChange={onChange} />,
+    );
+    const input = container.querySelector(".composer-editor")!;
+    act(() => ref.current!.insertText("prefix"));
+    onChange.mockClear();
+    const insert = (isComposing: boolean) =>
+      new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        isComposing,
+        data: "\r\n**body**\n\n",
+      });
+    expect(fireEvent(input, insert(true))).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(fireEvent(input, insert(false))).toBe(false);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenLastCalledWith("prefix\n**body**\n\n", []);
+    act(() => ref.current!.insertText("尾行"));
+    expect(onChange).toHaveBeenLastCalledWith("prefix\n**body**\n\n尾行", []);
+    expect(container.querySelector(".cm-bold")?.textContent).toBe("body");
+    act(() => ref.current!.insertText("X\nY", { from: 3, to: 5 }));
+    expect(onChange).toHaveBeenLastCalledWith("prX\nYix\n**body**\n\n尾行", []);
   });
 
   it("insertText preserves TypeScript generics, JSX tags, and newlines verbatim without HTML parsing", () => {

@@ -11,7 +11,7 @@ export async function runNative(
   instance: string,
   action: NativeOperation | ApkInstall,
   signal: AbortSignal,
-  progress?: (component: NonNullable<NativeResult["component"]>) => void,
+  progress?: (result: NativeResult) => void,
 ): Promise<NativeResult> {
   const key = { instance, commandId: newCommandId() };
   let result: NativeResult | undefined;
@@ -37,8 +37,7 @@ export async function waitNative(
   kind: NativeOperation["kind"] | "apk" | "upload",
   signal: AbortSignal,
   initial?: NativeResult,
-  progress?: (component: NonNullable<NativeResult["component"]>) => void,
-  transfer?: (phase: NonNullable<NativeResult["transfer"]>) => void,
+  progress?: (result: NativeResult) => void,
 ): Promise<NativeResult> {
   let result = initial;
   const deadline =
@@ -46,9 +45,10 @@ export async function waitNative(
   let polls = 0;
   let failures = 0;
   while (!signal.aborted && Date.now() < deadline) {
+    if (result && (result.instance !== key.instance || result.commandId !== key.commandId))
+      return { ...key, state: "unknown" };
+    if (result) progress?.(result);
     if (result && result.state !== "running") return result;
-    if (result?.component) progress?.(result.component);
-    if (result?.transfer) transfer?.(result.transfer);
     const delay =
       kind === "install" || kind === "avdImage"
         ? Math.min(3000, 1000 + polls++ * 250)

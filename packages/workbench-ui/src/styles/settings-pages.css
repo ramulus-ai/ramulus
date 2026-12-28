@@ -1935,6 +1935,44 @@
 }
 
 /* ── Settings › System & Environment Doctor ──────── */
+.batch-group > .wiz-sec-t {
+  margin-block: var(--space-3) var(--space-2);
+}
+.batch-group .wiz-opt-t .ell {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.batch-group .wiz-opts.grid .wiz-opt:only-child {
+  grid-column: 1 / -1;
+}
+.batch-group .wiz-opt-lead {
+  display: flex;
+  align-items: center;
+}
+.native-tool-icon {
+  flex: none;
+  color: var(--brand-accent);
+}
+.native-tool-icon:is([data-tool="gh"], [data-tool="delta"]) {
+  color: var(--text);
+}
+.native-tool-icon:is([data-tool="android"], [data-tool="adb"], [data-tool="emulator"]) {
+  color: var(--status-accepted);
+}
+.sys-rt-tile .native-tool-icon {
+  width: 18px;
+  height: 18px;
+  color: inherit;
+}
+.native-cli-page .native-cli-row .rt-head {
+  align-items: flex-start;
+}
+.native-cli-row .rt-head > svg {
+  margin-top: var(--space-1);
+}
+:root:is([data-pointer="coarse"], [data-tier="mobile"]) .batch-install {
+  min-height: 44px;
+}
 .native-cli-page .native-cli-install {
   display: inline-grid;
   min-width: 0;
@@ -2052,8 +2090,15 @@
     justify-content: space-between;
     gap: var(--space-1) var(--space-2);
   }
+  .native-cli-page .native-cli-row .rt-head {
+    display: contents;
+  }
   .native-cli-row .rt {
     display: contents;
+  }
+  .native-cli-row .rt-head .rt > b {
+    flex: 1 1 calc(100% - 40px);
+    align-self: center;
   }
   .native-cli-row .rt > :is(b, .set-sub) {
     flex-basis: 100%;

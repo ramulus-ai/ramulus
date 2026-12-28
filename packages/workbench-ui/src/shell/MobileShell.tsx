@@ -2855,9 +2855,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const showWelcomeBanner = !onboarded && !welcomeDismissed && !isNoHostEmpty && !isDemoActive;
   const showFab = !isNoHostEmpty && (workspaces.length > 0 || !conn.isDegraded);
 
-  // Mobile has no hover lead time. Warm the first four likely conversations after the Hub settles so
-  // the next tap can reuse a tail while the user is still scanning the list. The store bounds the
-  // speculative queue and the Client marks these reads P3, allowing an actual tap to win the slot.
+  // Scanning the Hub warms only saved tails. Pointer-down starts the Host read for the chosen card.
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
   useSidebarScroll(hubScrollRef, activeWsId ?? "*", `${view}:${status}`, "", !peeking);
   const mobileWarmupRef = useRef<{ key: string; ids: readonly string[] } | null>(null);
@@ -2866,7 +2864,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
       if (peeking || conn.phase !== "live" || document.visibilityState === "hidden") return;
       const agent = allAgentsById.get(agentId);
       if (!agent || agent.archived) return;
-      void api.host.loadConversation(agentId, { silent: true, prefetch: true, intent: "hover" });
+      void api.host.loadConversation(agentId, { silent: true, prefetch: true, intent: "viewport" });
     },
     [allAgentsById, api.host, conn.phase, peeking],
   );
@@ -2926,10 +2924,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     };
   }, [activeWsId, allAgentsById, conn.phase, disclosures, peeking, prefetchMobileConversation, visible]);
 
-  // Keep a rolling warm window while the user scrolls through a long Hub. A generous
-  // root margin gives the remote read time to finish before a card reaches the thumb
-  // zone, while the store's bounded P3 queue prevents this from becoming a list-wide
-  // fan-out.
+  // Keep a rolling window of local tails while scrolling through a long Hub.
   useEffect(() => {
     if (
       peeking ||

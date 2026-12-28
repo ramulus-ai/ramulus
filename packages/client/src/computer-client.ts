@@ -76,6 +76,8 @@ import { viewerSocketBase, viewerSocketUrl } from "./viewer-websocket.ts";
 export const ComputerStatus = z.object({
   ready: z.boolean(),
   status: z.enum(["ready", "permissions-required", "not-installed", "unavailable", "unsupported"]),
+  starting: z.boolean().optional(),
+  startupBlocker: z.enum(["disabled", "no-display"]).optional(),
   version: z.string().nullable(),
   message: z.string().nullable(),
   connected: z.boolean(),
@@ -576,7 +578,7 @@ const DEFAULT_RELAY_READ_TIMEOUT_MS = 35_000;
 const WEBRTC_DISCONNECT_GRACE_MS = 4_000;
 
 function isTerminalStreamCloseCode(code: number): boolean {
-  return code === 1001 || code === 4001 || code === 4003 || code === 4404;
+  return code === 1001 || code === 4001 || code === 4003 || code === 4403 || code === 4404;
 }
 
 function isTerminalStreamError(error: unknown): boolean {
@@ -1092,6 +1094,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
       let activeTransport: ComputerActiveTransport | null = null;
       let activeRelayLite = false;
+      let relayViewer: { id: string; signal: AbortSignal; pending: Promise<void> } | null = null;
       let activeTeardown: (() => void) | null = null;
       let activeSendControl: ((env: ComputerControlEnvelope) => Promise<void>) | null = null;
       let activeSendPose: ((pose: CursorPoseBinary) => void) | null = null;
@@ -1396,13 +1399,13 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         callbacks.onRttChange?.(streamRttMs);
       }
 
-      let missedProbes = 0;
+      let probeChannelActive = false;
 
       function receiveProbe(id: number): void {
         if (pendingProbe?.id !== id) return;
         const elapsed = performance.now() - pendingProbe.startedAt;
         pendingProbe = null;
-        missedProbes = 0;
+        probeChannelActive = true;
         completedProbe = id;
         if (elapsed < STREAM_PROBE_INTERVAL_MS) setStreamRtt(Math.round(elapsed));
         else setStreamRtt(null);
@@ -1411,18 +1414,23 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
       function startRttProbes(
         send: (env: Extract<ComputerControlEnvelope, { type: "stream.ping" }>, signal: AbortSignal) => Promise<void>,
       ): void {
-        missedProbes = 0;
+        let silentIntervals = 0;
+        probeChannelActive = true; // The first probe runs immediately on open.
         const probe = () => {
           if (pendingProbe) {
             pendingProbe.abort.abort();
             pendingProbe = null;
             setStreamRtt(null);
-            missedProbes++;
-            if (missedProbes >= 2 && !closed && activeTransport !== "relay_abr") {
-              scheduleReconnect("probe_timeout", true);
-              return;
-            }
           }
+          // A missing RTT sample says nothing about a socket still delivering
+          // frames or Host reports. Only consecutive silent intervals warrant
+          // dropping the connection (and potentially the viewer's input lease).
+          silentIntervals = probeChannelActive ? 0 : silentIntervals + 1;
+          if (silentIntervals >= 2 && !closed && activeTransport !== "relay_abr") {
+            scheduleReconnect("probe_timeout", true);
+            return;
+          }
+          probeChannelActive = false;
           const id = ++probeId;
           const abort = new AbortController();
           pendingProbe = { id, startedAt: performance.now(), abort };
@@ -1444,7 +1452,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         setStreamRtt(null);
       }
 
-      function handleControlJson(rawText: string): void {
+      function handleControlJson(rawText: string, onProbeChannel = activeTransport === "local_ws"): void {
         if (closed || !rawText) return;
         try {
           const raw = JSON.parse(rawText) as Record<string, unknown> | null;
@@ -1461,6 +1469,8 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           }
           const parsed = ComputerControlEnvelope.safeParse(raw);
           if (!parsed.success) return;
+          // WebRTC telemetry and video can outlive the reliable input channel.
+          if (onProbeChannel && parsed.data.type !== "stream.pong") probeChannelActive = true;
           if (parsed.data.type === "input.result") {
             receiveInputResult(parsed.data);
             return;
@@ -1507,6 +1517,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           }
           const mediaPayload = payload.subarray(headerBytes, headerBytes + meta.payloadLen);
           if (mediaPayload.byteLength !== meta.payloadLen) return;
+          if (activeTransport === "local_ws") probeChannelActive = true;
           reconnectAttempt = 0;
           callbacks.onFrame({ meta, payload: mediaPayload, ...(owned && { transferable: true }) });
           return meta.frameSeq;
@@ -1564,6 +1575,18 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
       }
 
       async function sendHttpControl(env: ComputerControlEnvelope, signal = lifetime.signal): Promise<void> {
+        if (env.type === "overlay.viewer") {
+          const viewer = relayViewer;
+          if (!viewer || viewer.signal.aborted) return;
+          // Preserve hide/show order without delaying input or carrying a registration across reconnects.
+          const sent = viewer.pending.then(() => postControl({ ...env, viewerId: viewer.id }, viewer.signal));
+          viewer.pending = sent.catch(() => {});
+          return sent;
+        }
+        return postControl(env, signal);
+      }
+
+      async function postControl(env: ComputerControlEnvelope, signal: AbortSignal): Promise<void> {
         const response = await deps.request(ComputerRoutes.control(sessionId), {
           method: "POST",
           body: JSON.stringify(env),
@@ -1819,8 +1842,16 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         const onWsClose = (ev: CloseEvent) => {
           if (closed) return;
           const reason = ev.reason?.trim() || "";
+          // The Host and native daemon also use Going Away for service shutdown.
+          // A session revocation shares this code, so match only known shutdown reasons.
+          if (ev.code === 1001 && (reason === "Host shutting down" || reason === "daemon_shutdown")) {
+            scheduleReconnect();
+            return;
+          }
           if (isTerminalStreamCloseCode(ev.code)) {
-            terminateWithError(new Error(reason || "Computer stream closed"));
+            const error = new Error(reason || "Computer stream closed");
+            const revoked = ev.code === 4003 || ev.code === 4403;
+            terminateWithError(revoked ? Object.assign(error, { status: 403 }) : error);
             return;
           }
           if ((ev.code >= 4000 && ev.code < 5000) || ev.code === 1012) {
@@ -2147,7 +2178,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
         const handleDcMessage = (ev: MessageEvent) => {
           if (typeof ev.data === "string") {
-            handleControlJson(ev.data);
+            handleControlJson(ev.data, ev.currentTarget === controlDc);
           } else if (ev.data instanceof ArrayBuffer) {
             const bytes = new Uint8Array(ev.data);
             const pose = decodeCursorPoseBinary(bytes);
@@ -2213,6 +2244,8 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             });
           }
         };
+        const onControlClose = () => scheduleReconnect("reconnecting", true);
+        controlDc.addEventListener("close", onControlClose);
         controlDc.addEventListener("open", onControlOpen);
 
         const onStateChange = () => {
@@ -2237,6 +2270,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           : undefined;
         activeTeardown = () => {
           clearDisconnectTimer();
+          controlDc.removeEventListener("close", onControlClose);
           controlDc.removeEventListener("open", onControlOpen);
           pc.removeEventListener("connectionstatechange", onStateChange);
           clearTimeout(expiry);
@@ -2461,7 +2495,10 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         const initialReadTimeout = effectiveRelayReadTimeoutMs();
         if (initialReadTimeout > 0) readTimer = setTimeout(checkReadTimeout, initialReadTimeout);
 
+        const viewerId = res.headers?.get("x-ramulus-viewer-id");
+        relayViewer = viewerId ? { id: viewerId, signal: streamAbort.signal, pending: Promise.resolve() } : null;
         activeTeardown = () => {
+          relayViewer = null;
           stopReadTimeout();
           if (poseTimer !== null) {
             clearTimeout(poseTimer);

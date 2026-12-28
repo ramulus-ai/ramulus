@@ -1,5 +1,5 @@
-import type { NativeCliId, NativeInstallPlan, NativeResult } from "@ramulus/core";
-import { useEffect, useRef, useState } from "react";
+import type { NativeInstallPlan, NativePackage, NativeResult, NativeToolId } from "@ramulus/core";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { nativeCliLinks } from "../native-cli-links.ts";
@@ -8,10 +8,13 @@ import { openExternalUrl } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { devicesKey } from "../workbench/keys.ts";
+import { BatchInstall } from "./BatchInstall.tsx";
 import { CommandLine, HostPicker, PageHead, Row, SetSection } from "./controls.tsx";
+import { NativeToolIcon } from "./NativeToolIcon.tsx";
 import type { NativeCliState } from "./use-native-cli-tools.ts";
 
-const commands: Record<NativeCliId, string> = {
+const commands: Record<NativeToolId, string> = {
+  delta: "delta --version",
   gh: "gh auth status",
   android: "android --version",
   adb: "adb version",
@@ -21,10 +24,24 @@ const commands: Record<NativeCliId, string> = {
   axe: "axe --version",
 };
 const groups = [
-  ["github", ["gh"]],
+  ["code", ["gh", "delta"]],
   ["google", ["android", "adb", "emulator"]],
   ["apple", ["simctl", "devicectl", "axe"]],
 ] as const;
+
+function source(plan: NativeInstallPlan) {
+  const name = {
+    google: "Google",
+    axe: "AXe · GitHub",
+    brew: "Homebrew",
+    winget: "WinGet",
+    sdk: "Android CLI",
+    sdkmanager: "sdkmanager",
+  }[plan.method];
+  return plan.packages.length > 1 ? `${name} + Android CLI` : name;
+}
+
+type Batch = { id: "batch"; packages: NativePackage[] };
 
 export function NativeCliPage({
   state,
@@ -39,8 +56,8 @@ export function NativeCliPage({
   const locale = useLocale();
   const api = useShell();
   const { platform } = api;
-  const [installing, setInstalling] = useState<NativeInstallPlan | null>(null);
-  const [component, setComponent] = useState<NativeResult["component"]>();
+  const [installing, setInstalling] = useState<NativeInstallPlan | Batch | null>(null);
+  const [receipt, setReceipt] = useState<NativeResult>();
   const [outcome, setOutcome] = useState<NativeResult["state"] | null>(null);
   const pending = useRef<AbortController | null>(null);
   const { cacheKey } = state;
@@ -52,21 +69,32 @@ export function NativeCliPage({
     },
     [api.host, cacheKey],
   );
-  const { report, operations } = state;
+  const { report, operations, setProgress } = state;
   const active = installing?.id ?? report?.installation?.installing;
-  const step = component ?? report?.installation?.component;
+  const needsConfirmation = outcome === "unknown" && !active;
+  const step = receipt?.component ?? report?.installation?.component ?? installing?.packages[0];
+  const items = receipt?.items ?? report?.installation?.items;
+  const runningItems = items?.filter((item) => item.state === "running");
+  const ready = items?.filter((item) => item.state === "ok" || item.state === "present").length ?? 0;
+  const remaining = items?.filter((item) => item.state !== "ok" && item.state !== "present");
+  const progress = active && ready ? receipt : undefined;
+  useLayoutEffect(() => {
+    if (!progress) return;
+    setProgress(progress);
+    return () => setProgress(undefined);
+  }, [progress, setProgress]);
   const plans = report?.plans ?? [];
   const kit = installing?.id === "androidKit" ? installing : plans.find((p) => p.id === "androidKit");
   // Recheck the badge and individual rows when a component has been verified.
   useEffect(() => {
-    if (installing && step && installing.packages.indexOf(step) > 0) void state.refresh();
+    if (installing && installing.id !== "batch" && step && installing.packages.indexOf(step) > 0) void state.refresh();
   }, [installing, step, state.refresh]);
   const resumed = report?.installation;
   useEffect(() => {
     if (installing || !resumed || !operations) return;
     const controller = new AbortController();
     const { instance, commandId } = resumed;
-    void waitNative(operations, { instance, commandId }, "install", controller.signal, resumed, setComponent).then(
+    void waitNative(operations, { instance, commandId }, "install", controller.signal, resumed, setReceipt).then(
       (result) => {
         if (controller.signal.aborted) return;
         setOutcome(result.state);
@@ -75,19 +103,21 @@ export function NativeCliPage({
     );
     return () => controller.abort();
   }, [installing, resumed, operations, state.refresh]);
-  async function install(plan: NativeInstallPlan) {
-    if (!operations || !report?.instance || pending.current) return;
+  async function install(plan: NativeInstallPlan | Batch) {
+    if (!operations || !report?.instance || pending.current || needsConfirmation) return;
     const controller = new AbortController();
     pending.current = controller;
     setOutcome(null);
-    setComponent(plan.packages[0]);
+    setReceipt(undefined);
     setInstalling(plan);
     const result = await runNative(
       operations,
       report.instance,
-      { kind: "install", id: plan.id },
+      plan.id === "batch"
+        ? { kind: "install", id: "batch", packages: plan.packages }
+        : { kind: "install", id: plan.id },
       controller.signal,
-      setComponent,
+      setReceipt,
     );
     if (!controller.signal.aborted) {
       await state.refresh();
@@ -97,6 +127,23 @@ export function NativeCliPage({
     }
   }
   const { sources, key, tools, reason, attention, setupIds, busy, refresh } = state;
+  const choices = groups.flatMap(([group, ids]) =>
+    ids.flatMap((id) => {
+      const plan = plans.find((p) => p.id === id);
+      if (!plan || plan.id === "androidKit" || !tools.some((tool) => tool.id === id && tool.status === "missing"))
+        return [];
+      return [
+        {
+          id: plan.id,
+          group: t(`nativeCli.group.${group}`),
+          title: t(`nativeCli.${id}`),
+          leading: <NativeToolIcon id={id} />,
+          detail: source(plan),
+          requires: plan.packages.filter((pkg) => pkg !== id),
+        },
+      ];
+    }),
+  );
   const [onlyPending, setOnlyPending] = useState(false);
   // A settings search result must be present on the render that scrolls to it.
   const filtering = onlyPending && attention > 0 && !target;
@@ -114,13 +161,15 @@ export function NativeCliPage({
   const list = new Intl.ListFormat(locale, { style: "short", type: "conjunction" });
   function installButton(plan: NativeInstallPlan) {
     const id = plan.id;
+    const running =
+      active === id || (active === "batch" && (runningItems?.some((item) => item.id === id) ?? step === id));
     const title = id === "androidKit" ? t("mobileTools.kit") : t("mobileTools.install");
     return (
       <button
         type="button"
         className="btn sm primary native-cli-install"
-        aria-busy={active === id}
-        disabled={!!active || busy}
+        aria-busy={running}
+        disabled={!!active || busy || needsConfirmation}
         onClick={() => void install(plan)}
         aria-label={id === "androidKit" ? title : `${title} · ${t(`nativeCli.${id}`)}`}
       >
@@ -129,7 +178,7 @@ export function NativeCliPage({
           {title}
         </span>
         <span aria-hidden="true">
-          <span className={active === id ? "spin" : "ico xs"} />
+          <span className={running ? "spin" : "ico xs"} />
           {t("mobileTools.installing")}
         </span>
       </button>
@@ -163,6 +212,14 @@ export function NativeCliPage({
           ) : null}
         </div>
         <div className="sys-toolbar-acts">
+          {operations && report?.instance && report.batchInstall ? (
+            <BatchInstall
+              scope={report.instance}
+              choices={choices}
+              disabled={!!active || busy || needsConfirmation}
+              onSubmit={(rows) => void install({ id: "batch", packages: rows.map((row) => row.id) })}
+            />
+          ) : null}
           {operations && report?.instance ? (
             <button
               type="button"
@@ -184,6 +241,7 @@ export function NativeCliPage({
             disabled={busy || !state.canRefresh}
             onClick={() => {
               setOutcome(null);
+              if (!active) setReceipt(undefined);
               void refresh();
             }}
           >
@@ -208,20 +266,40 @@ export function NativeCliPage({
       ) : null}
       {active || outcome ? (
         <div role="status" className={active || outcome === "ok" ? "set-note" : "set-note warn"}>
-          {active
-            ? [t("mobileTools.installing"), step && t(`nativeCli.${step}`)].filter(Boolean).join(" ")
-            : outcome === "ok"
-              ? t("mobileTools.installed")
-              : outcome === "unknown"
-                ? t("mobileTools.unknown")
-                : outcome === "manual"
-                  ? t("mobileTools.manual")
-                  : t("mobileTools.installError")}
+          {active ? (
+            items ? (
+              t("batch.progress", {
+                active: runningItems?.length ?? 0,
+                current: items.filter((item) => !["waiting", "running"].includes(item.state)).length,
+                total: items.length,
+              })
+            ) : (
+              [t("mobileTools.installing"), step && t(`nativeCli.${step}`)].filter(Boolean).join(" ")
+            )
+          ) : (
+            <span>
+              {items && t("batch.summary", { done: ready, total: items.length })}{" "}
+              {outcome === "ok"
+                ? !items && t("mobileTools.installed")
+                : outcome === "unknown"
+                  ? t("mobileTools.unknown")
+                  : outcome === "busy"
+                    ? t("nativeCli.busy")
+                    : outcome === "unavailable"
+                      ? t("nativeCli.unavailable")
+                      : outcome === "manual"
+                        ? t("mobileTools.manual")
+                        : !items && t("mobileTools.installError")}{" "}
+              {remaining?.length
+                ? t("batch.remaining", { names: list.format(remaining.map(({ id }) => t(`nativeCli.${id}`))) })
+                : null}
+            </span>
+          )}
         </div>
       ) : null}
       {sections.map(([group, ids]) => (
         <SetSection key={group} title={t(`nativeCli.group.${group}`)}>
-          {group === "google" && kit && operations ? (
+          {group === "google" && kit && operations && report?.instance ? (
             <Row
               cls="native-cli-row"
               title={kit.packages.map((id) => (id === "adb" ? "ADB" : t(`nativeCli.${id}`))).join(" · ")}
@@ -230,8 +308,22 @@ export function NativeCliPage({
             </Row>
           ) : null}
           {ids.map((id) => {
-            const plan = operations && plans.find((p) => p.id === id);
-            const status = tools.find((tool) => tool.id === id)?.status;
+            const tool = tools.find((tool) => tool.id === id);
+            const result = items?.find((item) => item.id === id)?.state;
+            const failed = result === "failed" || result === "manual";
+            const status = tool?.status;
+            const label =
+              active && result === "waiting"
+                ? t("agents.store.pill.queued")
+                : active && result === "running"
+                  ? t("mobileTools.installing")
+                  : failed
+                    ? t("agentSoftware.phase.failed")
+                    : result === "unknown"
+                      ? t("nativeCli.status.unknown")
+                      : status && t(`nativeCli.status.${status}`);
+            const command = commands[id];
+            const plan = operations && report?.instance && status === "missing" && plans.find((p) => p.id === id);
             const setup = setupIds.has(id);
             const hint =
               status === "sdk"
@@ -246,12 +338,15 @@ export function NativeCliPage({
                 key={id}
                 cls="native-cli-row"
                 setting={`nativeCli.${id}`}
+                leading={<NativeToolIcon id={id} />}
                 title={
                   <span className="rt-title">
                     {t(`nativeCli.${id}`)}
                     {status ? (
-                      <span className={`set-status ${status === "found" ? "ok" : setup ? "att" : ""}`}>
-                        {t(`nativeCli.status.${status}`)}
+                      <span
+                        className={`set-status ${failed || result === "unknown" ? "att" : status === "found" ? "ok" : setup ? "att" : ""}`}
+                      >
+                        {label}
                       </span>
                     ) : null}
                   </span>
@@ -259,20 +354,7 @@ export function NativeCliPage({
                 sub={
                   plan ? (
                     <>
-                      {hint}{" "}
-                      <span className="set-status">
-                        {
-                          {
-                            google: "Google",
-                            axe: "AXe · GitHub",
-                            brew: "Homebrew",
-                            winget: "WinGet",
-                            sdk: "Android CLI",
-                            sdkmanager: "sdkmanager",
-                          }[plan.method]
-                        }
-                        {plan.packages.length > 1 ? " + Android CLI" : ""}
-                      </span>
+                      {hint} <span className="set-status">{source(plan)}</span>
                     </>
                   ) : (
                     hint
@@ -280,7 +362,7 @@ export function NativeCliPage({
                 }
                 extra={
                   status !== "unsupported" ? (
-                    <CommandLine command={commands[id]} ariaLabel={`${t("set.copyCommand")} · ${commands[id]}`} />
+                    <CommandLine command={command} ariaLabel={`${t("set.copyCommand")} · ${command}`} />
                   ) : null
                 }
               >

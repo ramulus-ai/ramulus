@@ -64,8 +64,11 @@ import {
   type BrowserScreencastFrame,
   browserProfileDirectoryName,
   DesktopBrowserBridgeDriver,
+  FirefoxRequestError,
   HeadlessCdpDriver,
+  HeadlessLaunchError,
   type HeadlessProcessLauncher,
+  raceAbort,
 } from "./driver.ts";
 import { browserLiveFrames } from "./live-frames.ts";
 import { BrowserProfileCache, type ProfileCacheLimits } from "./profile-cache.ts";
@@ -271,6 +274,7 @@ export class BrowserCoordinator {
   private readonly closingSessions = new Set<string>();
   private lastDesktopReady = false;
   private lastHeadlessReady = false;
+  private startBridge?: (signal?: AbortSignal) => Promise<boolean>;
 
   constructor(options: BrowserCoordinatorOptions) {
     this.watchDevice = options.watchDevice;
@@ -300,6 +304,10 @@ export class BrowserCoordinator {
     }
   }
 
+  setBridgeStarter(start: () => Promise<boolean>): void {
+    this.startBridge = (signal) => raceAbort(start(), signal);
+  }
+
   /** Fast O(1) cached readiness hint for L0 RamulusEnvContext & HostCapacitySnapshot. */
   cachedReadiness(): {
     ready: boolean;
@@ -307,15 +315,17 @@ export class BrowserCoordinator {
     desktopBridge: boolean;
     headless: boolean;
   } {
+    const headless =
+      this.lastHeadlessReady && !(this.headlessDriver instanceof HeadlessCdpDriver && this.headlessDriver.launchFailed);
     if (this.lastDesktopReady) {
       return {
         ready: true,
         backend: "desktop_bridge",
         desktopBridge: true,
-        headless: this.lastHeadlessReady,
+        headless,
       };
     }
-    if (this.lastHeadlessReady) {
+    if (headless) {
       return {
         ready: true,
         backend: "headless_cdp",
@@ -332,7 +342,7 @@ export class BrowserCoordinator {
     const [desktopConnected, headlessAvailable] = await Promise.all([
       this.desktopBridge.isAvailable(signal).catch(() => false),
       this.headlessDriver instanceof HeadlessCdpDriver
-        ? headlessExecutable !== null
+        ? headlessExecutable !== null && !this.headlessDriver.launchFailed
         : this.headlessDriver.isAvailable(signal).catch(() => false),
     ]);
     this.lastDesktopReady = desktopConnected;
@@ -352,7 +362,9 @@ export class BrowserCoordinator {
       activeSessions,
       message:
         backend === "unavailable"
-          ? "Open Ramulus Desktop or install Chrome/Chromium/Edge for headless Browser automation."
+          ? headlessExecutable
+            ? "The headless browser failed to start. Check its dependencies and sandbox support, then retry opening a page."
+            : "Open Ramulus Desktop or install Chrome/Chromium/Edge for headless Browser automation."
           : null,
     };
   }
@@ -577,12 +589,25 @@ export class BrowserCoordinator {
       if (failedDriver?.kind === "desktop_bridge") {
         this.lastDesktopReady = false;
       }
+      if (
+        !explicitBackend &&
+        !signal?.aborted &&
+        this.startBridge &&
+        (primaryErr instanceof HeadlessLaunchError ||
+          (!failedDriver && primaryErr instanceof BrowserError && primaryErr.code === "browser_unavailable"))
+      ) {
+        const ready = await this.startBridge(signal).catch(() => false);
+        signal?.throwIfAborted();
+        if (ready) return this.ensureLiveDriverWithNav(session, signal, "desktop_bridge");
+      }
       // Under automatic routing, if the Desktop Live Bridge fails (without caller cancellation),
       // transparently fall back to Headless CDP instead of stranding the session.
       if (
         !explicitBackend &&
         !signal?.aborted &&
+        !(primaryErr instanceof FirefoxRequestError) &&
         failedDriver?.kind === "desktop_bridge" &&
+        !(this.headlessDriver instanceof HeadlessCdpDriver && this.headlessDriver.launchFailed) &&
         (await this.headlessDriver.isAvailable(signal).catch(() => false))
       ) {
         try {

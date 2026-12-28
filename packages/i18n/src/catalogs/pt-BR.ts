@@ -1,4 +1,5 @@
 import { deviceMessages } from "./device-messages.ts";
+import { installMessages } from "./install-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Portuguese (Brazil) (pt-BR) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
@@ -9,6 +10,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const ptBR: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...installMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -4648,6 +4650,9 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "Reutilize o painel ao lado da conversa para arquivos e diferenças. As divisões manuais são mantidas.",
   "set.general.openModeTabSub": "Abre abas no painel atual; divide apenas quando acionado manualmente.",
   "set.general.conversation": "Conversa",
+  "set.general.autoExpandToolGroups": "Expandir grupos de ferramentas em execução",
+  "set.general.autoExpandToolGroupsSub":
+    "Os grupos se recolhem ao terminar, exceto quando você os abriu manualmente ou está lendo uma etapa.",
   "set.general.collapseCompletedWork": "Recolher as etapas ao concluir",
   "set.general.collapseCompletedWorkSub":
     "Agrupa o progresso e as etapas em um resumo expansível acima da resposta final.",
@@ -4883,8 +4888,13 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "computer.dest.title": "Computadores",
   "computer.dest.subtitle": "Conecte-se a máquinas remotas pareadas ou telas locais com imersão sem distrações.",
   "computer.dest.pairDevice": "Parear computador",
+  "computer.dest.hostsOnline": "Hosts online",
+  "computer.dest.noDisplay":
+    "Nenhuma sessão de desktop disponível. Inicie o host em um desktop local ou configure um desktop virtual.",
+  "computer.dest.autostartDisabled":
+    "A inicialização automática está desativada. Inicie o Computer no host ou reative a inicialização automática.",
   "computer.dest.devices": "Dispositivos",
-  "computer.dest.liveSessions": "Áreas de trabalho ativas",
+  "computer.dest.liveSessions": "Sessões de área de trabalho",
   "computer.dest.myDevices": "Meus computadores",
   "computer.dest.thisDevice": "Este computador",
   "computer.dest.remoteDevice": "Remoto",
@@ -4912,7 +4922,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "computer.dest.displayCount": "{count, plural, one {# monitor} other {# monitores}}",
   "computer.dest.displays": "Monitores",
   "computer.dest.windows": "Janelas",
-  "computer.dest.noSessions": "Nenhuma área de trabalho ativa",
+  "computer.dest.noSessions": "Nenhuma sessão de área de trabalho",
   "computer.dest.noSessionsHint": "Escolha qualquer computador em Dispositivos para iniciar uma sessão imersiva.",
   "computer.dest.emptyDevicesTitle": "Nenhum computador pronto ainda",
   "computer.dest.emptyDevicesBody":
@@ -4927,6 +4937,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "O runtime do Ramulus Computer não está instalado ou não é compatível com este Host.",
   "computer.dest.startService": "Iniciar serviço",
   "computer.dest.startingService": "Iniciando…",
+  "computer.dest.serviceStartingBody":
+    "O serviço de área de trabalho está iniciando. Esta tela será atualizada automaticamente.",
   "computer.dest.recheckService": "Verificar novamente",
   "computer.dest.handoffBadge": "Precisa de você",
   "computer.scale.title": "Escala da tela",
@@ -5064,6 +5076,10 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "computer.wizard.fgOnly": "Somente em primeiro plano",
   "computer.wizard.currentSpace": "Espaço atual",
   "computer.wizard.shareLive": "Compartilhar",
+  "computer.wizard.liveGuideInViewer":
+    "Em tempo real, o modelo vê esta tela. O modo padrão envia uma captura por pergunta. As marcações aparecem apenas na visualização ao vivo do Ramulus.",
+  "computer.wizard.liveGuideWithoutAnnotations":
+    "Em tempo real, o modelo vê esta tela. O modo padrão envia uma captura por pergunta. Como as anotações na tela estão indisponíveis, o agente orienta você com palavras.",
   "computer.wizard.liveGuideHint":
     "O Live compartilha a tela com o modelo. Durante a tarefa, Codex ou Pi recebe as mudanças e os resultados das ações. Você controla o computador.",
   "computer.wizard.liveActHint":
@@ -5455,8 +5471,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "ob.platform.tablet": "Tablet · Painéis adaptativos",
   "ob.welcome.eyebrow": "Bancada de Agentes local-first",
   "ob.welcome.title": "Boas-vindas ao Ramulus",
-  "ob.welcome.lead":
-    "Conecte e orquestre seus Agentes nativos em uma Bancada calma e expressiva. Projetos, arquivos e estado de execução permanecem no Host em que você confia.",
+  "ob.welcome.lead": "Trabalhe com seus Agentes em um só lugar. Seus projetos e arquivos ficam no seu Host.",
   "ob.welcome.p1Title": "Agentes nativos, fluxo unificado",
   "ob.welcome.p1Desc":
     "Execute Claude Code, Codex, OpenCode, Pi e outros lado a lado — com aprovações, perguntas, planos e diffs claros.",
@@ -5470,6 +5485,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "ob.welcome.fine":
     "5 etapas rápidas — pule o que quiser ou assista novamente a qualquer momento no canto inferior esquerdo.",
   "ob.welcome.patHint": "Toque no seu parceiro para dizer oi",
+  "ob.welcome.accountHint":
+    "Entre para conectar dispositivos sem usar um código QR. Você também pode continuar sem uma conta.",
   "ob.atmo.title": "Escolha uma atmosfera confortável para trabalhar",
   "ob.atmo.lead":
     "Idioma, paleta de cores e aparência clara/escura são aplicados imediatamente em toda a janela e continuam editáveis em Configurações › Aparência.",
@@ -7702,6 +7719,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "host.pair.cameraResume": "Retomar prévia",
   "host.pair.cameraScanTitle": "Escanear QR code do Host",
   "host.pair.cameraScanHint": "Aponte a câmera para o QR code de convite no seu computador.",
+  "host.pair.cameraSlowHint": "Ainda procurando? Aproxime-se, reduza o reflexo ou escolha uma foto do QR.",
   "host.pair.browserLinkNotice":
     "Este parece ser um link de pareamento para navegador (/pair#…), que funciona apenas em Web/H5 de mesma origem. Para parear um Host remoto, crie um convite de dispositivo em Configurações › Pareamento de dispositivos nesse Host.",
   "host.pair.openInBrowser": "Abrir link no navegador",
@@ -7936,6 +7954,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "sys.runtime.uv.desc": "Toolchain Python e uvx para servidores MCP em Python e scripts isolados",
   "sys.runtime.rg.name": "ripgrep (rg)",
   "sys.runtime.rg.desc": "Mecanismo rápido de busca de texto completo em código e espaços de trabalho",
+  "sys.runtime.jq.name": "jq",
+  "sys.runtime.jq.desc": "Filtrar dados JSON e extrair campos",
   "sys.runtime.git.name": "Git",
   "sys.runtime.git.desc": "Controle de versão, diffs, Git Worktrees e instalação de Skills",
   "sys.runtime.ffmpeg.name": "FFmpeg",
@@ -12519,6 +12539,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "conn.cachedFreshness": "Visualização em cache · sincronizado {age} · entradas ficam na fila",
   "remoteStart.heroTitle": "Boas-vindas ao Ramulus",
   "remoteStart.heroBody": "Conecte seu computador para conversar com seus Agents por aqui.",
+  "remoteStart.accountHint":
+    "Entre para pular a leitura do QR Code. Você também pode parear seu computador sem uma conta.",
   "remoteStart.pairComputer": "Parear um computador",
   "remoteStart.runHere": "Executar neste computador",
   "remoteStart.npmGuide": "Guia de npm e PWA",

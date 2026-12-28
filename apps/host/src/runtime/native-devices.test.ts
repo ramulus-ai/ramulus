@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NativeRequest } from "@ramulus/core";
@@ -7,9 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as deviceReads from "./android-devices.ts";
 import { androidApps } from "./device-apps.ts";
 import { changeSnapshot, parseSnapshots } from "./device-snapshots.ts";
+import { inspectNativeCli } from "./native-cli.ts";
 import { controlDevice, inventory, readDevice, SimulatorScreens, simulators } from "./native-devices.ts";
 import { installNative, installPlans } from "./native-installer.ts";
 import { NativeOperations } from "./native-operations.ts";
+import { nativeBinary } from "./native-tools.ts";
 
 const roots: string[] = [];
 function temporary() {
@@ -247,6 +249,13 @@ esac`,
       { kind: "rotate", id: "usb", direction: "1;whoami" },
       { kind: "apk", id: "usb", path: "/tmp/other.apk" },
       { kind: "install", id: "foo" },
+      { kind: "install", id: "rg" },
+      { kind: "install", id: "batch", packages: ["jq"] },
+      { kind: "install", id: "batch", packages: [] },
+      { kind: "install", id: "batch", packages: ["gh", "gh"] },
+      { kind: "install", id: "batch", packages: ["gh", "androidKit"] },
+      { kind: "install", id: "batch", packages: ["delta", "--force"] },
+      { kind: "install", id: "batch", packages: ["gh"], command: "brew" },
       { kind: "install", id: "gh", args: ["--force"] },
       { kind: "tap", x: -1, y: 0, id: "a" },
       { kind: "key", id: "a", key: "back;whoami" },
@@ -325,7 +334,11 @@ echo "$@" >> "$HOME/calls"
         { mode: 0o755 },
       );
       const progress: string[] = [];
-      expect(await installNative("androidKit", env, root, (id) => progress.push(id))).toBe("ok");
+      expect(
+        await installNative("androidKit", env, root, (id, state) => {
+          if (!state) progress.push(id);
+        }),
+      ).toBe("ok");
       expect(progress).toEqual(["adb", "emulator"]);
       expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n")).toEqual([
         `--no-metrics --sdk=${env.ANDROID_HOME} sdk install --no-downgrade platform-tools`,
@@ -335,6 +348,88 @@ echo "$@" >> "$HOME/calls"
       ]);
     },
   );
+  it.runIf(process.platform !== "win32")(
+    "runs independent tools together, verifies each result and skips unapproved prerequisites",
+    async () => {
+      const root = temporary();
+      const env = { PATH: root, HOME: root, ANDROID_HOME: join(root, "sdk") };
+      writeFileSync(join(root, "axe"), '#!/bin/sh\necho unexpected >> "$HOME/calls"\nexit 1', { mode: 0o755 });
+      writeFileSync(
+        join(root, "brew"),
+        `#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$*" in
+  "install gh") exit 1;;
+  "install git-delta") name=delta;;
+  *) exit 99;;
+esac
+/bin/cp "$HOME/check" "$HOME/$name"
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(root, "check"), '#!/bin/sh\necho "$*" >> "$HOME/calls"\n[ "$*" = "--version" ]', {
+        mode: 0o755,
+      });
+      const report = await inspectNativeCli(env, [], "linux", true);
+      expect(report.tools.map((tool) => tool.id)).not.toContain("rg");
+      expect(installPlans(env, "linux", "arm64").map((p) => p.id)).toEqual(["gh", "delta"]);
+      expect(existsSync(join(root, "calls"))).toBe(false);
+      let execution: ReturnType<typeof installNative> | undefined;
+      const ops = new NativeOperations((action, progress) => {
+        if (action.kind !== "install" || action.id !== "batch") throw Error("unexpected");
+        execution = installNative(action.packages, env, root, progress);
+        return execution;
+      });
+      const request = NativeRequest.parse({
+        instance: ops.instance,
+        commandId: `c-${randomUUID()}`,
+        action: { kind: "install", id: "batch", packages: ["gh", "delta", "axe", "adb"] },
+      });
+      const result = ops.perform(request);
+      expect(result.state).toBe("running");
+      expect(result.items?.filter((item) => item.state === "running").map((item) => item.id)).toEqual(["gh", "delta"]);
+      expect(ops.perform(request)).toBe(result);
+      expect(
+        ops.perform({ ...request, commandId: `c-${randomUUID()}`, action: { kind: "install", id: "gh" } }).state,
+      ).toBe("busy");
+      await execution;
+      expect(ops.result(request).state).toBe("failed");
+      expect(result.items).toEqual([
+        { id: "gh", state: "failed" },
+        { id: "delta", state: "ok" },
+        { id: "axe", state: "present" },
+        { id: "adb", state: "unavailable" },
+      ]);
+      expect(await installNative(["delta", "axe"], env, root)).toBe("ok");
+      expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n").sort()).toEqual([
+        "--version",
+        "install gh",
+        "install git-delta",
+      ]);
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "uses the latest available numeric SDK manager in the selected SDK without bootstrapping Android CLI",
+    () => {
+      const root = temporary();
+      const env = { PATH: root, HOME: root, ANDROID_HOME: join(root, "sdk") };
+      for (const id of ["9.0", "12.0", "preview"]) {
+        const dir = join(env.ANDROID_HOME, "cmdline-tools", id, "bin");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "sdkmanager"), "", { mode: 0o755 });
+        writeFileSync(join(dir, "avdmanager"), "", { mode: 0o755 });
+      }
+      expect(nativeBinary("sdkmanager", env)?.file).toContain("12.0");
+      expect(nativeBinary("avdmanager", env)?.file).toContain("12.0");
+      expect(installPlans(env, "linux", "arm64")).toContainEqual({
+        id: "adb",
+        method: "sdkmanager",
+        packages: ["adb"],
+      });
+    },
+  );
+
   it("offers the Windows Android bundle through WinGet with explicit prerequisites", () => {
     const root = temporary();
     writeFileSync(join(root, "winget.exe"), "fixture");
@@ -342,6 +437,7 @@ echo "$@" >> "$HOME/calls"
     expect(plans).toContainEqual({ id: "androidKit", method: "winget", packages: ["android", "adb", "emulator"] });
     expect(plans).toContainEqual({ id: "adb", method: "winget", packages: ["android", "adb"] });
     expect(plans).toContainEqual({ id: "gh", method: "winget", packages: ["gh"] });
+    expect(plans).toContainEqual({ id: "delta", method: "winget", packages: ["delta"] });
   });
   it.runIf(process.platform !== "win32")("skips existing tools and selects only supported installers", () => {
     const root = temporary();
@@ -356,7 +452,7 @@ echo "$@" >> "$HOME/calls"
     for (const name of ["android", "emulator"]) writeFileSync(join(root, name), "", { mode: 0o755 });
     mkdirSync(join(root, "sdk", "platform-tools"), { recursive: true });
     writeFileSync(join(root, "sdk", "platform-tools", "adb"), "", { mode: 0o755 });
-    expect(installPlans({ ...env, ANDROID_HOME: join(root, "sdk") }, "darwin", "arm64")).toEqual([
+    expect(installPlans({ ...env, ANDROID_HOME: join(root, "sdk") }, "darwin", "arm64", false)).toEqual([
       { id: "gh", method: "brew", packages: ["gh"] },
       { id: "axe", method: "axe", packages: ["axe"] },
     ]);

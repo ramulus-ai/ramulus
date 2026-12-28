@@ -223,10 +223,14 @@
   flex: 0 0 auto;
 }
 
-.rm-acct-email-panel {
+.rm-acct-email-panel,
+.rm-signin-email {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.rm-acct-email-panel {
   padding: 13px 14px;
   border-radius: var(--radius-control);
   border: 1px solid color-mix(in oklab, var(--border) 76%, transparent);
@@ -243,6 +247,21 @@
 .rm-acct-form-row .input {
   flex: 1 1 200px;
   min-height: 38px;
+}
+
+.dlg.wiz .rm-signin-email .rm-acct-form-row :is(.input, .btn) {
+  min-height: 44px;
+}
+
+.rm-signin-email .rm-acct-section-label {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 440px) {
+  .rm-signin-email .rm-acct-form-row :is(.input, .btn) {
+    flex: 1 0 100%;
+    max-width: 100%;
+  }
 }
 
 .rm-acct-otp-input {

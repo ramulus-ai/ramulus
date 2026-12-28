@@ -2755,6 +2755,16 @@
   flex-direction: column;
   gap: 12px;
 }
+.ag-reg-toolbar {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.ag-reg-toolbar .ag-reg-search {
+  min-width: 0;
+  flex: 1 1 10rem;
+}
 .ag-reg-search {
   height: 34px;
   margin: 0;

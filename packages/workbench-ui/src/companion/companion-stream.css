@@ -109,8 +109,8 @@
 
 /* ── 2. Virtualized Stream, Ambient Backdrops & Empty Companion Sanctuary ─ */
 .companion-stream-host {
-  --talk-capsule-height: 40px;
-  --talk-capsule-gap: 12px;
+  --talk-capsule-height: 34px;
+  --talk-capsule-gap: 8px;
   position: relative;
   flex: 1;
   min-height: 0;
@@ -233,7 +233,7 @@
 
   & > .companion-stream-scroll:first-child {
     margin-top: calc(-1 * var(--capsule-edge));
-    padding-top: calc(var(--capsule-edge) + 12px);
+    padding-top: calc(var(--capsule-edge) + var(--talk-capsule-gap));
     scroll-padding-top: var(--capsule-edge);
   }
 
@@ -248,7 +248,11 @@
     &[data-scroll-top="true"] > .companion-stream-scroll:first-child {
       --capsule-mask:
         var(--stream-mask),
-        radial-gradient(ellipse 10em 36px at 50% calc(var(--capsule-edge) - 22px), transparent 48%, #000);
+        radial-gradient(
+          ellipse 10em var(--talk-capsule-height) at 50% calc(var(--capsule-edge) - var(--talk-capsule-height) / 2),
+          transparent 48%,
+          #000
+        );
       mask-image: var(--capsule-mask);
       mask-composite: intersect;
     }
@@ -506,16 +510,17 @@
 }
 
 .companion-talk-capsule {
+  position: relative;
   z-index: 1;
   flex: none;
   align-self: center;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   max-width: calc(100% - 32px);
   min-height: var(--talk-capsule-height);
   margin: var(--talk-capsule-gap) 0 0;
-  padding: 3px 9px 3px 4px;
+  padding: 0 8px 0 3px;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-pill);
   background: var(--glass-sheen-pop), var(--glass-pill-bg);
@@ -531,12 +536,18 @@
     transform var(--motion-feedback) var(--ease-spring);
   box-shadow: var(--glass-pill-shadow);
 }
+/* Extend the hit area into the two gaps without pushing the transcript down. */
+.companion-talk-capsule::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  height: 44px;
+}
 .companion-talk-capsule .companion-activity-label {
   display: inline-flex;
   align-items: center;
   min-height: 28px;
   max-width: min(100%, 8em);
-  padding: 2px 2px;
   border-radius: var(--radius-pill);
   background: transparent;
 }
@@ -546,13 +557,8 @@
 }
 .companion-talk-chevron {
   flex: none;
-  margin-inline-start: -2px;
-  padding-inline-end: 2px;
   color: var(--secondary);
   transform: rotate(90deg);
-}
-.companion-mobile-identity .companion-talk-chevron {
-  margin-inline-start: 5px;
 }
 :is(.companion-talk-capsule, .companion-mobile-identity)[aria-expanded="true"] .companion-talk-chevron {
   transform: rotate(270deg);
@@ -591,14 +597,6 @@
     opacity: 0.55;
     translate: 0 -5px;
   }
-}
-@media (pointer: coarse) {
-  .companion-stream-host {
-    --talk-capsule-height: 44px;
-  }
-}
-:root[data-pointer="coarse"] .companion-stream-host {
-  --talk-capsule-height: 44px;
 }
 
 .companion-reply-status {
@@ -2377,7 +2375,7 @@ div.companion-worker-card .companion-worker-name {
 
 /* The desktop capsule fills the dock at rest and as it expands for longer drafts. */
 .composer.companion-composer[data-companion-capsule="true"] {
-  --companion-capsule-ctl: 36px;
+  --companion-capsule-ctl: 32px;
   --companion-capsule-shadow: 0 1px 2px rgb(15 20 30 / 0.045), 0 4px 12px -5px rgb(15 20 30 / 0.08);
   --companion-capsule-shadow-hover: 0 1px 3px rgb(15 20 30 / 0.06), 0 6px 16px -5px rgb(15 20 30 / 0.11);
   --companion-capsule-shadow-expanded: 0 1px 2px rgb(15 20 30 / 0.05), 0 8px 20px -10px rgb(15 20 30 / 0.095);
@@ -2442,17 +2440,13 @@ div.companion-worker-card .companion-worker-name {
   border-radius: var(--radius-composer);
 }
 
-.composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"] .composer-editor {
-  min-height: 44px;
+/* Start the two-row layout with one line of text above the toolbar. */
+.app:not([data-tier="mobile"]) .companion-composer:not(.is-tall) .composer-editor {
+  min-height: 30px;
 }
 
 .composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"][data-empty="true"] {
   padding: 12px 13px 9px 15px;
-}
-
-.composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"][data-empty="true"]
-  .composer-editor {
-  min-height: 48px;
 }
 
 .composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"]:focus-within {
@@ -2472,8 +2466,8 @@ div.companion-worker-card .companion-worker-name {
   grid-template-areas: "add editor actions";
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: 6px;
-  padding: 5px 6px;
+  column-gap: 5px;
+  padding: var(--companion-capsule-pad, 4px);
   border-radius: var(--radius-pill);
   cursor: text;
 }
@@ -2591,6 +2585,13 @@ div.companion-worker-card .companion-worker-name {
   height: var(--companion-capsule-ctl);
   min-width: var(--companion-capsule-ctl);
   min-height: var(--companion-capsule-ctl);
+
+  /* Touch controls already measure 44px. Keep their shared hit padding
+     inside the capsule and clear of the adjacent action. */
+  &[data-composer-add]::before,
+  &:is(.voice-btn, .send, .stopb)::after {
+    inset: 0;
+  }
 }
 
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
@@ -3554,6 +3555,7 @@ div.companion-worker-card .companion-worker-name {
 @media (pointer: coarse) {
   .composer.companion-composer[data-companion-capsule="true"] {
     --companion-capsule-ctl: 44px;
+    --companion-capsule-pad: 2px;
   }
   .companion-choice-pill,
   .companion-ref-pill,
@@ -3564,6 +3566,7 @@ div.companion-worker-card .companion-worker-name {
 
 :root[data-pointer="coarse"] .composer.companion-composer[data-companion-capsule="true"] {
   --companion-capsule-ctl: 44px;
+  --companion-capsule-pad: 2px;
 }
 
 :root[data-pointer="coarse"] .companion-choice-pill,

@@ -1,5 +1,5 @@
 import type { ComputerQualityPreset, ComputerTouchMode } from "@ramulus/core";
-import { useLayoutEffect, useRef } from "react";
+import { type ReactNode, useLayoutEffect, useRef } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import type { ComputerScaleModePref } from "../state/ui-store.ts";
@@ -35,6 +35,7 @@ export interface ComputerControlCenterProps {
   onSetTouchMode(mode: ComputerTouchMode): void;
   onSetQuality(quality: ComputerQualityPreset): void;
   onSetScaleMode(mode: ComputerScaleModePref): void;
+  endSession: ReactNode;
   onEmergencyStop(): void;
 }
 
@@ -229,10 +230,13 @@ export function ComputerControlCenter(p: ComputerControlCenterProps) {
             </fieldset>
           </section>
         </div>
-        <button type="button" className="comp-center-stop" disabled={!p.canControl} onClick={p.onEmergencyStop}>
-          <Icon name="stop" cls="xs" />
-          <span>{t("computer.mode.emergencyStop")}</span>
-        </button>
+        <div className="comp-center-actions">
+          {p.endSession}
+          <button type="button" className="comp-center-stop" disabled={!p.canControl} onClick={p.onEmergencyStop}>
+            <Icon name="stop" cls="xs" />
+            <span>{t("computer.mode.emergencyStop")}</span>
+          </button>
+        </div>
       </aside>
     </div>
   );

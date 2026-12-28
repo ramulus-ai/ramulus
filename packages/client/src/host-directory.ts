@@ -251,7 +251,7 @@ export interface HostDirectory {
   retryDirect?(key: string): Promise<void>;
   /** Marks which Host keys currently have visible foreground tabs; idle sibling Hosts pause DirectPath punches after 60s. */
   setActiveHostKeys?(keys: readonly string[]): void;
-  /** Hints which Host key should occupy slot #0 during cold-boot/resume staggering (e.g. saved active tab's Host). */
+  /** Prefer the Host key or the exact scoped source of a saved tab on startup and resume. */
   setPriorityHostKey?(key: string | null): void;
   setAlias(key: string, alias: string | null): Promise<void>;
   /** Auto-heals stale LAN/Tailscale/Relay routes for already-paired Hosts whose Ed25519 identity matches the Cloud Host Directory. */
@@ -1012,9 +1012,15 @@ export function createHostDirectoryStore(
     const drain = async () => {
       while (chosen.length > 0 && !disposed && !suspended && !options.signal?.aborted) {
         const primary = activePrimaryEntry();
+        const saved = priorityHostKey
+          ? chosen.findIndex(
+              (entry) =>
+                entry.key === priorityHostKey || sourceId(entry.store.getState(), entry.binding) === priorityHostKey,
+            )
+          : -1;
         const preferred =
-          (priorityHostKey ? chosen.findIndex((entry) => entry.key === priorityHostKey) : -1) >= 0
-            ? chosen.findIndex((entry) => entry.key === priorityHostKey)
+          saved >= 0
+            ? saved
             : chosen.findIndex((entry) => entry === primary || Boolean(lastObservedByEntry.get(entry)));
         const [entry] = chosen.splice(Math.max(0, preferred), 1);
         if (!entry?.enabled || entries.get(entry.key) !== entry) continue;
@@ -3170,7 +3176,7 @@ export function createHostDirectoryStore(
     const defaultColdKind = (): RouteKind =>
       binding.routes.length > 0 && binding.routes.every((r) => r.kind === "relay") ? "relay" : "lan";
     let remoteProfile: StreamProfile = detectStreamProfile(transport.path() ?? defaultColdKind(), null, null, {
-      loopback: false,
+      loopback: transport.isLoopback(),
     });
     const entry: Entry = {
       key,
@@ -3210,7 +3216,7 @@ export function createHostDirectoryStore(
             transport.client.observedRttMs(),
             remoteProfile,
             {
-              loopback: false,
+              loopback: transport.isLoopback(),
             },
           );
           return remoteProfile;
@@ -9415,11 +9421,17 @@ export function createHostDirectoryStore(
         { tolerateErrors: true, ...(signal ? { signal } : {}) },
       );
     },
-    async ensureDeferredSnapshot(signal) {
+    async ensureExecutorSetup(hostKey, signal) {
+      const entry = entries.get(hostKey);
+      if (!entry) return;
+      assertConnected(entry);
+      await entry.store.ensureExecutorSetup?.(hostKey, signal);
+    },
+    async ensureDeferredSnapshot(signal, groups) {
       await forEachEnabledHost(
         async (entry) => {
           if (entry.store.getState().deferredSlicesHydrated !== false) return;
-          await entry.store.ensureDeferredSnapshot?.(signal);
+          await entry.store.ensureDeferredSnapshot?.(signal, groups);
         },
         { tolerateErrors: true, ...(signal ? { signal } : {}) },
       );

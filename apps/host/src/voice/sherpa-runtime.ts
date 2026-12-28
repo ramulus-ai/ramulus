@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { SherpaRuntimeStatus, VoiceDownloadMirror } from "@ramulus/core";
 import { resolveExecutablesOnPath } from "../runtime/manager.ts";
+import { openVoiceDownload } from "./download.ts";
 import type { SherpaAddonInfo } from "./sherpa-worker.ts";
 import type { SileroVadBackend } from "./vad.ts";
 
@@ -615,8 +616,9 @@ export class SherpaRuntimeManager {
 
     try {
       const url = mirror === "cn_mirror" ? asset.cnMirrorUrl : asset.officialUrl;
-      const res = await this.#fetchFn(url);
+      const res = await openVoiceDownload(this.#fetchFn, url, asset.officialUrl);
       if (!res.ok) {
+        await res.body?.cancel();
         throw new Error(`Failed to download Sherpa-ONNX runtime (HTTP ${res.status})`);
       }
 
@@ -687,8 +689,8 @@ export class SherpaRuntimeManager {
       const extractedRoot = resolveExtractedRoot(stageDir);
       const asrBin = join(extractedRoot, "bin", exeName("sherpa-onnx-offline", this.#platform));
       const ttsBin = join(extractedRoot, "bin", exeName("sherpa-onnx-offline-tts", this.#platform));
-      if (!isRegularFile(asrBin)) {
-        throw new Error("Extracted Sherpa-ONNX runtime is missing 'bin/sherpa-onnx-offline'");
+      if (!isRegularFile(asrBin) || !isRegularFile(ttsBin)) {
+        throw new Error("Extracted Sherpa-ONNX runtime is missing a recognition or synthesis binary");
       }
 
       if (this.#platform !== "win32") {

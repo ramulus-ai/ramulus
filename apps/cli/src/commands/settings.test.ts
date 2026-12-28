@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { HostRequestError } from "@ramulus/client/errors";
-import { NativeCliId, PreferenceOperation, preferenceFields, type SettingsQuery, SettingsRoutes } from "@ramulus/core";
+import { NativeToolId, PreferenceOperation, preferenceFields, type SettingsQuery, SettingsRoutes } from "@ramulus/core";
 import { expect, it, vi } from "vitest";
 import { createCliRegistry, runCli } from "../cli.ts";
 import { formatErrorEnvelope } from "../framework/envelope.ts";
@@ -80,6 +80,20 @@ it("distinguishes a pre-feature Host from a lost window without falling back to 
   );
   expect(missing.envelope.error.code).toBe("not_found");
 });
+it.each([
+  ["ripgrep", "rg"],
+  ["jq", "jq"],
+])("routes %s to the environment doctor", async (query, id) => {
+  const result = await runCli(["settings", "list", "--domain", "settings", "--search", query, "--json"], {});
+  expect(JSON.parse(result.stdout).data).toContainEqual(
+    expect.objectContaining({
+      key: `system.${id}`,
+      page: "system",
+      command: "settings doctor",
+    }),
+  );
+});
+
 it("discovers native tool setup as an operator-only Workbench link", async () => {
   const result = await runCli(["settings", "list", "--domain", "settings", "--search", "platform-tools", "--json"], {});
   expect(JSON.parse(result.stdout).data).toContainEqual(
@@ -135,7 +149,7 @@ it("exposes typed management actions offline and keeps local control opt-in in t
   expect(actions.find((a: { kind: string }) => a.kind === "activate").access).toBe("check_target");
   expect(settingLinks.filter((row) => row.support === "workbench").map((row) => row.key)).toEqual([
     "data.settingsControl",
-    ...NativeCliId.options.map((id) => `nativeCli.${id}`),
+    ...NativeToolId.options.map((id) => `nativeCli.${id}`),
   ]);
 });
 it("links every typed management action to the settings directory with the same access as the Host", async () => {

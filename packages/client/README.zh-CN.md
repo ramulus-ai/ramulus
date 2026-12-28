@@ -2,6 +2,10 @@
 
 [English](README.md)
 
+`ComputerStatus.startupBlocker` 为可选字段。Computer 不可用时，Linux 主机可以返回 `no-display`（无桌面会话）或 `disabled`（关闭自动启动）。旧版主机会省略该字段，保留原有的重连行为。客户端可根据可选的 `ComputerStatus.starting` 标记复查启动进度，无需再次请求启动。
+
+实时画面显示首帧后，客户端通过 `overlay.viewer` 订阅引导标记。使用 HTTP 流时，SDK 通过 Host 响应头 `x-ramulus-viewer-id` 将订阅绑定到该画面流，按顺序发送显示和隐藏事件。流关闭后订阅失效。旧版 Host 未返回该响应头时，SDK 会跳过订阅。
+
 可选的 `HostClient.nativeDevices` 接口提供设备列表、二进制画面、限量日志和类型化操作。提交中断时使用原实例与命令标识调用 `result` 查询结果，不自动重试输入。传入同一台设备的上一帧 Blob 后，若画面无变化，Host 可返回 204。客户端以弱引用跟踪摘要并复用传入的 Blob。仅当 `simulatorInput` 为 `axe` 时开启模拟器输入。点击和滑动携带当前画面的原始像素尺寸，由 Host 换算坐标。
 
 当 Host 声明 `androidVideo` 且已核实 AVD 名称时，`nativeDevices.video(id, avd, signal)` 返回带采集时间和方向的编码画面。每张画面使用可单独转移的缓冲区。若一次读取的缓冲区只包含一个完整包，SDK 会直接交给解码器，省去额外的画面缓冲区分配。已接通的视频响应在发出任何字节之前就结束时，SDK 会报告 `DeviceVideoEmptyStream`。数据包截断和头部格式错误仍按协议错误处理。若已接通的视频流在启动后 6.5 秒内仍未收到完整的首个关键帧，SDK 会报告 `DeviceVideoKeyframeTimeout`。调用方主动取消时保留原始原因。SDK 在 60 秒租约到期前发起新的授权读取。原视频流持续播放，直到新流收到完整关键帧。续期被拒绝时立即停止播放。静止画面重复发送的关键帧不计入网络延迟。暂停时取消迭代。解码器不可用或连接出现积压时回退到图像预览。访问被拒绝时立即清空画面。
@@ -17,6 +21,8 @@ Host 声明 `androidPreview` 时，可迭代 `nativeDevices.preview(id, signal)`
 Host 声明 `androidSnapshots` 能力时，调用 `nativeDevices.snapshots(id, avd, signal)` 查询已核实且正在运行的模拟器。通过 `perform` 发送 `snapshot` 操作，指定 `save`、`load` 或 `delete`。恢复后应刷新设备清单，因为 Android 连接可能发生变化。
 
 管理会话通过 `HostClient.getNativeCliTools` 获取类型化的 `NativeCliReport`。调用方可区分方法缺失、旧版 Host（404）和权限不足（403）。
+
+SDK 通过 `GET /api/system/doctor?catalog=2` 获取含 jq 的运行时诊断，通过 `GET /api/system/cli/native?catalog=2` 获取外部工具列表。旧版 Host 可以返回原有清单。仅在响应声明 `batchInstall` 时提供批量安装。旧版 Host 仍可使用已有单项计划和官方指南。响应丢失时通过原有标识查询 `nativeDevices.result`，结果不明时先重新检测再决定是否重试。
 
 [AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)按主机和授权隔离缓存观测。绑定、账号池或共享登录变更的响应丢失时，SDK 核对原始命令回执并回读资源。
 
@@ -179,9 +185,9 @@ Relay 延迟从向已认证的 Mux 提交请求开始，计至收到 Host 响应
 
 同一存储实例内，多个调用方共享进行中的延迟快照读取和同一 Agent 下同一条目的详情读取。每个调用方可以单独取消，最后一个离开时取消底层请求。读取缓存不保留已完成的正文，补全后的详情由会话持有。较新的流式条目优先于迟到的响应，若期间换成了新的精简预览，所有读者共享一次重试。挂起时释放这些读取，重置中断的分页和刷新标记，保留可见内容。只有当前事件流可以更新焦点、推进游标或结束重连尝试。
 
-发起常规网络读取前，存储等候树缓存最多 60 毫秒，等候会话缓存最多 32 毫秒。迟到的树在 Host、数据代次和授权范围一致时仍可填补空白视图。当前会话请求仍在等待 Host 应答时，也会接受迟到的缓存。交换凭证时使用新缓存范围和 `skipInitialCache`，首份已授权快照立即写入缓存。
+发起常规网络读取前，存储等候树缓存最多 60 毫秒，等候会话缓存最多 32 毫秒。连接期间静默恢复 Agent 会话时，最多为 IndexedDB 打开数据库和解码已保存的消息等待 240 毫秒。确认缓存未命中就立即发起请求。迟到的树在 Host、数据代次和授权范围一致时仍可填补空白视图。当前会话请求仍在等待 Host 应答时，也会接受迟到的缓存。交换凭证时使用新缓存范围和 `skipInitialCache`，首份已授权快照立即写入缓存。
 
-远端启动时，快照和上次打开的会话共用一次路由身份验证。验证与缓存读取并行，验证完成前返回的缓存仍可用来确定 `sinceSeq`。重连期间，后台读取会让出网络请求位置。离线时，IndexedDB 可以为同一 Agent 和授权范围填入原请求留下的空白位置。新请求接管、取消读取、清空缓存、销毁实例、收到新快照或更换配对都会使这条回填路径失效。
+远端启动时，快照和上次打开的会话共用一次路由身份验证。若在公开质询期间读出快照校验器，符合条件的路由可在后续带凭证的验证请求中一并读取快照。仅有一条已知 HTTPS 路由时，恢复标签可利用已有的 60 毫秒本地树读取预算，等待快照加入认证请求。使用局域网私有 HTTP 地址时，客户端先验证不带凭据的签名质询。如果只剩一条候选路由、页面可见且已确认缓存未命中，上次打开的 Agent 会话尾部可与带认证的快照并行读取。只有授权通过且 Host、数据代次、进程实例和路由都匹配时才会使用结果。旧版 Host、缓存命中或缓存仍在读取时沿用串行流程，晚到的缓存仍可提供 `sinceSeq`。重连期间，后台读取会让出网络请求位置。离线时，IndexedDB 可以为同一 Agent 和授权范围填入原请求留下的空白位置。新请求接管、取消读取、清空缓存、销毁实例、收到新快照或更换配对都会使这条回填路径失效。
 
 打开会话或回到可见的远端会话时，客户端可以在 SSE 重连期间拉取最新消息。回到前台时，若静默读取最新消息的请求已停滞五秒，可以发起替代请求。历史浏览和显式跳转保持原有范围。页面隐藏满三秒后返回，客户端会刷新正在查看的会话，独立于隐藏满五秒后触发的条件快照请求。从挂起状态恢复时，消息读取也与事件流建立并行。会话游标不会推进 Host 事件游标。若并发快照越过了尚未返回的会话响应，客户端会从该响应的游标补齐缺失区间。
 
@@ -191,7 +197,7 @@ Relay 延迟从向已认证的 Mux 提交请求开始，计至收到 Host 响应
 
 SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试一次。若事件流已失效、更新超时（默认上限五秒）或传输再次失败，客户端会按最新选择重建事件流。若事件流跳过部分事件后收到 Agent 完成通知，客户端可在订阅更新完成前拉取回复。仅收到序号连续的通知或已读标记时不会再次请求消息。
 
-若 Agent 仍为发出请求时的版本，收到 `agent.markRead` 成功回执即可清除未读标记，无需等待 SSE 追上。较新的 Agent 事件优先。Companion 消息与 Agent 会话一样，最多等待缓存 32 毫秒。草稿和记忆独立加载，迟到的消息页会保留读取期间收到的实时变更。
+若 Agent 仍为发出请求时的版本，收到 `agent.markRead` 成功回执即可清除未读标记，无需等待 SSE 追上。较新的 Agent 事件优先。Companion 消息最多等待缓存 32 毫秒。草稿和记忆独立加载，迟到的消息页会保留读取期间收到的实时变更。
 
 收到 `agent.answer` 成功回执后，客户端立即更新当前会话中的对应问题，保留原有事件游标和已收到的撤回或回答结果。连接正常时，若 1.5 秒后仍未收到回执和问题状态更新，客户端只查询一次该问题。若收到 `request_closed` 回执时该问题仍待回答，客户端也会在后台核对该问题，复用进行中的查询。核对时只在 Host 确认问题已结束后更新会话，不重发答案，也不据此判定原命令的执行结果。
 
@@ -217,7 +223,13 @@ SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试�
 
 `HostStore.refreshExecutorModels(executor)` 将带作用域的 ID 路由到所属 Host，合并同一执行器的并发请求。即使版本和模型数量没变，也会用 `POST /api/executors/:id/refresh` 返回的完整结果更新该 Host 的内存视图。延迟加载只补全仍标记为省略的目录。
 
-快照读取默认请求 `?compact=1&archivedLimit=N`（`local` 200、`lan` 30、`constrained` 15），并在非本地配置档下附加 `deferHeavy=1`（将 `library`、`reports`、`runs`、`specs`、`vaultCredentials`、`agentProfiles`、`executorBindings` 与完整 `notifications` 推迟至空闲期或二级页面按需单飞调用 `ensureDeferredSnapshot()` 水合，且在后续精简刷新中保留已水合切片）、消费同源 HTML 首屏早期预取（`window.__ramulusEarlySnapshot`）、从 IDB 持久化的快照 ETag 发起 `If-None-Match`（命中 `304` 时通过 `X-Ramulus-Seq` 推进游标，并为同源 H5 持久化精简 ETag 提示 `ramulus.snap.etag.v1`），并通过单飞 `ensureExecutorModels()`（`GET /api/executors/models`）补全模型目录。定向读取会先按 Host、数据代次、授权、执行器、CLI 版本和完整目录摘要查找 IndexedDB 文档缓存（7 天，共享 64 个条目），校验模型结构和数量后复用。缺少摘要时回退到 HTTP 请求。精简刷新会保留匹配的列表，原生自动检查与目录加载可以并行。远程 Happy Eyeballs（`remote-host.ts`）按 `(hostId, networkType)` 在 `localStorage` 中记忆最近验证通过的胜出路由（24 小时 TTL），在 `auto` 模式下零延迟优先探测并直接收敛，免去等待不可达 LAN 阶梯与宽限窗。会话读取通过 `inferDirectRouteKind()` 识别非回环同源与显式地址（将 Tailscale `*.ts.net`/`100.64.0.0/10`、LAN 与自定义公网 HTTPS 源归类为 `"lan"` 而非 `"local"`），对不带 `sinceSeq` 的读取（如历史 `beforeTurn` 分页与空闲重开）启用 ETag `304` 条件缓存，按流配置档请求首屏回合数与字节预算（`local` 首屏 30 回合/`3 MiB`、相邻页 40 回合/`4 MiB`；`lan` 首屏 15 回合/`1 MiB`、相邻页 `1.5 MiB`；`constrained` 首屏 10 回合/`512 KiB`、相邻页 20 回合/`512 KiB`），并默认携带 `compact=1` 及尾部已就绪时的 `sinceSeq` + `incremental=1`（Companion 消息同样通过 `?sinceSeq=&incremental=1` 与缓存 `hostSeq` 增量同步）。`loadConversationItem(agentId, itemId)` 对并发单条详情水合去重并就地回填 `detailOmitted` `tool_call` 条目，且在后续精简刷新与 SSE 回放中保留已水合内容。在非本地流上，SSE `observe()` 与 `updateEventFocus()` 按 `client.observedRttMs()` 自适应调整 `deltaWindowMs`（`16ms`/`50ms`/`90ms`），页面切回前台（`visibilitychange`）会更快唤醒僵死 SSE 连接、对活跃观察中的 Agent 与 Companion 会话执行静默 1-RTT 增量追赶（切入后台 ≥3 秒），并在后台 ≥5 秒时顺带发起静默 ETag 条件快照校对（未变更即 `304 · 0 B`），使后台产生的审批红点秒级显现。仅当处于脱离尾部的历史窗口（`hasNewer === true`）时，游标过期后的重同步才会传入 `aroundTurn`，确保普通向上滚动的尾部视图停留在实时尾部而不会丢弃新回合或绕过 `sinceSeq`。回到最新位置或向下加载新回合到达尾部时，会清除历史锚点并恢复缓存尾部，同时校验其序列号。上一页预取会与显式或滚动触发的翻页操作共享同一请求；若预取结果已就绪，则会以单次同步更新直接拼入对话而不闪烁 `loadingOlder`。所属存储为每个会话保留一份预取结果最多 30 秒，并在会话写入、替换读取、作用域变更或淘汰时使其失效。IndexedDB 树与会话落盘通过 `requestIdleCallback` 调度至浏览器空闲切片（流式突发期主动退让，切后台/`pagehide` 立即同步刷盘防丢），交互优先带宽门控在用户命令或前台会话加载在途时暂停低优先级后台预取与延迟切片拉取，`HostState.pendingPreviews` 同步由快照与实时 `permission_request`/`question` SSE 事件维护，Companion、连续性草稿/最近页签、通知、斜杠命令与历史读接口均统一通过 `jsonConditional` 接入 ETag `304` 缓存。
+支持延迟加载快照时，同源 Web（含 localhost）和非本地配置档统一请求 `?compact=1&deferHeavy=1&deferSetup=1&archivedLimit=15`。原生本地客户端保持 `?compact=1&archivedLimit=200`。已配对的回环路由忽略浏览器对外网质量的估计。上次打开的标签页可通过精确匹配 Host、数据代次和授权范围，优先连接对应的 Host。
+
+视图可通过 `ensureDeferredSnapshot(signal, groups)` 选择 `activity`、`accounts` 或 `library`，并发请求共用正在读取的分组。旧版 Host 可以返回完整数据。精简快照的首次空闲加载只取活动和账号。即使在 localhost 上，资料库正文也等到相关视图或同步请求时再取。弱网下的首次空闲加载会等待 12 秒，若页面隐藏、尚未连上或前台请求仍在进行，就继续推迟。精简刷新会保留已加载的分组并在后台重新校验。`ensureExecutorSetup(hostKey)` 仅为指定 Host 上标识和版本均匹配的执行器补齐登录表单与环境信息。
+
+在已知 Host、数据代次和授权的情况下，客户端可在该范围的文档缓存中为每种分组组合各保留一份不超过 2 MiB 的延迟加载响应（7 天，共享 64 个条目）。读取缓存最多等待 60 毫秒，数据结构通过校验且 Host 返回 `304` 确认 ETag 后才能复用内容。新响应会替换旧记录，清理授权范围时会删除对应缓存。
+
+快照读取会复用同源 HTML 首屏早期预取（`window.__ramulusEarlySnapshot`）、从 IDB 持久化的快照 ETag 发起 `If-None-Match`（命中 `304` 时通过 `X-Ramulus-Seq` 推进游标，并为同源 H5 持久化精简 ETag 提示 `ramulus.snap.etag.v1`），并通过单飞 `ensureExecutorModels()`（`GET /api/executors/models`）补全模型目录。定向读取会先按 Host、数据代次、授权、执行器、CLI 版本和完整目录摘要查找 IndexedDB 文档缓存（7 天，共享 64 个条目），校验模型结构和数量后复用。缺少摘要时回退到 HTTP 请求。精简刷新会保留匹配的列表，原生自动检查与目录加载可以并行。远程 Happy Eyeballs（`remote-host.ts`）按 `(hostId, networkType)` 在 `localStorage` 中记忆最近验证通过的胜出路由（24 小时 TTL），在 `auto` 模式下零延迟优先探测并直接收敛，免去等待不可达 LAN 阶梯与宽限窗。会话读取通过 `inferDirectRouteKind()` 识别非回环同源与显式地址（将 Tailscale `*.ts.net`/`100.64.0.0/10`、LAN 与自定义公网 HTTPS 源归类为 `"lan"` 而非 `"local"`），对不带 `sinceSeq` 的读取（如历史 `beforeTurn` 分页与空闲重开）启用 ETag `304` 条件缓存，无缓存时同源 Web 和局域网先取最近 10 回合、最多 128 KiB，弱网先取最近 6 回合、最多 64 KiB，锚点回合可超出预算。原生本地首次读取、居中跳转、增量刷新和相邻分页沿用原配置档预算（`local` 首屏 30 回合/`3 MiB`、相邻页 40 回合/`4 MiB`；`lan` 首屏 15 回合/`1 MiB`、相邻页 `1.5 MiB`；`constrained` 首屏 10 回合/`512 KiB`、相邻页 20 回合/`512 KiB`），并默认携带 `compact=1` 及尾部已就绪时的 `sinceSeq` + `incremental=1`（Companion 消息同样通过 `?sinceSeq=&incremental=1` 与缓存 `hostSeq` 增量同步）。`loadConversationItem(agentId, itemId)` 对并发单条详情水合去重并就地回填 `detailOmitted` `tool_call` 条目，且在后续精简刷新与 SSE 回放中保留已水合内容。在非本地流上，SSE `observe()` 与 `updateEventFocus()` 按 `client.observedRttMs()` 自适应调整 `deltaWindowMs`（`16ms`/`50ms`/`90ms`），页面切回前台（`visibilitychange`）会更快唤醒僵死 SSE 连接、对活跃观察中的 Agent 与 Companion 会话执行静默 1-RTT 增量追赶（切入后台 ≥3 秒），并在后台 ≥5 秒时顺带发起静默 ETag 条件快照校对（未变更即 `304 · 0 B`），使后台产生的审批红点秒级显现。仅当处于脱离尾部的历史窗口（`hasNewer === true`）时，游标过期后的重同步才会传入 `aroundTurn`，确保普通向上滚动的尾部视图停留在实时尾部而不会丢弃新回合或绕过 `sinceSeq`。回到最新位置或向下加载新回合到达尾部时，会清除历史锚点并恢复缓存尾部，同时校验其序列号。视口预取（`intent: "viewport"`）只将本地保存的尾部读入内存。页面隐藏、开启省流模式、弱网或按流量计费的 Relay 会话都会跳过推测性网络读取。上一页预取会与显式或滚动触发的翻页操作共享同一请求；若预取结果已就绪，则会以单次同步更新直接拼入对话而不闪烁 `loadingOlder`。所属存储为每个会话保留一份预取结果最多 30 秒，并在会话写入、替换读取、作用域变更或淘汰时使其失效。IndexedDB 树与会话落盘通过 `requestIdleCallback` 调度至浏览器空闲切片（流式突发期主动退让，切后台/`pagehide` 立即同步刷盘防丢），交互优先带宽门控在用户命令或前台会话加载在途时暂停低优先级后台预取与延迟切片拉取，`HostState.pendingPreviews` 同步由快照与实时 `permission_request`/`question` SSE 事件维护，Companion、连续性草稿/最近页签、通知、斜杠命令与历史读接口均统一通过 `jsonConditional` 接入 ETag `304` 缓存。
 
 会话尾部的内存缓存最多保留八条记录，共享估算为 8 MiB 的预算。优先移出最久未访问的记录，即使单轮超出预算也会完整保留本次读入或写入的记录。移出内存不会删除 IndexedDB 中的记录或改变正在查看的会话窗口。
 
@@ -281,7 +293,7 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 
 Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。标记为 `transferable` 的帧独占套接字缓冲区，接收端可将其转移给工作线程。其他视图需要先复制再转移。浏览器 WebSocket 播放默认按 60 Hz 启动，`getDisplayHz` 发生变化时发送 `display` 消息。浏览器 WebRTC 通过定期播放反馈报告刷新率。
 
-查看器通过在活跃控制传输上发送轻量回显包测量 RTT，并在探测过期或流重连时清空读数。回显请求绕过原生输入与辅助功能路径。已确认输入严格保持顺序。同一租约与几何纪元下，新的绝对指针动作可覆盖排队中的悬停事件。针对同一点且方向、滚轴、模式一致的滚轮事件，若能合并进单次原生滚轮动作，则会合批发送。
+查看器通过在活跃控制传输上发送轻量回显包测量 RTT，并在探测过期或流重连时清空读数。回显请求绕过原生输入与辅助功能路径。连续两个探测周期没有响应时，查看器会发起重连。WebSocket 即使丢失回显，只要仍收到有效画面或主机状态报告，就会保持连接。WebRTC 单独监测可靠控制通道，不受视频和遥测通道影响。收到明确的主机或守护进程退出通知后，查看器会尝试重连。会话关闭或授权撤销后，查看器会结束传输。已确认输入严格保持顺序。同一租约与几何纪元下，新的绝对指针动作可覆盖排队中的悬停事件。针对同一点且方向、滚轴、模式一致的滚轮事件，若能合并进单次原生滚轮动作，则会合批发送。
 
 会话画质变更在所有媒体传输方式下均通过带确认的 HTTP 控制端点下发，确保后续订阅以已保存的预设打开。
 

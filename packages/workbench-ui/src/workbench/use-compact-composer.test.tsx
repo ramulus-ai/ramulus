@@ -55,6 +55,7 @@ function Harness({
   tier = "wide",
   surface = "pane-body",
   alwaysCompact = false,
+  compactOnNarrow = true,
   expandOnFocus = true,
   forceExpanded = false,
   resetKey,
@@ -63,12 +64,14 @@ function Harness({
   tier?: string;
   surface?: string;
   alwaysCompact?: boolean;
+  compactOnNarrow?: boolean;
   expandOnFocus?: boolean;
   forceExpanded?: boolean;
   resetKey?: string;
 }) {
   const { box, compact, expanded } = useCompactComposer(enabled, {
     alwaysCompact,
+    compactOnNarrow,
     expandOnFocus,
     forceExpanded,
     resetKey,
@@ -251,18 +254,53 @@ describe("useCompactComposer responsive sizing", () => {
     expect(composer.dataset.compact).toBe("auto");
   });
 
-  it("collapses wide panes when vertical height is short, and stays expanded when generous", () => {
+  it("folds wide replies by pane height and waits for clearance before restoring the toolbar", () => {
     const { getByTestId } = render(<Harness tier="wide" />);
     const composer = getByTestId("composer");
     const pane = composer.closest<HTMLElement>(".pane-body")!;
     setBoxSize(composer, { width: 720, height: 108 });
-    setBoxSize(pane, { width: 900, height: 760 });
+    const resize = (height: number) => {
+      setBoxSize(pane, { width: 900, height });
+      triggerResize();
+      return composer.dataset.compact;
+    };
+    expect(resize(0)).toBe("off");
+    expect(resize(561)).toBe("off");
+    expect(resize(560)).toBe("auto");
+    expect(resize(587)).toBe("auto");
+    expect(resize(588)).toBe("off");
+    expect(resize(340)).toBe("auto");
+  });
+
+  it("keeps a tall tablet split open and preserves editing when it becomes short", () => {
+    const { getByTestId } = render(<Harness tier="medium-dock" compactOnNarrow={false} />);
+    const composer = getByTestId("composer");
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    const editor = getByTestId("editor") as HTMLInputElement;
+    setBoxSize(composer, { width: 350, height: 96 });
+    setBoxSize(pane, { width: 400, height: 720 });
     triggerResize();
     expect(composer.dataset.compact).toBe("off");
 
-    setBoxSize(pane, { width: 900, height: 340 });
-    triggerResize();
+    act(() => editor.focus());
+    editor.value = "Keep this draft";
+    editor.setSelectionRange(2, 5);
+    setBoxSize(pane, { width: 400, height: 523 });
+    act(() => setKeyboardMotionCount(1));
+    try {
+      triggerResize();
+      expect(composer.dataset.compact).toBe("off");
+    } finally {
+      act(() => setKeyboardMotionCount(0));
+    }
     expect(composer.dataset.compact).toBe("auto");
+    expect(composer.dataset.expanded).toBe("true");
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 5]);
+
+    setBoxSize(pane, { width: 400, height: 720 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("off");
   });
 
   it("stays compact across pointer modality switches on narrow phone panes", async () => {

@@ -1,4 +1,5 @@
 import { deviceMessages } from "./device-messages.ts";
+import { installMessages } from "./install-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Spanish (es) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
@@ -9,6 +10,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const es: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...installMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -4672,6 +4674,9 @@ export const es: Record<keyof typeof zhCN, string> = {
   "set.general.openModeTabSub":
     "Abre las pestañas en el panel actual; solo divide la vista cuando se activa manualmente.",
   "set.general.conversation": "Conversación",
+  "set.general.autoExpandToolGroups": "Expandir grupos de herramientas en ejecución",
+  "set.general.autoExpandToolGroupsSub":
+    "Cada grupo se contrae al terminar, salvo si lo abriste manualmente o estás leyendo un paso.",
   "set.general.collapseCompletedWork": "Contraer los pasos al terminar",
   "set.general.collapseCompletedWorkSub":
     "Agrupa los avances y los pasos en un resumen desplegable sobre la respuesta final.",
@@ -4910,8 +4915,13 @@ export const es: Record<keyof typeof zhCN, string> = {
   "computer.dest.subtitle":
     "Conéctate a equipos remotos emparejados o pantallas locales con inmersión sin distracciones.",
   "computer.dest.pairDevice": "Emparejar equipo",
+  "computer.dest.hostsOnline": "Hosts en línea",
+  "computer.dest.noDisplay":
+    "No hay ninguna sesión de escritorio disponible. Inicia el host desde un escritorio local o configura uno virtual.",
+  "computer.dest.autostartDisabled":
+    "El inicio automático está desactivado. Inicia Computer en el host o vuelve a activar el inicio automático.",
   "computer.dest.devices": "Dispositivos",
-  "computer.dest.liveSessions": "Escritorios activos",
+  "computer.dest.liveSessions": "Sesiones de escritorio",
   "computer.dest.myDevices": "Mis equipos",
   "computer.dest.thisDevice": "Este equipo",
   "computer.dest.remoteDevice": "Remoto",
@@ -4940,7 +4950,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "computer.dest.displayCount": "{count, plural, one {# pantalla} other {# pantallas}}",
   "computer.dest.displays": "Pantallas",
   "computer.dest.windows": "Ventanas",
-  "computer.dest.noSessions": "Sin escritorios activos",
+  "computer.dest.noSessions": "No hay sesiones de escritorio",
   "computer.dest.noSessionsHint": "Elige cualquier equipo en Dispositivos para iniciar una sesión inmersiva.",
   "computer.dest.emptyDevicesTitle": "Aún no hay equipos listos",
   "computer.dest.emptyDevicesBody":
@@ -4955,6 +4965,8 @@ export const es: Record<keyof typeof zhCN, string> = {
     "El entorno de ejecución de Ramulus Computer no está instalado o no es compatible con este Host.",
   "computer.dest.startService": "Iniciar servicio",
   "computer.dest.startingService": "Iniciando…",
+  "computer.dest.serviceStartingBody":
+    "El servicio de escritorio se está iniciando. Esta vista se actualizará automáticamente.",
   "computer.dest.recheckService": "Volver a comprobar",
   "computer.dest.handoffBadge": "Te necesita",
   "computer.scale.title": "Escala de pantalla",
@@ -5092,6 +5104,10 @@ export const es: Record<keyof typeof zhCN, string> = {
   "computer.wizard.fgOnly": "Solo en primer plano",
   "computer.wizard.currentSpace": "Espacio actual",
   "computer.wizard.shareLive": "Compartir",
+  "computer.wizard.liveGuideInViewer":
+    "En tiempo real se comparte esta vista con el modelo. El modo estándar envía una captura por pregunta. Las marcas solo aparecen en la vista en directo de Ramulus.",
+  "computer.wizard.liveGuideWithoutAnnotations":
+    "En tiempo real se comparte esta vista con el modelo. El modo estándar envía una captura por pregunta. El agente te guiará con palabras porque aquí no se puede marcar la pantalla.",
   "computer.wizard.liveGuideHint":
     "Live comparte la vista con el modelo. Durante la tarea, Codex o Pi recibe los cambios y resultados de las acciones. Tú tienes el control.",
   "computer.wizard.liveActHint":
@@ -5488,8 +5504,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "ob.platform.tablet": "Tablet · Paneles adaptables",
   "ob.welcome.eyebrow": "Workbench de agentes con prioridad local",
   "ob.welcome.title": "Te damos la bienvenida a Ramulus",
-  "ob.welcome.lead":
-    "Conecta y orquesta tus agentes nativos en un Workbench sereno y expresivo. Tus proyectos, archivos y estado de ejecución permanecen en el Host de tu confianza.",
+  "ob.welcome.lead": "Trabaja con tus agentes en un solo lugar. Tus proyectos y archivos se quedan en tu Host.",
   "ob.welcome.p1Title": "Agentes nativos, una experiencia unificada",
   "ob.welcome.p1Desc":
     "Ejecuta Claude Code, Codex, OpenCode, Pi y más en paralelo, con aprobaciones, preguntas, planes y diffs claros.",
@@ -5503,6 +5518,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "ob.welcome.fine":
     "Son 5 pasos rápidos; salta lo que quieras o vuelve a verlo desde la parte inferior izquierda cuando gustes.",
   "ob.welcome.patHint": "Toca a tu compañero para saludar",
+  "ob.welcome.accountHint":
+    "Inicia sesión para conectar dispositivos sin código QR. También puedes continuar sin cuenta.",
   "ob.atmo.title": "Elige un ambiente cómodo y natural",
   "ob.atmo.lead":
     "El idioma, la paleta de colores y el modo claro/oscuro se aplican al instante en toda la ventana y puedes ajustarlos luego en Ajustes › Apariencia.",
@@ -7758,6 +7775,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "host.pair.cameraResume": "Reanudar vista previa",
   "host.pair.cameraScanTitle": "Escanear código QR del Host",
   "host.pair.cameraScanHint": "Apunta la cámara al código QR de invitación en tu equipo.",
+  "host.pair.cameraSlowHint": "¿Aún no aparece? Acerca el teléfono, reduce los reflejos o elige una foto del QR.",
   "host.pair.browserLinkNotice":
     "Esto parece un enlace de emparejamiento para navegador (/pair#…), que solo sirve para Web/H5 del mismo origen. Para emparejar un Host remoto, crea una invitación de dispositivo en Ajustes › Emparejamiento de dispositivos en ese Host.",
   "host.pair.openInBrowser": "Abrir enlace en el navegador",
@@ -7993,6 +8011,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "sys.runtime.uv.desc": "Cadena de herramientas Python y uvx para servidores MCP en Python y scripts aislados",
   "sys.runtime.rg.name": "ripgrep (rg)",
   "sys.runtime.rg.desc": "Motor rápido de búsqueda de texto completo en espacios de trabajo y código",
+  "sys.runtime.jq.name": "jq",
+  "sys.runtime.jq.desc": "Filtrar datos JSON y extraer campos",
   "sys.runtime.git.name": "Git",
   "sys.runtime.git.desc": "Control de versiones, diferencias, Worktrees de Git e instalación de Skills",
   "sys.runtime.ffmpeg.name": "FFmpeg",
@@ -12625,6 +12645,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "conn.cachedFreshness": "Vista en caché · sincronizado {age} · tus entradas quedan en cola",
   "remoteStart.heroTitle": "Te damos la bienvenida a Ramulus",
   "remoteStart.heroBody": "Conecta tu ordenador para hablar con tus Agents desde aquí.",
+  "remoteStart.accountHint": "Inicia sesión para omitir el código QR. También puedes vincular tu ordenador sin cuenta.",
   "remoteStart.pairComputer": "Vincular un ordenador",
   "remoteStart.runHere": "Ejecutar en este ordenador",
   "remoteStart.npmGuide": "Guía de npm y PWA",

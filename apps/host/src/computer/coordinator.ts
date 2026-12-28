@@ -56,6 +56,7 @@ import {
   type ComputerTarget,
   ComputerVisionCaptureMetrics,
   type CursorPoseAction,
+  DEFAULT_COMPUTER_ANNOTATION_TTL_MS,
   DEFAULT_SENSITIVE_APP_BLOCKLIST,
   type DeviceGrant,
   isCompanionPrincipalReadOnly,
@@ -240,6 +241,8 @@ export interface ComputerCoordinatorOptions {
   isAgentWorkspaceVisible?: (principal: AgentPrincipal, workspaceId: string) => boolean;
   now?: () => number;
   ensureDaemon?: (signal?: AbortSignal) => Promise<boolean>;
+  isDaemonStarting?: () => boolean;
+  startupBlocker?: "disabled" | "no-display";
   probeFallback?: (
     signal: AbortSignal,
     options?: { fresh?: boolean },
@@ -486,6 +489,7 @@ interface EmergencyStopAttempt {
 
 interface ComputerMediaCloser {
   closeSession(sessionId: string, reason?: string): void | Promise<boolean>;
+  viewerAnnotations?(sessionId: string, epoch: number, envelope?: ComputerControlEnvelope): boolean;
 }
 
 export class ComputerCoordinator {
@@ -495,6 +499,8 @@ export class ComputerCoordinator {
   private readonly arch: string;
   private readonly now: () => number;
   private readonly ensureDaemon: ComputerCoordinatorOptions["ensureDaemon"];
+  private readonly isDaemonStarting: ComputerCoordinatorOptions["isDaemonStarting"];
+  private readonly startupBlocker: ComputerCoordinatorOptions["startupBlocker"];
   private readonly probeFallback: ComputerCoordinatorOptions["probeFallback"];
   private readonly onAgentActivity: ComputerCoordinatorOptions["onAgentActivity"];
   private readonly isAgentWorkspaceVisibleFn: ((principal: AgentPrincipal, workspaceId: string) => boolean) | undefined;
@@ -537,7 +543,10 @@ export class ComputerCoordinator {
   private readonly sessionCache = new Map<string, ComputerSession>();
   private readonly sessionAuditRing = new Map<string, ComputerAuditEvent[]>();
   private readonly sessionFiles = new Map<string, ComputerFileTransferRecord[]>();
-  private readonly liveAnnotations = new Map<string, (ComputerLiveAnnotation & { automatic: boolean })[]>();
+  private readonly liveAnnotations = new Map<
+    string,
+    (ComputerLiveAnnotation & { automatic: boolean; expiresAt: number })[]
+  >();
   private readonly latestFrameAnchors = new Map<string, ComputerFrameAnchor | { retired: true; frameSeq: number }>();
   private readonly lastLiveAction = new Map<string, number>();
   private readonly telemetry: ComputerLoopTelemetryStore;
@@ -899,6 +908,8 @@ export class ComputerCoordinator {
     this.arch = options.arch ?? process.arch;
     this.now = options.now ?? Date.now;
     this.ensureDaemon = options.ensureDaemon;
+    this.isDaemonStarting = options.isDaemonStarting;
+    this.startupBlocker = options.startupBlocker;
     this.probeFallback = options.probeFallback;
     this.onAgentActivity = options.onAgentActivity;
     this.isAgentWorkspaceVisibleFn = options.isAgentWorkspaceVisible;
@@ -918,6 +929,13 @@ export class ComputerCoordinator {
     this.liveRunner = new ComputerLiveRunnerManager({
       onStatusChange: (status) => this.liveStatusListeners.get(status.sessionId)?.(status),
       bridge: {
+        supportsLiveAnnotations: (session, expected) => {
+          if (this.ipc.helloInfo()?.capabilities?.liveAnnotations !== false) return true;
+          const viewer =
+            this.mediaBroker?.viewerAnnotations &&
+            (expected || this.mediaBroker.viewerAnnotations(session.id, session.target.geometryEpoch));
+          return viewer ? "viewer" : false;
+        },
         getSession: (sessionId, actor) => this.getSession(sessionId, actor),
         getSettings: () => this.getSettings(),
         takeControl: (sessionId, actor) => this.takeControl(sessionId, actor),
@@ -1237,7 +1255,7 @@ export class ComputerCoordinator {
         this.revokeLeaseInternal(s.id, actor, `lease.${reason}`);
       }
       this.latestFrameAnchors.delete(s.id);
-      if (this.liveAnnotations.delete(s.id) && this.ipc.isConnected()) {
+      if (this.removeAnnotations(s.id) && this.ipc.isConnected()) {
         void this.ipc.overlayAnnotationsClear?.({ sessionId: s.id, targetId: s.targetId, reason }).catch(() => {});
       }
       const current = this.repo.computerSession(s.id);
@@ -1318,6 +1336,8 @@ export class ComputerCoordinator {
   ): Promise<{
     ready: boolean;
     status: "ready" | "permissions-required" | "not-installed" | "unavailable" | "unsupported";
+    starting?: boolean;
+    startupBlocker?: "disabled" | "no-display";
     version: string | null;
     message: string | null;
     connected: boolean;
@@ -1334,7 +1354,10 @@ export class ComputerCoordinator {
     }
     if (this.ipc.isConnected()) {
       try {
-        const hello = this.ipc.helloInfo() ?? (await this.ipc.hello(signal));
+        const cached = this.ipc.helloInfo();
+        // The Linux overlay starts independently and can exit while desktop capture stays healthy.
+        const hello =
+          !cached || (options?.fresh && cached.platform === "linux") ? await this.ipc.hello(signal) : cached;
         let status: "ready" | "permissions-required" | "unavailable" = "ready";
         let message: string | null = null;
         let permissions: { accessibility: boolean; screenRecording: boolean; restartRequired?: boolean } | undefined;
@@ -1399,6 +1422,9 @@ export class ComputerCoordinator {
             ...(hello.capabilities.liveAnnotations !== undefined
               ? { liveAnnotations: hello.capabilities.liveAnnotations }
               : {}),
+            ...(hello.capabilities.liveAnnotations === false && this.mediaBroker?.viewerAnnotations
+              ? { viewerAnnotations: true }
+              : {}),
             ...(hello.capabilities.globalKillSwitch !== undefined
               ? { globalKillSwitch: hello.capabilities.globalKillSwitch }
               : {}),
@@ -1418,7 +1444,8 @@ export class ComputerCoordinator {
       }
     }
 
-    if (this.probeFallback) {
+    const starting = !this.startupBlocker && this.isDaemonStarting?.();
+    if (!starting && this.probeFallback) {
       const probeFn = this.probeFallback;
       if (options?.fresh) {
         this.probeCache.invalidate("fallback");
@@ -1431,11 +1458,21 @@ export class ComputerCoordinator {
       // Never report ready=true when the Host IPC channel itself is disconnected, or subsequent
       // target/session calls will immediately fail with 503.
       const effectiveStatus = probe.status === "ready" ? "unavailable" : probe.status;
-      const effectiveMessage =
-        probe.status === "ready" ? "Ramulus Computer daemon is running, but Host IPC is not connected." : probe.message;
+      const blocker = probe.status === "unavailable" ? this.startupBlocker : undefined;
+      let effectiveMessage = probe.message;
+      if (probe.status === "ready") {
+        effectiveMessage = "Ramulus Computer daemon is running, but Host IPC is not connected.";
+      } else if (blocker === "no-display") {
+        effectiveMessage =
+          "No local desktop session is configured. Start the Host from a desktop or use a virtual desktop.";
+      } else if (blocker === "disabled") {
+        effectiveMessage =
+          "Automatic startup is disabled. Start Ramulus Computer on the Host or re-enable automatic startup.";
+      }
       return {
         ready: false,
         status: effectiveStatus,
+        ...(blocker ? { startupBlocker: blocker } : {}),
         version: probe.version,
         message: effectiveMessage,
         connected: false,
@@ -1443,8 +1480,8 @@ export class ComputerCoordinator {
         arch: this.arch,
         encoders: [],
         capabilities: {
-          pointerShape: true,
-          backgroundInput: true,
+          pointerShape: false,
+          backgroundInput: false,
         },
         activeSessions: sessions.length,
       };
@@ -1453,8 +1490,9 @@ export class ComputerCoordinator {
     return {
       ready: false,
       status: "unavailable",
+      ...(starting ? { starting: true } : {}),
       version: null,
-      message: "Ramulus Computer daemon is not connected.",
+      message: starting ? "Ramulus Computer is starting." : "Ramulus Computer daemon is not connected.",
       connected: false,
       platform: this.platform,
       arch: this.arch,
@@ -4592,7 +4630,7 @@ export class ComputerCoordinator {
     if (media) checks.push(media);
     if (this.recordingOperation?.sessionId === id) checks.push(this.recordingOperation.result);
     checks.push(this.finishSessionRecording(session));
-    if (this.liveAnnotations.delete(id) && this.ipc.isConnected()) {
+    if (this.removeAnnotations(id) && this.ipc.isConnected()) {
       const clear = this.ipc.overlayAnnotationsClear?.(
         { sessionId: id, targetId: session.targetId, reason: "emergency_stop" },
         AbortSignal.timeout(1_500),
@@ -5344,6 +5382,40 @@ export class ComputerCoordinator {
     };
   }
 
+  canShowViewerAnnotations(sessionId: string, actor: ComputerActor, epoch: number): boolean {
+    try {
+      const session = this.getSession(sessionId, actor);
+      this.assertHumanOnly(actor, "Only operators can display Live guides.");
+      this.assertCanControl(session, actor);
+      return (
+        this.ipc.helloInfo()?.capabilities?.liveAnnotations === false &&
+        session.mode === "live" &&
+        session.state !== "stopped" &&
+        session.state !== "closed" &&
+        session.target.geometryEpoch === epoch &&
+        this.getSettings().live.enabled
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private activeAnnotations(sessionId: string) {
+    const now = this.now();
+    return this.liveAnnotations.get(sessionId)?.filter((mark) => mark.expiresAt > now) ?? [];
+  }
+
+  /** Clear viewer state immediately and report whether the driver also needs a clear. */
+  private removeAnnotations(sessionId: string): boolean {
+    if (!this.liveAnnotations.delete(sessionId)) return false;
+    const session = this.getSessionFast(sessionId);
+    if (session)
+      this.mediaBroker?.viewerAnnotations?.(sessionId, session.target.geometryEpoch, {
+        type: "overlay.annotations.clear",
+      });
+    return this.ipc.helloInfo()?.capabilities?.liveAnnotations !== false;
+  }
+
   async upsertAnnotations(
     sessionId: string,
     body: ComputerLiveOverlayUpsertRequest,
@@ -5384,8 +5456,16 @@ export class ComputerCoordinator {
     if (session.preempted && isAutonomousComputerActor(actor)) {
       throw new ComputerError(409, "physical_preempt", "Wait for the user to resume Live before annotating");
     }
-    if (!this.ipc.isConnected() || typeof this.ipc.overlayAnnotationsUpsert !== "function") {
+    const viewerOnly = this.ipc.helloInfo()?.capabilities?.liveAnnotations === false;
+    if (!this.ipc.isConnected() || (!viewerOnly && typeof this.ipc.overlayAnnotationsUpsert !== "function")) {
       throw new ComputerError(503, "computer_unavailable", "The annotation service is unavailable");
+    }
+    if (
+      body.annotations.some(
+        (ann) => ann.geometryEpoch !== undefined && ann.geometryEpoch !== session.target.geometryEpoch,
+      )
+    ) {
+      throw new ComputerError(409, "stale_frame_nack", "The annotation belongs to an earlier view.");
     }
     signal?.throwIfAborted();
     const run = this.liveRunner.getStatus(sessionId).liveRunId;
@@ -5398,33 +5478,37 @@ export class ComputerCoordinator {
     const retirePending = () => {
       if (generation !== this.ipcGeneration || this.liveRunner.getStatus(sessionId).liveRunId !== run) return;
       const manual = new Set(
-        this.liveAnnotations
-          .get(sessionId)
-          ?.filter((a) => !a.automatic)
+        this.activeAnnotations(sessionId)
+          .filter((a) => !a.automatic)
           .map((a) => a.id),
       );
       const ids = body.annotations.map((a) => a.id).filter((id) => !manual.has(id));
       if (ids.length) void this.clearAnnotations(sessionId, ids, actor).catch(() => {});
     };
     scope?.throwIfAborted();
-    scope?.addEventListener("abort", retirePending, { once: true });
-    let receipt: Awaited<ReturnType<PersistentIpcClient["overlayAnnotationsUpsert"]>>;
-    try {
-      receipt = await this.ipc.overlayAnnotationsUpsert(
-        {
-          sessionId,
-          targetId: session.targetId,
-          ...(session.target.pid != null ? { expectedPid: session.target.pid } : {}),
-          annotations: body.annotations,
-          ...(body.replace !== undefined ? { replace: body.replace } : {}),
-          geometryEpoch: session.target.geometryEpoch,
-        },
-        signal,
-      );
-    } catch (err) {
-      throw this.mapIpcError(err);
-    } finally {
-      scope?.removeEventListener("abort", retirePending);
+    if (!viewerOnly) {
+      scope?.addEventListener("abort", retirePending, { once: true });
+      let receipt: Awaited<ReturnType<PersistentIpcClient["overlayAnnotationsUpsert"]>>;
+      try {
+        receipt = await this.ipc.overlayAnnotationsUpsert(
+          {
+            sessionId,
+            targetId: session.targetId,
+            ...(session.target.pid != null ? { expectedPid: session.target.pid } : {}),
+            annotations: body.annotations,
+            ...(body.replace !== undefined ? { replace: body.replace } : {}),
+            geometryEpoch: session.target.geometryEpoch,
+          },
+          signal,
+        );
+      } catch (err) {
+        throw this.mapIpcError(err);
+      } finally {
+        scope?.removeEventListener("abort", retirePending);
+      }
+      if (!receipt?.ok || (body.annotations.length > 0 && receipt.count === 0)) {
+        throw new ComputerError(503, "computer_unavailable", "The driver did not accept the annotation");
+      }
     }
     scope?.throwIfAborted();
     // A turn may have been interrupted while the driver was drawing. A
@@ -5445,13 +5529,27 @@ export class ComputerCoordinator {
     ) {
       throw new ComputerError(409, "live_target_changed", "Sharing changed before the annotation was confirmed.");
     }
-    if (!receipt?.ok || (body.annotations.length > 0 && receipt.count === 0)) {
-      throw new ComputerError(503, "computer_unavailable", "The driver did not accept the annotation");
+    if (viewerOnly) {
+      const epoch = session.target.geometryEpoch;
+      const sent = this.mediaBroker?.viewerAnnotations?.(sessionId, epoch, {
+        type: "overlay.annotations.upsert",
+        annotations: body.annotations.map((ann) => ({ ...ann, geometryEpoch: epoch })),
+        replace: body.replace ?? false,
+      });
+      if (!sent)
+        throw new ComputerError(503, "computer_unavailable", "Open the Live view in Ramulus to see annotations.");
     }
-    const existing = body.replace ? [] : (this.liveAnnotations.get(sessionId) ?? []);
+    const existing = body.replace ? [] : this.activeAnnotations(sessionId);
     const merged = new Map(existing.map((a) => [a.id, a]));
+    const now = this.now();
     for (const ann of body.annotations) {
-      merged.set(ann.id, { ...ann, automatic, geometryEpoch: ann.geometryEpoch ?? session.target.geometryEpoch });
+      merged.delete(ann.id);
+      merged.set(ann.id, {
+        ...ann,
+        automatic,
+        geometryEpoch: ann.geometryEpoch ?? session.target.geometryEpoch,
+        expiresAt: now + (ann.ttlMs || DEFAULT_COMPUTER_ANNOTATION_TTL_MS),
+      });
     }
     const nextList = [...merged.values()].slice(-32);
     this.liveAnnotations.set(sessionId, nextList);
@@ -5469,7 +5567,7 @@ export class ComputerCoordinator {
     const session = this.getSession(sessionId, actor);
     this.assertCanControl(session, actor);
     signal?.throwIfAborted();
-    const existing = this.liveAnnotations.get(sessionId) ?? [];
+    const existing = this.activeAnnotations(sessionId);
     let cleared = 0;
     if (ids && ids.length > 0) {
       const idSet = new Set(ids);
@@ -5487,7 +5585,15 @@ export class ComputerCoordinator {
       this.liveAnnotations.delete(sessionId);
     }
 
-    if (this.ipc.isConnected() && typeof this.ipc.overlayAnnotationsClear === "function") {
+    this.mediaBroker?.viewerAnnotations?.(sessionId, session.target.geometryEpoch, {
+      type: "overlay.annotations.clear",
+      ...(ids?.length ? { ids } : {}),
+    });
+    if (
+      this.ipc.isConnected() &&
+      this.ipc.helloInfo()?.capabilities?.liveAnnotations !== false &&
+      typeof this.ipc.overlayAnnotationsClear === "function"
+    ) {
       await this.ipc
         .overlayAnnotationsClear(
           {
@@ -5608,8 +5714,12 @@ export class ComputerCoordinator {
     if (currentMode === "live" && (targetMode === "background" || replacingTarget)) {
       this.cancelLiveStart(sessionId);
       await this.liveRunner.stop(sessionId).catch(() => {});
-      this.liveAnnotations.delete(sessionId);
-      if (this.ipc.isConnected() && typeof this.ipc.overlayAnnotationsClear === "function") {
+      this.removeAnnotations(sessionId);
+      if (
+        this.ipc.isConnected() &&
+        this.ipc.helloInfo()?.capabilities?.liveAnnotations !== false &&
+        typeof this.ipc.overlayAnnotationsClear === "function"
+      ) {
         await this.ipc
           .overlayAnnotationsClear(
             { sessionId, targetId: session.targetId, reason: req.reason ?? "handoff-bg" },
@@ -5745,8 +5855,7 @@ export class ComputerCoordinator {
       paused = true;
     }
 
-    if (this.liveAnnotations.has(sessionId)) {
-      this.liveAnnotations.delete(sessionId);
+    if (this.removeAnnotations(sessionId)) {
       if (this.ipc.isConnected() && typeof this.ipc.overlayAnnotationsClear === "function") {
         void this.ipc
           .overlayAnnotationsClear({ sessionId, targetId: session.targetId, reason: reason ?? "voice_barge_in" })
@@ -6066,9 +6175,8 @@ export class ComputerCoordinator {
     const signal = this.liveRunner.beginStandardCorrection(sessionId, liveRunId, actor.actorId, pendingCommandId);
     this.retireFrame(sessionId);
     this.lastLiveAction.delete(sessionId);
-    const old = this.liveAnnotations
-      .get(sessionId)
-      ?.filter((a) => a.automatic)
+    const old = this.activeAnnotations(sessionId)
+      .filter((a) => a.automatic)
       .map((a) => a.id);
     if (old?.length) void this.clearAnnotations(sessionId, old, actor).catch(() => {});
     return signal;
@@ -6097,7 +6205,7 @@ export class ComputerCoordinator {
     }
     const closing = this.liveRunner.stop(sessionId);
     this.latestFrameAnchors.delete(sessionId);
-    if (this.liveAnnotations.delete(sessionId) && this.ipc.isConnected()) {
+    if (this.removeAnnotations(sessionId) && this.ipc.isConnected()) {
       void this.ipc
         .overlayAnnotationsClear?.({ sessionId, targetId: session.targetId, reason: "live_stopped" })
         .catch(() => {});

@@ -727,14 +727,85 @@ button.comp-hud-stop {
   color: var(--status-attention);
 }
 
-.comp-banner.is-stopped {
-  border-color: color-mix(in oklab, var(--status-error) 48%, var(--glass-border));
-  background: color-mix(in oklab, var(--status-error) 11%, var(--glass-pop));
-  color: var(--text);
+.mob-top-actions > .comp-end-session {
+  position: relative;
+  height: calc(var(--mob-top-pill-h) - 4px);
+  overflow: visible;
 }
 
-.comp-banner.is-stopped > .i {
+.mob-top-actions > .comp-end-session::after {
+  content: "";
+  position: absolute;
+  inset: calc((100% - 44px) / 2) 0;
+}
+
+.comp-tab.comp-stopped {
+  overflow: auto;
+  padding: max(16px, var(--sat-eff)) 16px max(16px, var(--sab-eff));
+  background: var(--stage-fill);
+}
+
+.comp-stopped-exit {
+  align-self: flex-start;
+  flex: none;
+}
+
+.comp-stopped-content {
+  display: flex;
+  align-items: center;
+  flex: none;
+  flex-direction: column;
+  text-align: center;
+  width: min(380px, 100%);
+  margin: auto;
+  padding: 20px;
+  gap: 8px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.comp-stopped-mark {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: 4px;
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, var(--status-error) 10%, var(--raised));
   color: var(--status-error);
+}
+
+.comp-stopped-content strong {
+  font-size: var(--text-title);
+}
+
+.comp-stopped-content p {
+  margin: 0;
+  color: var(--secondary);
+  font-size: var(--text-meta);
+}
+
+.comp-stopped-actions,
+.comp-center-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  margin-top: 12px;
+}
+
+.comp-stopped-actions > button,
+.comp-center-actions > button {
+  flex: 1 1 120px;
+  height: auto;
+  min-height: 44px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.comp-center-actions {
+  margin-top: auto;
+  flex: none;
 }
 
 .comp-banner-copy {
@@ -844,14 +915,6 @@ button.comp-hud-stop {
 
 .comp-tab[data-touch-layout="true"] .comp-stage-frame[data-state="handoff_waiting"]::after {
   box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--status-attention) 76%, transparent);
-}
-
-.comp-stage-frame[data-state="stopped"] {
-  border-color: var(--status-error);
-}
-
-.comp-tab[data-touch-layout="true"] .comp-stage-frame[data-state="stopped"]::after {
-  box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--status-error) 76%, transparent);
 }
 
 @keyframes comp-breath {
@@ -1004,7 +1067,7 @@ button.comp-hud-stop {
 }
 
 .comp-reconnect-copy {
-  flex: 1 1 145px;
+  flex: 1 1 auto;
   display: grid;
   min-inline-size: 0;
   gap: 2px;
@@ -1016,6 +1079,7 @@ button.comp-hud-stop {
 }
 
 .comp-reconnect-actions {
+  max-inline-size: 100%;
   margin-inline-start: auto;
   flex-wrap: wrap;
   display: flex;
@@ -1039,6 +1103,23 @@ button.comp-hud-stop {
   user-select: none;
 }
 
+.comp-viewer-guides {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 2px #0006);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .comp-guide-countdown {
+    animation: comp-guide-elapse linear forwards;
+  }
+}
+@keyframes comp-guide-elapse {
+  to {
+    stroke-dashoffset: 1;
+  }
+}
 .comp-video-overlay {
   position: absolute;
   pointer-events: none;
@@ -4786,9 +4867,6 @@ button.comp-hud-stop {
 }
 
 .comp-center-stop {
-  flex-shrink: 0;
-  margin-top: auto;
-  min-height: 44px;
   border-radius: var(--radius-pill);
   border: 1px solid color-mix(in oklab, var(--status-error) 40%, var(--border));
   background: color-mix(in oklab, var(--status-error) 12%, var(--raised));

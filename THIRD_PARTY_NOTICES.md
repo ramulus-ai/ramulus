@@ -31,7 +31,7 @@ The [wayland-protocols-plasma 0.3.12](https://crates.io/crates/wayland-protocols
 
 ## Desktop tools
 
-The release installer includes [uv and uvx](https://github.com/astral-sh/uv/tree/0.8.3) and [ripgrep](https://github.com/BurntSushi/ripgrep/tree/14.1.1). See the accompanying distribution notices for the license texts. Bun and Git for Windows are separate installations. Their respective [Bun](https://github.com/oven-sh/bun/blob/main/LICENSE.md) and [Git](https://github.com/git-for-windows/git/blob/main/COPYING) terms apply to those downloads.
+The release installer includes [uv and uvx](https://github.com/astral-sh/uv/tree/0.8.3), [ripgrep](https://github.com/BurntSushi/ripgrep/tree/14.1.1) and [jq](https://github.com/jqlang/jq/tree/jq-1.8.2). The accompanying distribution notices include the license texts for these tools and the Oniguruma and decNumber components of jq. Bun and Git for Windows are separate installations. Their respective [Bun](https://github.com/oven-sh/bun/blob/main/LICENSE.md) and [Git](https://github.com/git-for-windows/git/blob/main/COPYING) terms apply to those downloads.
 
 ## iOS dependencies
 

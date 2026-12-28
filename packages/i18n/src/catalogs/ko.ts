@@ -1,4 +1,5 @@
 import { deviceMessages } from "./device-messages.ts";
+import { installMessages } from "./install-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Korean (ko) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
@@ -9,6 +10,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const ko: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...installMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -4534,6 +4536,9 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "대화 옆에 파일과 변경 사항을 열고 창을 다시 사용합니다. 수동 분할은 유지합니다.",
   "set.general.openModeTabSub": "현재 패널에 새 탭으로 열며, 수동으로 실행할 때만 화면을 분할합니다.",
   "set.general.conversation": "대화",
+  "set.general.autoExpandToolGroups": "실행 중인 도구 그룹 자동 펼치기",
+  "set.general.autoExpandToolGroupsSub":
+    "실행이 끝나면 그룹이 접힙니다. 직접 펼쳤거나 단계를 확인 중인 그룹은 열린 상태로 유지됩니다.",
   "set.general.collapseCompletedWork": "완료 후 작업 과정 접기",
   "set.general.collapseCompletedWorkSub": "진행 상황과 작업 단계를 최종 답변 위에 펼쳐 볼 수 있는 요약으로 묶습니다.",
   "set.general.closeTabsOnArchive": "보관 시 대화 탭 닫기",
@@ -4760,8 +4765,13 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "computer.dest.title": "컴퓨터",
   "computer.dest.subtitle": "페어링된 원격 컴퓨터나 로컬 화면에 연결해 방해 없이 몰입형으로 제어하세요.",
   "computer.dest.pairDevice": "컴퓨터 페어링",
+  "computer.dest.hostsOnline": "온라인 호스트",
+  "computer.dest.noDisplay":
+    "사용할 수 있는 데스크톱 세션이 없습니다. 로컬 데스크톱에서 호스트를 시작하거나 가상 데스크톱을 설정하세요.",
+  "computer.dest.autostartDisabled":
+    "자동 시작이 꺼져 있습니다. 호스트에서 Computer를 시작하거나 자동 시작을 다시 켜세요.",
   "computer.dest.devices": "기기",
-  "computer.dest.liveSessions": "활성 데스크톱",
+  "computer.dest.liveSessions": "데스크톱 세션",
   "computer.dest.myDevices": "내 컴퓨터",
   "computer.dest.thisDevice": "이 컴퓨터",
   "computer.dest.remoteDevice": "원격",
@@ -4789,7 +4799,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "computer.dest.displayCount": "디스플레이 {count}개",
   "computer.dest.displays": "디스플레이",
   "computer.dest.windows": "앱 창",
-  "computer.dest.noSessions": "활성 데스크톱 없음",
+  "computer.dest.noSessions": "데스크톱 세션 없음",
   "computer.dest.noSessionsHint": "기기 목록에서 컴퓨터를 선택하면 몰입형 세션을 시작할 수 있습니다.",
   "computer.dest.emptyDevicesTitle": "아직 준비된 컴퓨터가 없습니다",
   "computer.dest.emptyDevicesBody":
@@ -4804,6 +4814,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
     "이 Host에 Ramulus Computer 런타임이 설치되어 있지 않거나 지원되지 않습니다.",
   "computer.dest.startService": "서비스 시작",
   "computer.dest.startingService": "시작 중…",
+  "computer.dest.serviceStartingBody": "데스크톱 서비스를 시작하고 있습니다. 연결되면 자동으로 새로 고침됩니다.",
   "computer.dest.recheckService": "다시 확인",
   "computer.dest.handoffBadge": "인계 대기",
   "computer.scale.title": "화면 배율",
@@ -4940,6 +4951,10 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "computer.wizard.fgOnly": "포그라운드 전용",
   "computer.wizard.currentSpace": "현재 스페이스",
   "computer.wizard.shareLive": "공유",
+  "computer.wizard.liveGuideInViewer":
+    "실시간 모드는 이 화면을 모델과 공유하고 표준 모드는 질문할 때마다 스크린샷을 보냅니다. 안내 표시는 Ramulus 실시간 화면에만 나타납니다.",
+  "computer.wizard.liveGuideWithoutAnnotations":
+    "실시간 모드는 이 화면을 모델과 공유하고 표준 모드는 질문할 때마다 스크린샷을 보냅니다. 이 환경에서는 화면에 표시할 수 없어 에이전트가 말로 안내합니다.",
   "computer.wizard.liveGuideHint":
     "Live는 모델과 화면을 공유합니다. 작업 중 Codex 또는 Pi가 화면 변경 사항과 작업 결과를 받습니다. 직접 조작하세요.",
   "computer.wizard.liveActHint":
@@ -5321,8 +5336,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "ob.platform.tablet": "태블릿 · 적응형 시트",
   "ob.welcome.eyebrow": "로컬 우선 Agent 워크벤치",
   "ob.welcome.title": "Ramulus에 오신 것을 환영합니다",
-  "ob.welcome.lead":
-    "하나의 차분하고 직관적인 워크벤치에서 네이티브 Agent를 연결하고 조율하세요. 프로젝트, 파일, 실행 상태는 모두 신뢰할 수 있는 Host에 그대로 유지됩니다.",
+  "ob.welcome.lead": "한곳에서 여러 Agent와 함께 작업하세요. 프로젝트와 파일은 Host에 그대로 남습니다.",
   "ob.welcome.p1Title": "네이티브 Agent, 하나의 정교한 경험",
   "ob.welcome.p1Desc":
     "Claude Code, Codex, OpenCode, Pi 등을 나란히 실행하세요. 승인, 질문, 계획, 변경 사항 비교까지 한눈에 관리할 수 있습니다.",
@@ -5335,6 +5349,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "ob.welcome.start": "둘러보기 시작",
   "ob.welcome.fine": "간단한 5단계입니다. 언제든 건너뛰거나 왼쪽 아래에서 다시 볼 수 있습니다.",
   "ob.welcome.patHint": "파트너를 눌러 인사해 보세요",
+  "ob.welcome.accountHint": "로그인하면 QR 코드 없이 기기를 연결할 수 있어요. 계정 없이도 계속할 수 있어요.",
   "ob.atmo.title": "편안하게 몰입할 수 있는 분위기 설정",
   "ob.atmo.lead":
     "언어, 색상 팔레트, 라이트/다크 모드는 창 전체에 즉시 적용되며 설정 › 모양에서 언제든 변경할 수 있습니다.",
@@ -7501,6 +7516,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "host.pair.cameraResume": "미리보기 재개",
   "host.pair.cameraScanTitle": "Host QR 코드 스캔",
   "host.pair.cameraScanHint": "컴퓨터 화면에 표시된 초대 QR 코드에 카메라를 비추세요.",
+  "host.pair.cameraSlowHint": "아직 인식되지 않나요? 가까이 이동하거나 반사를 줄이거나 QR 사진을 선택하세요.",
   "host.pair.browserLinkNotice":
     "브라우저 페어링 링크(/pair#…)로 보입니다. 이 링크는 동일 출처 Web/H5 전용입니다. 원격 Host를 페어링하려면 해당 Host의 설정 › 기기 페어링에서 기기 초대를 생성하세요.",
   "host.pair.openInBrowser": "브라우저에서 링크 열기",
@@ -7726,6 +7742,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "sys.runtime.uv.desc": "Python MCP 서버 및 격리 스크립트용 Python 및 uvx 도구 체인",
   "sys.runtime.rg.name": "ripgrep (rg)",
   "sys.runtime.rg.desc": "고속 워크스페이스 및 코드 전문 검색 엔진",
+  "sys.runtime.jq.name": "jq",
+  "sys.runtime.jq.desc": "JSON 데이터 필터링 및 필드 추출",
   "sys.runtime.git.name": "Git",
   "sys.runtime.git.desc": "버전 관리, diff, Git Worktree 및 Skills 설치",
   "sys.runtime.ffmpeg.name": "FFmpeg",
@@ -12173,6 +12191,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "conn.cachedFreshness": "캐시 보기 · {age} 동기화됨 · 입력과 승인은 자동 보관",
   "remoteStart.heroTitle": "Ramulus에 오신 것을 환영합니다",
   "remoteStart.heroBody": "컴퓨터를 연결하고 여기서 Agent와 대화하세요.",
+  "remoteStart.accountHint": "로그인하면 QR 코드를 스캔할 필요가 없어요. 계정 없이도 컴퓨터를 페어링할 수 있어요.",
   "remoteStart.pairComputer": "컴퓨터 연결",
   "remoteStart.runHere": "이 컴퓨터에서 실행",
   "remoteStart.npmGuide": "npm 및 PWA 가이드",

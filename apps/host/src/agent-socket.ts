@@ -7,7 +7,7 @@ import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join, resolve } from "node:path";
 import { getRequestListener } from "@hono/node-server";
-import { listenAtomicIpcServer, MAX_UNIX_SOCKET_PATH_BYTES } from "@ramulus/host-service/ipc-endpoint";
+import { listenAtomicIpcServer, needsShortUnixSocketPath } from "@ramulus/host-service/ipc-endpoint";
 
 export interface AgentSocketServer {
   readonly socketPath: string;
@@ -19,7 +19,7 @@ export function resolveAgentSocketPath(dataDir: string, platform: NodeJS.Platfor
   if (platform === "win32") return null;
   const canonicalDataDir = resolve(dataDir);
   const direct = join(canonicalDataDir, "agent.sock");
-  if (Buffer.byteLength(direct, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES) {
+  if (!needsShortUnixSocketPath(direct, platform)) {
     return direct;
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : null;

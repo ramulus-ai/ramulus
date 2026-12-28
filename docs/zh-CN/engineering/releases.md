@@ -57,7 +57,7 @@ pnpm release prepare stable "Fix Host reconnect" --scope host-npm
 - **`scope=rehearsal`（快速无签名排演）：**
   可在任意分支无密钥运行。使用轻量 Rust 优化（`opt-level=1`、关闭 LTO）和快速压缩，跑完原生冒烟验证且不创建 Draft Release。仅在专门测试证书时在 `main`/`release/*` 上开启 `sign_macos=true` 或 `require_signing=true`。
 
-macOS 的 Stable、Beta、Nightly 和签名排演均在恢复 Rust 依赖缓存前设置 ThinLTO 和 8 个代码生成单元。两个架构分别从锁定的提交构建 Computer 驱动，确保内嵌的提交号准确。原生许可证审计会与驱动构建重叠执行，固定版本的 uv 与 ripgrep 也会并行进行各自的下载或源码构建。Desktop 任务摘要会列出编译耗时、签名前体积和缓存是否精确命中。Host 归档和最终发布包上传到 Actions 时跳过二次压缩。ZIP 与 DMG 归档检查现在使用独立的临时解压目录和挂载点并行执行，同时保留签名、公证、Gatekeeper 和 Finder 布局检查。安装包压缩方式和签名校验保持不变。
+macOS 的 Stable、Beta、Nightly 和签名排演均在恢复 Rust 依赖缓存前设置 ThinLTO 和 8 个代码生成单元。两个架构分别从锁定的提交构建 Computer 驱动，确保内嵌的提交号准确。原生许可证审计会与驱动构建重叠执行，脚本会并行下载或构建固定版本的 uv、ripgrep 和 jq。Desktop 任务摘要会列出编译耗时、签名前体积和缓存是否精确命中。Host 归档和最终发布包上传到 Actions 时跳过二次压缩。ZIP 与 DMG 归档检查现在使用独立的临时解压目录和挂载点并行执行，同时保留签名、公证、Gatekeeper 和 Finder 布局检查。安装包压缩方式和签名校验保持不变。
 
 ### 直装版前端补丁
 
@@ -188,7 +188,7 @@ node scripts/release-policy.mjs plan --channel nightly --manifest manifest.json 
 ## 分发声明与钉死运行时
 
 运行 `pnpm check:licenses`、`pnpm computer:check-licenses` 和 `node --test scripts/distribution-notices.test.mjs`。
-- 5 平台 `uv` 与 `ripgrep` 版本及 SHA-256 统一维护在唯一文件 [scripts/runtime-pins.json](../../../scripts/runtime-pins.json)，由 [stage-release-runtimes.sh](../../../scripts/stage-release-runtimes.sh) 与 [distribution-notices.mjs](../../../scripts/distribution-notices.mjs) 共同读取。升级版本时同步更新 `runtime-pins.json` 与 `scripts/licenses/` 下的许可证原文。
+- 5 平台 `uv`、`ripgrep` 和 `jq` 版本及 SHA-256 统一维护在唯一文件 [scripts/runtime-pins.json](../../../scripts/runtime-pins.json)，由 [stage-release-runtimes.sh](../../../scripts/stage-release-runtimes.sh) 与 [distribution-notices.mjs](../../../scripts/distribution-notices.mjs) 共同读取。升级版本时同步更新 `runtime-pins.json` 与 `scripts/licenses/` 下的许可证原文。
 - 每个镜像站点的 Linux 安装包旁须同时保留 `Ramulus-computer-source.tar.gz`，保障用户按 LGPL 2.1 重建替换 `wayland-protocols-plasma` 并通过 `RAMULUS_COMPUTER_BIN` 加载。
 
 ## 故障恢复与旧版平滑迁移

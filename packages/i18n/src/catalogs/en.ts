@@ -1,4 +1,5 @@
 import { deviceMessages } from "./device-messages.ts";
+import { installMessages } from "./install-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // en catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
@@ -8,6 +9,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const en: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...installMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
   "window.new": "New Window",
@@ -129,7 +131,7 @@ export const en: Record<keyof typeof zhCN, string> = {
     "Use ramulus-native-cli to inspect the device in this screenshot. Verify the target {target} before acting.",
   "nativeCli.title": "Native CLI tools",
   "nativeCli.declare": "Choose the tools this Skill uses. The Agent will flag missing tools when needed.",
-  "nativeCli.sub": "Check and download GitHub, Android and Xcode tools",
+  "nativeCli.sub": "Check and install code review and mobile development tools",
   "nativeCli.lead": "Install and check tools on the selected Host. Verify sign-in and device access separately.",
   "nativeCli.status.found": "Found",
   "nativeCli.status.sdk": "SDK only",
@@ -4710,6 +4712,9 @@ export const en: Record<keyof typeof zhCN, string> = {
     "Open files, diffs and related items beside the conversation. Reuse that pane and preserve manual splits.",
   "set.general.openModeTabSub": "Opens tabs in the current pane; splits only when triggered manually.",
   "set.general.conversation": "Conversation",
+  "set.general.autoExpandToolGroups": "Auto-expand running tool groups",
+  "set.general.autoExpandToolGroupsSub":
+    "Groups collapse when they finish unless you opened them manually or are reading a step.",
   "set.general.collapseCompletedWork": "Collapse work after completion",
   "set.general.collapseCompletedWorkSub":
     "Group progress updates and steps into one expandable summary above the final reply.",
@@ -4938,8 +4943,13 @@ export const en: Record<keyof typeof zhCN, string> = {
   "computer.dest.title": "Computers",
   "computer.dest.subtitle": "Connect to paired remote machines or local displays with zero-distraction immersion.",
   "computer.dest.pairDevice": "Pair computer",
+  "computer.dest.hostsOnline": "Hosts online",
+  "computer.dest.noDisplay":
+    "No desktop session is available. Start the Host from a local desktop or set up a virtual desktop.",
+  "computer.dest.autostartDisabled":
+    "Automatic startup is off. Start Computer on the Host or re-enable automatic startup.",
   "computer.dest.devices": "Devices",
-  "computer.dest.liveSessions": "Active desktops",
+  "computer.dest.liveSessions": "Desktop sessions",
   "computer.dest.myDevices": "My computers",
   "computer.dest.thisDevice": "This computer",
   "computer.dest.remoteDevice": "Remote",
@@ -4966,7 +4976,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "computer.dest.displayCount": "{count, plural, one {# display} other {# displays}}",
   "computer.dest.displays": "Displays",
   "computer.dest.windows": "Windows",
-  "computer.dest.noSessions": "No active desktops",
+  "computer.dest.noSessions": "No desktop sessions",
   "computer.dest.noSessionsHint": "Pick any computer from Devices to start an immersive session.",
   "computer.dest.emptyDevicesTitle": "No computers ready yet",
   "computer.dest.emptyDevicesBody": "Pair a remote Mac, Windows, or Linux Host to control its desktop from anywhere.",
@@ -4979,6 +4989,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "computer.dest.serviceNotInstalledBody": "Ramulus Computer runtime is not installed or not supported on this Host.",
   "computer.dest.startService": "Start service",
   "computer.dest.startingService": "Starting…",
+  "computer.dest.serviceStartingBody": "The desktop service is starting. This view will update automatically.",
   "computer.dest.recheckService": "Recheck",
   "computer.dest.handoffBadge": "Needs you",
   "computer.scale.title": "Display scaling",
@@ -5112,6 +5123,10 @@ export const en: Record<keyof typeof zhCN, string> = {
   "computer.wizard.fgOnly": "Foreground only",
   "computer.wizard.currentSpace": "Current space",
   "computer.wizard.shareLive": "Share",
+  "computer.wizard.liveGuideInViewer":
+    "Realtime shares this view with the model. Standard sends a screenshot per question. Guide marks appear only in the Ramulus Live view.",
+  "computer.wizard.liveGuideWithoutAnnotations":
+    "Realtime shares this view with the model. Standard sends a screenshot per question. The Agent can guide you verbally. On-screen annotations are unavailable.",
   "computer.wizard.liveGuideHint":
     "Live shares this view with the model. During a task, Codex or Pi sees changes and action results. You control the computer.",
   "computer.wizard.liveActHint":
@@ -5506,8 +5521,7 @@ export const en: Record<keyof typeof zhCN, string> = {
 
   "ob.welcome.eyebrow": "Local-first Agent Workbench",
   "ob.welcome.title": "Welcome to Ramulus",
-  "ob.welcome.lead":
-    "Connect and orchestrate your native Agents in one calm, expressive workbench. Projects, files, and execution state stay on the Host you trust.",
+  "ob.welcome.lead": "Work with your Agents in one place. Your projects and files stay on your Host.",
   "ob.welcome.p1Title": "Native Agents, unified craft",
   "ob.welcome.p1Desc":
     "Run Claude Code, Codex, OpenCode, Pi, and more side by side—with clear approvals, questions, plans, and diffs.",
@@ -5520,6 +5534,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "ob.welcome.start": "Begin guided tour",
   "ob.welcome.fine": "5 quick steps—skip anything or replay anytime from the bottom-left.",
   "ob.welcome.patHint": "Tap your companion to say hi",
+  "ob.welcome.accountHint": "Sign in to connect without a QR code. You can continue without an account.",
 
   "ob.atmo.title": "Set an atmosphere that feels effortless",
   "ob.atmo.lead":
@@ -7740,6 +7755,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "host.pair.cameraResume": "Resume preview",
   "host.pair.cameraScanTitle": "Scan Host QR code",
   "host.pair.cameraScanHint": "Point the camera at the invitation QR code on your computer.",
+  "host.pair.cameraSlowHint": "Still looking? Move closer, reduce glare, or choose a QR photo.",
   "host.pair.browserLinkNotice":
     "This looks like a browser pairing link (/pair#…), which is for same-origin Web/H5 only. To pair a remote Host, create a Device Invitation in Settings › Device pairing on that Host.",
   "host.pair.openInBrowser": "Open link in browser",
@@ -7968,6 +7984,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "sys.runtime.uv.desc": "Python & uvx toolchain for Python MCP servers and isolated scripts",
   "sys.runtime.rg.name": "ripgrep (rg)",
   "sys.runtime.rg.desc": "Fast full-text workspace and code search engine",
+  "sys.runtime.jq.name": "jq",
+  "sys.runtime.jq.desc": "Filter JSON data and extract fields",
   "sys.runtime.git.name": "Git",
   "sys.runtime.git.desc": "Version control, diff, Git worktrees and Skills installation",
   "sys.runtime.ffmpeg.name": "FFmpeg",
@@ -12591,6 +12609,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "conn.cachedFreshness": "Cached view · synced {age} · drafts & answers stay queued",
   "remoteStart.heroTitle": "Welcome to Ramulus",
   "remoteStart.heroBody": "Connect your computer to chat with your Agents.",
+  "remoteStart.accountHint": "Sign in to skip the QR code, or pair your computer without an account.",
   "remoteStart.pairComputer": "Pair a computer",
   "remoteStart.runHere": "Run on this computer",
   "remoteStart.npmGuide": "npm + PWA guide",

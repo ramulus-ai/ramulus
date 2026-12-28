@@ -1,7 +1,6 @@
 /* Deferred NewAgent sub-tray, Session Setup Studio & Orchestration Pickers CSS — loaded on demand. */
 
-/* The tray starts at the composer edge so its tint never shows through the editor. */
-.new-account-summary {
+.new-account-notice {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -16,12 +15,6 @@
   text-wrap: balance;
   word-break: keep-all;
   overflow-wrap: anywhere;
-}
-
-.new-account-summary strong {
-  display: block;
-  color: var(--text);
-  font-weight: 600;
 }
 
 :is(.newwrap, .mob-create-stage) .blocked-note > .link-btn {
@@ -40,11 +33,12 @@
   }
 }
 @media (max-height: 500px) {
-  .newwrap:has(> .new-account-summary) > .newwrap-mascot {
+  .newwrap:has(> .new-account-notice) > .newwrap-mascot {
     display: none;
   }
 }
 
+/* The tray starts at the composer edge so its tint never shows through the editor. */
 .new-composer-tray {
   --tray-inset: 16px;
   position: relative;
@@ -288,7 +282,7 @@
   .new-tray-row .new-orch-chip.is-compact-mode.is-active .orch-chip-v {
     max-width: 46px;
   }
-  .new-tray-row .new-orch-aux.is-active > span:not(.orch-dock-count) {
+  .new-tray-row .new-orch-aux.is-active > span:not(.orch-dock-count, .tray-account-name) {
     max-width: 52px;
   }
   .new-tray-row .new-orch-aux.is-peer .tray-peer-lbl {
@@ -303,6 +297,28 @@
   }
   .new-tray-row .new-target-wt .tray-lbl-branch {
     max-width: 58px;
+  }
+}
+
+@container tray (max-width: 500px) {
+  /* Reserve room for the selected name. Keep customized controls and counts visible. */
+  .new-tray-row:has(.tray-account-name)
+    :is(
+      .is-compact-mode:not(.is-active),
+      .is-builtins:not(.is-active, .is-off),
+      .new-target-wt:not(.is-active),
+      .new-target-history
+    ) {
+    flex: none;
+    width: clamp(32px, 13cqi, 44px);
+    justify-content: center;
+
+    :is(.orch-chip-v, .tray-lbl-short, .tray-lbl-tiny) {
+      display: none;
+    }
+  }
+  .new-tray-row:has(.tray-account-name) :is(.new-orch-aux-grp, .new-tray-right) {
+    gap: 3px;
   }
 }
 

@@ -52,7 +52,6 @@ import { openAuthWizard } from "../settings/agents/AuthWizard.tsx";
 import { statusChip } from "../settings/agents/readiness.ts";
 import { canManageAgentAuth } from "../settings/agents/use-agent-software.ts";
 import { useWebStepUpStatus } from "../settings/agents/use-step-up.ts";
-import { openCloudSignInDialog } from "../settings/host/CloudSignInDialog.tsx";
 import { HostNetworkGuide, PairHostFlow } from "../settings/host/HostConnections.tsx";
 import { HostQrCameraViewfinder, useHostQrCamera } from "../settings/host/HostQrCamera.tsx";
 import { useCssZoom, useFormTier, useShell, useViewport } from "../shell/context.ts";
@@ -110,6 +109,8 @@ import {
   TypographyPreviewArt,
   WelcomeHeroArt,
 } from "./OnboardingArt.tsx";
+import { WelcomeMascot } from "./WelcomeMascot.tsx";
+import { WelcomeSignIn } from "./WelcomeSignIn.tsx";
 
 type StepId = "welcome" | "connect" | "look" | "typography" | "layout" | "ready";
 
@@ -985,6 +986,7 @@ export function Onboarding() {
               {step.id === "welcome" ? (
                 <WelcomeStep
                   profile={profile}
+                  appearance={previewAppearance}
                   isMobileRemote={isMobileRemote}
                   isHostConnected={isHostConnected}
                   hostName={hostDisplayName}
@@ -1266,31 +1268,24 @@ function OnboardingAccountIdentity({ user }: { user: CloudUser }) {
 }
 
 function WelcomeAccount() {
-  const api = useShell();
   const t = useT();
   const account = useCloudAccountState();
   if (account.hostStatus?.enabled === false) return null;
   const user = activeCloudUser(account);
 
+  if (!user) {
+    return <WelcomeSignIn controlPlaneUrl={account.hostStatus?.controlPlaneUrl} hint={t("ob.welcome.accountHint")} />;
+  }
   return (
-    <div className="ob-welcome-account">
-      {user ? (
-        <OnboardingAccountIdentity user={user} />
-      ) : (
-        <>
-          <button type="button" className="btn" aria-haspopup="dialog" onClick={() => openCloudSignInDialog(api)}>
-            <Icon name="user" cls="sm" />
-            <span>{t("cloudAccount.signInCta")}</span>
-          </button>
-          <span>{t("cloudAccount.optionalBadge")}</span>
-        </>
-      )}
+    <div className="welcome-account">
+      <OnboardingAccountIdentity user={user} />
     </div>
   );
 }
 
 function WelcomeStep({
   profile,
+  appearance,
   isMobileRemote,
   isHostConnected,
   hostName,
@@ -1307,6 +1302,7 @@ function WelcomeStep({
   onAdoptLocalService,
 }: {
   profile: OnboardingProfile;
+  appearance: CompanionAppearance;
   isMobileRemote: boolean;
   isHostConnected: boolean;
   hostName: string;
@@ -1334,6 +1330,7 @@ function WelcomeStep({
   return (
     <div className="ob-welcome-grid">
       <div className="ob-welcome-copy">
+        <WelcomeMascot appearance={appearance} />
         <span className="ob-eyebrow">
           {t(
             isMobileRemote
@@ -1346,7 +1343,10 @@ function WelcomeStep({
         <h1 tabIndex={-1}>{t(nightly ? "nightly.firstRun.title" : "ob.welcome.title")}</h1>
         <p className="ob-lead">{t(isMobileRemote ? "ob.welcome.mobileLead" : "ob.welcome.lead")}</p>
         <WelcomeAccount />
+      </div>
 
+      <div className="ob-welcome-details">
+        <WelcomeHeroArt profile={profile} executors={executors} compact={compact} railVisible={railVisible} />
         {isMobileRemote && !isHostConnected ? (
           <section
             className="ob-mobile-welcome-card"
@@ -1486,10 +1486,6 @@ function WelcomeStep({
             ) : null}
           </section>
         )}
-      </div>
-
-      <div className="ob-welcome-art">
-        <WelcomeHeroArt profile={profile} executors={executors} compact={compact} railVisible={railVisible} />
       </div>
     </div>
   );

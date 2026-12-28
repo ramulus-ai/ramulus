@@ -1144,6 +1144,14 @@ impl IpcV2Backend for DaemonIpcV2Backend {
         let (cursor_targets, shortcut_hints) = ramulus_computer_macos::video_sckit::studio_inputs();
         #[cfg(not(target_os = "macos"))]
         let (cursor_targets, shortcut_hints) = (Vec::new(), false);
+        // Keep a slow Wayland compositor or session bus from holding up desktop capture.
+        #[cfg(target_os = "linux")]
+        let live_annotations = {
+            let probe = tokio::task::spawn_blocking(ramulus_computer_linux::overlay::live_annotations_available);
+            matches!(tokio::time::timeout(Duration::from_secs(1), probe).await, Ok(Ok(true)))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let live_annotations = true;
         DaemonHelloResult {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: 2,
@@ -1184,7 +1192,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                     relay_mux: true,
                 }),
                 blackout_zones: true,
-                live_annotations: true,
+                live_annotations,
                 global_kill_switch: true,
                 ai_vision_tap: true,
                 scoped_vision_frames: true,
@@ -3126,6 +3134,9 @@ impl IpcV2Backend for DaemonIpcV2Backend {
             _ => None,
         };
         let count = platform_upsert_annotations(session_id.clone(), target, geometry_epoch, items, replace);
+        if count == 0 && !valid_ids.is_empty() {
+            return Ok(json!({ "ok": false, "count": 0, "geometryEpoch": geometry_epoch }));
+        }
 
         {
             let mut guard = self.annotation_ids.lock().unwrap_or_else(|p| p.into_inner());
@@ -4733,7 +4744,9 @@ mod permissions_status_tests {
         let hello: Value = serde_json::from_slice(&read_control_frame(&mut cr).await.unwrap().unwrap()).unwrap();
         let caps = &hello["result"]["capabilities"];
         assert_eq!(caps["blackoutZones"], true);
-        assert_eq!(caps["liveAnnotations"], true);
+        // This test driver starts without a cursor renderer.
+        let annotations_available = !cfg!(target_os = "linux");
+        assert_eq!(caps["liveAnnotations"], annotations_available);
         assert_eq!(caps["globalKillSwitch"], true);
         assert_eq!(caps["aiVisionTap"], true);
         assert_eq!(caps["axPruneV2"], true);
@@ -4779,8 +4792,8 @@ mod permissions_status_tests {
         .await
         .unwrap();
         let upsert_res: Value = serde_json::from_slice(&read_control_frame(&mut cr).await.unwrap().unwrap()).unwrap();
-        assert_eq!(upsert_res["result"]["ok"], true);
-        assert_eq!(upsert_res["result"]["count"], 2);
+        assert_eq!(upsert_res["result"]["ok"], annotations_available);
+        assert_eq!(upsert_res["result"]["count"], if annotations_available { 2 } else { 0 });
         assert_eq!(upsert_res["result"]["geometryEpoch"], 7);
 
         write_control_frame(
@@ -4795,7 +4808,10 @@ mod permissions_status_tests {
         .unwrap();
         let clear_res: Value = serde_json::from_slice(&read_control_frame(&mut cr).await.unwrap().unwrap()).unwrap();
         assert_eq!(clear_res["result"]["ok"], true);
-        assert_eq!(clear_res["result"]["cleared"], 1);
+        assert_eq!(
+            clear_res["result"]["cleared"],
+            if annotations_available { 1 } else { 0 }
+        );
 
         // 4. live.act_and_observe enforces FrameAnchor and returns explicit stale_frame_nack
         let hub = backend.target_vision_hub("display:1", Some(1), 5);

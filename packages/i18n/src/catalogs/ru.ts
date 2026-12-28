@@ -1,4 +1,5 @@
 import { deviceMessages } from "./device-messages.ts";
+import { installMessages } from "./install-messages.ts";
 // Russian (ru) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { libraryMessages } from "./ru-library.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
@@ -10,6 +11,9 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const ru: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...installMessages,
+  "batch.available":
+    "{count, plural, one {Доступен # компонент} few {Доступно # компонента} many {Доступно # компонентов} other {Доступно # компонента}}",
   "studio.chunks.missing":
     "{count, plural, one {Отсутствует # фрагмент} few {Отсутствуют # фрагмента} many {Отсутствует # фрагментов} other {Отсутствует # фрагмента}}",
   "studio.chunks.pending":
@@ -4483,6 +4487,9 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "Использовать соседнюю панель для файлов и изменений, сохраняя ручное разделение.",
   "set.general.openModeTabSub": "Открывает вкладки в текущей панели; разделение создаётся только вручную.",
   "set.general.conversation": "Диалог",
+  "set.general.autoExpandToolGroups": "Раскрывать группы инструментов при запуске",
+  "set.general.autoExpandToolGroupsSub":
+    "По завершении группа сворачивается, если вы не открыли её вручную и не просматриваете шаг.",
   "set.general.collapseCompletedWork": "Сворачивать этапы после завершения работы",
   "set.general.collapseCompletedWorkSub":
     "Собирать сообщения о ходе работы и этапы в раскрываемую сводку над итоговым ответом.",
@@ -4719,8 +4726,12 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "computer.dest.subtitle":
     "Подключайтесь к сопряжённым удалённым машинам или локальным дисплеям без лишних элементов.",
   "computer.dest.pairDevice": "Сопрячь компьютер",
+  "computer.dest.hostsOnline": "Хосты в сети",
+  "computer.dest.noDisplay":
+    "Сеанс рабочего стола недоступен. Запустите хост с локального рабочего стола или настройте виртуальный рабочий стол.",
+  "computer.dest.autostartDisabled": "Автозапуск отключён. Запустите Computer на хосте или снова включите автозапуск.",
   "computer.dest.devices": "Устройства",
-  "computer.dest.liveSessions": "Активные рабочие столы",
+  "computer.dest.liveSessions": "Сеансы рабочего стола",
   "computer.dest.myDevices": "Мои компьютеры",
   "computer.dest.thisDevice": "Этот компьютер",
   "computer.dest.remoteDevice": "Удалённый",
@@ -4748,7 +4759,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "computer.dest.displayCount": "{count, plural, one {# дисплей} few {# дисплея} many {# дисплеев} other {# дисплея}}",
   "computer.dest.displays": "Дисплеи",
   "computer.dest.windows": "Окна",
-  "computer.dest.noSessions": "Нет активных рабочих столов",
+  "computer.dest.noSessions": "Нет сеансов рабочего стола",
   "computer.dest.noSessionsHint": "Выберите любой компьютер в разделе «Устройства», чтобы начать сеанс.",
   "computer.dest.emptyDevicesTitle": "Пока нет готовых компьютеров",
   "computer.dest.emptyDevicesBody":
@@ -4762,6 +4773,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
     "Среда выполнения Ramulus Computer не установлена или не поддерживается на этом Host.",
   "computer.dest.startService": "Запустить службу",
   "computer.dest.startingService": "Запуск…",
+  "computer.dest.serviceStartingBody": "Служба рабочего стола запускается. Данные обновятся автоматически.",
   "computer.dest.recheckService": "Проверить снова",
   "computer.dest.handoffBadge": "Ждёт вас",
   "computer.scale.title": "Масштабирование экрана",
@@ -4901,6 +4913,10 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "computer.wizard.fgOnly": "Только на переднем плане",
   "computer.wizard.currentSpace": "Текущее пространство",
   "computer.wizard.shareLive": "Поделиться",
+  "computer.wizard.liveGuideInViewer":
+    "В реальном времени модель видит этот экран. В стандартном режиме она получает снимок при каждом вопросе. Подсказки видны только в прямой трансляции Ramulus.",
+  "computer.wizard.liveGuideWithoutAnnotations":
+    "В реальном времени модель видит этот экран. В стандартном режиме она получает снимок при каждом вопросе. Пометки на экране недоступны, поэтому агент объяснит действия словами.",
   "computer.wizard.liveGuideHint":
     "Live передаёт изображение модели. Во время задачи Codex или Pi получает изменения экрана и результаты действий. Управляете вы.",
   "computer.wizard.liveActHint":
@@ -5291,8 +5307,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "ob.platform.tablet": "Планшет · Адаптивные панели",
   "ob.welcome.eyebrow": "Локальная Рабочая среда для Агентов",
   "ob.welcome.title": "Добро пожаловать в Ramulus",
-  "ob.welcome.lead":
-    "Подключайте и координируйте нативных Агентов в единой спокойной и выразительной Рабочей среде. Проекты, файлы и состояние выполнения остаются на вашем Host.",
+  "ob.welcome.lead": "Работайте со всеми Агентами в одном месте. Проекты и файлы остаются на вашем Host.",
   "ob.welcome.p1Title": "Нативные Агенты, единый подход",
   "ob.welcome.p1Desc":
     "Запускайте Claude Code, Codex, OpenCode, Pi и другие инструменты бок о бок — с понятными подтверждениями, вопросами, планами и diff-изменениями.",
@@ -5305,6 +5320,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "ob.welcome.start": "Начать знакомство",
   "ob.welcome.fine": "Всего 5 быстрых шагов — любой можно пропустить или пройти тур заново из левого нижнего угла.",
   "ob.welcome.patHint": "Нажмите на спутника, чтобы поздороваться",
+  "ob.welcome.accountHint": "Войдите, чтобы подключать устройства без QR-кода. Можно продолжить и без аккаунта.",
   "ob.atmo.title": "Настройте комфортную атмосферу",
   "ob.atmo.lead":
     "Язык, цветовая палитра и светлая/тёмная тема сразу применяются ко всему окну и всегда доступны в «Настройки › Внешний вид».",
@@ -7536,6 +7552,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "host.pair.cameraResume": "Продолжить просмотр",
   "host.pair.cameraScanTitle": "Сканировать QR-код Host",
   "host.pair.cameraScanHint": "Наведите камеру на QR-код приглашения на компьютере.",
+  "host.pair.cameraSlowHint":
+    "Не удаётся распознать? Поднесите камеру ближе, уменьшите блики или выберите фото QR-кода.",
   "host.pair.browserLinkNotice":
     "Это похоже на ссылку сопряжения для браузера (/pair#…), которая подходит только для Web/H5 того же источника. Чтобы подключить удалённый Host, создайте приглашение устройства в «Настройки › Сопряжение устройств» на том Host.",
   "host.pair.openInBrowser": "Открыть ссылку в браузере",
@@ -7766,6 +7784,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "sys.runtime.uv.desc": "Набор инструментов Python и uvx для серверов MCP на Python и изолированных скриптов",
   "sys.runtime.rg.name": "ripgrep (rg)",
   "sys.runtime.rg.desc": "Быстрый полнотекстовый поиск по рабочей области и коду",
+  "sys.runtime.jq.name": "jq",
+  "sys.runtime.jq.desc": "Фильтрация данных JSON и извлечение полей",
   "sys.runtime.git.name": "Git",
   "sys.runtime.git.desc": "Контроль версий, diff, Git Worktree и установка Skills",
   "sys.runtime.ffmpeg.name": "FFmpeg",
@@ -12384,6 +12404,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "conn.cachedFreshness": "Просмотр кэша · синхронизировано {age} · ввод сохраняется в очереди",
   "remoteStart.heroTitle": "Добро пожаловать в Ramulus",
   "remoteStart.heroBody": "Подключите компьютер, чтобы общаться с Agent с этого устройства.",
+  "remoteStart.accountHint": "Войдите, чтобы не сканировать QR-код. Подключить компьютер можно и без аккаунта.",
   "remoteStart.pairComputer": "Подключить компьютер",
   "remoteStart.runHere": "Запустить на этом компьютере",
   "remoteStart.npmGuide": "Руководство по npm и PWA",

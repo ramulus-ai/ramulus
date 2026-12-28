@@ -266,7 +266,7 @@ export function detectRuntimeShim(filePath) {
   if (
     /Contents\/Resources\/runtimes\//u.test(normalized) ||
     /\/\.ramulus[^/\s'"]*\/runtimes\/bin\//u.test(normalized) ||
-    /\/runtimes\/bin\/(?:bun|bunx|npx|uv|uvx|rg|git|ffmpeg)(?:['"\s]|$)/u.test(normalized)
+    /\/runtimes\/bin\/(?:bun|bunx|npx|uv|uvx|rg|jq|git|ffmpeg)(?:['"\s]|$)/u.test(normalized)
   ) {
     return {
       isShim: true,
@@ -539,14 +539,16 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
     }
   }
 
-  const allowedFiles = platform === "win32" ? ["uv.exe", "uvx.exe", "uvx.cmd", "rg.exe"] : ["uv", "uvx", "rg"];
+  const binaryName = (id) => (platform === "win32" ? `${id}.exe` : id);
+  const allowedFiles = [...Object.keys(toolVersions).map(binaryName), binaryName("uvx")];
+  if (platform === "win32") allowedFiles.push("uvx.cmd");
   const binDir = join(runtimesRoot, "bin");
   for (const name of existsSync(binDir) ? readdirSync(binDir) : []) {
     if (!allowedFiles.includes(name)) throw new Error(`Unreviewed packaged runtime: ${name}`);
   }
   for (const [id, entry] of Object.entries(manifest.runtimes)) {
     if (!Object.hasOwn(toolVersions, id)) throw new Error(`Unreviewed packaged runtime: ${id}`);
-    if (!entry || typeof entry.file !== "string" || typeof entry.sha256 !== "string") {
+    if (!entry || entry.file !== `bin/${binaryName(id)}` || typeof entry.sha256 !== "string") {
       throw new Error(`Packaged managed runtime entry "${id}" is malformed in ${manifestPath}`);
     }
     const targetPath = join(runtimesRoot, entry.file);

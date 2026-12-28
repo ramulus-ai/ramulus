@@ -21,7 +21,7 @@ import {
   validateNativeBinaryForTarget,
   verifyPackagedResources,
 } from "../../../apps/desktop/scripts/verify-packaged-host.mjs";
-import { npmNotices, toolVersions } from "../../distribution-notices.mjs";
+import { matchesToolVersion, npmNotices, toolVersions } from "../../distribution-notices.mjs";
 import { buildVersion } from "../../release-version.mjs";
 import { resolveBuildSha, standaloneIdentity, target } from "./start.mjs";
 
@@ -101,7 +101,7 @@ function copyRuntime(source, dir, version) {
     throw new Error("Build a Host package on its target platform");
   }
   for (const [id, expected] of Object.entries(toolVersions)) {
-    if (tools.runtimes[id].version?.split(/\s+/)[1] !== expected) throw new Error(`Expected ${id} ${expected}`);
+    if (!matchesToolVersion(id, tools.runtimes[id]?.version)) throw new Error(`Expected ${id} ${expected}`);
   }
   for (const [key, file] of Object.entries(entries)) {
     copy(join(source, file), join(dir, file));
@@ -131,7 +131,9 @@ function nativeFile(src, dst) {
 export function bundleLinuxSetup(root, dir) {
   const esbuild = createRequire(join(root, "apps/host/package.json"))("esbuild");
   esbuild.buildSync({
-    entryPoints: ["linux-setup.mjs", "linux-onboard.mjs"].map((file) => join(import.meta.dirname, file)),
+    entryPoints: ["linux-setup.mjs", "linux-onboard.mjs", "linux-browser.mjs"].map((file) =>
+      join(import.meta.dirname, file),
+    ),
     outdir: dir,
     outExtension: { ".js": ".mjs" },
     bundle: true,
@@ -194,7 +196,12 @@ function stageAddon(root, source, dir, name, platform) {
 
 function notices(root, dir) {
   npmNotices(dir, ["host", "cli", "web"]);
-  for (const name of [`uv-${toolVersions.uv}.txt`, `ripgrep-${toolVersions.rg}.txt`, "pcre2-10.43.txt"]) {
+  for (const name of [
+    `uv-${toolVersions.uv}.txt`,
+    `ripgrep-${toolVersions.rg}.txt`,
+    "pcre2-10.43.txt",
+    `jq-${toolVersions.jq}.txt`,
+  ]) {
     copy(join(root, "scripts/licenses", name), join(dir, "legal", name));
   }
   npmNotices(dir, ["host", "cli", "web"], true);
@@ -267,7 +274,7 @@ export async function buildHost({
       "README.zh-CN.md",
       ...(computerFile ? ["bin"] : []),
       ...(computerFile && process.platform === "linux"
-        ? ["virtual-desktop.mjs", "linux-setup.mjs", "linux-onboard.mjs"]
+        ? ["virtual-desktop.mjs", "linux-setup.mjs", "linux-onboard.mjs", "linux-browser.mjs"]
         : []),
     ];
     const manifest = {

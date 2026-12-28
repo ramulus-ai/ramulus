@@ -21,6 +21,7 @@ export interface BuildDoctorReportOptions {
   cliInstallDir?: string;
   env?: NodeJS.ProcessEnv;
   fresh?: boolean;
+  legacyRuntimes?: boolean;
   signal?: AbortSignal;
   cliStatus?: CliInstallStatus;
   extraChecks?: readonly DoctorCheckItem[];
@@ -46,6 +47,7 @@ export async function buildDoctorReport(options: BuildDoctorReportOptions): Prom
   const env = options.env ?? options.runtimeManager.resolveEnv();
 
   const runtimes = await options.runtimeManager.inspectAll({
+    legacy: options.legacyRuntimes ?? false,
     ...(options.fresh !== undefined ? { fresh: options.fresh } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });

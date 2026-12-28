@@ -344,6 +344,23 @@ export function General() {
 
       <SetSection setting="set.general.conversation" title={t("set.general.conversation")}>
         <Row
+          setting="set.general.autoExpandToolGroups"
+          title={t("set.general.autoExpandToolGroups")}
+          sub={t("set.general.autoExpandToolGroupsSub")}
+        >
+          <button
+            type="button"
+            className="switch"
+            role="switch"
+            aria-checked={prefs.autoExpandToolGroups}
+            aria-label={t("set.general.autoExpandToolGroups")}
+            onClick={() => {
+              set({ autoExpandToolGroups: !prefs.autoExpandToolGroups });
+              triggerHaptic(api.platform, api.ui, "selection");
+            }}
+          />
+        </Row>
+        <Row
           setting="set.general.collapseCompletedWork"
           title={t("set.general.collapseCompletedWork")}
           sub={t("set.general.collapseCompletedWorkSub")}

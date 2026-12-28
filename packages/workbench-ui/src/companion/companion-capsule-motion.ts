@@ -67,7 +67,7 @@ function measureCapsule(box: HTMLElement): CapsuleSnapshot | null {
 }
 
 export interface UseCompanionCapsuleMotionOptions {
-  /** Active on the desktop Companion capsule. Phones use `useCompactComposer` + native IME choreography, while tablets use the regular multiline editor. */
+  /** Wide panes use the Companion capsule. Phones and short tablet panes use `useCompactComposer`. */
   enabled: boolean;
   /** Expand from focus. Companion keeps this false and expands when its single-line content overflows. */
   expandOnFocus?: boolean | undefined;

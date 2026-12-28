@@ -29,7 +29,9 @@ import { resolveRamulusHome } from "@ramulus/host-service/paths";
 import { stripHostInternalChildEnv } from "../util/child-env.ts";
 import { findHeadlessBrowserExecutable } from "./executable.ts";
 import { buildBrowserActScript, buildBrowserSnapshotScript, buildBrowserWaitCheckScript } from "./snapshot-script.ts";
+import { resolveViewportPixels } from "./viewport.ts";
 
+export { resolveViewportPixels };
 export const DESKTOP_BROWSER_BRIDGE_FILE = "browser-bridge.json";
 
 export interface BrowserDriverNavResult {
@@ -170,29 +172,15 @@ export interface BrowserDriver {
   shutdown(): Promise<void>;
 }
 
-export function resolveViewportPixels(spec: BrowserDriverViewportSpec): { width: number; height: number } | null {
-  if (typeof spec.width === "number" && typeof spec.height === "number" && spec.width > 0 && spec.height > 0) {
-    return { width: Math.round(spec.width), height: Math.round(spec.height) };
-  }
-  const preset = spec.viewport;
-  if (!preset || preset === "responsive") return null;
-  let dims: { width: number; height: number } | null = null;
-  if (preset === "custom" && spec.customViewport) {
-    dims = { width: spec.customViewport.width, height: spec.customViewport.height };
-  } else if (preset === "desktop") dims = { width: 1440, height: 900 };
-  else if (preset === "laptop") dims = { width: 1280, height: 800 };
-  else if (preset === "tablet") dims = { width: 820, height: 1180 };
-  else if (preset === "phone") dims = { width: 390, height: 844 };
-  if (!dims) return null;
-  return spec.rotated ? { width: dims.height, height: dims.width } : dims;
-}
-
 // ── 1. Desktop Live Bridge Driver ──────────────────────────────────────────────
 
 interface BridgeEndpoint {
   url: string;
   token: string;
+  provider?: string;
 }
+
+export class FirefoxRequestError extends Error {}
 
 const BRIDGE_HEALTH_CACHE_TTL_MS = 3_000;
 const BRIDGE_CANDIDATES_CACHE_TTL_MS = 5_000;
@@ -243,7 +231,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     for (const marker of this.markerPaths) {
       if (!existsSync(marker)) continue;
       try {
-        const parsed = JSON.parse(readFileSync(marker, "utf8")) as { pid?: number; url?: string; token?: string };
+        const parsed = JSON.parse(readFileSync(marker, "utf8")) as Partial<BridgeEndpoint> & { pid?: number };
         if (!parsed.url || !parsed.token) continue;
         if (typeof parsed.pid === "number" && parsed.pid > 0) {
           try {
@@ -252,7 +240,11 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
             continue;
           }
         }
-        markers.push({ url: parsed.url.replace(/\/+$/, ""), token: parsed.token });
+        markers.push({
+          url: parsed.url.replace(/\/+$/, ""),
+          token: parsed.token,
+          ...(parsed.provider ? { provider: parsed.provider } : {}),
+        });
       } catch {
         // Ignore stale/partial marker files.
       }
@@ -346,6 +338,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
               : typeof (data.error as { message?: string } | undefined)?.message === "string"
                 ? (data.error as { message: string }).message
                 : `Desktop browser bridge returned HTTP ${res.status}`;
+          if (ep.provider === "firefox-bidi") throw new FirefoxRequestError(msg);
           throw new Error(msg);
         }
         this.activeEndpoint = ep;
@@ -395,9 +388,11 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     for (const ep of candidates) {
       if (signal?.aborted) return false;
       try {
+        // The standalone helper can be briefly descheduled on a busy tablet.
+        const timeout = AbortSignal.timeout(ep.provider === "firefox-bidi" ? 3_000 : 800);
         const res = await fetch(`${ep.url}/health`, {
           headers: { authorization: `Bearer ${ep.token}` },
-          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(800)]) : AbortSignal.timeout(800),
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         });
         await res.body?.cancel().catch(() => {});
         if (res.ok) {
@@ -556,7 +551,8 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     let updating = false;
     let retryAt = 0;
     const updateRate = () => {
-      if (updating || lifetime.aborted) return;
+      // Firefox samples BiDi screenshots on its own cadence and has no stream-rate endpoint.
+      if (ep.provider === "firefox-bidi" || updating || lifetime.aborted) return;
       const next = options.displayHz?.() ?? 60;
       if (rate === next || performance.now() < retryAt) return;
       updating = true;
@@ -898,7 +894,7 @@ interface ProfileBrowserProcess {
 
 const MAX_LOG_RING = 200;
 
-function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
     return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
@@ -980,6 +976,9 @@ export const DEFAULT_BROWSER_MEDIA_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_STARTUP_STDERR_CHARS = 16_384;
 const EXIT_STDERR_FLUSH_GRACE_MS = 250;
 
+// Only failures before a CDP target exists are safe to retry in a different browser.
+export class HeadlessLaunchError extends Error {}
+
 export class HeadlessCdpDriver implements BrowserDriver {
   readonly kind: BrowserBackendKind = "headless_cdp";
   private readonly profilesDir: string;
@@ -990,6 +989,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
   private readonly pagesByCdpSessionId = new Map<string, HeadlessPageHandle>();
   private readonly launching = new Map<string, Promise<ProfileBrowserProcess>>();
   private cachedExecutable: string | null | undefined = undefined;
+  private failedExecutable: string | null = null;
   private shuttingDown = false;
   private readonly shutdownAbort = new AbortController();
 
@@ -1018,7 +1018,6 @@ export class HeadlessCdpDriver implements BrowserDriver {
       // Avoid downloading separate copies of prediction models into every automation profile.
       "--disable-optimization-guide-model-downloads-for-benchmarking",
       "--disable-sync",
-      "--disable-gpu-sandbox",
       `--disk-cache-size=${DEFAULT_BROWSER_DISK_CACHE_BYTES}`,
       `--media-cache-size=${DEFAULT_BROWSER_MEDIA_CACHE_BYTES}`,
       "about:blank",
@@ -1038,7 +1037,13 @@ export class HeadlessCdpDriver implements BrowserDriver {
     // successful path for hot operations, and always retry a previous miss.
     if (!refresh && this.cachedExecutable) return this.cachedExecutable;
     this.cachedExecutable = findHeadlessBrowserExecutable(this.env);
+    if (this.cachedExecutable !== this.failedExecutable) this.failedExecutable = null;
     return this.cachedExecutable;
+  }
+
+  // Status reads must not spawn a browser. Keep explicit opens retryable after a failed launch.
+  get launchFailed(): boolean {
+    return this.failedExecutable !== null && this.failedExecutable === this.cachedExecutable && !this.browsers.size;
   }
 
   hasLiveSession(sessionId: string): boolean {
@@ -1065,9 +1070,9 @@ export class HeadlessCdpDriver implements BrowserDriver {
     const inflight = this.launching.get(profileId);
     if (inflight) return raceAbort(inflight, signal);
 
+    const exe = this.executablePath();
+    if (!exe) throw new Error("No Chromium/Chrome/Edge executable found for browser backend");
     const task = (async (): Promise<ProfileBrowserProcess> => {
-      const exe = this.executablePath();
-      if (!exe) throw new Error("No Chromium/Chrome/Edge executable found for browser backend");
       const userDataDir = this.resolveUserDataDir(profileId);
       mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
       cleanStaleSingletonLock(userDataDir);
@@ -1407,10 +1412,17 @@ export class HeadlessCdpDriver implements BrowserDriver {
         this.cleanupProfileProcess(profileId, proc);
         throw new Error(formatHeadlessEarlyExit(child.exitCode, child.signalCode, ""));
       }
+      if (this.cachedExecutable === exe) this.failedExecutable = null;
       return proc;
-    })().finally(() => {
-      this.launching.delete(profileId);
-    });
+    })()
+      .catch((error) => {
+        if (!this.shuttingDown && this.cachedExecutable === exe) this.failedExecutable = exe;
+        if (this.shuttingDown || !(error instanceof Error)) throw error;
+        throw new HeadlessLaunchError(error.message, { cause: error });
+      })
+      .finally(() => {
+        this.launching.delete(profileId);
+      });
     // Prevent an unhandled rejection if all callers abort before the shared launch task settles.
     task.catch(() => {});
     this.launching.set(profileId, task);

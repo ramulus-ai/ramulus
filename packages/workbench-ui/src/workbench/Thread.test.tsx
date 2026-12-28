@@ -32,10 +32,88 @@ import {
   type ThreadMeta,
   ThreadView,
   updateThreadFootState,
+  useReadingWork,
 } from "./Thread.tsx";
 import { ThreadIcon } from "./ThreadIcons.tsx";
 import { LIVE_IDLE_GRACE_MS, LIVE_MIN_DWELL_MS, settleDelay } from "./use-settled-activity.ts";
 import { snapCodePointEnd, snapWordBoundary } from "./use-smooth-stream.ts";
+
+describe("turn summaries while reading", () => {
+  const turn: Turn = {
+    id: "active",
+    agentId: "agent",
+    index: 1,
+    status: "completed",
+    startedAt: 1000,
+    endedAt: 4000,
+    message: null,
+  };
+  const items: Item[] = ["first", "second", "answer"].map((id, order) => ({
+    id,
+    order,
+    turnId: turn.id,
+    agentId: turn.agentId,
+    createdAt: 1400 + order * 800,
+    kind: id === "answer" ? "agent_message" : "reasoning",
+    text: id,
+    streaming: false,
+  }));
+  const timeline = buildEntries([turn], items);
+  const projected = collapseCompletedWork(timeline);
+  function setup(done = false, el: HTMLDivElement | null = null) {
+    const ui = createUiStore(null);
+    const scrollRef = { current: el };
+    function Rows({ settled, tail }: { settled: boolean; tail: boolean }) {
+      const entries = useReadingWork(turn.agentId, timeline, settled ? projected : timeline, tail, scrollRef);
+      return <div>{entries.map((e) => e.id).join(" ")}</div>;
+    }
+    const view = (settled: boolean, tail: boolean) => (
+      <UiContext.Provider value={ui}>
+        <Rows settled={settled} tail={tail} />
+      </UiContext.Provider>
+    );
+    const { container, rerender } = render(view(done, false));
+    const show = (tail: boolean) => {
+      rerender(view(true, tail));
+      return container.textContent;
+    };
+    const choose = (id: string, open: boolean) =>
+      act(() => ui.getState().set((s) => ({ open: { ...s.open, [`thread:agent:${id}`]: open } })));
+    return { container, show, choose };
+  }
+  it("keeps the visible run until reattaching, without reopening history on another scroll", () => {
+    const { show } = setup();
+    expect(show(false)).toBe("proc:first answer");
+    expect(show(true)).toBe("work:active answer");
+    expect(show(false)).toBe("work:active answer");
+  });
+  it("allows a jump to the latest reply to reach the bottom before replacing the rows", () => {
+    const el = document.createElement("div");
+    Object.defineProperties(el, { scrollHeight: { value: 800 }, clientHeight: { value: 400 } });
+    const { container, show } = setup(false, el);
+    expect(show(false)).toBe("proc:first answer");
+    expect(show(true)).toBe("proc:first answer");
+    el.scrollTop = 380;
+    fireEvent.scroll(el);
+    expect(container.textContent).toBe("proc:first answer");
+    el.scrollTop = 400;
+    fireEvent.scroll(el);
+    expect(container.textContent).toBe("work:active answer");
+  });
+  it("shows a history summary immediately even when restoring a detached bookmark", () => {
+    const { container } = setup(true);
+    expect(container.textContent).toBe("work:active answer");
+  });
+  it.each(["proc:first", "think:second"])("waits for an explicit %s disclosure to close", (id) => {
+    const { container, show, choose } = setup();
+    choose(id, true);
+    expect(show(true)).toBe("proc:first answer");
+    choose("proc:first", false);
+    expect(container.textContent).toBe("work:active answer");
+    choose("think:second", true);
+    expect(container.textContent).toBe("work:active answer");
+  });
+});
 
 afterEach(() => {
   cleanup();
@@ -348,6 +426,35 @@ describe("streaming markdown and morphing", () => {
     }
     expect(appendParagraphText(host, next, before, true)).toBe(false);
     expect(host.textContent?.trim()).toBe("Results are available");
+  });
+
+  it("batches settled paragraph prefixes without delaying glyphs or growing the live DOM indefinitely", () => {
+    vi.useFakeTimers();
+    const host = document.createElement("div");
+    let html = "<p>Start</p>\n";
+    host.innerHTML = html;
+    const base = host.firstElementChild!.firstChild! as Text;
+    const append = vi.spyOn(base, "appendData");
+    const selection = vi.spyOn(window, "getSelection");
+    try {
+      for (let i = 1; i <= 100; i++) {
+        vi.advanceTimersByTime(50);
+        const next = html.replace("</p>", "字</p>");
+        expect(appendParagraphText(host, html, next, true)).toBe(true);
+        expect(host.textContent?.trim()).toBe(`Start${"字".repeat(i)}`);
+        const ink = host.querySelectorAll(".stream-ink");
+        expect(ink.length).toBeLessThan(16);
+        fireEvent.animationEnd(ink[ink.length - 1]!);
+        html = next;
+      }
+      expect(append.mock.calls.length).toBeGreaterThan(0);
+      expect(append.mock.calls.length).toBeLessThan(15);
+      expect(selection.mock.calls.length).toBeLessThan(15);
+    } finally {
+      selection.mockRestore();
+      append.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("shares a fresh fade without delaying text, extending its lifetime or replacing selected text", () => {
@@ -1253,7 +1360,7 @@ describe("Conversation stream surface", () => {
     client.dispose();
   });
 
-  it("keeps the live icon slot stable without a halo across thinking and tool phases", () => {
+  it.each([false, true])("keeps live activity stable across phases (auto-expand %s)", (autoExpandToolGroups) => {
     const agent: Agent = {
       id: "a-live-phase",
       workspaceId: "w-1",
@@ -1342,6 +1449,8 @@ describe("Conversation stream surface", () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     const ui = createUiStore(null);
+    // In the separate-groups view each progress message immediately ends a segment.
+    ui.setState((s) => ({ prefs: { ...s.prefs, autoExpandToolGroups, collapseCompletedWork: false } }));
 
     function Wrapper({ items, currentTurn = turn }: { items: Item[]; currentTurn?: Turn }) {
       const overlays = useOverlays();
@@ -1361,7 +1470,7 @@ describe("Conversation stream surface", () => {
               entries={buildEntries([currentTurn], items)}
               actions={actions}
               meta={meta}
-              freshIds={new Set()}
+              freshIds={new Set(["proc:r1"])}
             />
           </HostProvider>
         </ShellContext.Provider>
@@ -1401,10 +1510,15 @@ describe("Conversation stream surface", () => {
       const reasoningRow = container.querySelector('[data-find-entry="r1"]');
       expect(reasoningRow).toBeTruthy();
       renderItems(toolItems);
-      // The second step replaces the standalone thought with a summary, even while running.
       const header = container.querySelector<HTMLButtonElement>(".turn-group > .work-head")!;
-      expect(header.getAttribute("aria-expanded")).toBe("false");
-      expect(container.querySelector(".proc-body")).toBeNull();
+      expect(header.getAttribute("aria-expanded")).toBe(String(autoExpandToolGroups));
+      expect(header.parentElement?.hasAttribute("data-promoting")).toBe(autoExpandToolGroups);
+      if (autoExpandToolGroups) {
+        expect(container.querySelector("[data-find-entry=r1]")?.hasAttribute("data-fresh")).toBe(false);
+        expect(container.querySelector("[data-find-entry=tc1]")?.getAttribute("data-fresh")).toBe("true");
+      } else {
+        expect(container.querySelector(".proc-body")).toBeNull();
+      }
       // The settled phase holds briefly instead of flipping on every raw activity change.
       expect(container.querySelector(".live-mark .ti-think")).toBeTruthy();
       act(() => {
@@ -1415,8 +1529,11 @@ describe("Conversation stream surface", () => {
       expect(container.querySelector(".live-activity")).toBe(activity);
       expect(container.querySelector(".live-mark")).toBe(iconSlot);
       expect(container.querySelector(".live-mark .ti-read")).toBeTruthy();
-      expect(activity?.querySelector(".live-detail")?.textContent).toBe("src/workbench/Thread.tsx");
-      fireEvent.click(header);
+      if (!autoExpandToolGroups) {
+        expect(activity?.querySelector(".live-detail")?.textContent).toBe("src/workbench/Thread.tsx");
+        fireEvent.click(header);
+        expect(header.parentElement?.hasAttribute("data-promoting")).toBe(false);
+      }
       const toolRow = container.querySelector('.proc-body .tool-wrap[data-find-entry="tc1"]');
       expect(toolRow).toBeTruthy();
       expect(toolRow?.querySelectorAll(".ti-read.is-live > .ti-layer > svg")).toHaveLength(4);
@@ -1520,13 +1637,14 @@ describe("Conversation stream surface", () => {
       const progress = { ...reply, order: 7 };
       renderItems([...finished, progress]);
       expect(container.querySelector('[data-msg-entry-id="reply"]')).toBeTruthy();
-      expect(header.getAttribute("aria-expanded")).toBe("true");
+      expect(header.getAttribute("aria-expanded")).toBe(String(!autoExpandToolGroups));
       expect(container.querySelector(".proc-body")).toBe(timeline);
       expect(header.querySelector(".work-digest")).toBeTruthy();
       expect(header.querySelector(".ti.is-live")).toBeNull();
-      fireEvent.click(header);
+      if (!autoExpandToolGroups) fireEvent.click(header);
       expect(header.getAttribute("aria-expanded")).toBe("false");
       expect(timeline.closest(".proc-closing")).toBeTruthy();
+      expect(!!timeline.closest(".proc-auto-closing")).toBe(autoExpandToolGroups);
       act(() => vi.advanceTimersByTime(350));
       expect(container.querySelector(".proc-body")).toBeNull();
       fireEvent.click(header);
@@ -3033,10 +3151,11 @@ describe("Conversation stream surface", () => {
     client.dispose();
   });
 
-  it("preserves user-opened tool details on settle and renders failed tool diffs with both error output and InlineDiff", () => {
+  it.each([false, true])("keeps inspected output and diffs open (auto %s)", (autoExpandToolGroups) => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
     const ui = createUiStore(null);
+    ui.setState((s) => ({ prefs: { ...s.prefs, autoExpandToolGroups } }));
     const i18n = createI18n("en");
     const agent: Agent = {
       id: "a-settle-keep",
@@ -3173,7 +3292,7 @@ describe("Conversation stream surface", () => {
     );
 
     // Failed tool with diffs renders as a failed ToolRow (not swallowed by standalone DiffRow) and opens both error output and InlineDiff.
-    fireEvent.click(container.querySelector(".turn-group > .work-head")!);
+    if (!autoExpandToolGroups) fireEvent.click(container.querySelector(".turn-group > .work-head")!);
     const failedBtn = container.querySelector<HTMLButtonElement>('.proc-body .tool[data-status="failed"]')!;
     expect(failedBtn).toBeTruthy();
     expect(failedBtn.querySelector(".tm.bad")?.textContent).toBe("exit 1");

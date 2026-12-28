@@ -34,7 +34,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { useHostStore, useHostTree } from "../host.tsx";
+import { useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
@@ -1677,6 +1677,7 @@ function CompanionCapabilitySummaryPane({ companion, onBack }: { companion: Comp
   const t = useT();
   const hostStore = useHostStore();
   const { config, hostDefaults } = useSelectedCompanionConfig(companion.companionId);
+  useEnsureDeferredSnapshot(true, "library");
   const library = useHostTree((s) => s.library);
   const [composio, setComposio] = useState<ComposioStatus | null>(null);
 

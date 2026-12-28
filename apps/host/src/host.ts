@@ -34,6 +34,7 @@ import {
   normalizePersistedHostConnections,
   resolveLibraryTarget,
   type Snapshot,
+  type SnapshotGroup,
   sortByExecutorOrder,
   type Workspace,
   type WorkspaceTree,
@@ -311,6 +312,7 @@ export interface HostInstance {
       archivedLimit?: number;
       deferHeavy?: boolean;
       onlyDeferred?: "operator" | "scoped";
+      groups?: readonly SnapshotGroup[] | "setup";
       notificationsLimit?: number;
     },
   ): Snapshot;
@@ -358,6 +360,7 @@ export interface HostOptions {
   computerMediaSocketPath?: string | null;
   /** Optional callback to start/ensure the local `ramulus-computer` daemon on demand. */
   ensureComputerDaemon?: (signal?: AbortSignal) => Promise<boolean>;
+  isComputerDaemonStarting?: () => boolean;
   /** Optional custom Browser drivers for deterministic tests. */
   browserDrivers?: {
     desktopBridge?: BrowserDriver | null;
@@ -1591,6 +1594,16 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     isAgentWorkspaceVisible: (principal, workspaceId) => agentAccess.workspaceVisible(principal, workspaceId),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     ...(options.ensureComputerDaemon ? { ensureDaemon: options.ensureComputerDaemon } : {}),
+    ...(options.isComputerDaemonStarting ? { isDaemonStarting: options.isComputerDaemonStarting } : {}),
+    ...(process.platform === "linux" && env.RAMULUS_COMPUTER_AUTOSTART === "0"
+      ? {
+          startupBlocker:
+            /^(?:unix)?:\d+(?:\.\d+)?$/.test(env.DISPLAY ?? "") ||
+            (env.RAMULUS_COMPUTER_ENABLE_WAYLAND === "1" && env.WAYLAND_DISPLAY?.trim())
+              ? "disabled"
+              : "no-display",
+        }
+      : {}),
     probeFallback: async (signal, opts) => {
       const ext = extensions.computer();
       if (!ext) {
@@ -2919,6 +2932,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         archivedLimit?: number;
         deferHeavy?: boolean;
         onlyDeferred?: "operator" | "scoped";
+        groups?: readonly SnapshotGroup[] | "setup";
         notificationsLimit?: number;
       },
     ) {
@@ -2927,29 +2941,38 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       const archivedLimit = Math.max(0, Math.min(200, Math.trunc(options?.archivedLimit ?? 200)));
       const deferHeavy = options?.deferHeavy === true;
       const onlyDeferred = !deferHeavy && !!options?.onlyDeferred;
+      const groups = onlyDeferred ? options?.groups : undefined;
+      const included = (group: SnapshotGroup) => !groups || (groups !== "setup" && groups.includes(group));
+      const activity = included("activity");
+      const accounts = !deferHeavy && included("accounts");
       const notificationsLimit = options?.notificationsLimit;
       return db.transaction(() => {
         const projects = repo.projects();
         const workspaces = repo.workspaces();
-        const library = deferHeavy
+        // Credential usage references require the Library even if its body is omitted on the wire.
+        const library =
+          deferHeavy || (!included("library") && !accounts)
+            ? []
+            : health.safeSlice(
+                "library",
+                () => repo.library(),
+                () => [],
+              );
+        const assignments = !activity
           ? []
           : health.safeSlice(
-              "library",
-              () => repo.library(),
+              "assignments",
+              () => repo.snapshotAssignments(hostId, dataEpoch),
               () => [],
             );
-        const assignments = health.safeSlice(
-          "assignments",
-          () => repo.snapshotAssignments(hostId, dataEpoch),
-          () => [],
-        );
-        const reports = deferHeavy
-          ? []
-          : health.safeSlice(
-              "reports",
-              () => (reportProjection === "all" ? repo.reports() : repo.snapshotReports(assignments)),
-              () => [],
-            );
+        const reports =
+          deferHeavy || !activity
+            ? []
+            : health.safeSlice(
+                "reports",
+                () => (reportProjection === "all" ? repo.reports() : repo.snapshotReports(assignments)),
+                () => [],
+              );
         // The only deferred consumers of the Agent list are the assignment and
         // report visibility predicates. Preserve all related IDs in the same read.
         const scopedIds = new Set<string>();
@@ -2963,7 +2986,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         const agentSlice = onlyDeferred
           ? { agents: repo.activeAgentsById(scopedIds) }
           : repo.snapshotAgents(archivedLimit);
-        const executorBindings = deferHeavy
+        const executorBindings = !accounts
           ? []
           : health.safeSlice(
               "executorBindings",
@@ -2994,13 +3017,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         return {
           seq: repo.lastSeq(),
           host,
-          executors: onlyDeferred
-            ? []
-            : health.safeSlice(
-                "executors",
-                () => executors.list(),
-                () => [],
-              ),
+          executors:
+            onlyDeferred && groups !== "setup"
+              ? []
+              : health.safeSlice(
+                  "executors",
+                  () => executors.list(),
+                  () => [],
+                ),
           projects,
           workspaces,
           ...agentSlice,
@@ -3019,13 +3043,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => scheduler.schedules(),
                 () => [],
               ),
-          runs: deferHeavy
-            ? []
-            : health.safeSlice(
-                "runs",
-                () => scheduler.recentRuns(),
-                () => [],
-              ),
+          runs:
+            deferHeavy || !activity
+              ? []
+              : health.safeSlice(
+                  "runs",
+                  () => scheduler.recentRuns(),
+                  () => [],
+                ),
           ...companionSlice,
           assignments,
           reportProjection,
@@ -3079,14 +3104,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => repo.computerSettings(),
                 () => DEFAULT_COMPUTER_SETTINGS,
               ),
-          vaultCredentials: deferHeavy
+          vaultCredentials: !accounts
             ? []
             : health.safeSlice(
                 "vaultCredentials",
                 () => vault.list({ projects, workspaces, library, executorBindings }),
                 () => [],
               ),
-          agentProfiles: deferHeavy
+          agentProfiles: !accounts
             ? []
             : health.safeSlice(
                 "agentProfiles",
@@ -3094,40 +3119,43 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => [],
               ),
           executorBindings,
-          accountPools: deferHeavy
+          accountPools: !accounts
             ? []
             : health.safeSlice(
                 "accountPools",
                 () => accountPools.list(),
                 () => [],
               ),
-          specs: deferHeavy
+          specs:
+            deferHeavy || !activity
+              ? []
+              : health.safeSlice(
+                  "specs",
+                  () => repo.specs(),
+                  () => [],
+                ),
+          notifications: !activity
             ? []
             : health.safeSlice(
-                "specs",
-                () => repo.specs(),
+                "notifications",
+                () => {
+                  if (deferHeavy && notificationsLimit !== undefined && notificationsLimit > 0) {
+                    const unread = notifications.list({ unreadOnly: true, limit: notificationsLimit }).notifications;
+                    if (unread.length >= notificationsLimit) return unread.slice(0, notificationsLimit);
+                    const recent = notifications.list({ limit: notificationsLimit }).notifications;
+                    const seen = new Set(unread.map((n) => n.id));
+                    const merged = [...unread];
+                    for (const item of recent) {
+                      if (seen.has(item.id)) continue;
+                      merged.push(item);
+                      if (merged.length >= notificationsLimit) break;
+                    }
+                    return merged;
+                  }
+                  return notifications.list({ limit: 150 }).notifications;
+                },
                 () => [],
               ),
-          notifications: health.safeSlice(
-            "notifications",
-            () => {
-              if (deferHeavy && notificationsLimit !== undefined && notificationsLimit > 0) {
-                const unread = notifications.list({ unreadOnly: true, limit: notificationsLimit }).notifications;
-                if (unread.length >= notificationsLimit) return unread.slice(0, notificationsLimit);
-                const recent = notifications.list({ limit: notificationsLimit }).notifications;
-                const seen = new Set(unread.map((n) => n.id));
-                const merged = [...unread];
-                for (const item of recent) {
-                  if (seen.has(item.id)) continue;
-                  merged.push(item);
-                  if (merged.length >= notificationsLimit) break;
-                }
-                return merged;
-              }
-              return notifications.list({ limit: 150 }).notifications;
-            },
-            () => [],
-          ),
           userPreferences: onlyDeferred
             ? null
             : health.safeSlice(

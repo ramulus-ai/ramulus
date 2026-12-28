@@ -231,6 +231,29 @@ function mockAuthClient(start: AgentAuthClient["start"]): AgentAuthClient {
 }
 
 describe("AuthWizard", () => {
+  it("waits for deferred methods, offers retry and never starts a fallback sign-in", async () => {
+    const start = vi.fn();
+    const h = makeHarness({ agentAuth: mockAuthClient(start) });
+    const executor = { ...piExecutor, deferredSetup: "setup-v1", auth: { ...piExecutor.auth!, methods: [] } };
+    const load = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(undefined);
+    h.store.ensureExecutorSetup = load;
+    const state = h.store.getState();
+    vi.spyOn(h.store, "getState").mockReturnValue({ ...state, executors: [piExecutor] });
+    const view = h.renderWithTrigger((api) => openAuthWizard(api, { executor }));
+    try {
+      const retry = await screen.findByRole("button", { name: "重试" });
+      expect(screen.queryAllByRole("radio")).toHaveLength(0);
+      fireEvent.click(retry);
+      expect((await screen.findAllByRole("radio")).length).toBeGreaterThan(0);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
   it("keeps Antigravity sign-in and recovery scoped to the selected profile", async () => {
     const executor = {
       ...piExecutor,

@@ -3212,6 +3212,39 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
     }
   });
 
+  it("hides native video controls during a pending or failed read unless explicitly requested", async () => {
+    const html = [
+      '<video controls data-rm-video="clip.mp4"></video>',
+      '<video controls data-rm-video="clip.mp4" data-native-controls="true"></video>',
+    ].join("");
+    const nonce = "direct-video-controls";
+    const doc = buildGenuiSrcDoc(html, { nonce, snapshot: readRamulusVisualSnapshot() });
+    const prevHtml = document.body.innerHTML;
+    const send = vi.spyOn(window.parent, "postMessage");
+    try {
+      document.body.innerHTML = html;
+      new Function(doc.match(/<script>([\s\S]*?)<\/script>/i)![1]!)();
+      const request = () => send.mock.calls.find(([msg]) => msg.nonce === nonce && msg.method === "loadMedia")?.[0];
+      await waitFor(() => expect(request()).toBeTruthy());
+      const video = document.querySelector<HTMLVideoElement>(".is-direct > video")!;
+      const native = document.querySelector<HTMLVideoElement>("video[data-native-controls]")!;
+      expect(video.controls).toBe(false);
+      expect(native.controls).toBe(true);
+      expect(document.querySelectorAll(".rm-video-wait")).toHaveLength(1);
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: window.parent,
+          data: { __ramulusGenuiRpcResult: true, nonce, callId: request().callId, ok: false },
+        }),
+      );
+      await waitFor(() => expect(document.querySelector(".is-direct .is-error")).toBeTruthy());
+      expect(document.querySelector(".rm-video-wait")).toBeNull();
+      expect(video.controls).toBe(false);
+    } finally {
+      document.body.innerHTML = prevHtml;
+    }
+  });
+
   it.each(["div", "video"])("keeps the first frame with a failed or late poster on %s", async (tag) => {
     const html = `<${tag} data-rm-video="data:video/mp4;base64,AAAA" data-poster="data:image/png;base64,AAAA"></${tag}>`;
     const doc = buildGenuiSrcDoc(html, { nonce: "late-cover", snapshot: readRamulusVisualSnapshot() });
@@ -3225,6 +3258,8 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       const wait = document.querySelector<HTMLElement>(".rm-video-wait")!;
       video.dispatchEvent(new Event("loadedmetadata"));
       expect(wait.hidden).toBe(false);
+      expect(wait.getAttribute("aria-label")).toBe("Loading media…");
+      expect(wait.querySelector(".rm-video-play")).toBeNull();
       poster().dispatchEvent(new Event("error"));
       expect(video.preload).toBe("auto");
       video.dispatchEvent(new Event("loadeddata"));
@@ -3563,6 +3598,8 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       Object.defineProperty(video, "paused", { value: false, configurable: true });
       video.dispatchEvent(new Event("waiting"));
       expect(wait.hidden).toBe(false);
+      expect(wait.getAttribute("aria-label")).toBe("Buffering…");
+      expect(wait.querySelector(".rm-video-play")).toBeNull();
       video.dispatchEvent(new Event("playing"));
       expect(wait.hidden).toBe(true);
       Object.defineProperty(video, "paused", { value: true, configurable: true });

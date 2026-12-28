@@ -2,7 +2,7 @@
 
 [English](../../en/architecture/usability-and-cross-platform.md) · [文档](../index.md) · [架构](../../../ARCHITECTURE.zh-CN.md) · [产品设计](../../../DESIGN.zh-CN.md) · [客户端](clients.md) · [Agent 接入](agent-integration.md)
 
-> **发布范围。** 下方 D2 记录离线预装目标。当前安装包内含 uv、uvx 和 ripgrep。在能够随各版本交付对应再分发材料前，Bun 和 Windows 版 MinGit 仍需单独安装。详见[发版说明](../engineering/releases.md)。
+> **发布范围。** 下方 D2 记录离线预装目标。当前安装包内含 uv、uvx、ripgrep（rg）和 jq。在能够随各版本交付对应再分发材料前，Bun 和 Windows 版 MinGit 仍需单独安装。详见[发版说明](../engineering/releases.md)。
 
 本文档汇总对主流桌面 AI 产品（ChatGPT Desktop、Claude Desktop / Cowork、Cherry Studio、LM Studio、Raycast、Perplexity 等）面向一般使用者与多端易用性内置能力的系统调研，并对照 Ramulus 当前代码库逐层审计，形成**本期一次性彻底清零全部痛点**的完整架构设计、改造清单、分波次落地计划与验收门禁。
 

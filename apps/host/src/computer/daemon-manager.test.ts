@@ -60,17 +60,34 @@ process.on("SIGTERM", shutdown);
     const expected = resolveCanonicalComputerSocketPaths(desktopDir);
     expect(manager.socketPath).toBe(expected.socketPath);
     expect(manager.isOwnedByHost()).toBe(false);
+    expect(manager.isStarting()).toBe(false);
 
     try {
       const ok = await manager.ensureRunning();
       expect(ok).toBe(true);
       expect(manager.isOwnedByHost()).toBe(true);
+      expect(manager.isStarting()).toBe(false);
     } finally {
       await manager.stop(2_000);
       await rm(manager.socketPath, { force: true });
       await rm(manager.mediaSocketPath, { force: true });
     }
     expect(manager.isOwnedByHost()).toBe(false);
+    expect(manager.isStarting()).toBe(false);
+  });
+
+  it.skipIf(process.platform !== "linux")("tracks a pending launch only while the new driver is alive", async () => {
+    await writeFile(binary, `#!${process.execPath}\nprocess.stdin.resume();\n`, { mode: 0o700 });
+    const manager = createHostComputerDaemonManager({ home: dir, desktopDir, env: { RAMULUS_COMPUTER_BIN: binary } });
+    const started = manager.ensureRunning();
+    try {
+      await expect.poll(() => manager.isStarting()).toBe(true);
+      expect(manager.isOwnedByHost()).toBe(true);
+    } finally {
+      await manager.stop();
+      await started;
+    }
+    expect(manager.isStarting()).toBe(false);
   });
 
   it("yields ownership without spawning when a live Desktop owner PID marker is present", async () => {

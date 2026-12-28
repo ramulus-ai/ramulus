@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import { accessSync, constants } from "node:fs";
 import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { basename, join } from "node:path";
-import type { NativeInstallId, NativeInstallPlan, NativeResult } from "@ramulus/core";
+import {
+  type NativeInstallId,
+  type NativeInstallItem,
+  type NativeInstallPlan,
+  type NativeResult,
+  NativeUtility,
+} from "@ramulus/core";
 import { androidSdkRoot } from "./android-sdk.ts";
 import { nativeBinary, nativeRun } from "./native-tools.ts";
 import { verifyAxe } from "./simulator-input.ts";
@@ -10,6 +16,13 @@ import { verifyAxe } from "./simulator-input.ts";
 type Env = NodeJS.ProcessEnv;
 type Package = NativeInstallPlan["packages"][number];
 type Method = NativeInstallPlan["method"];
+
+// Exact package ids only. Neither Skill text nor a client controls a package
+// manager argument or an executable path.
+const utilities = {
+  gh: ["gh", "GitHub.cli"],
+  delta: ["git-delta", "dandavison.delta"],
+} as const;
 
 function canDownload() {
   try {
@@ -24,6 +37,7 @@ export function installPlans(
   env: Env,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
+  extended = true,
 ): NativeInstallPlan[] {
   const plans: NativeInstallPlan[] = [];
   const find = (id: Parameters<typeof nativeBinary>[0]) => nativeBinary(id, env, platform);
@@ -31,8 +45,12 @@ export function installPlans(
   const google =
     (platform === "darwin" && (arch === "arm64" || arch === "x64")) ||
     (platform === "linux" && arch === "x64" && canDownload());
-  const gh = winget ? "winget" : platform !== "win32" && find("brew") ? "brew" : null;
-  if (!find("gh") && gh) plans.push({ id: "gh", method: gh, packages: ["gh"] });
+  const manager = winget ? "winget" : (platform === "darwin" || platform === "linux") && find("brew") ? "brew" : null;
+  if (manager) {
+    for (const id of ["gh", ...(extended ? NativeUtility.options : [])] as const) {
+      if (!find(id)) plans.push({ id, method: manager, packages: [id] });
+    }
+  }
   if (platform === "darwin" && google && !find("axe")) plans.push({ id: "axe", method: "axe", packages: ["axe"] });
   const android = find("android");
   const bootstrap = google ? "google" : winget && arch === "x64" ? "winget" : null;
@@ -147,39 +165,9 @@ async function installAxe(env: Env, bin: string) {
 }
 
 async function installPackage(env: Env, bin: string, id: Package, method: Method) {
-  if (nativeBinary(id, env)) return;
   if (id === "axe") return installAxe(env, bin);
   const opts = { timeout: 480000, limit: 4 * 1024 * 1024 };
-  if (method === "winget" && (id === "gh" || id === "android")) {
-    const exe = nativeBinary("winget", env);
-    if (!exe) throw new Error("manual");
-    await nativeRun(
-      env,
-      exe.file,
-      [
-        "install",
-        "--id",
-        id === "gh" ? "GitHub.cli" : "Google.AndroidCLI",
-        "--exact",
-        "--source",
-        "winget",
-        "--disable-interactivity",
-        "--silent",
-      ],
-      opts,
-    );
-  } else if (id === "gh") {
-    const brew = nativeBinary("brew", env);
-    if (!brew) throw new Error("manual");
-    await nativeRun(
-      { ...env, HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1" },
-      brew.file,
-      ["install", "gh"],
-      opts,
-    );
-  } else if (id === "android") {
-    await googleLauncher(env, bin);
-  } else {
+  if (id === "adb" || id === "emulator") {
     const android = nativeBinary("android", env);
     const legacy = nativeBinary("sdkmanager", env);
     const root = androidSdkRoot(env);
@@ -193,43 +181,114 @@ async function installPackage(env: Env, bin: string, id: Package, method: Method
       );
     else if (legacy) await nativeRun(env, legacy.file, [`--sdk_root=${root}`, "--install", pkg], opts);
     else throw new Error("manual");
+  } else if (method === "winget") {
+    const exe = nativeBinary("winget", env);
+    if (!exe) throw new Error("manual");
+    await nativeRun(
+      env,
+      exe.file,
+      [
+        "install",
+        "--id",
+        id === "android" ? "Google.AndroidCLI" : utilities[id][1],
+        "--exact",
+        "--source",
+        "winget",
+        "--disable-interactivity",
+        "--silent",
+      ],
+      opts,
+    );
+  } else if (id === "android") {
+    await googleLauncher(env, bin);
+  } else {
+    const brew = nativeBinary("brew", env);
+    if (!brew) throw new Error("manual");
+    await nativeRun(
+      { ...env, HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1" },
+      brew.file,
+      ["install", utilities[id][0]],
+      opts,
+    );
   }
   const resolved = nativeBinary(id, env);
   if (!resolved) throw new Error("manual");
   // -version boots the emulator's QEMU binary. Exercise the actual inventory
   // command instead, including on a fresh SDK without any saved devices.
-  const check = {
-    android: ["--no-metrics", "--version"],
-    gh: ["--version"],
-    adb: ["version"],
-    emulator: ["-list-avds"],
-  };
-  await nativeRun(env, resolved.file, check[id], { timeout: id === "android" ? 240000 : 60000 });
+  const args =
+    id === "android"
+      ? ["--no-metrics", "--version"]
+      : id === "adb"
+        ? ["version"]
+        : id === "emulator"
+          ? ["-list-avds"]
+          : ["--version"];
+  await nativeRun(env, resolved.file, args, { timeout: id === "android" ? 240000 : 60000 });
 }
 
+export type InstallProgress = (component: Package, state?: NativeInstallItem["state"]) => void;
+
+// A batch enumerates approved packages, including any shared prerequisite.
+// Re-plan each step so an SDK or package installed since the review is reused.
+// Never pull in a new dependency which wasn't in the operator's selection.
 export async function installNative(
-  id: NativeInstallId,
+  id: NativeInstallId | readonly Package[],
   env: Env,
   bin: string,
-  progress?: (component: Package) => void,
+  progress?: InstallProgress,
 ): Promise<NativeResult["state"]> {
-  const plan = installPlans(env).find((p) => p.id === id);
-  if (!plan) return "unavailable";
-  for (const pkg of plan.packages) {
-    try {
-      progress?.(pkg);
-      await installPackage(env, bin, pkg, plan.method);
-    } catch (e) {
-      if (e instanceof Error && e.message === "interrupted") return "unknown";
-      if (
-        (e instanceof Error && e.message === "manual") ||
-        pkg === "adb" ||
-        pkg === "emulator" ||
-        plan.method === "winget"
-      )
-        return "manual";
-      return "failed";
-    }
+  const plans = () => installPlans(env);
+  const packages = typeof id === "string" ? plans().find((plan) => plan.id === id)?.packages : id;
+  if (!packages?.length) return "unavailable";
+
+  // Only Android tools write the same SDK metadata. Keep them in one worker,
+  // with the approved launcher first, so other packages can proceed immediately.
+  const selected = new Set(packages);
+  const android = (["android", "adb", "emulator"] as const).filter((pkg) => selected.delete(pkg));
+  const jobs: Package[][] = [...selected].map((pkg) => [pkg]);
+  if (android.length) jobs.unshift(android);
+
+  const severity = ["ok", "unavailable", "manual", "failed", "unknown"] as const;
+  let outcome: (typeof severity)[number] = "ok";
+  function report(pkg: Package, state: Exclude<NativeInstallItem["state"], "waiting" | "running">) {
+    progress?.(pkg, state);
+    if (state !== "present" && severity.indexOf(state) > severity.indexOf(outcome)) outcome = state;
   }
-  return "ok";
+
+  const worker = async () => {
+    for (let job = jobs.shift(); job; job = jobs.shift()) {
+      let launcherFailed = false;
+      for (const pkg of job) {
+        if (outcome === "unknown") {
+          report(pkg, "unavailable");
+          continue;
+        }
+        if (nativeBinary(pkg, env)) {
+          report(pkg, "present");
+          continue;
+        }
+        // Never invoke an unverified launcher left over from an earlier step.
+        const plan = plans().find((p) => p.id === pkg);
+        if (!plan || plan.packages.length !== 1 || (launcherFailed && plan.method !== "sdkmanager")) {
+          report(pkg, "unavailable");
+          continue;
+        }
+        try {
+          progress?.(pkg);
+          await installPackage(env, bin, pkg, plan.method);
+          report(pkg, "ok");
+        } catch (e) {
+          if (pkg === "android") launcherFailed = true;
+          const manual =
+            (e instanceof Error && e.message === "manual") ||
+            pkg === "adb" ||
+            pkg === "emulator" ||
+            plan.method === "winget";
+          report(pkg, e instanceof Error && e.message === "interrupted" ? "unknown" : manual ? "manual" : "failed");
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, jobs.length) }, worker));
+  return outcome;
 }

@@ -3,14 +3,15 @@ import type { NativeApkRequest, NativeOperation, NativeRequest, NativeResult, Na
 import { avdHome, deviceFiles, installApk } from "./android-devices.ts";
 import { manageAvd } from "./device-avds.ts";
 import { uploadFile } from "./device-files.ts";
+import type { RuntimeManager } from "./manager.ts";
 import { controlDevice, inventory, SimulatorScreens } from "./native-devices.ts";
-import { installNative } from "./native-installer.ts";
+import { type InstallProgress, installNative } from "./native-installer.ts";
 
 type Key = Pick<NativeRequest, "instance" | "commandId">;
 type Entry = { payload: string; result: NativeResult; lock: string; done?: Promise<void> };
 type Execute = (
   input: NativeOperation,
-  progress: (component: NonNullable<NativeResult["component"]>) => void,
+  progress: InstallProgress,
   screens: SimulatorScreens,
 ) => Promise<NativeResult["state"]>;
 
@@ -71,11 +72,16 @@ export class NativeOperations {
       (result) => {
         if (action.kind !== "install" && action.kind !== "contact" && this.screens.contacts.active(action.id))
           return Promise.resolve("busy" as const);
-        if (action.kind === "install") result.installing = action.id;
+        if (action.kind === "install") {
+          result.installing = action.id;
+          if (action.id === "batch") result.items = action.packages.map((id) => ({ id, state: "waiting" as const }));
+        }
         return this.execute(
           action,
-          (component) => {
+          (component, state = "running") => {
             result.component = component;
+            const item = result.items?.find((entry) => entry.id === component);
+            if (item) item.state = state;
           },
           this.screens,
         );
@@ -173,14 +179,19 @@ export class NativeOperations {
   }
 }
 
-type Manager = { resolveEnv: () => NodeJS.ProcessEnv; nativeBinDir: string };
+type Manager = Pick<RuntimeManager, "resolveEnv" | "nativeBinDir">;
 const sessions = new WeakMap<Manager, NativeOperations>();
 export function nativeOperations(manager: Manager) {
   let existing = sessions.get(manager);
   if (!existing) {
     existing = new NativeOperations((action, progress, screens) =>
       action.kind === "install"
-        ? installNative(action.id, manager.resolveEnv(), manager.nativeBinDir, progress)
+        ? installNative(
+            action.id === "batch" ? action.packages : action.id,
+            manager.resolveEnv(),
+            manager.nativeBinDir,
+            progress,
+          )
         : action.kind === "avdCreate" ||
             action.kind === "avdCopy" ||
             action.kind === "avdRename" ||

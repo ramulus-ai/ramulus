@@ -2179,7 +2179,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
     }
   });
 
-  it("warms several mobile Hub conversations while keeping the list responsive", async () => {
+  it("warms local mobile Hub tails without requesting the conversations shown in the list", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -2192,7 +2192,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       await waitFor(
         () => {
           const warmed = load.mock.calls.filter(
-            ([, options]) => options?.prefetch === true && options.intent === "hover" && options.silent === true,
+            ([, options]) => options?.prefetch === true && options.intent === "viewport" && options.silent === true,
           );
           expect(new Set(warmed.map(([agentId]) => agentId)).size).toBeGreaterThanOrEqual(4);
         },

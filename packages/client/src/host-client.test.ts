@@ -957,13 +957,13 @@ describe("System Environment Doctor client", () => {
     });
 
     const report = await client.getSystemDoctor();
-    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor");
+    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?catalog=2");
     expect(seenMethod).toBe("GET");
     expect(seenAuth).toBe("Ramulus-Host op-secret");
     expect(report).toEqual(sampleReport);
 
     await client.getSystemDoctor({ fresh: true });
-    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?fresh=1");
+    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?catalog=2&fresh=1");
   });
 
   it("posts RuntimeInstallInput and validates RuntimeInstallResult", async () => {

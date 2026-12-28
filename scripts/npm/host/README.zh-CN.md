@@ -41,28 +41,38 @@ cd ramulus-host
 
 ## 内置工具
 
-便携版 Beta 3 自带 Node、`uv`、`uvx` 和 `rg`。从便携版 Beta 4 开始，还包含 npm 和 npx。新版工作台终端以交互式非登录 Shell 启动，继承 Host 的工具路径。个人交互式 Shell 配置仍可修改该路径。也可以在 SSH 中进入解压目录，运行以下命令检查工具。
+便携版 Beta 3 自带 Node、`uv`、`uvx` 和 `rg`。从便携版 Beta 4 开始，还包含 npm 和 npx。当前的独立版和便携版还内含 jq。新版工作台终端以交互式非登录 Shell 启动，继承 Host 的工具路径。个人交互式 Shell 配置仍可修改该路径。也可以在 SSH 中进入解压目录，运行以下命令检查工具。
 
 ```sh
 ./bin/npm --version
 ./bin/npx --version
 ./bin/uvx --version
 ./bin/rg --version
+./bin/jq --version
 ```
 
 这些命令不会修改系统 PATH。获取新的 npm 包或 Python 包可能需要联网。请将 Git 和需要的 Agent 命令行装在解压目录之外，方便升级时保留。
 
 ## Linux 上的 Computer
 
-Linux x64 和 ARM64 包均内置 `bin/ramulus-computer`。以下模式共用 Host 数据目录、SSH 隧道和下文的配对步骤。
+Linux x64 和 ARM64 包均内置 `bin/ramulus-computer`。启动器会将驱动的绝对路径传给 Host，无需将其加入 `PATH`。以下模式共用 Host 数据目录、SSH 隧道和下文的配对步骤。
 
 - **纯服务器** — 直接运行 `./ramulus-host` 即可使用项目、Agent 和工作台终端。Browser 可无头运行已安装的 Chromium 系浏览器。若安装位置特殊，可将 `RAMULUS_BROWSER_BIN` 设为可执行文件的绝对路径。
 - **已有桌面** — 从本地 X11 会话的终端启动 Host，Computer 会自动启动。仅有 `localhost:10.0` 等 SSH 转发的显示地址时不会自动启动。使用用户服务时，请让服务继承图形会话的 `DISPLAY`、`XAUTHORITY`、`XDG_RUNTIME_DIR` 和 `DBUS_SESSION_BUS_ADDRESS`，登录后重启服务。
+- **本地 VNC** — 如果没有 `DISPLAY` 和 `WAYLAND_DISPLAY`，`serve` 可以使用本地会话提供的数字型 `VNC_DISPLAY`。X11 套接字必须属于当前用户，且 `xdpyinfo` 验证通过。SSH 会话、显式禁用自动启动或使用 `--virtual-desktop` 时会跳过此检测。
 - **Wayland** — XWayland 可能只显示 X11 应用。要试用原生捕获与输入，在具有 `WAYLAND_DISPLAY` 和会话总线的图形会话中运行 `RAMULUS_COMPUTER_ENABLE_WAYLAND=1 ./ramulus-host`。若合成器提供 XWayland，请保留 `DISPLAY`。Sway 等 wlroots 合成器可用 `./ramulus-host setup --wlroots` 检查键盘输入所需的 `wtype` 和备用捕获工具 `grim`，跳过虚拟桌面工具。Debian 或 Ubuntu 可追加 `--install` 请求安装。捕获、控制和授权提示取决于合成器。
 
 ### 无头服务器上的虚拟桌面
 
-启动 Host 前，运行 `setup` 可检查驱动、桌面工具和 Git。追加 `--browser` 可同时要求兼容的浏览器。检查会列出缺失的命令或动态库，脚本可用 `--json`。退出码 0 表示所需依赖已找到，1 表示检查失败。检查期间不会启动桌面或创建数据目录。
+启动 Host 前，运行 `setup` 可检查驱动、虚拟桌面工具和 Git。检查会单独报告可用的本地 X11 桌面。缺少虚拟桌面工具时，`serve` 仍可使用已有桌面。脚本可用 `--json`。退出码 0 表示所需检查通过，1 表示检查失败。
+
+`localDesktop` 表示驱动有响应且 `xdpyinfo` 能连接本地 X11 桌面。`x11OverlayMissing` 列出光标浮层和实时标注缺少的扩展（RandR 和 SHAPE 1.1），无法判断或不适用时为 `null`。桌面捕获和输入不依赖这些扩展。
+
+追加 `--browser` 会使用临时无头浏览器配置加载本地测试页，完成后移除临时配置，保留 Host 原有数据。`browser` 表示是否找到可执行文件。`browserStatus` 区分 `missing`（未找到）、`found`（未测试）、`ready`（已就绪）和 `cannot-start`（启动失败）。启动失败时，请检查浏览器依赖和沙箱支持后重试。
+
+带有 Computer 工具的 Linux 构建会通过 `browserEngine` 标明 `chromium` 或 `firefox`。找不到 Chromium，或自动模式下 Chromium 在打开网页前启动失败时，`serve` 会依次查找 `/usr/bin/firefox-esr` 和 `/usr/bin/firefox`。可将 `RAMULUS_FIREFOX_BIN` 设为绝对路径以优先使用指定的 Firefox 启动器，或设为 `0` 关闭此功能。显式指定的 Chromium 路径 `RAMULUS_BROWSER_BIN` 优先级最高。更改后请重启独立 Host。
+
+Firefox 需要支持 WebDriver BiDi。辅助进程先在临时配置中验证导航、DOM 检查和 JPEG 截图，通过后才发布仅限本机访问的私有桥接服务。已有的 Desktop 桥接会保留原有端点。启动后可运行 `./ramulus-host cli browser status` 检查状态。Firefox 使用 `desktop_bridge`，默认跟随系统配色。选择浅色或深色时，会在自动化配置内使用不含脚本的临时主题。同一配置中的所有标签须使用相同配色。如需同时比较不同配色，请分别指定不同的 `--profile`。`headless_cdp` 仍由 Chromium 提供。每个 Ramulus 浏览器配置在 `host/browser-profiles/<id>/firefox` 下单独保存 Firefox 数据。辅助进程保留个人浏览器窗口和配置，最后一个标签页关闭后退出对应的浏览器进程。
 
 Debian 或 Ubuntu 可追加 `--install`，更新 apt 索引，安装列出的软件包并重新检查。启动器仅在需要时通过 sudo 运行包管理器，请核对系统提示。Debian 可加 `--browser` 一并安装 Chromium。Ubuntu 请单独安装 Chrome 或 Chromium。其他发行版可按缺失工具列表用系统包管理器安装。请使用普通用户运行 Host。
 

@@ -2,6 +2,10 @@
 
 [简体中文](README.zh-CN.md)
 
+`ComputerCapabilities.viewerAnnotations` advertises viewer-only guides separately from the native `liveAnnotations` flag. The optional Live start hint allows the model to prepare for a viewer before video arrives. Only `overlay.viewer` on the authenticated stream enables delivery for its current `geometryEpoch`. Existing `overlay.annotations.upsert` and `overlay.annotations.clear` controls carry updates. Older clients can omit the hint and subscription.
+
+For HTTP streaming, `overlay.viewer.viewerId` identifies the specific `stream-http` response owned by the same actor and session. Other transports use the connection itself. An omitted or zero `ttlMs` expires after five seconds.
+
 The native contracts distinguish connected Android transports, saved AVDs and iOS simulators. The optional `androidApi` field carries the API level of a matched emulator when known. Install plans enumerate supported packages. An in-progress receipt can identify the current component. Device actions and installer requests are strict unions with a Host instance and command ID. The optional `simulatorInput` field distinguishes available AXe, setup and incompatible installations. Missing capability means view only. Simulator taps and swipes carry `frame` dimensions in screenshot pixels. Android keeps its existing payload.
 
 An optional `androidVideo` capability enables a `video` read with a live device ID and AVD name. The v1 binary format uses a 16-byte big-endian header with a 32-bit byte count, one flags byte (bit 0 for an independent picture, bits 1–2 for counterclockwise quarter turns), three zero bytes and a 64-bit capture time in microseconds. Each payload is one H.264 Annex B access unit up to 8 MiB. Empty packets indicate liveness only.
@@ -19,6 +23,8 @@ The optional `androidKeyboard` and `apkLaunch` flags enable extended key events 
 Hosts supporting named Android emulator snapshots advertise `androidSnapshots`. The `snapshots` read returns valid names and optional save times in Unix milliseconds, newest first. Snapshot actions carry a transport ID, AVD name, snapshot name and operation. Names start with an ASCII letter and allow up to 64 letters, digits, periods, underscores or hyphens. The Quick Boot name `default_boot` is reserved.
 
 `NativeCliId` lists the tool IDs supported in Skill frontmatter. `NativeCliReport` contains discovery results and declaring Skill names. Commands, arguments, paths and URLs cannot be registered by a Skill.
+
+The extended inventory uses `NativeToolId`. A report with `batchInstall: true` accepts an install action with `id: "batch"` and a nonempty list of distinct `NativePackage` IDs in `packages`. The receipt tracks each selection in `items`. Multiple items can be `running` concurrently. The extended doctor report includes rg and jq as managed runtimes. A runtime with `source: "bundled"` uses the executable shipped with the Host. A queued runtime install may use `ifNeeded` to skip a newly available system copy. For ACP entries, `installableChannels` lists channels with local prerequisites and `ifMissingAtVersion` binds an install to the reviewed version of a missing entry.
 
 The [AI account center](../../docs/en/product/ai-account-center.md) uses `effectiveAccountBinding` and `planAccountPool` for deterministic previews and assignment. Both functions consume caller-supplied data and have no side effects.
 
@@ -117,6 +123,8 @@ The optional `Agent.nativeTasks` snapshot and `tasks.updated` adapter event iden
 `Agent.nativeGoal` holds the last confirmed goal for its native thread. The optional `goals` capability requires `AgentSession.updateGoal` and `goal.updated` events. A slash command alone cannot supply this contract. Conversation notes can carry an optional `goalEvent` of `started`, `paused` or `resumed`. The note text remains readable by older clients.
 
 `goalState` allows observation independently of `goals`. A `SlashCommand` may supply verified `goalActions` and mark `goalRequiresTools` when activation depends on tools excluded in read-only mode.
+
+`SnapshotDeferredPart` groups reports, runs, specs and notifications under `activity`, account configuration under `accounts`, and Library entries under `library`. When `ExecutorInfo.deferredSetup` is present, an empty methods list is incomplete. Match it with `ExecutorSetup` by ID and revision before offering sign-in methods.
 
 `Readiness.catalogExpiresAt` records when the Host should revalidate a populated catalog on use. `executorCatalogNeedsRefresh` distinguishes native discovery from client hydration of `modelsOmitted` entries and skips sign-in, installation and unsupported states.
 

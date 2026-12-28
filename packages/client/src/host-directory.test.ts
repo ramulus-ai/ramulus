@@ -354,6 +354,29 @@ function source(hostId: string, grantId = "grant") {
   return { binding, cached, enabled: false };
 }
 
+it.each(["scoped", "raw", "expired"] as const)("prioritizes the saved Host in the first batch (%s)", async (kind) => {
+  const rows = ["one", "two", "three", "four"].map((id) => ({ ...source(id), enabled: true }));
+  const launched: string[] = [];
+  const store = createHostDirectoryStore(createHostClient({ baseUrl: "https://local.invalid" }), () => fetch, {
+    remoteOnly: true,
+    initialHosts: rows,
+  });
+  cleanup.push(() => store.dispose?.());
+  for (const { binding } of rows) {
+    store.directory.clientForHost!(binding.hostId)!.snapshot = async () => {
+      launched.push(binding.hostId);
+      return new Promise<never>(() => {});
+    };
+  }
+  const saved = store.getState().workspaces.find((ws) => ws.hostId === "four")!;
+  const scope = saved.id.split("~")[0]!;
+  store.directory.setPriorityHostKey?.(
+    kind === "raw" ? "four" : kind === "expired" ? scope.replace("grant", "old") : scope,
+  );
+  store.start();
+  expect(launched).toEqual(kind === "expired" ? ["one", "two", "three"] : ["four", "one", "two"]);
+});
+
 it("wakes just the requested sibling for a fresh idle window before a Direct retry", async () => {
   vi.useFakeTimers();
   const create = remoteHost.createRemoteHostConnection;

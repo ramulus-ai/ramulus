@@ -4,7 +4,7 @@ import { createHostClient } from "./host-client.ts";
 import { type CachedTreeRecord, createClientCacheStorage } from "./local-cache.ts";
 import { createHostStore, type HostStore } from "./store.ts";
 
-const path = "/api/snapshot?compact=1&archivedLimit=200";
+const path = "/api/snapshot?compact=1&deferHeavy=1&deferSetup=1&archivedLimit=15";
 const key = "web:https://example.test|current";
 const etag = 'W/"warm"';
 const base: Snapshot = {

@@ -3,14 +3,15 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -n "${RUNTIME_TARGET:-}" ]]; then
-  eval "$(
+  pins="$(
     node --input-type=module - "$repo_root/scripts/runtime-pins.json" "$RUNTIME_TARGET" <<'JS'
 import { readFileSync } from "node:fs";
 const [file, target] = process.argv.slice(2);
 const pins = JSON.parse(readFileSync(file, "utf8"));
 const uv = pins.uv?.targets?.[target];
 const rg = pins.rg?.targets?.[target];
-if (!uv || !rg) throw new Error(`Unknown runtime pin target: ${target}`);
+const jq = pins.jq?.targets?.[target];
+if (!uv || !rg || !jq) throw new Error(`Unknown runtime pin target: ${target}`);
 const q = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
 console.log(`export UV_VERSION=${q(pins.uv.version)}`);
 console.log(`export RIPGREP_VERSION=${q(pins.rg.version)}`);
@@ -18,8 +19,12 @@ console.log(`export UV_TARGET=${q(uv.target)}`);
 console.log(`export UV_SHA256=${q(uv.sha256)}`);
 console.log(`export RG_TARGET=${q(rg.target)}`);
 console.log(`export RG_SHA256=${q(rg.sha256)}`);
+console.log(`export JQ_VERSION=${q(pins.jq.version)}`);
+console.log(`export JQ_TARGET=${q(jq.target)}`);
+console.log(`export JQ_SHA256=${q(jq.sha256)}`);
 JS
   )"
+  eval "$pins"
 fi
 cd "$RUNNER_TEMP"
 rm -rf ramulus-runtimes uv-tools rg-tools rg-build
@@ -66,22 +71,33 @@ stage_ripgrep() {
   fi
 }
 
-# uv and ripgrep are independent pinned inputs. Overlap the download and the
-# optional source build while collecting both statuses before failing.
-stage_uv &
-uv_pid=$!
-stage_ripgrep &
-rg_pid=$!
-uv_status=0
-rg_status=0
-wait "$uv_pid" || uv_status=$?
-wait "$rg_pid" || rg_status=$?
-if (( uv_status != 0 )); then exit "$uv_status"; fi
-if (( rg_status != 0 )); then exit "$rg_status"; fi
+stage_jq() {
+  local tool=jq
+  if [[ "$RUNNER_OS" == Windows ]]; then tool=jq.exe; fi
+  fetch_checked "https://github.com/jqlang/jq/releases/download/jq-$JQ_VERSION/jq-$JQ_TARGET" "$tool.download" "$JQ_SHA256"
+  chmod +x "$tool.download"
+  mv "$tool.download" "ramulus-runtimes/$tool"
+}
+
+# Stage independent inputs concurrently. Drain every worker before returning a failure.
+pids=()
+for stage in stage_uv stage_ripgrep stage_jq; do
+  "$stage" &
+  pids+=("$!")
+done
+status=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || status=$?
+done
+if (( status != 0 )); then exit "$status"; fi
 if [[ "$RUNNER_OS" == macOS ]]; then
-  otool -L ramulus-runtimes/rg | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print; exit 1}'
+  for tool in rg jq; do
+    otool -L "ramulus-runtimes/$tool" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print; exit 1}'
+  done
 fi
 ramulus-runtimes/uv --version
 ramulus-runtimes/uvx --version
 ramulus-runtimes/rg --version
 printf 'Ramulus\n' | ramulus-runtimes/rg --pcre2 '(?<=Ramu)lus'
+ramulus-runtimes/jq --version
+printf '{"ramulus":true}\n' | ramulus-runtimes/jq -e '.ramulus'

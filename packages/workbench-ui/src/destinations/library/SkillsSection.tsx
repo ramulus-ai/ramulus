@@ -16,7 +16,7 @@ import {
 } from "@ramulus/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useDeviceAccess } from "../../device-management/access.ts";
-import { openManagement } from "../../device-management/DevicePanel.tsx";
+import { AccessButton, openManagement } from "../../device-management/DevicePanel.tsx";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
@@ -1068,11 +1068,17 @@ export function BuiltinSkillsSection({
                   onClick={() => void updateBuiltinPolicy(toggleAllBuiltinSkillsInPolicy(!masterOn))}
                 />
               </label>
-              {management.remote ? (
-                !canEditDefaults ? (
-                  <span className="dim">{t(mutation.canWrite ? "management.readonly" : "management.viewOnly")}</span>
-                ) : null
-              ) : onOpenNativeSync ? (
+              {!canEditDefaults && (management.state === "ready" || management.state === "unsupported") ? (
+                management.trust ? (
+                  <AccessButton icon="lock" focus="defaults" />
+                ) : (
+                  <span className="lib-defaults-locked">
+                    <Icon name="lock" cls="xs" />
+                    {t("management.readonly")}
+                  </span>
+                )
+              ) : null}
+              {!management.remote && onOpenNativeSync ? (
                 <button
                   type="button"
                   className="btn xs ghost"

@@ -40,12 +40,8 @@
   // Fragments may carry invitations. A shared document doesn't start a Host store.
   if (remote || location.hash || /^\/(?:pair|s)(?:\/|$)/i.test(location.pathname) || typeof fetch !== "function")
     return;
-  const loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
-  const network = navigator.connection;
-  const constrained = network?.saveData || ["slow-2g", "2g", "3g"].includes(network?.effectiveType);
-  const path = loopback
-    ? "/api/snapshot?compact=1&archivedLimit=200"
-    : `/api/snapshot?compact=1&deferHeavy=1&archivedLimit=${constrained ? 15 : 30}`;
+  // Match the SDK even if the link estimate changes while the modules load.
+  const path = "/api/snapshot?compact=1&deferHeavy=1&deferSetup=1&archivedLimit=15";
   const headers = { Accept: "application/json" };
   let treeCacheKey = `web:${location.origin || "local"}`;
   let etag = null;
@@ -70,4 +66,34 @@
       signal: globalThis.AbortSignal?.timeout?.(30_000),
     }).catch(() => null),
   };
+  // A conditional boot can need both databases while the Workbench is mounting.
+  // Open existing connections alongside module loading. Only the SDK reads records,
+  // validates their scope, and creates or upgrades the schema.
+  if (etag && typeof indexedDB !== "undefined") {
+    const ready = new Map();
+    window.__ramulusPreopenedCache = ready;
+    setTimeout(() => {
+      if (window.__ramulusPreopenedCache === ready) delete window.__ramulusPreopenedCache;
+      for (const db of ready.values()) db.close();
+      ready.clear();
+    }, 5000);
+    for (const name of ["ramulus-tree-v1", "ramulus-conv-v1"]) {
+      try {
+        const request = indexedDB.open(name, 1);
+        request.onupgradeneeded = () => request.transaction?.abort();
+        request.onerror = (event) => event.preventDefault();
+        request.onsuccess = () => {
+          const db = request.result;
+          if (window.__ramulusPreopenedCache !== ready) return db.close();
+          db.onversionchange = db.onclose = () => {
+            ready.delete(name);
+            db.close();
+          };
+          ready.set(name, db);
+        };
+      } catch {
+        // Restricted storage falls back to the normal SDK path.
+      }
+    }
+  }
 })(/* PRELOAD_MANIFEST */ null);

@@ -471,7 +471,7 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     }
   });
 
-  it("paints long branches in two passes without losing titles, focus or the active ordering", () => {
+  it("windows long branches without losing disclosures, titles, focus or the active ordering", () => {
     const agents = Array.from({ length: 64 }, (_, i) =>
       makeAgent({ id: String(i), title: `Task ${i}`, createdAt: 100 - i }),
     );
@@ -479,13 +479,16 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     const onMount = vi.fn((list: HTMLDivElement | null) => {
       if (!list) return;
       const rows = list.querySelectorAll(".row.agent");
-      expect(rows).toHaveLength(64);
+      expect(rows.length).toBeLessThan(32);
+      expect(list.querySelector("[data-tree-gap]")).toBeTruthy();
       expect(list.querySelector('[data-node="a:0"] .amark')).toBeTruthy();
       expect(list.querySelector('[data-node="a:62"] .row-chev')).toBeTruthy();
       const tail = list.querySelector<HTMLElement>('[data-node="a:63"]')!;
-      expect(tail.querySelector(".amark")).toBeNull();
+      expect(tail.querySelector(".amark")).toBeTruthy();
+      expect(tail.getAttribute("aria-posinset")).toBe("64");
+      expect(tail.getAttribute("aria-setsize")).toBe("64");
       expect(tail.getAttribute("aria-label")).toContain("Task 63");
-      expect(tail.querySelector(".lbl")?.textContent).toBe("Task 63");
+      expect(tail.querySelector(".lbl .t")?.textContent).toBe("Task 63");
       tail.tabIndex = 0;
       tail.focus();
     });
@@ -498,6 +501,7 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     expect(tail.tabIndex).toBe(0);
     act(() => setAgents(agents.map((a) => (a.id === "63" ? { ...a, pinned: true } : a))));
     expect(rootAgentIds()[0]).toBe("63");
+    expect(tail.getAttribute("aria-posinset")).toBe("1");
     expect(container.querySelector('[data-node="a:63"]')).toBe(tail);
     expect(document.activeElement).toBe(tail);
   });
@@ -516,6 +520,53 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     } finally {
       mark.mockRestore();
     }
+  });
+
+  it("opens a Threads draft on the project primary from another project, then follows the selected worktree", () => {
+    const { container, ui, newAgent, addWorkspace } = renderSidebar([], [], (root) => [
+      { ...root, id: "w-2", name: "Review", branch: "review", primary: false, worktree: true },
+      { ...root, branch: "trunk" },
+    ]);
+    act(() => {
+      chooseWorkbenchView(ui, "threads");
+      ui.getState().set(() => ({ ws: "outside" }));
+    });
+    const plus = () => fireEvent.click(container.querySelector(".sb-project-create")!);
+    plus();
+    expect(newAgent).toHaveBeenCalledWith("w-1");
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(container.querySelector(".sb-inline-cta")!);
+    expect(newAgent).toHaveBeenNthCalledWith(2, "w-1");
+
+    act(() => ui.getState().set(() => ({ ws: "w-2" })));
+    plus();
+    expect(newAgent).toHaveBeenNthCalledWith(3, "w-2");
+    expect(addWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("uses the available project default even when a filter only shows an unavailable checkout", () => {
+    const { container, ui, newAgent } = renderSidebar([], [], (root) => [
+      { ...root, name: "offline", unavailable: "Missing folder" },
+      { ...root, id: "archived", archived: true },
+      { ...root, id: "w-2", name: "Review", primary: false, worktree: true },
+    ]);
+    act(() => {
+      chooseWorkbenchView(ui, "threads");
+      ui.getState().set(() => ({ filter: { workbench: "offline" } }));
+    });
+    fireEvent.click(container.querySelector(".sb-project-create")!);
+    expect(newAgent).toHaveBeenCalledWith("w-2");
+  });
+
+  it("still offers an explicit checkout in Worktrees when the project is not focused", () => {
+    const { container, newAgent } = renderSidebar([], [], (root) => [
+      root,
+      { ...root, id: "w-2", name: "Review", branch: "review", primary: false, worktree: true },
+    ]);
+    fireEvent.click(container.querySelector(".sb-project-create")!);
+    expect(newAgent).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }));
+    expect(newAgent).toHaveBeenCalledWith("w-2");
   });
 
   it("keeps project counts, creation targets and subtask disclosures when regrouping", () => {

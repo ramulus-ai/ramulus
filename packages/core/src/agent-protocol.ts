@@ -163,12 +163,24 @@ export const ExecutorInfo = z.object({
   protocol: z.string(),
   manifest: AgentManifestSummary.optional(),
   readiness: Readiness,
+  /** Digest of omitted sign-in forms and environment details. Never infer login methods while present. */
+  deferredSetup: z.string().min(1).optional(),
   auth: ExecutorAuthInfo.optional(),
   installation: AgentSoftwareStatus.optional(),
   environment: NativeEnvironmentInfo.nullable().optional(),
   capabilities: AgentCapabilities,
 });
 export type ExecutorInfo = z.infer<typeof ExecutorInfo>;
+
+/** Setup-only details, scoped and fingerprinted by the same Host as the compact executor. */
+export const ExecutorSetup = z.object({
+  id: ExecutorId,
+  revision: z.string().min(1),
+  methods: ExecutorAuthInfo.shape.methods.optional(),
+  environment: ExecutorInfo.shape.environment,
+  provenance: Readiness.shape.provenance,
+});
+export type ExecutorSetup = z.infer<typeof ExecutorSetup>;
 
 /** A compact omission only requires hydration. Never infer authorization from a cached list. */
 export function executorCatalogNeedsRefresh(exec: ExecutorInfo, now: number): boolean {

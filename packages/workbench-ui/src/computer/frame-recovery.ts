@@ -1,8 +1,14 @@
+const KEYFRAME_INTERVAL_MS = 8_000;
+const KEYFRAME_GRACE_MS = 4_000;
+
 // A connected media transport can still have no playable frames. Ask for a fresh
 // keyframe and keep the target visible through the authorized session inspect API.
 export function watchComputerFrames(options: {
   firstPreviewMs?: number;
   requestKeyframe(): void;
+  /** Only challenge an active binary stream that can answer with a cached keyframe. */
+  canProbePlayback?(): boolean;
+  onStalled?(): void;
   refreshAfterInput?(): void;
   showPreview(signal: AbortSignal): Promise<void>;
   onError(error: unknown): boolean;
@@ -14,6 +20,50 @@ export function watchComputerFrames(options: {
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let nextRefreshAt = 0;
   let capture: AbortController | undefined;
+  let lastPaintAt = 0;
+  let playbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let probing = false;
+  let idlePaused = false;
+
+  function resetPlaybackCheck() {
+    clearTimeout(playbackTimer);
+    playbackTimer = undefined;
+    probing = false;
+  }
+
+  function watchPlayback() {
+    if (waiting || idlePaused || document.hidden || !options.canProbePlayback?.()) return;
+    lastPaintAt = performance.now();
+    playbackTimer ??= setTimeout(checkPlayback, KEYFRAME_INTERVAL_MS);
+  }
+
+  // Static desktops legitimately send no pictures. Give the encoder time to
+  // return a cached frame before pausing input or asking for a preview.
+  function checkPlayback() {
+    playbackTimer = undefined;
+    if (waiting || document.hidden || !options.canProbePlayback?.()) {
+      probing = false;
+      return;
+    }
+    if (probing) {
+      probing = false;
+      waiting = true;
+      failures = 0;
+      nextKeyframeAt = performance.now() + KEYFRAME_INTERVAL_MS;
+      cancelRefresh();
+      options.onStalled?.();
+      void preview();
+      return;
+    }
+    const remaining = lastPaintAt + KEYFRAME_INTERVAL_MS - performance.now();
+    if (remaining > 0) {
+      playbackTimer = setTimeout(checkPlayback, remaining);
+      return;
+    }
+    probing = true;
+    playbackTimer = setTimeout(checkPlayback, KEYFRAME_GRACE_MS);
+    options.requestKeyframe();
+  }
 
   function cancelRefresh() {
     if (refreshTimer === undefined) return;
@@ -23,6 +73,7 @@ export function watchComputerFrames(options: {
 
   function cancel() {
     cancelRefresh();
+    resetPlaybackCheck();
     clearTimeout(timer);
     capture?.abort();
     capture = undefined;
@@ -38,7 +89,7 @@ export function watchComputerFrames(options: {
   async function preview() {
     if (performance.now() >= nextKeyframeAt) {
       options.requestKeyframe();
-      nextKeyframeAt = performance.now() + 8_000;
+      nextKeyframeAt = performance.now() + KEYFRAME_INTERVAL_MS;
     }
     const controller = new AbortController();
     capture = controller;
@@ -64,9 +115,9 @@ export function watchComputerFrames(options: {
 
   function schedule() {
     cancel();
-    if (waiting && !document.hidden) {
-      timer = setTimeout(preview, options.firstPreviewMs ?? 2_000);
-    }
+    if (document.hidden) return;
+    if (waiting) timer = setTimeout(preview, options.firstPreviewMs ?? 2_000);
+    else watchPlayback();
   }
 
   document.addEventListener("visibilitychange", schedule);
@@ -93,12 +144,22 @@ export function watchComputerFrames(options: {
       failures = 0;
       schedule();
     },
-    stop() {
-      cancelRefresh();
-      if (!waiting) return false;
+    setIdlePaused(paused: boolean) {
+      if (idlePaused === paused) return;
+      idlePaused = paused;
+      if (paused) resetPlaybackCheck();
+      else watchPlayback();
+    },
+    // Called on each real paint. Keep one timer off the hot frame path.
+    painted() {
+      const recovered = waiting;
+      if (waiting) cancel();
+      else cancelRefresh();
       waiting = false;
-      cancel();
-      return true;
+      // A quiet screen answered. Leave it alone until the next natural change.
+      if (probing) resetPlaybackCheck();
+      else watchPlayback();
+      return recovered;
     },
     dispose() {
       waiting = false;

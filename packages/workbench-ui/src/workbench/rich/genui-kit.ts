@@ -1750,22 +1750,13 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-media-card .rm-media-stage.is-empty > video{pointer-events:none;}
 .rm-media-stage:is(.is-empty,.is-cover):not(.is-fullscreen) > video[poster]{background:var(--inset);}
 .rm-media-stage.is-empty:not(.is-awaiting-frame) > .rm-video-wait{
-  grid-area:2/1;align-self:end;gap:6px;background:transparent;color:var(--secondary);
+  grid-area:2/1;align-self:end;background:transparent;color:var(--secondary);
 }
 .rm-media-stage.is-awaiting-frame > video{
   background:radial-gradient(ellipse at 50% 38%,color-mix(in oklab,var(--brand-accent) 9%,var(--surface)),var(--inset));
 }
 .rm-media-stage.is-awaiting-frame .rm-video-wait{
-  flex-direction:column;gap:12px;color:var(--secondary);background:transparent;
-}
-.rm-media-stage.is-awaiting-frame .rm-video-wait::before{display:none;}
-.rm-video-wait .rm-video-placeholder{
-  display:grid;place-items:center;width:52px;aspect-ratio:1;border-radius:var(--radius-round);
-  color:var(--brand-accent);background:var(--stage-card);border:1px solid var(--hairline);
-  box-shadow:var(--elevation-raised);
-}
-@media(prefers-reduced-motion:no-preference){
-  .rm-video-placeholder .rm-ic{animation:rmPulse var(--motion-activity) var(--ease-standard) infinite;}
+  color:var(--secondary);background:transparent;
 }
 .rm-media-card .rm-media-stage.is-empty::after{
   content:"";grid-area:2/1;width:calc(100% - 20px);align-self:start;margin-top:calc(var(--rm-seek-height)/2);
@@ -1783,20 +1774,23 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 }
 .rm-media-stage .rm-video-wait{
   grid-area:1/1;align-self:center;justify-self:center;z-index:2;pointer-events:none;
-  display:inline-flex;flex-direction:row;align-items:center;gap:8px;border-radius:var(--radius-pill);
+  display:inline-flex;border-radius:var(--radius-round);
   color:#fff;background:rgba(20,21,24,0.78);padding:10px;
-  animation:rmVideoWaitIn var(--motion-feedback) var(--ease-standard) var(--motion-surface) both;
 }
 .rm-video-wait::before{
   content:"";width:14px;height:14px;border-radius:var(--radius-round);
   border:2px solid color-mix(in srgb,currentColor 28%,transparent);border-top-color:currentColor;
-  animation:rmVideoWaitSpin var(--motion-activity) linear infinite;
+}
+@media(prefers-reduced-motion:no-preference){
+  :root:not([data-rm-reduced-motion]) .rm-video-wait{
+    animation:rmVideoWaitIn var(--motion-feedback) var(--ease-standard) var(--motion-surface) both;
+  }
+  :root:not([data-rm-reduced-motion]) .rm-video-wait::before{
+    animation:rmVideoWaitSpin var(--motion-activity) linear infinite;
+  }
 }
 @keyframes rmVideoWaitSpin{to{transform:rotate(1turn);}}
 @keyframes rmVideoWaitIn{from{opacity:0;}to{opacity:1;}}
-@media(prefers-reduced-motion:reduce){
-  .rm-media-stage .rm-video-wait,.rm-video-wait::before{animation:none;}
-}
 .rm-media-stage .rm-video-wait[hidden]{display:none;}
 .rm-media-stage:has(.rm-video-wait:not([hidden]),.rm-media-time-preview.is-show) .rm-media-cover{visibility:hidden;}
 
@@ -4687,11 +4681,6 @@ function buildGenuiBridgeScript(
     wait.hidden = false;
     wait.setAttribute("role", "status");
     wait.setAttribute("aria-label", lbl("loadingMedia", "Loading media…"));
-    var mark = document.createElement("span");
-    mark.className = "rm-video-placeholder";
-    mark.setAttribute("aria-hidden", "true");
-    mark.innerHTML = renderIconSvg("play", { size: 22, className: "rm-video-play" });
-    wait.prepend(mark);
   }
 
   // A video without an explicit data-poster should still open on a real frame. The
@@ -5102,8 +5091,6 @@ function buildGenuiBridgeScript(
     var expandWhenReady = false;
     var started = false;
 
-    video.controls = false;
-    video.removeAttribute("controls");
     video.playsInline = true;
     stage.classList.remove("is-empty");
     stage.setAttribute("tabindex", "0");
@@ -5627,6 +5614,8 @@ function buildGenuiBridgeScript(
           var wrapStage, directWait;
           el.setAttribute("data-rm-media-state", "loading");
           if (!isAudio && !keepNative && el.parentNode) {
+            // The custom controls mount after the read. Hide the native bar while it is pending or fails.
+            el.controls = false;
             wrapStage = document.createElement("div");
             wrapStage.className = "rm-media-stage is-direct";
             el.parentNode.insertBefore(wrapStage, el);

@@ -47,6 +47,7 @@ import {
   DEFAULT_LIBRARY_SETTINGS,
   type ExecutorBinding,
   type ExecutorInfo,
+  type ExecutorSetup,
   editLibraryEntry,
   executorCatalogNeedsRefresh,
   type GitCloneProgressEvent,
@@ -57,6 +58,7 @@ import {
   type HostEvent,
   type HostPermissionSettings,
   type HostWorktreeDiscoverySettings,
+  hasSnapshotGroup,
   type Item,
   type ItemOf,
   isAllBuiltinSkillsEnabled,
@@ -85,7 +87,11 @@ import {
   resolvePerformanceFlags,
   type Schedule,
   type SlashCommand,
+  SNAPSHOT_GROUPS,
   type Snapshot,
+  SnapshotDeferredPart,
+  SnapshotDeferredSlices,
+  type SnapshotGroup,
   type SoftwareStreamEvent,
   type Spec,
   type StreamDelta,
@@ -100,6 +106,7 @@ import {
 } from "@ramulus/core";
 import { formatClientErrorMessage, HostProtocolDecodeError } from "./errors.ts";
 import {
+  type ConditionalBody,
   createSilentReconnectGraceTracker,
   type HostClient,
   HostEventDecodeError,
@@ -464,10 +471,15 @@ export interface HostStore {
   invalidate?(reason: string): void;
   /** Clears acknowledged non-fatal protocol sync warnings from the store state. */
   dismissSyncWarnings?(hostKey?: string): void;
-  /** Navigation may reuse an idle tail at the live stream cursor. Refreshes always read by default. */
+  /** Navigation may reuse an idle tail at the live stream cursor. Viewport prefetch only warms the local cache. */
   loadConversation(
     agentId: string,
-    options?: { silent?: boolean; prefetch?: boolean; reuseCurrent?: boolean; intent?: "commit" | "hover" },
+    options?: {
+      silent?: boolean;
+      prefetch?: boolean;
+      reuseCurrent?: boolean;
+      intent?: "commit" | "hover" | "viewport";
+    },
   ): Promise<void>;
   /** Hydrates a single `detailOmitted` conversation item on demand and patches it into the live conversation projection. */
   loadConversationItem?(agentId: string, itemId: string, signal?: AbortSignal): Promise<Item | null>;
@@ -480,7 +492,9 @@ export interface HostStore {
     mode?: "auto" | "manual",
   ): Promise<ExecutorInfo | null>;
   /** Hydrates secondary heavy snapshot slices (`GET /api/snapshot/deferred`) on demand when `?deferHeavy=1` omitted them. */
-  ensureDeferredSnapshot?(signal?: AbortSignal): Promise<void>;
+  ensureDeferredSnapshot?(signal?: AbortSignal, groups?: readonly SnapshotGroup[]): Promise<void>;
+  /** Load sign-in forms and environment diagnostics only for a visible setup surface. */
+  ensureExecutorSetup?(hostKey: string, signal?: AbortSignal): Promise<void>;
   /** Speculatively pre-warms an idle resumable Agent's native CLI process (throttled, best-effort). */
   warmAgent?(agentId: string): void;
   /** While detached, keep this turn in the window when revalidating the conversation. */
@@ -1800,11 +1814,26 @@ const LAN_INITIAL_PAGE_BYTES = 1024 * 1024;
 const LAN_ADJACENT_PAGE_BYTES = 1536 * 1024;
 const CONSTRAINED_CONVERSATION_PAGE_BYTES = 512 * 1024;
 const OLDER_PREFETCH_TTL_MS = 30_000;
+const CONSTRAINED_DEFERRED_DELAY_MS = 12_000;
+const DEFERRED_CACHE_KEY = "snapshot-deferred:latest:v1";
+const MAX_DEFERRED_CACHE_BYTES = 2 * 1024 * 1024;
 
-function initialTurnLimitForProfile(profile: StreamProfile): number {
-  if (profile === "constrained") return CONSTRAINED_INITIAL_TURN_LIMIT;
-  if (profile === "lan") return LAN_INITIAL_TURN_LIMIT;
-  return DEFAULT_INITIAL_TURN_LIMIT;
+// A cold reader needs the tail first. Keep the larger window for explicit history
+// jumps and incremental recovery, where shrinking it could lose a reading anchor.
+function conversationWindow(profile: StreamProfile, coldTail: boolean, sameOriginWeb: boolean) {
+  if (coldTail) {
+    // Budget the decoded payload as well as the turn count. One long answer
+    // can span many screens even when compression makes the transfer small.
+    if (profile === "constrained") return { limit: 6, maxBytes: 64 * 1024 };
+    if (profile === "lan" || sameOriginWeb) return { limit: 10, maxBytes: 128 * 1024 };
+  }
+  const limit =
+    profile === "constrained"
+      ? CONSTRAINED_INITIAL_TURN_LIMIT
+      : profile === "lan"
+        ? LAN_INITIAL_TURN_LIMIT
+        : DEFAULT_INITIAL_TURN_LIMIT;
+  return { limit, maxBytes: conversationPageBytesForProfile(profile) };
 }
 
 function adjacentTurnLimitForProfile(profile: StreamProfile): number {
@@ -1830,6 +1859,8 @@ const RECHECK_STALE_IDLE_MS = 30_000;
 export const RELAY_STALE_IDLE_MS = 125_000;
 const RECONNECT_STABLE_MS = 200;
 const CONVERSATION_CACHE_WAIT_MS = 32;
+// Opening IndexedDB and decoding a saved tail compete with the first render.
+const STARTUP_CONVERSATION_CACHE_WAIT_MS = 240;
 const STALLED_TAIL_READ_MS = 5_000;
 const RECOVERING_TAIL_READ_MS = 1_500;
 const QUESTION_RECHECK_MS = 1_500;
@@ -2744,7 +2775,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   let snapshotRequest = 0;
   let deferredRequest = 0;
   let executorMutationSeq = 0;
-  let deferredMutationSeq = 0;
+  const deferredMutationSeq = { activity: 0, accounts: 0, library: 0 };
+  const hydratedGroups = new Set<SnapshotGroup>();
+  const pendingGroups = new Map<SnapshotGroup, readonly SnapshotGroup[]>();
+  // At most one authorized setup response per store, never part of the persisted snapshot.
+  const setupById = new Map<string, ExecutorSetup>();
   let cacheReadGeneration = 0;
   let deferredIdleCancel: (() => void) | null = null;
   const scopeHintStorageKey = treeCacheKey ? `ramulus.scope:${treeCacheKey}` : null;
@@ -4827,7 +4862,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     persistedSnapshotMeta = null;
     cancelDeferredReads();
     executorMutationSeq = 0;
-    deferredMutationSeq = 0;
+    hydratedGroups.clear();
+    setupById.clear();
+    for (const group of SNAPSHOT_GROUPS) deferredMutationSeq[group] = 0;
     client.clearConditionalCaches?.();
     cancelConversationReads();
     cancelCompanionReads();
@@ -4857,6 +4894,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const scope = currentScope();
     if (purgedKey === "*" || (scope && cacheScopeKey(scope) === purgedKey)) {
       cancelDeferredReads();
+      setupById.clear();
       cancelPendingTreePersist();
       persistedSnapshotMeta = null;
       lastSavedTreeRef = null;
@@ -5614,15 +5652,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   function cancelDeferredReads() {
     ++deferredRequest;
+    pendingGroups.clear();
     deferredReads.clear();
     cancelDeferredIdleHydration();
   }
 
-  const scheduleDeferredIdleHydration = (revalidate = false) => {
+  const scheduleDeferredIdleHydration = (revalidate = false, retryLibrary = false) => {
     if (disposed || !client.snapshotDeferred) return;
     const conn = (globalThis.navigator as { connection?: { saveData?: boolean } } | undefined)?.connection;
     if (conn?.saveData) return;
     cancelDeferredIdleHydration();
+    const constrained = !revalidate && resolveProfile() === "constrained";
     const runHydrate = () => {
       deferredIdleCancel = null;
       const signal = abort?.signal;
@@ -5630,7 +5670,24 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (disposed || !signal) return;
       void waitForInteractiveIdle(signal, 1_500).then(() => {
         if (disposed || signal.aborted || generation !== deferredRequest) return;
-        void ensureDeferredSnapshot(undefined, revalidate).catch(() => {});
+        // Don't let the idle timeout promote a background download over a slow foreground read.
+        // View entry bypasses the timer and joins the same single-flight read.
+        if (conn?.saveData) return;
+        if (
+          resolveProfile() === "constrained" &&
+          ((!revalidate && !constrained) ||
+            interactiveInFlight > 0 ||
+            state.connection !== "live" ||
+            globalThis.document?.visibilityState === "hidden")
+        ) {
+          scheduleDeferredIdleHydration(revalidate, retryLibrary);
+          return;
+        }
+        // Even on localhost the Library may contain megabytes of instructions.
+        // Keep an opened projection fresh, including retries of an explicit read.
+        const groups: readonly SnapshotGroup[] =
+          retryLibrary || hydratedGroups.has("library") ? SNAPSHOT_GROUPS : ["activity", "accounts"];
+        void ensureDeferredSnapshot(undefined, groups, revalidate).catch(() => {});
       });
     };
     const ric = (
@@ -5640,14 +5697,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
     ).requestIdleCallback;
     const cic = (globalThis as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
-    const timer = setTimeout(() => {
-      if (typeof ric === "function") {
-        const idleId = ric(runHydrate, { timeout: 2500 });
-        deferredIdleCancel = () => cic?.(idleId);
-      } else {
-        runHydrate();
-      }
-    }, 800);
+    const timer = setTimeout(
+      () => {
+        if (typeof ric === "function") {
+          const idleId = ric(runHydrate, { timeout: 2500 });
+          deferredIdleCancel = () => cic?.(idleId);
+        } else {
+          runHydrate();
+        }
+      },
+      constrained ? CONSTRAINED_DEFERRED_DELAY_MS : 800,
+    );
     deferredIdleCancel = () => clearTimeout(timer);
   };
 
@@ -5670,9 +5730,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const flight = (async () => {
       const snapshotIssues: ProtocolDecodeIssue[] = [];
       const profile = resolveProfile();
-      const archivedLimit = profile === "local" ? 200 : profile === "constrained" ? 15 : 30;
-      const deferHeavy = profile !== "local" && Boolean(client.snapshotDeferred);
-      const expectedPath = `${Routes.snapshot}?compact=1${deferHeavy ? "&deferHeavy=1" : ""}&archivedLimit=${archivedLimit}`;
+      // Keep the preload, persisted validator and network read on a single query
+      // across link changes. A local Web page still pays for parsing the snapshot.
+      const slim = profile !== "local" || client.baseUrl === "";
+      const archivedLimit = slim ? 15 : 200;
+      const deferHeavy = slim && Boolean(client.snapshotDeferred);
+      const deferSetup = deferHeavy && !!client.executorSetup;
+      const expectedPath = `${Routes.snapshot}?compact=1${deferHeavy ? "&deferHeavy=1" : ""}${deferSetup ? "&deferSetup=1" : ""}&archivedLimit=${archivedLimit}`;
       const cachedSnapshot = () => {
         const meta = persistedSnapshotMeta;
         if (
@@ -5701,6 +5765,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         ...(requireFreshSnapshot ? { skipEarlySnapshot: true } : {}),
         compact: true,
         ...(deferHeavy ? { deferHeavy: true } : {}),
+        ...(deferSetup ? { deferSetup: true } : {}),
         archivedLimit,
         ...(treeCacheKey ? { treeCacheKey } : {}),
         ...(options.isCurrentCacheScope ? { isCurrentCacheScope: options.isCurrentCacheScope } : {}),
@@ -5744,7 +5809,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (sameTree && !isResync && snap.seq < state.seq) return;
       cacheReadGeneration++;
       cancelDeferredReads();
-      if (!sameTree || isResync) deferredMutationSeq = 0;
+      if (!sameTree || !snap.deferredSlices) hydratedGroups.clear();
+      if (!sameTree || !snap.deferredSlices || options.isCurrentCacheScope?.() === false) setupById.clear();
+      if (!snap.deferredSlices) for (const group of SNAPSHOT_GROUPS) hydratedGroups.add(group);
+      if (!sameTree || isResync) for (const group of SNAPSHOT_GROUPS) deferredMutationSeq[group] = 0;
       if (capturedEtag && capturedPath && snapshotIssues.length === 0) {
         const previous = persistedSnapshotMeta;
         if (
@@ -5822,10 +5890,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             : mergedSyncWarnings;
       executorMutationSeq = snap.seq;
       const mergedExecutors = preserveHydratedExecutorModels(sameTree ? state.executors : [], snap.executors);
-      const keepHydratedDeferred = Boolean(snap.deferredSlices && sameTree && state.deferredSlicesHydrated);
+      const keepActivity = snap.deferredSlices && hydratedGroups.has("activity");
+      const keepAccounts = snap.deferredSlices && hydratedGroups.has("accounts");
       const mergedNotifications = (() => {
         const incoming = snap.notifications ?? [];
-        if (!keepHydratedDeferred) return incoming;
+        if (!keepActivity) return incoming;
         const existing = state.notifications ?? [];
         if (existing.length === 0) return incoming;
         // Compact snapshots always include every active unread notification plus the newest read rows.
@@ -5844,12 +5913,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         syncWarnings: nextSyncWarnings,
         seq: snap.seq,
         host: snap.host,
-        executors: mergedExecutors,
+        executors: setupById.size ? mergedExecutors.map(withMatchingSetup) : mergedExecutors,
         projects: snap.projects,
         workspaces: snap.workspaces,
         agents: snap.agents,
         ...(snap.archivedAgentTotal !== undefined ? { archivedAgentTotal: snap.archivedAgentTotal } : {}),
-        library: keepHydratedDeferred ? state.library : snap.library,
+        library: snap.deferredSlices && hydratedGroups.has("library") ? state.library : snap.library,
         librarySettings: snap.librarySettings ?? DEFAULT_LIBRARY_SETTINGS,
         userPreferences: snap.userPreferences ?? null,
         permissionSettings: snap.permissionSettings,
@@ -5858,13 +5927,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           ? { worktreeDiscoverySettings: snap.worktreeDiscoverySettings }
           : {}),
         schedules: snap.schedules ?? [],
-        runs: keepHydratedDeferred ? state.runs : (snap.runs ?? []),
+        runs: keepActivity ? state.runs : (snap.runs ?? []),
         companionDefaults: nextCompanionDefaults,
         companions: nextCompanions,
         primaryCompanionId: nextPrimaryCompanionId,
         companionPermissions: nextCompanionPermissions,
         assignments: snap.assignments ?? [],
-        reports: keepHydratedDeferred ? (state.reports ?? []) : (snap.reports ?? []),
+        reports: keepActivity ? (state.reports ?? []) : (snap.reports ?? []),
         crossQuestions: snap.crossQuestions ?? [],
         worktreeOps: snap.worktreeOps ?? [],
         peerHosts: snap.peerHosts ?? [],
@@ -5873,17 +5942,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         terminals: snap.terminals ?? [],
         browserSessions: snap.browserSessions ?? [],
         computerSettings: snap.computerSettings ?? DEFAULT_COMPUTER_SETTINGS,
-        vaultCredentials: keepHydratedDeferred ? (state.vaultCredentials ?? []) : (snap.vaultCredentials ?? []),
-        agentProfiles: keepHydratedDeferred ? (state.agentProfiles ?? []) : (snap.agentProfiles ?? []),
-        executorBindings: keepHydratedDeferred ? (state.executorBindings ?? []) : (snap.executorBindings ?? []),
-        accountPools: keepHydratedDeferred ? (state.accountPools ?? []) : (snap.accountPools ?? []),
-        specs: keepHydratedDeferred ? (state.specs ?? []) : (snap.specs ?? []),
+        vaultCredentials: keepAccounts ? (state.vaultCredentials ?? []) : (snap.vaultCredentials ?? []),
+        agentProfiles: keepAccounts ? (state.agentProfiles ?? []) : (snap.agentProfiles ?? []),
+        executorBindings: keepAccounts ? (state.executorBindings ?? []) : (snap.executorBindings ?? []),
+        accountPools: keepAccounts ? (state.accountPools ?? []) : (snap.accountPools ?? []),
+        specs: keepActivity ? (state.specs ?? []) : (snap.specs ?? []),
         notifications: mergedNotifications,
-        deferredSlicesHydrated: snap.deferredSlices ? keepHydratedDeferred : true,
+        deferredSlicesHydrated: hydratedGroups.size === SNAPSHOT_GROUPS.length,
         pendingPreviews: snap.pendingPreviews ?? {},
       });
       if (snap.deferredSlices) {
-        scheduleDeferredIdleHydration(keepHydratedDeferred);
+        scheduleDeferredIdleHydration(hydratedGroups.size > 0);
       } else {
         cancelDeferredIdleHydration();
       }
@@ -6233,18 +6302,21 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               const prevState = state;
               const next = applyEvent(state, e);
               if (e.type === "executors.updated") executorMutationSeq = e.seq;
+              if (next.library !== state.library) deferredMutationSeq.library = e.seq;
               if (
                 next.notifications !== state.notifications ||
-                next.library !== state.library ||
                 next.reports !== state.reports ||
                 next.runs !== state.runs ||
+                next.specs !== state.specs
+              )
+                deferredMutationSeq.activity = e.seq;
+              if (
                 next.vaultCredentials !== state.vaultCredentials ||
                 next.agentProfiles !== state.agentProfiles ||
                 next.executorBindings !== state.executorBindings ||
-                next.accountPools !== state.accountPools ||
-                next.specs !== state.specs
+                next.accountPools !== state.accountPools
               )
-                deferredMutationSeq = e.seq;
+                deferredMutationSeq.accounts = e.seq;
               let missingAssignmentReportIds: string[] = [];
               if (e.type === "assignment.upserted") {
                 const ids = assignmentReportIds(e.assignment);
@@ -6666,7 +6738,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     // Pointer-down commit-intent prefetch always runs (even on Relay/constrained) because the user
     // is already clicking into this conversation (~80–150ms headstart with zero wasted traffic).
     if (intent === "commit") return true;
-    return currentProfile !== "constrained" && !client.isRelayMetered?.();
+    const link = (globalThis.navigator as { connection?: { saveData?: boolean } } | undefined)?.connection;
+    return (
+      globalThis.document?.visibilityState !== "hidden" &&
+      !link?.saveData &&
+      resolveProfile() !== "constrained" &&
+      !client.isRelayMetered?.()
+    );
   }
 
   function loadConversation(
@@ -6677,7 +6755,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       aroundTurn?: number;
       signal?: AbortSignal;
       prefetch?: boolean;
-      intent?: "commit" | "hover";
+      intent?: "commit" | "hover" | "viewport";
       reuseCurrent?: boolean;
       foreground?: boolean;
     },
@@ -6688,6 +6766,26 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const prefetchIntent = loadOptions?.intent;
     const isSpeculativePrefetch = isPrefetch && prefetchIntent !== "commit";
     if (isPrefetch) {
+      // A card entering the Hub viewport is not navigation. Warm the bounded in-memory
+      // cache from IndexedDB without publishing a placeholder or issuing a Host read.
+      if (prefetchIntent === "viewport") {
+        const scope = currentScope();
+        if (
+          disposed ||
+          !scope ||
+          state.connection !== "live" ||
+          globalThis.document?.visibilityState === "hidden" ||
+          state.conversations[agentId] ||
+          loading.has(agentId) ||
+          options.isCurrentCacheScope?.() === false ||
+          cache.peekConversation(scope, agentId)
+        )
+          return Promise.resolve();
+        return cache.getConversation(scope, agentId).then(
+          () => {},
+          () => {},
+        );
+      }
       if (!canPrefetchConversation(prefetchIntent)) return Promise.resolve();
       const existing = state.conversations[agentId];
       if (
@@ -6815,12 +6913,29 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         let offlinePlaceholder: ConversationState | undefined;
         const generation = cacheReadGeneration;
         // Start the same authenticated route selection as the snapshot (when not already dialed by loadSnapshot).
+        let cacheMiss = false;
         const preparing =
           canHydrateTail && !memoryTail && scope && state.connection === "connecting" && !isBrowserOffline()
-            ? client.prepareRoute?.().catch((error: unknown) => ({ error }))
+            ? client
+                .prepareRoute?.(
+                  silent && !isPrefetch && !forceTail && snapshotInFlight
+                    ? {
+                        agentId,
+                        cacheMiss: () => cacheMiss && !signal.aborted && options.isCurrentCacheScope?.() !== false,
+                      }
+                    : undefined,
+                )
+                .catch((error: unknown) => ({ error }))
             : undefined;
         if (canHydrateTail && !memoryTail && scope) {
-          await waitForCache(cache.getConversation(scope, agentId), CONVERSATION_CACHE_WAIT_MS, (cached) => {
+          const restoring = silent && !isPrefetch && state.connection === "connecting" && !isBrowserOffline();
+          const budget = restoring ? STARTUP_CONVERSATION_CACHE_WAIT_MS : CONVERSATION_CACHE_WAIT_MS;
+          const disk = cache.getConversation(scope, agentId).then((cached) => {
+            // A timed-out lookup can still supply a cursor while the route is opening.
+            cacheMiss = cached === null;
+            return cached;
+          });
+          await waitForCache(disk, budget, (cached) => {
             if (signal.aborted || externalSignal?.aborted || disposed || options.isCurrentCacheScope?.() === false)
               return;
             const activeScope = currentScope();
@@ -6851,7 +6966,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         if (read.prefetch) {
           await waitForInteractiveIdle(signal, 1_500, read);
           if (signal.aborted) return;
-          if (read.prefetch && !canPrefetchConversation(prefetchIntent)) return read.cancel();
+          if (read.prefetch && !canPrefetchConversation()) return read.cancel();
         }
         // Reconnect will refresh observed conversations when the Host is reachable again.
         if (
@@ -6886,9 +7001,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             !deltaDesyncedConversations.has(agentId)
               ? cur.seq
               : undefined;
+          // Route verification may have just supplied the first real RTT.
+          const window = conversationWindow(
+            resolveProfile(),
+            aroundTurn === undefined && cur?.status !== "ready",
+            client.baseUrl === "",
+          );
           const conv = await client.conversation(agentId, {
-            limit: initialTurnLimitForProfile(currentProfile),
-            maxBytes: conversationPageBytesForProfile(currentProfile),
+            ...window,
             compact: true,
             ...(read.prefetch ? { prefetch: true } : {}),
             ...(aroundTurn !== undefined ? { aroundTurn } : {}),
@@ -8076,36 +8196,120 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   }
 
-  async function ensureDeferredSnapshot(signal?: AbortSignal, revalidate = false): Promise<void> {
+  async function ensureDeferredSnapshot(
+    signal?: AbortSignal,
+    groups: readonly SnapshotGroup[] = SNAPSHOT_GROUPS,
+    revalidate = false,
+  ): Promise<void> {
     if (disposed || !client.snapshotDeferred || state.connection === "unauthorized" || signal?.aborted) return;
     if (!revalidate && state.deferredSlicesHydrated === true) return;
-    cancelDeferredIdleHydration();
+    const wanted = SNAPSHOT_GROUPS.filter(
+      (group) => (!client.snapshotSections || groups.includes(group)) && (revalidate || !hydratedGroups.has(group)),
+    );
+    if (!wanted.length) return;
     const request = deferredRequest;
-    const hydrate = async (readSignal: AbortSignal) => {
+    // Join overlapping reads, batch remaining groups, and let unrelated views progress independently.
+    const batches = new Set<readonly SnapshotGroup[]>();
+    const missing: SnapshotGroup[] = [];
+    for (const group of wanted) {
+      const batch = pendingGroups.get(group);
+      if (batch) batches.add(batch);
+      else missing.push(group);
+    }
+    if (missing.length) batches.add(missing);
+    if (SNAPSHOT_GROUPS.every((group) => wanted.includes(group) || hydratedGroups.has(group)))
+      cancelDeferredIdleHydration();
+
+    const hydrate = async (batch: readonly SnapshotGroup[], readSignal: AbortSignal) => {
+      const all = batch.length === SNAPSHOT_GROUPS.length;
+      const key = all ? DEFERRED_CACHE_KEY : `${DEFERRED_CACHE_KEY}:${batch.join(",")}`;
+      // Keep secondary data out of the startup tree. Only a Host-confirmed 304 may
+      // reuse the body, within the same Host, data epoch and pairing grant.
+      const scope = state.host && currentScope();
+      const cacheable = scope?.dataEpoch && scope.grantId && options.isCurrentCacheScope?.() !== false;
+      const stale = () =>
+        disposed ||
+        readSignal.aborted ||
+        request !== deferredRequest ||
+        (cacheable && options.isCurrentCacheScope?.() === false);
+      let initial: ConditionalBody<SnapshotDeferredPart> | undefined;
+      if (cacheable && !revalidate && cache.getKnowledge) {
+        const saved = cache.getKnowledge<ConditionalBody<unknown>>(scope, key);
+        let waiting = true;
+        await waitForCache(saved, 60, (entry) => {
+          if (
+            !waiting ||
+            stale() ||
+            typeof entry.etag !== "string" ||
+            !/^(?:W\/)?"[\x21\x23-\x7e]{1,256}"$/.test(entry.etag) ||
+            !Number.isSafeInteger(entry.bytes) ||
+            entry.bytes <= 0 ||
+            entry.bytes > MAX_DEFERRED_CACHE_BYTES
+          )
+            return;
+          const parsed = (all ? SnapshotDeferredSlices : SnapshotDeferredPart).safeParse(entry.value);
+          if (parsed.success && batch.every((group) => hasSnapshotGroup(parsed.data, group)))
+            initial = { etag: entry.etag, bytes: entry.bytes, value: parsed.data };
+        });
+        waiting = false;
+      }
+      if (stale()) return;
       // Only a write to these slices supersedes a read. Unrelated cursor advances,
       // text streaming and usage events must never cause repeated full downloads.
       for (let attempt = 0; attempt < 2; attempt++) {
-        const baseline = deferredMutationSeq;
+        const baseline = { ...deferredMutationSeq };
         let watermark: number | undefined;
-        const slices = await client.snapshotDeferred?.(readSignal, {
-          onSeq: (seq) => {
+        let fresh: ConditionalBody<SnapshotDeferredPart> | undefined;
+        const opts = {
+          onCache: (body: ConditionalBody<SnapshotDeferredPart>) => {
+            fresh = body;
+          },
+          onSeq: (seq: number) => {
             watermark = seq;
           },
           ...(state.host ? { expectedHost: state.host } : {}),
-        });
-        if (!slices || disposed || readSignal?.aborted || request !== deferredRequest) return;
-        if (watermark !== undefined ? watermark < deferredMutationSeq : baseline !== deferredMutationSeq) {
+        };
+        const seed = !attempt && initial ? initial : undefined;
+        const slices = all
+          ? await client.snapshotDeferred?.(readSignal, {
+              ...opts,
+              ...(seed ? { initial: seed as ConditionalBody<SnapshotDeferredSlices> } : {}),
+            })
+          : await client.snapshotSections?.(batch, readSignal, { ...opts, ...(seed ? { initial: seed } : {}) });
+        if (!slices || stale()) return;
+        // Legacy Hosts return all groups even for a selective read.
+        const received = SNAPSHOT_GROUPS.filter((group) => hasSnapshotGroup(slices, group));
+        if (
+          received.some((group) =>
+            watermark !== undefined
+              ? watermark < deferredMutationSeq[group]
+              : baseline[group] !== deferredMutationSeq[group],
+          )
+        ) {
           if (watermark !== undefined) continue;
           // No comparable server cursor. Keep the live projection and coalesce an idle retry.
-          scheduleDeferredIdleHydration(true);
+          scheduleDeferredIdleHydration(true, batch.includes("library"));
           return;
         }
+        if (cacheable && fresh && fresh.bytes <= MAX_DEFERRED_CACHE_BYTES)
+          void cache.putKnowledge?.(scope, key, fresh).catch(() => {});
+        for (const group of received) hydratedGroups.add(group);
         set(
           {
             ...state,
-            ...slices,
-            accountPools: slices.accountPools ?? state.accountPools ?? [],
-            deferredSlicesHydrated: true,
+            ...(slices.library ? { library: slices.library } : {}),
+            ...(slices.reports && slices.runs && slices.specs && slices.notifications
+              ? { reports: slices.reports, runs: slices.runs, specs: slices.specs, notifications: slices.notifications }
+              : {}),
+            ...(slices.vaultCredentials && slices.agentProfiles && slices.executorBindings
+              ? {
+                  vaultCredentials: slices.vaultCredentials,
+                  agentProfiles: slices.agentProfiles,
+                  executorBindings: slices.executorBindings,
+                  accountPools: slices.accountPools ?? state.accountPools ?? [],
+                }
+              : {}),
+            deferredSlicesHydrated: hydratedGroups.size === SNAPSHOT_GROUPS.length,
           },
           { treeChanged: true },
         );
@@ -8113,7 +8317,22 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
     };
     try {
-      await deferredReads.read("slices", hydrate, signal ? { signal } : {});
+      await Promise.all(
+        Array.from(batches, (batch) =>
+          deferredReads.read(
+            `slices:${batch.join(",")}`,
+            async (readSignal) => {
+              for (const group of batch) pendingGroups.set(group, batch);
+              try {
+                await hydrate(batch, readSignal);
+              } finally {
+                for (const group of batch) if (pendingGroups.get(group) === batch) pendingGroups.delete(group);
+              }
+            },
+            signal ? { signal } : {},
+          ),
+        ),
+      );
     } catch (error) {
       if (request !== deferredRequest || signal?.aborted) return;
       if (error instanceof HostRequestError && error.code === "snapshot_instance_changed") {
@@ -8123,6 +8342,62 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (error instanceof HostRequestError && (error.status === 401 || error.code.startsWith("host_identity_"))) {
         invalidate(error.message);
       }
+      throw error;
+    }
+  }
+
+  function withMatchingSetup(info: ExecutorInfo): ExecutorInfo {
+    const row = setupById.get(info.id);
+    // Preserve newer sign-in, account, readiness and catalog state across SSE and compact refreshes.
+    if (!row || !info.deferredSetup || row.revision !== info.deferredSetup || (info.auth && !row.methods)) return info;
+    const { deferredSetup: _revision, ...current } = info;
+    return {
+      ...current,
+      environment: row.environment,
+      readiness: { ...current.readiness, provenance: row.provenance },
+      ...(current.auth && row.methods ? { auth: { ...current.auth, methods: row.methods } } : {}),
+    };
+  }
+
+  async function ensureExecutorSetup(_hostKey: string, signal?: AbortSignal): Promise<void> {
+    if (
+      disposed ||
+      !client.executorSetup ||
+      state.connection === "unauthorized" ||
+      signal?.aborted ||
+      !state.executors.some((info) => info.deferredSetup)
+    )
+      return;
+    const request = deferredRequest;
+    try {
+      await deferredReads.read(
+        "setup",
+        async (readSignal) => {
+          const rows = await client.executorSetup?.(readSignal, state.host ?? undefined);
+          if (
+            !rows ||
+            disposed ||
+            readSignal.aborted ||
+            request !== deferredRequest ||
+            options.isCurrentCacheScope?.() === false
+          )
+            return;
+          setupById.clear();
+          for (const row of rows) setupById.set(row.id, row);
+          const executors = state.executors.map(withMatchingSetup);
+          if (executors.some((info, i) => info !== state.executors[i]))
+            set({ ...state, executors }, { treeChanged: true });
+        },
+        signal ? { signal } : {},
+      );
+    } catch (error) {
+      if (request !== deferredRequest || signal?.aborted) return;
+      if (error instanceof HostRequestError && error.code === "snapshot_instance_changed") {
+        resyncAfterInstanceChange();
+        return;
+      }
+      if (error instanceof HostRequestError && (error.status === 401 || error.code.startsWith("host_identity_")))
+        invalidate(error.message);
       throw error;
     }
   }
@@ -8924,6 +9199,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     ensureExecutorModels,
     refreshExecutorModels,
     ensureDeferredSnapshot,
+    ensureExecutorSetup,
     warmAgent,
     setConversationReadAnchor(agentId, turnIndex) {
       if (turnIndex === null) conversationReadAnchors.delete(agentId);

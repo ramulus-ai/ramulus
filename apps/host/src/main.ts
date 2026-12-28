@@ -346,6 +346,7 @@ const host = createHost(config, {
   computerSocketPath: computerDaemon.socketPath,
   computerMediaSocketPath: computerDaemon.mediaSocketPath,
   ensureComputerDaemon: (signal) => computerDaemon.ensureRunning(signal),
+  isComputerDaemonStarting: computerDaemon.isStarting,
   computerExtensions: ({ ipcClient }) => [
     createComputerExtension({
       env: computerEnv,
@@ -363,6 +364,11 @@ const host = createHost(config, {
     serviceDir: join(config.home, "host-service"),
   },
 });
+// The standalone package owns the optional helper and its launch policy.
+export function setBrowserBridgeStarter(start: () => Promise<boolean>) {
+  host.browser.setBridgeStarter(start);
+}
+
 await Promise.all([host.waitForPtyHolderReady(), host.waitForAgentHolderReady()]);
 hangWatchdog = installHangWatchdog({
   role: "host",

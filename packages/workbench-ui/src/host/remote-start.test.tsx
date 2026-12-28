@@ -6,7 +6,7 @@ import type {
   CloudSessionTokens,
 } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { I18nProvider } from "../i18n.tsx";
@@ -171,12 +171,10 @@ describe("RemoteStartSurface & CloudSandboxCard", () => {
 
       const i18n = createI18n("zh-CN");
       expect(await screen.findByRole("heading", { level: 3, name: i18n.t("remoteStart.heroTitle") })).toBeTruthy();
-      expect(screen.getByRole("button", { name: i18n.t("cloudAccount.signInCta") })).toBeTruthy();
+      expect(screen.getByRole("group", { name: /登录 Ramulus 账号.*可选/ })).toBeTruthy();
       const pair = screen.getByRole("button", { name: i18n.t("remoteStart.pairComputer") });
       expect(document.querySelector(".rs-options > :first-child")).toBe(pair);
-      expect(
-        Array.from(document.querySelectorAll(".rs-connect > button"), (node) => node.getAttribute("data-act")),
-      ).toEqual(["install-web-app", "stage-ramulus-account"]);
+      expect(pair.nextElementSibling).toBe(screen.getByRole("button", { name: i18n.t("remoteStart.sampleProject") }));
       expect(document.body.textContent).not.toContain("本机 Host");
 
       const repository = screen.getByRole("button", { name: i18n.t("about.githubOpen") });
@@ -222,6 +220,41 @@ describe("RemoteStartSurface & CloudSandboxCard", () => {
     } finally {
       setViewport(prevW, prevH);
       baseStore.stop();
+      client.dispose();
+    }
+  });
+
+  it("greets locally and offers optional sign-in alongside pairing on the installed app's first screen", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = wrapNoHostStore(createHostStore(client));
+    const platform = createRemotePlatform({
+      webApp: { getState: () => "installed", subscribe: () => () => {}, prompt: vi.fn() },
+    });
+    try {
+      render(<Workbench store={store} platform={platform} storageKey={null} autoOnboard={false} synthetic />);
+      const i18n = createI18n("zh-CN");
+      const group = await screen.findByRole("group", { name: /登录 Ramulus 账号.*可选/ });
+      const buttons = within(group).getAllByRole("button");
+      expect(buttons.map((node) => node.textContent)).toEqual(["GitHub", "Google", i18n.t("cloudAccount.emailShort")]);
+      expect(group.getAttribute("aria-describedby")).toBe(screen.getByText(i18n.t("remoteStart.accountHint")).id);
+      expect(document.querySelector('[data-act="install-web-app"]')).toBeNull();
+      const mascot = await screen.findByRole("button", { name: i18n.t("ob.welcome.patHint") });
+      fireEvent.click(mascot);
+      expect(mascot.parentElement?.querySelector('[role="status"]')?.textContent).toBeTruthy();
+      expect(platform.openExternal).not.toHaveBeenCalled();
+      expect(platform.remoteHosts?.pair).not.toHaveBeenCalled();
+
+      fireEvent.click(within(group).getByRole("button", { name: i18n.t("cloudAccount.continueEmail") }));
+      const dialog = within(await screen.findByRole("dialog", { name: /Ramulus 账号.*可选/ }));
+      expect(dialog.getByRole("textbox", { name: i18n.t("cloudAccount.emailLabel") })).toBeTruthy();
+      expect(dialog.queryByRole("button", { name: /GitHub|Google/ })).toBeNull();
+      fireEvent.click(dialog.getByRole("button", { name: i18n.t("cloudAccount.continueLocalOnly") }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("remoteStart.pairComputer") }));
+      expect(await screen.findByRole("dialog")).toBeTruthy();
+      expect(screen.queryByRole("textbox", { name: i18n.t("cloudAccount.emailLabel") })).toBeNull();
+    } finally {
+      store.stop();
       client.dispose();
     }
   });
@@ -278,6 +311,8 @@ describe("RemoteStartSurface & CloudSandboxCard", () => {
         screen.getByRole("button", { name: createI18n("zh-CN").t("cloudAccount.checkNamed", { name: "Studio" }) }),
       ).toBeTruthy();
       expect(document.querySelectorAll(".rs-connect > button")).toHaveLength(2);
+      expect(screen.getByRole("button", { name: createI18n("zh-CN").t("cloudAccount.manageAccount") })).toBeTruthy();
+      expect(screen.queryByRole("group", { name: /登录 Ramulus 账号/ })).toBeNull();
       expect(document.querySelector(".rs-options > :first-child")?.getAttribute("data-remote-path")).toBe("pair");
       expect(document.querySelectorAll(".rs-options > [data-act$='cloud-connect']")).toHaveLength(3);
       fireEvent.click(connect);

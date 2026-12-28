@@ -1,4 +1,5 @@
 import { deviceMessages } from "./device-messages.ts";
+import { installMessages } from "./install-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // German (de) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
@@ -9,6 +10,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const de: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...installMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -4680,6 +4682,9 @@ export const de: Record<keyof typeof zhCN, string> = {
     "Dateien und Änderungen neben dem Chat öffnen. Den Bereich wiederverwenden und manuelle Teilungen beibehalten.",
   "set.general.openModeTabSub": "Öffnet Tabs im aktuellen Bereich; geteilt wird nur bei manueller Auslösung.",
   "set.general.conversation": "Unterhaltung",
+  "set.general.autoExpandToolGroups": "Laufende Werkzeuggruppen automatisch aufklappen",
+  "set.general.autoExpandToolGroupsSub":
+    "Nach Abschluss bleiben nur Gruppen offen, die du selbst geöffnet hast oder in denen du gerade einen Schritt liest.",
   "set.general.collapseCompletedWork": "Arbeitsschritte nach Abschluss einklappen",
   "set.general.collapseCompletedWorkSub":
     "Fortschrittsmeldungen und Schritte in einer aufklappbaren Übersicht über der letzten Antwort bündeln.",
@@ -4915,8 +4920,13 @@ export const de: Record<keyof typeof zhCN, string> = {
   "computer.dest.title": "Computer",
   "computer.dest.subtitle": "Verbinde dich ablenkungsfrei mit gekoppelten Remote-Rechnern oder lokalen Displays.",
   "computer.dest.pairDevice": "Computer koppeln",
+  "computer.dest.hostsOnline": "Hosts online",
+  "computer.dest.noDisplay":
+    "Keine Desktopsitzung verfügbar. Starte den Host auf einem lokalen Desktop oder richte einen virtuellen Desktop ein.",
+  "computer.dest.autostartDisabled":
+    "Der Autostart ist aus. Starte Computer auf dem Host oder aktiviere den Autostart wieder.",
   "computer.dest.devices": "Geräte",
-  "computer.dest.liveSessions": "Aktive Desktops",
+  "computer.dest.liveSessions": "Desktop-Sitzungen",
   "computer.dest.myDevices": "Meine Computer",
   "computer.dest.thisDevice": "Dieser Computer",
   "computer.dest.remoteDevice": "Remote",
@@ -4946,7 +4956,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "computer.dest.displayCount": "{count, plural, one {# Bildschirm} other {# Bildschirme}}",
   "computer.dest.displays": "Bildschirme",
   "computer.dest.windows": "Fenster",
-  "computer.dest.noSessions": "Keine aktiven Desktops",
+  "computer.dest.noSessions": "Keine Desktop-Sitzungen",
   "computer.dest.noSessionsHint": "Wähle einen Computer unter „Geräte“ aus, um eine immersive Sitzung zu starten.",
   "computer.dest.emptyDevicesTitle": "Noch keine Computer bereit",
   "computer.dest.emptyDevicesBody":
@@ -4961,6 +4971,7 @@ export const de: Record<keyof typeof zhCN, string> = {
     "Die Ramulus Computer-Laufzeitumgebung ist auf diesem Host nicht installiert oder wird nicht unterstützt.",
   "computer.dest.startService": "Dienst starten",
   "computer.dest.startingService": "Wird gestartet…",
+  "computer.dest.serviceStartingBody": "Der Desktop-Dienst startet. Diese Ansicht wird automatisch aktualisiert.",
   "computer.dest.recheckService": "Erneut prüfen",
   "computer.dest.handoffBadge": "Benötigt dich",
   "computer.scale.title": "Bildschirmskalierung",
@@ -5100,6 +5111,10 @@ export const de: Record<keyof typeof zhCN, string> = {
   "computer.wizard.fgOnly": "Nur im Vordergrund",
   "computer.wizard.currentSpace": "Aktueller Space",
   "computer.wizard.shareLive": "Teilen",
+  "computer.wizard.liveGuideInViewer":
+    "Im Echtzeitmodus sieht das Modell diese Ansicht. Im Standardmodus erhält es pro Frage einen Screenshot. Markierungen erscheinen nur in der Live-Ansicht von Ramulus.",
+  "computer.wizard.liveGuideWithoutAnnotations":
+    "Im Echtzeitmodus sieht das Modell diese Ansicht. Im Standardmodus erhält es pro Frage einen Screenshot. Der Agent erklärt die Schritte in Worten. Markierungen auf dem Bildschirm sind hier nicht verfügbar.",
   "computer.wizard.liveGuideHint":
     "Live teilt die Ansicht mit dem Modell. Codex oder Pi erhält während der Aufgabe Änderungen und Aktionsergebnisse. Du steuerst den Computer.",
   "computer.wizard.liveActHint":
@@ -5496,8 +5511,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "ob.platform.tablet": "Tablet · Adaptive Panels",
   "ob.welcome.eyebrow": "Local-first Agent-Workbench",
   "ob.welcome.title": "Willkommen bei Ramulus",
-  "ob.welcome.lead":
-    "Verbinde und orchestriere deine nativen Agents in einer ruhigen, ausdrucksstarken Workbench. Projekte, Dateien und der Ausführungsstatus bleiben auf dem Host, dem du vertraust.",
+  "ob.welcome.lead": "Arbeite mit deinen Agents an einem Ort. Projekte und Dateien bleiben auf deinem Host.",
   "ob.welcome.p1Title": "Native Agents, einheitlich gestaltet",
   "ob.welcome.p1Desc":
     "Führe Claude Code, Codex, OpenCode, Pi und weitere parallel aus – mit klaren Freigaben, Rückfragen, Plänen und Diffs.",
@@ -5510,6 +5524,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "ob.welcome.start": "Geführte Tour starten",
   "ob.welcome.fine": "5 kurze Schritte – überspringe Beliebiges oder starte die Tour jederzeit unten links neu.",
   "ob.welcome.patHint": "Tippe deinen Begleiter an, um Hallo zu sagen",
+  "ob.welcome.accountHint": "Melde dich an, um Geräte ohne QR-Code zu verbinden. Du kannst auch ohne Konto fortfahren.",
   "ob.atmo.title": "Wähle eine Atmosphäre, die sich mühelos anfühlt",
   "ob.atmo.lead":
     "Sprache, Farbpalette und helles/dunkles Erscheinungsbild gelten sofort für das gesamte Fenster und lassen sich jederzeit unter Einstellungen › Darstellung anpassen.",
@@ -7784,6 +7799,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "host.pair.cameraResume": "Vorschau fortsetzen",
   "host.pair.cameraScanTitle": "Host-QR-Code scannen",
   "host.pair.cameraScanHint": "Richte die Kamera auf den Einladungs-QR-Code auf deinem Computer.",
+  "host.pair.cameraSlowHint": "Beim Scannen? Gehe näher heran, reduziere Reflexionen oder wähle ein QR-Foto.",
   "host.pair.browserLinkNotice":
     "Das sieht nach einem Browser-Kopplungslink (/pair#…) aus, der nur für Same-Origin-Web/H5 gilt. Um einen entfernten Host zu koppeln, erstelle auf diesem Host unter Einstellungen › Gerätekopplung eine Geräteeinladung.",
   "host.pair.openInBrowser": "Link im Browser öffnen",
@@ -8019,6 +8035,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "sys.runtime.uv.desc": "Python- & uvx-Toolchain für Python-MCP-Server und isolierte Skripte",
   "sys.runtime.rg.name": "ripgrep (rg)",
   "sys.runtime.rg.desc": "Schnelle Volltextsuche für Arbeitsbereiche und Code",
+  "sys.runtime.jq.name": "jq",
+  "sys.runtime.jq.desc": "JSON-Daten filtern und Felder extrahieren",
   "sys.runtime.git.name": "Git",
   "sys.runtime.git.desc": "Versionskontrolle, Diffs, Git-Worktrees und Skill-Installation",
   "sys.runtime.ffmpeg.name": "FFmpeg",
@@ -12646,6 +12664,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "conn.cachedFreshness": "Cache-Ansicht · synchronisiert {age} · Eingaben bleiben gespeichert",
   "remoteStart.heroTitle": "Willkommen bei Ramulus",
   "remoteStart.heroBody": "Verbinde deinen Computer, um hier mit deinen Agents zu chatten.",
+  "remoteStart.accountHint": "Mit Anmeldung entfällt der QR-Code. Du kannst deinen Computer auch ohne Konto koppeln.",
   "remoteStart.pairComputer": "Computer koppeln",
   "remoteStart.runHere": "Auf diesem Computer starten",
   "remoteStart.npmGuide": "npm- und PWA-Anleitung",

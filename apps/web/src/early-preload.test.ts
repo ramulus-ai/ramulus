@@ -5,12 +5,12 @@ import { pairedCache } from "./paired-cache.ts";
 
 const source = readFileSync(new URL("./early-preload.js", import.meta.url), "utf8");
 const origin = "http://127.0.0.1:8200";
-const path = "/api/snapshot?compact=1&archivedLimit=200";
+const path = "/api/snapshot?compact=1&deferHeavy=1&deferSetup=1&archivedLimit=15";
 const scope = "ab".repeat(16);
 const treeCacheKey = `web:${origin}|${scope}`;
 const validator = { path, treeCacheKey, etag: '"v1"' };
 
-function boot(url: string, options: { hint?: object; remote?: boolean; blocked?: boolean } = {}) {
+function boot(url: string, options: { hint?: object; remote?: boolean; blocked?: boolean; indexedDB?: object } = {}) {
   const modules: string[] = [];
   const localStorage = {
     getItem(key: string) {
@@ -21,7 +21,10 @@ function boot(url: string, options: { hint?: object; remote?: boolean; blocked?:
     },
   };
   const fetch = vi.fn().mockResolvedValue(null);
-  const window: { __ramulusEarlySnapshot?: { treeCacheKey: string; etag: string | null } } = {};
+  const window: {
+    __ramulusEarlySnapshot?: { treeCacheKey: string; etag: string | null };
+    __ramulusPreopenedCache?: Map<string, IDBDatabase>;
+  } = {};
   const manifest = {
     entry: ["main.js"],
     remote: options.remote,
@@ -39,9 +42,46 @@ function boot(url: string, options: { hint?: object; remote?: boolean; blocked?:
       head: { appendChild: (link: { href: string }) => modules.push(link.href) },
     },
     fetch,
+    indexedDB: options.indexedDB,
+    setTimeout,
   });
-  return { fetch, modules, snapshot: window.__ramulusEarlySnapshot, localStorage };
+  return { fetch, modules, snapshot: window.__ramulusEarlySnapshot, localStorage, window };
 }
+
+it("preopens only existing caches for a matching conditional boot and closes unclaimed handles", () => {
+  vi.useFakeTimers();
+  const open = vi.fn((name: string) => ({
+    result: { name, close: vi.fn() },
+    transaction: { abort: vi.fn() },
+    onsuccess: null as (() => void) | null,
+    onupgradeneeded: null as (() => void) | null,
+  }));
+  try {
+    boot("/pair#test", { indexedDB: { open } });
+    boot("/", { indexedDB: { open }, hint: { ...validator, treeCacheKey: "old" } });
+    expect(open).not.toHaveBeenCalled();
+    const { window } = boot("/", { indexedDB: { open } });
+    expect(open.mock.calls).toEqual([
+      ["ramulus-tree-v1", 1],
+      ["ramulus-conv-v1", 1],
+    ]);
+    const tree = open.mock.results[0]!.value;
+    const tail = open.mock.results[1]!.value;
+    tree.onsuccess();
+    tail.onsuccess();
+    window.__ramulusPreopenedCache?.delete("ramulus-tree-v1");
+    vi.advanceTimersByTime(5000);
+    expect(window.__ramulusPreopenedCache).toBeUndefined();
+    expect(tree.result.close).not.toHaveBeenCalled();
+    expect(tail.result.close).toHaveBeenCalledOnce();
+    boot("/", { indexedDB: { open } });
+    const missing = open.mock.results[2]!.value;
+    missing.onupgradeneeded();
+    expect(missing.transaction.abort).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("only uses a validator for the active paired cache and request shape", () => {
   const result = boot("/");

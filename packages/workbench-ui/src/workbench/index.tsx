@@ -14,6 +14,7 @@ import {
 } from "@ramulus/core";
 import { formatList, resolveLocalePreference } from "@ramulus/i18n/runtime";
 import { Suspense, useEffect } from "react";
+import { EndSessionButton } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { useHostLabels } from "../host/display-names.ts";
 import { useHostTree } from "../host.tsx";
@@ -972,19 +973,7 @@ function ComputerInlineTopActions({ sessionId }: { sessionId: string }) {
   if (!session) return null;
   return (
     <>
-      <button
-        type="button"
-        className="ibtn"
-        aria-label={t("sessions.endSession")}
-        data-tip={t("sessions.endSession")}
-        onClick={() =>
-          void api.host.client.computer
-            ?.closeSession(session.id)
-            .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }))
-        }
-      >
-        <Icon name="stop" cls="sm" />
-      </button>
+      {session.state !== "stopped" && session.state !== "closed" ? <EndSessionButton session={session} /> : null}
       <button
         type="button"
         className="ibtn"

@@ -360,6 +360,9 @@ export type ComputerRedactedRect = z.infer<typeof ComputerRedactedRect>;
 export const ComputerLiveAnnotationKind = z.enum(["circle", "rect", "arrow", "label", "highlight", "confirm_ring"]);
 export type ComputerLiveAnnotationKind = z.infer<typeof ComputerLiveAnnotationKind>;
 
+/** Matches the native overlay when a lifetime is omitted or zero. */
+export const DEFAULT_COMPUTER_ANNOTATION_TTL_MS = 5_000;
+
 export const ComputerLiveAnnotation = z.object({
   id: z.string().min(1).max(128),
   kind: ComputerLiveAnnotationKind,
@@ -470,6 +473,8 @@ export const ComputerLiveRunnerState = z.enum([
 export type ComputerLiveRunnerState = z.infer<typeof ComputerLiveRunnerState>;
 
 export const ComputerLiveRunnerStartRequest = z.object({
+  // The Workbench can open a Live loop before its first video frame arrives.
+  viewerAnnotations: z.boolean().optional(),
   provider: ComputerLiveRunnerProvider.optional(),
   model: z.string().trim().min(1).max(120).optional(),
   endpointUrl: z.string().trim().min(1).max(512).optional(),
@@ -1207,6 +1212,7 @@ export type ComputerControlBatchResult = z.infer<typeof ComputerControlBatchResu
 export const ComputerControlEnvelope = z.discriminatedUnion("type", [
   // Host → viewer only. Re-read status with the viewer's own authorization.
   z.object({ type: z.literal("live.status.changed") }),
+  z.object({ type: z.literal("overlay.viewer"), active: z.boolean(), geometryEpoch, viewerId: z.uuid().optional() }),
   // Private duplex audio on the authenticated Computer connection. A channel
   // exists only for one operator, media subscriber and Live generation.
   z.object({ type: z.literal("live.audio.open"), liveRunId: Id, channelId: Id }),
@@ -1563,6 +1569,7 @@ export const ComputerCapabilities = z.object({
   backgroundInput: z.boolean(),
   blackoutZones: z.boolean().optional(),
   liveAnnotations: z.boolean().optional(),
+  viewerAnnotations: z.boolean().optional(),
   globalKillSwitch: z.boolean().optional(),
   aiVisionTap: z.boolean().optional(),
   scopedVisionFrames: z.boolean().optional(),

@@ -428,6 +428,10 @@ describe("Mobile & Tablet connection guidance UI", () => {
       const releases = "https://ramulus.dev/zh-CN/download/";
       const i18n = createI18n("zh-CN");
       const hub = within(screen.getByRole("region", { name: heroTitle }));
+      expect(await hub.findByRole("button", { name: i18n.t("ob.welcome.patHint") })).toBeTruthy();
+      const signIn = within(hub.getByRole("group", { name: /登录 Ramulus 账号.*可选/ }));
+      expect(signIn.getAllByRole("button")).toHaveLength(3);
+      expect(hub.getByText(i18n.t("remoteStart.accountHint"))).toBeTruthy();
       expect(document.querySelector(".mob-nohost-card .rs-options > :first-child")?.getAttribute("data-act")).toBe(
         "pair-remote-host",
       );

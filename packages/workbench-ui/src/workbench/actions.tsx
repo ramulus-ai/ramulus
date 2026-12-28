@@ -25,6 +25,7 @@ import {
   type WorkspaceArchiveBlocker,
 } from "@ramulus/core";
 import { resolveLocalePreference } from "@ramulus/i18n/runtime";
+import { canEndComputerSession, endSession } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
@@ -2568,11 +2569,8 @@ export function computerSessionMenuItems(
       label: t("sessions.endSession"),
       icon: "stop",
       danger: true,
-      run: () => {
-        void api.host.client.computer
-          ?.closeSession(session.id)
-          .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
-      },
+      disabled: !canEndComputerSession(api.host, session),
+      run: () => void endSession(api, session),
     },
   ];
 }

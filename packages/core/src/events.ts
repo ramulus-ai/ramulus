@@ -183,6 +183,23 @@ export const SnapshotDeferredSlices = z.object({
 });
 export type SnapshotDeferredSlices = z.infer<typeof SnapshotDeferredSlices>;
 
+/** Optional groups on the deferred route. A Host without selection support sends all groups. */
+export const SNAPSHOT_GROUPS = ["activity", "accounts", "library"] as const;
+export type SnapshotGroup = (typeof SNAPSHOT_GROUPS)[number];
+export const SnapshotDeferredPart = SnapshotDeferredSlices.partial();
+export type SnapshotDeferredPart = z.infer<typeof SnapshotDeferredPart>;
+
+export function hasSnapshotGroup(part: SnapshotDeferredPart, group: SnapshotGroup): boolean {
+  switch (group) {
+    case "activity":
+      return !!(part.reports && part.runs && part.specs && part.notifications);
+    case "accounts":
+      return !!(part.vaultCredentials && part.agentProfiles && part.executorBindings);
+    case "library":
+      return !!part.library;
+  }
+}
+
 /** Full model catalogs for all executors, fetched lazily when pickers or settings views need the complete list. */
 export const ExecutorModelsCatalog = z.object({
   catalogs: z

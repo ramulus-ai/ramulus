@@ -1,6 +1,12 @@
 // Shared multi-Host resolution and capability checks
 // for both the dedicated Computer destination and Workbench split-pane Computer tabs.
-import { type ComputerClient, HostRequestError, type HostSourceSummary, type HostStore } from "@ramulus/client";
+import {
+  type ComputerClient,
+  type ComputerStatus,
+  HostRequestError,
+  type HostSourceSummary,
+  type HostStore,
+} from "@ramulus/client";
 import { type ComputerSession, splitHostScope } from "@ramulus/core";
 import { formatUserError } from "../errors.ts";
 import type { T } from "../i18n.tsx";
@@ -9,6 +15,15 @@ import type { T } from "../i18n.tsx";
 export function computerReadError(err: unknown, t: T) {
   if (err instanceof HostRequestError && [502, 503, 504].includes(err.status)) return t("err.serviceUnavailable");
   return formatUserError(err, t);
+}
+
+/** Recheck these states without trying to start another driver. */
+export function computerStartupHint(status: ComputerStatus | null | undefined) {
+  if (status?.status !== "unavailable") return null;
+  if (status.startupBlocker === "no-display") return "computer.dest.noDisplay";
+  if (status.startupBlocker === "disabled") return "computer.dest.autostartDisabled";
+  if (status.starting) return "computer.dest.serviceStartingBody";
+  return null;
 }
 
 /** Returns a Host-scoped ComputerClient (preserving scoped session IDs in multi-Host directories). */

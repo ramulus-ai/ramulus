@@ -2,7 +2,7 @@
 
 [简体中文](../../zh-CN/architecture/usability-and-cross-platform.md) · [Documentation](../index.md) · [Architecture](../../../ARCHITECTURE.md) · [Product design](../../../DESIGN.md) · [Clients](clients.md) · [Agent integration](agent-integration.md)
 
-> **Release scope.** D2 below describes the offline provisioning goal. Current installers ship uv, uvx and ripgrep. Bun and Windows MinGit remain separate installs until matching redistribution materials can accompany each build. See [Releases](../engineering/releases.md).
+> **Release scope.** D2 below describes the offline provisioning goal. Current installers ship uv, uvx, ripgrep (rg) and jq. Bun and Windows MinGit remain separate installs until matching redistribution materials can accompany each build. See [Releases](../engineering/releases.md).
 
 This document consolidates a benchmark survey of consumer-facing built-ins across leading desktop AI apps (ChatGPT Desktop, Claude Desktop / Cowork, Cherry Studio, LM Studio, Raycast, and Perplexity) alongside a line-verified audit of Ramulus across all packages and shells. It defines the architecture, remediation tracks, wave-by-wave rollout plan, and verification gates needed to resolve every identified pain point cleanly within this iteration.
 

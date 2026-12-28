@@ -1,6 +1,6 @@
 // Conversation entries: user · prose · think · tool · process · plan · approval · question · fail · note ·
 // unknownTurn · live — a unified 2-level model where contiguous reasoning/tool runs of 2+ steps share one
-// chronological ProcessGroup, collapsed by default throughout the turn.
+// chronological ProcessGroup. Readers can opt into following the active group.
 
 import {
   type Agent,
@@ -58,7 +58,7 @@ import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
-import { useUi } from "../state/ui-store.ts";
+import { UiContext, useOptionalUi, useUi } from "../state/ui-store.ts";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
 import { type ApprovalActionOption, ApprovalRequestCard } from "../ui/ApprovalRequestCard.tsx";
 import { Collapsible } from "../ui/Collapsible.tsx";
@@ -155,6 +155,7 @@ function attachmentPreviewKind(att: AttachmentRef): "video" | "audio" | "pdf" | 
   return null;
 }
 
+import { CompletedWorkMotion } from "./CompletedWorkMotion.tsx";
 import { formatQuestionAnswerValue } from "./model/question-format.ts";
 import { hasAnsiCodes, parseAnsiSegments, stripAnsiCodes } from "./rich/ansi.ts";
 import { FileActions } from "./rich/FileActions.tsx";
@@ -186,6 +187,7 @@ import {
   THREAD_DISCLOSURE_SELECTOR,
   type ThreadReadingAnchor,
   threadScrollScale,
+  useWorkFoldReady,
 } from "./use-thread-scroll.ts";
 import {
   primeVoiceConfig,
@@ -468,21 +470,20 @@ function useFindAwareOpen(
   agentId: string,
   id: string,
   autoExpandKey: string | null | undefined,
+  defaultOpen = false,
 ): [boolean, () => void] {
   const snapshot = useContext(SnapshotContext);
   const [storedOpen, setStored] = useThreadOpenState(snapshot ? null : threadOpenKey(agentId, id));
   const [suppressedKey, setSuppressedKey] = useState<string | null>(null);
   const effectiveKey = autoExpandKey ?? null;
-  const autoOpen = effectiveKey !== null && suppressedKey !== effectiveKey;
-  const open = !!storedOpen || autoOpen;
+  const findOpen = effectiveKey !== null && suppressedKey !== effectiveKey;
+  const chosen = storedOpen ?? defaultOpen;
+  const open = chosen || findOpen;
   const toggle = useCallback(() => {
-    if (autoOpen && !storedOpen) {
-      setSuppressedKey(effectiveKey);
-      return;
-    }
-    if (suppressedKey !== null) setSuppressedKey(null);
-    setStored(!storedOpen);
-  }, [autoOpen, effectiveKey, storedOpen, suppressedKey, setStored]);
+    setSuppressedKey(findOpen ? effectiveKey : null);
+    // Closing a search-only reveal must not change how the group normally opens.
+    if (chosen || !findOpen) setStored(!chosen);
+  }, [chosen, effectiveKey, findOpen, setStored]);
   return [open, toggle];
 }
 
@@ -2195,20 +2196,26 @@ function usePendingTools(steps: readonly ProcessStep[], agentId: string, active:
 
 // Collapsible owns the lifetime of the rows, including the exit transition.
 function ProcessSteps({
+  promoting,
   steps,
   actions,
   meta,
   active,
   open,
 }: {
+  promoting: boolean;
   steps: readonly ProcessStep[];
   actions: ThreadActions;
   meta: ThreadMeta;
   active: boolean;
   open: boolean;
 }) {
-  // Only animate steps that arrive while the reader has the group open.
-  const [seenSteps, setSeenSteps] = useState(() => new Set(active ? steps.map((step) => step.id) : []));
+  // When the second step creates an open group, only that new step glides in.
+  // Opening an existing group or returning to history must not replay arrivals.
+  const [seenSteps, setSeenSteps] = useState(() => {
+    const initial = promoting ? steps.slice(0, 1) : steps;
+    return new Set(active ? initial.map((step) => step.id) : []);
+  });
   const streamHidden = useStreamHidden(active);
   const wasHidden = useRef(streamHidden);
   const catchingUp = streamHidden || wasHidden.current;
@@ -2308,6 +2315,71 @@ function ProcessSteps({
   );
 }
 
+function isReadingProcess(steps: readonly ProcessStep[], agentId: string, choices: Record<string, boolean>) {
+  const bookmark = readScrollMemory(agentId);
+  const anchor = !bookmark?.pinned && bookmark?.anchor?.entryId;
+  return steps.some((step) => step.id === anchor || isStepOpen(step, agentId, choices));
+}
+
+function isStepOpen(step: ProcessStep, agentId: string, choices: Record<string, boolean>) {
+  if (choices[threadOpenKey(agentId, `${step.k}:${step.id}`)]) return true;
+  return (
+    step.k === "tool" &&
+    step.item.diffs.length > 0 &&
+    groupDiffsByPath(step.item.diffs).some(
+      (diff, i) => choices[threadOpenKey(agentId, `diff:${step.id}:${diff.path}:${i}`)],
+    )
+  );
+}
+
+function isWorkOpen(entry: Entry, agentId: string, choices: Record<string, boolean>) {
+  if (entry.k === "process") {
+    // Closing the parent releases the group even if an inner choice is saved.
+    return choices[threadOpenKey(agentId, entry.id)] ?? entry.steps.some((step) => isStepOpen(step, agentId, choices));
+  }
+  return (entry.k === "tool" || entry.k === "think" || entry.k === "plan") && isStepOpen(entry, agentId, choices);
+}
+
+// Only defer a summary that would replace rows already on screen. Previously
+// folded history stays folded when scrolling away or inspecting the summary.
+export function useReadingWork(
+  agentId: string,
+  timeline: Entry[],
+  projected: Entry[],
+  atTail: boolean,
+  scrollRef: RefObject<HTMLDivElement | null>,
+) {
+  const shown = useRef<{ agentId: string; ids: Set<string> } | null>(null);
+  const pending = useMemo(() => {
+    const previous = shown.current;
+    if (timeline === projected || previous?.agentId !== agentId) return null;
+    const runs = new Map<string, Entry[]>();
+    for (const [i, entry] of timeline.entries()) {
+      const work = entry.k === "prose" && entry.completedWork;
+      if (!work || previous.ids.has(work.group.id)) continue;
+      const first = timeline[i - work.count];
+      if (first && previous.ids.has(first.id)) runs.set(work.group.id, timeline.slice(i - work.count, i));
+    }
+    return runs.size ? runs : null;
+  }, [agentId, timeline, projected]);
+  const ready = useWorkFoldReady(scrollRef, !!pending, atTail);
+  const choices = useUi((s) => (pending && ready ? s.open : null));
+  const entries = useMemo(() => {
+    if (!pending) return projected;
+    const previous = shown.current;
+    const held = new Map<string, Entry[]>();
+    for (const [id, run] of pending) {
+      if (previous?.ids.has(id)) continue;
+      if (!choices || run.some((row) => isWorkOpen(row, agentId, choices))) held.set(id, run);
+    }
+    return held.size ? projected.flatMap((entry) => held.get(entry.id) ?? entry) : projected;
+  }, [agentId, projected, pending, choices]);
+  useLayoutEffect(() => {
+    shown.current = { agentId, ids: new Set(entries.map((e) => e.id)) };
+  }, [agentId, entries]);
+  return entries;
+}
+
 function ProcessGroup({
   e,
   actions,
@@ -2324,7 +2396,37 @@ function ProcessGroup({
   autoExpandKey?: string | null | undefined;
 }) {
   const t = useT();
-  const [open, toggle] = useFindAwareOpen(actions.agent.id, e.id, autoExpandKey);
+  const ui = useContext(UiContext);
+  const snapshot = useContext(SnapshotContext);
+  const autoExpand = useOptionalUi(
+    (s) =>
+      !snapshot &&
+      !e.computerLive &&
+      s.prefs.autoExpandToolGroups &&
+      (e.active || (e.precedesReply === true && s.prefs.collapseCompletedWork)),
+    false,
+  );
+  const [mode, setMode] = useState<"idle" | "promoting" | "following" | "reading" | "folding">(() => {
+    if (!autoExpand || !e.active) return "idle";
+    return fresh && e.steps.length === 2 ? "promoting" : "following";
+  });
+  // Only carry an existing disclosure through the reply. Restoring a window
+  // or enabling the setting partway through a reply must not reopen it.
+  const following = mode === "following" || mode === "promoting";
+  const follow = autoExpand && (e.active || following);
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, e.id, autoExpandKey, follow || mode === "reading");
+
+  // Only inspect child choices at a segment boundary. Idle gaps between calls
+  // stay active, and a reader inside an output or diff keeps their place.
+  const promoting = mode === "promoting" && fresh && open && e.active;
+  if (follow && mode !== "following" && !promoting) {
+    setMode("following");
+  } else if (!follow && following) {
+    if (e.active || !ui) setMode("idle");
+    else setMode(isReadingProcess(e.steps, actions.agent.id, ui.getState().open) ? "reading" : "folding");
+  } else if (open && mode === "folding") {
+    setMode("idle");
+  }
   const tasks = meta.nativeTasks;
   const hiddenTasks = !open && tasks ? e.steps.reduce((count, step) => count + (tasks.byItem.get(step.id) ?? 0), 0) : 0;
   const archivedPlan = useMemo(() => {
@@ -2364,6 +2466,8 @@ function ProcessGroup({
     <div
       className="m tight turn-group"
       data-turn-process=""
+      data-work-summary={e.id.startsWith("work:") ? "true" : undefined}
+      data-promoting={promoting ? "true" : undefined}
       data-active={e.active ? "true" : undefined}
       data-live={e.live ? "true" : undefined}
       data-open={open ? "true" : undefined}
@@ -2403,8 +2507,25 @@ function ProcessGroup({
           <Icon name="chev" cls="chv xs" />
         </span>
       </button>
-      <Collapsible open={open} className={open ? "act-collapse" : "act-collapse proc-closing"} startingStyle>
-        <ProcessSteps steps={e.steps} actions={actions} meta={meta} active={e.active} open={open} />
+      <Collapsible
+        open={open}
+        className={
+          open
+            ? "act-collapse"
+            : mode === "folding"
+              ? "act-collapse proc-closing proc-auto-closing"
+              : "act-collapse proc-closing"
+        }
+        startingStyle
+      >
+        <ProcessSteps
+          promoting={promoting}
+          steps={e.steps}
+          actions={actions}
+          meta={meta}
+          active={e.active}
+          open={open}
+        />
       </Collapsible>
     </div>
   );
@@ -2887,7 +3008,11 @@ function Live({
   // A held phase may outlive its tool. Don't borrow the next phase's
   // visibility flag and flash the old path again between calls.
   const processId = e.detailProcessId;
-  const processOpen = useUi((s) => processId && s.open[threadOpenKey(e.turn.agentId, processId)]);
+  const processOpen = useUi(
+    (s) =>
+      processId &&
+      (s.open[threadOpenKey(e.turn.agentId, processId)] ?? (!e.computerLive && s.prefs.autoExpandToolGroups)),
+  );
   const showDetail = a === e.activity && !e.detailVisibleAbove && !processOpen;
   const reasoning = useStreamingItem(e.reasoning, a.kind === "thinking");
   const waiting = showReconnect || a.kind === "approval" || a.kind === "question";
@@ -4591,7 +4716,11 @@ function threadRenderWeight(unit: ThreadUnit): number {
   return 1;
 }
 
-export function estimateUnitHeight(unit: ThreadUnit, containerWidth = DEFAULT_VIRTUAL_RECT.width): number {
+export function estimateUnitHeight(
+  unit: ThreadUnit,
+  containerWidth = DEFAULT_VIRTUAL_RECT.width,
+  autoExpandToolGroups = false,
+): number {
   const contentWidth = resolveThreadContentWidth(containerWidth);
   const narrow = containerWidth <= 480;
   if (unit.kind === "stack") {
@@ -4627,7 +4756,9 @@ export function estimateUnitHeight(unit: ThreadUnit, containerWidth = DEFAULT_VI
       return Math.min(1400, Math.max(60, 28 + estLines * 25 + fenceBoost + tableBoost + (unit.entry.foot ? 28 : 0)));
     }
     case "process":
-      return 44;
+      return autoExpandToolGroups && unit.entry.active && !unit.entry.computerLive
+        ? 44 + unit.entry.steps.length * (narrow ? 36 : 30)
+        : 44;
     case "tool":
       return narrow ? 44 : 38;
     case "live":
@@ -4896,6 +5027,7 @@ const VirtualizedThreadUnits = forwardRef<
   });
 
   const estimateBucket = threadWidthBucket(initialRect.width);
+  const autoExpandToolGroups = useOptionalUi((s) => s.prefs.autoExpandToolGroups, false);
 
   const estimateUnit = useCallback(
     (index: number) => {
@@ -4903,9 +5035,9 @@ const VirtualizedThreadUnits = forwardRef<
       if (!u) return 64;
       const cached = THREAD_ROW_HEIGHT_CACHE.get(threadHeightCacheKey(agentIdRef.current, estimateBucket, u.key));
       if (cached !== undefined) return cached;
-      return estimateUnitHeight(u, estimateBucket);
+      return estimateUnitHeight(u, estimateBucket, autoExpandToolGroups);
     },
-    [units, estimateBucket],
+    [units, estimateBucket, autoExpandToolGroups],
   );
 
   const getItemKey = useCallback((index: number) => units[index]?.key ?? index, [units]);
@@ -5275,6 +5407,14 @@ const VirtualizedThreadUnits = forwardRef<
   const liveTail = pinned && last?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
+  // The final reply replaces the live row before the group finishes
+  // shrinking. Its previous virtual height can lag the visible track by
+  // hundreds of pixels. Release the floor before that first paint too.
+  useLayoutEffect(() => {
+    if (tail && !fold && !tabHidden && listRef.current?.getElementsByClassName("proc-auto-closing").length) {
+      setFold({ firstKey, indexes: indexes.slice() });
+    }
+  }, [firstKey, fold, indexes, tabHidden, tail]);
   // Only the outer spacer needs the changing heights, except for iOS holds.
   const firstMargin = Math.min(0, before);
   const measureElement = virtualizer.measureElement;
@@ -5614,6 +5754,15 @@ export const ThreadView = memo(
     return (
       <ThreadEntriesContext.Provider value={threadEntries}>
         <VoiceConfigPrimer hasProse={hasProse} />
+        {scrollRef && (
+          <CompletedWorkMotion
+            scroller={scrollRef}
+            agentId={agentId}
+            entries={entries}
+            freshIds={freshIds}
+            hidden={tabHidden}
+          />
+        )}
         {scrollRef && isVirtualized ? (
           <VirtualizedThreadUnits
             ref={virtualHandleRef}

@@ -157,6 +157,8 @@ export type Entry =
       reasoningCount: number;
       /** True while this segment is the active frontier of a running turn. */
       active: boolean;
+      /** This group immediately precedes the running or completed turn's trailing prose. */
+      precedesReply?: boolean;
       /** True while at least one step inside this segment is actively running/streaming. */
       live: boolean;
       /** Wall-clock seconds scoped strictly to this segment once settled (null while active or indeterminate). */
@@ -189,6 +191,7 @@ export type Entry =
       /** A standalone row always shows the detail. A group only shows it when expanded. */
       detailVisibleAbove?: boolean;
       detailProcessId?: string;
+      computerLive?: boolean;
       optimistic?: boolean;
     };
 
@@ -1027,6 +1030,13 @@ export function buildTurnEntries(
     });
   }
 
+  // A split reply can span several messages. Keep the boundary on the
+  // original group even when a reader or pending work defers its summary.
+  if ((turn.status === "running" || turn.status === "completed") && out.at(-1)?.k === "prose") {
+    const previous = out.findLast((e) => e.k !== "prose");
+    if (previous?.k === "process") previous.precedesReply = true;
+  }
+
   if (turn.status === "running") {
     const reconciledKey = reconciledCommandId ? `opt-live:${reconciledCommandId}` : undefined;
     const activity = activityOf(items, turn);
@@ -1042,6 +1052,7 @@ export function buildTurnEntries(
       startedAt: effectiveStart,
       stats: statsOfItems(items),
       ...detailLocation,
+      ...(computerLive ? { computerLive } : {}),
     });
     if (postTurnMarkers.length > 0) out.push(...postTurnMarkers);
     return out;
@@ -1551,6 +1562,7 @@ export function sameEntry(a: Entry, b: Entry): boolean {
         a.turnId === o.turnId &&
         a.computerLive === o.computerLive &&
         a.active === o.active &&
+        a.precedesReply === o.precedesReply &&
         a.live === o.live &&
         a.seconds === o.seconds &&
         a.reasoningCount === o.reasoningCount &&
@@ -1611,6 +1623,7 @@ export function sameEntry(a: Entry, b: Entry): boolean {
         a.reconciledKey === o.reconciledKey &&
         a.detailVisibleAbove === o.detailVisibleAbove &&
         a.detailProcessId === o.detailProcessId &&
+        a.computerLive === o.computerLive &&
         a.reasoning?.id === o.reasoning?.id &&
         sameActivity(a.activity, o.activity) &&
         sameStats(a.stats, o.stats)

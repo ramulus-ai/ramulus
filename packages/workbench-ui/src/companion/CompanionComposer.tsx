@@ -214,18 +214,14 @@ export const CompanionComposer = memo(function CompanionComposer({
   const workspaces = useHostTree((s) => s.workspaces);
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const isTouchOrMobile = env.formFactor !== "desktop" || env.input.primaryPointer === "coarse";
-  // Keep the Workbench's folded single-line composer for phone-sized surfaces.
-  // Tablets have enough horizontal room for the regular multiline editor, even
-  // when they use a coarse pointer or a short H5 viewport.
-  const isCompactSurface = tier === "mobile";
+  const isMobile = tier === "mobile";
+  const companionCapsuleEnabled = tier === "wide";
   const editorRef = useRef<ComposerEditorHandle>(null);
   const modelChipRef = useRef<ModelChipHandle>(null);
   const capsuleExpandStateRef = useRef<{
-    mobileVisuallyCompact: boolean;
     restingCapsule: boolean;
     text: string;
   }>({
-    mobileVisuallyCompact: false,
     restingCapsule: false,
     text: "",
   });
@@ -274,22 +270,25 @@ export const CompanionComposer = memo(function CompanionComposer({
   );
   const [text, setText] = useState(draft?.text ?? "");
   const [autoExpandForContent, setAutoExpandForContent] = useState(false);
+  const [editorExpanded, setEditorExpanded] = useState(false);
   const hasMultilineDraft = text.includes("\n") || autoExpandForContent;
 
-  const handleMobileCompactExpand = useCallback(() => {
-    if (!capsuleExpandStateRef.current.mobileVisuallyCompact) return;
-    foldedCaretLock.onExpand();
+  const handleCompactExpand = useCallback(() => {
+    if (capsuleExpandStateRef.current.restingCapsule) foldedCaretLock.onExpand();
   }, [foldedCaretLock]);
+  // Short tablet panes share the phone's folding behavior while keeping
+  // their regular toolbar and pickers mounted when the height changes.
   const {
     box: composerRef,
     compact,
     expanded: compactExpanded,
     interruptMotion: interruptCompact,
-  } = useCompactComposer(isCompactSurface, {
-    alwaysCompact: true,
-    forceExpanded: hasMultilineDraft,
+  } = useCompactComposer(!companionCapsuleEnabled, {
+    alwaysCompact: isMobile,
+    compactOnNarrow: false,
+    forceExpanded: hasMultilineDraft || editorExpanded,
     resetKey: companion.companionId,
-    onExpand: handleMobileCompactExpand,
+    onExpand: handleCompactExpand,
   });
 
   // The resting capsule intentionally clips the editor to one line. Measure that
@@ -353,7 +352,6 @@ export const CompanionComposer = memo(function CompanionComposer({
   const running = runningTurnId !== null;
   const stopping = running && stoppingTurnId === runningTurnId;
   const [composerError, setComposerError] = useState<string | null>(null);
-  const [editorExpanded, setEditorExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const captureExpandMotion = useExpandedSurfaceMotion(composerRef, editorExpanded);
   const toggleEditorExpanded = useCallback(() => {
@@ -643,7 +641,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                 fileSize: normalizedFile.size,
                 thresholdBytes: MOBILE_COMPRESS_THRESHOLD,
                 platformKind: api.platform.kind,
-                compactViewport: isCompactSurface,
+                compactViewport: isMobile,
                 isLocalHost: isLocal,
               }),
             });
@@ -716,7 +714,7 @@ export const CompanionComposer = memo(function CompanionComposer({
         }
       }
     },
-    [api.host, api.platform.kind, isCompactSurface, companion.companionId, t, uploadWorkspaceId],
+    [api.host, api.platform.kind, isMobile, companion.companionId, t, uploadWorkspaceId],
   );
 
   const ingestFiles = useCallback(
@@ -839,9 +837,6 @@ export const CompanionComposer = memo(function CompanionComposer({
   const hasExplicitMaterials = Boolean(
     attachments.length > 0 || snippets.length > 0 || attachedRefs.length > 0 || replyQuote,
   );
-  // Desktop keeps the Companion-specific ambient capsule. Tablet starts in the
-  // regular multiline composer so the first message has room to breathe.
-  const companionCapsuleEnabled = tier === "wide";
   const hasReference = text.includes("ramulus://");
   const companionCapsuleForceExpanded = Boolean(
     hasExplicitMaterials ||
@@ -863,8 +858,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       onExpand: foldedCaretLock.onExpand,
     },
   );
-  const mobileVisuallyCompact =
-    isCompactSurface &&
+  const restingCompact =
     compact &&
     !compactExpanded &&
     voiceDictation.phase === "idle" &&
@@ -872,11 +866,9 @@ export const CompanionComposer = memo(function CompanionComposer({
     !hasReference &&
     !composerError;
   capsuleExpandStateRef.current = {
-    mobileVisuallyCompact,
     restingCapsule:
       !disabled &&
-      ((mobileVisuallyCompact && !compactExpanded) ||
-        (companionCapsuleEnabled && !companionCapsuleExpanded && !companionCapsuleForceExpanded)),
+      (restingCompact || (companionCapsuleEnabled && !companionCapsuleExpanded && !companionCapsuleForceExpanded)),
     text,
   };
 
@@ -1182,7 +1174,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       },
     ];
 
-    if (isCompactSurface && execPicker && !composerControlVisible(anchor, ".companion-exec-chip")) {
+    if (compact && execPicker && !composerControlVisible(anchor, ".companion-exec-chip")) {
       insert.push({
         id: "executor",
         label: t("composer.exec.pick"),
@@ -1192,7 +1184,7 @@ export const CompanionComposer = memo(function CompanionComposer({
         run: () => openAgentPicker(api.overlays, anchor, execPicker, { align: "start" }),
       });
     }
-    if (isCompactSurface && modelPicker && !composerControlVisible(anchor, ".companion-model-chip")) {
+    if (compact && modelPicker && !composerControlVisible(anchor, ".companion-model-chip")) {
       insert.push({
         id: "model",
         label: t("model.label"),
@@ -1295,7 +1287,7 @@ export const CompanionComposer = memo(function CompanionComposer({
               model: null,
               effort: null,
             });
-            if (!isCompactSurface) focusEditor();
+            if (!isMobile) focusEditor();
           },
         }
       : null;
@@ -1340,7 +1332,7 @@ export const CompanionComposer = memo(function CompanionComposer({
               effort: c.effort !== undefined ? c.effort : effective.effort,
               ...(c.fast !== undefined ? { fast: c.fast } : {}),
             });
-            if (!isCompactSurface) focusEditor();
+            if (!isMobile) focusEditor();
           },
         }
       : null;
@@ -1393,8 +1385,8 @@ export const CompanionComposer = memo(function CompanionComposer({
           data-companion-capsule={companionCapsuleEnabled ? "true" : undefined}
           data-companion-expanded={companionCapsuleEnabled && companionCapsuleExpanded ? "true" : undefined}
           data-empty={isEmpty ? "true" : undefined}
-          data-compact={isCompactSurface && compact && voiceDictation.phase === "idle" ? "auto" : "off"}
-          data-expanded={isCompactSurface && compact && (compactExpanded || hasReference) ? "true" : undefined}
+          data-compact={compact && voiceDictation.phase === "idle" ? "auto" : "off"}
+          data-expanded={compact && (compactExpanded || hasReference) ? "true" : undefined}
           data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
           data-has-draft={text.trim().length > 0 ? "true" : undefined}
           data-has-materials={hasExplicitMaterials ? "true" : undefined}
@@ -1431,7 +1423,7 @@ export const CompanionComposer = memo(function CompanionComposer({
             }
             const canFold =
               (companionCapsuleEnabled && companionCapsuleExpanded && !companionCapsuleForceExpanded) ||
-              (isCompactSurface && compact && compactExpanded);
+              (compact && compactExpanded);
             if (!canFold) return;
             const active = document.activeElement;
             if (!(active instanceof HTMLElement) || !e.currentTarget.contains(active)) return;
@@ -1847,12 +1839,9 @@ export const CompanionComposer = memo(function CompanionComposer({
             workspaceId={companionFsWorkspaceId(companion.companionId)}
             value={text}
             className={editorExpanded && previewMode ? "is-hidden" : undefined}
-            placeholder={t(
-              isCompactSurface ? "companion.composer.mobilePlaceholder" : "companion.composer.placeholder",
-              {
-                name: companion.name,
-              },
-            )}
+            placeholder={t(isMobile ? "companion.composer.mobilePlaceholder" : "companion.composer.placeholder", {
+              name: companion.name,
+            })}
             ariaLabel={t("composer.input")}
             disabled={disabled}
             expanded={editorExpanded}
@@ -1938,7 +1927,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                 e.key === "Escape" &&
                 !api.overlays.hasOverlay() &&
                 ((companionCapsuleEnabled && companionCapsuleExpanded && !companionCapsuleForceExpanded) ||
-                  (isCompactSurface && compact && compactExpanded))
+                  (compact && compactExpanded))
               ) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -2033,12 +2022,12 @@ export const CompanionComposer = memo(function CompanionComposer({
             />
           ) : null}
 
-          {voice.sttEnabled ? <VoiceDictationBar voice={voiceDictation} compact={isCompactSurface} /> : null}
+          {voice.sttEnabled ? <VoiceDictationBar voice={voiceDictation} compact={isMobile} /> : null}
 
-          <div className="cbar" data-mobile={isCompactSurface ? "true" : undefined}>
+          <div className="cbar" data-mobile={isMobile ? "true" : undefined}>
             <div className="l">
               {attachNode}
-              {isCompactSurface ? (
+              {isMobile ? (
                 <div className="cbar-strip">
                   {execPicker ? <ExecChip {...execPicker} className="chip prof companion-exec-chip" /> : null}
                   {modelPicker ? (
@@ -2055,7 +2044,7 @@ export const CompanionComposer = memo(function CompanionComposer({
             </div>
 
             <div className="r">
-              {!isCompactSurface ? (
+              {!isMobile ? (
                 <>
                   {execPicker ? <ExecChip {...execPicker} className="chip prof companion-exec-chip" /> : null}
                   {modelPicker ? (

@@ -6,6 +6,8 @@
 
 Run `ramulus settings list --search wallpaper` for discovery, `ramulus settings targets --json` for connected windows and `ramulus settings describe appearance.backdrop --target <id>` for available choices. A window ID expires on disconnect. A Workbench Agent uses `current` for its originating turn. A CLI-created turn has no implicit window. Use a matching Host and Workbench with the `settings-v1` feature.
 
+Search the settings directory for a utility or one of its aliases. For example, `ramulus settings list --search ripgrep` locates `system.rg`. Use `ramulus settings doctor` to check rg and jq. The selected Host determines which tools can be installed from Settings.
+
 ```sh
 ramulus settings get appearance.mode appearance.backdrop browser.defaultZoom --target <id> --json
 ramulus settings set appearance.mode=dark appearance.backdrop=botanical appearance.glass.dark=65 --target <id> --dry-run --json

@@ -10,7 +10,9 @@ import { webPlatform } from "../platform.ts";
 import { getInputModality, setInputModalityForTest } from "../shell/environment.ts";
 import { chooseDestinationMenuItem, selectWorktrees } from "../shell/navigation.test-support.ts";
 import { buildRowRails } from "../shell/rails.ts";
+import { treeKeyDown } from "../shell/TreeRow.tsx";
 import { Workbench } from "../Workbench.tsx";
+import { SidebarAgentList } from "./SidebarAgentList.tsx";
 // Compile the destinations before timing the cross-destination interaction.
 import "../destinations/LibraryViews.tsx";
 import "../destinations/SpecViews.tsx";
@@ -274,6 +276,253 @@ describe("sidebar tree model", () => {
 });
 
 describe("rebuilt destination sidebars", () => {
+  it("changes only the roving tab stops while skipping hidden groups and moving to parents", () => {
+    const labels = Array.from({ length: 100 }, (_, i) => String(i));
+    const ui = render(
+      <div role="tree" onKeyDown={(event) => treeKeyDown(event)}>
+        <div className="row" role="treeitem" data-d="1" tabIndex={0}>
+          Parent
+        </div>
+        <div inert>
+          <div className="row" role="treeitem" data-d="2" tabIndex={-1}>
+            Closing
+          </div>
+        </div>
+        <div aria-hidden="true">
+          <div className="row" data-d="2">
+            Hidden
+          </div>
+        </div>
+        {labels.map((label) => (
+          <div key={label} className="row" role="treeitem" data-d="2" tabIndex={-1}>
+            {label}
+          </div>
+        ))}
+      </div>,
+    );
+    const parent = ui.getByText("Parent");
+    parent.focus();
+    const observer = new MutationObserver(() => {});
+    observer.observe(ui.container, { attributes: true, subtree: true, attributeFilter: ["tabindex"] });
+    try {
+      for (const [key, label] of [
+        ["ArrowDown", "0"],
+        ["End", "99"],
+        ["ArrowUp", "98"],
+        ["ArrowLeft", "Parent"],
+        ["ArrowDown", "0"],
+        ["Home", "Parent"],
+      ] as const) {
+        fireEvent.keyDown(document.activeElement!, { key });
+        expect(document.activeElement === ui.getByText(label)).toBe(true);
+        expect(ui.container.querySelectorAll('.row[tabindex="0"]')).toHaveLength(1);
+        expect(observer.takeRecords().length).toBeLessThanOrEqual(2);
+      }
+    } finally {
+      observer.disconnect();
+    }
+  });
+
+  it("reads the shared viewport once and prepares only newly exposed siblings as the window slides", () => {
+    const agents = Array.from({ length: 120 }, (_, i) => makeAgent({ id: String(i), title: `Task ${i}` }));
+    let scroll = 0;
+    let reads = 0;
+    const geometry = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.matches(".sbb")) {
+        reads++;
+        return new DOMRect(0, 0, 260, 400);
+      }
+      if (this.matches(".sb-flip")) {
+        const start = this.closest("[data-second]") ? 4800 : 0;
+        return new DOMRect(0, start - scroll, 260, 4800);
+      }
+      return new DOMRect(0, 0, 260, 40);
+    });
+    const prepared: string[] = [];
+    const list = (
+      <SidebarAgentList
+        agents={agents}
+        layout={() => "thread"}
+        selected={undefined}
+        dragging={undefined}
+        renderRow={(agent, _index, { rowKey }) => {
+          prepared.push(agent.id);
+          return (
+            <div key={rowKey} data-flip-key={agent.id}>
+              <div className="row">{agent.title}</div>
+            </div>
+          );
+        }}
+      />
+    );
+    try {
+      const ui = render(
+        <div className="sbb" role="tree">
+          {list}
+          <div data-second="">{list}</div>
+        </div>,
+      );
+      const tree = ui.getByRole("tree");
+      const second = tree.querySelector("[data-second]")!;
+      const move = (position: number) => {
+        scroll = position;
+        prepared.length = 0;
+        reads = 0;
+        fireEvent.scroll(tree);
+        expect(reads).toBe(1);
+      };
+      move(800);
+      expect(second.querySelectorAll(".row")).toHaveLength(2);
+      move(1000);
+      expect(prepared.length).toBeGreaterThan(0);
+      expect(prepared.length).toBeLessThan(12);
+      expect(prepared).not.toContain("27");
+      const tail = () => tree.querySelector(":scope > .sb-flip")?.lastElementChild?.previousElementSibling;
+      const spacer = tail();
+      expect(spacer?.hasAttribute("data-tree-gap")).toBe(true);
+      move(3200);
+      expect(tail()).toBe(spacer);
+      move(3201);
+      expect(prepared).toHaveLength(0);
+      move(3241);
+      expect(prepared.length).toBeGreaterThan(0);
+      move(4680);
+      expect(second.querySelector('[data-flip-key="4"]')).toBeTruthy();
+      expect(tree.querySelector(':scope > .sb-flip [data-flip-key="117"]')).toBeTruthy();
+      move(6000);
+      expect(second.querySelector('[data-flip-key="32"]')).toBeTruthy();
+      expect(tree.querySelectorAll(":scope > .sb-flip .row")).toHaveLength(2);
+      ui.unmount();
+      reads = 0;
+      fireEvent.scroll(tree);
+      expect(reads).toBe(0);
+    } finally {
+      geometry.mockRestore();
+    }
+  });
+
+  it("bounds long lists and preserves the actual focused row, menu and drag source across jumps", () => {
+    const agents = Array.from({ length: 600 }, (_, i) => makeAgent({ id: String(i), title: `Task ${i}` }));
+    const layout = (agent: Agent) => (agent.id === "121" ? null : "thread");
+    let scrollTop = 0;
+    const rect = (top: number, height: number) => new DOMRect(0, top, 260, height);
+    const geometry = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.matches(".sbb")) return rect(0, 640);
+      if (this.matches(".sb-flip")) return rect(-scrollTop, 600 * 40.5 + 80);
+      return rect(0, this.dataset.flipKey === "121" ? 120.5 : 40.5);
+    });
+    const view = (items: Agent[]) => (
+      <div className="sbb" role="tree" onKeyDown={(event) => treeKeyDown(event)}>
+        <SidebarAgentList
+          agents={items}
+          layout={layout}
+          selected="208"
+          dragging="7"
+          renderRow={(agent, _index, { rowKey }) => (
+            <div key={rowKey} data-flip-key={agent.id}>
+              <div role="treeitem" tabIndex={-1} className="row" data-node={agent.id}>
+                <button type="button">{agent.title}</button>
+              </div>
+            </div>
+          )}
+        />
+      </div>
+    );
+    try {
+      const ui = render(view(agents));
+      const tree = ui.getByRole("tree");
+      const row = (i: number) => tree.querySelector<HTMLElement>(`[data-node="${i}"]`);
+      const jump = (index: number) => {
+        scrollTop = index * 40.5;
+        fireEvent.scroll(tree);
+        expect(row(index)?.textContent).toBe(`Task ${index}`);
+        expect(tree.querySelectorAll(".row").length).toBeLessThan(42);
+        expect(row(121)).toBeTruthy();
+        expect(row(208)).toBeTruthy();
+      };
+      const focus = row(5)?.querySelector("button");
+      focus?.focus();
+      const menu = row(6);
+      menu?.classList.add("menu-open");
+      const drag = row(7);
+      const observer = new MutationObserver(() => {});
+      const detached = (node: Node) => observer.takeRecords().some((record) => [...record.removedNodes].includes(node));
+      observer.observe(tree, { childList: true, subtree: true });
+      expect(row(310)).toBeNull();
+      jump(310);
+      const count = tree.querySelectorAll(".row").length;
+      const moved = row(312);
+      const reordered = [...agents];
+      reordered.splice(313, 0, ...reordered.splice(312, 1));
+      ui.rerender(view(reordered));
+      // Reordering one visible pair should not add rows before FLIP measures.
+      expect(row(312)).toBe(moved);
+      expect(row(312)?.parentElement?.previousElementSibling?.getAttribute("data-flip-key")).toBe("313");
+      expect(tree.querySelectorAll(".row")).toHaveLength(count);
+      for (const i of [570, 250, 30, 400]) jump(i);
+      expect(document.activeElement === focus).toBe(true);
+      expect(detached(focus!.closest("[data-flip-key]")!)).toBe(false);
+      expect(row(6) === menu && row(7) === drag).toBe(true);
+      const middle = row(405)!;
+      middle.focus();
+      jump(40);
+      expect(document.activeElement === middle).toBe(true);
+      expect(detached(middle.parentElement!)).toBe(false);
+      observer.disconnect();
+      menu?.classList.remove("menu-open");
+      fireEvent.keyDown(row(599)!, { key: "ArrowUp" });
+      expect(document.activeElement === row(598)).toBe(true);
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+      expect(document.activeElement === row(597)).toBe(true);
+      fireEvent.keyDown(document.activeElement!, { key: "Home" });
+      expect(document.activeElement === row(0)).toBe(true);
+      fireEvent.keyDown(row(0)!, { key: "ArrowDown" });
+      expect(document.activeElement === row(1)).toBe(true);
+      jump(90);
+      expect(row(6)).toBeNull();
+      const active = row(92);
+      active?.focus();
+      ui.rerender(view([makeAgent({ id: "new", title: "New" }), ...agents]));
+      expect(row(92) === active && document.activeElement === active).toBe(true);
+      const spacers = [...tree.querySelectorAll<HTMLElement>("[data-tree-gap]")];
+      const height = spacers.reduce((sum, node) => sum + Number.parseFloat(node.style.height), 0);
+      expect(height + tree.querySelectorAll(".row").length * 40.5 + 80).toBe(601 * 40.5 + 80);
+    } finally {
+      geometry.mockRestore();
+    }
+  });
+
+  it("opens distant conversations with their full actions, list position and keyboard support", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    const extra = Array.from({ length: 110 }, (_, i) =>
+      makeAgent({ id: `long-${i}`, title: `Task ${i}`, workspaceId: "w-main" }),
+    );
+    vi.spyOn(client, "snapshot").mockResolvedValue({ ...snapshot, agents: [...snapshot.agents, ...extra] });
+    const store = createHostStore(client);
+    try {
+      const ui = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(ui.container.querySelector("[data-tree-gap]")).toBeTruthy());
+      const gap = ui.container.querySelector<HTMLElement>("[data-tree-gap]")!;
+      const before = gap.previousElementSibling!.querySelector<HTMLElement>(":scope > .row")!;
+      const index = Number(before.getAttribute("aria-posinset"));
+      before.focus();
+      fireEvent.keyDown(before, { key: "ArrowDown" });
+      const next = document.activeElement!;
+      expect(next.getAttribute("aria-posinset")).toBe(String(index + 1));
+      expect(Number(next.getAttribute("aria-setsize"))).toBeGreaterThanOrEqual(extra.length);
+      expect(next.querySelector('[data-act="row-archive"]')).toBeTruthy();
+      expect(ui.container.querySelectorAll(".row.agent").length).toBeLessThan(50);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("dismisses heading menus when the sidebar scrolls but allows scrolling inside the menu", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
@@ -649,6 +898,29 @@ describe("rebuilt destination sidebars", () => {
       fireEvent.click(screen.getByRole("button", { name: "清除筛选并定位" }));
       expect(row("a:a-review")?.getAttribute("aria-current")).toBe("true");
       expect(row("p:p-personal")?.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps a manual dismissal on the current thread until the selection changes", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const row = (id: string) => document.querySelector<HTMLElement>(`.sb-wb-tree [data-node="a:${id}"]`)!;
+      await waitFor(() => expect(row("a-review")).toBeTruthy());
+      fireEvent.click(row("a-wiki"));
+      fireEvent.click(row("a-review").querySelector(".row-chev")!);
+      fireEvent.click(row("a-sub2"));
+      await waitFor(() => expect(row("a-sub2").getAttribute("aria-current")).toBe("true"));
+      fireEvent.click(row("a-review").querySelector(".row-chev")!);
+      expect(row("a-review").getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(row("a-wiki"));
+      fireEvent.click(document.querySelector('.strip [role="tab"][data-key="agent:a-sub2"]')!);
+      await waitFor(() => expect(row("a-review").getAttribute("aria-expanded")).toBe("true"));
+      expect(row("a-sub2").getAttribute("aria-current")).toBe("true");
     } finally {
       store.stop();
       client.dispose();

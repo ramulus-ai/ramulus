@@ -720,6 +720,278 @@ it("rejects a stale foreground snapshot before replacing the tree or its persist
   expect(cache.peekTreeRecord?.("k")).toMatchObject({ etag: "initial", tree: { tree: { projects: [project] } } });
 });
 
+it("defers weak-link background slices but serves an explicit view immediately", async () => {
+  const read = vi.fn(async () => emptySlices);
+  const { store } = await start(
+    { snapshot: async () => ({ ...snapshot, deferredSlices: true }), snapshotDeferred: read },
+    { getProfile: () => "constrained" },
+  );
+  await advance(5_000);
+  expect(read).not.toHaveBeenCalled();
+  await Promise.all([store.ensureDeferredSnapshot?.(), store.ensureDeferredSnapshot?.()]);
+  expect(store.getState().deferredSlicesHydrated).toBe(true);
+  await advance(20_000);
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it.each(["unchanged", "changed", "new grant", "corrupt", "mismatched validator", "purged"])(
+  "only reuses deferred data on a confirmed, scoped 304 after reload (%s)",
+  async (scenario) => {
+    const cache = createClientCacheStorage({ disableIdb: true });
+    caches.push(cache);
+    const validators: (string | null)[] = [];
+    const open = async (grantId: string) => {
+      const client = createHostClient({
+        baseUrl: "https://host.test",
+        fetch: async (_url, init) => {
+          const validator = new Headers(init?.headers).get("if-none-match");
+          validators.push(validator);
+          const headers = { etag: '"first"', "x-ramulus-seq": "3" };
+          if (validators.length === 1)
+            return Response.json({ ...emptySlices, notifications: [notification] }, { headers });
+          if (validator && scenario !== "changed") {
+            if (scenario === "mismatched validator") headers.etag = '"wrong"';
+            return new Response(null, { status: 304, headers });
+          }
+          return Response.json(emptySlices, { headers: { ...headers, etag: '"next"' } });
+        },
+      });
+      const { store } = await start(
+        { snapshot: async () => ({ ...snapshot, deferredSlices: true }), snapshotDeferred: client.snapshotDeferred! },
+        { cache, grantId, getProfile: () => "lan" },
+      );
+      expect(store.getState().notifications).toEqual([]);
+      await store.ensureDeferredSnapshot?.();
+      return store;
+    };
+    const first = await open("grant");
+    expect(first.getState().notifications).toEqual([notification]);
+    first.dispose?.();
+    if (scenario === "purged") await cache.purgeAll();
+    if (scenario === "corrupt") {
+      await cache.putKnowledge?.({ hostId: "h", dataEpoch: "epoch", grantId: "grant" }, "snapshot-deferred:latest:v1", {
+        etag: '"first"',
+        value: { library: null },
+        bytes: 20,
+      });
+    }
+    const restored = await open(scenario === "new grant" ? "other" : "grant");
+    const useValidator = ["unchanged", "changed", "mismatched validator"].includes(scenario);
+    expect(validators).toEqual([
+      null,
+      useValidator ? '"first"' : null,
+      ...(scenario === "mismatched validator" ? [null] : []),
+    ]);
+    expect(restored.getState().notifications).toEqual(scenario === "unchanged" ? [notification] : []);
+    expect(restored.getState().deferredSlicesHydrated).toBe(true);
+  },
+);
+
+it("checks the current link and waits for the foreground read before idle hydration", async () => {
+  const read = vi.fn(async (_groups: readonly string[]) => ({
+    ...emptySlices,
+    library: undefined,
+    notifications: [notification],
+  }));
+  const slow = deferred<Conversation>();
+  let weak = false;
+  const { store } = await start(
+    {
+      snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+      snapshotSections: read,
+      conversation: () => slow.promise,
+    },
+    { getProfile: () => (weak ? "constrained" : "lan") },
+  );
+  weak = true;
+  await advance(1_000);
+  const opening = store.loadConversation("a");
+  await advance(15_000);
+  expect(read).not.toHaveBeenCalled();
+  slow.resolve({ agentId: "a", turns: [], items: [] });
+  await opening;
+  await advance(15_000);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(read.mock.calls[0]?.[0]).toEqual(["activity", "accounts"]);
+  expect(store.getState()).toMatchObject({ notifications: [notification], deferredSlicesHydrated: false });
+});
+
+it("uses the first route measurement for the tail while preserving the larger incremental window", async () => {
+  let connected = false;
+  const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+    agentId,
+    seq: 3,
+    turns: [],
+    items: [],
+  }));
+  const tree = deferred<Snapshot>();
+  const { store } = await start(
+    {
+      snapshot: () => tree.promise,
+      prepareRoute: async () => {
+        connected = true;
+      },
+      conversation,
+    },
+    { cachedTree: snapshot, getProfile: () => (connected ? "constrained" : "lan") },
+  );
+  await store.loadConversation("a");
+  expect(conversation).toHaveBeenCalledWith("a", expect.objectContaining({ limit: 6, maxBytes: 64 * 1024 }));
+  tree.resolve(snapshot);
+  await advance();
+  await store.loadConversation("a");
+  expect(conversation).toHaveBeenLastCalledWith(
+    "a",
+    expect.objectContaining({ limit: 10, maxBytes: 512 * 1024, sinceSeq: 3, incremental: true }),
+  );
+});
+
+it("joins overlapping section reads without fetching an unopened Library at idle", async () => {
+  const paths: string[] = [];
+  const activity = deferred<Response>();
+  const client = createHostClient({
+    baseUrl: "https://host.test",
+    fetch: async (input) => {
+      const groups = new URL(String(input)).searchParams.get("groups")!;
+      paths.push(groups);
+      if (groups === "activity") return activity.promise;
+      if (groups === "accounts")
+        return Response.json({ vaultCredentials: [], agentProfiles: [], executorBindings: [] });
+      if (groups === "library") return Response.json({ library: [] });
+      throw Error("unexpected full read");
+    },
+  });
+  const { store } = await start(
+    {
+      snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+      snapshotSections: client.snapshotSections!,
+      snapshotDeferred: client.snapshotDeferred!,
+    },
+    { getProfile: () => "lan" },
+  );
+  const first = store.ensureDeferredSnapshot?.(undefined, ["activity"]);
+  const second = store.ensureDeferredSnapshot?.(undefined, ["accounts", "activity"]);
+  await advance();
+  expect(paths).toEqual(["activity", "accounts"]);
+  activity.resolve(Response.json({ reports: [], runs: [], notifications: [notification], specs: [] }));
+  await Promise.all([first, second]);
+  expect(store.getState()).toMatchObject({ deferredSlicesHydrated: false, notifications: [notification] });
+  await store.ensureDeferredSnapshot?.(undefined, ["activity"]);
+  await advance(3_000);
+  expect(paths).toEqual(["activity", "accounts"]);
+  await store.ensureDeferredSnapshot?.(undefined, ["library"]);
+  expect(paths).toEqual(["activity", "accounts", "library"]);
+  expect(store.getState()).toMatchObject({ deferredSlicesHydrated: true, notifications: [notification] });
+});
+
+it.each(["local", "lan"] as const)(
+  "loads activity and accounts at idle and shares first Library use (%s)",
+  async (profile) => {
+    const groups: string[] = [];
+    const client = createHostClient({
+      baseUrl: "https://host.test",
+      fetch: async (input) => {
+        const batch = new URL(String(input)).searchParams.get("groups")!;
+        groups.push(batch);
+        if (batch === "library") return Response.json({ library: [] });
+        const { library: _library, ...other } = emptySlices;
+        return Response.json({ ...other, notifications: [notification] });
+      },
+    });
+    const { store } = await start(
+      {
+        baseUrl: profile === "local" ? "" : client.baseUrl,
+        snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+        snapshotSections: client.snapshotSections!,
+        snapshotDeferred: client.snapshotDeferred!,
+      },
+      { getProfile: () => profile },
+    );
+    await advance(15_000);
+    expect(groups).toEqual(["activity,accounts"]);
+    expect(store.getState()).toMatchObject({ deferredSlicesHydrated: false, notifications: [notification] });
+    await Promise.all([
+      store.ensureDeferredSnapshot?.(undefined, ["library", "accounts"]),
+      store.ensureDeferredSnapshot?.(),
+    ]);
+    expect(groups).toEqual(["activity,accounts", "library"]);
+    expect(store.getState().deferredSlicesHydrated).toBe(true);
+  },
+);
+
+it("does not redownload a slow Library when an unrelated notification arrives", async () => {
+  const response = deferred<Response>();
+  const fetch = vi.fn(() => response.promise);
+  const client = createHostClient({ baseUrl: "https://host.test", fetch });
+  const { store, send } = await start({
+    snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+    snapshotSections: client.snapshotSections!,
+  });
+  const pending = store.ensureDeferredSnapshot?.(undefined, ["library"]);
+  await send({ seq: 4, type: "notification.upserted", notification });
+  response.resolve(Response.json({ library: [] }, { headers: { "x-ramulus-seq": "3" } }));
+  await pending;
+  await store.ensureDeferredSnapshot?.(undefined, ["library"]);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(store.getState()).toMatchObject({ notifications: [notification], deferredSlicesHydrated: false });
+});
+
+it("accepts a legacy Host's full reply and rejects incomplete activity data", async () => {
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ reports: [] }))
+    .mockResolvedValueOnce(Response.json({ ...emptySlices, notifications: [notification] }));
+  const client = createHostClient({ baseUrl: "https://host.test", fetch });
+  const { store } = await start({
+    snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+    snapshotSections: client.snapshotSections!,
+  });
+  await expect(store.ensureDeferredSnapshot?.(undefined, ["activity"])).rejects.toThrow();
+  expect(store.getState().deferredSlicesHydrated).toBe(false);
+  await store.ensureDeferredSnapshot?.(undefined, ["activity"]);
+  await store.ensureDeferredSnapshot?.(undefined, ["library"]);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(store.getState()).toMatchObject({ notifications: [notification], deferredSlicesHydrated: true });
+});
+
+it("isolates persisted validators for distinct group selections and restores only a matching 304", async () => {
+  const cache = createClientCacheStorage({ disableIdb: true });
+  caches.push(cache);
+  const validators: (string | null)[] = [];
+  for (const group of ["activity", "library", "activity"] as const) {
+    const client = createHostClient({
+      baseUrl: "https://host.test",
+      fetch: async (_, init) => {
+        const etag = new Headers(init?.headers).get("if-none-match");
+        validators.push(etag);
+        if (etag) return new Response(null, { status: 304, headers: { etag } });
+        return Response.json(
+          group === "library"
+            ? { library: [] }
+            : {
+                notifications: [notification],
+                reports: [],
+                runs: [],
+                specs: [],
+              },
+          { headers: { etag: `"${group}"` } },
+        );
+      },
+    });
+    const { store } = await start(
+      {
+        snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+        snapshotSections: client.snapshotSections!,
+      },
+      { cache, grantId: "g" },
+    );
+    await store.ensureDeferredSnapshot?.(undefined, [group]);
+    expect(store.getState().notifications).toEqual(group === "library" ? [] : [notification]);
+    store.dispose?.();
+  }
+  expect(validators).toEqual([null, null, '"activity"']);
+});
+
 it("keeps notifications received while a deferred snapshot is in flight and retries once", async () => {
   const response = deferred<Response>();
   let reads = 0;
@@ -917,6 +1189,51 @@ it("uses a late cached tail while the first remote route is still being verified
   await advance();
   expect(conversation).toHaveBeenCalledTimes(1);
 });
+
+it.each(["hit", "stall"])(
+  "bounds the extra cache wait for a saved Web conversation at startup (%s)",
+  async (result) => {
+    const tree = deferred<Snapshot>();
+    const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+      agentId,
+      items: [],
+      turns: [],
+      seq: 3,
+      incremental: result === "hit",
+    }));
+    const { store, cache } = await start(
+      { baseUrl: "", conversation, snapshot: () => tree.promise },
+      { cachedTree: snapshot, getProfile: () => "local" },
+    );
+    const disk = deferred<Awaited<ReturnType<typeof cache.getConversation>>>();
+    cache.getConversation = () => disk.promise;
+    const read = store.loadConversation("a", { silent: true });
+    await advance(170);
+    expect(conversation).not.toHaveBeenCalled();
+    if (result === "hit") {
+      disk.resolve({
+        scope: "h|epoch|local",
+        agentId: "a",
+        cachedAt: Date.now(),
+        items: [reply("cached")],
+        turns: [],
+        oldestTurnIndex: null,
+        hasMore: false,
+        seq: 2,
+      });
+      await advance();
+      expect(conversation).toHaveBeenCalledWith("a", expect.objectContaining({ sinceSeq: 2, incremental: true }));
+      expect(store.getConversation?.("a")?.items).toEqual([reply("cached")]);
+    } else {
+      await advance(70);
+      expect(conversation).toHaveBeenCalledWith("a", expect.objectContaining({ limit: 10, maxBytes: 128 * 1024 }));
+    }
+    await read;
+    tree.resolve(snapshot);
+    await advance();
+    expect(conversation).toHaveBeenCalledTimes(1);
+  },
+);
 
 it("bounds waiting for local conversation reads without replacing the network result", async () => {
   const { store, cache } = await start({
@@ -1411,6 +1728,41 @@ it("protects each reader's selection, the anchor and streaming turns from histor
   await store.loadOlderTurns?.("a");
   expect(store.getConversation?.("a")).toMatchObject({ newestTurnIndex: 431, hasNewer: false });
 });
+
+it("warms only scoped local tails as Hub cards enter the viewport and fetches the selected one on tap", async () => {
+  const conversation = vi.fn(paginated);
+  const { store, cache } = await start({ conversation }, { getProfile: () => "lan", grantId: "phone" });
+  const read = vi.spyOn(cache, "getConversation");
+  for (const id of ["a", "b", "c", "d", "e", "f"])
+    await store.loadConversation(id, { prefetch: true, intent: "viewport", silent: true });
+  expect(read).toHaveBeenCalledTimes(6);
+  expect(read).toHaveBeenCalledWith({ hostId: "h", dataEpoch: "epoch", grantId: "phone" }, "b");
+  expect(conversation).not.toHaveBeenCalled();
+  expect(store.getState().conversations).toEqual({});
+  await store.loadConversation("b", { prefetch: true, intent: "commit", silent: true });
+  expect(conversation).toHaveBeenCalledTimes(1);
+  expect(store.getState().conversations.b?.status).toBe("ready");
+});
+
+it.each(["hidden", "saveData", "slow"])(
+  "skips speculative reads after conditions change but keeps manual history available (%s)",
+  async (condition) => {
+    const conversation = vi.fn(paginated);
+    let slow = false;
+    const { store, doc } = await start({ conversation }, { getProfile: () => (slow ? "constrained" : "lan") });
+    await store.loadConversation("a");
+    if (condition === "hidden") doc.visibilityState = "hidden";
+    if (condition === "saveData") vi.stubGlobal("navigator", { connection: { saveData: true } });
+    if (condition === "slow") slow = true;
+    store.prefetchOlderTurns?.("a");
+    await store.loadConversation("b", { prefetch: true, intent: "hover" });
+    await advance(2_000);
+    expect(conversation).toHaveBeenCalledTimes(1);
+    await store.loadOlderTurns?.("a");
+    expect(conversation).toHaveBeenCalledTimes(2);
+    expect(conversation.mock.calls[1]?.[1]).toHaveProperty("beforeTurn");
+  },
+);
 
 it.each([true, false])("reuses a history page across live tail updates (settled: %s)", async (settled) => {
   const page = deferred<Conversation>();

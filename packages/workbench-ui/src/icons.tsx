@@ -1,8 +1,8 @@
 // Icons, the 9-state glyph and executor identity marks.
 import type { HostStore } from "@ramulus/client";
 import type { Agent, AgentState, ExecutorInfo } from "@ramulus/core";
-import { type Context, createContext, useContext, useEffect, useId, useState, useSyncExternalStore } from "react";
-import { agentLogo, fileIconSources, providerLogo } from "./assets.ts";
+import { type Context, createContext, memo, useContext, useEffect, useId, useState, useSyncExternalStore } from "react";
+import { type AgentLogo, agentLogo, fileIconSources, providerLogo } from "./assets.ts";
 import {
   BRAND_EMBLEM_VIEWBOX,
   BRAND_MARK_BRANCH_PATH,
@@ -195,7 +195,7 @@ function GlyphShape({ state }: { state: AgentState }) {
   }
 }
 
-export function Glyph({ state, label }: { state: AgentState; label: string }) {
+export const Glyph = memo(function Glyph({ state, label }: { state: AgentState; label: string }) {
   return (
     <span
       ref={state === "running" ? trackMotionVisibility : undefined}
@@ -216,7 +216,7 @@ export function Glyph({ state, label }: { state: AgentState; label: string }) {
       ) : null}
     </span>
   );
-}
+});
 
 const HOST_CTX_KEY = Symbol.for("@ramulus/workbench-ui/HostContext");
 const globalHostCtx = globalThis as Record<symbol, Context<HostStore | null> | undefined>;
@@ -362,7 +362,31 @@ function retainStoreIconSync(store: HostStore): () => void {
   };
 }
 
-export function ExecLogo({ executor, icon }: { executor: string; icon?: string | null | undefined }) {
+interface ExecLogoProps {
+  executor: string;
+  icon?: string | null | undefined;
+}
+
+// A bundled identity always wins. Only unresolved executors need a Host
+// subscription or a registry lookup as the sidebar recycles rows.
+export const ExecLogo = memo(function ExecLogo(props: ExecLogoProps) {
+  const direct = agentLogo(props.executor);
+  return direct ? bundledLogo(direct) : <CustomExecLogo {...props} />;
+});
+
+function bundledLogo(logo: AgentLogo) {
+  return logo.ramulus ? (
+    <span className="logo ramulus">
+      <BrandMark />
+    </span>
+  ) : (
+    <span className={`logo ext${logo.mono ? " mono" : ""}`}>
+      <img src={logo.src} alt="" draggable={false} />
+    </span>
+  );
+}
+
+function CustomExecLogo({ executor, icon }: ExecLogoProps) {
   const hostStore = useContext(SharedHostContext);
   useEffect(() => (hostStore ? retainStoreIconSync(hostStore) : undefined), [hostStore]);
 
@@ -378,22 +402,8 @@ export function ExecLogo({ executor, icon }: { executor: string; icon?: string |
   const resolvedIcon = icon !== undefined ? icon : (registeredIcon ?? storeFallbackIcon);
 
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const direct = agentLogo(executor);
-  const hintSlug = !direct && resolvedIcon && !/^https?:\/\//i.test(resolvedIcon) ? agentLogo(resolvedIcon) : null;
-  const logo = direct ?? hintSlug;
-  if (logo?.ramulus)
-    return (
-      <span className="logo ramulus">
-        <BrandMark />
-      </span>
-    );
-  if (logo) {
-    return (
-      <span className={`logo ext${logo.mono ? " mono" : ""}`}>
-        <img src={logo.src} alt="" draggable={false} />
-      </span>
-    );
-  }
+  const hint = resolvedIcon && !/^https?:\/\//i.test(resolvedIcon) ? agentLogo(resolvedIcon) : null;
+  if (hint) return bundledLogo(hint);
   if (resolvedIcon && resolvedIcon in ICON_PATHS) {
     return (
       <span className="logo ext mono">

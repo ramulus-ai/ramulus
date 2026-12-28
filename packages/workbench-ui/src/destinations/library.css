@@ -15,6 +15,13 @@
   flex-wrap: wrap;
   row-gap: 8px;
 }
+.library-page > .head-row + .notice {
+  margin-top: var(--space-3);
+}
+.library-page .device-access-trigger {
+  color: var(--brand-accent);
+  box-shadow: none;
+}
 .lib-scroll-anchor {
   display: block;
   width: 0;
@@ -2000,6 +2007,17 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+.lib-defaults-locked {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--secondary);
+  font-size: var(--text-meta);
+}
+.lib-builtin-section .switch:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .lib-builtin-master {
   display: inline-flex;

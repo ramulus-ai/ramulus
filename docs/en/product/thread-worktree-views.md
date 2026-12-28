@@ -37,7 +37,11 @@ Orbit                                    Orbit
 | Project | See top-level conversations with their branch labels directly under the project. | Expand folders and nested worktrees to find the same conversations. Empty folders remain visible. |
 | Manual order | Move a conversation within its project, even across branch labels. | Move it within its directory. Conversations in other directories keep their slots in Threads. |
 
-In both views, the number beside a project counts visible top-level conversations. **Start a new thread** opens a draft. The project plus uses the current conversation’s execution directory when it belongs to that project. Otherwise, it uses the only available directory or offers a choice. The folder plus always targets that folder. To add a workspace, use the project menu. An empty project offers this action directly.
+In both views, the number beside a project counts visible top-level conversations. The plus beside the list heading creates a project or opens a folder. To add a workspace to a specific project, use its menu. An empty project offers this action directly.
+
+In **Threads**, the project plus and **Start a new thread** open a draft in the current execution directory if it belongs to that project and is available. Otherwise the draft uses an available primary checkout, then the first available workspace. You can change the directory above the message box before sending.
+
+In **Worktrees** or when a project groups multiple Hosts, the project plus asks you to choose among multiple directories if none is in focus. The plus beside a folder always targets that folder.
 
 Both lists start with pinned conversations first, then recent activity. Changing the sort or expanding a conversation carries over when you switch views. Subtasks and attached tools start collapsed. On desktop, drag a row or press Alt + ↑ or ↓. On touch tablets, hold the row and choose a move action. Reordering is available without a filter, among siblings with the same pinned and archive status. It leaves execution directories unchanged.
 

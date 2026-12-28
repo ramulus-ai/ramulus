@@ -66,6 +66,8 @@ Desktop 和 Host 在启动时写入 `.ramulus-distribution`，重启后正式版
 
 `@ramulus/host-service/ipc-endpoint` 实现跨 POSIX Unix Domain Socket 与 Windows Named Pipe 的本机 IPC 端点原子发布协议：服务端先 bind 私有同级 `.p<hex>` 临时路径，再通过独占 `link()` 或经实连探活确认已死后的单次 `rename()` 发布（仅 `ECONNREFUSED`/`ENOENT`/`ENOTSOCK` 判死，绝不把超时或 `EPERM` 误判为已死），且 `close()` 退出时绝不删除规范路径。外部守护启动器则使用 `reclaimDeadUnixSocket()` 防止误删活跃或不可判定端点。
 
+在同时设置了 `PROOT_LOADER` 和 `PROOT_TMP_DIR` 的 Linux 环境中，模拟硬链接可能导致套接字路径超出内核限制。即使产品主目录较短，Agent CLI 和两个托管进程也会使用 `/tmp` 下已有的用户专属短路径目录。密钥仍保存在产品主目录。切换长短路径前，请先完成正在进行的工作并等旧托管进程退出。新托管进程无法接管另一端点上的进程。
+
 `@ramulus/host-service/pty-holder` 与 `@ramulus/host-service/pty-vt` 定义独立 PTY Execution Holder 的版本化本机 IPC 协议、按主目录 `0o600` 密钥双向 HMAC-SHA256 认证、`(hostId, dataEpoch)` 时间线绑定，以及纯 Node VT 模式追踪/重水化与重放期设备查询序列清理。
 
 `@ramulus/host-service/agent-relay` 定义 Phase 2 外部 Agent 进程中继协议与 `RelayedAgentAckCursor` / `JsonLineItemAckFloor`，支持 stdio Agent 子进程跨 Host 重启存活并从 `keepFrom` 完整重放未闭合流式条目。

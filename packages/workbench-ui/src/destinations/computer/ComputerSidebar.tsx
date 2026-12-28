@@ -5,7 +5,8 @@
 
 import { type BrowserSession, unscopeIdentifier } from "@ramulus/core";
 import { useState } from "react";
-import { getComputerClientForHost, getHostSourceForSession } from "../../computer/host-helpers.ts";
+import { canEndComputerSession, endSession } from "../../computer/EndSessionButton.tsx";
+import { getHostSourceForSession } from "../../computer/host-helpers.ts";
 import { useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
@@ -50,7 +51,6 @@ export function ComputerSidebarBody() {
   const q = useUi((s) => (s.filter.computer ?? "").trim().toLowerCase());
   const route = useComputerDestStore((s) => s.route);
   const showDeck = useComputerDestStore((s) => s.showDeck);
-  const evictSession = useComputerDestStore((s) => s.evictSession);
   const { hosts, activeSessions, hostSnapshots, enterSession, enterHostDesktop, openTargetOnHost } = useComputerFleet({
     probe: true,
   });
@@ -135,15 +135,12 @@ export function ComputerSidebarBody() {
       ...entityCopyItems(api, { kind: "computer", sessionId }),
       { sep: true },
       {
-        label: t("computer.dest.closeSession"),
+        label: t("sessions.endSession"),
         icon: "stop",
         danger: true,
+        disabled: !sess || !canEndComputerSession(api.host, sess),
         run: () => {
-          const owner = getHostSourceForSession(api.host, sess, sessionId);
-          evictSession(sessionId);
-          void getComputerClientForHost(api.host, owner?.key)
-            .closeSession(sessionId)
-            .catch(() => {});
+          if (sess) void endSession(api, sess);
         },
       },
     ];
@@ -205,7 +202,7 @@ export function ComputerSidebarBody() {
                   <button
                     type="button"
                     className="ibtn sm"
-                    aria-label={t("computer.dest.closeSession")}
+                    aria-label={t("common.more")}
                     aria-haspopup="menu"
                     onClick={(e) => {
                       e.stopPropagation();

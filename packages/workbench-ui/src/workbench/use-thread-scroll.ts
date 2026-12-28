@@ -147,10 +147,16 @@ function updatePreviewSpace(
   height: number,
   following: boolean,
   reset: boolean,
+  foldingBottom: number,
 ) {
   const previousHeight = preview.height;
   if (reset || (!following && !preview.space)) {
     preview.height = 0;
+  } else if (following && foldingBottom > height) {
+    // The group already shrinks gradually. Only carry space from an actual
+    // preview. A second inset would snap away as soon as the column fits.
+    preview.limit = preview.space;
+    preview.height = preview.space ? Math.min(foldingBottom, height + preview.space) : 0;
   } else if (
     preview.height > height &&
     column.querySelector('.tail-collapse[data-open="false"], .peek-collapse[data-open="false"]')
@@ -166,7 +172,7 @@ function updatePreviewSpace(
     !preview.space &&
     column.querySelector(".turn-group[data-fresh][data-active]")
   ) {
-    // A second step replaces the standalone preview with a single summary.
+    // A second step replaces the standalone preview with a group.
     // Keep the status at its old baseline until new content fills the gap.
     preview.status = column.querySelector<HTMLElement>(".live") ?? undefined;
   } else if (height >= preview.height - 1) {
@@ -297,7 +303,9 @@ function disclosureBody(trigger: Element): HTMLElement | null {
   // A running step can have an outgoing preview ahead of its full body.
   let body = trigger.nextElementSibling;
   while (body?.matches(".tail-collapse, .peek-collapse, .tool-artifacts")) body = body.nextElementSibling;
-  return body instanceof HTMLElement && body.matches(".collapsible, .auto-resume-capsule-collapse") ? body : null;
+  return body instanceof HTMLElement && body.matches(".collapsible, .auto-resume-capsule-collapse, .work-exit")
+    ? body
+    : null;
 }
 
 // A several-screen group can use up the entire available scroll distance
@@ -350,6 +358,38 @@ export function readScrollMemory(agentId: string): ScrollBookmark | undefined {
 /** Clears persisted in-memory scroll bookmarks (useful in tests). */
 export function clearScrollMemoryForTests(): void {
   scrollMemory.clear();
+}
+
+// Returning to the tail changes the virtual list's anchor before the
+// scroll glide has actually landed. Keep the old rows for that commit.
+export function useWorkFoldReady(scrollRef: React.RefObject<HTMLDivElement | null>, pending: boolean, atTail: boolean) {
+  const [waiting, setWaiting] = useState(false);
+  useLayoutEffect(() => {
+    if (!pending || !atTail) {
+      setWaiting(pending);
+      return;
+    }
+    if (!waiting) return;
+    const el = scrollRef.current;
+    if (!el) {
+      setWaiting(false);
+      return;
+    }
+    // A downward gesture may stop just inside the reattach threshold.
+    // During the jump button's glide, let the last few pixels land too.
+    const settle = (threshold: number) => {
+      if (el.scrollHeight - el.clientHeight - el.scrollTop <= threshold) setWaiting(false);
+    };
+    const onScroll = () => settle(1);
+    const atRest = () => settle(REATTACH_PX);
+    const frame = requestAnimationFrame(atRest);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      el.removeEventListener("scroll", onScroll);
+    };
+  }, [pending, atTail, waiting, scrollRef]);
+  return atTail && !waiting;
 }
 
 /** Callback-backed element ref that also behaves as a standard RefObject for downstream readers. */
@@ -1178,6 +1218,9 @@ export function useThreadScroll({
     };
     // Reuse a live collection instead of querying the conversation on every streamed line.
     const closingGroups = colEl?.getElementsByClassName("proc-closing");
+    const autoFolds = colEl?.getElementsByClassName("proc-auto-closing");
+    const workExits = colEl?.getElementsByClassName("work-exit");
+    let foldingTail: { height: number; top: number } | undefined;
     const toolPreviews = colEl?.getElementsByClassName("tool-tail");
     const thoughtPreviews = colEl?.getElementsByClassName("think-peek");
     // Lazy cards higher in a non-virtual thread can finish loading well
@@ -1219,7 +1262,9 @@ export function useThreadScroll({
         // A manually closing group still contains its live preview for the
         // entire exit. Reserving it again makes the status jump at unmount.
         const reset =
-          !!disclosureRef.current || !!closingGroups?.length || (stickyRef.current && isKeyboardAnimating());
+          !!disclosureRef.current ||
+          (!!closingGroups?.length && !autoFolds?.length) ||
+          (stickyRef.current && isKeyboardAnimating());
         if (!reset && !stickyRef.current && !scrollbarDraggingRef.current && preview.height > 0) {
           // A wider shell can resize the scroller without changing the reading column.
           const height = box?.blockSize ?? preview.height - preview.space;
@@ -1232,12 +1277,15 @@ export function useThreadScroll({
             box.blockSize,
             stickyRef.current && !scrollbarDraggingRef.current,
             resized || reset,
+            autoFolds?.length && liveBookmarkRef.current.scrollTop > 0 ? liveBookmarkRef.current.scrollTop + ch : 0,
           );
         }
         if (preview.space) schedulePreviewRelease();
         else cancelPreviewRelease();
       }
       const sh = scrollEl.scrollHeight;
+      const priorTail = foldingTail;
+      foldingTail = workExits?.length ? { height: sh, top: scrollEl.scrollTop } : undefined;
       if (restorePendingRef.current) {
         restorePendingRef.current = false;
         const pinned = stickyRef.current || (!selectionPauseRef.current && sh <= ch + FIT_EPSILON_PX);
@@ -1362,6 +1410,12 @@ export function useThreadScroll({
           readerTop = scrollEl.scrollTop + disclosureOffset(scrollEl, fold.trigger) - fold.offset;
         } else if (fold) {
           readerTop = disclosureTop(fold);
+        } else if (priorTail && sh < priorTail.height && !resized && !scrollbarDraggingRef.current) {
+          // Scrolling up mid-fold detaches the reader. Keep the distance
+          // they just scrolled even when the next frame clamps scrollTop.
+          const top = scrollEl.scrollTop;
+          readerTop = (top >= sh - ch ? priorTail.top : top) - (priorTail.height - sh);
+          if (foldingTail) foldingTail.top = Math.max(0, readerTop);
         }
         const bookmark = liveBookmarkRef.current;
         const anchor = bookmark.anchor;

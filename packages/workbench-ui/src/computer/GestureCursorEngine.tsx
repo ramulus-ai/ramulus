@@ -3,6 +3,7 @@
 import type {
   ComputerControlEnvelope,
   ComputerInputAction,
+  ComputerLiveAnnotation,
   ComputerModifierKey,
   ComputerPointerButton,
   ComputerSettings,
@@ -39,6 +40,7 @@ import {
 import type { ComputerScaleMode } from "./ComputerCanvas.tsx";
 import { CursorPredictor, shouldEnableCursorPrediction } from "./cursor-prediction.ts";
 import { resolveRemoteOsKind } from "./host-helpers.ts";
+import { ViewerAnnotations } from "./ViewerAnnotations.tsx";
 import { computerFramePoint, computerFrameRect } from "./viewport-geometry.ts";
 
 export interface CursorHitResult {
@@ -91,6 +93,7 @@ export interface GestureCursorEngineProps {
   scaleMode?: ComputerScaleMode;
   sharedViewport?: boolean;
   approvalTarget?: { nx: number; ny: number; nw: number; nh: number } | null;
+  guideMarks?: readonly ComputerLiveAnnotation[];
   mobileSettings: ComputerSettings["mobile"];
   cursorSettings: ComputerSettings["cursor"];
   shortcutsToRemote: boolean;
@@ -439,6 +442,7 @@ export const GestureCursorEngine = forwardRef<GestureCursorHandle, GestureCursor
       onPaste,
       sharedViewport = false,
       approvalTarget,
+      guideMarks,
       modifierMap = "smart",
       remoteOs,
       stickyModifiers,
@@ -2549,6 +2553,9 @@ export const GestureCursorEngine = forwardRef<GestureCursorHandle, GestureCursor
           aria-hidden="true"
         >
           <div className="comp-video-overlay" style={fittedVideoRect ?? { inset: 0 }}>
+            {guideMarks?.length && fittedVideoRect ? (
+              <ViewerAnnotations marks={guideMarks} width={fittedVideoRect.width} height={fittedVideoRect.height} />
+            ) : null}
             {approvalTarget && fittedVideoRect ? (
               <div
                 className="comp-approval-highlight"

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  consumePendingOAuthPkce,
   createHostStore,
   encodeHostInvitation,
   type HostClient,
@@ -25,6 +26,14 @@ import { getInputModality, setInputModalityForTest } from "../shell/environment.
 import { formatChordText } from "../state/shortcuts.ts";
 import { preloadOnboarding, Workbench } from "../Workbench.tsx";
 import { HostBridgeArt } from "./OnboardingArt.tsx";
+
+// Mobile shells normally check for updates even when the Host is a fixture.
+vi.mock(import("@ramulus/client/release-policy"), async (original) => ({
+  ...(await original()),
+  readPolicy: async () => {
+    throw new Error("offline");
+  },
+}));
 
 beforeAll(() => preloadOnboarding(), 30_000);
 
@@ -114,9 +123,13 @@ describe("streamlined full-window onboarding", () => {
       expect(screen.queryByRole("button", { name: "连接 Host" })).toBeNull();
 
       const welcome = within(dialog);
-      const accountButton = welcome.getByRole("button", { name: "登录 Ramulus 账号" });
-      expect(accountButton.getAttribute("aria-haspopup")).toBe("dialog");
-      expect(accountButton.classList.contains("primary")).toBe(false);
+      const signIn = welcome.getByRole("group", {
+        name: /登录 Ramulus 账号.*可选/,
+        description: /免扫码.*没有账号也能继续/,
+      });
+      expect(within(signIn).getAllByRole("button")).toHaveLength(3);
+      expect(signIn.querySelector(".primary")).toBeNull();
+      expect(welcome.queryByRole("button", { name: "登录 Ramulus 账号" })).toBeNull();
       expect(welcome.queryByRole("button", { name: "配置 API Key" })).toBeNull();
       expect(welcome.queryByRole("button", { name: "管理执行器" })).toBeNull();
 
@@ -257,7 +270,7 @@ describe("streamlined full-window onboarding", () => {
       expect(screen.getByRole("button", { name: /配对其他设备/ })).toBeTruthy();
       expect(within(dialog).getByRole("button", { name: "配置 API Key" })).toBeTruthy();
       expect(within(dialog).getByRole("button", { name: "管理执行器" })).toBeTruthy();
-      expect(within(dialog).queryByRole("button", { name: "登录 Ramulus 账号" })).toBeNull();
+      expect(within(dialog).queryByRole("group", { name: /登录 Ramulus 账号/ })).toBeNull();
       expect(screen.getByText("几个顺手的快捷键")).toBeTruthy();
       expect(screen.queryByText("触控与手势速览")).toBeNull();
 
@@ -314,15 +327,28 @@ describe("streamlined full-window onboarding", () => {
     }
   });
 
-  it("opens account sign-in in place and lets users stay local without leaving Welcome", async () => {
+  it("keeps the greeting local and opens the email form directly without requiring sign-in", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const command = vi.spyOn(client, "command");
     client.bindCloudAccount = vi.fn();
     client.getCloudAccountProviders = vi.fn().mockRejectedValue(new Error("offline"));
     const store = createHostStore(client);
     try {
       render(<Workbench store={store} platform={desktopPlatform()} storageKey={null} synthetic autoOnboard />);
       const tour = await screen.findByRole("dialog", { name: "Ramulus 新手引导" });
-      fireEvent.click(within(tour).getByRole("button", { name: "登录 Ramulus 账号" }));
+      const mascot = within(tour).getByRole("button", { name: "点一点伙伴打招呼" });
+      fireEvent.click(mascot);
+      expect(tour.querySelector('.welcome-mascot [role="status"]')?.textContent).toBeTruthy();
+      await waitFor(() => expect(mascot.querySelector(".companion-avatar.is-patted")).toBeTruthy());
+      expect(tour.dataset.step).toBe("welcome");
+      expect(command.mock.calls.some(([kind]) => kind.startsWith("companion."))).toBe(false);
+      expect(client.getCloudAccountProviders).not.toHaveBeenCalled();
+      const email = within(tour).getByRole("button", { name: "使用邮箱验证码登录" });
+      expect(email.getAttribute("aria-haspopup")).toBe("dialog");
+      fireEvent.click(email);
+      const form = within(await screen.findByRole("dialog", { name: /Ramulus 账号.*可选/ }));
+      expect(form.getByRole("textbox", { name: "邮箱地址" })).toBeTruthy();
+      expect(form.queryByRole("button", { name: /GitHub|Google|使用邮箱验证码登录/ })).toBeNull();
       const stayLocal = await screen.findByRole("button", { name: "继续仅本地使用" });
       expect(client.getCloudAccountProviders).toHaveBeenCalledOnce();
       fireEvent.click(stayLocal);
@@ -331,6 +357,66 @@ describe("streamlined full-window onboarding", () => {
       fireEvent.click(within(tour).getByRole("button", { name: /开启引导之旅/ }));
       expect(tour.dataset.step).toBe("look");
       expect(client.bindCloudAccount).not.toHaveBeenCalled();
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("offers the other sign-in methods if the Host has disabled email codes", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    client.bindCloudAccount = vi.fn();
+    client.getCloudAccountProviders = vi.fn().mockResolvedValue({
+      controlPlaneUrl: "https://example.invalid",
+      relayUrl: "https://example.invalid/relay",
+      providers: { github: true, google: true, email: false },
+      legal: { privacyUrl: "https://example.invalid/privacy", termsUrl: "https://example.invalid/terms" },
+    });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={desktopPlatform()} storageKey={null} synthetic autoOnboard />);
+      const tour = await screen.findByRole("dialog", { name: "Ramulus 新手引导" });
+      fireEvent.click(within(tour).getByRole("button", { name: "使用邮箱验证码登录" }));
+      const form = within(await screen.findByRole("dialog", { name: /Ramulus 账号.*可选/ }));
+      const email = await form.findByRole("button", { name: /邮箱.*待配置/ });
+      expect(email.hasAttribute("disabled")).toBe(true);
+      expect(form.queryByRole("textbox", { name: "邮箱地址" })).toBeNull();
+      expect(form.getByRole("button", { name: "使用 Google 登录" }).hasAttribute("disabled")).toBe(false);
+      fireEvent.click(form.getByRole("button", { name: "继续仅本地使用" }));
+      expect(tour.dataset.step).toBe("welcome");
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("starts each OAuth method directly from Welcome and lets the user recover from a launch failure", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    client.getCloudAccountProviders = vi.fn();
+    const store = createHostStore(client);
+    const launches: string[] = [];
+    const platform = {
+      ...desktopPlatform(),
+      openExternal(url: string) {
+        const target = new URL(url);
+        const pending = consumePendingOAuthPkce(target.searchParams.get("state"));
+        launches.push(`${target.pathname}:${pending?.provider}`);
+        if (launches.length === 1) throw new Error("Browser unavailable");
+      },
+    };
+    try {
+      render(<Workbench store={store} platform={platform} storageKey={null} synthetic autoOnboard />);
+      const tour = await screen.findByRole("dialog", { name: "Ramulus 新手引导" });
+      const welcome = within(tour);
+      fireEvent.click(welcome.getByRole("button", { name: "使用 GitHub 登录" }));
+      expect(await welcome.findByRole("alert")).toBeTruthy();
+      expect(launches).toEqual(["/v1/auth/oauth/github/start:github"]);
+      fireEvent.click(welcome.getByRole("button", { name: "使用 Google 登录" }));
+      await waitFor(() => expect(launches[1]).toBe("/v1/auth/oauth/google/start:google"));
+      expect(welcome.queryByRole("alert")).toBeNull();
+      expect(screen.queryByRole("button", { name: "继续仅本地使用" })).toBeNull();
+      expect(client.getCloudAccountProviders).not.toHaveBeenCalled();
+      expect(tour.dataset.step).toBe("welcome");
     } finally {
       store.stop();
       client.dispose();
@@ -356,7 +442,9 @@ describe("streamlined full-window onboarding", () => {
       setCloudHostStatusSnapshot(disabled);
       render(<Workbench store={store} platform={desktopPlatform()} storageKey={null} synthetic autoOnboard />);
       const tour = within(await screen.findByRole("dialog", { name: "Ramulus 新手引导" }));
-      expect(tour.queryByRole("button", { name: "登录 Ramulus 账号" })).toBeNull();
+      expect(tour.queryByRole("group", { name: /登录 Ramulus 账号/ })).toBeNull();
+      expect(tour.queryByText(/没有账号也能继续/)).toBeNull();
+      expect(tour.getByRole("button", { name: "点一点伙伴打招呼" })).toBeTruthy();
       const bound = {
         ...disabled,
         enabled: true,
@@ -375,12 +463,13 @@ describe("streamlined full-window onboarding", () => {
       act(() => setCloudHostStatusSnapshot(bound));
       expect(tour.getByText("Taylor")).toBeTruthy();
       expect(tour.getByText("PRO")).toBeTruthy();
-      const avatar = document.querySelector<HTMLImageElement>(".ob-welcome-account img");
+      const avatar = document.querySelector<HTMLImageElement>(".welcome-account img");
       expect(avatar?.getAttribute("src")).toBe(bound.user.avatarUrl);
       expect(avatar?.getAttribute("referrerpolicy")).toBe("no-referrer");
       fireEvent.error(avatar!);
       expect(tour.getByText("TA")).toBeTruthy();
-      expect(tour.queryByRole("button", { name: "登录 Ramulus 账号" })).toBeNull();
+      expect(tour.queryByRole("group", { name: /登录 Ramulus 账号/ })).toBeNull();
+      expect(tour.queryByText(/没有账号也能继续/)).toBeNull();
       fireEvent.click(tour.getByRole("tab", { name: "准备就绪" }));
       expect(document.querySelector(".ob-ready-cloud-card img")?.getAttribute("src")).toBe(bound.user.avatarUrl);
       act(() => setCloudHostStatusSnapshot({ ...bound, lastHeartbeatAt: 2, user: { ...bound.user, avatarUrl: null } }));
@@ -621,6 +710,7 @@ describe("streamlined full-window onboarding", () => {
       // Step 2: Connect Host (single-Host browser pairing mode when !remoteHosts)
       // Unpaired mobile Welcome shows mobile companion overview instead of dead local API-key controls
       expect(screen.getByText("移动端如何工作")).toBeTruthy();
+      expect(within(mobileDialog).getByRole("button", { name: "点一点伙伴打招呼" })).toBeTruthy();
       expect(screen.queryByRole("button", { name: "配置 API Key" })).toBeNull();
 
       fireEvent.click(screen.getByRole("button", { name: /开启引导之旅/ }));
@@ -1028,7 +1118,8 @@ describe("streamlined full-window onboarding", () => {
       const dialog = await screen.findByRole("dialog", { name: "Ramulus 新手引导" });
       // Welcome: mobile companion explanation, tightly framed phone diorama, no dead local API key buttons
       expect(within(dialog).getByText("移动端如何工作")).toBeTruthy();
-      expect(within(dialog).getByRole("button", { name: "登录 Ramulus 账号" })).toBeTruthy();
+      const signIn = within(dialog).getByRole("group", { name: /登录 Ramulus 账号.*可选/ });
+      expect(within(signIn).getAllByRole("button")).toHaveLength(3);
       expect(within(dialog).queryByRole("button", { name: "配置 API Key" })).toBeNull();
       expect(dialog.querySelector(".ob-hero-svg")?.getAttribute("viewBox")).toBe("102 14 256 260");
 

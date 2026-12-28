@@ -91,16 +91,24 @@ export function useTarget(hostId?: string | null) {
       (!hostId ? (s.hostSources?.find((h) => h.local) ?? s.hostSources?.find((h) => h.enabled)) : undefined),
     undefined,
   );
-  const connected = useOptionalHostTree((s) => s.connection === "live", false);
+  const connection = useOptionalHostTree((s) => s.connection, undefined);
   const client = source
     ? (store?.directory?.clientForHost?.(source.key) ?? (source.local ? store?.client : undefined))
     : hostId
       ? undefined
       : store?.client;
   const remote = source ? !source.local : !!client?.deviceGrant;
-  const live = source ? source.enabled && source.connection === "live" : !hostId && connected;
+  const status = source ? source.connection : !hostId ? connection : undefined;
+  const live = status === "live" && (!source || source.enabled);
   const hostName = useOptionalHostTree((s) => s.host?.name, undefined);
-  return { client, remote, live, source, name: source?.name ?? source?.host?.name ?? hostName ?? "" };
+  return {
+    client,
+    remote,
+    live,
+    status,
+    source,
+    name: source?.name ?? source?.host?.name ?? (hostId ? "" : (hostName ?? "")),
+  };
 }
 
 export function useDeviceAccess(hostId?: string | null) {
@@ -115,7 +123,9 @@ export function useDeviceAccess(hostId?: string | null) {
     }
     return item;
   }, [remote, client, live]);
-  const state = useSyncExternalStore(probe?.subscribe ?? noop, probe?.get ?? (() => (!live ? offline : unsupported)));
+  const fallback =
+    target.status === "unauthorized" ? denied : target.status === "connecting" ? pending : live ? unsupported : offline;
+  const state = useSyncExternalStore(probe?.subscribe ?? noop, probe?.get ?? (() => fallback));
   const grant = "grant" in state ? (state.grant ?? null) : null;
   const trust = grant?.management;
   const scoped =

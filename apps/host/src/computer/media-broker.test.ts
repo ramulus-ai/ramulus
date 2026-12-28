@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -479,6 +479,117 @@ describe("Computer Live status invalidation", () => {
     ipc.emitMedia("stream-1", makeMediaFrame(2, false));
     expect(hint).toHaveBeenCalledOnce();
     expect(ipc.subscribeMediaCalls).toHaveLength(1);
+  });
+
+  async function setupGuideViewers(now = Date.now) {
+    const setup = await setupBroker({ now });
+    const { coordinator, actor, session, ipc, broker } = setup;
+    coordinator.attachMediaBroker(broker);
+    const settings = coordinator.getSettings();
+    coordinator.updateSettings({ ...settings, live: { ...settings.live, enabled: true } }, actor);
+    const live = await coordinator.transferMode(session.id, { mode: "live", liveSubMode: "guide" }, actor);
+    const caps = {
+      pointerShape: true,
+      backgroundInput: true,
+      liveAnnotations: false,
+      media: {
+        rustWebrtc: false,
+        hevcWebrtc: false,
+        opusAudio: false,
+        directWs: false,
+        browserMedia: false,
+        inputFastPath: false,
+        relayMux: false,
+      },
+    };
+    vi.spyOn(ipc, "helloInfo").mockImplementation(() => ({ encoders: ipc.encoders, capabilities: caps }));
+    return { ...setup, live };
+  }
+
+  it("binds HTTP guides to one actor and stream, prunes expired marks and drops stale registrations", async () => {
+    let now = Date.now();
+    const { broker, coordinator, live, actor, ipc } = await setupGuideViewers(() => now);
+    const geometryEpoch = live.target.geometryEpoch;
+    const viewerId = randomUUID();
+    const ac = new AbortController();
+    const visible = broker.openHttpStream(live.id, actor, ac.signal, { viewerId }).getReader();
+    const other = broker.openHttpStream(live.id, actor, ac.signal, { viewerId: randomUUID() }).getReader();
+    await vi.waitFor(() => expect(ipc.subscribeMediaCalls).toHaveLength(1));
+    const optIn = { type: "overlay.viewer" as const, active: true, geometryEpoch, viewerId };
+    const register = (update = optIn, who = actor) => broker.setHttpViewerAnnotations(live.id, who, update);
+    expect(register({ ...optIn, viewerId: randomUUID() })).toBe(false);
+    expect(register(optIn, { ...actor, actorId: "other" })).toBe(false);
+    expect(register({ ...optIn, geometryEpoch: geometryEpoch + 1 })).toBe(false);
+    expect(broker.viewerAnnotations(live.id, geometryEpoch)).toBe(false);
+    expect(register()).toBe(true);
+    const draw = (id: string) =>
+      coordinator.upsertAnnotations(
+        live.id,
+        { annotations: [{ id, kind: "circle", nx: 0.5, ny: 0.5, ttlMs: 0 }] },
+        actor,
+      );
+    await expect(draw("first")).resolves.toMatchObject({ count: 1 });
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true));
+    const guide = decodeComputerStreamPacket((await visible.read()).value!);
+    expect(guide?.packetType).toBe(COMPUTER_STREAM_PACKET_CONTROL);
+    expect(JSON.parse(new TextDecoder().decode(guide?.payload))).toMatchObject({
+      type: "overlay.annotations.upsert",
+      annotations: [{ id: "first", geometryEpoch }],
+    });
+    expect(decodeComputerStreamPacket((await other.read()).value!)?.packetType).toBe(COMPUTER_STREAM_PACKET_MEDIA);
+    now += 5000;
+    await expect(draw("second")).resolves.toMatchObject({ count: 1 });
+    now += 5000;
+    await expect(coordinator.clearAnnotations(live.id, undefined, actor)).resolves.toMatchObject({ cleared: 0 });
+    expect(register({ ...optIn, active: false })).toBe(true);
+    await expect(draw("hidden")).rejects.toMatchObject({ code: "computer_unavailable" });
+    expect(register()).toBe(true);
+    await visible.cancel();
+    expect(register()).toBe(false);
+    expect(broker.viewerAnnotations(live.id, geometryEpoch)).toBe(false);
+    ac.abort();
+  });
+
+  it("routes guides only to opted-in Live viewers of the current geometry and retires them on disconnect", async () => {
+    const setup = await setupGuideViewers();
+    const { coordinator, actor, live, broker } = setup;
+    const connect = await listenForViewers(setup);
+    const viewer = await connect();
+    const legacy = await connect();
+    const received: ComputerControlEnvelope[][] = [[], []];
+    for (const [index, ws] of [viewer, legacy].entries()) {
+      ws.on("message", (data) => {
+        const packet = decodeComputerStreamPacket(new Uint8Array(data as Buffer));
+        if (packet?.packetType !== COMPUTER_STREAM_PACKET_CONTROL) return;
+        const msg = ComputerControlEnvelope.parse(JSON.parse(new TextDecoder().decode(packet.payload)));
+        if (msg.type.startsWith("overlay.")) received[index]?.push(msg);
+      });
+    }
+    const geometryEpoch = live.target.geometryEpoch;
+    const ann = { id: "one", kind: "circle" as const, nx: 0.4, ny: 0.3 };
+    const draw = () => coordinator.upsertAnnotations(live.id, { annotations: [ann] }, actor);
+    await expect(draw()).rejects.toMatchObject({ code: "computer_unavailable" });
+    legacy.send(JSON.stringify({ type: "overlay.viewer", active: true, geometryEpoch: geometryEpoch + 1 }));
+    viewer.send(JSON.stringify({ type: "overlay.viewer", active: true, geometryEpoch }));
+    await vi.waitFor(() => expect(broker.viewerAnnotations(live.id, geometryEpoch)).toBe(true));
+    await expect(
+      coordinator.upsertAnnotations(live.id, { annotations: [{ ...ann, geometryEpoch: geometryEpoch + 1 }] }, actor),
+    ).rejects.toMatchObject({ code: "stale_frame_nack" });
+    await expect(draw()).resolves.toMatchObject({ ok: true, count: 1, geometryEpoch });
+    await coordinator.clearAnnotations(live.id, ["one"], actor);
+    await draw();
+    await coordinator.triggerBargeIn(live.id, "manual", actor);
+    const packet = { type: "overlay.annotations.upsert", annotations: [{ ...ann, geometryEpoch }], replace: false };
+    await vi.waitFor(() =>
+      expect(received).toEqual([
+        [packet, { type: "overlay.annotations.clear", ids: ["one"] }, packet, { type: "overlay.annotations.clear" }],
+        [],
+      ]),
+    );
+    viewer.close();
+    await once(viewer, "close");
+    await vi.waitFor(() => expect(broker.viewerAnnotations(live.id, geometryEpoch)).toBe(false));
+    await expect(draw()).rejects.toMatchObject({ code: "computer_unavailable" });
   });
 
   it("sends only coalesced Host hints on the authorized session, never transcripts or viewer echoes", async () => {

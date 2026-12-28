@@ -13,7 +13,7 @@ import { ComposioLoginWizard } from "../destinations/library/ConnectorsPanel.tsx
 import { LibraryItemIcon, libraryEntryIconProps } from "../destinations/library/LibraryItemIcon.tsx";
 import { formatUserError } from "../errors.ts";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
-import { useHostStore, useHostTree } from "../host.tsx";
+import { useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { openExternalUrl } from "../platform-io.ts";
@@ -78,6 +78,7 @@ export function CompanionCapabilitiesView({ companionRef }: CompanionCapabilitie
   const hostDefaults = useHostTree((s) =>
     source && directory?.hostState ? (directory.hostState(source.key)?.companionDefaults ?? null) : s.companionDefaults,
   );
+  useEnsureDeferredSnapshot(true, "library");
   const library = useHostTree((s) =>
     source && directory?.hostState ? (directory.hostState(source.key)?.library ?? s.library) : s.library,
   );

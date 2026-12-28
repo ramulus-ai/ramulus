@@ -2,6 +2,10 @@
 
 [English](README.md)
 
+`ComputerCapabilities.viewerAnnotations` 独立于原生 `liveAnnotations`，表示支持在客户端会话画面内标注。启动实时引导时可提示模型即将打开会话画面。只有通过已鉴权的流发送 `overlay.viewer` 并登记当前 `geometryEpoch`，才会收到 `overlay.annotations.upsert` 和 `overlay.annotations.clear`。旧客户端可省略提示和登记。
+
+使用 HTTP 流时，`overlay.viewer` 的 `viewerId` 必须对应同一操作者、同一会话的特定 `stream-http` 响应。其他传输方式直接绑定当前连接。标注的 `ttlMs` 省略或为零时，五秒后自动过期。
+
 原生工具契约区分已连接的 Android 设备、已保存的 AVD 和 iOS 模拟器。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
 
 可选能力 `androidVideo` 支持通过在线设备 ID 和 AVD 名称发起 `video` 读取。第一版二进制格式采用 16 字节大端包头，依次为 32 位数据长度、一个标志字节（第 0 位表示独立帧，第 1–2 位表示逆时针旋转的直角个数）、三个零字节和 64 位微秒采集时间。每个数据包最多携带 8 MiB 的单个 H.264 Annex B 访问单元。空包仅用于保活。
@@ -19,6 +23,8 @@
 支持 Android 模拟器命名快照的 Host 通过 `androidSnapshots` 声明能力。`snapshots` 查询按保存时间从新到旧返回有效名称和可选的 Unix 毫秒时间戳。快照操作携带连接 ID、AVD 名称、快照名称和操作类型。名称以英文字母开头，只能包含英文字母、数字、点、下划线和连字符，最多 64 个字符。快速启动名称 `default_boot` 为保留名称。
 
 `NativeCliId` 定义 Skill 元数据中可声明的工具标识，`NativeCliReport` 包含检测结果与声明工具的 Skill 名称。Skill 无法注册命令、参数、路径或网址。
+
+扩展目录使用 `NativeToolId`。当报告包含 `batchInstall: true` 时，可提交 `id: "batch"` 的安装操作，`packages` 为非空且不重复的 `NativePackage` 标识列表。回执通过 `items` 跟踪各项状态，可有多项同时处于 `running` 状态。扩展诊断报告将 rg 和 jq 列为托管运行时。`source: "bundled"` 表示当前使用的是 Host 随包提供的可执行文件。排队安装运行时可指定 `ifNeeded`，跳过等待期间已就绪的系统副本。ACP 条目的 `installableChannels` 列出本机已满足依赖的渠道，`ifMissingAtVersion` 将安装限定为尚未安装且版本与确认时一致的条目。
 
 [AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)使用 `effectiveAccountBinding` 和 `planAccountPool` 预览及分配账号。两个函数仅读取调用方传入的数据，不写入状态。
 
@@ -117,6 +123,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 `Agent.nativeGoal` 保存当前原生会话最近一次确认的目标。可选的 `goals` 能力要求适配器实现 `AgentSession.updateGoal` 并发送 `goal.updated` 事件。仅有斜杠命令不足以声明该能力。对话记录中的 `note` 可携带可选的 `goalEvent` 字段，取值为 `started`、`paused` 或 `resumed`。旧版客户端仍可显示记录的文本。
 
 `goalState` 允许独立于 `goals` 观察目标。`SlashCommand` 可声明已验证的 `goalActions`，并在启动依赖只读模式排除的工具时标记 `goalRequiresTools`。
+
+`SnapshotDeferredPart` 将报告、运行记录、规格和通知归入 `activity`，账号配置归入 `accounts`，资料库条目归入 `library`。若有 `ExecutorInfo.deferredSetup`，空的方法列表表示尚未加载。展示登录方式前需按标识和版本匹配 `ExecutorSetup`。
 
 `Readiness.catalogExpiresAt` 记录已有目录何时需要在使用时重新验证。`executorCatalogNeedsRefresh` 区分原生探测与 `modelsOmitted` 精简数据的按需补全，并跳过等待登录、待安装和不支持目录的状态。
 

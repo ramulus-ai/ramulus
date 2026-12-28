@@ -54,6 +54,7 @@
     "chart.js": "catalog:",
     "d3": "catalog:",
     "dompurify": "catalog:",
+    "jsqr": "catalog:",
     "fflate": "catalog:",
     "katex": "catalog:",
     "mammoth": "catalog:",

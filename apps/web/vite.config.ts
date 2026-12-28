@@ -108,6 +108,7 @@ function shellServiceWorker(): Plugin {
           "/shell/MobileShell.tsx",
           "/shell/keyboard-motion.ts",
           "/host/RemoteStartSurface.tsx",
+          "/onboarding/WelcomeMascot.tsx",
           "/workbench-ui/src/connection.tsx",
         ];
         if (nightly) offlineRoots.push("/onboarding/NightlyFirstRun.tsx");

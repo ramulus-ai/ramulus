@@ -10,6 +10,7 @@ import type {
   Workspace,
 } from "@ramulus/core";
 import { useState } from "react";
+import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import type { ShellApi } from "../shell/api.ts";
@@ -120,7 +121,8 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
   const { upsertTrigger } = useCompanionTriggers(companionId);
 
   const workspaces = Object.values(api.host.getState().workspaces ?? {}) as Workspace[];
-  const mcpEntries = (api.host.getState().library ?? []).filter(
+  useEnsureDeferredSnapshot(true, "library");
+  const mcpEntries = useHostTree((state) => state.library).filter(
     (entry): entry is LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> } =>
       entry.resource.kind === "mcp",
   );

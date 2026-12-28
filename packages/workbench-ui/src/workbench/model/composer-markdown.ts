@@ -2,7 +2,7 @@
 // HTML-to-Markdown smart paste, intelligent long-paste classifier, safe prompt snippet serializer,
 // and lossless text+tokens ProseMirror document hydration for ComposerEditor.
 import type { Mention } from "@ramulus/core";
-import type { Node as PMNode } from "@tiptap/pm/model";
+import type { Node as PMNode, ResolvedPos } from "@tiptap/pm/model";
 import { Decoration } from "@tiptap/pm/view";
 import type { InlineTokenIconKind } from "../inline-token-icons.tsx";
 import { formatSnippetForPrompt, type LongPasteClassification, safeCodeFence } from "./composer-snippet.ts";
@@ -26,8 +26,6 @@ export interface ComposerDocAnalysis {
   decorations: Decoration[];
   /** Paragraph indices (0-based) that belong to a fenced code block (open, body, or close). */
   codeFenceBlocks: Set<number>;
-  /** Inline code `[from, to]` ranges in ProseMirror doc coordinates. */
-  inlineCodeRanges: CodeRange[];
   /** Compact signature of active syntax-touching spans for O(1) selection-move short-circuiting. */
   activeSyntaxKey: string;
 }
@@ -381,25 +379,32 @@ export function computeActiveSyntaxKey(doc: PMNode, selFrom: number, selTo: numb
   return key;
 }
 
-/**
- * Scans a ProseMirror document (reusing per-paragraph `WeakMap` parse caches for O(1) incremental
- * keystroke work) and builds live Markdown visual decorations while keeping the underlying text
- * 100% lossless and untouched.
- */
+// Inserting an opening fence or changing a fenced paragraph can affect every
+// following line. Crossing the size limit also changes the whole document.
+export function canDecorateParagraph(before: PMNode, after: ResolvedPos, fences: ReadonlySet<number>) {
+  return (
+    before.content.size <= MAX_DECORATED_DOC_CHARS &&
+    after.doc.content.size <= MAX_DECORATED_DOC_CHARS &&
+    !fences.has(after.index(0)) &&
+    !parseParagraphCached(after.parent).fenceOpen
+  );
+}
+
+/** Build decorations in document coordinates, optionally for a single independent paragraph. */
 export function analyzeComposerDoc(
   doc: PMNode,
   selFrom: number,
   selTo: number,
   composing: boolean,
   emitDecorations = true,
+  paragraph?: ResolvedPos,
 ): ComposerDocAnalysis {
   const decorations: Decoration[] = [];
   const codeFenceBlocks = new Set<number>();
-  const inlineCodeRanges: CodeRange[] = [];
   let activeSyntaxKey = "";
 
   if (doc.content.size > MAX_DECORATED_DOC_CHARS) {
-    return { decorations, codeFenceBlocks, inlineCodeRanges, activeSyntaxKey };
+    return { decorations, codeFenceBlocks, activeSyntaxKey };
   }
 
   const fence = {
@@ -420,7 +425,7 @@ export function analyzeComposerDoc(
     );
   };
 
-  doc.forEach((block, blockPos, blockIndex) => {
+  const scan = (block: PMNode, blockPos: number, blockIndex: number) => {
     if (block.type.name !== "paragraph") return;
     const textStart = blockPos + 1;
     const blockEnd = blockPos + block.nodeSize;
@@ -501,9 +506,6 @@ export function analyzeComposerDoc(
     }
 
     // 3. Inline Markdown spans (reusing per-paragraph cached relative ranges).
-    for (const r of parsed.inlineCodeRel) {
-      inlineCodeRanges.push({ from: textStart + r.from, to: textStart + r.to });
-    }
     if (!emitDecorations) return;
 
     for (const sp of parsed.inlineSpansRel) {
@@ -526,7 +528,9 @@ export function analyzeComposerDoc(
         );
       }
     }
-  });
+  };
+  if (paragraph) scan(paragraph.parent, paragraph.before(), paragraph.index(0));
+  else doc.forEach(scan);
 
   // If a fence is currently unclosed while typing, round the last body/open line nicely.
   if (emitDecorations && fence.char) {
@@ -536,7 +540,7 @@ export function analyzeComposerDoc(
     }
   }
 
-  return { decorations, codeFenceBlocks, inlineCodeRanges, activeSyntaxKey };
+  return { decorations, codeFenceBlocks, activeSyntaxKey };
 }
 
 /**
@@ -548,14 +552,17 @@ export function isTriggerSuppressedAtSelection(
   pos: number,
   kind: "@" | "/" | "#",
   textBefore: string,
-  precomputed?: Pick<ComposerDocAnalysis, "codeFenceBlocks" | "inlineCodeRanges"> | null,
+  precomputed?: ReadonlySet<number> | null,
 ): boolean {
-  const analysis = precomputed ?? analyzeComposerDoc(doc, pos, pos, false, false);
+  const fences = precomputed ?? analyzeComposerDoc(doc, pos, pos, false, false).codeFenceBlocks;
   const $pos = doc.resolve(pos);
-  const blockIndex = $pos.index(0);
-  if (analysis.codeFenceBlocks.has(blockIndex)) return true;
-  for (const r of analysis.inlineCodeRanges) {
-    if (pos > r.from && pos <= r.to) return true;
+  if (fences.has($pos.index(0))) return true;
+  // Inline code cannot cross a paragraph. Look it up at the caret instead
+  // of shifting absolute ranges in all later paragraphs after each edit.
+  if (doc.content.size <= MAX_DECORATED_DOC_CHARS && $pos.parent.isTextblock) {
+    for (const r of parseParagraphCached($pos.parent).inlineCodeRel) {
+      if ($pos.parentOffset > r.from && $pos.parentOffset <= r.to) return true;
+    }
   }
   if (kind === "#") {
     // Suppress `#diff` when writing multi-hash Markdown headings (`##`, `###`) or code comments after `##`.

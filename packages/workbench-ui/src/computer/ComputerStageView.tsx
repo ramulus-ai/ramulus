@@ -54,6 +54,7 @@ import { ComputerKeyboardSheet } from "./ComputerKeyboardSheet.tsx";
 import { ComputerTutorialOverlay } from "./ComputerTutorialOverlay.tsx";
 import { openComputerWizard } from "./ComputerWizard.tsx";
 import { type ComputerAudioPlayer, createComputerAudioPlayer } from "./computer-audio.ts";
+import { EndSessionButton } from "./EndSessionButton.tsx";
 import {
   activeStickyModifierList,
   consumeLatchedModifiers,
@@ -80,6 +81,7 @@ import { prepareVideoTrack } from "./prepare-video-track.ts";
 import { StopProgressTracker } from "./stop-progress.ts";
 import { useLiveAudio } from "./use-live-audio.ts";
 import { useLiveTask } from "./use-live-task.tsx";
+import { type GuideUpdate, useViewerAnnotations } from "./ViewerAnnotations.tsx";
 import { computerFramePoint, computerFrameRect } from "./viewport-geometry.ts";
 
 const EMPTY_SOURCES: readonly HostSourceSummary[] = [];
@@ -262,6 +264,8 @@ export function ComputerStageView({
   const [liveTelemetry, setLiveTelemetry] = useState<ComputerStreamTelemetry | null>(null);
   const [diagHudOpen, setDiagHudOpen] = useState(false);
   const [remotePlatform, setRemotePlatform] = useState<string | null>(null);
+  const [viewerGuideHost, setViewerGuideHost] = useState<typeof computer | null>(null);
+  const viewerAnnotations = viewerGuideHost === computer;
   const [hostTargets, setHostTargets] = useState<ComputerTarget[]>([]);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [coPilotOpen, setCoPilotOpen] = useState(false);
@@ -314,6 +318,7 @@ export function ComputerStageView({
     }
   }, [hidden, session?.controller.kind, session?.state, streamStatus]);
   const streamRef = useRef<ComputerStreamConnection | null>(null);
+  const receiveGuide = useRef<((update: GuideUpdate) => void) | null>(null);
   const liveAudioRef = useRef<ReturnType<typeof useLiveAudio> | null>(null);
   const seqRef = useRef(0);
   const hitReqRef = useRef(0);
@@ -373,9 +378,13 @@ export function ComputerStageView({
       frameSize.h > 0 &&
       Math.abs(frameSize.w * targetBounds.height - frameSize.h * targetBounds.width) <=
         Math.max(frameSize.w, frameSize.h, targetBounds.width, targetBounds.height) * 4);
-  const stopped = Boolean(emergencyReceipt || session?.state === "stopped");
-  const viewerAvailable =
-    canView && !isHidden && hostConnection === "live" && !!session && session.state !== "closed" && !stopped;
+  // A Host may publish the stopped session before finishing input and media
+  // teardown. Our own request still needs its matching confirmation.
+  const stopConfirmed = stopDelivery === "confirmed" || (stopDelivery === null && session?.state === "stopped");
+  const stopped = stopPending || stopUnconfirmed || stopConfirmed;
+  const sessionClosed = session?.state === "closed";
+  const viewing = !isHidden && !!session && !sessionClosed;
+  const viewerAvailable = canView && viewing && hostConnection === "live" && !stopped;
   const streamActive = viewerAvailable && !pageHidden;
   const livePicture = streamActive && streamStatus === "live" && pictureFitsTarget;
   const isLiveSession = session?.mode === "live";
@@ -431,7 +440,9 @@ export function ComputerStageView({
     refreshLiveWindow.current = canRefreshLiveWindow;
   }, [canRefreshLiveWindow]);
   const retainedPicture = frameSize.w > 0 && frameSize.h > 0;
+  const previewRecovery = streamStatus === "preview";
   const recovering =
+    previewRecovery ||
     hostConnection !== "live" ||
     streamStatus === "reconnecting" ||
     streamStatus === "error" ||
@@ -580,7 +591,17 @@ export function ComputerStageView({
     [clearPresentation, viewKey],
   );
 
-  const sessionClosed = session?.state === "closed";
+  // Exit once on a confirmed stop. Opening an already stopped session must
+  // still allow explicit recovery, including when the viewer was kept warm.
+  const viewedBeforeStop = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const wasViewing = viewedBeforeStop.current === viewKey;
+    viewedBeforeStop.current = viewing && !stopConfirmed ? viewKey : null;
+    if (!viewing || !wasViewing || !stopConfirmed) return;
+    if (surface === "destination") onBackToDeck?.();
+    else api.closeTab(computerKey(sessionId), paneId, { silent: true });
+  }, [api, onBackToDeck, paneId, sessionId, stopConfirmed, surface, viewKey, viewing]);
+
   useLayoutEffect(() => {
     const changed = activeViewRef.current !== viewKey;
     activeViewRef.current = viewKey;
@@ -704,6 +725,7 @@ export function ComputerStageView({
         .status(ac.signal)
         .then((st) => {
           if (!alive || ac.signal.aborted) return;
+          setViewerGuideHost(st?.capabilities?.viewerAnnotations ? computer : null);
           if (typeof st?.platform === "string" && st.platform) {
             setRemotePlatform(st.platform);
           }
@@ -851,13 +873,23 @@ export function ComputerStageView({
       // Slow native startup should not leave the operator staring at an
       // empty Live surface. An authorized preview remains non-interactive.
       firstPreviewMs: firstPreviewMs.current,
+      canProbePlayback: () => active && playbackReadyRef.current && streamRef.current?.transport === "local_ws",
+      onStalled: () => {
+        // The socket stays open. A new stream frame can replace the read-only preview.
+        pausePlayback();
+        setStreamStatus("reconnecting");
+      },
       refreshAfterInput: () => {
         if (!active || !refreshLiveWindow.current || !playbackReadyRef.current) return;
         void streamRef.current?.reconfigure({ roi: { nx: 0, ny: 0, nw: 1, nh: 1 } }).catch(() => {});
       },
       requestKeyframe: () => {
         const media = streamRef.current;
-        if (media?.transport === "webrtc" || (media?.transport && typeof VideoDecoder !== "undefined")) {
+        if (
+          media?.transport === "webrtc" ||
+          media?.transport === "local_ws" ||
+          (media?.transport && typeof VideoDecoder !== "undefined")
+        ) {
           void media.requestIdr("reconnect").catch(() => {});
         }
       },
@@ -897,13 +929,13 @@ export function ComputerStageView({
     });
     frameRecovery.current = recovery;
     recovery.wait();
-    const pausePlayback = () => {
+    function pausePlayback() {
       playbackReadyRef.current = false;
       liveInput.release();
       canvasRef.current?.setMediaTrack(null);
       recovery.wait();
       setLiveFps(0);
-    };
+    }
     setRelayLite(false);
     setDirectState("off");
     // A successful preview or a later generic disconnect must not erase
@@ -955,6 +987,7 @@ export function ComputerStageView({
           pausePlayback();
           setStreamStatus((status) => (status === "preview" || status === "connecting" ? status : "reconnecting"));
           setStreamError(null);
+          recovery.setIdlePaused(false);
           setTransport(next);
           if (next !== "relay_abr") setRelayLite(false);
         },
@@ -964,6 +997,7 @@ export function ComputerStageView({
         },
         onStats: (stats) => {
           if (!active) return;
+          recovery.setIdlePaused(stats.idlePaused);
           if (stats.transport) setTransport(stats.transport);
           canvasRef.current?.mergeTelemetry({
             bitrateBps: stats.bitrateBps,
@@ -994,10 +1028,14 @@ export function ComputerStageView({
           rememberCaptureFailure(reason);
           pausePlayback();
           setStreamStatus("reconnecting");
-          setStreamError(reason && reason !== "reconnecting" ? reason : null);
+          setStreamError(reason && reason !== "reconnecting" && reason !== "probe_timeout" ? reason : null);
         },
         onControl: (envMsg) => {
           if (!active) return;
+          if (envMsg.type === "overlay.annotations.upsert" || envMsg.type === "overlay.annotations.clear") {
+            receiveGuide.current?.(envMsg);
+            return;
+          }
           if (envMsg.type === "live.status.changed") {
             liveStatusReader.current?.invalidate();
             return;
@@ -1411,19 +1449,6 @@ export function ComputerStageView({
     viewKey,
   ]);
 
-  const handleCloseSession = useCallback(async () => {
-    if (busyControl) return;
-    setBusyControl(true);
-    try {
-      await computer.closeSession(sessionId);
-      endView();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
-      setBusyControl(false);
-    }
-  }, [api.overlays, busyControl, computer, endView, sessionId]);
-
   const handleSwitchTarget = async (target: ComputerTarget) => {
     if (!canControl || target.id === session?.targetId) return;
     const prevSession = session;
@@ -1686,6 +1711,14 @@ export function ComputerStageView({
   );
 
   const liveSettings = settings.live ?? DEFAULT_COMPUTER_SETTINGS.live;
+  const guideMarks = useViewerAnnotations(
+    streamRef,
+    receiveGuide,
+    viewerAnnotations && isLiveSession && livePicture && canControl && !annotating && !session.preempted
+      ? `${viewKey}:${streamEpoch}:${transport}`
+      : null,
+    geometryEpoch,
+  );
   const currentLiveSubMode: ComputerLiveSubMode = session?.liveSubMode ?? liveSettings.defaultSubMode ?? "act";
   const liveClient = computer as typeof computer & ComputerLiveLoopClientExt;
 
@@ -1696,7 +1729,10 @@ export function ComputerStageView({
     sessionId,
     !isHidden,
     sharing && canControl && !stopped && hostConnection === "live",
-    canControl && isLiveSession && session?.state !== "closed" && (sharing || stopped),
+    canControl &&
+      isLiveSession &&
+      !sessionClosed &&
+      (sharing || stopPending || stopUnconfirmed || (stopConfirmed && viewing)),
   );
   const followCapsule = Boolean(capsuleOwner && sharing && !stopped && hostConnection === "live");
   const watchLiveStatus = streamActive || followCapsule;
@@ -1931,6 +1967,7 @@ export function ComputerStageView({
         ) {
           const next = await computer.startLiveLoop(sessionId, {
             ...liveStartOptions(api, updated.workspaceId, liveSettings),
+            ...(viewerAnnotations && { viewerAnnotations: true }),
             provider: liveLoop.effectiveProvider,
             ...(liveLoop.model ? { model: liveLoop.model } : {}),
           });
@@ -1956,6 +1993,7 @@ export function ComputerStageView({
       stopTracker,
       stopped,
       t,
+      viewerAnnotations,
       viewKey,
     ],
   );
@@ -2044,6 +2082,7 @@ export function ComputerStageView({
       const next = await liveClient.startLiveLoop(sessionId, {
         maxFps: liveSettings.aiVisionMaxFps,
         maxEdge: liveSettings.aiVisionMaxEdge,
+        ...(viewerAnnotations && { viewerAnnotations: true }),
         ...liveStartOptions(api, session?.workspaceId, liveSettings),
       });
       if (activeViewRef.current !== viewKey || next.sessionId !== sessionId || stopTracker.current) return;
@@ -2069,6 +2108,7 @@ export function ComputerStageView({
     liveSettings,
     task.canStart,
     stopTracker,
+    viewerAnnotations,
     viewKey,
     api,
     session,
@@ -2124,7 +2164,6 @@ export function ComputerStageView({
     !sharing &&
     streamActive &&
     !recovering &&
-    streamStatus !== "preview" &&
     canControl &&
     (isLiveSession
       ? typeof liveClient.startLiveLoop === "function"
@@ -2589,7 +2628,52 @@ export function ComputerStageView({
     );
   }
 
-  const hasBanner = stopped || session?.handoff?.status === "waiting";
+  if (stopped) {
+    return (
+      <div className="comp-tab comp-stopped" data-surface={surface} data-session-state="stopped">
+        {immersive && (onBackToDeck || !isPhoneLandscape) ? (
+          <button type="button" className="btn sm ghost comp-stopped-exit" onClick={onBackToDeck ?? toggleImmersive}>
+            <Icon name={onBackToDeck ? "back" : "fullscreenExit"} cls="sm" />
+            {t(onBackToDeck ? "computer.dest.backToDeck" : "computer.hud.immersiveExit")}
+          </button>
+        ) : null}
+        <div className="comp-stopped-content" role="alert">
+          <span className="comp-stopped-mark">
+            {stopPending ? <span className="spin" /> : <Icon name="shield" cls="md" />}
+          </span>
+          <strong>
+            {t(stopPending || stopUnconfirmed ? "computer.mode.emergencyStop" : "computer.state.stopped")}
+          </strong>
+          <p>
+            {emergencyReceipt ||
+              t("computer.liveTask.stopped", {
+                host: hostSource?.name || t("computer.route.local"),
+                target: session?.target.label ?? sessionId,
+              })}
+          </p>
+          {!stopPending ? (
+            <div className="comp-stopped-actions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busyControl || !canRecover || (!stopUnconfirmed && !computer.resumeSession)}
+                aria-busy={busyControl || undefined}
+                onClick={() => void (stopUnconfirmed ? handleEmergencyStop() : handleResumeSession())}
+              >
+                {busyControl ? <span className="spin" /> : null}
+                {t(stopUnconfirmed ? "common.retry" : "sessions.resumeSession")}
+              </button>
+              {session && canRecover ? (
+                <EndSessionButton session={session} disabled={busyControl} className="btn danger" />
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  const hasBanner = session?.handoff?.status === "waiting";
   const handBackProps = {
     type: "button" as const,
     disabled: busyHandoff || !canControl,
@@ -2761,7 +2845,7 @@ export function ComputerStageView({
   const resumeControl = canControl && !activeHandoffId && !hasBanner && (session?.preempted || lease);
   const viewerStatus = session?.preempted
     ? liveStatusLabel
-    : recovering || streamStatus === "preview" || !livePicture
+    : recovering || !livePicture
       ? t(
           streamStatus === "preview"
             ? "computer.previewFrames"
@@ -2872,9 +2956,9 @@ export function ComputerStageView({
     api.overlays.menu(anchor, items, { align: "center" });
   };
 
-  const liveViewer = isLiveSession && !stopped && canView;
+  const liveViewer = isLiveSession && canView;
   const showTools = !liveViewer || toolsOpen || !!activeHandoffId;
-  const showTouchStop = canControl && !stopped && (!!lease || sessionState === "agent_acting" || liveViewer);
+  const showTouchStop = canControl && (!!lease || sessionState === "agent_acting" || liveViewer);
   const viewerActions = (
     <div className="comp-viewer-actions">
       <button
@@ -2917,7 +3001,6 @@ export function ComputerStageView({
             surface={surface}
             session={session}
             sessionState={sessionState}
-            stopUnresolved={stopPending || stopUnconfirmed}
             liveAction={liveViewer ? null : liveLaunch}
             statusTone={statusTone}
             hostSource={hostSource}
@@ -3086,31 +3169,25 @@ export function ComputerStageView({
               <button
                 type="button"
                 className={`comp-mob-pill-mode${sessionState === "human_control" ? " is-active" : ""}`}
-                disabled={busyControl || !canControl || (!lease && (sessionState === "stopped" || !livePicture))}
+                disabled={busyControl || !canControl || (!lease && !livePicture)}
                 aria-busy={busyControl || undefined}
                 aria-label={
-                  lease && !stopped
-                    ? t(sharedInput ? "computer.liveBar.resumeControl" : "computer.mode.observe")
-                    : undefined
+                  lease ? t(sharedInput ? "computer.liveBar.resumeControl" : "computer.mode.observe") : undefined
                 }
                 onClick={handleToggleControlQuick}
               >
                 <span className={`comp-status-dot is-${statusTone}`} aria-hidden="true" />
                 <span className="ell">
                   {t(
-                    sessionState === "stopped"
-                      ? stopPending || stopUnconfirmed
-                        ? "computer.inputPaused"
-                        : "computer.state.stopped"
-                      : lease
-                        ? interactive
-                          ? sharedInput
-                            ? "computer.liveBar.resumeControl"
-                            : "computer.mode.observe"
-                          : "computer.inputPaused"
-                        : sharedInput
-                          ? "computer.liveBar.onlyMe"
-                          : "computer.mode.takeOver",
+                    lease
+                      ? interactive
+                        ? sharedInput
+                          ? "computer.liveBar.resumeControl"
+                          : "computer.mode.observe"
+                        : "computer.inputPaused"
+                      : sharedInput
+                        ? "computer.liveBar.onlyMe"
+                        : "computer.mode.takeOver",
                   )}
                 </span>
                 {recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
@@ -3218,10 +3295,10 @@ export function ComputerStageView({
           </div>
         ) : null}
 
-        {/* Floating Non-Shifting Handoff / Emergency Stop Banners (Stacked directly below HUD — never overlaps) */}
+        {/* Keep the handoff request directly below the toolbar. */}
         {hasBanner ? (
           <div className="comp-stage-banners" data-hud-compact={hudCollapsed ? "true" : "false"}>
-            {!stopped && session?.handoff && session.handoff.status === "waiting" ? (
+            {session?.handoff?.status === "waiting" ? (
               <div className="comp-banner is-handoff" role="status">
                 <Icon name="hand" cls="sm" />
                 <div className="comp-banner-copy">
@@ -3237,42 +3314,6 @@ export function ComputerStageView({
                 >
                   {busyControl ? <span className="spin" /> : null}
                   {t("computer.card.takeOverResolve")}
-                </button>
-              </div>
-            ) : null}
-
-            {stopped ? (
-              <div className="comp-banner is-stopped" role="alert">
-                <Icon name="shield" cls="sm" />
-                <div className="comp-banner-copy">
-                  <strong>
-                    {t(stopPending || stopUnconfirmed ? "computer.mode.emergencyStop" : "computer.state.stopped")}
-                  </strong>
-                  <span>
-                    {emergencyReceipt ||
-                      t("computer.liveTask.stopped", {
-                        host: hostSource?.name || t("computer.route.local"),
-                        target: session?.target.label ?? sessionId,
-                      })}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  disabled={busyControl || !canRecover || stopPending || (!stopUnconfirmed && !computer.resumeSession)}
-                  aria-busy={busyControl || stopPending || undefined}
-                  onClick={() => void (stopUnconfirmed ? handleEmergencyStop() : handleResumeSession())}
-                >
-                  {busyControl || stopPending ? <span className="spin" /> : null}
-                  {t(stopUnconfirmed || stopPending ? "common.retry" : "sessions.resumeSession")}
-                </button>
-                <button
-                  type="button"
-                  className="btn sm danger"
-                  disabled={busyControl}
-                  onClick={() => void handleCloseSession()}
-                >
-                  {t("sessions.endSession")}
                 </button>
               </div>
             ) : null}
@@ -3345,7 +3386,7 @@ export function ComputerStageView({
               onStreamFrame={() => {
                 if (!streamActive || !frameRecovery.current) return;
                 playbackReadyRef.current = true;
-                if (frameRecovery.current.stop()) {
+                if (frameRecovery.current.painted()) {
                   setCaptureFailure(null);
                   setStreamStatus("live");
                   setStreamError(null);
@@ -3464,7 +3505,7 @@ export function ComputerStageView({
               </div>
             ) : null}
 
-            {!stopped && (sessionClosed || recovering || (captureFailure && streamStatus === "preview")) ? (
+            {sessionClosed || recovering ? (
               <div className="comp-reconnect-veil" data-retained={retainedPicture ? "true" : undefined}>
                 <div className="comp-reconnect-message" data-computer-swipe-lock="true">
                   <div className="comp-reconnect-copy" role="status">
@@ -3473,13 +3514,18 @@ export function ComputerStageView({
                         ? t("computer.state.closed")
                         : hostConnection !== "live"
                           ? t("computer.offline")
-                          : streamStatus === "error"
-                            ? t("computer.streamError")
-                            : t("computer.reconnecting")}
+                          : previewRecovery && !captureFailure
+                            ? t("computer.previewFrames")
+                            : streamStatus === "error"
+                              ? t("computer.streamError")
+                              : t("computer.reconnecting")}
                     </strong>
-                    {retainedPicture || lease ? (
+                    {(!previewRecovery && retainedPicture) || lease ? (
                       <span>
-                        {[retainedPicture && t("computer.dest.lastFrame"), lease && t("computer.inputPaused")]
+                        {[
+                          !previewRecovery && retainedPicture && t("computer.dest.lastFrame"),
+                          lease && t("computer.inputPaused"),
+                        ]
                           .filter(Boolean)
                           .join(" · ")}
                       </span>
@@ -3487,14 +3533,15 @@ export function ComputerStageView({
                     {captureFailure || streamError ? <span>{captureFailure || streamError}</span> : null}
                   </div>
                   <div className="comp-reconnect-actions">
-                    {useTouchHud && canControl && !stopped && sessionState !== "agent_acting" ? (
+                    {useTouchHud && canControl && !showTouchStop && !previewRecovery ? (
                       <button
                         type="button"
-                        className="ibtn danger"
+                        className="comp-mob-stop-pill"
                         aria-label={t("computer.mode.emergencyStop")}
                         onClick={() => void handleEmergencyStop()}
                       >
                         <Icon name="stop" cls="xs" />
+                        <span>{t("computer.mode.emergencyStop")}</span>
                       </button>
                     ) : null}
                     {!sessionClosed && (
@@ -3530,6 +3577,7 @@ export function ComputerStageView({
               scaleMode={localPrefs.scaleMode}
               sharedViewport
               approvalTarget={annotating ? null : (session?.pendingApproval?.targetRect ?? null)}
+              guideMarks={guideMarks}
               mobileSettings={settings.mobile}
               cursorSettings={settings.cursor}
               shortcutsToRemote={localPrefs.shortcutsToRemote}
@@ -3661,10 +3709,7 @@ export function ComputerStageView({
             ) : null}
 
             {/* Interactive Quiet Floating Telemetry Pill + On-Stage Live Diagnostics HUD */}
-            {!stopped &&
-            !recovering &&
-            !annotating &&
-            (diagnosticsInMenu || !(enableTouchInput && localPrefs.dockExpanded)) ? (
+            {!recovering && !annotating && (diagnosticsInMenu || !(enableTouchInput && localPrefs.dockExpanded)) ? (
               <>
                 {diagHudOpen && showDiagnostics ? (
                   <aside
@@ -3787,11 +3832,7 @@ export function ComputerStageView({
                     onClick={() => setDiagHudOpen((open) => !open)}
                   >
                     <span className={`comp-status-dot is-${statusTone}`} aria-hidden="true" />
-                    {streamStatus === "preview" ? (
-                      <span>{t(lease ? "computer.inputPaused" : "computer.previewFrames")}</span>
-                    ) : !useTouchHud ? (
-                      <span>{t(`computer.state.${sessionState}`)}</span>
-                    ) : null}
+                    {!useTouchHud ? <span>{t(`computer.state.${sessionState}`)}</span> : null}
                     {isRemoteHost && hostSource?.name ? <span className="comp-tel-meta">{hostSource.name}</span> : null}
                     {routeLabel ? (
                       <span className="comp-tel-meta">{[routeLabel, mediaLabel].filter(Boolean).join(" · ")}</span>
@@ -3976,6 +4017,11 @@ export function ComputerStageView({
 
             <ComputerControlCenter
               open={controlCenterOpen && !annotating}
+              endSession={
+                session && canRecover ? (
+                  <EndSessionButton session={session} className="btn" onOpen={() => setControlCenterOpen(false)} />
+                ) : null
+              }
               canControl={canControl}
               interactive={acceptsGestures}
               busyRecord={busyRecord}

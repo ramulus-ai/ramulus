@@ -22,7 +22,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { StrictMode, useMemo, useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
-import { HostProvider, useConversation, useConversationItem, useStreamingItem } from "../host.tsx";
+import {
+  HostProvider,
+  useConversation,
+  useConversationItem,
+  useHostTree,
+  useStreamingItem,
+  useVisibleHostTree,
+} from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { Markdown } from "../markdown.tsx";
 import { webPlatform } from "../platform.ts";
@@ -57,6 +64,59 @@ import {
   useThreadArrivals,
   useThreadScroll,
 } from "./use-thread-scroll.ts";
+
+it("detaches closed picker lists and hidden views and reads current data on the next render", async () => {
+  const client = createFixtureClient({ script: false });
+  const store = createHostStore(client);
+  let state = store.getState();
+  store.getState = () => state;
+  const listeners = new Set<() => void>();
+  store.subscribeTree = (listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const select = vi.fn((s: HostState) => s.workspaces.length);
+  function Picker({ open }: { open: boolean }) {
+    const count = useHostTree(open ? select : null);
+    const agents = useVisibleHostTree((s) => s.agents.length);
+    return (
+      <span>
+        {count ?? "closed"}/{agents}
+      </span>
+    );
+  }
+  const view = (open: boolean, hidden = false) => (
+    <HostProvider store={store}>
+      <TabVisibilityContext.Provider value={hidden}>
+        <Picker open={open && !hidden} />
+      </TabVisibilityContext.Provider>
+    </HostProvider>
+  );
+  const ui = render(view(false));
+  try {
+    expect(listeners.size).toBe(1);
+    expect(select).not.toHaveBeenCalled();
+    ui.rerender(view(true));
+    expect(listeners.size).toBe(2);
+    ui.rerender(view(true, true));
+    expect(listeners.size).toBe(0);
+    const snapshot = await client.snapshot();
+    state = { ...state, agents: snapshot.agents, workspaces: snapshot.workspaces };
+    ui.rerender(view(true));
+    expect(ui.container.textContent).toBe(`${snapshot.workspaces.length}/${snapshot.agents.length}`);
+    ui.rerender(view(false));
+    expect(listeners.size).toBe(1);
+    select.mockClear();
+    act(() => {
+      for (const notify of listeners) notify();
+    });
+    expect(select).not.toHaveBeenCalled();
+  } finally {
+    ui.unmount();
+    store.dispose?.();
+    client.dispose();
+  }
+});
 
 it("suspends layout and row subscriptions in a kept-alive tab and reads the current delta on reveal", () => {
   const client = createFixtureClient({ script: false });
@@ -179,6 +239,8 @@ it("keeps each parallel tool on its latest output without rendering on sibling d
   const renders = [0, 0];
   function Row({ item }: { item: typeof first }) {
     const live = useStreamingItem(item, true);
+    const selected = useConversationItem(item.agentId, item.id);
+    expect(selected === live).toBe(true);
     renders[item.order] = (renders[item.order] ?? 0) + 1;
     return <span data-testid={item.id}>{live.output}</span>;
   }
@@ -503,6 +565,46 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
       expect(metrics.getTop()).toBe(775);
       expect(row.getBoundingClientRect().top).toBe(55); // original 10 + 45px user scroll
     });
+  });
+
+  it("preserves an upward scroll made during a whole-turn fold even across a browser clamp", () => {
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "read-during-fold", ready: true });
+      return (
+        <div ref={ctrl.stageRef}>
+          <div ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef}>
+              <div className="work-exit" />
+            </div>
+          </div>
+        </div>
+      );
+    }
+    render(<Harness />);
+    const el = ctrl.scrollRef.current;
+    if (!el) throw new Error("Expected scroll element");
+    const metrics = mockScrollMetrics(el, { clientHeight: 400, scrollHeight: 1000, scrollTop: 600 });
+    const resize = () =>
+      act(() => {
+        for (const ro of MockResizeObserver.instances) ro.trigger();
+      });
+    resize();
+    fireEvent.wheel(el, { deltaY: -100 });
+    metrics.set({ scrollTop: 500 });
+    fireEvent.scroll(el);
+    metrics.set({ scrollHeight: 940 });
+    resize();
+    expect(metrics.getTop()).toBe(440);
+    el.querySelector(".work-exit")?.remove();
+    metrics.set({ scrollHeight: 780, scrollTop: 380 });
+    resize();
+    expect(metrics.getTop()).toBe(280);
+    expect(ctrl.pinned).toBe(false);
+    metrics.set({ scrollHeight: 740 });
+    resize();
+    expect(metrics.getTop()).toBe(280);
   });
 
   it("never fights an upward wheel scroll near the bottom and re-attaches only on downward scroll", () => {
@@ -1551,7 +1653,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(metrics.getTop()).toBe(1110);
   });
 
-  it("absorbs a missing preview until new content fills the gap", () => {
+  it.each([false, true])("holds only missing preview space (auto-fold %s)", (folding) => {
     vi.useFakeTimers();
     const { column, scroller, metrics, resize, view, rerender } = renderPreviewThread();
     act(() => vi.advanceTimersByTime(500));
@@ -1564,13 +1666,38 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     metrics.set({ scrollHeight: 1440 });
     expect(resize(1370)).toBe("70px");
     expect(metrics.getTop()).toBe(1000);
+    const group = document.createElement("div");
+    group.className = "proc-closing proc-auto-closing";
+    if (folding) column.append(group);
     expect(resize(1397)).toBe("43px");
-    expect(resize(1440)).toBe("");
+    if (folding) {
+      expect(resize(1310)).toBe("43px");
+      expect(resize(1220)).toBe("43px");
+      group.remove();
+    }
+    expect(resize(folding ? 1280 : 1440)).toBe("");
     act(() => vi.advanceTimersByTime(500));
     expect(metrics.getTop()).toBe(1000);
     rerender(view({ running: false }));
     expect(scroller.style.getPropertyValue("--thread-preview-floor")).toBe("");
     expect(scroller.style.getPropertyValue("--thread-preview-space")).toBe("");
+  });
+
+  it("keeps the latest status near the composer throughout a large auto-fold", () => {
+    vi.useFakeTimers();
+    const { column, scroller, metrics, resize } = renderPreviewThread();
+    const closing = document.createElement("div");
+    closing.className = "proc-closing proc-auto-closing";
+    column.replaceChildren(closing);
+    for (const height of [1400, 1290, 1200, 480, 451, 436, 412]) {
+      metrics.set({ scrollHeight: Math.max(440, height), scrollTop: Math.max(0, height - 440) });
+      expect(resize(height)).toBe("");
+      expect(scroller.style.getPropertyValue("--thread-preview-floor")).toBe("");
+    }
+    closing.remove();
+    act(() => vi.advanceTimersByTime(750));
+    expect(scroller.style.getPropertyValue("--thread-preview-space")).toBe("");
+    expect(scroller.style.getPropertyValue("--thread-preview-floor")).toBe("");
   });
 
   it("releases unused fold space while work continues and handles another preview in the same turn", () => {
@@ -3117,6 +3244,89 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     return buildEntries([turn], items).find((entry) => entry.k === "process")!;
   }
 
+  it("follows each active group independently of manual choices, history and Computer Live", () => {
+    vi.useFakeTimers();
+    const { scroller, entries, view, ui } = virtualHistory();
+    const history: Entry[] = entries;
+    const first = toolGroup(2, true);
+    const second = { ...first, id: "proc:next" };
+    history[24] = first;
+    const { rerender } = render(view(0), { container: scroller });
+    scroller.scrollTop = 1200;
+    fireEvent.scroll(scroller);
+    const states = () => Array.from(scroller.querySelectorAll(".work-head"), (el) => el.getAttribute("aria-expanded"));
+    const enable = (autoExpandToolGroups: boolean) =>
+      act(() => ui.setState((s) => ({ prefs: { ...s.prefs, autoExpandToolGroups } })));
+    expect(states()).toEqual(["false"]);
+    enable(true);
+    expect(states()).toEqual(["true"]);
+    enable(false);
+    expect(states()).toEqual(["false"]);
+    enable(true);
+    fireEvent.click(scroller.querySelector(".work-head")!);
+    history[24] = toolGroup(3, true);
+    rerender(view(0));
+    expect(states()).toEqual(["false"]);
+    history[24] = toolGroup(3, false);
+    history[26] = { ...second, computerLive: true };
+    rerender(view(0));
+    expect(states()).toEqual(["false", "false"]);
+    history[26] = second;
+    rerender(view(0));
+    expect(states()).toEqual(["false", "true"]);
+    history[26] = { ...second, active: false };
+    rerender(view(0));
+    expect(states()).toEqual(["false", "false"]);
+    // A late update reverses the in-flight fold. No automatic choice is persisted.
+    history[26] = second;
+    rerender(view(0));
+    act(() => vi.advanceTimersByTime(400));
+    expect(states()).toEqual(["false", "true"]);
+    expect(ui.getState().open["thread:batch:proc:next"]).toBeUndefined();
+  });
+
+  it("carries only an already followed group through the reply and honors a manual close", () => {
+    vi.useFakeTimers();
+    const { scroller, entries, view, ui } = virtualHistory();
+    const history: Entry[] = entries;
+    const active = toolGroup(2, true);
+    const waiting = { ...active, active: false, precedesReply: true };
+    history[24] = waiting;
+    const { rerender } = render(view(0), { container: scroller });
+    scroller.scrollTop = 1200;
+    fireEvent.scroll(scroller);
+    const expanded = () => scroller.querySelector(".work-head")?.getAttribute("aria-expanded");
+    const enable = (autoExpandToolGroups: boolean) =>
+      act(() => ui.setState((s) => ({ prefs: { ...s.prefs, autoExpandToolGroups } })));
+    enable(true);
+    expect(expanded()).toBe("false");
+    history[24] = active;
+    rerender(view(0));
+    history[24] = waiting;
+    rerender(view(0));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(expanded()).toBe("true");
+    history[24] = { ...active, active: false };
+    rerender(view(0));
+    expect(expanded()).toBe("false");
+    history[24] = active;
+    rerender(view(0));
+    history[24] = waiting;
+    rerender(view(0));
+    enable(false);
+    expect(expanded()).toBe("false");
+    enable(true);
+    expect(expanded()).toBe("false");
+    history[24] = active;
+    rerender(view(0));
+    const button = scroller.querySelector(".work-head");
+    if (!button) throw new Error("Missing process disclosure");
+    fireEvent.click(button);
+    history[24] = waiting;
+    rerender(view(0));
+    expect(expanded()).toBe("false");
+  });
+
   it("prioritizes the visible end of a long process without losing open tools or restarting on reversal", () => {
     vi.useFakeTimers();
     const observed = new Map<Element, () => void>();
@@ -3188,9 +3398,15 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     }
   });
 
-  it.each([true, false])("keeps the chosen group state on completion (reading inside %s)", (reading) => {
+  it.each([
+    [false, true],
+    [false, false],
+    [true, false],
+    [true, true],
+  ])("preserves a reader (auto %s, inside %s)", (autoExpandToolGroups, reading) => {
     vi.useFakeTimers();
-    const { scroller, entries, view } = virtualHistory();
+    const { scroller, entries, view, ui } = virtualHistory();
+    ui.setState((s) => ({ prefs: { ...s.prefs, autoExpandToolGroups } }));
     const history: Entry[] = entries;
     const group = toolGroup(2, true);
     history[24] = group;
@@ -3198,8 +3414,12 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     scroller.scrollTop = 1200;
     fireEvent.scroll(scroller);
     const button = scroller.querySelector(".work-head")!;
-    expect(button.getAttribute("aria-expanded")).toBe("false");
-    if (reading) fireEvent.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe(String(autoExpandToolGroups));
+    if (reading && !autoExpandToolGroups) {
+      fireEvent.click(button);
+      // Finish the manual opening before measuring the transition at completion.
+      act(() => vi.advanceTimersByTime(500));
+    }
     saveScrollMemory("batch", {
       pinned: false,
       scrollTop: 1200,
@@ -3209,7 +3429,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     rerender(view(0));
     expect(button.getAttribute("aria-expanded")).toBe(String(reading));
     const list = scroller.querySelector<HTMLElement>(".thread-vlist")!;
-    if (!reading) expect(list.style.minHeight).not.toBe("");
+    expect(list.style.minHeight === "").toBe(autoExpandToolGroups && !reading);
     act(() => vi.advanceTimersByTime(500));
     expect(list.style.minHeight).not.toBe("");
   });
@@ -3814,6 +4034,9 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
 
     const liveProcEst = estimateUnitHeight({ kind: "single", key: procEntry!.id, entry: procEntry! }, 390);
     expect(liveProcEst).toBe(44);
+    const unit = { kind: "single" as const, key: procEntry!.id, entry: procEntry! };
+    expect(estimateUnitHeight(unit, 390, true)).toBe(44 + 36 * runningTools.length);
+    expect(estimateUnitHeight({ ...unit, entry: { ...procEntry!, computerLive: true } }, 390, true)).toBe(44);
     expect(estimateUnitHeight({ kind: "single", key: "live:t1", entry: liveEntry! }, 390)).toBe(42);
 
     const actions: ThreadActions = {

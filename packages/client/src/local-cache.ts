@@ -289,12 +289,7 @@ function openIdb(name: string, onUpgrade: (db: IDBDatabase) => void, onReset: ()
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
   return new Promise((resolve) => {
     try {
-      const req = indexedDB.open(name, 1);
-      req.onupgradeneeded = () => {
-        onUpgrade(req.result);
-      };
-      req.onsuccess = () => {
-        const db = req.result;
+      const adopt = (db: IDBDatabase) => {
         db.onversionchange = () => {
           db.close();
           onReset();
@@ -302,6 +297,15 @@ function openIdb(name: string, onUpgrade: (db: IDBDatabase) => void, onReset: ()
         db.onclose = () => onReset();
         resolve(db);
       };
+      const ready = (globalThis as { __ramulusPreopenedCache?: Map<string, IDBDatabase> }).__ramulusPreopenedCache;
+      const db = ready?.get(name);
+      if (db?.name === name && db.version === 1) {
+        ready?.delete(name);
+        return adopt(db);
+      }
+      const req = indexedDB.open(name, 1);
+      req.onupgradeneeded = () => onUpgrade(req.result);
+      req.onsuccess = () => adopt(req.result);
       req.onerror = () => {
         onReset();
         resolve(null);
@@ -1466,6 +1470,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     },
 
     async getKnowledge<T>(scope: CacheScope, key: string): Promise<T | null> {
+      const generation = readGeneration;
       const scopeKey = cacheScopeKey(scope);
       const fullKey = `${scopeKey}|${key}`;
       const now = Date.now();
@@ -1483,6 +1488,8 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       try {
         const tx = db.transaction("docs", "readonly");
         const rec = (await idbReq(tx.objectStore("docs").get(fullKey))) as KnowledgeMemEntry | undefined;
+        if (generation !== readGeneration) return null;
+        if (knowledgeMem.has(fullKey)) return this.peekKnowledge?.<T>(scope, key) ?? null;
         if (!rec || rec.scope !== scopeKey || now - rec.cachedAt > MAX_KNOWLEDGE_AGE_MS) return null;
         const entry: KnowledgeMemEntry = { ...rec, lastAccess: now };
         knowledgeMem.delete(fullKey);
@@ -1503,7 +1510,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       knowledgeMem.set(fullKey, entry);
       trimKnowledgeMem();
       const db = await getKnowledgeDb();
-      if (!db) return;
+      if (!db || knowledgeMem.get(fullKey) !== entry) return;
       try {
         const tx = db.transaction("docs", "readwrite");
         const store = tx.objectStore("docs");

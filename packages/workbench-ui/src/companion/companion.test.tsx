@@ -1005,7 +1005,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     const capsule = await screen.findByRole("button", { name: /Ramulus/ });
     expect(capsule.getAttribute("aria-haspopup")).toBe("menu");
     expect(capsule.textContent).toContain("Ramulus");
-    expect(capsule.querySelector(".companion-avatar")?.getAttribute("style")).toContain("--pw: 32px");
+    expect(capsule.querySelector<HTMLElement>(".companion-avatar")?.style.getPropertyValue("--pw")).toBe("28px");
     fireEvent.click(capsule.querySelector(".companion-avatar")!);
     const find = await screen.findByRole("menuitem", { name: "搜索对话" });
     expect(screen.queryByRole("menuitem", { name: /查看进度/ })).toBeNull();
@@ -1065,7 +1065,8 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     const pill = ctx.container.querySelector(".companion-mobile-identity")!;
     expect(pill.textContent).toBe("思考中");
     expect(ctx.container.textContent).not.toMatch(/Private detail|A tool label/);
-    expect(ctx.container.querySelector(".companion-mobile-portrait .companion-avatar")).not.toBeNull();
+    const portrait = ctx.container.querySelector<HTMLElement>(".companion-mobile-portrait .companion-avatar");
+    expect(portrait?.style.getPropertyValue("--pw")).toBe("80px");
     const back = screen.getByRole("button", { name: "返回" });
     expect(back.querySelector('svg[data-ic="back"]')).toBeTruthy();
     expect(back.getAttribute("aria-haspopup")).toBeNull();
@@ -1970,7 +1971,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     expect(document.querySelector(".model-pop .mv-trigger-sub")?.textContent).not.toContain("原生");
   });
 
-  it("starts the empty tablet Companion composer in regular multiline mode", async () => {
+  it("keeps the tablet Companion toolbar in tall panes and folds it in short panes", async () => {
     function TabletComposer() {
       const companions = useHostTree((s) => s.companions);
       const voice = useCompanionVoice();
@@ -1996,7 +1997,13 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       );
     }
 
-    const ctx = mountWithShell(() => <TabletComposer />);
+    const ctx = mountWithShell(() => (
+      <div className="app" data-tier="medium-sheet">
+        <div className="pane-body">
+          <TabletComposer />
+        </div>
+      </div>
+    ));
     const composer = await waitFor(() => {
       const el = ctx.container.querySelector<HTMLElement>(".companion-composer");
       if (!el) throw new Error("Expected Companion composer");
@@ -2015,6 +2022,21 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     expect(await screen.findByRole("menu")).toBeTruthy();
     expect(document.querySelector('[data-attach-act="mention"]')).toBeNull();
     expect(document.querySelector('[data-attach-act="tools"]')).toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    const editor = composer.querySelector<HTMLElement>(".composer-editor")!;
+    const model = composer.querySelector(".companion-model-chip");
+    Object.defineProperty(composer, "clientWidth", { configurable: true, value: 650 });
+    Object.defineProperty(pane, "clientHeight", { configurable: true, value: 523 });
+    composer.closest<HTMLElement>(".app")!.dataset.tier = "medium-dock";
+    await waitFor(() => expect(composer.dataset.compact).toBe("auto"));
+    act(() => editor.focus());
+    expect(composer.dataset.expanded).toBe("true");
+    expect(composer.querySelector(".companion-model-chip")).toBe(model);
+    act(() => editor.blur());
+    await waitFor(() => expect(composer.dataset.expanded).toBeUndefined());
   });
 
   it("reuses Workbench ComposerEditor, ComposerTriggerPop, Exec/Model chips, and a single steer action while running", async () => {

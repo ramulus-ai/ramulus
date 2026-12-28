@@ -199,6 +199,19 @@ pub(crate) fn x11_overlay_live() -> bool {
     X11_OVERLAY_LIVE.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The X11 owner can exit during startup even when capture and input work.
+/// On Wayland only the layer-shell backend can draw annotations.
+#[cfg(target_os = "linux")]
+pub fn live_annotations_available() -> bool {
+    use crate::desktop::Desktop;
+
+    match crate::desktop::desktop() {
+        Desktop::X11 => x11_overlay_live(),
+        Desktop::XWayland(_) => false,
+        Desktop::Wayland(_) => CMD_TX.get().is_some() && wayland_overlay_backend() == WaylandOverlayBackend::LayerShell,
+    }
+}
+
 /// Wake the X11 owner thread so it services a capture hold now instead of on
 /// its next maintenance tick.
 pub(crate) fn wake_x11_overlay() {
@@ -449,6 +462,10 @@ pub fn upsert_annotations(
     items: Vec<ramulus_computer_overlay::LiveAnnotation>,
     replace: bool,
 ) -> usize {
+    #[cfg(target_os = "linux")]
+    if !live_annotations_available() {
+        return 0;
+    }
     let key = if session_id.trim().is_empty() {
         "default".to_owned()
     } else {
@@ -466,7 +483,9 @@ pub fn upsert_annotations(
                 ids: None,
             },
         });
-        let _ = crate::routes::routes().dispatch(&clear_msg);
+        if !crate::routes::routes().dispatch(&clear_msg) {
+            return 0;
+        }
     }
     let upsert_msg = OverlayMsg::Cmd(KeyedOverlayCommand {
         key: key.clone(),
@@ -477,8 +496,11 @@ pub fn upsert_annotations(
             items,
         },
     });
-    let _ = crate::routes::routes().dispatch(&upsert_msg);
-    accepted
+    if crate::routes::routes().dispatch(&upsert_msg) {
+        accepted
+    } else {
+        0
+    }
 }
 
 /// Clear live desktop overlay annotations for `session_id`.
@@ -4203,6 +4225,7 @@ mod tests {
             anyhow::ensure!(Instant::now() < deadline, "overlay loop never went live");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(live_annotations_available());
 
         send_command(OverlayCommand::SetEnabled(true));
         send_command(OverlayCommand::SetSessionLabel("ga-r5-window-772012bf".into()));

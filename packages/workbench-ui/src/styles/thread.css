@@ -2354,7 +2354,7 @@ button.compact-pill:active {
   animation: act-row-in var(--motion-sheet) var(--ease-soft) both;
 }
 /* A new summary replaces one row in place. Keep its full height from the first frame. */
-.turn-group[data-fresh="true"] > .work-head {
+.turn-group[data-fresh="true"]:where(:not([data-work-summary])) > .work-head {
   animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
 }
 @keyframes act-row-in {
@@ -2439,6 +2439,95 @@ button.compact-pill:active {
   transition:
     grid-template-rows var(--motion-sheet) var(--ease-theme),
     opacity var(--motion-overlay) var(--ease-standard);
+}
+.turn-group > .proc-auto-closing {
+  opacity: 0;
+  transition-timing-function: var(--ease-theme), var(--ease-theme);
+}
+/* The answer keeps its own layout. Outgoing rows paint above the new
+   history without expanding the scrollable area or handling input. */
+.turn-group > .work-exit {
+  opacity: 1;
+  pointer-events: none;
+}
+.work-exit-rows {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  user-select: none;
+}
+.work-exit[data-replaces-text] .work-exit-rows > :first-child {
+  animation: work-fade-out var(--motion-feedback) var(--ease-theme) both;
+}
+@keyframes work-fade-out {
+  to {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+/* If a paragraph led the run, wait for its first line to clear the title. */
+.turn-group:has(> .work-exit[data-replaces-text]) > .work-head {
+  animation: work-title-in var(--motion-sheet) var(--ease-standard) both;
+}
+@keyframes work-title-in {
+  0%,
+  35% {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  /* Reveal the earlier turns at their settled positions. Neither the
+     answer nor the composer participates in this transition. */
+  [data-work-fold] > :has(~ [data-work-reveal]) {
+    animation: work-history-in var(--motion-sheet) linear both;
+  }
+  [data-work-fold] > :has(+ * + [data-work-reveal]) {
+    animation-duration: var(--motion-overlay);
+  }
+  [data-work-fold] > :has(+ [data-work-reveal]) {
+    animation-duration: var(--motion-surface);
+  }
+  /* Clear the area behind the title and history from the bottom up.
+     Below the title, let the reply clip the remaining steps as it rises. */
+  [data-work-reveal] .work-exit-rows {
+    mask-image:
+      linear-gradient(#000 36%, transparent 64%),
+      linear-gradient(transparent var(--work-cover), #000 calc(var(--work-cover) + 1lh));
+    mask-size:
+      100% calc(3 * var(--work-cover)),
+      100% 100%;
+    mask-repeat: no-repeat;
+    animation: work-clear var(--motion-surface) linear both;
+  }
+  @keyframes work-clear {
+    to {
+      mask-position:
+        0 calc(-2.4 * var(--work-cover)),
+        0 0;
+    }
+  }
+  [data-work-reveal] > .work-head,
+  [data-work-reveal] > .turn-group > .work-head {
+    animation: work-title-in var(--motion-overlay) var(--ease-standard) both;
+  }
+  @keyframes work-history-in {
+    from {
+      translate: 0 var(--work-previous-y);
+      animation-timing-function: var(--ease-theme);
+    }
+    45% {
+      translate: 0 var(--work-previous-y);
+      opacity: 0;
+    }
+    50% {
+      translate: 0 -8px;
+      opacity: 0;
+      animation-timing-function: var(--ease-standard);
+    }
+  }
+  .turn-group[data-work-summary][data-fresh] > .work-head :is(.work-dur, .work-digest) {
+    animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
+  }
 }
 .turn-group > .act-collapse:not([data-settled]) {
   overflow: clip;
@@ -2583,6 +2672,16 @@ button.compact-pill:active {
   .m.prose[data-stream-start="true"] {
     animation: stream-start var(--motion-overlay) var(--ease-theme);
   }
+  /* Only the transition from one live row to an automatically open group moves the first row. */
+  .turn-group[data-promoting] > .work-head {
+    animation: group-arrive var(--motion-sheet) var(--ease-theme);
+  }
+  .turn-group[data-promoting] .proc-body {
+    animation: group-indent var(--motion-sheet) var(--ease-theme);
+  }
+  .turn-group:not([data-work-summary]):has(> .proc-auto-closing) > .work-head :is(.act-ico, .work-digest) {
+    animation: fold-settle var(--motion-sheet) var(--ease-standard);
+  }
 }
 /* Let the Markdown ink own opacity. The row just makes room for it. */
 @keyframes stream-start {
@@ -2607,6 +2706,29 @@ button.compact-pill:active {
   }
   to {
     grid-template-rows: minmax(0, 1fr);
+    overflow-y: clip;
+    opacity: 1;
+  }
+}
+@keyframes group-indent {
+  from {
+    margin-block: 0;
+    gap: 0;
+    transform: translateX(-22px);
+    border-color: transparent;
+  }
+}
+@keyframes group-arrive {
+  from {
+    min-height: 0;
+    padding-block: 0;
+    height: 0;
+    overflow-y: clip;
+    opacity: 0;
+  }
+  to {
+    min-height: 0;
+    height: 32px;
     overflow-y: clip;
     opacity: 1;
   }
@@ -7203,6 +7325,9 @@ section[data-activity] {
 }
 
 /* new-agent empty state */
+.new-agent-scroll {
+  container-type: size;
+}
 /* One centered column for the identity, workspace, composer and suggestions. */
 .newwrap {
   --new-measure: 600px;
@@ -7709,8 +7834,8 @@ section[data-activity] {
 .target-picker .mi.opt.tpk-row {
   position: relative;
   align-items: center;
-  gap: 10px;
-  padding: 5.5px 9px 5.5px 7px;
+  gap: 8px;
+  padding: 4px 9px 4px 7px;
   border-radius: var(--radius-nav);
   min-height: 44px;
   text-align: left;
@@ -8081,7 +8206,7 @@ section[data-activity] {
   .m.prose[data-fresh="true"],
   .m.tight[data-fresh="true"]:not(.turn-group),
   .think-wrap[data-fresh="true"],
-  .turn-group[data-fresh="true"] > .work-head,
+  .turn-group[data-fresh="true"]:where(:not([data-work-summary])) > .work-head,
   .turn-foot[data-fresh-foot="true"],
   .tool-wrap[data-fresh="true"],
   .tool-diff[data-fresh="true"],
@@ -9458,10 +9583,10 @@ button.fv-wt-pill:active {
 }
 .agent-picker .mi.opt.ap-row {
   align-items: center;
-  gap: 10px;
-  padding: 7px 9px 7px 8px;
+  gap: 8px;
+  padding: 5px 9px 5px 8px;
   border-radius: var(--radius-nav);
-  min-height: 48px;
+  min-height: 44px;
   text-align: left;
   transition:
     background var(--motion-feedback) var(--ease-standard),
@@ -9826,16 +9951,16 @@ button.fv-wt-pill:active {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  gap: 4px;
+  gap: 2px;
   padding: 1px 0;
   scrollbar-width: thin;
 }
 .perm-picker .mi.opt.pp-row {
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px 8px 8px;
+  gap: 8px;
+  padding: 6px 10px 6px 8px;
   border-radius: var(--radius-nav);
-  min-height: 52px;
+  min-height: 48px;
   text-align: left;
   transition:
     background var(--motion-feedback) var(--ease-standard),
@@ -10065,7 +10190,6 @@ button.fv-wt-pill:active {
   }
 }
 .pop.attach-pop {
-  width: min(260px, calc(var(--vp-w) - 24px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -10080,7 +10204,7 @@ button.fv-wt-pill:active {
   outline: none;
 }
 .att-view .mi.opt {
-  padding: 7px 10px;
+  padding-block: 5px;
   text-align: start;
 }
 .att-view .mi.opt .ot {
@@ -10553,7 +10677,7 @@ button.fv-wt-pill:active {
 }
 .model-view .mi.opt.mv-row {
   align-items: center;
-  padding: 7px 9px 7px 10px;
+  padding-block: 5px;
   border-radius: var(--radius-nav);
   text-align: left;
   transition: background var(--motion-feedback) var(--ease-standard);

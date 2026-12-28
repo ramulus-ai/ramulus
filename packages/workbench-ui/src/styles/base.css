@@ -4721,23 +4721,21 @@ fieldset {
     transform: none;
   }
 }
+.pop:where([role="menu"]) {
+  /* Leave room for shortcuts when users enlarge text. The popover's max-width still respects safe areas. */
+  --menu-width: 264px;
+  width: calc(var(--menu-width) * max(1, var(--text-scale)));
+}
 .pop.wide {
   width: min(348px, calc(var(--vp-w) - 24px));
 }
-/* The tab-strip creation menu is a compact command surface, not a second settings panel. */
+.pop.create-menu,
+.pop.attach-pop {
+  --menu-width: 248px;
+}
 .pop.create-menu {
-  width: min(260px, calc(var(--vp-w) - 24px));
-  padding: 6px;
-  border-radius: var(--radius-menu);
   transform-origin: calc(100% - 20px) -4px;
   animation: create-menu-in 180ms var(--ease-standard);
-}
-.create-menu .mi {
-  min-height: var(--row-menu, 35px);
-  padding: 5px 9px;
-  gap: 9px;
-  border-radius: var(--radius-nav);
-  font-size: var(--text-nav);
 }
 .create-menu .mi .i {
   width: 15px;
@@ -5001,7 +4999,12 @@ fieldset {
   /* Let the list scroll instead of squeezing labels and descriptions out of their hit areas. */
   flex-shrink: 0;
   align-items: center;
-  min-height: 36px;
+}
+/* Tighten floating lists across density presets without resizing inline actions. */
+:where(.pop, .pal-list, .create-menu) .mi {
+  min-height: calc(var(--row-menu) - 3px);
+  padding: var(--space-1) 9px;
+  gap: 9px;
 }
 .mi.opt:has(small) {
   min-height: 44px;

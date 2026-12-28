@@ -40,6 +40,7 @@ import {
   resolveRuntimeDownloadSpec,
 } from "./manager.ts";
 import { inspectNativeCli } from "./native-cli.ts";
+import { installPlans } from "./native-installer.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -104,6 +105,139 @@ async function redeemDevice(
 }
 
 describe("Managed Runtime Manager", () => {
+  it.each(["runtimes", "runtimes/bin"])(
+    "exposes preinstalled rg and jq through %s and drops stale shims on downgrade",
+    async (layout) => {
+      const root = makeTempDir("ramulus-preinstalled-");
+      const bin = join(root, "bundle", "runtimes", "bin");
+      const system = join(root, "system");
+      const runtimesDir = join(root, "user");
+      writeFakeBinary(bin, "rg", "ripgrep 14.1.1");
+      writeFakeBinary(bin, "jq", "jq-1.8.2");
+      writeFakeBinary(bin, "unrelated", "hidden");
+      writeFakeBinary(system, "jq", "jq-1.7");
+      const manager = new RuntimeManager({
+        env: { PATH: system },
+        runtimesDir,
+        bundledRuntimesDir: join(root, "bundle", layout),
+      });
+      const env = manager.resolveEnv();
+      const diagnostics = await manager.inspectAll();
+      expect(diagnostics.find((tool) => tool.id === "rg")).toMatchObject({
+        source: "bundled",
+        status: "ready",
+        version: "14.1.1",
+      });
+      expect(diagnostics.find((tool) => tool.id === "jq")).toMatchObject({
+        source: "bundled",
+        status: "ready",
+        version: "1.8.2",
+      });
+      const report = NativeCliReport.parse(await inspectNativeCli(env, [], process.platform, true));
+      expect(report.tools.map((tool) => tool.id)).not.toContain("rg");
+      expect(report.tools.map((tool) => tool.id)).not.toContain("jq");
+      expect(JSON.stringify(report)).not.toContain(root);
+      expect(resolveExecutablesOnPath("unrelated", env)).toEqual([]);
+      expect(installPlans(env).map((p) => p.id)).not.toContain("rg");
+      expect(installPlans(env).map((p) => p.id)).not.toContain("jq");
+      for (const [command, version] of Object.entries({ jq: "jq-1.8.2", rg: "ripgrep 14.1.1" })) {
+        const shim = join(manager.managedBinDir, process.platform === "win32" ? `${command}.cmd` : command);
+        expect(resolveExecutablesOnPath(command, env)[0]).toBe(shim);
+        if (process.platform !== "win32") {
+          expect(execFileSync(command, ["--version"], { env, encoding: "utf8" }).trim()).toBe(version);
+        }
+      }
+      const fallback = new RuntimeManager({ env: { PATH: system }, runtimesDir, bundledRuntimesDir: null });
+      expect(await fallback.inspect("jq")).toMatchObject({ source: "system", version: "1.7", status: "ready" });
+      expect((await fallback.inspect("rg")).status).toBe("missing");
+      expect(resolveExecutablesOnPath("jq", fallback.resolveEnv())).toEqual(
+        resolveExecutablesOnPath("jq", { PATH: system }),
+      );
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps a broken bundled jq shim out of PATH and offers an available installer",
+    async () => {
+      const root = makeTempDir("ramulus-jq-fallback-");
+      const system = join(root, "system");
+      const bin = join(root, "bundle");
+      const jq = writeFakeBinary(bin, "jq", "jq-1.8.2");
+      writeFileSync(jq, `#!/bin/sh\nexec '${jq}' "$@"\n`);
+      const manager = new RuntimeManager({
+        env: { PATH: system },
+        runtimesDir: join(root, "user"),
+        bundledRuntimesDir: bin,
+      });
+      const env = manager.resolveEnv();
+      expect(resolveExecutablesOnPath("jq", env)).toEqual([]);
+      expect(await manager.inspect("jq")).toMatchObject({ status: "error", source: "bundled", installable: true });
+    },
+  );
+
+  it("refreshes missing, empty and restored bundle targets without restarting the Host", async () => {
+    const root = makeTempDir("ramulus-bundle-refresh-");
+    const bin = join(root, "bundle");
+    const system = join(root, "system");
+    writeFakeBinary(system, "jq", "jq-1.7");
+    const jq = writeFakeBinary(bin, "jq", "jq-1.8.2");
+    const rg = writeFakeBinary(bin, "rg", "ripgrep 14.1.1");
+    const manager = new RuntimeManager({
+      env: { PATH: system },
+      runtimesDir: join(root, "user"),
+      bundledRuntimesDir: bin,
+    });
+    const inventory = async () =>
+      (await manager.inspectAll({ fresh: true })).filter((item) => item.id === "jq" || item.id === "rg");
+    const initial = await inventory();
+    expect(initial.map((tool) => tool.source)).toEqual(["bundled", "bundled"]);
+    rmSync(jq);
+    writeFileSync(rg, "");
+    expect(await inventory()).toMatchObject([
+      { id: "rg", status: "error", source: "bundled" },
+      { id: "jq", status: "ready", source: "system" },
+    ]);
+    expect(resolveExecutablesOnPath("rg", manager.resolveEnv())).toEqual([]);
+    expect(resolveExecutablesOnPath("jq", manager.resolveEnv())).toEqual(
+      resolveExecutablesOnPath("jq", { PATH: system }),
+    );
+    writeFakeBinary(bin, "jq", "jq-1.8.2");
+    writeFakeBinary(bin, "rg", "ripgrep 14.1.1");
+    expect(await inventory()).toEqual(initial);
+    expect(resolveExecutablesOnPath("jq", manager.resolveEnv())[0]).toContain(manager.managedBinDir);
+  });
+
+  it("uses only pinned jq targets and stops before running a mismatched binary", async () => {
+    for (const [os, arch, asset] of [
+      ["darwin", "arm64", "macos-arm64"],
+      ["darwin", "x64", "macos-amd64"],
+      ["linux", "arm64", "linux-arm64"],
+      ["linux", "x64", "linux-amd64"],
+      ["win32", "x64", "windows-amd64.exe"],
+    ] as const) {
+      const spec = resolveRuntimeDownloadSpec("jq", os, arch);
+      expect(spec?.archiveFormat).toBe("binary");
+      expect(spec?.url.endsWith(`/jq-${asset}`)).toBe(true);
+      expect(spec?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+    expect(resolveRuntimeDownloadSpec("jq", "linux", "ia32")).toBeNull();
+    const root = makeTempDir("rt-jq-digest-");
+    const fetch = vi.fn(async () => new Response("unverified data"));
+    const mgr = new RuntimeManager({
+      runtimesDir: root,
+      env: { PATH: "" },
+      bundledRuntimesDir: null,
+      fetch,
+      platform: "linux",
+      arch: "x64",
+    });
+    const result = await mgr.installRuntime({ runtimeId: "jq", mirror: "cn" });
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("SHA-256 mismatch");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(mgr.getManagedBinaryPath("jq")).toBeNull();
+  });
+
   it("enforces discovery precedence: override > bundled > managed > system > missing", async () => {
     const root = makeTempDir("ramulus-rt-prec-");
     const runtimesDir = join(root, "runtimes");
@@ -360,6 +494,152 @@ describe("Managed Runtime Manager", () => {
     expect(hits).toEqual([join(winDir, "rg.exe")]);
   });
 
+  it("rechecks queued installs without changing explicit system-to-managed installation", async () => {
+    const root = makeTempDir("rt-queued-");
+    const system = join(root, "system");
+    writeFakeBinary(system, "rg", "14.0.0");
+    const installer = vi.fn(async ({ stagingDir }: { stagingDir: string }) => ({
+      binaryPath: writeFakeBinary(stagingDir, "rg", "14.1.1"),
+    }));
+    const mgr = new RuntimeManager({
+      runtimesDir: join(root, "runtimes"),
+      bundledRuntimesDir: null,
+      env: { PATH: system, RAMULUS_UV_BIN: join(root, "invalid") },
+      installer,
+    });
+    expect(await mgr.installRuntime({ runtimeId: "rg", ifNeeded: true })).toMatchObject({
+      ok: true,
+      runtime: { source: "system", status: "ready" },
+    });
+    expect(await mgr.installRuntime({ runtimeId: "uv", force: true })).toMatchObject({
+      ok: false,
+      runtime: { source: "override", installable: false },
+    });
+    expect(installer).not.toHaveBeenCalled();
+    expect(await mgr.installRuntime({ runtimeId: "rg" })).toMatchObject({
+      ok: true,
+      runtime: { source: "managed", status: "ready" },
+    });
+    expect(installer).toHaveBeenCalledOnce();
+  });
+
+  it("never retries a cancelled mirror request or a failed archive check", async () => {
+    for (const cancel of [true, false]) {
+      const root = makeTempDir("rt-mirror-");
+      const controller = new AbortController();
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+        if (cancel) {
+          controller.abort();
+          throw new Error("cancelled");
+        }
+        return new Response("bad archive");
+      });
+      const mgr = new RuntimeManager({
+        runtimesDir: join(root, "runtime"),
+        bundledRuntimesDir: null,
+        env: { PATH: "", RAMULUS_RUNTIME_MIRROR_PREFIX: "https://mirror.example/" },
+        platform: "darwin",
+        arch: "arm64",
+        fetch,
+        extractArchive: async () => {
+          throw new Error("invalid archive");
+        },
+      });
+      const result = await mgr.installRuntime({ runtimeId: "rg", mirror: "cn" }, controller.signal);
+      expect(result.ok).toBe(false);
+      expect(fetch).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.runIf(process.platform !== "win32")("rolls back a staged runtime that fails only after activation", async () => {
+    const root = makeTempDir("rt-activate-");
+    const runtimesDir = join(root, "runtimes");
+    writeFakeBinary(join(runtimesDir, "rg"), "rg", "14.1.1");
+    const mgr = new RuntimeManager({
+      runtimesDir,
+      bundledRuntimesDir: null,
+      env: { PATH: "" },
+      installer: async ({ stagingDir }) => {
+        const binaryPath = join(stagingDir, "rg");
+        writeFileSync(binaryPath, '#!/bin/sh\ncase "$0" in *.staging-*) echo "15.0.0";; *) exit 1;; esac\n', {
+          mode: 0o755,
+        });
+        return { binaryPath };
+      },
+    });
+    const result = await mgr.installRuntime({ runtimeId: "rg", force: true });
+    expect(result).toMatchObject({ ok: false, runtime: { status: "ready", source: "managed", version: "14.1.1" } });
+    expect(result.message).toContain("did not activate");
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "falls back from a failed mirror transfer to the official archive and verifies the result",
+    async () => {
+      const root = makeTempDir("rt-mirror-");
+      const fetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockResolvedValueOnce(new Response(null, { status: 502 }))
+        .mockResolvedValueOnce(new Response("fixture"));
+      const manager = new RuntimeManager({
+        runtimesDir: join(root, "runtime"),
+        bundledRuntimesDir: null,
+        env: { PATH: "", RAMULUS_RUNTIME_MIRROR_PREFIX: "https://mirror.example/" },
+        platform: "darwin",
+        arch: "arm64",
+        fetch,
+        extractArchive: async ({ extractDir }) => {
+          writeFakeBinary(extractDir, "rg", "14.1.1");
+        },
+      });
+      const result = await manager.installRuntime({ runtimeId: "rg", mirror: "cn" });
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+        expect.stringMatching(/^https:\/\/mirror\.example\//),
+        expect.stringMatching(/^https:\/\/github\.com\//),
+      ]);
+      expect(result).toMatchObject({ ok: true, runtime: { status: "ready", source: "managed" } });
+    },
+  );
+
+  it("installs rg and jq concurrently, coalesces duplicate requests and protects overrides", async () => {
+    const root = makeTempDir("rt-parallel-");
+    const started: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const mgr = new RuntimeManager({
+      runtimesDir: join(root, "runtime"),
+      bundledRuntimesDir: null,
+      env: { PATH: "", HOME: root },
+      installer: async ({ runtimeId, stagingDir }) => {
+        started.push(runtimeId);
+        await gate;
+        return { binaryPath: writeFakeBinary(stagingDir, runtimeId, runtimeId === "jq" ? "jq-1.8.2" : "14.1.1") };
+      },
+    });
+    const rg = mgr.installRuntime({ runtimeId: "rg" });
+    const jq = mgr.installRuntime({ runtimeId: "jq" });
+    expect(mgr.installRuntime({ runtimeId: "jq" })).toBe(jq);
+    try {
+      await vi.waitFor(() => expect([...started].sort()).toEqual(["jq", "rg"]));
+    } finally {
+      release();
+    }
+    expect((await rg).ok).toBe(true);
+    expect(await jq).toMatchObject({
+      ok: true,
+      runtime: { id: "jq", status: "ready", source: "managed", version: "1.8.2" },
+    });
+    expect((await mgr.installRuntime({ runtimeId: "jq", ifNeeded: true })).ok).toBe(true);
+    expect(started).toHaveLength(2);
+    const override = new RuntimeManager({
+      runtimesDir: join(root, "other"),
+      bundledRuntimesDir: null,
+      env: { PATH: "", RAMULUS_RG_BIN: join(root, "bad-path") },
+    });
+    expect(await override.inspect("rg")).toMatchObject({ source: "override", installable: false });
+  });
+
   it("performs atomic installRuntime swap, refreshes shims, and preserves prior install on verification failure", async () => {
     const root = makeTempDir("ramulus-rt-install-");
     const runtimesDir = join(root, "runtimes");
@@ -447,7 +727,7 @@ describe("Managed Runtime Manager", () => {
     expect(parsed.electronAsNode).toBe(true);
     expect(parsed.vaultSecurityLevel).toBe("os_dpapi");
     expect(parsed.diskFreeBytes === null || parsed.diskFreeBytes >= 0).toBe(true);
-    expect(parsed.runtimes).toHaveLength(5);
+    expect(parsed.runtimes).toHaveLength(6);
     expect(parsed.checks.some((c) => c.category === "runtime" && c.runtimeId === "bun" && c.status === "ok")).toBe(
       true,
     );
@@ -731,6 +1011,14 @@ describe("System Doctor & Runtime Install HTTP routes", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toContain("no-store");
     const report = NativeCliReport.parse(await response.json());
+    expect(report.batchInstall).toBeUndefined();
+    expect(report.tools.map((tool) => tool.id)).not.toContain("jq");
+    const v2 = await fetch(`${url}?catalog=2`, { headers: operatorHeaders });
+    const extended = NativeCliReport.parse(await v2.json());
+    expect(extended.batchInstall).toBe(true);
+    expect(report.tools).toHaveLength(7);
+    expect(extended.tools.map((tool) => tool.id)).toEqual([...report.tools.map((tool) => tool.id), "delta"]);
+    expect((await fetch(`${url}?catalog=2`)).status).toBe(403);
     for (const route of Object.values(NativeRoutes)) {
       const options = route === NativeRoutes.inventory ? {} : { method: "POST", body: "{}" };
       expect((await fetch(origin + route, options)).status).toBe(403);
@@ -750,6 +1038,11 @@ describe("System Doctor & Runtime Install HTTP routes", () => {
     expect(docRes.status).toBe(200);
     const doctor = SystemDoctorReport.parse(await docRes.json());
     expect(doctor.runtimes).toHaveLength(5);
+    expect(doctor.checks.some((check) => check.runtimeId === "jq")).toBe(false);
+    const v2 = await fetch(`${origin}${SystemDoctorRoutes.doctor}?catalog=2&fresh=1`, { headers: operatorHeaders });
+    const extended = SystemDoctorReport.parse(await v2.json());
+    expect(extended.runtimes.find((row) => row.id === "jq")).toMatchObject({ status: "missing", installable: true });
+    expect(extended.checks.find((row) => row.runtimeId === "jq")?.action).toBe("install_runtime");
     expect(doctor.runtimes.find((r) => r.id === "rg")?.status).toBe("missing");
 
     // 2. Operator validates invalid payload -> 400
