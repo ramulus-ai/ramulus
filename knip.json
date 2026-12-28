@@ -7,7 +7,7 @@
   },
   "workspaces": {
     ".": {
-      "entry": ["scripts/*.ts"],
+      "entry": ["scripts/*.ts", "scripts/npm/host/linux-browser.mjs"],
       "ignoreBinaries": ["ffmpeg"],
       "project": ["scripts/*.ts"]
     },
