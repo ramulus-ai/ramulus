@@ -1,9 +1,10 @@
-import type { Item, ItemOf, Turn } from "@ramulus/core";
+import type { Agent, Assignment, Item, ItemOf, Turn } from "@ramulus/core";
 import { describe, expect, it } from "vitest";
 import {
   activePlanOf,
   activityOf,
   buildEntries,
+  collapseCompletedWork,
   diffCounts,
   isHiddenSystemNote,
   parseCompactionNote,
@@ -75,6 +76,153 @@ const question = (t: string): ItemOf<"question"> => ({
   questions: [{ id: "q", header: null, prompt: "Which?", options: [], multiSelect: false, allowOther: true }],
   status: "pending",
   answers: null,
+});
+
+describe("final work summaries", () => {
+  const done = turn("a", 1, "completed");
+  const prompt = user("a");
+  const progress = prose("a");
+  const call = tool("a");
+  const reply = prose("a");
+  const trace = [prompt, think("a"), tool("a"), progress, call, reply];
+
+  it.each(["user", "follow_up", "schedule", "orchestration", "auto_resume"] as const)(
+    "folds a completed %s turn once and preserves split final messages",
+    (origin) => {
+      const turns = [{ ...done, origin }];
+      const items = [...trace, prose("a")];
+      const raw = buildEntries(turns, items);
+      const folded = collapseCompletedWork(raw);
+      expect(raw.map((e) => e.k)).toEqual(["user", "process", "prose", "tool", "prose", "prose"]);
+      expect(folded.map((e) => e.k)).toEqual(["user", "process", "prose", "prose"]);
+      expect(folded[1]).toMatchObject({ id: "work:a", seconds: 8, stats: { stepCount: 2 }, reasoningCount: 1 });
+      const group = folded[1];
+      expect(group?.k === "process" && group.steps.map((s) => s.id)).toEqual(items.slice(1, -2).map((i) => i.id));
+      expect(folded[2]).toBe(raw[4]);
+      expect(folded[3]).toMatchObject({ foot: { status: "completed" } });
+      expect(collapseCompletedWork(buildEntries(turns, items))[1]).toBe(group);
+    },
+  );
+
+  it.each(["running", "interrupted", "failed", "unknown"] as const)("keeps %s work visible", (status) => {
+    const entries = buildEntries([turn("a", 1, status)], trace);
+    expect(collapseCompletedWork(entries)).toEqual(entries);
+  });
+
+  it("waits for late tool, child, question and approval updates even after the turn completes", () => {
+    const child: ItemOf<"subagent"> = {
+      ...base("a"),
+      kind: "subagent",
+      subagentId: "child",
+      title: "Review",
+      background: true,
+      parentToolCallId: null,
+      status: "running",
+      summary: null,
+    };
+    const turns = [done];
+    for (const pending of [child, question("a"), approval("a", "pending"), tool("a", "running"), prose("a", true)]) {
+      const entries = buildEntries(turns, [prompt, pending, progress, call, reply]);
+      expect(collapseCompletedWork(entries)).toEqual(entries);
+    }
+    const settled = buildEntries(turns, [prompt, { ...child, status: "completed" }, progress, call, reply]);
+    expect(collapseCompletedWork(settled).map((e) => e.k)).toEqual(["user", "subagent", "process", "prose"]);
+  });
+
+  it("keeps incomplete answers visible and reverses a fold when a late execution step arrives", () => {
+    const turns = [done];
+    for (const items of [
+      trace.slice(0, -1),
+      [...trace, prose("a", true)],
+      [...trace, tool("a")],
+      [prompt, think("a"), reply],
+    ]) {
+      const raw = buildEntries(turns, items);
+      expect(collapseCompletedWork(raw)).toEqual(raw);
+    }
+    const more = [...trace, tool("a"), prose("a")];
+    expect(collapseCompletedWork(buildEntries(turns, more))[1]).toMatchObject({
+      id: "work:a",
+      stats: { stepCount: 3 },
+    });
+  });
+
+  it("rechecks native children and delayed parent wakes without rebuilding the conversation", () => {
+    const child: ItemOf<"subagent"> = {
+      ...base("a"),
+      kind: "subagent",
+      subagentId: "native",
+      title: "Audit",
+      background: true,
+      childAgentId: "child",
+      parentToolCallId: null,
+      status: "running",
+      summary: null,
+    };
+    const delegation: ItemOf<"delegation"> = {
+      ...base("a"),
+      kind: "delegation",
+      assignmentId: "task",
+      coordinationId: "batch",
+      targetAgentId: null,
+      targetWorkspaceId: "w",
+      targetHostId: "remote",
+      scope: "cross-host",
+      title: "Check",
+      profile: null,
+      executor: "claude",
+      status: "queued",
+    };
+    const raw = buildEntries([done], [prompt, child, delegation, progress, call, reply]);
+    const agents = [{ id: "child", state: "idle" } as Agent];
+    const task = { id: "task", status: "completed" } as Assignment;
+    const follow: ItemOf<"follow_up"> = {
+      ...base("a"),
+      kind: "follow_up",
+      text: "Review",
+      mentions: [],
+      position: 1,
+      revision: 1,
+      status: "pending",
+      afterTurnId: "a",
+      admittedTurnId: null,
+      delegationUpdates: [{ assignmentId: "task", status: "completed", reportId: null }],
+    };
+    expect(collapseCompletedWork(raw, { agents })).toEqual(raw);
+    expect(collapseCompletedWork(raw, { assignments: [task] })).toEqual(raw);
+    expect(collapseCompletedWork(raw, { agents, assignments: [{ ...task, parentWake: "pending" }] })).toEqual(raw);
+    expect(collapseCompletedWork(raw, { agents, assignments: [task], followUps: [follow] })).toEqual(raw);
+    const finished = collapseCompletedWork(raw, { agents, assignments: [task] });
+    expect(finished.map((e) => e.k)).toEqual(["user", "subagent", "delegation", "process", "prose"]);
+    expect(collapseCompletedWork(raw, { agents: [{ ...agents[0]!, state: "waiting" }], assignments: [task] })).toEqual(
+      raw,
+    );
+  });
+
+  it("tracks a native job in its own turn through reconnect and a new turn", () => {
+    const next = turn("b", 2, "completed");
+    const entries = buildEntries([done, next], [...trace, user("b"), tool("b"), prose("b")]);
+    const busy = new Map([[call.id, 1]]);
+    expect(collapseCompletedWork(entries, { busyItems: busy }).map((e) => e.id)).toContain("work:b");
+    expect(collapseCompletedWork(entries, { busyItems: busy }).map((e) => e.id)).not.toContain("work:a");
+    expect(collapseCompletedWork(entries, { busyTurnId: "b" }).map((e) => e.id)).not.toContain("work:b");
+    expect(collapseCompletedWork(entries).map((e) => e.id)).toEqual(expect.arrayContaining(["work:a", "work:b"]));
+  });
+
+  it("never moves a steer, checkpoint or earlier answer into the summary", () => {
+    const first = prose("a");
+    const steer = user("a");
+    const notice: Item = { ...base("a"), kind: "note", text: "Context compacted" };
+    const raw = buildEntries([done], [prompt, first, steer, notice, progress, call, reply]);
+    expect(collapseCompletedWork(raw).map((e) => e.id)).toEqual([
+      prompt.id,
+      first.id,
+      steer.id,
+      notice.id,
+      "work:a",
+      reply.id,
+    ]);
+  });
 });
 
 describe("item → entry mapping", () => {
@@ -262,14 +410,17 @@ describe("item → entry mapping", () => {
     expect(live?.k === "live" && live.activity.kind).toBe("replying");
     expect(live?.k === "live" && Boolean(live.detailVisibleAbove)).toBe(false);
 
-    // When a running tool is already visible in the active process above, live marks detailVisibleAbove = true.
+    // A grouped tool is visible only if the reader opens its group.
     const activeToolEntries = buildEntries(
       [turn("t2", 2, "running")],
       [user("t2"), think("t2"), tool("t2", "running", "execute")],
     );
     expect(activeToolEntries.map((x) => x.k)).toEqual(["user", "process", "live"]);
     const activeLive = activeToolEntries[2];
-    expect(activeLive?.k === "live" && activeLive.detailVisibleAbove).toBe(true);
+    expect(activeLive?.k === "live" && activeLive.detailProcessId).toBe(activeToolEntries[1]?.id);
+    expect(activeLive?.k === "live" && activeLive.detailVisibleAbove).toBeUndefined();
+    const standalone = buildEntries([turn("t3", 3, "running")], [tool("t3", "running")]).at(-1);
+    expect(standalone?.k === "live" && standalone.detailVisibleAbove).toBe(true);
   });
 
   it("returns to working after a reply stops streaming and gives active work and prompts priority", () => {

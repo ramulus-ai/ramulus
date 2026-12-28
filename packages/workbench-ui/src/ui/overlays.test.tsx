@@ -1,5 +1,6 @@
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
 import { FormTierContext } from "../shell/context.ts";
@@ -7,7 +8,7 @@ import { OverlayLayer, OverlayProvider, type Overlays, place, useOverlays } from
 
 const i18n = createI18n("zh-CN");
 
-function mountOverlays() {
+function mountOverlays(tier: "mobile" | null = null) {
   let api!: Overlays;
   function Probe() {
     api = useOverlays();
@@ -15,10 +16,12 @@ function mountOverlays() {
   }
   const view = render(
     <I18nProvider i18n={i18n}>
-      <OverlayProvider>
-        <Probe />
-        <OverlayLayer />
-      </OverlayProvider>
+      <FormTierContext.Provider value={tier}>
+        <OverlayProvider>
+          <Probe />
+          <OverlayLayer />
+        </OverlayProvider>
+      </FormTierContext.Provider>
     </I18nProvider>,
   );
   return { api, ...view };
@@ -34,6 +37,35 @@ afterEach(() => {
 });
 
 describe("Dialog focus recovery", () => {
+  it("keeps the original opener when Strict Mode repeats the dialog focus effect", () => {
+    let overlays!: Overlays;
+    function Trigger() {
+      overlays = useOverlays();
+      return <button type="button">Re-authenticate</button>;
+    }
+    render(
+      <StrictMode>
+        <I18nProvider i18n={i18n}>
+          <OverlayProvider>
+            <div className="app">
+              <Trigger />
+            </div>
+            <OverlayLayer />
+          </OverlayProvider>
+        </I18nProvider>
+      </StrictMode>,
+    );
+    const trigger = screen.getByText("Re-authenticate");
+    trigger.focus();
+    act(() => {
+      overlays.dialog(() => <input aria-label="Account" />, { title: "Sign in" });
+    });
+    expect(document.activeElement).toBe(screen.getByLabelText("Account"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(40));
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it.each([false, true])(
     "restores the original trigger after inert clears without overriding a new focus target (%s)",
     (redirect) => {
@@ -382,6 +414,127 @@ describe("OverlayProvider toast lifecycle and stacking", () => {
 });
 
 describe("Popover scrolling and placement", () => {
+  it("clears a context menu when its tab hides without collapsing the disclosure", async () => {
+    const { api } = mountOverlays();
+    const panel = document.createElement("div");
+    panel.dataset.tabPanel = "chat";
+    const anchor = document.createElement("button");
+    anchor.setAttribute("aria-expanded", "true");
+    panel.append(anchor);
+    document.body.append(panel);
+    try {
+      act(() => {
+        api.menu(anchor, [{ label: "Archive" }], { point: { x: 30, y: 40 } });
+      });
+      expect(screen.getByRole("menuitem")).toBeTruthy();
+      expect(anchor.dataset.contextMenuOpen).toBe("true");
+      await act(async () => {
+        panel.dataset.inactive = "true";
+      });
+      expect(screen.queryByRole("menuitem")).toBeNull();
+      expect(anchor.dataset.contextMenuOpen).toBeUndefined();
+      expect(anchor.getAttribute("aria-expanded")).toBe("true");
+    } finally {
+      panel.remove();
+    }
+  });
+
+  it.each([
+    { tier: null, change: "hide" },
+    { tier: "mobile", change: "hide" },
+    { tier: null, change: "replace" },
+  ] as const)("dismisses a menu when its tab changes without a pointer ($tier, $change)", async ({ tier, change }) => {
+    const { api } = mountOverlays(tier);
+    const panel = document.createElement("div");
+    panel.dataset.tabPanel = "chat";
+    const anchor = document.createElement("button");
+    const next = document.createElement("button");
+    panel.append(anchor);
+    document.body.append(panel, next);
+    const onClose = vi.fn();
+    anchor.focus();
+    act(() => {
+      api.menu(anchor, [{ label: "Choose account" }], { onClose });
+    });
+    expect(screen.getByRole("menuitem")).toBeTruthy();
+    await act(async () => {
+      next.focus();
+      if (change === "hide") panel.dataset.inactive = "true";
+      else panel.dataset.tabPanel = "draft";
+    });
+    expect(screen.queryByRole("menuitem")).toBeNull();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(next);
+    panel.remove();
+    next.remove();
+  });
+
+  it.each([true, false])("opens a mobile choice sheet on one item without starting input (search %s)", (search) => {
+    const { api } = mountOverlays("mobile");
+    const anchor = document.createElement("button");
+    document.body.appendChild(anchor);
+    anchor.focus();
+    const change = vi.fn();
+    act(() => {
+      api.menu(anchor, [
+        ...(search ? [{ search: { label: "Find accounts", empty: "No accounts found" } }] : []),
+        { label: "Current", sub: "39%", checked: true, sheetAutoFocus: true },
+        { label: "Other", sub: "64%", checked: false, run: change },
+      ]);
+    });
+    const current = screen.getByRole("menuitemradio", { checked: true });
+    expect(document.activeElement).toBe(current);
+    expect(current.closest(".pop.is-sheet")?.hasAttribute("tabindex")).toBe(false);
+    fireEvent.keyDown(current, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitemradio", { checked: false }));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(anchor);
+    expect(change).not.toHaveBeenCalled();
+    anchor.remove();
+  });
+
+  it("keeps the desktop filter first when a sheet has a preferred item", () => {
+    const { api } = mountOverlays();
+    const anchor = document.createElement("button");
+    document.body.appendChild(anchor);
+    act(() => {
+      api.menu(anchor, [
+        { search: { label: "Find accounts", empty: "No accounts found" } },
+        { label: "Current", checked: true, sheetAutoFocus: true },
+      ]);
+    });
+    expect(document.activeElement).toBe(screen.getByRole("searchbox"));
+    anchor.remove();
+  });
+
+  it("filters long menus by secondary text and preserves the selection on Escape", () => {
+    const { api } = mountOverlays();
+    const anchor = document.createElement("button");
+    document.body.appendChild(anchor);
+    const change = vi.fn();
+    act(() => {
+      api.menu(anchor, [
+        { search: { label: "Find accounts", empty: "No accounts found" } },
+        { label: "Current", checked: true },
+        { sep: true },
+        { label: "Other", sub: "Engineering", checked: false, run: change },
+      ]);
+    });
+    const field = screen.getByRole("searchbox", { name: "Find accounts" });
+    fireEvent.change(field, { target: { value: "missing" } });
+    expect(screen.getByRole("status").textContent).toBe("No accounts found");
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.getByRole("menuitemradio", { checked: true }).textContent).toBe("Current");
+    fireEvent.change(field, { target: { value: " engineer " } });
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    const match = screen.getByRole("menuitemradio");
+    expect(document.activeElement).toBe(match);
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.click(match);
+    expect(change).toHaveBeenCalledOnce();
+    anchor.remove();
+  });
+
   it("renders menu icons in a fixed slot and keeps preview rows top-aligned", () => {
     const { api } = mountOverlays();
     const anchor = document.createElement("button");

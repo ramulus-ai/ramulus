@@ -339,6 +339,7 @@ describe("Direct Computer Tool (#T7 — computer_action)", () => {
     };
 
     const adapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       fetch: customFetch,
       env: { RAMULUS_HOST_URL: mock.baseUrl, RAMULUS_AGENT_TOKEN: "tok-e2e" },

@@ -8,6 +8,14 @@ The native contracts distinguish connected Android transports, saved AVDs and iO
 
 `NativeCliId` lists the tool IDs supported in Skill frontmatter. `NativeCliReport` contains discovery results and declaring Skill names. Commands, arguments, paths and URLs cannot be registered by a Skill.
 
+The [AI account center](../../docs/en/product/ai-account-center.md) uses `effectiveAccountBinding` and `planAccountPool` for deterministic previews and assignment. Both functions consume caller-supplied data and have no side effects.
+
+The optional `UsageExecutorQuota.gateway` field carries an opaque key and the gateway origin. The key distinguishes endpoint and credential pairs. Only the default local Magpie endpoint can carry the `local_magpie` management hint. A client that lacks the hint keeps manual recovery. No field grants permission to launch an application or pin an upstream account.
+
+`Agent.accountTransfer.commandId` identifies the command that confirmed a pending handoff. The Host verifies the receipt and its authority. Older records without this optional field require fresh confirmation.
+
+`Turn.accountAttempts` records attempted routes and their outcomes. Optional `Turn.poolRecovery` identifies the active pool and member, their configuration revisions and previously tried member IDs for the same user input. Older turn records can omit both fields.
+
 [Trusted device management](../../docs/en/architecture/remote-device-access.md) — The optional `DeviceGrant.management` contract keeps trusted domains separate from pairing capabilities and maintenance. `ManagementRequest` and `ManagementReview` distinguish device tasks from owner decisions.
 
 [Registry](src/plugins/registry.ts), [private directory](src/plugins/directory.ts) and [personal sync](src/plugins/sync.ts) share a complete, verified source revision. The Host checks the caller, access policy and version before changing a draft.
@@ -139,7 +147,7 @@ Optional `runtimeModel` on native anchors, imported history, turns and Companion
 
 The optional `Agent.nativeTasks` snapshot and `tasks.updated` adapter event identify live background work by native session, task ID and optional originating tool call ID. They carry no command text or output. An empty list clears the snapshot.
 
-`Agent.nativeGoal` holds the last confirmed goal for its native thread. The optional `goals` capability requires `AgentSession.updateGoal` and `goal.updated` events. A slash command alone cannot supply this contract.
+`Agent.nativeGoal` holds the last confirmed goal for its native thread. The optional `goals` capability requires `AgentSession.updateGoal` and `goal.updated` events. A slash command alone cannot supply this contract. Conversation notes can carry an optional `goalEvent` of `started`, `paused` or `resumed`. The note text remains readable by older clients.
 
 `goalState` allows observation independently of `goals`. A `SlashCommand` may supply verified `goalActions` and mark `goalRequiresTools` when activation depends on tools excluded in read-only mode.
 
@@ -203,6 +211,8 @@ Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts a
 
 `UsageExecutorQuota` describes a single account, profile or gateway entry. The quota list and usage summary share this contract.
 
+`quotaHeadroom` uses the tightest applicable numeric window. Once any such window reaches its reset time the combined remainder is unknown until a new observation arrives. A current full window or an explicit provider denial still blocks selection. Text metrics and windows for a different model do not affect this decision.
+
 `UsageSummaryQuery.includeQuotas` defaults to true. When false, the Host can return a summary with an empty `quotas` list so clients can fetch account quotas independently.
 
 [Browser streaming](src/browser-stream.ts) uses an eight-byte big-endian header followed by a JPEG. The header carries a 32-bit payload length and two 16-bit viewport dimensions in CSS pixels. Zero length signals a heartbeat. `BrowserFrameReader` accepts fragmented or consecutive packets and rejects payloads above 8 MiB before allocation. [Image probes](src/image-dimensions.ts) read the encoded size separately.
@@ -262,7 +272,13 @@ Resilient read-model decoding (`text-bounds.ts`, `resilience.ts`) provides UTF-1
 
 ## Video Studio
 
+`capabilities.markerReview` enables the versioned operator request `reviewMarkers`. It accepts only a project ID, its saved version and an optional `acknowledgeMissingAudio: true`. `studioMarkerIssue` and `studioMarkerNeedsConfirmation` keep export preflight and the Host in agreement about pending checks and incomplete audio. Only the Host reads the microphone files.
+
+Timeline v2 accepts optional `captionStyle` (theme, size, position and word emphasis) and `dismissedTranscript` decisions. Absent fields preserve legacy timelines. Word intervals in `StudioSpeech.words` use half-open source milliseconds. The shared caption plan validates text alignment and maps pages and highlights to output frames. Transcript edits retain the source and reuse the effect-aware timeline transform.
+
 Studio capture and timeline clocks accept 30, 60 and 120 fps. The optional `capabilities.fps120` flag advertises 120 fps support. The selected rate is a target. Display refresh, camera delivery and encoder throughput may each limit the actual rate.
+
+Use `studioOutputPlan` from `src/studio-output.ts` for both the editor and renderer. `timeline.fps` remains the editing and MP4 clock. GIF uses 12 fps with cumulative centisecond boundaries. `capabilities.output` lists formats, resolutions, quality levels, GIF sizes and the pixel rate limit. `studioOutputIssue` checks the selection against this Host and the separate `fps120` agreement. Omit `timeline.output` for legacy projects. Its optional fields are `resolution` (`720p`, `1080p`, `4k`), `quality` (`compact`, `balanced`, `high`) and `gifSize` (480 or 800 pixels on the long edge). Switching format preserves the inactive settings.
 
 The optional `capabilities.pointingHand` carries the Host’s standard PNG and normalized hotspot for the current session. `studioHandFrame` accounts for transparent margins and aligns the same fingertip in the preview and export.
 
@@ -272,9 +288,33 @@ The Host and draft preview use the same event parser, clip masks, output-frame s
 
 Studio clients send `controlsWindowId` only when the Host advertises `controlsExclusion`. The optional `cameraCutout` capability allows camera capture to request the same flag on a take. Missing flags preserve the overlay layout. Clients may send H.264 camera tracks in MP4 when the Host advertises `cameraMp4`. Older Hosts receive WebM.
 
-Studio validates source intervals, layout and requests in `src/studio.ts`. Source times are milliseconds and half-open. Zoom times are relative to the clip in output time. Use `studioSourceAt` for reverse mapping and `studioTimelineValid` to check references against a project.
+`capabilities.captureOperations` enables a UUID `operationId` on a local operator’s `start` and on `resume` with the paused version. `studioCaptureLookup` derives a read-only `get` carrying the original request. `studioCaptureMatches` checks the returned identity and live session. A stop can bind to that `sessionId`. Area capture carries `inputSource` even with cursor effects disabled so a resized display requires a new selection.
 
-The preview and renderer share Studio framing, backdrop and continuous zoom parameters. Optional focus end coordinates support a pan within a zoom interval.
+For a measured single file, `StudioTake.cameraDurationMs` bounds the video in milliseconds. `studioCameraRange` intersects the offset and known duration with a cut. `studioCameraCoverage` reports available and missing intervals on the original screen clock. Older projects without a duration or a fragment receipt retain their authored layout.
+
+With both `captureControlGuard` and `captureOperations`, Desktop may include `guardControls: true` on a new start or resume. Only the original operator can add `confirmSessionId` to the matching capture lookup once Desktop owns that live session. Plain lookups never confirm control. Omit both fields for earlier versions.
+
+The optional `cameraAbandon` capability enables a separate `abandon` command for interrupted uploads without a readable screen. Its receipt identifies the cancelled upload independently of take numbers, which can be reused on resume. A readable screen still uses the take-bound `cancel` command.
+
+`StudioProject.version` identifies a saved revision. `capabilities.timelineV2` negotiates support for independent effects, mixing and output settings. The effect format itself uses `timeline.schemaVersion: 2` and a required `effects` array in place of inline `clip.zoom` and `clip.masks`. A mix or output setting can require a compatible reader even when the clips still use the original format. See the [Host upgrade rules](../../apps/host/README.md#video-studio).
+
+The transient picture plan expands each timed cover to the source frames it intersects, including frames held across an adjacent cut. It changes neither saved effect ranges nor independent replays of the source.
+
+`studioTimelineV2` converts legacy zoom offsets from clip-relative output time to source milliseconds and makes old masks whole-clip effects in memory. For a legacy zoom that is still the only active lens in its clip, preview and export measure time from the clip’s first assigned frame. A fractional cut keeps its original source position. Multiple lenses in one clip and motions spanning cuts use the shared timeline clock. Each effect has an ID and one or more `parts` identified by `clipId` and a half-open source range `[fromMs, toMs)`. A cut belongs to the right clip. Adjacent parts of the same continuous take can share a motion. `studioTimelineEdit` intersects ranges with surviving clips, extends `extent: "clip"` masks with the clip and assigns new IDs to disconnected copies. A speed change alters the projected duration. `studioSourceAt` maps back to the source and `studioTimelineValid` checks take references and total duration.
+
+Conversion derives effect IDs from the clip ID so deleting another clip preserves locks. Two optional fields preserve the old zoom calculation at a cut. `legacyOverrunMs` retains the rounding difference at the end of a zoom. `legacyZoomEnd` carries the final focus when an old zoom starts at the clip boundary. Trimming away the boundary removes the hint. These fields never extend a mask.
+
+`StudioTimeline` rejects mixed representations, unknown effect kinds, duplicate IDs, broken references, overlapping zooms and more than 32 simultaneous masks. A disabled zoom still occupies its interval. `studioFrameAt` evaluates framing and covers on the editing clock. `studioProtectionReduced` compares the combined opaque coverage on surviving source intervals. A highlight adds no protection. `studioEffectPointer` filters the events used for pointer feedback and `studioZoomSuggestions`. The Host checks locks and authorization on every proposed replacement.
+
+`crop` and `cameraCues` belong to a clip. A crop uses normalized source coordinates and leaves the output aspect independent. A camera interval overrides the base layout, with optional crop, mirror, brightness and warmth. Zoom effects support classic, loupe and instant styles, an optional pan endpoint and `enterMs` / `exitMs`. Version 1 `StudioStyle` is an allowlist of visual settings. Media references, timing, masks, devices and permissions stay outside the preset.
+
+For word emphasis, `studioCaptionWords` checks the text and ordered source times in `StudioSpeech.words`. `studioCaptionPages` maps matching words to frames using the clip rate and frame budget. Unmatched captions retain sentence timing. Schema version 2 stores appearance in `captionStyle` and rejected suggestions in `dismissedTranscript`. `studioReviewTranscript` rechecks a suggestion against the current edit before applying a cut or speed change.
+
+`studioAudioPlan` selects microphone or embedded sound, then a distinct system or application track. With `legacy` mixing a secondary track accompanying a primary source uses a factor of 0.24. `equal` uses unity and `custom` uses absolute gains from −60 to +12 dB. Mute is independent. Background audio and up to 32 non-overlapping voiceovers use output time and library source offsets. `studioReplaceVoiceover` retains the previous narration on either side of the accepted interval. `studioMixDynamics` selects the noise gate and ducking for the whole timeline. Keep silent inputs connected so speech can still lower a background track that starts on the next cut.
+
+A punch-in through an existing fade can retain its original duration and offset in `fadeInRamp` or `fadeOutRamp`. The corresponding fade length must match the portion left in the region. These optional fields preserve the original gain through repeated replacements. Check `studioCanReplaceVoiceover` before importing new audio.
+
+`studioOutputPlan` rounds cumulative clip durations to frame boundaries and flags a clip that rounds down to zero frames. Canvas size, frame count and quality inform the size estimate. `StudioDelivery` records the measured file properties for one revision.
 
 The curves and colors for built-in Studio backgrounds live in `src/studio-art.ts`. Cursor appearance, smoothing and idle hiding are optional timeline fields. Existing timelines keep their original behavior when these fields are absent.
 

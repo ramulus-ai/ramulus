@@ -512,6 +512,7 @@ export interface AgentRuntimeStore extends UnitOfWork, WorkspaceReader, AgentRec
   item(id: string): Item | null;
   maxItemOrder?(agentId: string, turnId: string): number;
   agentProfile?(id: string): AgentProfile | null;
+  vaultCredential?(id: string): HostCredential | null;
   saveAgentProfile?(profile: AgentProfile): void;
   executorBindings?(executor?: string): ExecutorBinding[];
   items(agentId: string): Item[];

@@ -37,6 +37,31 @@ describe("AuthResolver credential binding priority", () => {
         null,
       ),
     ).toThrow(/isolated account/);
+    for (const authBindingOverride of [
+      { kind: "native_account", accountId: "backup" },
+      { kind: "host_credential", credentialId: "deleted-credential" },
+      { kind: "account_pool", poolId: "deleted-pool" },
+    ] as const) {
+      expect(() =>
+        resolver.resolveForTarget({ workspaceId: "ws_1", executor: "codex", authBindingOverride }, null),
+      ).toThrow();
+    }
+    resolver.setNativePinResolver(
+      () => (target) =>
+        target.accountId === "backup" && target.workspaceAccountId === "team"
+          ? { env: { TEST_ACCOUNT: "backup" }, extraArgs: ["--team"] }
+          : null,
+    );
+    const pin = { kind: "native_account", accountId: "backup", workspaceAccountId: "team" } as const;
+    expect(
+      resolver.resolveForTarget({ workspaceId: "ws_1", executor: "codex", authBindingOverride: pin }, null),
+    ).toMatchObject({ env: { TEST_ACCOUNT: "backup" }, extraArgs: ["--team"] });
+    expect(() =>
+      resolver.resolveForTarget(
+        { workspaceId: "ws_1", executor: "codex", authBindingOverride: { ...pin, workspaceAccountId: "other" } },
+        null,
+      ),
+    ).toThrow(/Cannot pin/);
 
     expect(() =>
       resolver.resolveForTarget(
@@ -100,7 +125,27 @@ describe("AuthResolver credential binding priority", () => {
     expect(launch.env.OPENAI_API_KEY).toBe("sk-b-12345678");
     expect(launch.env.OPENAI_BASE_URL).toBe("https://gateway-b.example/v1");
     expect(launch.env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(() =>
+      resolver.resolveForTarget(
+        {
+          workspaceId: "ws_1",
+          executor: "codex",
+          authBindingOverride: { kind: "host_credential", credentialId: credB.id, expectedRevision: "stale" },
+        },
+        null,
+      ),
+    ).toThrow(/configuration changed/);
     expect(credA.usedBy).toEqual([]);
+    expect(() =>
+      resolver.resolveForTarget(
+        {
+          workspaceId: "ws_1",
+          executor: "codex",
+          authBindingOverride: { kind: "host_credential", credentialId: credA.id },
+        },
+        null,
+      ),
+    ).toThrow(/does not support/);
   });
 
   it("routes gateway credentials by explicit executor protocol before provider fallback, including openai-compatible and goose", () => {

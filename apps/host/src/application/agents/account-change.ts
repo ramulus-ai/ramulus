@@ -81,7 +81,7 @@ export function prepareBinding(repo: CommandStore, input: ExecutorBindingUpsertI
     target: input.target,
     envOverrides: input.envOverrides ?? current?.envOverrides ?? {},
     customBinary: input.customBinary === undefined ? (current?.customBinary ?? null) : input.customBinary,
-    updatedAt: Date.now(),
+    updatedAt: Math.max(Date.now(), (current?.updatedAt ?? 0) + 1),
   };
   const changed = !current || !isDeepStrictEqual(current, { ...next, updatedAt: current.updatedAt });
   return { current, next: changed ? next : current, changed };
@@ -162,6 +162,12 @@ export function accountChange(
   }
 
   const prepared = request.action === "bind" ? prepareBinding(repo, request.input) : null;
+  if (
+    request.action === "bind" &&
+    request.input.expectedRevision !== undefined &&
+    request.input.expectedRevision !== (prepared?.current?.updatedAt ?? null)
+  )
+    throw new CommandError("command_conflict", "Binding changed. Review the current scope before saving.");
   const existing =
     request.action === "unbind" ? required(repo.executorBinding(request.id), "Binding") : prepared?.current;
   const pool =
@@ -301,6 +307,17 @@ export function accountChange(
       enabled: m.enabled,
     }));
   } else if (request.action === "removePool") {
+    for (const agent of new Set([...sessions, ...leased])) {
+      if (
+        agent.authBindingOverride?.kind === "account_pool" ||
+        agent.accountTransfer ||
+        !["idle", "done", "failed"].includes(agent.state) ||
+        ["running", "unknown"].includes(repo.latestTurn(agent.id)?.status ?? "")
+      )
+        throw new CommandError("command_conflict", "Resolve active conversations and explicit pool references first.");
+    }
+    for (const binding of affected) repo.deleteExecutorBinding(binding.id);
+    for (const agent of leased) repo.saveAgent({ ...agent, poolLease: null });
     if (!pools.remove(request.id)) throw new CommandError("not_found", "Account pool not found");
     impact.members = [];
   }

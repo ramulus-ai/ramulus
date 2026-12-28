@@ -4624,10 +4624,13 @@
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
-  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  text-align: end;
 }
 .usage-quota-win-meta small {
-  font-size: var(--text-micro);
+  font-size: var(--text-caption);
 }
 .usage-quota-track {
   height: 6px;
@@ -4714,6 +4717,20 @@
 }
 .usage-quota-actions .btn.xs {
   gap: 4px;
+  max-width: 100%;
+  min-height: var(--ctl-h-xs);
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  :root .usage-quota-actions .btn.xs {
+    min-height: 44px;
+    font-size: var(--text-meta);
+  }
+  :root .usage-quota-actions .btn.xs::after {
+    inset: 0;
+  }
 }
 
 /* Interactive daily activity chart */

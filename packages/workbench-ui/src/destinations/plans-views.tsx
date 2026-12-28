@@ -5,6 +5,7 @@ import "../styles/pages.css";
 import {
   type Agent,
   type HostCapacitySnapshot,
+  SCHEDULE_ACCOUNT_REVIEW,
   type Schedule,
   shortenIdentifier,
   unscopeIdentifier,
@@ -45,6 +46,10 @@ function cadenceText(schedule: Schedule, t: T, locale: string) {
   return cadence.kind === "weekly"
     ? t("plans.cadence.weeklyTime", { time, day: weekName(cadence.weekday, locale) })
     : t(`plans.cadence.${cadence.kind}Time`, { time });
+}
+
+function runReason(run: WorkRun, t: T) {
+  return run.reason === SCHEDULE_ACCOUNT_REVIEW ? t("accountChoice.scheduleReview") : run.reason;
 }
 
 function planState(schedule: Schedule, last?: WorkRun) {
@@ -600,7 +605,7 @@ function RunRow({
           <span className="dtitle">{showTitle ? run.title : [label, agent?.title].filter(Boolean).join(" · ")}</span>
         </button>
         {(showTitle || run.reason) && (
-          <div className="ddesc">{[showTitle && label, run.reason].filter(Boolean).join(" · ")}</div>
+          <div className="ddesc">{[showTitle && label, runReason(run, t)].filter(Boolean).join(" · ")}</div>
         )}
       </div>
       <div className="dtrail">
@@ -1451,7 +1456,7 @@ function ScheduleDetail({ schedule }: { schedule: Schedule }) {
           <Icon name="info" />
           <span>
             {label}
-            {runs[0]?.reason ? ` · ${runs[0].reason}` : ""}
+            {runs[0]?.reason ? ` · ${runReason(runs[0], t)}` : ""}
           </span>
         </div>
       )}
@@ -1600,7 +1605,7 @@ function RunDetail({ run }: { run: WorkRun }) {
           )}
         </div>
       </div>
-      {run.reason && <p className="lead">{run.reason}</p>}
+      {run.reason && <p className="lead">{runReason(run, t)}</p>}
       {unresolvedUnknown && !manage && <p className="notice">{t("plans.releaseScope")}</p>}
       {run.releasedAt !== null && <p className="notice">{t("plans.released")}</p>}
       {!mutation.live && <p className="empty-note">{t("plans.unavailable")}</p>}

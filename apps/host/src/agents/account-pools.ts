@@ -1,15 +1,18 @@
 // Host-authoritative Account Pool management, sticky selection, persistent cooldown tracking,
 // and TTL-cached member probing across isolated profiles, native default, and Vault API key fallbacks.
 import { isDeepStrictEqual } from "node:util";
-import type {
-  AccountPool,
-  AccountPoolCreateInput,
-  AccountPoolMember,
-  AccountPoolMemberHealth,
-  AccountPoolMemberTarget,
-  AccountPoolUpdateInput,
-  AgentPoolLease,
-  RateLimitSummary,
+import {
+  type AccountExclusion,
+  type AccountPool,
+  type AccountPoolCreateInput,
+  type AccountPoolMember,
+  type AccountPoolMemberHealth,
+  type AccountPoolMemberTarget,
+  type AccountPoolUpdateInput,
+  type AccountRoutingContext,
+  accountPoolMemberTargetKey,
+  planAccountPool,
+  type RateLimitSummary,
 } from "@ramulus/core";
 import type { Executors } from "../application/agents/executors.ts";
 import type { SecretVault } from "../security/vault.ts";
@@ -31,16 +34,7 @@ export class AccountPoolError extends Error {
 const BACKOFF_COOLDOWN_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
 const PROBE_POOL_TTL_MS = 15_000;
 
-export function accountPoolMemberTargetKey(target: AccountPoolMemberTarget): string {
-  switch (target.kind) {
-    case "isolated_profile":
-      return `profile:${target.profileId}`;
-    case "host_credential":
-      return `cred:${target.credentialId}`;
-    case "native_default":
-      return "native_default";
-  }
-}
+export { accountPoolMemberTargetKey };
 
 export type PoolSelectionResult =
   | {
@@ -50,12 +44,14 @@ export type PoolSelectionResult =
       targetKey: string;
       label: string;
       sticky: boolean;
+      revision: string | null;
     }
   | {
       kind: "exhausted";
       pool: AccountPool;
       earliestRecoveryAt: number | null;
       earliestMemberLabel: string | null;
+      reasons: AccountExclusion[];
     };
 
 export interface AccountPoolServiceDeps {
@@ -75,7 +71,6 @@ export class AccountPoolService {
   readonly #executors: Executors | null;
   readonly #onNativeRateLimit: ((executor: string, rateLimits: RateLimitSummary) => void) | null;
   readonly #onProbeComplete: (() => void) | null;
-  readonly #nativeRateLimits = new Map<string, RateLimitSummary>();
   readonly #now: () => number;
   readonly #probeInFlight = new Map<
     string,
@@ -194,18 +189,34 @@ export class AccountPoolService {
       name: input.name.trim(),
       strategy: input.strategy ?? "priority",
       members,
-      autoSwitchOnRateLimit: input.autoSwitchOnRateLimit ?? true,
-      autoSwitchOnAuthFailure: input.autoSwitchOnAuthFailure ?? true,
+      autoSwitchOnRateLimit: input.autoSwitchOnRateLimit ?? false,
+      autoSwitchOnAuthFailure: input.autoSwitchOnAuthFailure ?? false,
+      ...(input.policy ? { policy: input.policy } : {}),
       maxSwitchesPerTurn: input.maxSwitchesPerTurn ?? 2,
       health: {},
       createdAt: now,
       updatedAt: now,
     };
+    this.#validatePolicy(pool);
     this.#repo.write(() => this.#repo.saveAccountPool(pool));
     return this.#repo.accountPool(pool.id) ?? pool;
   }
 
   prepareUpdate(existing: AccountPool, patch: AccountPoolUpdateInput): AccountPool {
+    if (patch.expectedRevision !== undefined && patch.expectedRevision !== (existing.configRevision ?? null)) {
+      throw new AccountPoolError(
+        409,
+        "pool_changed",
+        "Account pool changed. Review the current settings before saving.",
+      );
+    }
+    if (existing.policy && patch.expectedRevision === undefined) {
+      throw new AccountPoolError(
+        409,
+        "pool_changed",
+        "Update the client before changing protected account pool settings.",
+      );
+    }
     const nextMembers = patch.members
       ? this.#normalizeAndValidateMembers(existing.executor, patch.members, existing.members)
       : existing.members;
@@ -214,10 +225,12 @@ export class AccountPoolService {
       name: patch.name !== undefined ? patch.name.trim() : existing.name,
       strategy: patch.strategy ?? existing.strategy,
       members: nextMembers,
+      ...(patch.policy ? { policy: patch.policy } : {}),
       autoSwitchOnRateLimit: patch.autoSwitchOnRateLimit ?? existing.autoSwitchOnRateLimit,
       autoSwitchOnAuthFailure: patch.autoSwitchOnAuthFailure ?? existing.autoSwitchOnAuthFailure,
       maxSwitchesPerTurn: patch.maxSwitchesPerTurn ?? existing.maxSwitchesPerTurn,
     };
+    this.#validatePolicy(next, existing);
     return isDeepStrictEqual(existing, next)
       ? existing
       : { ...next, configRevision: newId("cfg"), updatedAt: this.#now() };
@@ -240,214 +253,122 @@ export class AccountPoolService {
     return this.#repo.accountPool(id) ?? next;
   }
 
+  #validatePolicy(pool: AccountPool, previous?: AccountPool): void {
+    const plan = this.plan(pool);
+    const policy = pool.policy;
+    if (policy) {
+      for (const entry of policy.paidFallbacks) {
+        if (
+          !entry.revision ||
+          !plan.candidates.some(
+            (item) =>
+              item.targetKey === `cred:${entry.credentialId}` &&
+              item.revision === entry.revision &&
+              item.billing === "metered",
+          )
+        ) {
+          throw new AccountPoolError(
+            409,
+            "credential_changed",
+            "Review the current metered credentials before saving.",
+          );
+        }
+      }
+      for (const entry of policy.contextTransfer) {
+        if (
+          !entry.revision ||
+          !plan.candidates.some(
+            (item) => item.targetKey === entry.targetKey && item.revision === entry.revision && item.organization,
+          )
+        ) {
+          throw new AccountPoolError(
+            409,
+            "account_changed",
+            "Review the identities and organizations before allowing context transfer.",
+          );
+        }
+      }
+    }
+    if (
+      ((pool.autoSwitchOnRateLimit && !previous?.autoSwitchOnRateLimit) ||
+        (pool.autoSwitchOnAuthFailure && !previous?.autoSwitchOnAuthFailure)) &&
+      plan.eligible.length < 2
+    ) {
+      throw new AccountPoolError(400, "no_backup", "Automatic switching requires two independent eligible accounts.");
+    }
+  }
+
   remove(id: string): boolean {
     const existing = this.#repo.accountPool(id);
     if (!existing) return false;
-    this.#repo.write(() => {
-      for (const binding of this.#repo.executorBindings()) {
-        if (binding.target.kind === "account_pool" && binding.target.poolId === id) {
-          this.#repo.deleteExecutorBinding(binding.id);
-        }
-      }
-      this.#repo.deleteAccountPool(id);
-    });
+    if (
+      this.#repo
+        .executorBindings(existing.executor)
+        .some(({ target }) => target.kind === "account_pool" && target.poolId === id) ||
+      this.#repo
+        .agents()
+        .some(
+          (agent) =>
+            agent.poolLease?.poolId === id ||
+            (agent.authBindingOverride?.kind === "account_pool" && agent.authBindingOverride.poolId === id),
+        )
+    ) {
+      throw new AccountPoolError(
+        409,
+        "account_referenced",
+        "Review conversations and defaults before deleting this pool.",
+      );
+    }
+    this.#repo.write(() => this.#repo.deleteAccountPool(id));
     this.#lastProbeAt.delete(id);
     return true;
   }
 
-  /** Cascade cleanup when an isolated profile is deleted. */
-  handleProfileRemoved(profileId: string): void {
-    const pools = this.#repo.accountPools();
-    for (const pool of pools) {
-      const remaining = pool.members.filter(
-        (m) => !(m.target.kind === "isolated_profile" && m.target.profileId === profileId),
-      );
-      if (remaining.length === pool.members.length) continue;
-      if (remaining.length === 0) {
-        this.remove(pool.id);
-      } else {
-        this.#repo.write(() =>
-          this.#repo.saveAccountPool({
-            ...pool,
-            configRevision: newId("cfg"),
-            members: remaining.map((m, i) => ({ ...m, priority: i })),
-            updatedAt: this.#now(),
-          }),
-        );
-      }
-    }
+  plan(
+    pool: AccountPool,
+    options: Partial<Omit<AccountRoutingContext, "credential" | "profile" | "native" | "projectId">> = {},
+  ) {
+    const current = this.#executors?.info(pool.executor)?.auth?.accounts.filter((account) => account.isActive);
+    const scope = pool.policy?.scope;
+    return planAccountPool(pool, {
+      ...options,
+      now: options.now ?? this.#now(),
+      workspaceId: options.workspaceId ?? (scope?.kind === "workspace" ? scope.workspaceId : undefined),
+      projectId: options.workspaceId
+        ? this.#repo.workspace(options.workspaceId)?.projectId
+        : options.workspaceId === undefined && scope?.kind === "project"
+          ? scope.projectId
+          : undefined,
+      native: current?.length === 1 ? current[0] : null,
+      profile: (id) => this.#repo.agentProfile(id),
+      credential: (id) => this.#repo.vaultCredential(id),
+    });
   }
 
-  /** Cascade cleanup when a Vault credential is deleted. */
-  handleCredentialRemoved(credentialId: string): void {
-    const pools = this.#repo.accountPools();
-    for (const pool of pools) {
-      const remaining = pool.members.filter(
-        (m) => !(m.target.kind === "host_credential" && m.target.credentialId === credentialId),
-      );
-      if (remaining.length === pool.members.length) continue;
-      if (remaining.length === 0) {
-        this.remove(pool.id);
-      } else {
-        this.#repo.write(() =>
-          this.#repo.saveAccountPool({
-            ...pool,
-            configRevision: newId("cfg"),
-            members: remaining.map((m, i) => ({ ...m, priority: i })),
-            updatedAt: this.#now(),
-          }),
-        );
-      }
-    }
-  }
-
-  #memberExists(member: AccountPoolMember): boolean {
-    if (member.target.kind === "isolated_profile") {
-      return Boolean(this.#repo.agentProfile(member.target.profileId));
-    }
-    if (member.target.kind === "host_credential") {
-      return Boolean(this.#repo.vaultCredential(member.target.credentialId));
-    }
-    return true;
-  }
-
-  #isHealthyAt(health: AccountPoolMemberHealth | undefined, now: number): boolean {
-    if (!health) return true;
-    if (health.status === "invalid") return false;
-    if (health.status === "cooling_down") {
-      return health.cooldownUntil !== null && health.cooldownUntil <= now;
-    }
-    return true;
-  }
-
-  #headroomScore(member: AccountPoolMember, executor?: AccountPool["executor"]): number {
-    if (member.target.kind === "isolated_profile") {
-      const profile = this.#repo.agentProfile(member.target.profileId);
-      const rl = profile?.lastAccountSummary?.rateLimits;
-      if (rl) {
-        if (rl.ordinaryUsageAllowed === false) return 0;
-        const pctWindows = rl.windows.filter((w) => !w.textOnly);
-        if (pctWindows.length > 0) {
-          const maxUsed = Math.max(...pctWindows.map((w) => w.usedPercent));
-          return Math.max(0, 100 - maxUsed);
-        }
-      }
-      return 50;
-    }
-    if (member.target.kind === "native_default" && executor) {
-      const exInfo = this.#executors?.list().find((e) => e.id === executor);
-      const activeAcct = exInfo?.auth?.accounts.find((a) => a.isActive) ?? exInfo?.auth?.accounts[0];
-      const seeded = this.#nativeRateLimits.get(executor);
-      const rl =
-        seeded && (!activeAcct?.rateLimits || seeded.updatedAt >= activeAcct.rateLimits.updatedAt)
-          ? seeded
-          : activeAcct?.rateLimits;
-      if (rl) {
-        if (rl.ordinaryUsageAllowed === false) return 0;
-        const pctWindows = rl.windows.filter((w) => !w.textOnly);
-        if (pctWindows.length > 0) {
-          const maxUsed = Math.max(...pctWindows.map((w) => w.usedPercent));
-          return Math.max(0, 100 - maxUsed);
-        }
-      }
-      return 50;
-    }
-    if (member.target.kind === "host_credential") {
-      // API keys act as fallback when headroom is compared against OAuth subscriptions.
-      return 25;
-    }
-    return 50;
-  }
-
-  selectMember(
-    poolId: string,
-    opts: {
-      currentLease?: AgentPoolLease | null | undefined;
-      excludeMemberIds?: readonly string[] | undefined;
-      activeLeaseCounts?: ReadonlyMap<string, number> | undefined;
-      now?: number | undefined;
-    } = {},
-  ): PoolSelectionResult | null {
+  selectMember(poolId: string, opts: Parameters<AccountPoolService["plan"]>[1] = {}): PoolSelectionResult | null {
     const pool = this.#repo.accountPool(poolId);
     if (!pool) return null;
-    const now = opts.now ?? this.#now();
-    const excluded = new Set(opts.excludeMemberIds ?? []);
-    const healthMap = pool.health ?? {};
-
-    const enabledMembers = pool.members.filter((m) => m.enabled && this.#memberExists(m));
-
-    // 1. Strict Sticky affinity: preserve current member as long as it is enabled, healthy, and not excluded.
-    if (opts.currentLease && opts.currentLease.poolId === pool.id && !excluded.has(opts.currentLease.memberId)) {
-      const stickyMember = enabledMembers.find((m) => m.id === opts.currentLease?.memberId);
-      if (
-        stickyMember &&
-        accountPoolMemberTargetKey(stickyMember.target) === opts.currentLease.targetKey &&
-        this.#isHealthyAt(healthMap[stickyMember.id], now)
-      ) {
-        return {
-          kind: "selected",
-          pool,
-          member: stickyMember,
-          targetKey: accountPoolMemberTargetKey(stickyMember.target),
-          label: this.describeMember(stickyMember),
-          sticky: true,
-        };
-      }
+    const { selected, sticky, candidates } = this.plan(pool, { ...opts, workspaceId: opts.workspaceId ?? "" });
+    if (selected) {
+      return {
+        kind: "selected",
+        pool,
+        member: selected.member,
+        targetKey: selected.targetKey,
+        label: this.describeMember(selected.member),
+        sticky,
+        revision: selected.revision,
+      };
     }
-
-    // 2. Choose among remaining healthy enabled members according to pool strategy.
-    const candidates = enabledMembers
-      .map((member, index) => ({ member, index }))
-      .filter(({ member }) => !excluded.has(member.id) && this.#isHealthyAt(healthMap[member.id], now));
-
-    if (candidates.length > 0) {
-      const activeCount = (memberId: string) => opts.activeLeaseCounts?.get(memberId) ?? 0;
-      candidates.sort((a, b) => {
-        if (pool.strategy === "highest_headroom") {
-          const diff = this.#headroomScore(b.member, pool.executor) - this.#headroomScore(a.member, pool.executor);
-          if (diff !== 0) return diff;
-          const loadDiff = activeCount(a.member.id) - activeCount(b.member.id);
-          if (loadDiff !== 0) return loadDiff;
-        } else if (pool.strategy === "round_robin") {
-          const aUsed = healthMap[a.member.id]?.lastUsedAt ?? 0;
-          const bUsed = healthMap[b.member.id]?.lastUsedAt ?? 0;
-          if (aUsed !== bUsed) return aUsed - bUsed;
-          const loadDiff = activeCount(a.member.id) - activeCount(b.member.id);
-          if (loadDiff !== 0) return loadDiff;
-        }
-        if (a.member.priority !== b.member.priority) return a.member.priority - b.member.priority;
-        return a.index - b.index;
-      });
-      const first = candidates[0];
-      if (first) {
-        const chosen = first.member;
-        return {
-          kind: "selected",
-          pool,
-          member: chosen,
-          targetKey: accountPoolMemberTargetKey(chosen.target),
-          label: this.describeMember(chosen),
-          sticky: false,
-        };
-      }
-    }
-
-    // 3. All enabled members are cooling down or invalid — report earliest recovery timestamp.
-    let earliestRecoveryAt: number | null = null;
-    let earliestMemberLabel: string | null = null;
-    for (const member of enabledMembers) {
-      const h = healthMap[member.id];
-      if (!h || h.status !== "cooling_down" || h.cooldownUntil === null || h.cooldownUntil <= now) continue;
-      if (earliestRecoveryAt === null || h.cooldownUntil < earliestRecoveryAt) {
-        earliestRecoveryAt = h.cooldownUntil;
-        earliestMemberLabel = this.describeMember(member);
-      }
-    }
+    const recovery = candidates
+      .filter((candidate) => candidate.member.enabled && candidate.resetAt !== null)
+      .sort((left, right) => (left.resetAt ?? 0) - (right.resetAt ?? 0))[0];
     return {
       kind: "exhausted",
       pool,
-      earliestRecoveryAt,
-      earliestMemberLabel,
+      earliestRecoveryAt: recovery?.resetAt ?? null,
+      earliestMemberLabel: recovery ? this.describeMember(recovery.member) : null,
+      reasons: [...new Set(candidates.flatMap((candidate) => (candidate.excluded ? [candidate.excluded] : [])))],
     };
   }
 
@@ -505,7 +426,7 @@ export class AccountPoolService {
       status,
       cooldownUntil,
       lastErrorCode: info.code.slice(0, 64),
-      lastErrorMessage: info.message ? info.message.slice(0, 512) : null,
+      lastErrorMessage: null,
       lastRateLimitedAt: info.code === "rate_limited" ? now : (prev?.lastRateLimitedAt ?? null),
       consecutiveFailures,
       lastUsedAt: prev?.lastUsedAt ?? now,
@@ -540,6 +461,9 @@ export class AccountPoolService {
     if (!pool) throw new AccountPoolError(404, "not_found", "Account pool not found");
     if (!pool.members.some((m) => m.id === memberId)) {
       throw new AccountPoolError(404, "member_not_found", "Account pool member not found");
+    }
+    if (pool.health?.[memberId]?.status === "invalid") {
+      throw new AccountPoolError(409, "invalid_login", "Repair the login and check the account again.");
     }
     this.#repo.write(() => this.#repo.clearAccountPoolMemberHealth(poolId, memberId));
     return this.#repo.accountPool(poolId) ?? pool;
@@ -612,7 +536,10 @@ export class AccountPoolService {
                 });
               } else if (res.state === "authenticated") {
                 const prev = this.#repo.accountPoolHealth(poolId)[member.id];
-                if (prev?.status === "invalid") {
+                if (
+                  prev?.status === "invalid" ||
+                  (prev?.status === "cooling_down" && res.account?.rateLimits?.ordinaryUsageAllowed === true)
+                ) {
                   this.recordSuccess(poolId, member.id);
                 }
               }
@@ -627,7 +554,10 @@ export class AccountPoolService {
                 this.recordFailure(poolId, member.id, { code: "auth_required", message: res.message });
               } else if (res.ok) {
                 const prev = this.#repo.accountPoolHealth(poolId)[member.id];
-                if (prev?.status === "invalid") {
+                if (
+                  prev?.status === "invalid" ||
+                  (prev?.status === "cooling_down" && prev.cooldownUntil !== null && prev.cooldownUntil <= this.#now())
+                ) {
                   this.recordSuccess(poolId, member.id);
                 }
               }
@@ -643,7 +573,6 @@ export class AccountPoolService {
                 if (!current()) return;
                 probedNative = true;
                 if (res.account?.rateLimits) {
-                  this.#nativeRateLimits.set(pool.executor, res.account.rateLimits);
                   this.#onNativeRateLimit?.(pool.executor, res.account.rateLimits);
                 }
                 if (res.state === "unauthenticated") {
@@ -662,7 +591,10 @@ export class AccountPoolService {
                   });
                 } else if (res.state === "authenticated") {
                   const prev = this.#repo.accountPoolHealth(poolId)[member.id];
-                  if (prev?.status === "invalid") {
+                  if (
+                    prev?.status === "invalid" ||
+                    (prev?.status === "cooling_down" && res.account?.rateLimits?.ordinaryUsageAllowed === true)
+                  ) {
                     this.recordSuccess(poolId, member.id);
                   }
                 }

@@ -12,6 +12,7 @@ import {
   type StreamDelta,
   type Turn,
   tailscaleRoutePayload,
+  UsageRoutes,
 } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHostClient } from "./host-client.ts";
@@ -21,6 +22,34 @@ import * as remoteHost from "./remote-host.ts";
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   while (cleanup.length) cleanup.pop()?.();
+});
+
+it("forwards explicit quota rechecks through the primary Host without forcing ordinary reads", async () => {
+  const local = source("quota-primary");
+  const queries: string[] = [];
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1:4317",
+    token: "local",
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/snapshot") return Response.json({ ...local.cached.tree, seq: 1, library: [] });
+      if (url.pathname === "/api/events") {
+        return new Response(new ReadableStream<Uint8Array>(), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (url.pathname === UsageRoutes.quotas) {
+        queries.push(url.search);
+        return Response.json([]);
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  const store = createHostDirectoryStore(client, () => async () => new Response(null, { status: 404 }));
+  cleanup.push(() => store.dispose?.());
+  store.start();
+  await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+  await store.client.getUsageQuotas!();
+  await store.client.getUsageQuotas!(undefined, true);
+  expect(queries).toEqual(["", "?refresh=1"]);
 });
 
 it("preserves scoped Companion message prefixes across incremental tail projection", async () => {

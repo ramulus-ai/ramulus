@@ -1,95 +1,82 @@
-// Shared Web Step-Up elevation state hook with cross-component pub/sub so unlocking in any
-// surface (Settings › Peers, Accounts banner, Agents banner, or inside AuthWizard) immediately
-// activates admin capabilities across the entire Workbench without reload.
 import type { HostClient } from "@ramulus/client";
 import type { StepUpStatus } from "@ramulus/core";
-import { useCallback, useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import type { PlatformKind } from "../../platform.ts";
 
-type StepUpListener = (status: StepUpStatus) => void;
-const listeners = new Set<StepUpListener>();
+type StepUpClient = Pick<HostClient, "getStepUpStatus" | "verifyStepUp">;
+const stores = new WeakMap<StepUpClient, ReturnType<typeof createStatusStore>>();
 
-export function broadcastStepUpStatus(status: StepUpStatus): void {
-  for (const listener of listeners) {
+function createStatusStore(client: StepUpClient) {
+  const listeners = new Set<() => void>();
+  let status: StepUpStatus | null = null;
+  let pending: AbortController | null = null;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+
+  function publish(next: StepUpStatus) {
+    if (!listeners.size) return;
+    pending?.abort();
+    pending = null;
+    clearTimeout(timeout);
+    status = next;
+    if (next.elevated && next.expiresAt !== null) {
+      const remaining = next.expiresAt - Date.now();
+      const expired = { ...next, elevated: false, expiresAt: null };
+      if (remaining <= 0) status = expired;
+      else timeout = setTimeout(() => publish(expired), remaining);
+    }
+    for (const listener of listeners) listener();
+  }
+
+  async function load() {
+    if (pending || !client.getStepUpStatus) return;
+    const request = new AbortController();
+    pending = request;
+    await Promise.resolve();
+    if (request.signal.aborted) return;
     try {
-      listener(status);
+      const next = await client.getStepUpStatus(request.signal);
+      if (request.signal.aborted) return;
+      pending = null;
+      publish(next);
     } catch {
-      // ignore subscriber failure
+      if (pending === request) pending = null;
     }
   }
+
+  function subscribe(listener: () => void) {
+    listeners.add(listener);
+    if (!status) void load();
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) {
+        pending?.abort();
+        pending = null;
+        clearTimeout(timeout);
+        status = null;
+      }
+    };
+  }
+
+  return { subscribe, getSnapshot: () => status, publish };
 }
 
-export function useWebStepUpStatus(
-  client: Pick<HostClient, "getStepUpStatus"> | undefined,
-  platformKind: PlatformKind,
-  enabled: boolean,
-): {
-  status: StepUpStatus | null;
-  elevated: boolean;
-  loading: boolean;
-  refresh: () => Promise<void>;
-} {
-  const active = platformKind === "web" && enabled && Boolean(client?.getStepUpStatus);
-  const [status, setStatus] = useState<StepUpStatus | null>(null);
-  const [loading, setLoading] = useState(false);
+function statusStore(client: StepUpClient) {
+  let store = stores.get(client);
+  if (!store) {
+    store = createStatusStore(client);
+    stores.set(client, store);
+  }
+  return store;
+}
 
-  const refresh = useCallback(async () => {
-    if (!active || !client?.getStepUpStatus) return;
-    setLoading(true);
-    try {
-      const next = await client.getStepUpStatus();
-      setStatus(next);
-      broadcastStepUpStatus(next);
-    } catch {
-      // Older Hosts without step-up endpoints remain quiet.
-    } finally {
-      setLoading(false);
-    }
-  }, [active, client]);
+export function broadcastStepUpStatus(client: StepUpClient, status: StepUpStatus): void {
+  stores.get(client)?.publish(status);
+}
 
-  useEffect(() => {
-    if (!active) {
-      setStatus(null);
-      return;
-    }
-    let cancelled = false;
-    setLoading(true);
-    void client
-      ?.getStepUpStatus?.()
-      .then((next) => {
-        if (!cancelled) setStatus(next);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+const inactive = { subscribe: () => () => {}, getSnapshot: () => null };
 
-    const onChange: StepUpListener = (next) => {
-      if (!cancelled) setStatus(next);
-    };
-    listeners.add(onChange);
-    return () => {
-      cancelled = true;
-      listeners.delete(onChange);
-    };
-  }, [active, client]);
-
-  // Automatically drop local elevated flag once `expiresAt` passes.
-  useEffect(() => {
-    if (!status?.elevated || !status.expiresAt) return;
-    const delay = Math.max(0, status.expiresAt - Date.now()) + 250;
-    const timer = setTimeout(() => {
-      const expired: StepUpStatus = { ...status, elevated: false, expiresAt: null };
-      setStatus(expired);
-      broadcastStepUpStatus(expired);
-    }, delay);
-    return () => clearTimeout(timer);
-  }, [status]);
-
-  return {
-    status,
-    elevated: Boolean(status?.elevated),
-    loading,
-    refresh,
-  };
+export function useWebStepUpStatus(client: StepUpClient | undefined, platformKind: PlatformKind, enabled: boolean) {
+  const store = platformKind === "web" && enabled && client?.getStepUpStatus ? statusStore(client) : inactive;
+  const status = useSyncExternalStore(store.subscribe, store.getSnapshot, inactive.getSnapshot);
+  return { status, elevated: Boolean(status?.elevated) };
 }

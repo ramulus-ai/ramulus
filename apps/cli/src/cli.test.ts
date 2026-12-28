@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { StudioRequest } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CliIo,
@@ -686,6 +687,176 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       projects: projects.map(({ id }) => ({ id })),
     });
     expect(requests).toEqual([["POST", "/api/workspaces/w-a/studio", { action: "scan" }]]);
+  });
+
+  it("A22 validates the Studio skill examples against the CLI request schema", () => {
+    const guide = readFileSync(
+      new URL("../../../builtins/skills/ramulus-video-studio/references/timeline.md", import.meta.url),
+      "utf8",
+    );
+    const examples = [...guide.matchAll(/\x60{3}json\r?\n([\s\S]*?)\r?\n\x60{3}/g)].map((match) =>
+      StudioRequest.parse(JSON.parse(match[1]!)),
+    );
+    expect(examples.map((input) => input.action)).toEqual(["analyze", "save", "get"]);
+    const write = examples[1];
+    if (write?.action !== "save") throw new Error("Missing Studio save example");
+    expect(write.timeline.effects?.map((e) => e.kind)).toEqual(["zoom", "zoom", "cover"]);
+    expect(examples[2]).toEqual({
+      action: "get",
+      id: write.id,
+      operation: { action: "save", version: write.version, operationId: write.operationId },
+    });
+  });
+
+  it("A22 recovers the exact Studio edit through the pinned SDK and never resubmits a lost write", async () => {
+    const id = "vs-demo";
+    const operation = { action: "save", operationId: "edit-42", version: 4 };
+    const timeline = {
+      schemaVersion: 2,
+      fps: 30,
+      aspect: "source",
+      clips: [{ id: "intro", take: "t1", startMs: 0, endMs: 6000, rate: 1, caption: "PRIVATE" }],
+      effects: [
+        {
+          id: "zoom1",
+          kind: "zoom",
+          origin: "manual",
+          scale: 2,
+          x: 0.4,
+          y: 0.3,
+          parts: [{ clipId: "intro", fromMs: 500, toMs: 1500 }],
+        },
+      ],
+      mix: { mode: "equal" },
+    };
+    const project = {
+      id,
+      workspaceId: "w-a",
+      title: "Example",
+      status: "ready",
+      updatedAt: 1,
+      version: 5,
+      lastOperation: { id: operation.operationId, request: "private-digest" },
+      timeline,
+      takes: [],
+      speech: [],
+      warnings: [],
+      markers: [],
+    };
+    const edit = {
+      id,
+      action: "save",
+      operationId: "edit-42",
+      baseVersion: 4,
+      version: 5,
+      changes: [
+        {
+          target: "zoom",
+          id: "zoom1",
+          fields: ["scale"],
+          before: { startMs: 500, endMs: 1500 },
+          after: { startMs: 500, endMs: 1500 },
+        },
+      ],
+    };
+    const capabilities = {
+      recording: false,
+      microphone: false,
+      camera: false,
+      systemAudio: false,
+      region: false,
+      timelineV2: true,
+      editOperations: true,
+    };
+    const received: unknown[] = [];
+    let match = true;
+    const mock = await startMockComputerHost((req, path, search, body) => {
+      received.push([req.headers.authorization, path, search.get("timelineV2"), body]);
+      if ((body as { action: string }).action === "save") return { status: 502 };
+      return {
+        body: {
+          projects: [match ? project : { ...project, timeline: { ...timeline, mix: { mode: "legacy" } } }],
+          capabilities,
+          edit,
+        },
+      };
+    });
+    const env = {
+      RAMULUS_HOST_URL: mock.baseUrl,
+      RAMULUS_HOME: mock.home,
+      RAMULUS_WORKSPACE_ID: "w-a",
+      RAMULUS_AGENT_TOKEN: "fixture",
+      RAMULUS_CLI_OUTPUT_VERSION: "2",
+    };
+    const write = { ...operation, id, timeline };
+    const lookup = { action: "get", id, operation };
+    const run = (input: unknown, ...flags: string[]) =>
+      runCli(["computer", "studio", "--input", JSON.stringify(input), ...flags], env);
+    const result = await run(write, "--json");
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(JSON.parse(result.stdout).data).toMatchObject({
+      edit,
+      projects: [{ id, version: 5, effectCount: 1, operationId: "edit-42" }],
+    });
+    expect(result.stdout).not.toMatch(/PRIVATE|private-digest/);
+    expect(received).toEqual(
+      [write, lookup].map((input) => ["Ramulus-Agent fixture", "/api/workspaces/w-a/studio", "1", input]),
+    );
+    const text = await run(lookup);
+    expect(text.stdout.replace(/\s+/g, " ")).toContain("zoom1 scale [500, 1500) ms → [500, 1500) ms");
+    match = false;
+    received.length = 0;
+    const unknown = await run(write, "--json");
+    expect(unknown.exitCode).toBe(6);
+    expect(JSON.parse(unknown.stdout).error).toMatchObject({
+      code: "outcome_unknown",
+      retryable: false,
+      detail: { workspaceId: "w-a", lookup },
+    });
+    expect(unknown.stdout).not.toMatch(/PRIVATE|computer inspect|receipt get|private-digest/);
+    expect(received).toHaveLength(2);
+  });
+
+  it("A16 rejects invalid Studio JSON and operator-only changes before dispatch and preserves Host failures", async () => {
+    const calls: unknown[] = [];
+    const mock = await startMockComputerHost((_req, _path, _search, body) => {
+      calls.push(body);
+      const code = (body as { version: number }).version === 1 ? "studio_version_conflict" : "studio_locked";
+      return { status: code === "studio_locked" ? 403 : 409, body: { error: { code, message: code } } };
+    });
+    const env = {
+      RAMULUS_HOST_URL: mock.baseUrl,
+      RAMULUS_HOME: mock.home,
+      RAMULUS_WORKSPACE_ID: "w-a",
+      RAMULUS_AGENT_TOKEN: "fixture",
+    };
+    const run = (input: unknown) => runCli(["computer", "studio", "--json", "--input", JSON.stringify(input)], env);
+    const id = "vs-demo";
+    const clip = { id: "c", take: "t", startMs: 0, endMs: 1000, rate: 1 };
+    const timeline = { schemaVersion: 2, fps: 30, aspect: "source", clips: [clip], effects: [] };
+    const edit = { id, action: "save", version: 1, timeline, operationId: "original" };
+    for (const input of [
+      { ...edit, timeline: { ...timeline, clips: [{ ...clip, endMs: 0 }] } },
+      { ...edit, timeline: { ...timeline, effects: [{ kind: "unknown" }] } },
+      { ...edit, editScope: { action: "save", areas: ["cuts"] } },
+      { action: "get", id, version: 1, operation: { version: 1, action: "save", operationId: "original" } },
+    ])
+      expect((await run(input)).exitCode).toBe(2);
+    for (const input of [
+      { ...edit, reviewId: "borrowed" },
+      { action: "reviewEdit", id, version: 1, timeline },
+      { action: "analyze", id, version: 1, agentId: "other" },
+      {
+        action: "resume",
+        id,
+        capture: { targetId: "test", microphone: false, camera: false, systemAudio: false, fps: 30 },
+      },
+    ])
+      expect((await run(input)).exitCode).toBe(3);
+    expect(calls).toEqual([]);
+    expect((await run(edit)).exitCode).toBe(5);
+    expect((await run({ ...edit, version: 2 })).exitCode).toBe(3);
+    expect(calls).toHaveLength(2);
   });
 
   it("only presents settled exports in Studio summaries while full reads retain prior output metadata", async () => {

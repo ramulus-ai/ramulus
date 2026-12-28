@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md) · [Releases and app updates](../../docs/en/engineering/releases.md)
 
+Use `fixtures.html?accounts=32` for a large synthetic list or `fixtures.html?accounts=slow` for delayed responses when reviewing the [AI account center](../../docs/en/product/ai-account-center.md). These scenarios do not exercise a real provider.
+
 The shared HTML shell opts out of indexing on every origin, including pairing, invitations, shares and previews. Serve `/robots.txt` as plain text and allow navigation requests so crawlers can read the directive. Keep canonical URLs, social previews and public documentation on ramulus.dev. Authorization remains the Host’s responsibility.
 
 The remote production build can embed a [signed update check](src/worker-policy.ts). Official hosted origins check a replacement worker against the release version, source commit and a local cohort before writing a shell cache and on explicit activation. First visits and self-hosted origins follow the deployed content. Do not rely on this check to retract an already waiting worker. [Release policy](../../docs/en/engineering/releases.md#roll-out-a-fix-across-clients)
@@ -46,7 +48,7 @@ The service worker checks the exact build marker on the HTML. Before reporting a
 
 The new worker activates after the old tabs close or when a user selects Refresh. If an old chunk fails to load, the Web app checks reachability and gives the new worker up to four seconds to install and take control before a guarded reload. Offline status and unsaved file edits block automatic reload. The previous shell cache remains available to other tabs for already-cached hashed JS and CSS.
 
-The update card reads the worker's version, summary and importance. Tagged builds link to their GitHub release and unversioned builds link to the release list. Later hides that build across tabs. Settings › About & updates still offers Refresh and manual checks. Activation times out after ten seconds and can be retried.
+The update card reads the worker's version, summary and importance. Tagged builds link to their GitHub release and unversioned builds link to the release list. Later hides that build across tabs. Settings › About & updates still offers Refresh and manual checks. After ten seconds, the tab checks which worker actually controls it before offering a retry. Late activation, unsaved edits and a different waiting build all require a fresh refresh request.
 
 The page registers `/sw.js` with `updateViaCache: "none"` independently of the remote shell import. It compares the document's `ramulus-shell` marker with the active worker on startup and resume so a missed controller change still prompts a refresh. Visible online tabs check every 15 minutes on Nightly and hourly on other channels. Returning from the background or back/forward cache prompts a check after a five-minute cooldown. Reconnection triggers a catch-up check. Registration, check and install failures retry after 30 seconds, two minutes and five minutes while visible and online.
 

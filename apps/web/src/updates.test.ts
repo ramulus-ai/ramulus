@@ -188,8 +188,48 @@ describe("Web updates", () => {
     expect(updates.getState().state).toBe("applyFailed");
     activate();
     expect(reload).not.toHaveBeenCalled();
+    expect(updates.getState().state).toBe("ready");
     updates.apply(() => true);
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    "checks the actual controller at the deadline after a missed event (clean=%s)",
+    async (clean) => {
+      const { updates, workers, registration, reload } = await setup();
+      let allowed = true;
+      updates.apply(() => allowed);
+      workers.controller = registration.waiting;
+      registration.waiting = null;
+      allowed = clean;
+      vi.advanceTimersByTime(10_000);
+      workers.dispatchEvent(new Event("controllerchange"));
+      expect(reload).toHaveBeenCalledTimes(clean ? 1 : 0);
+      expect(updates.getState().state).toBe(clean ? "applying" : "ready");
+    },
+  );
+
+  it("checks for a replacement before sending the user's activation request", async () => {
+    const { updates, registration, reload } = await setup();
+    const previous = registration.waiting;
+    const replacement = worker("replacement");
+    registration.waiting = replacement;
+    updates.apply(() => true);
+    await vi.waitFor(() => expect(updates.getState().state).toBe("ready"));
+    for (const target of [previous, replacement]) {
+      expect(target?.postMessage).not.toHaveBeenCalledWith({ type: "ramulus:activate-update" });
+    }
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("does not reload for a superseded activation when updatefound was missed", async () => {
+    const { updates, workers, registration, reload } = await setup();
+    updates.apply(() => true);
+    workers.controller = registration.waiting;
+    registration.waiting = worker("replacement");
+    vi.advanceTimersByTime(10_000);
+    await vi.waitFor(() => expect(updates.getState().state).toBe("ready"));
+    expect(reload).not.toHaveBeenCalled();
   });
 
   it("does not transfer consent to a newer worker that replaces a pending update", async () => {

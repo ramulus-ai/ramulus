@@ -1,5 +1,6 @@
 // Effective auth binding resolution (Agent > Workspace > Project > Executor default > Native / Host env)
 // and Vault MCP secret env injection.
+import { createHash } from "node:crypto";
 import {
   AGY_API_KEY_MODE_ENV,
   AgentError,
@@ -9,15 +10,20 @@ import {
   vaultEnvVarName,
 } from "@ramulus/agents";
 import {
+  type AccountSummary,
   type Agent,
+  type AgentAuthHooks,
   type ExecutorBindingTarget,
   type ExecutorId,
   type ExecutorInfo,
   type HostCredentialKind,
+  isExecutorCompatibleWithProvider,
+  isVerifiedMeteredCredential,
   type LibraryAdoption,
   resolveProviderBaseUrl,
   resolveProviderProtocol,
   selectLibraryAccount,
+  type TurnAccountAttempt,
 } from "@ramulus/core";
 import { type AccountPoolService, accountPoolMemberTargetKey } from "../../agents/account-pools.ts";
 import { profileLaunchConfig } from "../../agents/profiles.ts";
@@ -27,6 +33,8 @@ import { accountReadback, probesNativeAccount } from "./account-change.ts";
 import { findEffectiveBinding } from "./library-account.ts";
 
 export interface ResolvedAgentLaunchAuth {
+  organization?: string | null;
+  accountRoute?: Omit<TurnAccountAttempt, "at" | "outcome" | "reason">;
   env: Record<string, string>;
   extraArgs: string[];
   binaryOverride: string | null;
@@ -237,10 +245,12 @@ function injectCredentialEnv(
 }
 
 export class AuthResolver {
+  #sharedLogin: ((executor: ExecutorId) => AccountSummary | undefined) | null = null;
   readonly #repo: Repo;
   readonly #vault: SecretVault;
   #accountPools: AccountPoolService | null = null;
   #executorInfo?: (executor: ExecutorId) => ExecutorInfo | null;
+  #nativePin: ((executor: ExecutorId) => AgentAuthHooks["pinAccount"]) | null = null;
   #resolveCustomApiKeyEnvVar: ((executor: ExecutorId) => string | null | undefined) | null = null;
 
   constructor(repo: Repo, vault: SecretVault, accountPools?: AccountPoolService | null) {
@@ -291,6 +301,14 @@ export class AuthResolver {
     );
   }
 
+  setNativePinResolver(resolve: (executor: ExecutorId) => AgentAuthHooks["pinAccount"]): void {
+    this.#nativePin = resolve;
+  }
+
+  setSharedLoginResolver(resolve: (executor: ExecutorId) => AccountSummary | undefined): void {
+    this.#sharedLogin = resolve;
+  }
+
   setCustomApiKeyEnvVarResolver(resolver: ((executor: ExecutorId) => string | null | undefined) | null): void {
     this.#resolveCustomApiKeyEnvVar = resolver;
   }
@@ -314,12 +332,14 @@ export class AuthResolver {
     target: {
       workspaceId: string;
       executor: ExecutorId;
-      authBindingOverride?: ExecutorBindingTarget | null | undefined;
+      authBindingOverride?: Agent["authBindingOverride"] | ExecutorBindingTarget | null | undefined;
       poolLease?: Agent["poolLease"];
       excludePoolMemberIds?: readonly string[];
       activePoolLeaseCounts?: ReadonlyMap<string, number>;
+      model?: string | null | undefined;
     },
     adoption: LibraryAdoption | null,
+    purpose: "launch" | "list_native_sessions" = "launch",
   ): ResolvedAgentLaunchAuth {
     const env: Record<string, string> = {};
     const extraArgs: string[] = [];
@@ -329,6 +349,13 @@ export class AuthResolver {
     let resolvedPoolMemberId: string | null = null;
     let resolvedPoolLabel: string | null = null;
     let resolvedTargetKey: string | null = "native_default";
+    let route: TurnAccountAttempt["route"] = "native_default";
+    let reference: string | null = null;
+    let organization: string | null = null;
+    let nativeIdentity: string | null = null;
+    const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
+    let revision: string | null = null;
+    let billing: TurnAccountAttempt["billing"] = "unknown";
 
     const binding = findEffectiveBinding(this.#repo, target.workspaceId, target.executor);
     if (binding) {
@@ -336,14 +363,35 @@ export class AuthResolver {
       if (binding.customBinary) binaryOverride = binding.customBinary;
     }
 
+    const checkRevision = (record: { configRevision?: string | undefined }) => {
+      const override = target.authBindingOverride;
+      if (
+        override &&
+        "expectedRevision" in override &&
+        override.expectedRevision !== undefined &&
+        override.expectedRevision !== (record.configRevision ?? null)
+      ) {
+        throw new AgentError(
+          "auth_required",
+          "The selected account configuration changed. Select it again before sending.",
+        );
+      }
+    };
     const applyConcreteTarget = (
       concrete:
         | { kind: "native_default" }
-        | { kind: "native_account"; accountId: string; workspaceAccountId?: string | null | undefined }
+        | {
+            kind: "native_account";
+            accountId: string;
+            provider?: string | undefined;
+            organizationId?: string | null | undefined;
+            workspaceAccountId?: string | null | undefined;
+          }
         | { kind: "host_credential"; credentialId: string }
         | { kind: "isolated_profile"; profileId: string },
     ) => {
       if (concrete.kind === "isolated_profile") {
+        route = concrete.kind;
         resolvedTargetKey = `profile:${concrete.profileId}`;
         const profile = this.#repo.agentProfile(concrete.profileId);
         if (!profile || profile.executor !== target.executor) {
@@ -352,29 +400,65 @@ export class AuthResolver {
             "This isolated account is no longer available. Choose another account.",
           );
         }
+        if (target.authBindingOverride?.kind === "isolated_profile") checkRevision(profile);
+        const account = profile.lastAccountSummary;
+        if (
+          purpose === "launch" &&
+          (profile.loginUnconfirmed ||
+            account?.status === "invalid" ||
+            account?.status === "expired" ||
+            (account?.expiresAt != null && account.expiresAt <= Date.now()))
+        ) {
+          throw new AgentError("auth_required", "Sign in to the selected isolated account again.");
+        }
         resolvedProfileId = profile.id;
+        reference = profile.id;
+        revision = profile.configRevision ?? null;
+        if (account?.organizationId && account.stableIdentity)
+          organization = hash([account.provider, account.organizationId]);
+        if (profile.lastAccountSummary?.authKind === "subscription_oauth") billing = "subscription";
         const cfg = profileLaunchConfig(profile, this.#vault);
         Object.assign(env, cfg.env);
         extraArgs.push(...cfg.extraArgs);
       } else if (concrete.kind === "host_credential") {
         resolvedTargetKey = `cred:${concrete.credentialId}`;
         const cred = this.#repo.vaultCredential(concrete.credentialId);
+        if (!cred || cred.kind === "mcp_secret" || cred.verifyStatus === "invalid") {
+          throw new AgentError("auth_required", "The selected credential is unavailable. Check your credentials.");
+        }
+        if (target.authBindingOverride?.kind === "host_credential") checkRevision(cred);
+        route = cred.kind === "custom_gateway" || cred.provider === "magpie" ? "gateway" : concrete.kind;
+        reference = cred.id;
+        revision = cred.configRevision ?? null;
+        if (isVerifiedMeteredCredential(cred)) billing = "metered";
+        if (cred.organizationId && route !== "gateway") organization = hash([cred.provider, cred.organizationId]);
         const secretRec = this.#vault.readSecrets(concrete.credentialId);
-        if (!cred || cred.kind === "mcp_secret" || !secretRec)
-          throw new AgentError("auth_required", "The selected credential is unavailable. Choose another account.");
+        if (!secretRec) {
+          throw new AgentError("auth_required", "The selected credential cannot be read. Check your credentials.");
+        }
         const customKeyVar = this.#resolveCustomApiKeyEnvVar?.(target.executor);
+        if (
+          customKeyVar === undefined &&
+          !isExecutorCompatibleWithProvider(target.executor, cred.provider, cred.kind) &&
+          !(cred.provider === "magpie" && cred.kind === "custom_gateway" && ["gemini", "agy"].includes(target.executor))
+        ) {
+          throw new AgentError("auth_required", "The selected credential does not support this executor.");
+        }
+        const credentialEnv: Record<string, string> = {};
+        if (target.executor === "goose" && env.GOOSE_PROVIDER?.trim())
+          credentialEnv.GOOSE_PROVIDER = env.GOOSE_PROVIDER;
         if (
           cred.provider === "magpie" &&
           cred.kind === "custom_gateway" &&
           ["kilo", "factory-droid", "minimax-code"].includes(target.executor) &&
           customKeyVar === undefined
         ) {
-          env[MAGPIE_ACP_URL_ENV] = resolveProviderBaseUrl("magpie", cred.baseUrl) ?? "";
-          env[MAGPIE_ACP_BINDING_ENV] = concrete.credentialId;
+          credentialEnv[MAGPIE_ACP_URL_ENV] = resolveProviderBaseUrl("magpie", cred.baseUrl) ?? "";
+          credentialEnv[MAGPIE_ACP_BINDING_ENV] = concrete.credentialId;
           const gatewayKey = secretRec.secrets.apiKey ?? secretRec.secrets.token ?? secretRec.secrets.bearerToken;
-          if (gatewayKey) env[MAGPIE_ACP_KEY_ENV] = gatewayKey;
+          if (gatewayKey) credentialEnv[MAGPIE_ACP_KEY_ENV] = gatewayKey;
           if (target.executor === "factory-droid" && secretRec.secrets.factoryApiKey) {
-            env.FACTORY_API_KEY = secretRec.secrets.factoryApiKey;
+            credentialEnv.FACTORY_API_KEY = secretRec.secrets.factoryApiKey;
           }
         } else {
           // Legacy custom definitions retain their original provider mapping, even after promotion.
@@ -384,23 +468,44 @@ export class AuthResolver {
             cred.kind,
             cred.baseUrl,
             secretRec.secrets,
-            env,
+            credentialEnv,
           );
         }
         const rawKey = secretRec.secrets.apiKey ?? secretRec.secrets.token ?? secretRec.secrets.bearerToken ?? "";
         if (customKeyVar && rawKey) {
-          env[customKeyVar] = rawKey;
+          credentialEnv[customKeyVar] = rawKey;
         }
+        if (!Object.keys(credentialEnv).length || (cred.kind === "api_key" && !rawKey.trim())) {
+          throw new AgentError("auth_required", "No usable login for the selected credential.");
+        }
+        Object.assign(env, credentialEnv);
       } else if (concrete.kind === "native_account") {
-        if (!this.nativeAccountMatches(target.executor, target.workspaceId, concrete)) {
+        route = concrete.kind;
+        const launch = this.#nativePin?.(target.executor)?.(concrete);
+        if (launch && (Object.keys(launch.env).length || launch.extraArgs.length)) {
+          Object.assign(env, launch.env);
+          extraArgs.push(...launch.extraArgs);
+          resolvedTargetKey = `native:${JSON.stringify([concrete.provider, concrete.accountId, concrete.workspaceAccountId, concrete.organizationId])}`;
+        } else if (
+          !concrete.provider &&
+          !concrete.workspaceAccountId &&
+          !concrete.organizationId &&
+          this.nativeAccountMatches(target.executor, target.workspaceId, concrete)
+        ) {
+          resolvedTargetKey = `native:${concrete.accountId}`;
+        } else {
           throw new AgentError(
             "auth_required",
-            "The selected native account could not be confirmed. Check the native account or use an isolated profile.",
+            "Cannot pin this native account. Use an isolated login or follow the shared login.",
           );
         }
-        resolvedTargetKey = `native:${concrete.accountId}`;
       } else {
         resolvedTargetKey = "native_default";
+        const active = this.#sharedLogin?.(target.executor);
+        if (active?.id && active.stableIdentity !== false) {
+          nativeIdentity = hash([active.provider, active.id, active.workspaceAccountId, active.organizationId]);
+          if (active.organizationId) organization = hash([active.provider, active.organizationId]);
+        }
       }
     };
 
@@ -408,18 +513,24 @@ export class AuthResolver {
     if (effectiveTarget.kind === "account_pool") {
       resolvedPoolId = effectiveTarget.poolId;
       const selection = this.#accountPools?.selectMember(effectiveTarget.poolId, {
+        workspaceId: target.workspaceId,
+        model: target.model,
         currentLease: target.poolLease,
         excludeMemberIds: target.excludePoolMemberIds,
         activeLeaseCounts: target.activePoolLeaseCounts,
       });
-      if (!selection || selection.pool.executor !== target.executor)
-        throw new AgentError("auth_required", "The selected account pool is unavailable. Choose another account.");
-      // Discovery and imports also use this resolver, without a prior turn lease check.
+      if (!selection || selection.pool.executor !== target.executor) {
+        throw new AgentError("auth_required", "The selected account pool is unavailable for this executor.");
+      }
+      checkRevision(selection.pool);
       if (selection.kind === "exhausted")
         throw new AgentError(
           selection.earliestRecoveryAt === null ? "auth_required" : "rate_limited",
           "No account in the selected pool is available. Check account health or choose another account.",
         );
+      if (target.poolLease?.poolId === selection.pool.id && target.poolLease.targetKey !== selection.targetKey) {
+        throw new AgentError("auth_required", "The account pool assignment changed. Review it before sending.");
+      }
       resolvedPoolMemberId = selection.member.id;
       resolvedPoolLabel = selection.label;
       resolvedTargetKey = accountPoolMemberTargetKey(selection.member.target);
@@ -483,6 +594,17 @@ export class AuthResolver {
       env,
       extraArgs,
       binaryOverride,
+      organization,
+      accountRoute: {
+        source: target.authBindingOverride ? "conversation" : (binding?.scope.kind ?? "native"),
+        route,
+        reference,
+        revision,
+        billing,
+        poolId: resolvedPoolId,
+        memberId: resolvedPoolMemberId,
+        subject: hash([target.executor, resolvedTargetKey, revision, nativeIdentity]),
+      },
       ...(scopedBinding ? { scopedBinding: true } : {}),
       resolvedPoolId,
       resolvedPoolMemberId,
@@ -496,6 +618,7 @@ export class AuthResolver {
     return this.resolveForTarget(
       {
         workspaceId: agent.workspaceId,
+        model: agent.model,
         executor: agent.executor,
         authBindingOverride: agent.authBindingOverride,
         poolLease: agent.poolLease,

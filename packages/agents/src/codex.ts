@@ -580,11 +580,14 @@ async function probeCodexAppServer(
       const sessionEntries = arr(sessionsRes?.accounts ?? sessionsRes?.sessions ?? sessionsRes?.data);
       for (const rawEntry of sessionEntries) {
         const entry = obj(rawEntry);
-        const entryId = str(entry.accountId) || str(entry.id) || str(entry.email);
+        const entryId = str(entry.accountId) || str(entry.id);
         if (!entryId) continue;
         const isActive = entry.isActive === true || entry.active === true;
         accounts.push({
           id: entryId,
+          stableIdentity: true,
+          ...(str(entry.workspaceAccountId) ? { workspaceAccountId: str(entry.workspaceAccountId) } : {}),
+          ...(str(entry.organizationId) ? { organizationId: str(entry.organizationId) } : {}),
           provider: "openai",
           source: "native_store",
           authKind: "subscription_oauth",
@@ -604,7 +607,7 @@ async function probeCodexAppServer(
       if (accType) {
         const activeEmail = str(acc.email) || null;
         const activePlan = str(acc.planType) || rateLimitPlan || null;
-        const activeId = str(acc.accountId) || activeEmail || accType;
+        const activeId = str(acc.accountId);
         if (!accounts.some((a) => a.isActive)) {
           const authKind: AccountSummary["authKind"] = effectiveEndpoint
             ? "custom_gateway"
@@ -612,7 +615,11 @@ async function probeCodexAppServer(
               ? "subscription_oauth"
               : "api_key";
           accounts.unshift({
-            id: activeId,
+            id: activeId || `unverified:${accType}`,
+            stableIdentity: Boolean(activeId),
+            ...(str(acc.workspaceAccountId) ? { workspaceAccountId: str(acc.workspaceAccountId) } : {}),
+            ...(str(acc.workspaceAccountId) ? { workspaceAccountId: str(acc.workspaceAccountId) } : {}),
+            ...(str(acc.organizationId) ? { organizationId: str(acc.organizationId) } : {}),
             provider: configGateway.provider || "openai",
             source: env.OPENAI_API_KEY?.trim() && accType === "apiKey" ? "host_env" : "native_store",
             authKind,
@@ -637,8 +644,8 @@ async function probeCodexAppServer(
             topology: "single-account",
             state: "authenticated",
             accounts,
-            activeAccountId: active?.id ?? null,
-            canSwitchAccount: accounts.length > 1,
+            activeAccountId: active?.stableIdentity === false ? null : (active?.id ?? null),
+            canSwitchAccount: accounts.length > 1 && active?.stableIdentity !== false,
             canLogout: true,
             supportsIsolatedProfiles: true,
             methods: codexAuthMethods,
@@ -1441,6 +1448,9 @@ class CodexSession implements AgentSession {
   #collabInputs = new Map<string, { prompt: string; model: string }>();
   // When attaching to an existing thread we have no in-memory turn cursor.
   #resumedAt = new Map<string, number>();
+  // A successful resume may only report the child's previous (interrupted)
+  // turn. Wait for the same parent to submit new work before opening a card.
+  #pendingResumes = new Map<string, string | null>();
   #settledChildren = new Set<string>();
   #subagents = new Map<
     string,
@@ -1481,6 +1491,7 @@ class CodexSession implements AgentSession {
   #sampleUnsupported = false;
   // Undefined until the first authoritative read. A null read clears a persisted projection.
   #goal: NativeGoal | null | undefined;
+  #goalRequest = 0;
   #goalRevision = 0;
   #goalUpdatedAt: number | null = null;
   #startingGoal = false;
@@ -1885,7 +1896,8 @@ class CodexSession implements AgentSession {
 
   async #applyGoal(action: NativeGoalAction): Promise<NativeGoal | null> {
     const threadId = this.#threadId;
-    const revision = ++this.#goalRevision;
+    const request = ++this.#goalRequest;
+    const revision = this.#goalRevision;
     const preserveStatus = action.kind === "edit" || (action.kind === "budget" && !action.resume);
     const result =
       action.kind === "refresh"
@@ -1906,8 +1918,23 @@ class CodexSession implements AgentSession {
     const empty = action.kind === "clear" || (action.kind === "refresh" && result.goal == null);
     const goal = empty ? null : this.#readGoal(result.goal);
     if (!empty && !goal) throw new AgentError("protocol_error", "Invalid native goal response");
-    // Validate the acknowledgement even if a push or a newer operation won the race.
-    if (revision !== this.#goalRevision) return this.#goal ?? null;
+    // A newer request always wins. Codex can flush usage for the old status
+    // before acknowledging a pause/resume. If the two disagree, read back once
+    // while the native start is still armed. Never replay the mutation.
+    if (request !== this.#goalRequest) return this.#goal ?? null;
+    if (revision !== this.#goalRevision) {
+      if (
+        (action.kind === "pause" || action.kind === "resume" || (action.kind === "budget" && action.resume)) &&
+        goal &&
+        this.#goal &&
+        this.#goal.status !== "complete" &&
+        this.#goal.objective === goal.objective &&
+        this.#goal.status !== goal.status
+      ) {
+        return this.#applyGoal({ kind: "refresh" });
+      }
+      return this.#goal ?? null;
+    }
     this.#publishGoal(goal, num(obj(result.goal).updatedAt));
     return this.#goal ?? null;
   }
@@ -1989,6 +2016,7 @@ class CodexSession implements AgentSession {
     this.#seenQuestionMessages.clear();
     this.#startedTools.clear();
     this.#collabInputs.clear();
+    this.#pendingResumes.clear();
     this.#settledChildren.clear();
     this.#suppressedWaitTools.clear();
     this.#fileChanges.clear();
@@ -3908,13 +3936,21 @@ class CodexSession implements AgentSession {
       }
       const state = obj(states[rid]);
       const status = str(state.status);
+      if (completed && tool === "resumeAgent") {
+        if (!child && !failed && status !== "notFound" && status !== "errored")
+          this.#pendingResumes.set(rid, parentSubagentId);
+        else this.#pendingResumes.delete(rid);
+      }
+      if (tool === "closeAgent" || tool === "interruptAgent") this.#pendingResumes.delete(rid);
       // sendInput returns the receiver's *previous* state. Its result cannot
       // settle the new turn or replace the title and original spawn link.
       if (followUp) {
+        const resumed = this.#pendingResumes.get(rid) === parentSubagentId;
+        if (resumed) this.#pendingResumes.delete(rid);
         if (
           !failed &&
           status !== "notFound" &&
-          (child || status === "running" || status === "pendingInit" || status === "completed") &&
+          (child || resumed || status === "running" || status === "pendingInit" || status === "completed") &&
           (child?.status !== "running" || !child.promptEmitted)
         ) {
           this.#ensureCodexSubagent(rid, { parentSubagentId, prompt });

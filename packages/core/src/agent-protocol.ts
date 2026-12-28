@@ -155,6 +155,7 @@ export const AgentCapabilities = z.object({
 export type AgentCapabilities = z.infer<typeof AgentCapabilities>;
 
 export const ExecutorInfo = z.object({
+  accountRoutingVersion: z.number().int().positive().optional(),
   id: ExecutorId,
   name: z.string(),
   kind: z.enum(["builtin", "external"]),
@@ -903,6 +904,12 @@ export interface AgentProtocolLoginHandle {
 export type EnvRecord = Record<string, string | undefined>;
 
 export interface AgentAuthHooks {
+  pinAccount?(target: {
+    accountId: string;
+    provider?: string | undefined;
+    organizationId?: string | null | undefined;
+    workspaceAccountId?: string | null | undefined;
+  }): { env: Record<string, string>; extraArgs: string[] } | null;
   startProtocolLogin?(params: {
     methodId: string;
     inputs: Record<string, string>;
@@ -912,6 +919,7 @@ export interface AgentAuthHooks {
   switchAccount?(params: {
     accountId: string;
     provider?: string | null;
+    organizationId?: string | null;
     workspaceAccountId?: string | null;
     env: EnvRecord;
     extraArgs?: string[];

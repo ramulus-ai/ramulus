@@ -1,4 +1,6 @@
 // Public entry for @ramulus/core. Responsibilities and boundaries: ../README.md
+
+export * from "./account-routing.ts";
 export * from "./accounts.ts";
 export * from "./agent-access.ts";
 export * from "./agent-errors.ts";
@@ -83,6 +85,13 @@ export * from "./skills.ts";
 export * from "./skills-meta.ts";
 export * from "./spec.ts";
 export * from "./studio.ts";
+export * from "./studio-captions.ts";
+export { StudioEffect, type StudioEffectPart, type StudioZoomEffect } from "./studio-effect-model.ts";
+export * from "./studio-effects.ts";
+export * from "./studio-framing.ts";
+export * from "./studio-style.ts";
+export * from "./studio-suggestions.ts";
+export * from "./studio-transcript.ts";
 export * from "./terminal-stream.ts";
 export * from "./text-bounds.ts";
 export * from "./usage.ts";

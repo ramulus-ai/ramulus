@@ -8,6 +8,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -43,6 +44,7 @@ export function MenuIcon({ name }: { name: IconName }) {
 }
 
 export interface MenuItem {
+  search?: { label: string; placeholder?: string; empty: string };
   label?: string;
   sub?: string;
   icon?: IconName;
@@ -57,6 +59,7 @@ export interface MenuItem {
   disabled?: boolean | string;
   danger?: boolean;
   checked?: boolean;
+  sheetAutoFocus?: boolean;
   sep?: boolean;
   group?: string;
   more?: boolean;
@@ -80,6 +83,8 @@ export interface PopOptions {
   lockX?: boolean;
   /** Clicking the same anchor while its popover is already open dismisses it instead of reopening. */
   toggle?: boolean;
+  /** Dismiss when an ancestor of the anchor scrolls. Scrolling the menu itself stays local. */
+  dismissOnAnchorScroll?: boolean;
   /** Re-resolve the anchor if the original element unmounts mid-session (e.g. avatar moving between dock, rail, and topbar). */
   resolveAnchor?: () => { anchor: HTMLElement; side?: Side; align?: Align } | null;
   onClose?: () => void;
@@ -112,6 +117,7 @@ interface ConfirmOptions extends Pick<DialogOptions, "illustration"> {
   body?: ReactNode;
   ok?: string;
   danger?: boolean;
+  focusCancel?: boolean;
   /** Optional "Don't show again" switch rendered inside the confirm dialog; invoked only when confirmed. */
   dontAskAgain?: {
     label: string;
@@ -540,8 +546,17 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
     let lockedX: number | null = null;
     let lockedSide: "top" | "bottom" | null = null;
     const ro = new ResizeObserver(() => reposition(false));
+    let panelObserver: MutationObserver | undefined;
     const bindAnchor = (node: HTMLElement) => {
       if (!node.isConnected) return;
+      const panel = node.closest<HTMLElement>("[data-tab-panel]");
+      if (panel) {
+        const tabKey = panel.dataset.tabPanel;
+        panelObserver = new MutationObserver(() => {
+          if (panel.dataset.inactive === "true" || panel.dataset.tabPanel !== tabKey) close(true);
+        });
+        panelObserver.observe(panel, { attributes: true, attributeFilter: ["data-inactive", "data-tab-panel"] });
+      }
       // A context menu can originate on a disclosure. Preserve its expanded state.
       if (opts.point) {
         if (opts.role === "menu") node.dataset.contextMenuOpen = "true";
@@ -552,6 +567,7 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
       ro.observe(node);
     };
     const unbindAnchor = (node: HTMLElement) => {
+      panelObserver?.disconnect();
       if (opts.point) {
         if (opts.role === "menu") delete node.dataset.contextMenuOpen;
         return;
@@ -647,6 +663,7 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
       // cannot move the anchor; re-placing would temporarily expand maxHeight and reset scrollTop.
       if (target instanceof Node && el.contains(target)) return;
       if (!opts.point && target instanceof Node && target !== document && !target.contains(activeAnchor)) return;
+      if (opts.dismissOnAnchorScroll && !opts.point) return close(true);
       reposition(false);
     };
     const onObserve = () => reposition(false);
@@ -665,9 +682,8 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
     if (opts.focus !== false) {
       const isVirtualKbd = document.documentElement.dataset.kbdMode === "virtual";
       if (mobileSheet) {
-        // On touch bottom sheets, only auto-focus explicit [autofocus] fields; otherwise focus the sheet
-        // container silently so Escape works without painting a sticky green focus ring on the first row.
-        const auto = el.querySelector<HTMLElement>("[autofocus]");
+        const auto = el.querySelector<HTMLElement>("[autofocus], [data-sheet-autofocus]");
+        if (!auto) el.tabIndex = -1;
         (auto ?? el).focus({ preventScroll: true });
       } else {
         const selector = isVirtualKbd
@@ -715,7 +731,6 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
         >
           <div
             ref={ref}
-            tabIndex={-1}
             className={`pop is-sheet${opts.cls ? ` ${opts.cls}` : ""}`}
             style={{
               position: "static",
@@ -804,7 +819,19 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
   const pendingReturnIdxRef = useRef<number | null>(null);
 
   const activeLevel = trail[trail.length - 1] ?? null;
-  const visibleItems = useMemo(() => normalizeMenuItems(activeLevel ? activeLevel.items : items), [activeLevel, items]);
+  const levelItems = activeLevel?.items ?? items;
+  const search = levelItems[0]?.search;
+  const [query, setQuery] = useState("");
+  const [filterHeight, setFilterHeight] = useState<number>();
+  const visibleItems = useMemo(() => {
+    if (!search) return normalizeMenuItems(levelItems);
+    const term = query.trim().toLocaleLowerCase();
+    const options = levelItems.slice(1);
+    if (!term) return normalizeMenuItems(options);
+    return options.filter((item) =>
+      [item.label, item.sub, item.r].some((text) => text?.toLocaleLowerCase().includes(term)),
+    );
+  }, [levelItems, query, search]);
 
   const openSubmenu = useCallback(
     (item: MenuItem, index: number) => {
@@ -813,6 +840,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
       triggerHaptic(shell?.platform, shell?.ui, "selection");
       const scroller = bodyRef.current?.closest<HTMLElement>(".rsheet-body");
       if (scroller) sheetScroll.current.push(scroller.scrollTop);
+      setQuery("");
       setNavDir("forward");
       setTrail((prev) => [...prev, { label: item.label ?? "", items: childItems, returnIndex: index }]);
     },
@@ -820,6 +848,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
   );
 
   const goBack = useCallback(() => {
+    setQuery("");
     setNavDir("back");
     setTrail((prev) => {
       if (!prev.length) return prev;
@@ -840,6 +869,9 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
     if (isTouchSheet) {
       const scroller = el.closest<HTMLElement>(".rsheet-body");
       if (scroller) scroller.scrollTop = trail.length > prevDepth ? 0 : (sheetScroll.current.pop() ?? 0);
+      if (trail.length > prevDepth) {
+        el.querySelector<HTMLElement>("[data-sheet-autofocus]")?.focus({ preventScroll: true });
+      }
       pendingReturnIdxRef.current = null;
       return;
     }
@@ -857,10 +889,11 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
     }
   }, [trail.length]);
 
-  return (
+  const body = (
     <div
       ref={bodyRef}
       key={`${trail.length}-${navDir}`}
+      {...(items[0]?.search ? { role: "menu", "aria-label": search?.label ?? activeLevel?.label } : {})}
       className={`m-body${navDir === "forward" && trail.length > 0 ? " is-sub" : navDir === "back" ? " is-back" : ""}`}
     >
       {activeLevel ? (
@@ -900,6 +933,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
             key={key}
             type="button"
             data-menu-idx={i}
+            data-sheet-autofocus={it.sheetAutoFocus || undefined}
             className={`mi${sub ? " opt" : ""}${it.preview ? " has-preview" : ""}${it.danger ? " danger" : ""}`}
             {...(it.checked === undefined
               ? { role: "menuitem" }
@@ -961,6 +995,50 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
       })}
     </div>
   );
+  if (!search) return body;
+  return (
+    <div className="m-filter" style={{ minHeight: query ? filterHeight : undefined }}>
+      <label className="input-wrap">
+        <Icon name="search" cls="sm" />
+        <input
+          type="search"
+          data-escape-clear=""
+          value={query}
+          placeholder={search.placeholder ?? search.label}
+          aria-label={search.label}
+          onChange={(event) => {
+            if (!query) {
+              const surface = event.currentTarget.closest<HTMLElement>(".rsheet-body, .pop:not(.is-sheet)");
+              if (surface) {
+                const style = getComputedStyle(surface);
+                const inset = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+                setFilterHeight(Math.max(0, surface.clientHeight - inset));
+              }
+            }
+            setQuery(event.currentTarget.value);
+          }}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              event.stopPropagation();
+              setQuery("");
+            } else if (event.key === "ArrowDown") {
+              event.preventDefault();
+              event.stopPropagation();
+              bodyRef.current?.querySelector<HTMLElement>(".mi:not([aria-disabled=true])")?.focus();
+            }
+          }}
+        />
+      </label>
+      {body}
+      {!visibleItems.length && (
+        <div role="status" className="mgroup">
+          {search.empty}
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface DialogDragState {
@@ -989,7 +1067,9 @@ const Dialog = memo(function Dialog({
   const shell = useContext(ShellContext);
   const veil = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
   const body = useRef<HTMLDivElement>(null);
+  const descriptionId = useId();
   const dragRef = useRef<DialogDragState | null>(null);
   const dragRafRef = useRef<number | null>(null);
   const contactsRef = useRef<AbortController | undefined>(undefined);
@@ -1022,14 +1102,18 @@ const Dialog = memo(function Dialog({
   useLayoutEffect(() => {
     const d = box.current;
     if (!d) return;
-    const ret = document.activeElement as HTMLElement | null;
+    opener.current ??= document.activeElement as HTMLElement | null;
+    const ret = opener.current;
     // On touch/virtual keyboard devices, avoid aggressively popping the soft keyboard on dialog open unless autofocus is explicit.
     const isVirtualKbd = document.documentElement.dataset.kbdMode === "virtual";
-    const explicitAuto = d.querySelector<HTMLElement>("[autofocus]");
+    const explicitAuto = d.querySelector<HTMLElement>("[autofocus], [data-dialog-autofocus]");
     const f = isVirtualKbd
       ? explicitAuto
       : (explicitAuto ?? d.querySelector<HTMLElement>(".dlg-b input,.dlg-b textarea,.dlg-b select,.dlg-f .primary"));
-    f?.focus({ preventScroll: true });
+    if (!d.contains(document.activeElement)) {
+      f?.focus({ preventScroll: true });
+      if (!d.contains(document.activeElement)) d.focus({ preventScroll: true });
+    }
 
     // Smooth GPU sheet rise on mobile (distance-adaptive, blur-paused, cancellable by keyboard-motion if autofocus opens IME).
     if (
@@ -1425,10 +1509,12 @@ const Dialog = memo(function Dialog({
     >
       <div
         ref={box}
+        tabIndex={-1}
         className={`dlg${mobileTier ? " is-mobile-sheet" : ""}${Illustration ? " illustrated" : ""} ${opts.cls ?? ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={opts.title}
+        aria-describedby={opts.cls === "confirm" ? descriptionId : undefined}
       >
         {mobileTier && closable ? (
           <div
@@ -1468,6 +1554,7 @@ const Dialog = memo(function Dialog({
         {opts.sub ? <div className="dlg-sub">{opts.sub}</div> : null}
         <div
           ref={body}
+          id={opts.cls === "confirm" ? descriptionId : undefined}
           className="dlg-b"
           onPointerDown={(e) => onDragStart(e, "body")}
           onPointerMove={onDragMove}
@@ -1967,7 +2054,7 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
             ? { cls: "menu-with-previews", ...(opts.point ? { side: "right" as const } : {}) }
             : {}),
           ...opts,
-          role: "menu",
+          role: items[0]?.search ? "dialog" : "menu",
         }),
       dialog: (render, opts) => {
         const id = ids.current++;
@@ -2261,20 +2348,23 @@ function ConfirmFoot({ o, done }: { o: ConfirmOptions; done: (v: boolean) => voi
   const t = useT();
   const shell = useContext(ShellContext);
   const mobileTier = useFormTier() === "mobile";
-  const cancel = useRef<HTMLButtonElement>(null);
-  const ok = useRef<HTMLButtonElement>(null);
+  const focusCancel = o.danger || o.focusCancel;
   useEffect(() => {
-    (o.danger ? cancel : ok).current?.focus();
     triggerHaptic(shell?.platform, shell?.ui, o.danger ? "warning" : "light");
   }, [o.danger, shell]);
   return (
     <>
       {!mobileTier && !o.illustration ? <span className="sp" /> : null}
-      <button ref={cancel} type="button" className="btn ghost" onClick={() => done(false)}>
+      <button
+        data-dialog-autofocus={focusCancel || undefined}
+        type="button"
+        className="btn ghost"
+        onClick={() => done(false)}
+      >
         {t("common.cancel")}
       </button>
       <button
-        ref={ok}
+        data-dialog-autofocus={!focusCancel || undefined}
         type="button"
         className={`btn ${o.danger ? "danger solid" : "primary"}`}
         onClick={() => {

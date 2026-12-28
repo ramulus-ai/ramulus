@@ -2,8 +2,10 @@ import { type FileEntry, type StudioAsset, type StudioProject, studioBackdrop, s
 import { useEffect, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { Seg } from "../settings/controls.tsx";
 import { useShell } from "../shell/context.ts";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
+import { currentOutputs, projectPhase } from "./StudioExport.tsx";
 import { useStudioMedia } from "./studio-media.tsx";
 import { timecode } from "./timeline.ts";
 
@@ -22,7 +24,8 @@ function ProjectCard({
     locale = useLocale();
   const ref = useRef<HTMLButtonElement>(null);
   const [seen, setSeen] = useState(false);
-  const poster = p.outputs?.cover ?? p.timeline.wallpaper;
+  const delivered = p.outputs?.delivery ? currentOutputs(p) : p.outputs;
+  const poster = delivered?.cover ?? p.timeline.wallpaper;
   useEffect(() => {
     const node = ref.current;
     if (!node || !poster || seen) return;
@@ -39,7 +42,7 @@ function ProjectCard({
     observer.observe(node);
     return () => observer.disconnect();
   }, [poster, seen]);
-  const cover = useStudioMedia(workspace, seen ? poster : undefined, p.outputs?.cover ? "stream" : "thumbnail");
+  const cover = useStudioMedia(workspace, seen ? poster : undefined, delivered?.cover ? "stream" : "thumbnail");
   return (
     <button ref={ref} type="button" className="vs-card" data-status={p.status} disabled={busy} onClick={open}>
       <span className="vs-poster" style={{ background: studioBackdrop(p.timeline) }}>
@@ -48,9 +51,7 @@ function ProjectCard({
       </span>
       <b className="ell">{p.title}</b>
       <small>
-        <span>
-          {p.status === "processing" && p.progress === "render" ? t("studio.shelf.rendering") : t(`studio.${p.status}`)}
-        </span>
+        <span>{projectPhase(p, t)}</span>
         {new Date(p.updatedAt).toLocaleDateString(locale, { month: "short", day: "numeric" })}
       </small>
     </button>
@@ -111,11 +112,15 @@ export function SourceInput({
   workspace,
   kind,
   value,
+  assetName,
+  shownInShelf,
   change,
 }: {
   workspace: string;
   kind: Kind;
   value: string;
+  assetName?: string | undefined;
+  shownInShelf?: boolean;
   change: (value: string) => void;
 }) {
   const [dir, setDir] = useState<string | null>(null),
@@ -146,44 +151,71 @@ export function SourceInput({
     return () => ac.abort();
   }, [dir, host, workspace, kind]);
   const label = t(`studio.${kind}`);
+  const selected = !!assetName && !!shownInShelf;
   return (
-    <div className="vs-source">
+    <div className="vs-source" data-selected={selected}>
       <div className="vs-inline">
-        <label className="vs-inline">
-          <Icon
-            name={
-              kind === "screen"
-                ? "film"
-                : kind === "mic"
-                  ? "mic"
-                  : kind === "camera"
-                    ? "camera"
-                    : kind === "system"
-                      ? "volume"
-                      : "type"
-            }
-            cls="sm"
-          />
-          <span>{label}</span>
-          <input
-            className="input"
-            aria-label={label}
-            placeholder={kind === "screen" ? t("studio.shelf.video") : t("common.optional")}
-            value={value}
-            onChange={(e) => change(e.target.value)}
-          />
-        </label>
+        {selected ? (
+          <button type="button" className="btn ghost sm vs-deselect" onClick={() => change("")}>
+            <Icon name="x" cls="sm" />
+            {t("studio.assets.clear", { name: label })}
+          </button>
+        ) : (
+          <div className="vs-inline vs-source-value">
+            <Icon
+              name={
+                kind === "screen"
+                  ? "film"
+                  : kind === "mic"
+                    ? "mic"
+                    : kind === "camera"
+                      ? "camera"
+                      : kind === "system"
+                        ? "volume"
+                        : "type"
+              }
+              cls="sm"
+            />
+            <span>{label}</span>
+            {assetName ? (
+              <div className="vs-source-file">
+                <Icon name="check" cls="sm" />
+                <span className="ell" title={assetName}>
+                  {assetName}
+                </span>
+                <button
+                  type="button"
+                  className="ibtn"
+                  aria-label={t("studio.assets.clear", { name: label })}
+                  title={t("studio.assets.clear", { name: label })}
+                  onClick={() => change("")}
+                >
+                  <Icon name="x" cls="sm" />
+                </button>
+              </div>
+            ) : (
+              <input
+                className="input"
+                aria-label={label}
+                placeholder={kind === "screen" ? t("studio.shelf.video") : t("common.optional")}
+                value={value}
+                onChange={(e) => change(e.target.value)}
+              />
+            )}
+          </div>
+        )}
         <button
           type="button"
-          className="btn ghost sm"
+          className="btn ghost sm vs-browse"
           aria-expanded={dir !== null}
-          aria-label={t("studio.shelf.browse", { name: label })}
+          aria-label={dir === null ? t("studio.shelf.browse", { name: label }) : t("common.close")}
           onClick={() => setDir(dir === null ? "" : null)}
         >
           <Icon name={dir === null ? "folder" : "x"} cls="sm" />
           {dir === null ? t("studio.shelf.select") : t("common.close")}
         </button>
       </div>
+      {kind === "screen" && !assetName && value.trim() ? <small>{t("studio.relative")}</small> : null}
       {dir !== null ? (
         <div className="vs-files">
           {dir ? (
@@ -225,12 +257,14 @@ export function SourceInput({
 function StudioAssetCard({
   workspace,
   asset,
+  selected,
   busy,
   onSelect,
   onDelete,
 }: {
   workspace: string;
   asset: StudioAsset;
+  selected: boolean;
   busy: boolean;
   onSelect: (asset: StudioAsset) => void;
   onDelete: (asset: StudioAsset) => void;
@@ -253,27 +287,50 @@ function StudioAssetCard({
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
-  const media = useStudioMedia(workspace, seen ? asset.path : undefined);
+  const media = useStudioMedia(
+    workspace,
+    seen && (asset.kind === "image" || asset.kind === "video") ? asset.path : undefined,
+  );
+  const locale = useLocale();
+  const size = new Intl.NumberFormat(locale, {
+    style: "unit",
+    unit: asset.size >= 1e6 ? "megabyte" : "kilobyte",
+    maximumFractionDigits: 1,
+  }).format(asset.size / (asset.size >= 1e6 ? 1e6 : 1e3));
   return (
     <article ref={ref} className="vs-asset-card">
-      <button type="button" className="vs-asset-preview" disabled={busy} onClick={() => onSelect(asset)}>
-        {media?.url && asset.kind === "image" ? <img src={media.url} alt="" /> : null}
-        {media?.url && asset.kind === "video" ? <video src={media.url} muted preload="metadata" /> : null}
-        {!media?.url ? <Icon name={asset.kind === "audio" ? "mic" : "film"} /> : null}
-      </button>
-      <div className="vs-asset-meta">
-        <b className="ell" title={asset.name}>
-          {asset.name}
-        </b>
-        <small>
-          {asset.kind} · {Math.max(1, Math.round(asset.size / 1024))} KB
-          {asset.referencedBy ? ` · ${t("studio.assets.used", { count: asset.referencedBy })}` : ""}
-        </small>
-      </div>
       <button
         type="button"
-        className="btn sm ghost"
+        className="vs-asset-select"
+        disabled={busy}
+        onClick={() => onSelect(asset)}
+        aria-label={asset.name}
+        aria-pressed={selected}
+      >
+        <span className="vs-asset-preview">
+          {media?.url && asset.kind === "image" ? <img src={media.url} alt="" /> : null}
+          {media?.url && asset.kind === "video" ? <video src={media.url} muted preload="metadata" playsInline /> : null}
+          {!media?.url ? (
+            <Icon name={asset.kind === "audio" ? "mic" : asset.kind === "other" ? "type" : "film"} />
+          ) : null}
+          {selected ? <Icon name="check" cls="sm" /> : null}
+        </span>
+        <span className="vs-asset-meta">
+          <b className="ell" title={asset.name}>
+            {asset.name}
+          </b>
+          <small>
+            {asset.durationMs ? `${timecode(asset.durationMs, locale, false)} · ` : ""}
+            {size}
+            {asset.referencedBy ? ` · ${t("studio.assets.used", { count: asset.referencedBy })}` : ""}
+          </small>
+        </span>
+      </button>
+      <button
+        type="button"
+        className="ibtn vs-asset-remove"
         disabled={busy || asset.referencedBy > 0}
+        aria-label={`${t("studio.assets.delete")} · ${asset.name}`}
         title={asset.referencedBy > 0 ? t("studio.assets.inUse") : t("studio.assets.delete")}
         onClick={() => onDelete(asset)}
       >
@@ -288,6 +345,7 @@ export function StudioAssetShelf({
   assets,
   busy,
   target,
+  selectedPath,
   state,
   onTargetChange,
   onImport,
@@ -298,8 +356,9 @@ export function StudioAssetShelf({
   assets: StudioAsset[];
   state: "loading" | "ready" | "error";
   busy: boolean;
-  target: "screen" | "camera" | "mic" | "system" | "subtitles";
-  onTargetChange: (target: "screen" | "camera" | "mic" | "system" | "subtitles") => void;
+  target: Kind;
+  selectedPath: string;
+  onTargetChange: (target: Kind) => void;
   onImport: (files: FileList) => void;
   onSelect: (asset: StudioAsset) => void;
   onDelete: (asset: StudioAsset) => void;
@@ -309,10 +368,7 @@ export function StudioAssetShelf({
   return (
     <section className="vs-assets" aria-label={t("studio.assets.title")}>
       <div className="vs-row vs-assets-head">
-        <div>
-          <strong>{t("studio.assets.title")}</strong>
-          <small>{t("studio.assets.desc")}</small>
-        </div>
+        <strong>{t("studio.assets.title")}</strong>
         <input
           ref={input}
           hidden
@@ -324,26 +380,28 @@ export function StudioAssetShelf({
             event.target.value = "";
           }}
         />
-        <button type="button" className="btn primary" disabled={busy} onClick={() => input.current?.click()}>
-          <Icon name="importData" cls="sm" />
+        <button
+          type="button"
+          className={assets.length ? "btn" : "btn primary"}
+          disabled={busy}
+          onClick={() => input.current?.click()}
+        >
+          <Icon name="plus" cls="sm" />
           {t("studio.assets.import")}
         </button>
       </div>
+      <small>{t("studio.assets.desc")}</small>
       {assets.length ? (
-        <fieldset className="vs-inline vs-asset-targets">
-          <legend className="sr-only">{t("studio.assets.useAs")}</legend>
-          {(["screen", "camera", "mic", "system", "subtitles"] as const).map((kind) => (
-            <button
-              key={kind}
-              type="button"
-              className={`btn sm${target === kind ? " primary" : ""}`}
-              aria-pressed={target === kind}
-              onClick={() => onTargetChange(kind)}
-            >
-              {t(`studio.${kind}`)}
-            </button>
-          ))}
-        </fieldset>
+        <Seg
+          className="vs-asset-targets"
+          label={t("studio.assets.useAs")}
+          value={target}
+          options={(["screen", "camera", "mic", "system", "subtitles"] as const).map(
+            (kind) => [kind, t(`studio.${kind}`)] as const,
+          )}
+          disabled={busy}
+          onChange={onTargetChange}
+        />
       ) : null}
       {assets.length ? (
         <div className="vs-asset-grid">
@@ -352,21 +410,18 @@ export function StudioAssetShelf({
               key={asset.id}
               workspace={workspace}
               asset={asset}
+              selected={selectedPath === asset.path}
               busy={busy}
               onSelect={onSelect}
               onDelete={onDelete}
             />
           ))}
         </div>
-      ) : (
+      ) : state !== "ready" ? (
         <p className="vs-assets-empty" role="status">
-          {state === "loading" ? (
-            <SurfacePending variant="inline" />
-          ) : (
-            t(state === "error" ? "studio.shelf.error" : "studio.assets.empty")
-          )}
+          {state === "loading" ? <SurfacePending variant="inline" /> : t("studio.shelf.error")}
         </p>
-      )}
+      ) : null}
     </section>
   );
 }

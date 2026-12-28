@@ -216,7 +216,11 @@ export function createWebUpdates(
     const current = workers.controller;
     controller = current;
     if (!current || disposed) return true;
-    if (current === candidate && canReload) finishActivation();
+    if (current === candidate) {
+      if (canReload) finishActivation();
+      else if (state.state === "applyFailed") publish({ ...state, state: "ready" });
+      return true;
+    }
     const settled = () => registration?.waiting || current === candidate || current === verifiedController;
     if (settled()) return true;
     const shellId = documentShellId();
@@ -327,22 +331,35 @@ export function createWebUpdates(
       }
     },
     apply(allowed) {
-      if (!candidate || !state.release || state.state === "applying" || !allowed()) return;
+      if (disposed || !candidate || !state.release || state.state === "applying" || !allowed()) return;
+      const requested = candidate;
+      inspect();
+      if (candidate !== requested) return;
       canReload = allowed;
       publish({ ...state, state: "applying" });
       if (workers.controller === candidate) {
         finishActivation();
         return;
       }
-      const fail = () => {
+      const settle = () => {
+        if (disposed || candidate !== requested || !canReload) return;
+        // The browser can switch controllers while this tab is suspended and
+        // deliver the timer before controllerchange. Recheck both identities.
+        inspect();
+        if (candidate !== requested) return;
+        if (workers.controller === requested) {
+          finishActivation();
+          return;
+        }
         canReload = undefined;
         publish({ ...state, state: "applyFailed" });
       };
       try {
-        candidate.postMessage({ type: "ramulus:activate-update" });
-        deadline = setTimeout(fail, 10_000);
+        deadline = setTimeout(settle, 10_000);
+        requested.postMessage({ type: "ramulus:activate-update" });
       } catch {
-        fail();
+        clearTimeout(deadline);
+        settle();
       }
     },
   };

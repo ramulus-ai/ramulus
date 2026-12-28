@@ -173,13 +173,14 @@ function buildInfo(
   const { auth, environment, capabilities: probedCaps, ...slimReadiness } = readiness;
   const caps = probedCaps ?? adapter.capabilities();
   return {
+    accountRoutingVersion: 1,
     id: adapter.id,
     name: adapter.name,
     kind: adapter.kind ?? (adapter.id === "ramulus" ? "builtin" : "external"),
     protocol: adapter.protocol,
     ...(manifest ? { manifest } : {}),
     readiness: slimReadiness,
-    ...(auth ? { auth } : {}),
+    ...(auth ? { auth: { ...auth, canPinAccount: Boolean(adapter.auth?.pinAccount) } } : {}),
     ...(environment !== undefined ? { environment } : {}),
     capabilities: caps,
   };

@@ -1009,11 +1009,30 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.pushFetch ? { fetch: options.pushFetch } : {}),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
+  const recordNotification = (input: RecordNotificationInput) => {
+    if (input.agentId && (input.kind.startsWith("agent.") || input.kind === "plan.failed")) {
+      const turnId = input.runId ? schedulerRef?.getRun(input.runId)?.turnId : null;
+      const turn = turnId ? repo.turn(turnId) : repo.latestTurn(input.agentId);
+      const agent = repo.agent(input.agentId);
+      if (
+        agent?.authBindingOverride ||
+        agent?.poolLease ||
+        agent?.accountHistory?.reference ||
+        turn?.poolRecovery ||
+        turn?.accountAttempts?.some(
+          (attempt) => attempt.reason || attempt.route !== "native_default" || attempt.source !== "native",
+        )
+      ) {
+        return notifications.record({ ...input, ...buildRedactedNotificationCopy(input.kind) });
+      }
+    }
+    return notifications.record(input);
+  };
   const publishNotification = (
     input: RecordNotificationInput,
     opts?: { hasChoices?: boolean | undefined; skipCloudPush?: boolean | undefined },
   ) => {
-    const saved = notifications.record(input);
+    const saved = recordNotification(input);
     health.runIsolatedAsync("push", "dispatch_notification", () =>
       push.dispatchNotification(saved, { hasChoices: opts?.hasChoices }),
     );
@@ -1410,6 +1429,37 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
   authResolver.setAccountPoolService(accountPools);
+  authResolver.setSharedLoginResolver((executor) => {
+    const accounts = executors
+      .info(executor)
+      ?.auth?.accounts.filter((account) => account.source === "native_store" && account.isActive);
+    return accounts?.length === 1 ? accounts[0] : undefined;
+  });
+  authResolver.setNativePinResolver((executor) => {
+    const auth = executors.adapter(executor)?.auth;
+    if (!auth?.pinAccount) return undefined;
+    return (target) => {
+      const matches = executors
+        .info(executor)
+        ?.auth?.accounts.filter(
+          (account) =>
+            account.source === "native_store" &&
+            account.id === target.accountId &&
+            account.provider === target.provider &&
+            (account.organizationId ?? null) === (target.organizationId ?? null) &&
+            (account.workspaceAccountId ?? null) === (target.workspaceAccountId ?? null),
+        );
+      const match = matches?.length === 1 ? matches[0] : null;
+      if (
+        !match?.stableIdentity ||
+        match.status === "expired" ||
+        match.status === "invalid" ||
+        (match.expiresAt != null && match.expiresAt <= Date.now())
+      )
+        return null;
+      return auth.pinAccount?.(target) ?? null;
+    };
+  });
   const profileDiscovery = new ProfileDiscoveryService({
     repo,
     baseEnv: getRuntimeEnv,
@@ -1989,7 +2039,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     runtime,
     scheduler,
     executors,
-    notifications,
+    notifications: { record: recordNotification },
     hostId,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     ...(options.autoResume ? { overrides: options.autoResume } : {}),
@@ -2415,6 +2465,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         const ag = repo.agent(agentId);
         if (ag && !ag.archived) {
           const isFailed = turn.status === "failed";
+          if (isFailed && turn.poolRecovery && scheduler.runRecordForTurn(turn.id)?.run.scheduleId) return;
           publishNotification({
             kind: isFailed ? "agent.failed" : "agent.completed",
             priority: isFailed ? "urgent" : "normal",

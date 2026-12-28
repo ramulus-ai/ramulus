@@ -35,7 +35,7 @@ import { formatUserError } from "../errors.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
 import { runCommand, useConversation, useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { Icon, ProviderLogo } from "../icons.tsx";
+import { Icon } from "../icons.tsx";
 import { agentCopyItems } from "../model/entity-copy.ts";
 import { notifyPermissionChange } from "../model/host-permission-settings.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
@@ -58,6 +58,7 @@ import { LoadMoreButton } from "../ui/LoadMoreButton.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { LoadingDots, SurfacePending } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { AccountLabel } from "./AccountLabel.tsx";
 import { ActivitySlot } from "./ActivitySection.tsx";
 import {
   agentContextAndExportMenuItems,
@@ -88,6 +89,7 @@ import { canEnableFullAutopilot, enableFullAutopilot } from "./full-autopilot.ts
 import { HostChip, useWorkspaceHostSource } from "./HostChip.tsx";
 import { JumpToLatest } from "./JumpToLatest.tsx";
 import { agentKey, diffKey, goalKey, graphKey, wtDiffKey } from "./keys.ts";
+import { noteLabel } from "./labels.ts";
 import {
   buildAgentAuthMenuItems,
   EMPTY_ACCOUNT_POOLS,
@@ -108,6 +110,7 @@ import {
   activePlanOf,
   buildEntries,
   clearFirstPrompt,
+  collapseCompletedWork,
   type Entry,
   entryKey,
   formatToolInput,
@@ -256,6 +259,7 @@ function collectLocalFindHits(
   matcher: ReturnType<typeof createLocalMatcher>,
   scope: ConversationSearchScope,
   turnIndexById: ReadonlyMap<string, number>,
+  t: ReturnType<typeof useT>,
   out: FindHit[] = [],
 ): FindHit[] {
   const { q, test } = matcher;
@@ -339,7 +343,11 @@ function collectLocalFindHits(
       }
       case "process": {
         for (const step of e.steps) {
-          if (step.k === "think") {
+          if (step.k === "prose") {
+            if (allowMsg && test(step.item, () => step.item.text)) {
+              out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
+            }
+          } else if (step.k === "think") {
             if (allowThink && test(step.item, () => step.item.text)) {
               out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
             }
@@ -360,7 +368,7 @@ function collectLocalFindHits(
         break;
       }
       case "note": {
-        if (allowMsg && matchesNeedle(e.item.text, q)) {
+        if (allowMsg && matchesNeedle(noteLabel(t, e.item), q)) {
           out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
         }
         break;
@@ -1112,7 +1120,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     sendingOptimistically: boolean;
   } | null>(null);
   const entryChangeHint = conversationHint;
-  const entries = useMemo(() => {
+  const timeline = useMemo(() => {
     const turns = threadConv?.turns ?? EMPTY_TURNS;
     const items = threadConv?.items ?? EMPTY_ITEMS;
     const previous = entryBuildCacheRef.current;
@@ -1184,11 +1192,28 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   ]);
   const stableNativeTasksRef = useRef<ThreadMeta["nativeTasks"]>(undefined);
   const nativeTasks = useMemo(() => {
-    const next = agent && !threadConv?.hasNewer ? threadTasks(agent, entries, live) : undefined;
+    const next = agent && !threadConv?.hasNewer ? threadTasks(agent, timeline, live) : undefined;
     if (sameThreadTasks(stableNativeTasksRef.current, next)) return stableNativeTasksRef.current;
     stableNativeTasksRef.current = next;
     return next;
-  }, [agent, entries, live, threadConv?.hasNewer]);
+  }, [agent, timeline, live, threadConv?.hasNewer]);
+  const followUps = useMemo(() => pendingFollowUps(controls), [controls]);
+  const collapseWork = useUi((s) => s.prefs.collapseCompletedWork);
+  const busyTurnId =
+    !threadConv?.hasNewer && (hostRunning || nativeTasks?.unlinked.length) ? latestTurn?.id : undefined;
+  const entries = useMemo(
+    () =>
+      collapseWork
+        ? collapseCompletedWork(timeline, {
+            busyItems: nativeTasks?.byItem,
+            busyTurnId,
+            agents: allAgents,
+            assignments,
+            followUps,
+          })
+        : timeline,
+    [collapseWork, timeline, nativeTasks, busyTurnId, allAgents, assignments, followUps],
+  );
   const activePlanCacheRef = useRef<{
     turns: readonly Turn[];
     items: readonly Item[];
@@ -1221,7 +1246,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     return lastEntryIds.current;
   }, [entries]);
 
-  const followUps = useMemo(() => pendingFollowUps(controls), [controls]);
   const optimisticFollowUp = useMemo(() => {
     if (hostRunning && submission && submission.command.type === "agent.send" && submission.command.mode === "queue") {
       const cmd = submission.command;
@@ -1820,7 +1844,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       }
       return [];
     }
-    return collectLocalFindHits(entries, matcher, findScope, turnIndexById);
+    return collectLocalFindHits(entries, matcher, findScope, turnIndexById, t);
   }, [
     entries,
     findOpen,
@@ -1828,6 +1852,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     matcher,
     remoteFind,
     remoteFindFailed,
+    t,
     trimmedFindQuery,
     turnIndexById,
     useRemoteFind,
@@ -2407,10 +2432,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   );
   const {
     isolatedProfileName,
-    customCredential,
-    customCredentialLabel,
+    billingNotice,
     effectivePool,
-    activePoolMemberLabel,
     canSwitch: canSwitchConvAuth,
     billingUrl: authBillingUrl,
   } = convAuth;
@@ -2531,7 +2554,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             }
           : {}),
       });
-      api.overlays.menu(anchor, items, { align: "start" });
+      api.overlays.menu(anchor, items, { align: "start", cls: "wide" });
     },
     [api, openAccountsSettings, resendTurn],
   );
@@ -3447,10 +3470,22 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   );
   const hasPendingNativeFork = Boolean(agent?.pendingNativeFork);
   const forkingTurnId = activeFork?.fromTurnId ?? null;
-  const completedGoal =
-    agent?.nativeGoal?.status === "complete" && agent.nativeGoal.nativeId === (agent.nativeRef?.nativeId ?? null)
-      ? agent.nativeGoal
-      : null;
+  // Hand completion off to the thread only once the matching answer has a footer.
+  // A goal can finish before its reply, after a tool call, or outside the loaded window.
+  const goalReceipt = useMemo(() => {
+    const goal = agent?.nativeGoal;
+    if (goal?.status !== "complete" || goal.nativeId !== agent?.nativeRef?.nativeId) return null;
+    const id = goal.completedTurnId;
+    const turnId = id ? threadConv?.turns.findLast((turn) => turn.id === id || turn.nativeTurnId === id)?.id : null;
+    if (id && !turnId) return null;
+    const answer = entries.findLast(
+      (entry) =>
+        entry.k === "prose" &&
+        entry.foot &&
+        (id ? entry.item.turnId === turnId : !threadConv?.hasNewer && entry.foot.latest),
+    );
+    return answer ? { entryId: answer.id, goal } : null;
+  }, [agent?.nativeGoal, agent?.nativeRef?.nativeId, entries, threadConv?.hasNewer, threadConv?.turns]);
   const meta: ThreadMeta = useMemo(
     () => ({
       unresolvedTurnId: unresolvedRun?.turnId ?? null,
@@ -3468,16 +3503,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       checkpointsByTurn,
       turnBranches,
       nativeTasks,
-      completedGoal,
+      goalReceipt,
     }),
     [
       activeFindEntryId,
       busyReq,
       checkingTurn,
       checkpointsByTurn,
-      completedGoal,
       findMatchEntryIds,
       forkingTurnId,
+      goalReceipt,
       hasPendingNativeFork,
       nativeTasks,
       pendingApprovalCount,
@@ -3612,6 +3647,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentEffort, agentExecutor, agentFast, agentModel, agentPerm, observed],
   );
 
+  const handoffRequired = !agent?.nativeSubagent && convAuth.handoffRequired;
   const blocked = useMemo(
     () =>
       ws?.archived
@@ -3652,8 +3688,22 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               }
             : !canRun
               ? { text: t("host.readOnly") }
-              : null,
-    [agentArchived, api, canRun, isRemoteWs, live, localCtrl.canStart, localCtrl.startNow, localCtrl.starting, t, ws],
+              : handoffRequired
+                ? { text: t("accountChoice.drift"), allowEditing: true }
+                : null,
+    [
+      agentArchived,
+      api,
+      canRun,
+      handoffRequired,
+      isRemoteWs,
+      live,
+      localCtrl.canStart,
+      localCtrl.startNow,
+      localCtrl.starting,
+      t,
+      ws,
+    ],
   );
 
   const isNativeSubagent = Boolean(agent?.nativeSubagent);
@@ -4736,6 +4786,21 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const executing = !hidden && live && agent.state === "running" && !needsAttentionJump;
   const jumpVisible = showJump && convReady && entries.length > 0 && !conv?.hasNewer;
   const showThreadHost = !mobile && isSplitMultiHost && Boolean(wsSource);
+  const nearComposer = !isNativeSubagent && Boolean(billingNotice || agent.accountTransfer || convAuth.reviewRequired);
+  const accountButton =
+    nearComposer || convAuth.hasExplicitOverride || effectivePool ? (
+      <button
+        type="button"
+        className={`profile-warn-pill conv-auth-pill${nearComposer ? " conv-account-notice" : ""}`}
+        data-testid={effectivePool ? "conv-pool-pill" : undefined}
+        aria-label={[t("conv.authSwitcherAria"), convAuth.activeLabel, billingNotice].filter(Boolean).join(" · ")}
+        title={[convAuth.activeLabel, billingNotice, t("conv.authSwitchTitle")].filter(Boolean).join(" · ")}
+        onClick={(ev) => (canSwitchConvAuth ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
+      >
+        <AccountLabel auth={convAuth} pending={Boolean(agent.accountTransfer)} />
+        {canSwitchConvAuth ? <Icon name="down" cls="xs" /> : null}
+      </button>
+    ) : null;
   const readNoticeClass = findOpen ? "conv-findbar-status" : "thread-cache-banner";
   const readNotice = jumpRead ? (
     <div className={readNoticeClass} role="status" aria-label={jumpRead.error ? undefined : t("conv.loading")}>
@@ -5041,9 +5106,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             navSiblingIdx >= 0 ||
             forkSrc ||
             transfers.length > 0 ||
-            isolatedProfileName ||
-            customCredentialLabel ||
-            effectivePool ? (
+            (!nearComposer && accountButton) ? (
               <div className="conv-lineage" data-native-subagent={isNativeSubagent || undefined}>
                 {showThreadHost ? <HostChip source={wsSource} fallbackName={ws?.hostId} showLocal compact /> : null}
                 {parent ? (
@@ -5171,54 +5234,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                     </button>
                   );
                 })}
-                {isolatedProfileName ? (
-                  <button
-                    type="button"
-                    className="profile-warn-pill conv-auth-pill"
-                    aria-label={t("conv.authSwitcherAria")}
-                    title={t("conv.authSwitchTitle")}
-                    onClick={(ev) => (canSwitchConvAuth ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
-                  >
-                    <Icon name="shield" cls="xs" />
-                    <span>{t("flow.isolatedBadge", { name: isolatedProfileName })}</span>
-                    {canSwitchConvAuth ? <Icon name="down" cls="xs" /> : null}
-                  </button>
-                ) : customCredentialLabel ? (
-                  <button
-                    type="button"
-                    className="profile-warn-pill conv-auth-pill"
-                    aria-label={t("conv.authSwitcherAria")}
-                    title={t("conv.authSwitchTitle")}
-                    onClick={(ev) => (canSwitchConvAuth ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
-                  >
-                    {customCredential ? (
-                      <span className="conv-auth-logo">
-                        <ProviderLogo provider={customCredential.provider} kind={customCredential.kind} />
-                      </span>
-                    ) : (
-                      <Icon name="key" cls="xs" />
-                    )}
-                    <span>{customCredentialLabel}</span>
-                    {canSwitchConvAuth ? <Icon name="down" cls="xs" /> : null}
-                  </button>
-                ) : effectivePool ? (
-                  <button
-                    type="button"
-                    className="profile-warn-pill conv-auth-pill"
-                    data-testid="conv-pool-pill"
-                    aria-label={t("conv.authSwitcherAria")}
-                    title={t("conv.authSwitchTitle")}
-                    onClick={(ev) => (canSwitchConvAuth ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
-                  >
-                    <Icon name="bolt" cls="xs" />
-                    <span>
-                      {activePoolMemberLabel
-                        ? t("conv.poolBadge", { member: activePoolMemberLabel, pool: effectivePool.name })
-                        : t("conv.poolBadgeUnleased", { pool: effectivePool.name })}
-                    </span>
-                    {canSwitchConvAuth ? <Icon name="down" cls="xs" /> : null}
-                  </button>
-                ) : null}
+                {!nearComposer && accountButton}
               </div>
             ) : null}
             {nativeTasks?.unlinked.length ? (
@@ -5439,9 +5455,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           builtinSkills={composerBuiltinSkills}
           contextUsage={agent.lastContextUsage ?? null}
           isolatedProfileName={isolatedProfileName}
+          accountNotice={nearComposer && accountButton}
           accountProfile={hostProfiles.find((p) => p.id === isolatedProfileId)}
           onCompact={onCompact}
           nativeGoal={agent.nativeGoal ?? null}
+          agentState={agent.state}
+          goalInThread={goalReceipt !== null}
           nativeId={agent.nativeRef?.nativeId ?? null}
           onReview={onReview}
           onFork={onFork}

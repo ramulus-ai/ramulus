@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { NightlyManifest } from "./nightly-updates.ts";
 import { officialFixture } from "./official-update-fixture.ts";
 import { UpdateDownloadError } from "./update-download.ts";
+import { nsisRunning, shipItRunning, shouldYieldToInstaller } from "./update-handoff.ts";
 import { classifyDesktopUpgradeAttempt, desktopUpgradeAttemptFailed } from "./update-install.ts";
 import { type DesktopUpdateTarget, resolveDesktopUpdateTarget } from "./update-package.ts";
 import { UpdatePartial } from "./update-partial.ts";
@@ -266,6 +267,7 @@ function setupNightly(
   const nextManifest = feed ?? (async () => manifest);
   const verifyFile = vi.fn(async () => {});
   const saveHistory = vi.fn((_history: DesktopUpdateHistory) => true);
+  const onStatusChange = vi.fn();
   const controller = createDesktopUpdaterController({
     currentVersion: "1.2.3-nightly.3",
     isPackaged: true,
@@ -279,6 +281,7 @@ function setupNightly(
     initialPolicy: { updateChannel: "stable", updateMode: mode },
     ...(config.history ? { history: config.history } : {}),
     saveHistory,
+    onStatusChange,
     fetchNightlyManifest: nextManifest,
     verifyFile,
     loadAutoUpdater: async () => backend,
@@ -295,6 +298,7 @@ function setupNightly(
     updateInfo,
     target,
     saveHistory,
+    onStatusChange,
   };
 }
 
@@ -511,6 +515,133 @@ it("confirms installed Nightly upgrades by exact version, SHA, channel, and arch
   expect(desktopUpgradeAttemptFailed({ ...attempt, result: "unchanged" })).toBe(true);
 });
 
+it("only yields a fresh, exact source launch to a live installer, keeping the attempt pending", () => {
+  const source = {
+    version: "1.2.3-nightly.3",
+    sha: "c".repeat(40),
+    channel: "nightly",
+    architecture: "darwin-arm64",
+  } as const;
+  const { manifest, asset } = nightlyFixture();
+  const attempt: DesktopUpgradeAttempt = {
+    result: "pending",
+    source,
+    target: { ...source, version: manifest.version, sha: manifest.sha },
+    validatedDigest: { sha256: asset.sha256, sha512: asset.sha512 },
+    attemptedAt: Date.now() - 15_000,
+  };
+  const active = vi.fn(() => true);
+  expect(shouldYieldToInstaller(undefined, source, active)).toBe(false);
+  for (const other of [
+    attempt.target,
+    { ...source, sha: "a".repeat(40) },
+    { ...source, architecture: "darwin-x64" },
+    { ...source, channel: "beta" as const },
+  ]) {
+    expect(shouldYieldToInstaller(attempt, other, active)).toBe(false);
+  }
+  for (const attemptedAt of [Date.now() + 1, Date.now() - 300_001]) {
+    expect(shouldYieldToInstaller({ ...attempt, attemptedAt }, source, active)).toBe(false);
+  }
+  expect(shouldYieldToInstaller({ ...attempt, result: "unchanged" }, source, active)).toBe(false);
+  expect(active).not.toHaveBeenCalled();
+  expect(shouldYieldToInstaller(attempt, source, active)).toBe(true);
+  expect(shouldYieldToInstaller(attempt, source, () => false)).toBe(false);
+  expect(
+    shouldYieldToInstaller(attempt, source, () => {
+      throw Error("probe timeout");
+    }),
+  ).toBe(false);
+  expect(attempt.result).toBe("pending");
+});
+
+it("distinguishes the live ShipIt for this bundle from retained or unrelated jobs", () => {
+  const program = "/Applications/Ramulus Nightly.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt";
+  const job = `gui/501/id.ShipIt = {\n\tstate = running\n\tprogram = ${program}\n\tpid = 3285\n}`;
+  expect(shipItRunning(job, program)).toBe(true);
+  expect(shipItRunning(job, "another-bundle")).toBe(false);
+  expect(shipItRunning(job.replace("running", "not running"), program)).toBe(false);
+  expect(shipItRunning(job.replace("pid = 3285", "last exit code = 0"), program)).toBe(false);
+  expect(shipItRunning(job.replace("state = running", "state = not running\n\t\tstate = running"), program)).toBe(
+    false,
+  );
+});
+
+it.each([
+  ["nightly", "1.2.3-nightly.5", "Ramulus-Nightly-1.2.3-nightly.5-win-x64.exe"],
+  ["stable", "1.2.3", "Ramulus-1.2.3-win-x64.exe"],
+  ["beta", "1.2.3-beta.5", "Ramulus-1.2.3-beta.5-win-x64.exe"],
+] as const)("checks the exact %s NSIS asset in the current session", (channel, version, name) => {
+  const env = { SystemRoot: "C:\\Windows", SESSIONNAME: "Console" };
+  const target = { version, channel, sha: "a".repeat(40), architecture: "win32-x64" };
+  const query = vi.fn(() => `"${name}","123","Console","1","33,024 K"\r\n`);
+  expect(nsisRunning(target, env, query)).toBe(true);
+  expect(query).toHaveBeenCalledWith("C:\\Windows\\System32\\tasklist.exe", [
+    "/FI",
+    `IMAGENAME eq ${name}`,
+    "/FI",
+    "SESSIONNAME eq Console",
+    "/FO",
+    "CSV",
+    "/NH",
+  ]);
+  query.mockReturnValue('"Other.exe","123","Console","1","10 K"');
+  expect(nsisRunning(target, env, query)).toBe(false);
+  expect(nsisRunning({ ...target, version: "invalid" }, env, query)).toBe(false);
+  expect(nsisRunning(target, {}, query)).toBe(false);
+  expect(query).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["unchanged", "darwin", "arm64", "darwin-arm64"],
+  ["unexpected", "darwin", "arm64", "darwin-arm64"],
+  ["unknown", "darwin", "arm64", "darwin-arm64"],
+  ["unchanged", "win32", "x64", "win32-x64"],
+  ["unchanged", "linux", "x64", "linux-x64-gnu"],
+] as const)(
+  "reconciles an early %s result on %s only on the exact target",
+  async (result, platform, arch, architecture) => {
+    const { controller, manifest, saveHistory } = setupNightly("auto");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await controller.revalidateForInstall()).toBe(true);
+    expect(controller.install()).toBe(true);
+    const history = structuredClone(saveHistory.mock.lastCall?.[0]);
+    if (!history?.installAttempt) throw Error("Missing install receipt");
+    history.installAttempt = {
+      ...history.installAttempt,
+      source: { ...history.installAttempt.source, architecture },
+      target: { ...history.installAttempt.target, architecture },
+      result,
+      completedAt: Date.now(),
+      hostHealth: "unavailable",
+    };
+    const restart = (buildSha: string, currentVersion = manifest.version) =>
+      createDesktopUpdaterController({
+        isPackaged: true,
+        currentVersion,
+        buildSha,
+        platform,
+        arch,
+        glibc: true,
+        distribution: "nightly",
+        history,
+        saveHistory,
+      });
+    expect(restart("b".repeat(40)).status().upgradeAttempt?.result).toBe(result);
+    expect(restart("b".repeat(40), "1.2.3-nightly.5").status().upgradeAttempt).toBeUndefined();
+    const upgraded = restart(manifest.sha);
+    expect(upgraded.status().upgradeAttempt?.result).toBe("success");
+    expect(upgraded.status().upgradeAttempt?.hostHealth).toBeUndefined();
+    expect(upgraded.needsStartupHostHealth()).toBe(true);
+    upgraded.recordStartupHostHealth("healthy");
+    expect(saveHistory.mock.lastCall?.[0].installAttempt?.hostHealth).toBe("healthy");
+    expect(saveHistory.mock.lastCall?.[0].pending).toBeUndefined();
+    history.pending = history.reviewed = "nightly:1.2.3-nightly.5";
+    restart(manifest.sha);
+    expect(saveHistory.mock.lastCall?.[0]).toMatchObject({ pending: history.pending, reviewed: history.reviewed });
+  },
+);
+
 it("selects the ARM64 archive under Rosetta using electron-updater's real MacUpdater filter", async () => {
   const { controller, manifest, target } = setupNightly("notify", undefined, {
     arch: "x64",
@@ -632,11 +763,19 @@ it("keeps Nightly running when the profile cannot persist the restart check", as
 });
 
 it("does not treat a manually started Nightly install as a second quit install", async () => {
-  const { controller, backend } = setupNightly("auto");
+  const { controller, backend, onStatusChange } = setupNightly("auto");
   await vi.advanceTimersByTimeAsync(60_000);
   expect(controller.status()).toMatchObject({ state: "downloaded", channel: "nightly" });
   expect(await controller.revalidateForInstall()).toBe(true);
   expect(controller.install()).toBe(true);
+  expect(onStatusChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      state: "downloaded",
+      upgradeAttempt: expect.objectContaining({ result: "pending" }),
+    }),
+  );
+  expect(controller.install()).toBe(false);
+  expect(backend.quitAndInstall).toHaveBeenCalledOnce();
   expect(controller.shouldInstallOnQuit()).toBe(false);
   expect(backend.quitAndInstall).toHaveBeenCalledWith(false, true);
 });

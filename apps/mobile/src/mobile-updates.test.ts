@@ -68,6 +68,45 @@ afterEach(() => {
 });
 
 describe("mobile update fallback chain", () => {
+  it.each(["android", "ios"] as const)(
+    "never falls through to another download on a slow %s handoff",
+    async (platform) => {
+      vi.useFakeTimers();
+      const ios = {
+        version: "1.2.4",
+        appStoreUrl: "https://apps.apple.com/app/id123456",
+        testflightUrl: "https://testflight.apple.com/join/abc123",
+      };
+      reply({
+        schema: 1,
+        channels: {
+          stable: {
+            version: android.version,
+            tag: android.tag,
+            mobile: { ios, android: { ...android, playStoreUrl } },
+          },
+        },
+      });
+      const updates = createMobileUpdates({ ...options, platform });
+      await updates.check();
+      let finish!: () => void;
+      vi.mocked(Browser.open).mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const result = expect(updates.openUpdate()).rejects.toThrow("Update timed out");
+      await vi.advanceTimersByTimeAsync(10_000);
+      await result;
+      finish();
+      expect(Browser.open).toHaveBeenCalledOnce();
+      expect(openExternal).not.toHaveBeenCalled();
+      await updates.openUpdate();
+      expect(Browser.open).toHaveBeenLastCalledWith({ url: platform === "android" ? playStoreUrl : ios.appStoreUrl });
+      expect(Browser.open).toHaveBeenCalledTimes(2);
+      updates.dispose();
+    },
+  );
   it("accepts a store-only release and never opens it during a check", async () => {
     stable({ ...android, apk: undefined, playStoreUrl });
     const updates = createMobileUpdates(options);
@@ -310,6 +349,39 @@ describe("Android system downloads", () => {
     expect(bridge.status).toHaveBeenCalledTimes(2);
     expect(bridge.status).toHaveBeenLastCalledWith(expect.objectContaining({ open: false }));
     expect(bridge.start).not.toHaveBeenCalled();
+    updates.dispose();
+  });
+
+  it("keeps an APK ready if the app goes into the background during rollout validation", async () => {
+    const { bridge } = setup();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const checkRollout = vi.fn().mockResolvedValue("offer");
+    const updates = createMobileUpdates({ ...options, apk: bridge, checkRollout });
+    bridge.status.mockResolvedValue({ phase: "ready", name: apk.name });
+    await updates.check();
+    checkRollout.mockImplementationOnce(async () => {
+      hidden.mockReturnValue(true);
+      return "offer";
+    });
+    await updates.openUpdate();
+    expect(updates.getState()).toMatchObject({ download: { phase: "ready" } });
+    expect(bridge.status).not.toHaveBeenCalledWith(expect.objectContaining({ open: true }));
+    hidden.mockReturnValue(false);
+    await updates.openUpdate();
+    expect(bridge.status).toHaveBeenLastCalledWith(expect.objectContaining({ open: true }));
+    updates.dispose();
+  });
+
+  it("opens a verified APK once when Android completed the previous task before a manual retry", async () => {
+    const { bridge, updates } = setup();
+    await updates.check();
+    bridge.start.mockResolvedValue({ phase: "ready", name: apk.name });
+    bridge.status.mockResolvedValue({ phase: "ready", name: apk.name });
+    await Promise.all([updates.openUpdate(), updates.openUpdate()]);
+    expect(bridge.start).toHaveBeenCalledOnce();
+    expect(bridge.status).toHaveBeenCalledTimes(2);
+    expect(bridge.status).toHaveBeenLastCalledWith(expect.objectContaining({ open: true, sha256: apk.sha256 }));
+    expect(updates.getState()).toMatchObject({ download: { phase: "ready" } });
     updates.dispose();
   });
 

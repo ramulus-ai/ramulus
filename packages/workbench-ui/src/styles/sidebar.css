@@ -1603,44 +1603,40 @@
   text-overflow: ellipsis;
 }
 
-/* ── Cubic-Bézier Rails Geometry (`.sbb[data-tree="rails"]`) ────────────────
-   1:1 pixel-center alignment across compact multi-level agent nesting:
-     d=1 Workspace: margin-left 4px + pad-left 4px + 16px icon half (8px) = 16px (--rail-origin)
-     d=2 Root Agent: rail 16px -> Bezier ends 24px -> 2px breath -> pill left 26px + pad 2px + 8px = 36px (+20)
-     d=3 Child Agent: rail 36px -> Bezier ends 44px -> 2px breath -> pill left 46px + pad 2px + 8px = 56px (+20)
-     d=4 Grandchild: rail 56px -> Bezier ends 64px -> 2px breath -> pill left 66px + pad 2px + 8px = 76px (+20) */
+/* TreeRails is shared by the sidebar and ProjectDetail. Each tree supplies
+   its own icon centers and row spacing. The two halves of each branch share
+   a column color and a stroke width, independent of hover and session state. */
+[data-tree="rails"] {
+  --tree-line: color-mix(in oklab, var(--text) 18%, transparent);
+  --tree-line-sub: color-mix(in oklab, var(--text) 16%, transparent);
+  --tree-line-deep: color-mix(in oklab, var(--text) 14%, transparent);
+  --tree-stroke-width: 1;
+  --tree-path-width: 1.5;
+  --tree-path: color-mix(in oklab, var(--brand-accent) 78%, transparent);
+  --tree-elbow-y: 50%;
+}
+
+:root[data-form-factor="tablet"] [data-tree="rails"] {
+  --tree-stroke-width: 1.2;
+}
+
+:root[data-appearance="dark"] [data-tree="rails"] {
+  --tree-line: color-mix(in oklab, var(--text) 21%, transparent);
+  --tree-line-sub: color-mix(in oklab, var(--text) 18%, transparent);
+  --tree-line-deep: color-mix(in oklab, var(--text) 16%, transparent);
+  --tree-path: color-mix(in oklab, var(--brand-accent) 82%, transparent);
+}
+
 .sbb[data-tree="rails"] {
   --rail-origin: 16px;
   --rail-step: 20px;
   --rail-offset: 10px;
-  --tree-line: color-mix(in oklab, var(--text) 14%, transparent);
-  --tree-line-sub: color-mix(in oklab, var(--text) 11%, transparent);
-  --tree-line-deep: color-mix(in oklab, var(--text) 8.5%, transparent);
-  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 42%, transparent);
-  --tree-path: color-mix(in oklab, var(--brand-accent) 78%, transparent);
 }
 
-/* Tablet rasterization benefits from a little more line contrast. Keep the
-   desktop hierarchy quiet, but give coarse-pointer rails enough weight to stay
-   continuous between rounded rows on high-density screens. */
-:root[data-form-factor="tablet"] .sbb[data-tree="rails"] {
-  --tree-line: color-mix(in oklab, var(--text) 18%, transparent);
-  --tree-line-sub: color-mix(in oklab, var(--text) 14%, transparent);
-  --tree-line-deep: color-mix(in oklab, var(--text) 11%, transparent);
-}
-
-:root[data-form-factor="tablet"][data-appearance="dark"] .sbb[data-tree="rails"] {
-  --tree-line: color-mix(in oklab, var(--text) 20%, transparent);
-  --tree-line-sub: color-mix(in oklab, var(--text) 15%, transparent);
-  --tree-line-deep: color-mix(in oklab, var(--text) 12%, transparent);
-}
-
-:root[data-appearance="dark"] .sbb[data-tree="rails"] {
-  --tree-line: color-mix(in oklab, var(--text) 16%, transparent);
-  --tree-line-sub: color-mix(in oklab, var(--text) 12%, transparent);
-  --tree-line-deep: color-mix(in oklab, var(--text) 9%, transparent);
-  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 48%, transparent);
-  --tree-path: color-mix(in oklab, var(--brand-accent) 82%, transparent);
+/* Top-level threads have 2px more leading padding than workspaces. */
+.sb-agent-node[data-depth="1"] {
+  --rail-origin: 18px;
+  --tree-line: color-mix(in oklab, var(--brand-accent) 28%, transparent);
 }
 
 .sbb[data-tree="rails"] .row[data-d="1"] > .row-pill {
@@ -1657,12 +1653,12 @@
 }
 
 .sbb[data-tree="rails"] .row:not([data-d="0"], [data-d="1"]) > .row-pill {
-  margin-left: calc(var(--rail-origin) + (min(var(--d, 2), 5) - 2) * var(--rail-step) + var(--rail-offset));
+  margin-left: calc(var(--rail-origin) + (var(--d, 2) - 2) * var(--rail-step) + var(--rail-offset));
 }
 
-.sbb[data-tree="rails"] .guide,
-.sbb[data-tree="rails"] .elbow {
-  --tree-rail-x: calc(var(--rail-origin) + (min(var(--g, 2), 5) - 2) * var(--rail-step));
+[data-tree="rails"] .guide,
+[data-tree="rails"] .elbow {
+  --tree-rail-x: calc(var(--rail-origin) + (var(--g, 2) - 2) * var(--rail-step));
   --rail-c: var(--tree-line);
   position: absolute;
   left: var(--tree-rail-x);
@@ -1675,39 +1671,72 @@
 }
 
 /* Graduated line subtlety for deeper delegation levels */
-.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="3"] {
+[data-tree="rails"] :is(.guide, .elbow)[data-g="3"] {
   --rail-c: var(--tree-line-sub);
 }
 
-.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="4"],
-.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="5"] {
+[data-tree="rails"] :is(.guide, .elbow)[data-g="4"],
+[data-tree="rails"] :is(.guide, .elbow)[data-g="5"],
+[data-tree="rails"] :is(.guide, .elbow)[data-g="6"] {
   --rail-c: var(--tree-line-deep);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .sbb[data-tree="rails"] .row:hover > .elbow:not([data-path]) {
-    --rail-c: var(--tree-line-hover);
-  }
-}
-
-.sbb[data-tree="rails"] .guide {
+[data-tree="rails"] .guide {
   top: 0;
   bottom: 0;
   width: 1px;
   border: 0;
   background: var(--rail-c);
+  /* Scale around the SVG path's x=0.5 center without rounding fractional widths. */
+  scale: var(--tree-stroke-width) 1;
 }
 
-.sbb[data-tree="rails"] .guide.up {
-  bottom: calc(50% + 7px);
+[data-tree="rails"] .guide.up {
+  height: calc(var(--tree-elbow-y) - 7px);
+  bottom: auto;
 }
 
-.sbb[data-tree="rails"] .guide.up.end {
-  bottom: calc(50% + 9px);
+[data-tree="rails"] .guide.up.end {
+  height: calc(var(--tree-elbow-y) - 9px);
 }
 
-.sbb[data-tree="rails"] .guide.tail {
-  top: calc(50% - 7px);
+[data-tree="rails"] .guide.tail {
+  top: calc(var(--tree-elbow-y) - 7px);
+}
+
+[data-tree="rails"] .guide.stem {
+  border-radius: var(--radius-pill) var(--radius-pill) 0 0;
+}
+
+/* Cubic-Bézier SVG branch elbow (1:1 with viewBox="0 0 9 12") */
+[data-tree="rails"] svg.elbow {
+  top: calc(var(--tree-elbow-y) - 9px);
+  width: 9px;
+  height: 12px;
+  border: 0;
+  color: var(--rail-c);
+  overflow: visible;
+  clip-path: inset(0 -2px -2px -2px);
+}
+
+[data-tree="rails"] svg.elbow.mid {
+  clip-path: inset(2px -2px -2px -2px);
+}
+
+[data-tree="rails"] svg.elbow path {
+  /* The elbow already fades its color. Interpolating stroke width also
+     invalidates SVG layout on every frame of a selection change. */
+  fill: none;
+  stroke: currentColor;
+  stroke-width: var(--tree-stroke-width);
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-tree="rails"] :is(.guide, .elbow) {
+    transition: none;
+  }
 }
 
 /* Organic stem emerging cleanly right beneath the bare icon (and clipping outside active/focus pill borders) */
@@ -1737,36 +1766,10 @@
   }
 }
 
-/* Cubic-Bézier SVG branch elbow (1:1 with viewBox="0 0 9 12") */
-.sbb[data-tree="rails"] svg.elbow {
-  top: calc(50% - 9px);
-  width: 9px;
-  height: 12px;
-  border: 0;
-  color: var(--rail-c);
-  overflow: visible;
-  clip-path: inset(0 -2px -2px -2px);
-}
-
-.sbb[data-tree="rails"] svg.elbow.mid {
-  clip-path: inset(2px -2px -2px -2px);
-}
-
-.sbb[data-tree="rails"] svg.elbow path {
-  /* The elbow already fades its color. Interpolating stroke width also
-     invalidates SVG layout on every frame of a selection change. */
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.2;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-}
-
 /* Illuminated active lineage path from Workspace → Parent → Selected Agent */
 .sbb[data-tree="rails"] .guide[data-path] {
   background: var(--tree-path);
-  width: 1.4px;
-  transform: translateX(-0.2px);
+  scale: var(--tree-path-width) 1;
   z-index: 1;
 }
 
@@ -1780,7 +1783,7 @@
 }
 
 .sbb[data-tree="rails"] svg.elbow[data-path] path {
-  stroke-width: 1.5;
+  stroke-width: var(--tree-path-width);
 }
 
 /* ── Rebuilt Folder Tree Geometry (`.sbb[data-tree="folder"]`) ────────────── */
@@ -1789,7 +1792,7 @@
 }
 
 .sbb[data-tree="folder"] .row > .row-pill {
-  margin-left: calc(min(var(--d, 0), 5) * var(--folder-indent));
+  margin-left: calc(var(--d, 0) * var(--folder-indent));
   padding: 0 8px 0 5px;
   gap: 7px;
 }
@@ -1847,7 +1850,7 @@
 }
 
 .sbb[data-tree="folder"] .guide {
-  left: calc((min(var(--g, 2), 5) - 2) * var(--folder-indent) + 15px);
+  left: calc((var(--g, 2) - 2) * var(--folder-indent) + 15px);
   width: 1px;
   background: color-mix(in oklab, var(--border) 82%, transparent);
 }
@@ -1873,7 +1876,7 @@
 }
 
 .sbb[data-tree="rails"] .src-note.sb-inline-empty:not([data-d="0"], [data-d="1"]) {
-  padding-left: calc(var(--rail-origin) + (min(var(--d, 2), 5) - 2) * var(--rail-step) + var(--rail-offset));
+  padding-left: calc(var(--rail-origin) + (var(--d, 2) - 2) * var(--rail-step) + var(--rail-offset));
 }
 
 .sb-inline-card {
@@ -2425,8 +2428,21 @@
     opacity: 1;
     transform: none;
   }
-  .sbb[data-tree] .row:not(.sb-thread-inline) > .row-pill > .hov > .hov-in > :not(:last-child) {
+  .sbb[data-tree] .row:not(.sb-thread-inline) > .row-pill > .hov > .hov-in > :not(:last-child, .sb-project-create) {
     display: none;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov > .hov-in {
+    gap: max(12px, var(--space-3));
+  }
+  .sbb[data-tree] .row.proj[data-has-hov] > .row-pill {
+    min-height: 44px;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov .ibtn {
+    width: 32px;
+    height: 32px;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov .ibtn::after {
+    inset: -6px;
   }
   .sbb[data-tree] .row.menu-open > .row-pill > .row-meta-slot,
   .sbb[data-tree] .row > .row-pill:has(> .hov:focus-within) > .row-meta-slot {
@@ -2670,10 +2686,6 @@
   letter-spacing: -0.004em;
 }
 
-.sbb[data-tree] .row.sb-sess-row.is-mounted.is-acting > .elbow {
-  --rail-c: color-mix(in oklab, var(--status-live) 52%, transparent);
-}
-
 @media (hover: hover) and (pointer: fine) {
   .sbb[data-tree] .row.sb-sess-row.is-mounted:hover > .row-pill {
     color: var(--text);
@@ -2699,9 +2711,7 @@
 .sbb[data-tree="rails"] .row.sb-sess-row.is-fresh > svg.elbow path {
   stroke-dasharray: 24;
   stroke-dashoffset: 0;
-  animation:
-    sb-elbow-draw 290ms var(--ease-expo) both,
-    sb-elbow-flash 850ms var(--ease-expo) both;
+  animation: sb-elbow-draw 290ms var(--ease-expo) both;
 }
 
 .sbb[data-tree="rails"] .row.sb-sess-row.is-fresh > .guide.up {
@@ -2798,10 +2808,6 @@
   background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
 }
 
-.sbb[data-tree="rails"] .row.agent.is-forking > svg.elbow {
-  color: color-mix(in oklab, var(--brand-accent) 62%, transparent);
-}
-
 .sbb[data-tree] .row.agent.is-forking-source > .row-pill {
   position: relative;
   background: color-mix(in oklab, var(--brand-accent) 5%, transparent);
@@ -2866,15 +2872,6 @@
   }
   to {
     stroke-dashoffset: 0;
-  }
-}
-
-@keyframes sb-elbow-flash {
-  0% {
-    stroke: var(--brand-accent);
-  }
-  100% {
-    stroke: currentColor;
   }
 }
 
@@ -3387,22 +3384,11 @@
   }
 }
 
-/* Keep the sticky heading flush with the scrollport so tree rails can't peek above it. */
 .sb .sbb[data-sb-dest="workbench"] {
-  --wb-view-height: 30px;
-  padding-block-start: 0;
-  scroll-padding-block-start: calc(var(--wb-view-height) + 12px);
-  scroll-padding-block-end: 14px;
+  scroll-padding-block: 12px 14px;
 }
 .sb .sbb[data-tree] .sb-proj-head {
   --sb-action-size: 26px;
-  container: wb-view-header / inline-size;
-  position: sticky;
-  top: 0;
-  z-index: var(--z-sticky);
-  background: var(--glass-chrome);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
   padding-inline: 0;
   padding-block-end: 6px;
   gap: 2px;
@@ -3414,7 +3400,7 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
-  min-height: var(--wb-view-height, 30px);
+  min-height: 30px;
   padding-inline: 6px;
   border-radius: var(--radius-pill);
   margin-inline-end: auto;
@@ -3434,19 +3420,10 @@
   border-radius: inherit;
   transition: background var(--motion-feedback) var(--ease-standard);
 }
-.wb-view-menu > .i:first-child {
-  margin-inline-end: 1px;
-}
-/* Give the view name priority over its icon alongside the four toolbar actions. */
-@container wb-view-header (width < 240px) {
-  .wb-view-menu > .i:first-child {
-    display: none;
-  }
-}
-.wb-view-menu > .i:last-child {
+.wb-view-menu > .i {
   transition: rotate var(--motion-feedback) var(--ease-standard);
 }
-.wb-view-menu[aria-expanded="true"] > .i:last-child {
+.wb-view-menu[aria-expanded="true"] > .i {
   rotate: 180deg;
 }
 @media (hover: hover) and (pointer: fine) {
@@ -3472,8 +3449,8 @@
   height: var(--chrome-icon);
 }
 @media (pointer: coarse) {
-  .sb .sbb[data-sb-dest="workbench"] {
-    --wb-view-height: 44px;
+  .wb-view-menu {
+    min-height: 44px;
   }
 }
 .sbb[data-tree] .row.agent .lbl .s:has(.sb-agent-location) {
@@ -3499,12 +3476,14 @@
   padding-inline-start: 6px;
   min-height: calc(var(--row-sidebar) + 8px);
 }
-.sbb[data-tree] .row.agent.sb-thread .lbl:has(.sb-agent-location, .sb-thread-time) {
+.sbb[data-tree]
+  .row.agent.sb-thread
+  .lbl:has(.sb-agent-location, .sb-thread-time, .sb-agent-sess-summary, .sb-orch-pill, .kid-count) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px;
 }
-.sbb[data-tree] .row.agent.sb-thread .lbl .s:has(.sb-agent-location, .sb-thread-time) {
+.sbb[data-tree] .row.agent.sb-thread .lbl > .s {
   grid-column: 1 / -1;
   max-width: 100%;
   font-family: inherit;
@@ -3531,7 +3510,7 @@
 .sbb[data-tree] .row.sb-thread-inline .lbl {
   container: thread-label / inline-size;
 }
-/* Keep the execution location readable. Status marks and the disclosure stay available. */
+/* Keep the thread location readable. Status marks and the disclosure stay available. */
 @container thread-label (width < 152px) {
   .sb-thread-inline .s:has(.sb-agent-location) .sb-agent-sess-summary,
   .sb-thread-inline .s:has(.sb-orch-pill) .sb-thread-time {

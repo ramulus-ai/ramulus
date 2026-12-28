@@ -601,7 +601,7 @@
   > .row-pill
   > .hov
   > .hov-in
-  > :not(:last-child) {
+  > :not(:last-child, .sb-project-create) {
   display: none;
 }
 
@@ -2135,6 +2135,10 @@
     2 -
     12px
   );
+}
+
+.dlg.is-mobile-sheet.confirm .dlg-confirm-body {
+  padding-bottom: 12px;
 }
 
 .dlg.is-mobile-sheet.confirm .dlg-f {

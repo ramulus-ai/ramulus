@@ -18,6 +18,7 @@ export interface ScheduleRecord {
 
 export interface RunRecord {
   run: WorkRun;
+  inheritedSchedule?: Pick<WorkRun, "scheduleId" | "scheduleRevision">;
   work: DispatchWork | null;
   authorityId: string | null;
   executionGrantId: string | null;
@@ -43,6 +44,8 @@ export interface SchedulingStore extends UnitOfWork {
 }
 
 export interface TurnScheduling {
+  canRetryAccount(turnId: string): boolean;
+  retryAccount(turnId: string, nextTurnId: string): void;
   dispatching(turnId: string): void;
   /** Read-only re-check of execution grant validity right before wire delivery (avoids a duplicate write lock). */
   verifyDispatchAllowed?(turnId: string): void;

@@ -37,6 +37,7 @@ import {
 import {
   fetchMagpieQuotas,
   type MagpieQuotaEndpoint,
+  magpieCredentialKey,
   normalizeMagpieProviderExecutor,
   normalizePlanLabel,
 } from "../agents/magpie-quotas.ts";
@@ -365,10 +366,6 @@ function isAnyActiveWindowFull(windows: readonly UsageQuotaWindow[], now: number
   return numeric.some((w) => w.usedPercent >= 100 && (w.resetsAt === null || w.resetsAt > now));
 }
 
-function compatibleAccountField(a: string | null, b: string | null): boolean {
-  return !a || !b || a.trim().toLowerCase() === b.trim().toLowerCase();
-}
-
 function quotaSortRank(q: UsageExecutorQuota): number {
   if (q.status === "expired" || q.status === "error") return 4;
   if (q.stale) return 3;
@@ -586,6 +583,7 @@ export class UsageAnalyticsService {
       const cleanLabel = cred.label?.trim();
       endpoints.push({
         baseUrl: cred.baseUrl,
+        credentialId: cred.id,
         bearerToken,
         label: !cleanLabel || /^magpie local gateway$/i.test(cleanLabel) ? "Magpie" : cleanLabel,
       });
@@ -688,21 +686,7 @@ export class UsageAnalyticsService {
         const adapter = this.#executors?.adapter(profile.executor);
         const reader = adapter?.auth?.readRateLimits;
         if (!reader) continue;
-        const cachedProfRl = profile.lastAccountSummary?.rateLimits ?? null;
-        const profExpired =
-          cachedProfRl?.windows.some(
-            (w) => !w.textOnly && w.resetsAt !== null && w.resetsAt > 0 && w.resetsAt <= now,
-          ) ?? false;
-        if (
-          !refresh &&
-          !profExpired &&
-          cachedProfRl &&
-          cachedProfRl.windows.length > 0 &&
-          now - cachedProfRl.updatedAt < LIVE_QUOTA_TTL_MS
-        ) {
-          byProfile.set(profile.id, cachedProfRl);
-          continue;
-        }
+        if (!refresh) continue;
         probedProfileCount += 1;
         const launchCfg = profileLaunchConfig(profile, this.#vault);
         const mergedEnv = accountCommandEnv(this.#repo, profile.executor, { ...runtimeEnv, ...launchCfg.env });
@@ -757,8 +741,16 @@ export class UsageAnalyticsService {
       const auth = ex.auth;
       if (!auth || auth.accounts.length === 0) continue;
       const liveRl = live.byExecutor.get(ex.id) ?? null;
-      const activeAccount = auth.accounts.find((acct) => acct.isActive) ?? auth.accounts[0];
+      const activeAccounts = auth.accounts.filter((acct) => acct.isActive);
+      const activeAccount = activeAccounts.length === 1 ? activeAccounts[0] : undefined;
 
+      const occurrences = new Map<string, number>();
+      const ids = new Set<string>();
+      const ambiguous = new Set<string>();
+      for (const account of auth.accounts) {
+        if (ids.has(account.id)) ambiguous.add(account.id);
+        ids.add(account.id);
+      }
       auth.accounts.forEach((acct, idx) => {
         const useLiveRl = acct === activeAccount && liveRl !== null;
         const rl = useLiveRl ? liveRl : acct.rateLimits;
@@ -784,8 +776,24 @@ export class UsageAnalyticsService {
 
         const plan = normalizePlanLabel(acct.plan);
         const accountLabel = acct.displayName ?? acct.email ?? null;
+        const identity = JSON.stringify([
+          ex.id,
+          acct.provider,
+          acct.source,
+          acct.id || idx,
+          acct.workspaceAccountId,
+          acct.organizationId,
+        ]);
+        const ordinal = occurrences.get(identity) ?? 0;
+        occurrences.set(identity, ordinal + 1);
         out.push({
-          id: `native:${ex.id}:${acct.id || idx}`,
+          id:
+            acct.id && !ambiguous.has(acct.id) && !acct.workspaceAccountId && !acct.organizationId
+              ? `native:${ex.id}:${acct.id}`
+              : `native:${identity}:${ordinal}`,
+          ...(acct.id && acct.source === "native_store" ? { nativeAccountId: acct.id } : {}),
+          ...(acct.workspaceAccountId ? { workspaceAccountId: acct.workspaceAccountId } : {}),
+          ...(acct.organizationId ? { organizationId: acct.organizationId } : {}),
           executor: ex.id,
           executorLabel: ex.name || usageExecutorDisplayName(ex.id),
           accountLabel,
@@ -829,7 +837,8 @@ export class UsageAnalyticsService {
       const stale = areWindowsStale(windows, now);
 
       let status: UsageExecutorQuota["status"] = "unknown";
-      if (acct?.status === "expired") status = "expired";
+      if (profile.loginUnconfirmed) status = "error";
+      else if (acct?.status === "expired") status = "expired";
       else if (acct?.status === "invalid") status = "error";
       else if (
         !stale &&
@@ -867,52 +876,7 @@ export class UsageAnalyticsService {
       });
     }
 
-    // 3. Merge live gateway subscriptions & balances (e.g. Magpie `/v1/magpie/quotas`).
-    for (const gq of live.gatewayQuotas) {
-      const gqHealthy = gq.status !== "expired" && gq.status !== "error";
-      const email = gq.email?.toLowerCase();
-      const matches =
-        gqHealthy && email
-          ? out.filter(
-              (existing) =>
-                existing.profileId === null &&
-                existing.gatewayLabel === null &&
-                existing.executor === gq.executor &&
-                existing.authKind === gq.authKind &&
-                existing.email?.toLowerCase() === email &&
-                compatibleAccountField(existing.plan, gq.plan) &&
-                compatibleAccountField(existing.orgOrWorkspace, gq.orgOrWorkspace),
-            )
-          : [];
-      const match = matches.length === 1 ? matches[0] : undefined;
-
-      if (match) {
-        if (!match.plan && gq.plan) match.plan = gq.plan;
-        if (!match.orgOrWorkspace && gq.orgOrWorkspace) match.orgOrWorkspace = gq.orgOrWorkspace;
-        if (match.resetCreditsAvailable === null && gq.resetCreditsAvailable !== null) {
-          match.resetCreditsAvailable = gq.resetCreditsAvailable;
-        }
-        if (!match.balanceDisplay && gq.balanceDisplay) match.balanceDisplay = gq.balanceDisplay;
-        if (gq.gatewayLabel) match.gatewayLabel = gq.gatewayLabel;
-
-        const matchHasNumeric = match.windows.some((w) => !w.textOnly);
-        const gqHasNumeric = gq.windows.some((w) => !w.textOnly);
-        const gqNewer = (gq.updatedAt ?? 0) > (match.updatedAt ?? 0);
-        if ((!matchHasNumeric && gq.windows.length > 0) || (gqHasNumeric && (match.stale || gqNewer))) {
-          match.windows = gq.windows;
-          match.status = gq.status;
-          match.statusDetail = gq.statusDetail;
-          match.ordinaryUsageAllowed = gq.ordinaryUsageAllowed;
-          match.stale = gq.stale;
-          match.updatedAt = gq.updatedAt;
-          match.source = gq.source;
-        }
-        continue;
-      }
-
-      // Keep healthy native card untouched when a gateway-stored copy has expired; surface the gateway entry separately.
-      out.push(gq);
-    }
+    out.push(...live.gatewayQuotas);
 
     // Prune generic placeholder native cards (no email, no plan, no windows) when a gateway already supplies
     // concrete live subscription cards with windows for that same executor.
@@ -952,12 +916,15 @@ export class UsageAnalyticsService {
     } catch {
       vaultCreds = [];
     }
-    const hasExpandedMagpie = live.gatewayQuotas.length > 0;
+    const expandedGateways = new Set(live.gatewayQuotas.map((quota) => quota.gateway?.key));
     for (const cred of vaultCreds) {
       if (cred.kind === "mcp_secret") continue;
       const pLower = cred.provider.trim().toLowerCase();
       const isMagpie = pLower === "magpie" || Boolean(cred.baseUrl && /:3425(?:\/|$)/.test(cred.baseUrl));
-      if (isMagpie && hasExpandedMagpie) continue;
+      if (isMagpie && cred.baseUrl) {
+        const key = magpieCredentialKey(cred.baseUrl, cred.id);
+        if (key && expandedGateways.has(key)) continue;
+      }
 
       const executor = normalizeMagpieProviderExecutor(cred.provider);
       const authKind: UsageExecutorQuota["authKind"] =
@@ -966,7 +933,7 @@ export class UsageAnalyticsService {
         id: `vault:${cred.id}`,
         executor,
         executorLabel: cred.label,
-        accountLabel: [cred.hint, cred.baseUrl].filter(Boolean).join(" · ") || null,
+        accountLabel: [cred.hint, cred.baseUrl && URL.parse(cred.baseUrl)?.origin].filter(Boolean).join(" · ") || null,
         email: null,
         orgOrWorkspace: cred.region ?? null,
         provider: cred.provider,
@@ -975,9 +942,9 @@ export class UsageAnalyticsService {
         profileId: null,
         profileName: null,
         gatewayLabel: null,
-        isActive: true,
-        status: cred.verifyStatus === "invalid" ? "error" : "active",
-        statusDetail: cred.verifyStatus === "invalid" ? (cred.lastVerifyError ?? null) : null,
+        isActive: cred.verifyStatus === "ok",
+        status: cred.verifyStatus === "invalid" ? "error" : cred.verifyStatus === "ok" ? "active" : "unknown",
+        statusDetail: null,
         ordinaryUsageAllowed: null,
         spendControlReached: null,
         resetCreditsAvailable: null,
@@ -1075,9 +1042,9 @@ export class UsageAnalyticsService {
     this.#cachedLiveQuotas = null;
   }
 
-  async getQuotas(signal?: AbortSignal): Promise<UsageExecutorQuota[]> {
+  async getQuotas(signal?: AbortSignal, refresh = false): Promise<UsageExecutorQuota[]> {
     // Live account & gateway quota probes only — never crawl external CLI disk logs in the background.
-    const { quotas } = await this.#readQuotaSources(null, false, signal);
+    const { quotas } = await this.#readQuotaSources(null, refresh, signal);
     return quotas;
   }
 

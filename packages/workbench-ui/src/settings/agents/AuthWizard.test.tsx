@@ -904,6 +904,7 @@ describe("AuthWizard", () => {
       });
       expect(upsertBinding).toHaveBeenCalledWith({
         executor: "omp",
+        expectedRevision: null,
         scope: { kind: "executor_default" },
         target: { kind: "host_credential", credentialId: "cred-magpie" },
       });

@@ -931,22 +931,16 @@ it("persists structured error diagnostics, live retryNotice lifecycle, failed tu
   });
 
   // 4. auth_required on an agent with per-conversation authBindingOverride must NOT mark global executor needs-login.
-  const credential = host.vault.create({
-    label: "Conversation override",
-    kind: "api_key",
-    provider: "openai",
-    secrets: { apiKey: "fixture-override" },
-  });
   const currentAgent = host.repo.agent(agentId);
   if (!currentAgent) throw new Error("Missing test agent");
   host.repo.write(() => {
     host.repo.saveAgent({
       ...currentAgent,
       nativeRef: null,
-      authBindingOverride: { kind: "host_credential", credentialId: credential.id },
+      authBindingOverride: { kind: "host_credential", credentialId: "cred-override-1" },
     });
   });
-  await executeCommand(host, {
+  const unavailable = await executeCommand(host, {
     type: "agent.send",
     commandId: "send-override-auth",
     agentId,
@@ -954,11 +948,36 @@ it("persists structured error diagnostics, live retryNotice lifecycle, failed tu
     text: "Override auth fail",
     mentions: [],
   });
-  const session2 = await adapter.waitForSend(2, 1);
-  expect(session2.options.env?.OPENAI_API_KEY).toBe("fixture-override");
+  expect(unavailable.status).toBe("accepted");
+  await expect.poll(() => host.repo.latestTurn(agentId)?.id).toBe(unavailable.result?.turnId);
+  await expect.poll(() => host.repo.latestTurn(agentId)?.status).toBe("failed");
+  expect(host.repo.latestTurn(agentId)?.nativeDispatched).toBe(false);
+  expect(adapter.sessions).toHaveLength(1);
+  expect(host.executors.info(adapter.id)?.readiness.status).toBe("ready");
+
+  const scoped = createControlledAdapter("codex");
+  host.executors.registerAdapterSync(scoped);
+  await host.executors.refresh();
+  const credential = host.vault.create({
+    label: "Scoped credential",
+    kind: "api_key",
+    provider: "openai",
+    secrets: { apiKey: "synthetic-override-credential" },
+  });
+  const scopedId = admitted(
+    await executeCommand(host, {
+      ...create,
+      executor: scoped.id,
+      commandId: "create-scoped-override",
+      authBindingOverride: { kind: "host_credential", credentialId: credential.id },
+    }),
+  );
+  const session2 = await scoped.waitForSend(1);
+  expect(session2.options.env?.OPENAI_API_KEY).toBe("synthetic-override-credential");
   session2.emit({ type: "error", code: "auth_required", message: "Invalid override key", retryable: false });
-  await expect.poll(() => host.repo.items(agentId).filter((i) => i.kind === "error")).toHaveLength(3);
-  expect(host.executors.list().find((e) => e.id === adapter.id)?.readiness.status).toBe("ready");
+  await expect.poll(() => host.repo.latestTurn(scopedId)?.accountAttempts?.at(-1)?.reason).toBe("auth_required");
+  expect(host.repo.items(scopedId).find((item) => item.kind === "error")).toMatchObject({ code: "auth_required" });
+  expect(host.executors.info(scoped.id)?.readiness.status).toBe("ready");
 });
 
 it("recovers seamlessly from session_expired on an unmaterialized 0-turn session while still surfacing session_expired for real history and imported sessions", async () => {

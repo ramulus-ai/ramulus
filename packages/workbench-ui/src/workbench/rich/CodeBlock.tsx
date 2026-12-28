@@ -6,6 +6,7 @@ import { Icon } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
 import type { StreamingCodeHighlighter } from "../preview/source-highlight.ts";
 import { useStreamHidden } from "../use-now.ts";
+import { useMessageFold } from "../use-thread-open.ts";
 import { LruCache } from "./lru.ts";
 
 const highlightCache = new LruCache<string, readonly string[]>(
@@ -57,6 +58,7 @@ export const CodeBlock = memo(function CodeBlock({
   code,
   lang: langRaw = "",
   streaming = false,
+  foldKey,
   foldThreshold = FOLD_THRESHOLD_LINES,
   foldVisible = FOLD_VISIBLE_LINES,
   compact = false,
@@ -65,6 +67,7 @@ export const CodeBlock = memo(function CodeBlock({
   code: string;
   lang?: string;
   streaming?: boolean;
+  foldKey?: string | undefined;
   foldThreshold?: number | undefined;
   foldVisible?: number | undefined;
   compact?: boolean | undefined;
@@ -76,9 +79,9 @@ export const CodeBlock = memo(function CodeBlock({
   const streamHidden = useStreamHidden(streaming);
   const wasStreamingRef = useRef(streaming);
   if (streaming) wasStreamingRef.current = true;
-  // null = follow default: blocks mounted already-settled (>foldThreshold lines) start collapsed;
+  // Unset = follow default: blocks mounted already-settled (>foldThreshold lines) start collapsed;
   // blocks watched streaming stay expanded on settle so finishing a turn never jumps layout.
-  const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
+  const [expandedOverride, setExpandedOverride] = useMessageFold(foldKey && `code:${foldKey}`);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { lineCount, foldEnd } = useMemo(() => {
@@ -350,7 +353,8 @@ export const CodeBlock = memo(function CodeBlock({
           <button
             type="button"
             className="link-btn rich-fold-btn"
-            onClick={() => setExpandedOverride((v) => !(v ?? wasStreamingRef.current))}
+            aria-expanded={expanded}
+            onClick={() => setExpandedOverride(!expanded)}
           >
             {expanded ? t("rich.code.collapse") : t("rich.code.expand", { n: lineCount })}
           </button>

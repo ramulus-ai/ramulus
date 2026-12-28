@@ -1,0 +1,5 @@
+{
+  "level": "quiet",
+  "en": "A sleeping tab now checks which update took over before showing a retry. If you have unsaved edits, you can refresh when ready.",
+  "zh-CN": "标签页从休眠恢复后，会先确认更新是否已生效，再决定是否提示重试。有未保存的编辑时，仍可自行选择刷新时机。"
+}

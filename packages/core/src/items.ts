@@ -47,7 +47,32 @@ export const TurnRetryNotice = z.object({
 });
 export type TurnRetryNotice = z.infer<typeof TurnRetryNotice>;
 
+export const TurnAccountAttempt = z.object({
+  source: z.enum(["conversation", "workspace", "project", "executor_default", "native"]),
+  route: z.enum(["isolated_profile", "host_credential", "native_account", "native_default", "gateway"]),
+  reference: Id.nullable(),
+  revision: Id.nullable(),
+  poolId: Id.nullable(),
+  memberId: Id.nullable(),
+  subject: z.string(),
+  billing: z.enum(["subscription", "metered", "unknown"]),
+  at: z.number().int(),
+  outcome: z.enum(["attempted", "accepted", "completed", "failed", "interrupted", "unknown"]),
+  reason: z.enum(["rate_limited", "billing_required", "auth_required"]).optional(),
+});
+export type TurnAccountAttempt = z.infer<typeof TurnAccountAttempt>;
+
 export const Turn = z.object({
+  accountAttempts: z.array(TurnAccountAttempt).optional(),
+  poolRecovery: z
+    .object({
+      poolId: Id,
+      poolRevision: z.string().nullable(),
+      memberId: Id,
+      memberRevision: z.string().nullable(),
+      triedMemberIds: z.array(Id).max(10),
+    })
+    .optional(),
   id: Id,
   agentId: Id,
   /** 1-based position within the Agent's conversation. */
@@ -236,7 +261,13 @@ export const Item = z.discriminatedUnion("kind", [
     nativeCode: z.string().nullable().optional(),
     retryAfterSec: z.number().int().nonnegative().nullable().optional(),
   }),
-  z.object({ ...base, kind: z.literal("note"), text: z.string() }),
+  z.object({
+    ...base,
+    kind: z.literal("note"),
+    text: z.string(),
+    /** A confirmed native goal control. Older clients can display the plain note text. */
+    goalEvent: z.enum(["started", "paused", "resumed"]).optional(),
+  }),
   z.object({
     ...base,
     kind: z.literal("delegation"),

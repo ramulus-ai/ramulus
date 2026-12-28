@@ -366,6 +366,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
           state: "authenticated",
           account: {
             id: "alice",
+            stableIdentity: true,
             provider: "openai",
             source: "native_store",
             authKind: "subscription_oauth",
@@ -406,6 +407,9 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     });
     release();
     await expect(previous).rejects.toMatchObject({ code: "profile_changed" });
+    const initialRevision = host.profiles.get(first.id)?.configRevision;
+    await expect(login(first.id)).resolves.toMatchObject({ state: "succeeded" });
+    expect(host.profiles.get(first.id)).toMatchObject({ configRevision: initialRevision, loginUnconfirmed: false });
     await expect(login(second.id)).resolves.toMatchObject({ state: "failed", profileId: second.id, account: null });
     secondState = "unknown";
     await expect(login(second.id)).resolves.toMatchObject({ state: "failed", profileId: second.id, account: null });

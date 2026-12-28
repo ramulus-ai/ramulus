@@ -8,7 +8,6 @@ import type {
   RemoteAccessStatus,
   StepUpPendingChallenge,
   StepUpStartResult,
-  StepUpStatus,
 } from "@ramulus/core";
 import { isTailscaleIpv4Hostname } from "@ramulus/core";
 import { formatCountdown as formatLocalizedCountdown, type Locale } from "@ramulus/i18n/runtime";
@@ -24,7 +23,7 @@ import { Disclosure } from "../../ui/Disclosure.tsx";
 import { QrCode } from "../../ui/QrCode.tsx";
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { writeClipboardText } from "../../workbench/actions.tsx";
-import { broadcastStepUpStatus } from "../agents/use-step-up.ts";
+import { broadcastStepUpStatus, useWebStepUpStatus } from "../agents/use-step-up.ts";
 import { CommandLine, Row, SetSection } from "../controls.tsx";
 import { openCreateDeviceInviteDialog } from "./HostConnections.tsx";
 import {
@@ -133,18 +132,38 @@ function collectCandidateOrigins(status: RemoteAccessStatus | null, baseUrl: str
 
 // ── Web/H5 Step-Up Admin Unlock Card ─────────────────────────────────────────
 
-export function StepUpUnlockCard({ onUnlocked, inline = false }: { onUnlocked?: () => void; inline?: boolean }) {
+type StepUpUnlockProps = { onUnlocked?: () => void; inline?: boolean };
+
+export function StepUpUnlockCard(props: StepUpUnlockProps) {
+  const primary = useHostTree((state) =>
+    state.hostSources?.find((source) => source.local || (state.host && source.host?.id === state.host.id)),
+  );
+  const hostKey = primary?.key ?? "local";
+  return (
+    <StepUpUnlock key={hostKey} {...props} hostKey={hostKey} connected={!primary || primary.connection === "live"} />
+  );
+}
+
+function StepUpUnlock({
+  onUnlocked,
+  inline = false,
+  hostKey,
+  connected,
+}: StepUpUnlockProps & {
+  hostKey: string;
+  connected: boolean;
+}) {
   const api = useShell();
   const t = useT();
   const locale = useLocale();
   const codeInputId = useId();
-  const client = api.host.client;
+  const client = api.host.directory?.clientForHost?.(hostKey) ?? api.host.client;
   const isWeb = api.platform.kind === "web";
 
-  const [status, setStatus] = useState<StepUpStatus | null>(null);
+  const { status } = useWebStepUpStatus(client, api.platform.kind, connected);
   const [challenge, setChallenge] = useState<StepUpStartResult | null>(null);
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState<"load" | "start" | "verify" | null>(null);
+  const [busy, setBusy] = useState<"start" | "verify" | null>(null);
   const [error, setError] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const mountedRef = useRef(true);
@@ -156,45 +175,13 @@ export function StepUpUnlockCard({ onUnlocked, inline = false }: { onUnlocked?: 
     };
   }, []);
 
-  const loadStatus = useCallback(async () => {
-    if (!client.getStepUpStatus) return;
-    setBusy("load");
-    try {
-      const next = await client.getStepUpStatus();
-      if (mountedRef.current) setStatus(next);
-    } catch {
-      // Older Hosts without step-up endpoints stay quiet.
-    } finally {
-      if (mountedRef.current) setBusy((cur) => (cur === "load" ? null : cur));
-    }
-  }, [client]);
-
-  useEffect(() => {
-    if (!isWeb && !client.getStepUpStatus) return;
-    if (!isWeb) return;
-    void loadStatus();
-  }, [client.getStepUpStatus, isWeb, loadStatus]);
-
-  const statusRef = useRef(status);
-  statusRef.current = status;
   const statusElevated = status?.elevated ?? false;
   const statusExpiresAt = status?.expiresAt ?? null;
 
   useEffect(() => {
     if (!statusElevated || !statusExpiresAt) return;
     setNow(Date.now());
-    const timer = setInterval(() => {
-      const current = Date.now();
-      setNow(current);
-      if (current >= statusExpiresAt) {
-        const latest = statusRef.current;
-        if (latest) {
-          const next: StepUpStatus = { ...latest, elevated: false, expiresAt: null };
-          setStatus(next);
-          broadcastStepUpStatus(next);
-        }
-      }
-    }, 1000);
+    const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [statusElevated, statusExpiresAt]);
 
@@ -231,8 +218,7 @@ export function StepUpUnlockCard({ onUnlocked, inline = false }: { onUnlocked?: 
     try {
       const next = await client.verifyStepUp({ code: trimmed });
       if (!mountedRef.current) return;
-      setStatus(next);
-      broadcastStepUpStatus(next);
+      broadcastStepUpStatus(client, next);
       setChallenge(null);
       setCode("");
       triggerHaptic(api.platform, api.ui, "success");

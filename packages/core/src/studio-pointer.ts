@@ -39,8 +39,9 @@ export function parseStudioPointer(text: string): Sample[] {
   return samples;
 }
 
-type Mask = NonNullable<StudioClip["masks"]>[number];
+type Mask = NonNullable<StudioClip["masks"]>[number] & { fromMs?: number; toMs?: number };
 function touches(mask: Mask, a: Point, b: Point) {
+  if ((mask.fromMs ?? 0) > Math.max(a.ms, b.ms) || (mask.toMs ?? Infinity) <= Math.min(a.ms, b.ms)) return false;
   // The bounding box is conservative, including when adjacent samples are on
   // opposite sides of the same protected region.
   return (
@@ -51,7 +52,11 @@ function touches(mask: Mask, a: Point, b: Point) {
   );
 }
 
-export function studioClipPointer(samples: Sample[], clip: Pick<StudioClip, "startMs" | "endMs" | "masks">) {
+export function studioClipPointer(
+  samples: Sample[],
+  clip: Pick<StudioClip, "startMs" | "endMs" | "masks">,
+  protectedMasks?: Mask[],
+) {
   function lowerBound(ms: number) {
     let l = 0,
       r = samples.length;
@@ -62,7 +67,7 @@ export function studioClipPointer(samples: Sample[], clip: Pick<StudioClip, "sta
     }
     return l;
   }
-  const masks = clip.masks?.filter((m) => m.kind === "cover") ?? [];
+  const masks: Mask[] = protectedMasks ?? clip.masks?.filter((m) => m.kind === "cover") ?? [];
   const events = samples
     .slice(lowerBound(clip.startMs), lowerBound(clip.endMs))
     .map((e): Sample => (e.kind !== "leave" && masks.some((m) => touches(m, e, e)) ? { ms: e.ms, kind: "leave" } : e));
@@ -72,6 +77,36 @@ export function studioClipPointer(samples: Sample[], clip: Pick<StudioClip, "sta
 }
 
 export type ClipPointer = ReturnType<typeof studioClipPointer>;
+
+// Project timed protection before sampling or grouping. Treat each entry
+// into a covered region as a leave, including when the cursor is stationary.
+export function studioEffectPointer(samples: Sample[], clip: StudioClip, timeline: StudioTimeline): ClipPointer {
+  if (!timeline.effects) return studioClipPointer(samples, clip);
+  const masks: Mask[] = [];
+  for (const effect of timeline.effects) {
+    if (effect.kind !== "cover" || effect.enabled === false) continue;
+    const { x, y, width, height } = effect;
+    for (const part of effect.parts)
+      if (part.clipId === clip.id)
+        masks.push({ kind: "cover", x, y, width, height, fromMs: part.fromMs, toMs: part.toMs });
+  }
+  const track = studioClipPointer(samples, clip, masks);
+  if (!masks.length) return track;
+  const exits: Sample[] = [];
+  for (const m of masks) {
+    if (m.fromMs === undefined) continue;
+    const prior = track.events.findLast((e) => e.ms < (m.fromMs ?? 0));
+    if (prior && prior.kind !== "leave") {
+      const point: Point = { ...prior, ms: m.fromMs };
+      if (touches(m, point, point)) exits.push({ kind: "leave", ms: m.fromMs });
+    }
+  }
+  if (exits.length) {
+    track.events = [...exits, ...track.events].sort((a, b) => a.ms - b.ms);
+    track.boundaries = track.events.filter((e) => e.kind !== "move").map((e) => e.ms);
+  }
+  return track;
+}
 
 function continuous(a: Sample | undefined, b: Point, masks: Mask[]): a is Point {
   return (
@@ -202,6 +237,8 @@ export function studioPointerSampler(track: ClipPointer, w: number, h: number, s
         px += (to.x - from.x) * fraction;
         py += (to.y - from.y) * fraction;
       }
+      const tip: Point = { x: px, y: py, ms: now, kind: "move" };
+      if (masks.some((m) => touches(m, tip, tip))) return;
       return { x: Math.round(px * (w - 1)), y: Math.round(py * (h - 1)), ...(from.shape ? { shape: from.shape } : {}) };
     }
     return undefined;
@@ -269,7 +306,7 @@ export function studioCursorMotion(
     track.events.findLast((e) => e.ms < msAt(start) && e.kind !== "move")?.kind !== "down";
   let target: Spot | undefined;
   if (safeEnd && ending === "loop" && origin && !origin.cursorHidden && origin.take === clip.take) {
-    const first = (origin === clip ? track : studioClipPointer(samples, origin)).events[0];
+    const first = (origin === clip ? track : studioEffectPointer(samples, origin, timeline)).events[0];
     if (
       first &&
       first.kind !== "leave" &&
@@ -318,6 +355,8 @@ export function studioCursorMotion(
     n = Math.min(n, frames - 1);
     const p = position(n);
     if (!p) return;
+    const tip: Point = { kind: "move", x: p.x / Math.max(1, width - 1), y: p.y / Math.max(1, height - 1), ms: msAt(n) };
+    if (track.masks.some((m) => touches(m, tip, tip))) return;
     const shape = follow ? (p.shape ?? "arrow") : "arrow";
     const pose = { x: p.x, y: p.y, shape, angle: 0, blur: 0, direction: 0 };
     if (!moving || (safeEnd && ending === "freeze" && n >= start) || (target && n === frames - 1)) return pose;
@@ -331,15 +370,15 @@ export function studioCursorMotion(
       if (!previous || current.shape !== previous.shape || interrupted(msAt(k), msAt(k + 1))) break;
       const dx = current.x - previous.x,
         dy = current.y - previous.y;
-      const normalized = (point: Spot): Point => ({
+      const normalized = (point: Spot, frame: number): Point => ({
         x: point.x / Math.max(1, width - 1),
         y: point.y / Math.max(1, height - 1),
-        ms: 0,
+        ms: msAt(frame),
         kind: "move",
       });
       if (
         Math.hypot(dx / width, dy / height) >= 0.2 ||
-        track.masks.some((m) => touches(m, normalized(current), normalized(previous)))
+        track.masks.some((m) => touches(m, normalized(current, k + 1), normalized(previous, k)))
       )
         break;
       if (i === 1 && effects?.blur) {

@@ -2,9 +2,11 @@
 // user · prose · think · tool · process · plan · approval · question · fail · note · unknownTurn · live,
 // where contiguous reasoning/tool runs of 2+ steps group into one chronological ProcessGroup (both
 // live and settled, with zero second-level cluster nesting), single steps stay flat without wrappers,
-// intermediate prose & first-class cards remain visible on the main timeline, and optimistic sends
+// final summaries can include intermediate prose but keep first-class cards visible, and optimistic sends
 // maintain seamless key & timer continuity from the instant the user hits Send.
 import {
+  type Agent,
+  type Assignment,
   type AttachmentRef,
   approvalCommandSummary,
   computeFileDiffLineStats,
@@ -21,6 +23,7 @@ import {
 } from "@ramulus/core";
 import { stripMarkdownLine } from "../../markdown-extensions.ts";
 import { workbenchPerfEnd, workbenchPerfStart } from "../../perf-instrumentation.ts";
+import { effectiveSubagentStatus, resolveDelegationStatus } from "./child-status.ts";
 import {
   extractCodemodeInput,
   extractScriptSummary,
@@ -118,8 +121,9 @@ export interface OptimisticSend {
   steer?: boolean;
 }
 
-/** Chronological step inside a unified Level-1 process group (`think`, `tool_call`, or archived `plan`). */
+/** A final summary can also include progress messages between steps. */
 export type ProcessStep =
+  | { k: "prose"; id: string; item: ItemOf<"agent_message">; foot: null }
   | { k: "think"; id: string; item: ItemOf<"reasoning">; seconds: number | null; preview: string | null }
   | { k: "tool"; id: string; item: ToolCallItem }
   | { k: "plan"; id: string; item: ItemOf<"plan"> };
@@ -134,7 +138,14 @@ export type Entry =
       turnOrigin?: TurnOrigin | undefined;
       autoResumeAttempt?: number | null | undefined;
     }
-  | { k: "prose"; id: string; item: ItemOf<"agent_message">; foot: TurnFoot | null }
+  | {
+      k: "prose";
+      id: string;
+      item: ItemOf<"agent_message">;
+      foot: TurnFoot | null;
+      /** Cached with the turn. Only the conversation view applies the user's folding preference. */
+      completedWork?: { count: number; group: Extract<Entry, { k: "process" }> };
+    }
   | { k: "think"; id: string; item: ItemOf<"reasoning">; seconds: number | null; preview: string | null }
   | { k: "tool"; id: string; item: ToolCallItem; live: boolean }
   | {
@@ -176,8 +187,9 @@ export type Entry =
       reasoning?: ItemOf<"reasoning">;
       startedAt: number;
       stats: WorkStats;
-      /** True when the immediately preceding entry already renders this active tool/thought detail live. */
+      /** A standalone row always shows the detail. A group only shows it when expanded. */
       detailVisibleAbove?: boolean;
+      detailProcessId?: string;
       optimistic?: boolean;
     };
 
@@ -522,23 +534,22 @@ function hasWorkEntryAfterAnswer(entries: readonly Entry[], answerIndex: number)
   return false;
 }
 
-function isLiveDetailVisibleAbove(prev: Entry | undefined, activity: Activity): boolean {
-  if (!prev) return false;
+function liveDetailLocation(prev: Entry | undefined, activity: Activity) {
   if (activity.kind === "thinking") {
-    if (prev.k === "think" && prev.item.streaming) return true;
-    if (prev.k === "process" && prev.active && prev.steps.some((s) => s.k === "think" && s.item.streaming)) {
-      return true;
+    if (prev?.k === "think" && prev.item.streaming) return { detailVisibleAbove: true };
+    if (prev?.k === "process" && prev.active && prev.steps.some((s) => s.k === "think" && s.item.streaming)) {
+      return { detailProcessId: prev.id };
     }
   } else if (activity.kind === "tool") {
-    if (prev.k === "tool" && prev.live) return true;
-    if (prev.k === "process" && prev.active && prev.steps.some((s) => s.k === "tool" && s.item.status === "running")) {
-      return true;
+    if (prev?.k === "tool" && prev.live) return { detailVisibleAbove: true };
+    if (prev?.k === "process" && prev.active && prev.steps.some((s) => s.k === "tool" && s.item.status === "running")) {
+      return { detailProcessId: prev.id };
     }
-    if (prev.k === "subagent" && prev.items.some((s) => s.status === "running")) {
-      return true;
+    if (prev?.k === "subagent" && prev.items.some((s) => s.status === "running")) {
+      return { detailVisibleAbove: true };
     }
   }
-  return false;
+  return {};
 }
 
 const RAMULUS_CLI_PREFIX =
@@ -584,6 +595,130 @@ function isRedundantRamulusCliCall(
     if (/^workspace\s+create(?:\s|$)/.test(rest) && turnWorktreeOps.has("workspace_create")) return true;
   }
   return false;
+}
+
+// A provider may send the answer before its last tool, child or permission update.
+// Re-evaluate on every corrected turn snapshot, independently of the agent's next turn.
+function pendingWork(item: Item): boolean {
+  switch (item.kind) {
+    case "agent_message":
+    case "reasoning":
+      return item.streaming;
+    case "tool_call":
+      return item.status === "running" || !!item.nestedCalls?.some((call) => call.status === "running");
+    case "question":
+      return item.status === "pending" || !!item.replyPending;
+    case "permission_request":
+      return item.status === "pending";
+    case "cross_question":
+      return item.status === "open";
+    case "worktree_op":
+      return item.status === "pending" || item.bootstrapStatus === "pending" || item.bootstrapStatus === "running";
+    case "computer_activity":
+      return item.status === "agent_acting" || item.status === "handoff_waiting";
+    default:
+      return false;
+  }
+}
+
+function prepareCompletedWork(entries: Entry[], answer: number, turn: Turn, startedAt: number, computerLive: boolean) {
+  // Keep every part of a split final response visible. Only prose followed by more
+  // execution can be a progress update. Never cross a steer, card, note or question.
+  while (answer > 0 && entries[answer - 1]?.k === "prose") answer--;
+  const reply = entries[answer];
+  if (reply?.k !== "prose") return;
+  let start = answer;
+  while (start > 0) {
+    const entry = entries[start - 1];
+    if (
+      entry?.k !== "process" &&
+      entry?.k !== "think" &&
+      entry?.k !== "tool" &&
+      entry?.k !== "plan" &&
+      entry?.k !== "prose"
+    )
+      break;
+    start--;
+  }
+  if (start === answer || (start + 1 === answer && entries[start]?.k === "think")) return;
+  const steps: ProcessStep[] = [];
+  for (let i = start; i < answer; i++) {
+    const entry = entries[i];
+    if (entry?.k === "process") steps.push(...entry.steps);
+    else if (entry?.k === "prose") steps.push({ k: "prose", id: entry.id, item: entry.item, foot: null });
+    else if (entry?.k === "think" || entry?.k === "plan" || entry?.k === "tool") steps.push(entry);
+  }
+  reply.completedWork = {
+    count: answer - start,
+    group: {
+      k: "process",
+      id: `work:${turn.id}`,
+      turnId: turn.id,
+      ...(computerLive ? { computerLive: true } : {}),
+      steps,
+      stats: statsOfSteps(steps),
+      reasoningCount: steps.filter((step) => step.k === "think").length,
+      seconds: Math.max(1, Math.round(((turn.endedAt ?? reply.item.createdAt) - startedAt) / 1000)),
+      active: false,
+      live: false,
+    },
+  };
+}
+
+interface WorkActivity {
+  busyItems?: ReadonlyMap<string, number> | undefined;
+  busyTurnId?: string | undefined;
+  agents?: readonly Agent[];
+  assignments?: readonly Assignment[];
+  followUps?: readonly ItemOf<"follow_up">[];
+}
+
+/** Card and task snapshots update independently of the cached turn and its items. */
+export function collapseCompletedWork(entries: readonly Entry[], activity: WorkActivity = {}): Entry[] {
+  const result: Entry[] = [];
+  const busy = new Set<string>();
+  if (activity.busyTurnId) busy.add(activity.busyTurnId);
+  const { busyItems, agents, assignments, followUps } = activity;
+  const queued = new Set(followUps?.flatMap((f) => f.delegationUpdates?.map((d) => d.assignmentId) ?? []));
+  let byAgent: Map<string, Agent> | undefined;
+  let byAssignment: Map<string, Assignment> | undefined;
+  const child = (id: string | null | undefined) => {
+    if (!id || !agents?.length) return;
+    byAgent ??= new Map(agents.map((agent) => [agent.id, agent]));
+    return byAgent.get(id);
+  };
+
+  // All execution entries must precede a closing answer. A late step invalidates
+  // that answer in buildTurnEntries and restores the original timeline.
+  for (const entry of entries) {
+    if (entry.k === "delegation") {
+      byAssignment ??= new Map(assignments?.map((assignment) => [assignment.id, assignment]));
+      for (const item of entry.items) {
+        const live = byAssignment.get(item.assignmentId);
+        const target = child(live?.toAgent?.agentId ?? item.targetAgentId);
+        const { status } = resolveDelegationStatus(item, live, target);
+        if (
+          live?.parentWake === "pending" ||
+          queued.has(item.assignmentId) ||
+          !["completed", "partial", "failed", "cancelled"].includes(status)
+        )
+          busy.add(item.turnId);
+      }
+    } else if (entry.k === "subagent") {
+      for (const item of entry.items) {
+        if (effectiveSubagentStatus(item, child(item.childAgentId)) === "running") busy.add(item.turnId);
+      }
+    } else if (busyItems?.size) {
+      if (entry.k === "tool" && busyItems.has(entry.id)) busy.add(entry.item.turnId);
+      if (entry.k === "process" && entry.steps.some((step) => busyItems.has(step.id))) busy.add(entry.turnId);
+    }
+    const work = entry.k === "prose" && entry.completedWork;
+    if (work && !busy.has(work.group.turnId)) {
+      result.splice(result.length - work.count, work.count, work.group);
+    }
+    result.push(entry);
+  }
+  return result;
 }
 
 export function buildTurnEntries(
@@ -870,7 +1005,7 @@ export function buildTurnEntries(
     const reconciledKey = reconciledCommandId ? `opt-live:${reconciledCommandId}` : undefined;
     const activity = activityOf(items, turn);
     const reasoning = activity.kind === "thinking" ? items.findLast((item) => item.kind === "reasoning") : undefined;
-    const detailVisibleAbove = isLiveDetailVisibleAbove(out[out.length - 1], activity);
+    const detailLocation = liveDetailLocation(out.at(-1), activity);
     out.push({
       k: "live",
       id: `live:${turn.id}`,
@@ -880,7 +1015,7 @@ export function buildTurnEntries(
       ...(reasoning ? { reasoning } : {}),
       startedAt: effectiveStart,
       stats: statsOfItems(items),
-      ...(detailVisibleAbove ? { detailVisibleAbove: true } : {}),
+      ...detailLocation,
     });
     if (postTurnMarkers.length > 0) out.push(...postTurnMarkers);
     return out;
@@ -914,6 +1049,9 @@ export function buildTurnEntries(
       ...(answerFromLive ? { computerLive: true } : {}),
       ...(hideDuplicateFailStatus ? { suppressStatus: true } : {}),
     };
+    if (turn.status === "completed" && !hasFailCard && e.item.text.trim() && !items.some(pendingWork)) {
+      prepareCompletedWork(out, answer, turn, effectiveStart, answerFromLive);
+    }
   } else if (shouldShowTurnStatus(turn) && !hideDuplicateFailStatus) {
     out.push({ k: "turnEnd", id: `end:${turn.id}`, turn });
   }
@@ -1446,6 +1584,7 @@ export function sameEntry(a: Entry, b: Entry): boolean {
         a.optimistic === o.optimistic &&
         a.reconciledKey === o.reconciledKey &&
         a.detailVisibleAbove === o.detailVisibleAbove &&
+        a.detailProcessId === o.detailProcessId &&
         a.reasoning?.id === o.reasoning?.id &&
         sameActivity(a.activity, o.activity) &&
         sameStats(a.stats, o.stats)

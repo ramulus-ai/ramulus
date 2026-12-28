@@ -61,7 +61,7 @@ export function StepUpInlinePanel({
     setError("");
     try {
       const next = await client.verifyStepUp({ code: trimmed });
-      broadcastStepUpStatus(next);
+      broadcastStepUpStatus(client, next);
       setChallenge(null);
       setCode("");
       triggerHaptic(api.platform, api.ui, "success");

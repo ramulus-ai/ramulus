@@ -11,6 +11,8 @@ import {
   redactDiagnosticsText,
 } from "./diagnostics.ts";
 
+vi.mock("electron", () => ({ app: {}, dialog: {} }));
+
 /** Minimal ZIP reader validating EOCD, Central Directory, Local File Headers, and CRC-32 integrity. */
 function parseAndVerifyZip(buf: Buffer): Map<string, Buffer> {
   // Locate End of Central Directory (no comment -> last 22 bytes)
@@ -105,6 +107,24 @@ describe("Desktop diagnostics redaction and ZIP export", () => {
     expect(redacted).toContain("Normal log line: Desktop started in 142ms at 2026-12-03T09:25:15.123Z");
   });
 
+  it("preserves routing outcomes but removes structured conversation and tool data", () => {
+    const trace = {
+      attempt: 2,
+      status: "rate_limited",
+      messages: [{ role: "user", content: [{ text: "private-message" }] }],
+      toolOutput: { result: "private-output" },
+      attachments: [{ name: "private-name", bytes: [42, 100] }],
+      previous: JSON.stringify({ prompt: "private-prompt", workspace_account_id: "private-id" }),
+    };
+    const doctor = redactDiagnosticsText(JSON.stringify({ trace }, null, 2));
+    expect(doctor).not.toContain("private-");
+    expect(JSON.parse(doctor).trace).toMatchObject({ status: "rate_limited", attempt: 2 });
+    const log = redactDiagnosticsText(`[runtime] ${JSON.stringify(trace)}\nconnected`);
+    expect(log).not.toContain("private-");
+    expect(log).toContain("rate_limited");
+    expect(log).toContain("connected");
+  });
+
   it("builds a spec-compliant ZIP archive with verified CRC-32 checksums", () => {
     const zip = buildZipArchive([
       { name: "metadata.json", data: '{"ok":true}\n', mtime: new Date("2026-12-03T10:00:00Z") },
@@ -133,10 +153,28 @@ describe("Desktop diagnostics redaction and ZIP export", () => {
 
     await writeFile(
       join(hostServiceDir, "supervisor.log"),
-      "supervisor ready RAMULUS_HOST_TOKEN=supersecret123\n",
+      `{"prompt":"${"x".repeat(1024 * 1024)}private-tail"}\nsupervisor ready RAMULUS_HOST_TOKEN=supersecret123\n`,
       "utf8",
     );
-    await writeFile(join(hostServiceDir, "host.log"), "host auth Bearer secretBearerToken999\n", "utf8");
+    const accountTrace = {
+      event: "account_switch",
+      status: "rate_limited",
+      accountId: "private-account",
+      email: "member@example.invalid",
+      displayName: 'Name "private-label"',
+      organizationId: "private-organization",
+      prompt: 'Summarize "private-conversation"',
+      fileContent: "Private file\nprivate-source",
+      accessToken: 'escaped "private-token"',
+      messages: [{ role: "user", content: "private-message" }],
+      attachments: [{ name: "private-name", text: "private-body" }],
+      toolOutput: { body: "private-output" },
+    };
+    await writeFile(
+      join(hostServiceDir, "host.log"),
+      `host auth Bearer secretBearerToken999\n${JSON.stringify(accountTrace)}\nlogin member@example.invalid token=private-auth\n`,
+      "utf8",
+    );
     await writeFile(join(desktopData, "renderer.log"), "desktop ok sk-ant-secretkey123456789\n", "utf8");
     await writeFile(join(crashDir, "dump-001.dmp"), Buffer.alloc(64, 0xaa));
 
@@ -164,7 +202,7 @@ describe("Desktop diagnostics redaction and ZIP export", () => {
       desktopData,
       ramulusHome: root,
       crashDumpsDir: crashDir,
-      getLocalHostDoctor: async () => ({ status: "healthy", token: "should-be-redacted" }),
+      getLocalHostDoctor: async () => ({ status: "healthy", token: "should-be-redacted", accountTrace }),
       showSaveDialog,
     });
 
@@ -172,9 +210,18 @@ describe("Desktop diagnostics redaction and ZIP export", () => {
     const rawZip = await readFile(outZipPath);
     const extracted = parseAndVerifyZip(rawZip);
     expect(extracted.get("logs/supervisor.log")?.toString("utf8")).not.toContain("supersecret123");
+    expect(extracted.get("logs/supervisor.log")?.toString("utf8")).not.toContain("private-tail");
+    expect(extracted.get("logs/supervisor.log")?.toString("utf8")).toContain("supervisor ready");
     expect(extracted.get("logs/host.log")?.toString("utf8")).not.toContain("secretBearerToken999");
     expect(extracted.get("logs/desktop/renderer.log")?.toString("utf8")).not.toContain("sk-ant-secretkey");
     expect(extracted.get("doctor.json")?.toString("utf8")).not.toContain("should-be-redacted");
+    for (const file of ["doctor.json", "logs/host.log"]) {
+      const content = extracted.get(file)!.toString("utf8");
+      expect(content).not.toMatch(/member@example.invalid|private-|Private file/);
+      expect(content).toContain("account_switch");
+      expect(content).toContain("rate_limited");
+    }
+    expect(JSON.parse(extracted.get("doctor.json")!.toString("utf8")).status).toBe("healthy");
     expect(extracted.get("crashes/crash-dumps.json")?.toString("utf8")).toContain("dump-001.dmp");
 
     // Canceled dialog writes nothing and reports savedPath: null

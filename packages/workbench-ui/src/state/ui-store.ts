@@ -51,11 +51,13 @@ import {
   DebouncedDraftWriter,
   DebouncedMaterialsWriter,
   DebouncedNewDraftStashWriter,
+  type DraftAccountState,
   type DraftMaterial,
   loadPersistedDrafts,
   loadPersistedDraftTokens,
   loadPersistedMaterials,
   loadPersistedNewDraftStash,
+  readDraftAccount,
   type StashedNewDraft,
 } from "./draft-store.ts";
 import { createGroup, type Group, restoreGroup } from "./layout.ts";
@@ -128,9 +130,7 @@ function isAgentSort(v: unknown): v is AgentSort {
   return typeof v === "string" && (AGENT_SORTS as readonly string[]).includes(v);
 }
 
-function isThreadSort(v: unknown): v is UiState["threadSort"] {
-  return isAgentSort(v) && v !== "manual";
-}
+export const DEFAULT_SIDEBAR_SORT: AgentSort = "recent";
 
 export const DISPLAY_ZOOM_MIN = 0.5;
 export const DISPLAY_ZOOM_MAX = 2.5;
@@ -194,7 +194,7 @@ export interface SidebarOrderPrefs {
   projects: string[];
   /** Custom display order of Workspace IDs keyed by Project ID. */
   workspaces: Record<string, string[]>;
-  /** Custom display order of sibling Agent IDs keyed by container (`w:<workspaceId>` or `a:<parentId>`). */
+  /** Custom display order of sibling Agent IDs keyed by container (`p:<projectId>`, `w:<workspaceId>` or `a:<parentId>`). */
   agents: Record<string, string[]>;
 }
 
@@ -580,6 +580,7 @@ export interface Prefs {
   workbenchView: WorkbenchView | null;
   /** Close Workbench conversation tabs when their Agent is archived. */
   closeTabsOnArchive: boolean;
+  collapseCompletedWork: boolean;
   /** Default action of the send key while an Agent is running (Settings › General). */
   sendBusy: BusySend;
   /** Which keyboard chord sends a message (`enter` vs `mod-enter`). */
@@ -612,7 +613,7 @@ export interface Prefs {
 }
 
 /** Per-composer target (a draft tab key or `agent:<id>`): settings chosen before sending. */
-export interface ComposerPrefs {
+export interface ComposerPrefs extends DraftAccountState {
   /** Explicit per-draft permission pick; null inherits dynamically from global defaults & preference memory. */
   perm: PermissionMode | null;
   executor: string | null;
@@ -995,8 +996,6 @@ export interface UiState {
   changePlugin: Record<string, string>;
   wbStatus: StatusFilter;
   wbSort: AgentSort;
-  threadSort: Exclude<AgentSort, "manual">;
-  workbenchPeek: "worktrees" | null;
   showArchived: boolean;
   drafts: Record<string, string>;
   /** Persisted inline mention tokens keyed by composer target so atomic pills survive tab switches & reloads. */
@@ -1066,8 +1065,6 @@ export interface UiState {
   settings: string | null;
   /** Session-only: optional target `data-setting` anchor to scroll & highlight inside Settings. */
   settingsTarget: string | null;
-  /** One-shot request from Accounts. Scoped to a draft and never persisted. */
-  draftAccountRequest: { key: string; executor: string; hostKey: string; profileId: string | null } | null;
   /** Session-only: open command palette mode. */
   palette: "command" | "file" | "content" | null;
   /** Session-only: explicit target pane when the palette was opened from a pane's `+` or empty-split surface. */
@@ -1121,6 +1118,7 @@ export function defaultPrefs(nativeGlass = false): Prefs {
     tabRows: 2,
     workbenchView: null,
     closeTabsOnArchive: true,
+    collapseCompletedWork: true,
     sendBusy: "steer",
     sendKey: "enter",
     shortcuts: defaultShortcutPrefs(),
@@ -1204,7 +1202,7 @@ function belongsToSyncScope(id: string, scope?: SyncHostScope): boolean {
 
 function stripContainerKeyForSyncScope(key: string, scope?: SyncHostScope): string | null {
   if (!scope) return key;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
     const raw = stripIdForSyncScope(key.slice(2), scope);
     return raw ? `${key.slice(0, 2)}${raw}` : null;
   }
@@ -1213,7 +1211,7 @@ function stripContainerKeyForSyncScope(key: string, scope?: SyncHostScope): stri
 
 function qualifyContainerKeyForSyncScope(key: string, scope?: SyncHostScope): string {
   if (!scope || scope.hostPrefix === null) return key;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
     return `${key.slice(0, 2)}${qualifyIdForSyncScope(key.slice(2), scope)}`;
   }
   return qualifyIdForSyncScope(key, scope);
@@ -1221,7 +1219,7 @@ function qualifyContainerKeyForSyncScope(key: string, scope?: SyncHostScope): st
 
 function containerKeyBelongsToSyncScope(key: string, scope?: SyncHostScope): boolean {
   if (!scope) return true;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
     return belongsToSyncScope(key.slice(2), scope);
   }
   return belongsToSyncScope(key, scope);
@@ -1315,6 +1313,7 @@ export const SYNCED_PREF_KEYS = [
   "sidebarOrder",
   "sendBusy",
   "closeTabsOnArchive",
+  "collapseCompletedWork",
   "composer",
   "editor",
   "terminal",
@@ -1428,6 +1427,8 @@ export function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): P
           : null,
     tabRows: p.tabRows === 1 || p.tabRows === 2 || p.tabRows === 3 ? p.tabRows : fallback.tabRows,
     closeTabsOnArchive: typeof p.closeTabsOnArchive === "boolean" ? p.closeTabsOnArchive : fallback.closeTabsOnArchive,
+    collapseCompletedWork:
+      typeof p.collapseCompletedWork === "boolean" ? p.collapseCompletedWork : fallback.collapseCompletedWork,
     sendBusy,
     sendKey: p.sendKey === "mod-enter" ? "mod-enter" : p.sendKey === "enter" ? "enter" : fallback.sendKey,
     shortcuts: p.shortcuts !== undefined ? sanitizeShortcutPrefs(p.shortcuts) : fallback.shortcuts,
@@ -1555,6 +1556,7 @@ export function extractSyncedPrefs(
     typography: portableTypography,
     rail: portableRail,
     sidebarOrder: extractPortableSidebarOrder(prefs.sidebarOrder, scope),
+    collapseCompletedWork: prefs.collapseCompletedWork,
     sendBusy: prefs.sendBusy,
     closeTabsOnArchive: prefs.closeTabsOnArchive,
     composer: portableComposer,
@@ -1704,6 +1706,8 @@ export function applySyncedPrefs(local: Prefs, doc: UserPreferencesDocument, sco
     typography: mergedTypography,
     rail: mergedRail,
     sidebarOrder: mergedSidebarOrder,
+    collapseCompletedWork:
+      raw.collapseCompletedWork !== undefined ? incoming.collapseCompletedWork : local.collapseCompletedWork,
     sendBusy: raw.sendBusy !== undefined ? incoming.sendBusy : local.sendBusy,
     closeTabsOnArchive: raw.closeTabsOnArchive !== undefined ? incoming.closeTabsOnArchive : local.closeTabsOnArchive,
     composer: mergedComposer,
@@ -1866,7 +1870,6 @@ type ExcludedUiKeys =
   | "sheet"
   | "rightSheet"
   | "inspectedWorktree"
-  | "workbenchPeek"
   | "dockPriority"
   | "browsing"
   | "mobileTab"
@@ -1875,7 +1878,6 @@ type ExcludedUiKeys =
   | "mobileScopeId"
   | "settings"
   | "settingsTarget"
-  | "draftAccountRequest"
   | "palette"
   | "palettePaneId"
   | "cheatsheet"
@@ -1903,7 +1905,6 @@ const PERSISTED_KEY_MAP: Record<PersistedKey, true> = {
   changePlugin: true,
   wbStatus: true,
   wbSort: true,
-  threadSort: true,
   showArchived: true,
   submissions: true,
   planSubmissions: true,
@@ -1998,6 +1999,9 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   const p = Object.fromEntries(
     PERSISTED_KEYS.filter((key) => Object.hasOwn(persisted, key)).map((key) => [key, persisted[key]]),
   ) as Partial<PersistedUiState>;
+  // Older windows saved one sort per view. Start with the last visible list's choice.
+  const legacySort = "threadSort" in persisted ? persisted.threadSort : undefined;
+  const sort = p.prefs?.workbenchView !== "worktrees" && isAgentSort(legacySort) ? legacySort : p.wbSort;
   const rawBrowserData = p.browserData;
   const { portraitTrackpad, ...computerPrefs } = (p.computerPrefs ?? {}) as Partial<ComputerLocalPrefs> & {
     portraitTrackpad?: boolean;
@@ -2050,6 +2054,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     const row = value as Partial<ComposerPrefs>;
     comp[key] = {
       ...defaultComposer(),
+      ...readDraftAccount(row),
       perm: isPermissionMode(row.perm) ? row.perm : null,
       executor: typeof row.executor === "string" ? row.executor : null,
       model: typeof row.model === "string" ? row.model : null,
@@ -2075,6 +2080,13 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       ([k]) => !k.startsWith("goals:") && !k.startsWith("goalx:") && !k.startsWith("wiki:"),
     ),
   );
+  // Agent disclosures follow the conversation. Project and directory folds still belong to each list.
+  for (const [key, expanded] of Object.entries(cleanedOpen)) {
+    if (!key.startsWith("threads:a:") && !key.startsWith("threads:asess:")) continue;
+    const shared = `workbench:${key.slice("threads:".length)}`;
+    if (p.prefs?.workbenchView !== "worktrees" || !(shared in cleanedOpen)) cleanedOpen[shared] = expanded;
+    delete cleanedOpen[key];
+  }
   const rawGroups = p.groups && typeof p.groups === "object" && !Array.isArray(p.groups) ? p.groups : current.groups;
   const groups = Object.fromEntries(
     Object.entries(rawGroups).flatMap(([scope, raw]) => {
@@ -2128,9 +2140,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       p.changeTab && typeof p.changeTab === "object" && !Array.isArray(p.changeTab)
         ? Object.fromEntries(Object.entries(p.changeTab).filter(([, v]) => v === "changes" || v === "commits"))
         : current.changeTab,
-    workbenchPeek: null,
-    threadSort: isThreadSort(p.threadSort) ? p.threadSort : current.threadSort,
-    wbSort: isAgentSort(p.wbSort) ? p.wbSort : current.wbSort,
+    wbSort: isAgentSort(sort) ? sort : current.wbSort,
     sbw: typeof p.sbw === "number" && Number.isFinite(p.sbw) ? Math.max(232, p.sbw) : current.sbw,
     rbw: typeof p.rbw === "number" && Number.isFinite(p.rbw) ? Math.max(248, p.rbw) : current.rbw,
     dest,
@@ -2265,9 +2275,7 @@ export function createUiStore(
     changeTab: {},
     changePlugin: {},
     wbStatus: "all",
-    wbSort: DEFAULT_AGENT_SORT,
-    threadSort: "recent",
-    workbenchPeek: null,
+    wbSort: DEFAULT_SIDEBAR_SORT,
     showArchived: false,
     drafts: loadPersistedDrafts(storageKey),
     draftTokens: loadPersistedDraftTokens(storageKey),
@@ -2277,7 +2285,6 @@ export function createUiStore(
     planSubmissions: {},
     workspaceRegistration: null,
     comp: {},
-    draftAccountRequest: null,
     fileSrc: {},
     terms: {},
     browsers: {},
@@ -2319,9 +2326,6 @@ export function createUiStore(
         const patch = fn(s);
         let nextPatch = patch;
         if (patch.prefs && patch.prefs !== s.prefs) {
-          if (s.workbenchPeek && patch.prefs.workbenchView !== s.prefs.workbenchView) {
-            nextPatch = { ...nextPatch, workbenchPeek: null };
-          }
           if (patch.prefs.prefsUpdatedAt === s.prefs.prefsUpdatedAt && !syncedPrefsEqual(s.prefs, patch.prefs)) {
             nextPatch = { ...nextPatch, prefs: { ...patch.prefs, prefsUpdatedAt: Date.now() } };
           }
@@ -2439,6 +2443,11 @@ export function createUiStore(
       const basePayload: Record<string, unknown> = existing
         ? { ...extractPersistedUiState(state), ...existing }
         : { ...extractPersistedUiState(state) };
+      if ("threadSort" in basePayload) {
+        delete basePayload.threadSort;
+        basePayload.wbSort = state.wbSort;
+        basePayload.open = boundOpenMap(state.open);
+      }
       for (const k of keysToWrite) {
         if (k === "prefs") {
           basePayload.prefs = { ...sanitizePrefs(existing?.prefs, state.prefs), ...pendingPrefs };
@@ -2565,7 +2574,6 @@ export function createUiStore(
       store.setState({
         onboarded,
         prefs: nextPrefs,
-        ...(nextPrefs.workbenchView !== cur.prefs.workbenchView ? { workbenchPeek: null } : {}),
         browserData: nextBrowserData,
       });
     } catch {

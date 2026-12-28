@@ -7,7 +7,7 @@ import { Executors } from "../application/agents/executors.ts";
 import { UsageAnalyticsService } from "../application/usage.ts";
 import { openDb } from "../storage/db.ts";
 import { Repo } from "../storage/repo.ts";
-import { normalizeMagpieProviderExecutor, parseMagpieQuotasPayload } from "./magpie-quotas.ts";
+import { fetchMagpieQuotas, normalizeMagpieProviderExecutor, parseMagpieQuotasPayload } from "./magpie-quotas.ts";
 
 const cleanups: string[] = [];
 
@@ -24,6 +24,64 @@ afterEach(() => {
 });
 
 describe("Magpie quota parser and unified UsageAnalyticsService quotas", () => {
+  it("keeps equal accounts on separate gateways stable and scopes app recovery to the default local gateway", async () => {
+    const endpoints = [
+      { baseUrl: "http://127.0.0.1:3425/v1", label: "Shared" },
+      { baseUrl: "https://gateway.example.invalid/private-scope/v1?key=private-value", label: "Shared" },
+      { baseUrl: "http://127.0.0.1:3425/private-scope/v1", label: "Shared" },
+    ];
+    const read = (refresh: boolean) =>
+      fetchMagpieQuotas({
+        env: { RAMULUS_DISABLE_LOCAL_DISCOVERY: "1" },
+        endpoints,
+        refresh,
+        fetchFn: async (input) => {
+          if (String(input).includes("127.0.0.1") !== refresh) await new Promise((resolve) => setTimeout(resolve, 20));
+          return Response.json([
+            {
+              provider: "codex",
+              user: "same@example.invalid",
+              error: "Sign in again",
+              gateway: { management: "local_magpie", origin: "http://127.0.0.1:3425" },
+            },
+          ]);
+        },
+      });
+    const first = await read(false);
+    const second = await read(true);
+    expect(first).toHaveLength(3);
+    expect(new Set(first.map((quota) => quota.id)).size).toBe(3);
+    expect(new Set(first.map((quota) => quota.gateway?.key)).size).toBe(3);
+    expect(first.map((quota) => quota.id)).toEqual(second.map((quota) => quota.id));
+    expect(first.map((quota) => quota.gateway?.management)).toEqual(["local_magpie", undefined, undefined]);
+    expect(first[1]?.gateway?.origin).toBe("https://gateway.example.invalid");
+    expect(JSON.stringify(first)).not.toMatch(/private-scope|private-value/);
+  });
+
+  it("isolates credentials on one gateway, skips unsafe addresses and withholds upstream error details", async () => {
+    const baseUrl = "http://127.0.0.1:3425/v1";
+    const requests: string[] = [];
+    const quotas = await fetchMagpieQuotas({
+      env: { RAMULUS_ENABLE_LOCAL_DISCOVERY: "1", MAGPIE_ADDR: baseUrl },
+      endpoints: [
+        { baseUrl, credentialId: "first", bearerToken: "synthetic-one" },
+        { baseUrl, credentialId: "second", bearerToken: "synthetic-two" },
+        { baseUrl, credentialId: "second", bearerToken: "synthetic-two" },
+        { baseUrl: "https://user:password@example.invalid" },
+        { baseUrl: "file:///private" },
+      ],
+      fetchFn: async (_url, init) => {
+        requests.push(new Headers(init?.headers).get("Authorization") ?? "anonymous");
+        return Response.json([{ provider: "codex", user: "same", error: "offline /private?key=synthetic-one" }]);
+      },
+    });
+    expect(requests).toEqual(["Bearer synthetic-one", "Bearer synthetic-two"]);
+    expect(quotas.map((quota) => quota.status)).toEqual(["error", "error"]);
+    expect(new Set(quotas.map((quota) => quota.id)).size).toBe(2);
+    expect(new Set(quotas.map((quota) => quota.gatewayLabel)).size).toBe(2);
+    expect(JSON.stringify(quotas)).not.toMatch(/private|synthetic|password/);
+  });
+
   it("parses multi-account Magpie subscriptions, text-only lanes, expired sign-ins, and API balances", () => {
     const fixedNow = Date.UTC(2026, 11, 4, 11, 0, 0);
     const items = parseMagpieQuotasPayload(
@@ -466,6 +524,22 @@ describe("Magpie quota parser and unified UsageAnalyticsService quotas", () => {
         updatedAt: nowMs,
       });
       repo.saveVaultCredential({
+        id: "cred_magpie_offline",
+        label: "Magpie Local Gateway",
+        kind: "custom_gateway",
+        provider: "magpie",
+        hint: "offline",
+        baseUrl: "https://offline.example.invalid/v1?key=private-query",
+        region: null,
+        headerNames: [],
+        verifyStatus: "invalid",
+        lastVerifyError: "Authorization rejected private-auth",
+        lastVerifiedAt: nowMs,
+        usedBy: [],
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+      repo.saveVaultCredential({
         id: "cred_or",
         label: "OpenRouter Direct",
         kind: "api_key",
@@ -474,8 +548,8 @@ describe("Magpie quota parser and unified UsageAnalyticsService quotas", () => {
         baseUrl: "https://openrouter.ai/api/v1",
         region: null,
         headerNames: [],
-        verifyStatus: "ok",
-        lastVerifiedAt: nowMs,
+        verifyStatus: "unverified",
+        lastVerifiedAt: null,
         usedBy: [],
         createdAt: nowMs,
         updatedAt: nowMs,
@@ -520,10 +594,10 @@ describe("Magpie quota parser and unified UsageAnalyticsService quotas", () => {
 
     const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes("offline.example.invalid")) return new Response(null, { status: 503 });
       if (url.includes("/v1/magpie/quotas")) {
         return Response.json({
           data: [
-            // Enriches native Cursor card (same email -> merged into 1 card!)
             {
               provider: "cursor",
               name: "Cursor",
@@ -586,7 +660,7 @@ describe("Magpie quota parser and unified UsageAnalyticsService quotas", () => {
     const report = await usage.getSummary("30d");
 
     // 1. Antigravity live readRateLimits was ACTUALLY invoked (both native + isolated profile!)
-    expect(agyReadLimits).toHaveBeenCalledTimes(2);
+    expect(agyReadLimits).toHaveBeenCalledTimes(1);
     expect(agyReadLimits).toHaveBeenCalledWith(expect.anything(), undefined, expect.anything(), { background: true });
     const agyNative = report.quotas.find((q) => q.id === "native:agy:agy-account");
     expect(agyNative).toMatchObject({ plan: "Google AI Ultra", source: "live_probe", status: "active" });
@@ -596,15 +670,19 @@ describe("Magpie quota parser and unified UsageAnalyticsService quotas", () => {
     });
     expect(agyNative?.windows[0]).toMatchObject({ group: "Gemini Models", usedPercent: 81.5 });
 
-    // 2. Isolated profile appears with its own card and live quota windows
     const agyProfile = report.quotas.find((q) => q.profileId === "prof_agy_work");
-    expect(agyProfile).toMatchObject({ profileName: "Work Antigravity", plan: "Google AI Pro", source: "live_probe" });
+    expect(agyProfile).toMatchObject({
+      profileName: "Work Antigravity",
+      plan: "Google AI Pro",
+      source: "isolated_profile",
+    });
 
-    // 3. Grok Build native + Magpie Cursor/Grok quota merged into ONE card with Free plan + Weekly + On-demand windows
     const grokCards = report.quotas.filter((q) => q.executor === "grok");
-    expect(grokCards).toHaveLength(1);
-    expect(grokCards[0]).toMatchObject({ plan: "Free", gatewayLabel: "Magpie", source: "gateway_live" });
-    expect(grokCards[0]?.windows).toHaveLength(2);
+    expect(grokCards).toHaveLength(2);
+    const gateway = grokCards.find((card) => card.source === "gateway_live");
+    expect(gateway).toMatchObject({ plan: "Free", gatewayLabel: "Magpie" });
+    expect(gateway?.windows).toHaveLength(2);
+    expect(grokCards.find((card) => card !== gateway)).toMatchObject({ gatewayLabel: null, email: gateway?.email });
 
     // 4. Native healthy Claude stays active while lapsed Magpie Claude surfaces separately as expired
     const claudeCards = report.quotas.filter((q) => q.executor === "claude");
@@ -628,6 +706,9 @@ describe("Magpie quota parser and unified UsageAnalyticsService quotas", () => {
     expect(report.quotas.some((q) => q.id === "vault:cred_or" && q.authKind === "api_key")).toBe(true);
     expect(report.quotas.some((q) => q.id === "vault:cred_mcp")).toBe(false);
     expect(report.quotas.some((q) => q.id === "vault:cred_magpie")).toBe(false);
+    expect(report.quotas.find((q) => q.id === "vault:cred_magpie_offline")?.status).toBe("error");
+    expect(report.quotas.find((q) => q.id === "vault:cred_or")?.status).toBe("unknown");
+    expect(JSON.stringify(report.quotas)).not.toMatch(/private-query|private-auth/);
 
     // 8. Pure-Ramulus default: getQuotas() never crawls external CLI JSONL logs on disk
     const staleCodex = report.quotas.find((q) => q.executor === "codex" && q.source === "native_log");
@@ -636,9 +717,10 @@ describe("Magpie quota parser and unified UsageAnalyticsService quotas", () => {
     // 9. Caching: second passive call within 60s reuses live cache; refresh=true re-probes live!
     expect(await usage.getQuotas()).toEqual(report.quotas);
     await usage.getSummary("30d");
-    expect(agyReadLimits).toHaveBeenCalledTimes(2);
-    await usage.getSummary("30d", { refresh: true });
-    expect(agyReadLimits).toHaveBeenCalledTimes(4);
+    expect(agyReadLimits).toHaveBeenCalledTimes(1);
+    const refreshed = await usage.getSummary("30d", { refresh: true });
+    expect(refreshed.quotas.find((quota) => quota.profileId === "prof_agy_work")?.source).toBe("live_probe");
+    expect(agyReadLimits).toHaveBeenCalledTimes(3);
     expect(agyReadLimits).toHaveBeenCalledWith(expect.anything(), undefined, expect.anything(), { background: false });
     expect(mockFetch.mock.calls.some((c) => String(c[0]).includes("refresh=1"))).toBe(true);
 

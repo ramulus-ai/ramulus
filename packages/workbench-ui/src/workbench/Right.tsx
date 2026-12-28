@@ -29,7 +29,7 @@ import {
 import { formatUserError } from "../errors.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { type T, useT } from "../i18n.tsx";
-import { AgentMark, FileIcon, Icon, ProviderLogo } from "../icons.tsx";
+import { AgentMark, FileIcon, Icon } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import { agentNativeSessions, nativeSessionKey } from "../model/native-sessions.ts";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
@@ -57,6 +57,7 @@ import { KeepAlivePanels, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { PullToRefresh } from "../ui/PullToRefresh.tsx";
 import { ReloadButton, useReloadFeedback } from "../ui/ReloadButton.tsx";
+import { AccountLabel } from "./AccountLabel.tsx";
 import {
   agentMenuItems,
   deleteWorktreeImmediately,
@@ -2259,6 +2260,8 @@ const AgentStructure = memo(function AgentStructure({
   const showTreeCard = rows.length > 1 || Boolean(relatedAsgn);
   const showAccountRow =
     !a.nativeSubagent && (agentAuth.hasExplicitOverride || agentAuth.canSwitch || agentAuth.hasKnownDefaultAccount);
+  const accountDescription = [agentAuth.activeLabel, agentAuth.billingNotice].filter(Boolean).join(" · ");
+  const accountValue = <AccountLabel auth={agentAuth} pending={Boolean(a.accountTransfer)} />;
   const { current: currentNative, prior: priorSessions, role: nativeRole } = agentNativeSessions(a);
   const totalNativeSessions = (currentNative ? 1 : 0) + priorSessions.length;
 
@@ -2593,44 +2596,21 @@ const AgentStructure = memo(function AgentStructure({
                       ? "profile-warn-pill conv-auth-pill right-auth-pill"
                       : "pill conv-auth-pill right-auth-pill"
                   }
-                  aria-label={t("conv.authSwitcherAria")}
-                  title={t("conv.authSwitchTitle")}
+                  aria-label={`${t("conv.authSwitcherAria")} · ${accountDescription}`}
+                  title={`${accountDescription} · ${t("conv.authSwitchTitle")}`}
                   onClick={(ev) =>
                     api.overlays.menu(ev.currentTarget, buildAgentAuthMenuItems(api, a, agentAuth), {
                       align: "end",
+                      cls: "wide",
                     })
                   }
                 >
-                  {agentAuth.isolatedProfile ? (
-                    <Icon name="shield" cls="xs" />
-                  ) : agentAuth.customCredential ? (
-                    <span className="conv-auth-logo">
-                      <ProviderLogo
-                        provider={agentAuth.customCredential.provider}
-                        kind={agentAuth.customCredential.kind}
-                      />
-                    </span>
-                  ) : (
-                    <Icon name="key" cls="xs" />
-                  )}
-                  <span className="ell">{agentAuth.activeLabel}</span>
+                  {accountValue}
                   <Icon name="down" cls="xs" />
                 </button>
               ) : (
-                <span className="struct-account-val" title={agentAuth.activeLabel}>
-                  {agentAuth.isolatedProfile ? (
-                    <Icon name="shield" cls="xs" />
-                  ) : agentAuth.customCredential ? (
-                    <span className="conv-auth-logo">
-                      <ProviderLogo
-                        provider={agentAuth.customCredential.provider}
-                        kind={agentAuth.customCredential.kind}
-                      />
-                    </span>
-                  ) : (
-                    <Icon name="key" cls="xs" />
-                  )}
-                  <span className="ell">{agentAuth.activeLabel}</span>
+                <span className="struct-account-val" title={accountDescription}>
+                  {accountValue}
                 </span>
               )}
             </div>

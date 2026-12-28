@@ -57,6 +57,7 @@ export interface OpenAuthWizardOptions {
   profileMode?: "managed" | "external" | undefined;
   remoteHost?: boolean;
   onSuccess?: () => void;
+  onSuccessClose?: () => void;
   donePrimaryLabel?: string;
   onDonePrimary?: () => void;
 }
@@ -262,6 +263,10 @@ const activeAuthWizards = new WeakMap<ShellApi["overlays"], Set<string>>();
 
 export function openAuthWizard(api: ShellApi, options: OpenAuthWizardOptions): void {
   const hostKey = options.hostKey ?? "local";
+  if (hostKey !== "local" && !api.host.directory?.clientForHost?.(hostKey)) {
+    api.overlays.toast(api.t("host.disconnected"), { kind: "err" });
+    return;
+  }
   const client = api.host.directory?.clientForHost?.(hostKey) ?? api.host.client;
   const authClient = client.agentAuth;
   if (!authClient) {
@@ -280,6 +285,7 @@ export function openAuthWizard(api: ShellApi, options: OpenAuthWizardOptions): v
   }
   if (openSet.has(wizardKey)) return;
   openSet.add(wizardKey);
+  let succeeded = false;
   const setActive = (active: boolean) => {
     if (active) openSet.add(wizardKey);
     else openSet.delete(wizardKey);
@@ -298,7 +304,10 @@ export function openAuthWizard(api: ShellApi, options: OpenAuthWizardOptions): v
         profileName={options.profileName}
         profileMode={options.profileMode}
         remoteHost={effectiveRemote}
-        onSuccess={options.onSuccess}
+        onSuccess={() => {
+          succeeded = true;
+          options.onSuccess?.();
+        }}
         donePrimaryLabel={options.donePrimaryLabel}
         onDonePrimary={options.onDonePrimary}
         onActiveChange={setActive}
@@ -312,6 +321,10 @@ export function openAuthWizard(api: ShellApi, options: OpenAuthWizardOptions): v
       title: api.t("auth.wizardTitle", { name: options.executor.name }),
       cls: "wiz auth-wiz",
       sticky: true,
+      onClose: () => {
+        setActive(false);
+        if (succeeded) options.onSuccessClose?.();
+      },
     },
   );
 }
@@ -624,6 +637,23 @@ function AuthWizardBody({
 
   // Active auth session state
   const [session, setSession] = useState<AuthSessionView | null>(null);
+  const signedIn = session?.account;
+  const duplicate =
+    profileId &&
+    signedIn?.stableIdentity &&
+    hostState?.agentProfiles?.find((other) => {
+      const known = other.lastAccountSummary;
+      return (
+        other.id !== profileId &&
+        other.executor === rawExecutorId &&
+        !other.loginUnconfirmed &&
+        known?.stableIdentity &&
+        known.id === signedIn.id &&
+        known.provider === signedIn.provider &&
+        known.workspaceAccountId === signedIn.workspaceAccountId &&
+        known.organizationId === signedIn.organizationId
+      );
+    });
   const [busy, setBusy] = useState(false);
   const showBusy = useDelayedPending(busy);
   const [error, setError] = useState<string | null>(null);
@@ -905,6 +935,10 @@ function AuthWizardBody({
         }
         await client.bindings.upsert({
           executor: rawExecutorId,
+          expectedRevision:
+            hostState?.executorBindings?.find(
+              (item) => item.executor === rawExecutorId && item.scope.kind === "executor_default",
+            )?.updatedAt ?? null,
           scope: { kind: "executor_default" },
           target: { kind: "host_credential", credentialId: cred.id },
         });
@@ -949,7 +983,16 @@ function AuthWizardBody({
         if (mountedRef.current) setBusy(false);
       }
     },
-    [api.overlays, client.bindings, client.vault, handleSessionUpdate, rawExecutorId, selectedMethod?.id, t],
+    [
+      api.overlays,
+      client.bindings,
+      client.vault,
+      handleSessionUpdate,
+      hostState?.executorBindings,
+      rawExecutorId,
+      selectedMethod?.id,
+      t,
+    ],
   );
 
   const prefillLocalService = useCallback(
@@ -1140,12 +1183,13 @@ function AuthWizardBody({
         }}
       />
 
-      {profileLabel ? (
-        <div className="auth-profile-label">
-          <Icon name="shield" cls="sm" />
-          <span>{t("flow.isolatedBadge", { name: profileLabel })}</span>
-        </div>
-      ) : null}
+      <div className="auth-profile-label">
+        <Icon name={profileLabel ? "shield" : "key"} cls="sm" />
+        <span>
+          {[hostLabel || t(effectiveRemote ? "create.ws.hostRemote" : "host.localService"), executor.name].join(" · ")}
+        </span>
+        <span>{profileLabel ? t("flow.isolatedBadge", { name: profileLabel }) : t("accountChoice.sharedLogin")}</span>
+      </div>
       {needsStepUp ? (
         <>
           <WizardStep stepKey="stepup">
@@ -1169,16 +1213,7 @@ function AuthWizardBody({
               <span className="auth-mark" aria-hidden="true">
                 <ExecLogo executor={rawExecutorId} icon={executor.manifest?.icon} />
               </span>
-              <WizardHead
-                title={t("auth.chooseMethod")}
-                sub={
-                  <span className="auth-target">
-                    <Icon name={effectiveRemote ? "server" : "monitor"} cls="xs" />
-                    <span>{t(effectiveRemote ? "create.ws.hostRemote" : "host.localService")}</span>
-                    {hostLabel ? <span>{hostLabel}</span> : null}
-                  </span>
-                }
-              />
+              <WizardHead title={t("auth.chooseMethod")} />
             </div>
             {profileId && rawExecutorId === "agy" ? (
               <p className="auth-profile-help">{t("accounts.profileGoogle")}</p>
@@ -1628,6 +1663,11 @@ function AuthWizardBody({
                 )
               }
             />
+            {duplicate && (
+              <div className="notice att" role="status">
+                {t("accountChoice.duplicate")} · {duplicate.name} · {t("accountChoice.noBackup")}
+              </div>
+            )}
             {session?.warning && !needsFactorySignIn ? (
               <div className="notice att" role="status">
                 <Icon name="info" cls="sm" />

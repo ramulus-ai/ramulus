@@ -5,7 +5,7 @@ import {
   type HostSourceSummary,
   type HostStore,
 } from "@ramulus/client";
-import type { HostCapacitySnapshot, Schedule, WorkRun } from "@ramulus/core";
+import { type HostCapacitySnapshot, SCHEDULE_ACCOUNT_REVIEW, type Schedule, type WorkRun } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -199,6 +199,32 @@ describe("Plans Workbench queue & RunDetail unknown-run controls", () => {
     );
     await waitFor(() => expect(screen.queryByText("Workbench queue")).toBeNull());
     expect(commandSpy).not.toHaveBeenCalledWith("workRun.release", expect.anything(), expect.anything());
+  });
+
+  it("shows how to review a scheduled account hold without sending the task", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    disposers.push(() => fixture.dispose());
+    const run = (await fixture.snapshot()).runs!.find((entry) => entry.agentId && entry.scheduleId)!;
+    const { commandSpy } = await mountPlans({
+      tabKey: "run:held-account",
+      locale: "zh-CN",
+      extraRuns: [
+        {
+          ...run,
+          id: "held-account",
+          status: "held",
+          reason: SCHEDULE_ACCOUNT_REVIEW,
+          turnId: null,
+          dispatchAt: null,
+          startedAt: null,
+          endedAt: null,
+        },
+      ],
+    });
+    expect(await screen.findByText(/任务尚未发送。请在对话中核对账号和交接授权/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "打开 Agent" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "继续排队任务" })).toBeTruthy();
+    expect(commandSpy).not.toHaveBeenCalled();
   });
 
   it("falls back to workRun.release for detached unknown runs without an Agent", async () => {

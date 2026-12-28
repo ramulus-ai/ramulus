@@ -280,15 +280,19 @@ export interface ComposerProps {
     text: string;
     err?: boolean;
     offlineQueueable?: boolean;
+    allowEditing?: boolean;
     action?: { label: string; run: () => void };
   } | null;
   newDraft?: boolean;
   startLabel?: string;
   contextUsage?: Agent["lastContextUsage"];
   isolatedProfileName?: string | null;
+  accountNotice?: ReactNode;
   accountProfile?: AgentProfile | undefined;
   onCompact?: (instructions?: string) => Promise<void> | void;
   nativeGoal?: Agent["nativeGoal"];
+  agentState?: Agent["state"];
+  goalInThread?: boolean;
   nativeId?: string | null;
   onReview?: (target: ReviewTarget) => Promise<string | null> | void;
   onFork?: ((title?: string) => Promise<string | null> | void) | undefined;
@@ -971,7 +975,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   );
   const armedCommand = resolvedLeading?.command ?? null;
   const nativeGoal = p.nativeGoal?.nativeId === p.nativeId ? p.nativeGoal : null;
-  const activeGoalShelf = nativeGoal && nativeGoal.status !== "complete" ? nativeGoal : null;
+  const shelfGoal = p.goalInThread ? null : nativeGoal;
   const goals = useGoalActions(p.agentId, p.nativeId, nativeGoal, { paneId: p.paneId, openOnRefresh: true });
   const confirmingGoal = useRef(false);
   const canRunArmed = Boolean(
@@ -981,7 +985,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       (!p.running || armedCommand.execution === "ui_control" || armedCommand.availableWhileRunning !== false),
   );
 
-  const hardBlocked = Boolean(p.blocked && !p.blocked.offlineQueueable);
+  const hardBlocked = Boolean(p.blocked && !p.blocked.offlineQueueable && !p.blocked.allowEditing);
   const touchMentionOver = !hardBlocked && touchDropLabel !== null;
   const dragOver = dragOverKind !== null || touchMentionOver;
   const hasUploading = materials.some(
@@ -2599,13 +2603,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         {p.agentId ? (
           <>
             <ActivitySlot key={`goal:${p.agentId}`}>
-              {activeGoalShelf && (exec?.capabilities.goals || exec?.capabilities.goalState) ? (
+              {shelfGoal && (exec?.capabilities.goals || exec?.capabilities.goalState) ? (
                 <GoalDock
-                  goal={activeGoalShelf}
+                  goal={shelfGoal}
                   actions={goals}
                   disabled={!submission.live || Boolean(p.blocked)}
                   readOnly={!exec.capabilities.goals}
-                  executing={Boolean(p.running && submission.live)}
+                  agentState={p.agentState}
                   onOpenEditor={goals.openEditor}
                 />
               ) : null}
@@ -2617,7 +2621,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             </ActivitySlot>
           </>
         ) : null}
-        {goalDraft && (!activeGoalShelf || !goalDraft.args || goalToolsUnavailable) ? (
+        {goalDraft && (!shelfGoal || !goalDraft.args || goalToolsUnavailable) ? (
           <GoalCommandPreview
             {...goalDraft}
             mode={!!goalMode}
@@ -2641,6 +2645,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             canSend={gates.send.enabled}
           />
         ) : null}
+        {p.accountNotice}
         {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule tap focus & Escape keyboard exit */}
         <div
           ref={box}

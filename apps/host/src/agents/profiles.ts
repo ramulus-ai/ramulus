@@ -211,6 +211,7 @@ export class ProfileService {
 
     const profile: AgentProfile = {
       id,
+      configRevision: newId("cfg"),
       executor: input.executor,
       name: input.name,
       mode: input.mode,
@@ -324,15 +325,30 @@ export class ProfileService {
     const existing = this.#repo.agentProfile(id);
     if (!existing) return false;
 
-    // Remove SQLite record & detach any bindings first
-    this.#repo.write(() => {
-      for (const binding of this.#repo.executorBindings()) {
-        if (binding.target.kind === "isolated_profile" && binding.target.profileId === id) {
-          this.#repo.deleteExecutorBinding(binding.id);
-        }
-      }
-      this.#repo.deleteAgentProfile(id, opts);
-    });
+    if (
+      this.#repo
+        .executorBindings(existing.executor)
+        .some(({ target }) => target.kind === "isolated_profile" && target.profileId === id) ||
+      this.#repo
+        .accountPools(existing.executor)
+        .some((pool) =>
+          pool.members.some(({ target }) => target.kind === "isolated_profile" && target.profileId === id),
+        ) ||
+      this.#repo
+        .agents()
+        .some(
+          (agent) =>
+            agent.poolLease?.targetKey === `profile:${id}` ||
+            (agent.authBindingOverride?.kind === "isolated_profile" && agent.authBindingOverride.profileId === id),
+        )
+    ) {
+      throw new ProfileError(
+        409,
+        "account_referenced",
+        "Review conversations, defaults and pools before removing this login.",
+      );
+    }
+    this.#repo.write(() => this.#repo.deleteAgentProfile(id, opts));
     this.#probes.invalidate(id);
 
     // Clear any Vault-backed profile setup token (e.g. Claude sk-ant-oat...) owned by this profile.
@@ -368,7 +384,7 @@ export class ProfileService {
     this.#repo.write(() =>
       this.#repo.saveAgentProfile({
         ...profile,
-        lastAccountSummary: null,
+        loginUnconfirmed: true,
         updatedAt: Math.max(Date.now(), profile.updatedAt + 1),
       }),
     );
@@ -407,8 +423,26 @@ export class ProfileService {
           ) {
             throw new ProfileError(409, "profile_changed", "Isolated account profile changed during the probe");
           }
+          const previous = current.lastAccountSummary;
+          const changed =
+            (current.loginUnconfirmed && !account?.stableIdentity) ||
+            previous?.id !== account?.id ||
+            previous?.provider !== account?.provider ||
+            previous?.stableIdentity !== account?.stableIdentity ||
+            previous?.workspaceAccountId !== account?.workspaceAccountId ||
+            previous?.organizationId !== account?.organizationId ||
+            previous?.authKind !== account?.authKind ||
+            previous?.endpoint !== account?.endpoint;
           this.#repo.saveAgentProfile(
-            { ...current, lastAccountSummary: account, updatedAt: Math.max(Date.now(), current.updatedAt + 1) },
+            {
+              ...current,
+              ...(current.loginUnconfirmed && result.state !== "unknown"
+                ? { loginUnconfirmed: !account || account.status === "invalid" || account.status === "expired" }
+                : {}),
+              ...(changed && result.state !== "unknown" ? { configRevision: newId("cfg") } : {}),
+              lastAccountSummary: result.state === "unknown" ? previous : account,
+              updatedAt: Math.max(Date.now(), current.updatedAt + 1),
+            },
             opts,
           );
         });

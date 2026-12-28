@@ -716,6 +716,7 @@ export const opencodeConfig: AcpAgentConfig = {
               const explicitActive = conn.active === true || conn.isActive === true || conn.selected === true;
               accounts.push({
                 id: str(conn.id) || `${provider}-${idx}-${cIdx}`,
+                stableIdentity: Boolean(str(conn.id)),
                 provider,
                 source: "native_store",
                 authKind: isOAuth ? "subscription_oauth" : "api_key",
@@ -735,6 +736,7 @@ export const opencodeConfig: AcpAgentConfig = {
           const explicitActive = item.active === true || item.isActive === true || item.selected === true;
           accounts.push({
             id: str(item.id) || `${provider}-${idx}`,
+            stableIdentity: Boolean(str(item.id)),
             provider,
             source: "native_store",
             authKind: str(item.type).toLowerCase().includes("oauth") ? "subscription_oauth" : "api_key",
@@ -762,7 +764,10 @@ export const opencodeConfig: AcpAgentConfig = {
               state: "authenticated",
               accounts,
               activeAccountId: activeAccount?.id ?? null,
-              canSwitchAccount: cliAccountCount > 1,
+              canSwitchAccount:
+                cliAccountCount > 1 &&
+                accounts.some((account) => account.isActive && account.stableIdentity === true) &&
+                accounts.some((account) => !account.isActive && account.stableIdentity === true),
               canLogout: cliAccountCount > 0,
               supportsIsolatedProfiles: true,
               methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
@@ -830,7 +835,8 @@ export const geminiConfig: AcpAgentConfig = {
         // optional metadata file absent
       }
       accounts.push({
-        id: activeEmail ? `gemini:${activeEmail}` : "gemini-oauth",
+        id: "gemini-oauth",
+        stableIdentity: false,
         provider: "google",
         source: env.GEMINI_CLI_HOME ? "isolated_profile" : "native_store",
         authKind: endpoint ? "custom_gateway" : "subscription_oauth",

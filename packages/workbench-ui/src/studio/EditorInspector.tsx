@@ -1,26 +1,32 @@
 import {
   type StudioClip,
   StudioCursorStyle,
+  type StudioEditArea,
+  type StudioEditScope,
   type StudioTake,
+  studioAudioBlocksAnalysis,
   studioBackdrop,
   studioCursorShapes,
-  studioFrameRates,
 } from "@ramulus/core";
 import { type ReactNode, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import { Seg } from "../settings/controls.tsx";
-import { newId } from "../state/ui-store.ts";
 import { WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
+import { AudioInspector, type SoundControls } from "./AudioInspector.tsx";
+import { CaptionInspector, type TranscriptControls } from "./CaptionInspector.tsx";
 import { Backdrop, type BackdropProps } from "./EditorBackdrop.tsx";
-import { Slider } from "./EditorTools.tsx";
-import { cutSpeech, defaultCamera, duration, timecode, trim } from "./timeline.ts";
+import { Slider, Tool } from "./EditorTools.tsx";
+import { CoverReview, EffectInspector } from "./EffectInspector.tsx";
+import { type ExportCheck, StudioExport } from "./StudioExport.tsx";
+import { defaultCamera, duration, trim } from "./timeline.ts";
+import type { EffectEditor } from "./use-effect-editor.ts";
 import "./pointer.css";
 
 export const icons = {
   frame: "palette",
   clip: "film",
-  zoom: "zoom",
+  zoom: "target",
   camera: "camera",
   caption: "type",
   audio: "volume",
@@ -43,21 +49,30 @@ export function usePanelNames() {
     cursor: t("studio.edit.pointer"),
     mask: t("studio.masks"),
     options: t("studio.edit.advanced"),
-    agent: t("studio.analyze"),
+    agent: t("studio.autoEdit"),
     export: t("studio.exportSettings"),
   } satisfies Record<Panel, string>;
 }
 type Props = BackdropProps & {
+  sound: SoundControls;
   panel: Panel;
+  effects?: EffectEditor | undefined;
+  editClip?: (action: "earlier" | "later" | "duplicate") => void;
+  timelineV2?: boolean;
+  transcript?: TranscriptControls;
   fps120: boolean;
+  exportCheck: ExportCheck;
+  refreshOutput?: (() => void) | undefined;
   pointerEditing: boolean;
+  shortcutDisplay: boolean;
   hasShapes: boolean;
   index: number;
   take: StudioTake;
   clip: StudioClip;
   replace: (patch: Partial<StudioClip>) => void;
   jump: (i: number, time?: number) => void;
-  trigger: () => void;
+  trigger: (scope?: StudioEditScope) => void;
+  editOperations: boolean;
   picker: ReactNode;
   agentId: string | undefined;
   draft: boolean;
@@ -85,6 +100,87 @@ function Options<V extends string | number>({
     </div>
   );
 }
+function AgentControls({
+  trigger,
+  editOperations,
+  agentId,
+  clip,
+  timeline,
+}: Pick<Props, "trigger" | "editOperations" | "agentId" | "clip" | "timeline">) {
+  const t = useT();
+  const [action, setAction] = useState<StudioEditScope["action"]>("render");
+  const [range, setRange] = useState<"project" | "clip">("project");
+  const [allowed, setAllowed] = useState<StudioEditArea[]>(["cuts", "captions", "zoom", "framing"]);
+  const names: Record<StudioEditArea, string> = {
+    cuts: t("studio.delegate.cuts"),
+    captions: t("studio.subtitles"),
+    zoom: t("studio.zoom"),
+    framing: t("studio.delegate.framing"),
+    masks: t("studio.masks"),
+    audio: t("studio.edit.audio"),
+    style: t("studio.delegate.style"),
+    output: t("studio.exportSettings"),
+    upgrade: t("studio.delegate.upgrade"),
+  };
+  if (agentId && !editOperations) return <small role="status">{t("studio.delegate.legacy")}</small>;
+  const visible = (Object.keys(names) as StudioEditArea[]).filter((area) => {
+    if (area === "upgrade" && timeline.schemaVersion === 2) return false;
+    return range === "project" || !(area === "upgrade" || area === "output");
+  });
+  const areas = allowed.filter((area) => visible.includes(area));
+  return (
+    <>
+      {agentId ? (
+        <>
+          <Options
+            label={t("studio.delegate.delivery")}
+            value={action}
+            choices={[
+              ["save", t("common.save")],
+              ["render", t("studio.render")],
+            ]}
+            update={setAction}
+          />
+          <Options
+            label={t("studio.delegate.scope")}
+            value={range}
+            choices={[
+              ["project", t("studio.delegate.whole")],
+              ["clip", t("studio.delegate.clip")],
+            ]}
+            update={setRange}
+          />
+          <strong>{t("studio.delegate.areas")}</strong>
+          <WizardToggleList>
+            {visible.map((area) => (
+              <WizardToggleRow
+                key={area}
+                title={names[area]}
+                checked={areas.includes(area)}
+                onChange={(enabled) =>
+                  setAllowed((list) => (enabled ? [...list, area] : list.filter((a) => a !== area)))
+                }
+              />
+            ))}
+          </WizardToggleList>
+          <small>{t("studio.delegate.explain")}</small>
+        </>
+      ) : null}
+      <button
+        type="button"
+        className="btn primary"
+        disabled={!!agentId && (!areas.length || (range === "clip" && !!clip.locked))}
+        onClick={() =>
+          trigger(agentId ? { action, areas, ...(range === "clip" ? { clipIds: [clip.id] } : {}) } : undefined)
+        }
+      >
+        <Icon name="sparkles" cls="sm" />
+        {t("studio.analyze")}
+      </button>
+    </>
+  );
+}
+
 export function EditorInspector(props: Props) {
   const {
     panel,
@@ -110,11 +206,9 @@ export function EditorInspector(props: Props) {
     locale = useLocale();
   const cam: NonNullable<StudioClip["camera"]> = clip.camera ?? defaultCamera;
   const camera = (patch: Partial<NonNullable<StudioClip["camera"]>>) => replace({ camera: { ...cam, ...patch } });
-  const { clips } = timeline;
   const z = clip.zoom;
   const end = duration(clip);
   const locked = clip.locked && ["clip", "zoom", "camera", "caption", "mask", "audio"].includes(panel);
-  const speaker = p.speech.filter((s) => s.take === take.id && s.startMs < clip.endMs && s.endMs > clip.startMs);
   const updateZoom = (patch: Partial<NonNullable<StudioClip["zoom"]>>) => {
     if (z) replace({ zoom: { ...z, ...patch } });
   };
@@ -131,6 +225,16 @@ export function EditorInspector(props: Props) {
         {panel === "frame" ? <Backdrop {...props} /> : null}
         {panel === "clip" ? (
           <>
+            {take.shortcuts?.length && (props.shortcutDisplay || clip.showShortcuts) ? (
+              <WizardToggleList>
+                <WizardToggleRow
+                  title={t("studio.input.show")}
+                  checked={clip.showShortcuts === true}
+                  disabled={!!clip.locked}
+                  onChange={(show) => replace({ showShortcuts: show || undefined })}
+                />
+              </WizardToggleList>
+            ) : null}
             <div className="vse-source-info">
               <Icon name="film" />
               <span className="ell" title={take.screen}>
@@ -141,7 +245,38 @@ export function EditorInspector(props: Props) {
               </small>
             </div>
             {clip.reason ? <small>{clip.reason}</small> : null}
+            {props.effects ? (
+              <div className="vse-clip-actions">
+                {timeline.clips.length > 1 ? (
+                  <Tool
+                    label={t("studio.effect.earlier")}
+                    icon="left"
+                    disabled={!i}
+                    onClick={() => props.editClip?.("earlier")}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={timeline.clips.length >= 2000}
+                  onClick={() => props.editClip?.("duplicate")}
+                >
+                  <Icon name="copy" cls="sm" />
+                  {t("studio.effect.duplicate")}
+                </button>
+                {timeline.clips.length > 1 ? (
+                  <Tool
+                    label={t("studio.effect.later")}
+                    icon="chev"
+                    disabled={i === timeline.clips.length - 1}
+                    onClick={() => props.editClip?.("later")}
+                  />
+                ) : null}
+              </div>
+            ) : null}
             <Slider
+              key={`${clip.id}-in`}
+              precise={!!props.effects}
               title={t("studio.in")}
               value={clip.startMs}
               max={clip.endMs - 1}
@@ -152,6 +287,8 @@ export function EditorInspector(props: Props) {
               }}
             />
             <Slider
+              key={`${clip.id}-out`}
+              precise={!!props.effects}
               title={t("studio.out")}
               value={clip.endMs}
               min={clip.startMs + 1}
@@ -193,7 +330,10 @@ export function EditorInspector(props: Props) {
             </WizardToggleList>
           </>
         ) : null}
-        {panel === "zoom" ? (
+        {props.effects && (panel === "zoom" || panel === "mask") ? (
+          <EffectInspector editor={props.effects} zoom={panel === "zoom"} panEnd={panEnd} setPanEnd={setPanEnd} />
+        ) : null}
+        {panel === "zoom" && !props.effects ? (
           <>
             <WizardToggleList>
               <WizardToggleRow
@@ -267,17 +407,19 @@ export function EditorInspector(props: Props) {
                 />
               </>
             ) : null}
-            <Options
-              label={t("studio.edit.motion")}
-              value={timeline.motion ?? "smooth"}
-              choices={[
-                ["smooth", t("studio.classic")],
-                ["focused", t("studio.edit.focused")],
-                ["instant", t("studio.instant")],
-              ]}
-              update={(motion) => change({ motion })}
-            />
           </>
+        ) : null}
+        {panel === "zoom" ? (
+          <Options
+            label={t("studio.edit.motion")}
+            value={timeline.motion ?? "smooth"}
+            choices={[
+              ["smooth", t("studio.classic")],
+              ["focused", t("studio.edit.focused")],
+              ["instant", t("studio.instant")],
+            ]}
+            update={(motion) => change({ motion })}
+          />
         ) : null}
         {panel === "camera" ? (
           take.camera ? (
@@ -349,73 +491,20 @@ export function EditorInspector(props: Props) {
             <small>{t("studio.camera_unavailable")}</small>
           )
         ) : null}
-        {panel === "caption" ? (
-          <>
-            <WizardToggleList>
-              <WizardToggleRow
-                title={t("studio.subtitles")}
-                checked={timeline.subtitles !== false}
-                onChange={(subtitles) => change({ subtitles })}
-              />
-            </WizardToggleList>
-            <label>
-              {t("studio.caption")}
-              <textarea
-                className="input"
-                rows={3}
-                value={clip.caption ?? ""}
-                maxLength={1200}
-                onChange={(e) => replace({ caption: e.target.value })}
-              />
-            </label>
-            <strong>{t("studio.transcript")}</strong>
-            {!speaker.length ? <small>{t("studio.noSpeech")}</small> : null}
-            {speaker.map((s) => (
-              <div className="vse-sentence" key={s.startMs}>
-                <button type="button" onClick={() => seek(Math.max(clip.startMs, s.startMs))}>
-                  <time>{timecode(s.startMs, locale)}</time>
-                  {s.text}
-                </button>
-                <div className="vs-row">
-                  <button type="button" className="btn sm" onClick={() => replace({ caption: s.text.slice(0, 1200) })}>
-                    {t("studio.caption")}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={
-                      clips.length >= 2000 || (clips.length === 1 && s.startMs <= clip.startMs && s.endMs >= clip.endMs)
-                    }
-                    onClick={() => {
-                      change({ clips: cutSpeech(clips, i, s, newId("clip")) });
-                      seek(clip.startMs);
-                    }}
-                  >
-                    {t("studio.cut")}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </>
-        ) : null}
+        {panel === "caption" ? <CaptionInspector {...props} /> : null}
         {panel === "audio" ? (
-          <WizardToggleList>
-            <WizardToggleRow
-              title={t("studio.mute")}
-              checked={!!clip.muted}
-              onChange={(muted) => replace({ muted })}
-              icon="volume"
-            />
-            <WizardToggleRow
-              title={t("studio.normalize")}
-              checked={timeline.normalize !== false}
-              onChange={(normalize) => change({ normalize })}
-              icon="mic"
-            />
-          </WizardToggleList>
+          <AudioInspector
+            sound={props.sound}
+            project={p}
+            timeline={timeline}
+            take={take}
+            clip={clip}
+            change={change}
+            replace={replace}
+          />
         ) : null}
         {panel === "cursor" ? <PointerControls {...props} /> : null}
-        {panel === "mask" ? (
+        {panel === "mask" && !props.effects ? (
           <>
             {(clip.masks ?? []).map((m, index) => (
               <div key={index.toString()} className="vs-stack">
@@ -459,7 +548,15 @@ export function EditorInspector(props: Props) {
           </>
         ) : null}
         {panel === "agent" ? (
-          draft ? (
+          p.warnings.includes("studio_marker_private") ? (
+            <small role="alert">{t("studio.markerPrivate")}</small>
+          ) : p.warnings.includes("studio_audio_missing") ? (
+            <small role="alert">{t("studio.studio_audio_missing")}</small>
+          ) : p.warnings.includes("studio_camera_pending") ? (
+            <small role="alert">{t("studio.studio_camera_pending")}</small>
+          ) : studioAudioBlocksAnalysis(p) ? (
+            <small role="alert">{t("studio.markerPending")}</small>
+          ) : draft ? (
             <small>{t("studio.unsaved")}</small>
           ) : (
             <>
@@ -475,52 +572,27 @@ export function EditorInspector(props: Props) {
                   onChange={(e) => setInstructions(e.target.value)}
                 />
               ) : null}
-              <button type="button" className="btn primary" onClick={trigger}>
-                <Icon name="sparkles" cls="sm" />
-                {t("studio.analyze")}
-              </button>
+              <AgentControls
+                key={agentId}
+                trigger={trigger}
+                editOperations={props.editOperations}
+                agentId={agentId}
+                timeline={timeline}
+                clip={clip}
+              />
             </>
           )
         ) : null}
         {panel === "export" ? (
-          <>
-            <Options
-              label={t("studio.format")}
-              value={timeline.format ?? "mp4"}
-              choices={[
-                ["mp4", "MP4"],
-                ["gif", "GIF"],
-              ]}
-              update={(format) => change({ format })}
-            />
-            <Options
-              label={t("studio.fps")}
-              value={timeline.fps}
-              choices={studioFrameRates(props.fps120).map((v) => [v, v.toLocaleString(locale)] as const)}
-              update={(fps) => change({ fps })}
-            />
-            <Options
-              label={t("studio.aspect")}
-              value={timeline.aspect}
-              choices={(["source", "16:9", "9:16", "1:1"] as const).map(
-                (a) => [a, a === "source" ? t("studio.source") : a] as const,
-              )}
-              update={(aspect) => change({ aspect })}
-            />
-            {timeline.format === "gif" ? <small>{t("studio.gif_no_audio")}</small> : null}
-            <WizardToggleList>
-              <WizardToggleRow
-                title={t("studio.subtitles")}
-                checked={timeline.subtitles !== false}
-                onChange={(subtitles) => change({ subtitles })}
-              />
-              <WizardToggleRow
-                title={t("studio.normalize")}
-                checked={timeline.normalize !== false}
-                onChange={(normalize) => change({ normalize })}
-              />
-            </WizardToggleList>
-          </>
+          <StudioExport
+            review={props.effects ? <CoverReview editor={props.effects} /> : null}
+            check={props.exportCheck}
+            timeline={timeline}
+            project={p}
+            change={change}
+            jump={jump}
+            refresh={props.refreshOutput}
+          />
         ) : null}
       </fieldset>
     </>

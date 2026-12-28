@@ -39,6 +39,7 @@ import {
   type AuthSessionEvent,
   type AuthSessionView,
   type AutoResumeSettings,
+  accountPoolMemberTargetKey,
   automaticApprovalOption,
   type BackupExportRequest,
   type BackupExportResult,
@@ -280,6 +281,7 @@ import {
 import { createFixtureSpecs } from "./fixture-specs.ts";
 
 export interface FixtureClientOptions {
+  accountList?: "large" | "study" | "default";
   /** Delay before each request resolves, in ms. Default 120. */
   latencyMs?: number;
   /** A loopback-only Host before the first remote access decision. */
@@ -533,6 +535,76 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
   const latency = options.latencyMs ?? 120;
   const interval = options.streamIntervalMs ?? 90;
   const state: FixtureState = createFixtureState();
+  const sample = state.agentProfiles[0];
+  const account = sample?.lastAccountSummary;
+  const study = options.accountList === "study";
+  if ((options.accountList === "large" || study) && sample && account) {
+    state.agentProfiles = Array.from({ length: study ? 3 : 32 }, (_, index) => {
+      const number = String(index + 1).padStart(2, "0");
+      const id = `example-${number}`;
+      const longName = !study && (index === 0 || index === 31);
+      return {
+        ...sample,
+        id,
+        configRevision: id,
+        directory: `${sample.directory}-${number}`,
+        name: `${number} · ${longName ? "Acme Engineering · Production Infrastructure and Services" : "Acme Engineering"}`,
+        lastAccountSummary: {
+          ...account,
+          id,
+          email: `team-${number}@example.invalid`,
+          displayName: `Acme ${number}`,
+          rateLimits: {
+            ordinaryUsageAllowed: true,
+            spendControlReached: false,
+            updatedAt: sample.updatedAt,
+            windows: [
+              {
+                id: "hour",
+                label: "5-hour window",
+                usedPercent: index === 31 ? 99.7 : study && index === 1 ? 36 : 61,
+                resetsAt: sample.updatedAt + 7200000,
+              },
+              { id: "week", label: "7-day window", usedPercent: 28, resetsAt: sample.updatedAt + 172800000 },
+            ],
+          },
+        },
+      };
+    });
+    if (study) {
+      const members = state.agentProfiles.slice(1).map((profile, priority) => ({
+        id: profile.id,
+        target: { kind: "isolated_profile" as const, profileId: profile.id },
+        enabled: true,
+        priority,
+        label: profile.name,
+      }));
+      state.accountPools = [
+        {
+          id: "example-pool",
+          executor: sample.executor,
+          name: "Acme Team",
+          strategy: "priority",
+          members,
+          autoSwitchOnRateLimit: true,
+          autoSwitchOnAuthFailure: false,
+          maxSwitchesPerTurn: 1,
+          configRevision: "example-pool-v1",
+          policy: {
+            scope: { kind: "executor_default" },
+            allowUnknownQuota: false,
+            paidFallbacks: [],
+            contextTransfer: members.map((member) => ({
+              targetKey: accountPoolMemberTargetKey(member.target),
+              revision: member.target.profileId,
+            })),
+          },
+          createdAt: sample.createdAt,
+          updatedAt: sample.updatedAt,
+        },
+      ];
+    }
+  }
   const fixtureAvatarBlobs = new Map<string, Blob>();
   const customAcpList: CustomAcpAgent[] = [];
   const fixturePlugins: LibraryPluginEntry[] = [];
@@ -6876,6 +6948,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       quotas: [
         {
           id: "native:codex:alex@ramulus.dev",
+          nativeAccountId: "acct-codex-main",
           executor: "codex",
           executorLabel: "Codex",
           accountLabel: "alex@ramulus.dev",
@@ -6984,6 +7057,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           profileId: null,
           profileName: null,
           gatewayLabel: "Magpie",
+          gateway: { key: "fixture-local", origin: "http://127.0.0.1:3425", management: "local_magpie" },
           isActive: true,
           status: "active",
           statusDetail: null,
@@ -7028,6 +7102,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           profileId: null,
           profileName: null,
           gatewayLabel: "Magpie",
+          gateway: { key: "fixture-local", origin: "http://127.0.0.1:3425", management: "local_magpie" },
           isActive: true,
           status: "rate_limited",
           statusDetail: null,
@@ -7122,6 +7197,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           profileId: null,
           profileName: null,
           gatewayLabel: "Magpie",
+          gateway: { key: "fixture-local", origin: "http://127.0.0.1:3425", management: "local_magpie" },
           isActive: false,
           status: "expired",
           statusDetail: "Antigravity sign-in has expired — sign in again",
@@ -8485,21 +8561,22 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       },
       async upsert(input) {
         await wait();
+        const existing = state.executorBindings.find(
+          (item) => item.executor === input.executor && JSON.stringify(item.scope) === JSON.stringify(input.scope),
+        );
+        if (input.expectedRevision !== undefined && input.expectedRevision !== (existing?.updatedAt ?? null)) {
+          throw new HostRequestError(409, "binding_changed", "Binding changed");
+        }
         const binding: ExecutorBinding = {
-          id: uid("bind"),
+          id: existing?.id ?? uid("bind"),
           executor: input.executor,
           scope: input.scope,
           target: input.target,
           envOverrides: input.envOverrides ?? {},
           customBinary: input.customBinary ?? null,
-          updatedAt: Date.now(),
+          updatedAt: Math.max(Date.now(), (existing?.updatedAt ?? 0) + 1),
         };
-        state.executorBindings = [
-          ...state.executorBindings.filter(
-            (b) => !(b.executor === input.executor && b.scope.kind === input.scope.kind),
-          ),
-          binding,
-        ];
+        state.executorBindings = [...state.executorBindings.filter((item) => item !== existing), binding];
         state.vaultCredentials = state.vaultCredentials.map((cred) => {
           const refs: HostCredential["usedBy"] = [];
           for (const b of state.executorBindings) {
@@ -8513,8 +8590,12 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         emit({ type: "vault.updated", credentials: clone(state.vaultCredentials) });
         return clone(binding);
       },
-      async remove(id) {
+      async remove(id, expectedRevision) {
         await wait();
+        const existing = state.executorBindings.find((item) => item.id === id);
+        if (expectedRevision !== undefined && expectedRevision !== existing?.updatedAt) {
+          throw new HostRequestError(409, "binding_changed", "Binding changed");
+        }
         state.executorBindings = state.executorBindings.filter((b) => b.id !== id);
         state.vaultCredentials = state.vaultCredentials.map((cred) => {
           const refs: HostCredential["usedBy"] = [];
@@ -8539,6 +8620,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         const now = Date.now();
         const pool: AccountPool = {
           id: uid("pool"),
+          configRevision: uid("cfg"),
+          ...(input.policy ? { policy: input.policy } : {}),
           executor: input.executor,
           name: input.name,
           strategy: input.strategy ?? "priority",
@@ -8549,8 +8632,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             priority: m.priority ?? i,
             ...(m.label !== undefined ? { label: m.label } : {}),
           })),
-          autoSwitchOnRateLimit: input.autoSwitchOnRateLimit ?? true,
-          autoSwitchOnAuthFailure: input.autoSwitchOnAuthFailure ?? true,
+          autoSwitchOnRateLimit: input.autoSwitchOnRateLimit ?? false,
+          autoSwitchOnAuthFailure: input.autoSwitchOnAuthFailure ?? false,
           maxSwitchesPerTurn: input.maxSwitchesPerTurn ?? 2,
           health: {},
           createdAt: now,
@@ -8565,8 +8648,13 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         const idx = state.accountPools.findIndex((p) => p.id === id);
         const cur = state.accountPools[idx];
         if (!cur) throw new HostRequestError(404, "not_found", "Pool not found");
+        if (input.expectedRevision !== undefined && input.expectedRevision !== (cur.configRevision ?? null)) {
+          throw new HostRequestError(409, "pool_changed", "Pool changed");
+        }
         const updated: AccountPool = {
           ...cur,
+          configRevision: uid("cfg"),
+          ...(input.policy ? { policy: input.policy } : {}),
           name: input.name ?? cur.name,
           strategy: input.strategy ?? cur.strategy,
           members: input.members

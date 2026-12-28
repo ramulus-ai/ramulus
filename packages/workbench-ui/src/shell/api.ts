@@ -282,6 +282,8 @@ function stashClosedNewDrafts(
     nextStash[wsId] = {
       text,
       materials,
+      ...(comp?.accountChoice ? { accountChoice: comp.accountChoice } : {}),
+      ...(comp?.reviewedDefault != null ? { reviewedDefault: comp.reviewedDefault } : {}),
       ...(comp?.suite ? { suite: comp.suite } : {}),
       ...(comp?.profile ? { profile: comp.profile } : {}),
       ...(replacedByFill ? { requirePrompt: true } : {}),

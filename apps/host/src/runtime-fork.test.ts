@@ -2283,6 +2283,18 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
     expect(logoutCalls[1]?.extraArgs).toBeUndefined();
     expect(logoutCalls[1]?.env.CLINE_DIR).not.toBe(profile.directory);
 
+    expect(host.profiles.get(profile.id)?.loginUnconfirmed).toBe(true);
+    expect(() =>
+      host.authResolver.resolveForTarget(
+        {
+          workspaceId: ws.id,
+          executor: "cline",
+          authBindingOverride: { kind: "isolated_profile", profileId: profile.id },
+        },
+        null,
+      ),
+    ).toThrow(expect.objectContaining({ code: "auth_required" }));
+
     // 3. /native-sessions with explicit ?profileId=... forwards profile env + extraArgs
     const nsExplicit = await app.request(
       `/api/workspaces/${ws.id}/native-sessions?executor=cline&profileId=${encodeURIComponent(profile.id)}`,
@@ -2311,6 +2323,9 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
     host.caches.nativeSessions.clear();
     const nsBound = await app.request(`/api/workspaces/${ws.id}/native-sessions?executor=cline`, { headers });
     expect(nsBound.status).toBe(200);
+    expect(() => host.authResolver.resolveForTarget({ workspaceId: ws.id, executor: "cline" }, null)).toThrow(
+      expect.objectContaining({ code: "auth_required" }),
+    );
     expect(listCalls).toHaveLength(2);
     expect(listCalls[1]?.opts).toMatchObject({
       limit: 20,

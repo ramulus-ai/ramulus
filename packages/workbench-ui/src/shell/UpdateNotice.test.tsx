@@ -122,6 +122,57 @@ function nightlyPlatform(
 }
 
 describe("Desktop Nightly update notice", () => {
+  it("shows a pending handoff across windows and never attaches an old failure to another offer", async () => {
+    const fixture = nightlyPlatform();
+    const updater = fixture.platform.desktop.updater;
+    let publish: (status: DesktopUpdateStatus) => void = () => {};
+    updater.onStatus = (listener) => {
+      publish = listener;
+      return () => {};
+    };
+    const offer = { ...(await fixture.check()), shouldNotify: true };
+    render(<UpdateHarness locale="en" platform={fixture.platform} />);
+    act(() => publish({ ...offer, availableVersion: "1.2.3-nightly.5" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
+    act(() => publish({ ...offer, availableBuildSha: "d".repeat(40) }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => publish({ ...offer, state: "downloaded" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => publish({ ...offer, state: "downloaded", upgradeAttempt: { ...fixture.attempt, result: "pending" } }));
+    expect(screen.getByRole("status").textContent).toBe("Updating…");
+    expect(screen.getByText(/leave Ramulus closed/)).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(updater.install).not.toHaveBeenCalled();
+    act(() => publish({ ...offer, state: "error", availableVersion: null }));
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    act(() => publish({ ...offer, state: "not_available", availableVersion: null }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a rejected restart retryable until a fresh package arrives", async () => {
+    const fixture = nightlyPlatform();
+    const updater = fixture.platform.desktop.updater;
+    let publish: (status: DesktopUpdateStatus) => void = () => {};
+    updater.onStatus = (listener) => {
+      publish = listener;
+      return () => {};
+    };
+    vi.mocked(updater.install).mockResolvedValue(false);
+    const ready = { ...(await fixture.check()), state: "downloaded" as const, shouldNotify: true };
+    render(<UpdateHarness locale="en" platform={fixture.platform} />);
+    act(() => publish(ready));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Restart to update" }));
+    });
+    expect(screen.getByRole("status").textContent).toBe("Software updates");
+    expect(screen.getByRole("alert").textContent).toContain("Couldn’t apply");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    act(() => publish({ ...ready, availableBuildSha: "c".repeat(40) }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Restart to update" })).toBeTruthy();
+  });
+
   it("keeps progress on reconnect and offers a fresh check after verification fails", async () => {
     const fixture = nightlyPlatform();
     const updater = fixture.platform.desktop.updater;

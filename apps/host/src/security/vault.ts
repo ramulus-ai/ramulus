@@ -784,6 +784,7 @@ export class SecretVault {
       ...(input.metadata ? { metadata: { ...input.metadata } } : {}),
     };
     const cred: HostCredential = {
+      configRevision: randomUUID(),
       id,
       label: input.label,
       kind: input.kind,
@@ -823,7 +824,7 @@ export class SecretVault {
       (patch.region !== undefined && patch.region !== existing.region);
     const next: HostCredential = {
       ...existing,
-      ...(configChanged ? { configRevision: randomUUID() } : {}),
+      ...(configChanged ? { configRevision: randomUUID(), organizationId: undefined } : {}),
       label: patch.label ?? existing.label,
       provider: patch.provider ?? existing.provider,
       baseUrl: patch.baseUrl !== undefined ? patch.baseUrl : existing.baseUrl,
@@ -842,6 +843,26 @@ export class SecretVault {
   remove(id: string, options?: { force?: boolean }): boolean {
     const existing = this.#repo.vaultCredential(id);
     if (!existing) return false;
+    if (
+      this.#repo
+        .accountPools()
+        .some((pool) =>
+          pool.members.some(({ target }) => target.kind === "host_credential" && target.credentialId === id),
+        ) ||
+      this.#repo
+        .agents()
+        .some(
+          (agent) =>
+            agent.poolLease?.targetKey === `cred:${id}` ||
+            (agent.authBindingOverride?.kind === "host_credential" && agent.authBindingOverride.credentialId === id),
+        )
+    ) {
+      throw new SecretVaultError(
+        409,
+        "account_referenced",
+        "Review conversations and pools before deleting this credential.",
+      );
+    }
     const blockingRefs = this.computeUsageRefs(id, existing).filter((ref) => ref.kind !== "builtin_engine");
     if (blockingRefs.length > 0 && !options?.force) {
       throw new SecretVaultError(

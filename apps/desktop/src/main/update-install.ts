@@ -80,7 +80,7 @@ export function parseDesktopUpgradeAttempt(value: unknown): DesktopUpgradeAttemp
   };
 }
 
-function sameIdentity(left: DesktopUpgradeIdentity, right: DesktopUpgradeIdentity): boolean {
+export function sameIdentity(left: DesktopUpgradeIdentity, right: DesktopUpgradeIdentity): boolean {
   return (
     left.version === right.version &&
     left.sha === right.sha &&

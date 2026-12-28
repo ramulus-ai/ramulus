@@ -2056,9 +2056,6 @@ button.mob-title-btn:active {
 .mob-sec-h .wb-view-menu > .i {
   color: var(--secondary);
 }
-.mob-sec-h .wb-view-menu > .i:first-child {
-  margin-inline-end: 3px;
-}
 .mob-sec-h:has(.wb-view-menu) .mob-sort-trigger {
   min-height: 40px;
   max-width: 52%;
@@ -6050,13 +6047,12 @@ button.mob-title-btn:active {
 }
 
 :root[data-tier="mobile"] .new-composer-tray {
-  width: calc(100% - 28px);
-  max-width: calc(var(--new-measure) - 28px);
+  --tray-inset: 14px;
   padding-inline: 6px;
 }
 @media (max-width: 440px) {
   :root[data-tier="mobile"] .new-composer-tray {
-    width: calc(100% - 20px);
+    --tray-inset: 10px;
   }
 }
 

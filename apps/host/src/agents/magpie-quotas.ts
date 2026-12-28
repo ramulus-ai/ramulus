@@ -1,11 +1,13 @@
 // Bounded read-only quota reader for local/configured Magpie gateways (`GET /v1/magpie/quotas`).
 // Never mutates Magpie state and never leaks gateway bearer keys outside Host memory.
+import { createHash } from "node:crypto";
 import type { UsageExecutorQuota, UsageQuotaWindow } from "@ramulus/core";
 import { usageExecutorDisplayName } from "@ramulus/core";
 
 export interface MagpieQuotaEndpoint {
   /** Base gateway URL (e.g. `http://127.0.0.1:3425` or `http://127.0.0.1:3425/v1`). */
   baseUrl: string;
+  credentialId?: string;
   /** Optional gateway bearer key from Host SecretVault. */
   bearerToken?: string | null;
   /** Human-readable gateway label (default: "Magpie"). */
@@ -49,14 +51,16 @@ function isLoopbackHost(hostname: string): boolean {
 function normalizeQuotasUrl(rawBase: string, refresh: boolean): string | null {
   const trimmed = rawBase.trim();
   if (!trimmed) return null;
-  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  const http = /^https?:\/\//i.test(trimmed);
+  if (!http && /^[a-z][\w+.-]*:(?!\d+(?:[/?#]|$))/i.test(trimmed)) return null;
+  const withScheme = http ? trimmed : `http://${trimmed}`;
   let parsed: URL;
   try {
     parsed = new URL(withScheme);
   } catch {
     return null;
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return null;
   const cleanPath = parsed.pathname
     .replace(/\/+$/, "")
     .replace(/\/v1\/magpie\/quotas$/i, "")
@@ -65,6 +69,18 @@ function normalizeQuotasUrl(rawBase: string, refresh: boolean): string | null {
   parsed.search = refresh ? "?refresh=1" : "";
   parsed.hash = "";
   return parsed.toString();
+}
+
+function gatewayKey(url: URL, credentialId?: string) {
+  return createHash("sha256")
+    .update(JSON.stringify([url.origin, url.pathname, credentialId]))
+    .digest("hex")
+    .slice(0, 24);
+}
+
+export function magpieCredentialKey(baseUrl: string, credentialId: string) {
+  const url = normalizeQuotasUrl(baseUrl, false);
+  return url ? gatewayKey(new URL(url), credentialId) : null;
 }
 
 export function normalizeMagpieProviderExecutor(rawProvider: string): string {
@@ -311,12 +327,11 @@ export function parseMagpieQuotasPayload(
     );
 
     const errText = str(item.lapsed) || str(item.error);
-    const statusDetail = errText ? (errText.length > 180 ? `${errText.slice(0, 177)}...` : errText) : null;
 
     let status: UsageExecutorQuota["status"];
     let ordinaryUsageAllowed: boolean | null = null;
-    if (statusDetail) {
-      status = EXPIRED_ERROR_RE.test(statusDetail) ? "expired" : "error";
+    if (errText) {
+      status = EXPIRED_ERROR_RE.test(errText) ? "expired" : "error";
       ordinaryUsageAllowed = false;
     } else if (anyActiveWindowFull) {
       status = "rate_limited";
@@ -360,7 +375,7 @@ export function parseMagpieQuotasPayload(
       gatewayLabel,
       isActive: item.active !== false && item.on !== false,
       status,
-      statusDetail,
+      statusDetail: null,
       ordinaryUsageAllowed,
       spendControlReached: null,
       resetCreditsAvailable,
@@ -386,13 +401,24 @@ export async function fetchMagpieQuotas(options: FetchMagpieQuotasOptions = {}):
   const refresh = options.refresh === true;
   const timeoutMs = options.timeoutMs ?? (refresh ? DEFAULT_REFRESH_TIMEOUT_MS : DEFAULT_PASSIVE_TIMEOUT_MS);
 
-  const targets: MagpieQuotaEndpoint[] = [];
+  const targets: (MagpieQuotaEndpoint & { url: URL; key: string; name: string })[] = [];
   const seenUrls = new Set<string>();
+  const seenKeys = new Set<string>();
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
   const addTarget = (ep: MagpieQuotaEndpoint) => {
-    const url = normalizeQuotasUrl(ep.baseUrl, refresh);
-    if (!url || seenUrls.has(url)) return;
-    seenUrls.add(url);
-    targets.push({ ...ep, baseUrl: url });
+    const baseUrl = normalizeQuotasUrl(ep.baseUrl, refresh);
+    if (!baseUrl || (!ep.credentialId && seenUrls.has(baseUrl))) return;
+    const url = new URL(baseUrl);
+    const key = gatewayKey(url, ep.credentialId);
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    seenUrls.add(baseUrl);
+    const label = ep.label?.trim() || "Magpie";
+    const name = JSON.stringify([url.origin, label]);
+    if (names.has(name)) duplicates.add(name);
+    names.add(name);
+    targets.push({ ...ep, label, baseUrl, url, key, name });
   };
 
   for (const ep of options.endpoints ?? []) addTarget(ep);
@@ -419,10 +445,9 @@ export async function fetchMagpieQuotas(options: FetchMagpieQuotasOptions = {}):
 
   if (targets.length === 0) return [];
 
-  const all: UsageExecutorQuota[] = [];
-  await Promise.all(
-    targets.map(async (target) => {
-      if (options.signal?.aborted) return;
+  const results = await Promise.all(
+    targets.map(async (target): Promise<UsageExecutorQuota[]> => {
+      if (options.signal?.aborted) return [];
       const timeoutSig = AbortSignal.timeout(timeoutMs);
       const signal = options.signal ? AbortSignal.any([options.signal, timeoutSig]) : timeoutSig;
       try {
@@ -430,18 +455,28 @@ export async function fetchMagpieQuotas(options: FetchMagpieQuotasOptions = {}):
         if (target.bearerToken?.trim()) {
           headers.Authorization = `Bearer ${target.bearerToken.trim()}`;
         }
-        const res = await fetchFn(target.baseUrl, { headers, signal });
+        const res = await fetchFn(target.baseUrl, { headers, signal, redirect: "error" });
         if (!res.ok) {
           await res.body?.cancel();
-          return;
+          return [];
         }
         const json = (await res.json()) as unknown;
-        all.push(...parseMagpieQuotasPayload(json, { gatewayLabel: target.label ?? "Magpie", now: now() }));
+        const { url, key } = target;
+        const local = url.origin === DEFAULT_MAGPIE_ORIGIN && url.pathname === "/v1/magpie/quotas";
+        const gateway = { key, origin: url.origin, ...(local ? { management: "local_magpie" as const } : {}) };
+        const label = target.label ?? "Magpie";
+        const gatewayLabel = duplicates.has(target.name) ? `${label} · ${key.slice(0, 6)}` : label;
+        const rows = parseMagpieQuotasPayload(json, { gatewayLabel, now: now() });
+        return rows.map((row) => ({
+          ...row,
+          gateway,
+          id: local && !target.credentialId ? row.id : `${key}:${row.id}`,
+        }));
       } catch {
-        // Magpie not running or timed out — fail quiet and leave native probes unaffected.
+        return [];
       }
     }),
   );
 
-  return all;
+  return results.flat();
 }

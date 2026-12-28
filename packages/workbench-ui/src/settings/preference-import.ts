@@ -11,7 +11,7 @@ import {
 type PortableKey = (typeof SYNCED_PREF_KEYS)[number];
 const groups = {
   appearance: ["theme", "darkTheme", "customThemes", "customThemeId", "darkCustomThemeId", "accentColor", "typography"],
-  workspace: ["rail", "sidebarOrder", "closeTabsOnArchive"],
+  workspace: ["rail", "sidebarOrder", "closeTabsOnArchive", "collapseCompletedWork"],
   composer: ["sendBusy", "composer"],
   editor: ["editor"],
   terminal: ["terminal"],

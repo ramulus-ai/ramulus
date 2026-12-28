@@ -18,7 +18,7 @@ import {
   type Schedule,
 } from "@ramulus/core";
 import { type ProfileCatalog, resolveAgentAdoption } from "@ramulus/profile";
-import { type AccountPoolService, accountPoolMemberTargetKey } from "../../agents/account-pools.ts";
+import type { AccountPoolService } from "../../agents/account-pools.ts";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { LibraryCatalogService } from "../library/catalog.ts";
@@ -169,12 +169,14 @@ export function findResumableNativeSessionByTarget(
   sessions: readonly AgentNativeSession[] | undefined,
   executor: ExecutorId,
   authTargetKey: string,
+  revision?: string | null,
 ): AgentNativeSession | null {
   if (!sessions || sessions.length === 0) return null;
   let best: AgentNativeSession | null = null;
   for (const s of sessions) {
     if (s.executor !== executor || s.resumable === false) continue;
     if (s.authTargetKey !== authTargetKey) continue;
+    if (revision !== undefined && (s.authRevision ?? null) !== revision) continue;
     if (
       !best ||
       s.lastSyncedTurnIndex > best.lastSyncedTurnIndex ||
@@ -793,6 +795,8 @@ export function executeAgentSwitchExecutor(
 
 export interface SwitchAccountRequest {
   agentId: string;
+  commandId: string;
+  transferConsent?: import("@ramulus/core").CommandOf<"agent.switchAccount">["transferConsent"];
   poolId?: string | null | undefined;
   memberId: string;
   contextPreset?: ContextCarryPreset | undefined;
@@ -829,7 +833,10 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
     throw new CommandError("invalid_state", "Reconcile the unknown turn before switching account");
   }
 
-  const effectivePoolId = req.poolId ?? a.poolLease?.poolId ?? authResolver.effectivePoolIdForTarget(a);
+  const effectivePoolId = authResolver.effectivePoolIdForTarget(a);
+  if ((req.poolId && req.poolId !== effectivePoolId) || (a.poolLease && a.poolLease.poolId !== effectivePoolId)) {
+    throw new CommandError("invalid_state", "The conversation account pool changed. Review the current binding.");
+  }
   if (!effectivePoolId) {
     throw new CommandError("invalid_state", "This conversation is not bound to an account pool");
   }
@@ -842,13 +849,40 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
   if (!targetMember) throw new CommandError("not_found", "Target account pool member not found");
   if (!targetMember.enabled) throw new CommandError("invalid_state", "Target account pool member is disabled");
 
-  const targetKey = accountPoolMemberTargetKey(targetMember.target);
+  const consent = req.transferConsent;
+  const source = a.accountHistory?.lease;
+  if ((latestTurn || a.nativeRef || a.accountHistory) && (!a.poolLease || source?.poolId !== pool.id)) {
+    throw new CommandError("invalid_state", "The previous account cannot be verified. Start an empty conversation.");
+  }
+  if (
+    consent &&
+    (!source ||
+      consent.fromMemberId !== source.memberId ||
+      consent.poolRevision !== (pool.configRevision ?? null) ||
+      consent.fromRevision !== (source.revision ?? null))
+  ) {
+    throw new CommandError("invalid_state", "The account handoff changed. Review the selection again.");
+  }
+  const selection = accountPools.selectMember(pool.id, {
+    currentLease: source ?? a.poolLease,
+    manualMemberId: targetMember.id,
+    workspaceId: a.workspaceId,
+    model: a.model,
+    confirmTransfer: Boolean(consent),
+  });
+  if (selection?.kind !== "selected" || (consent && consent.toRevision !== selection.revision)) {
+    throw new CommandError(
+      "invalid_state",
+      "This account cannot receive the conversation. Check its availability, organization and transfer consent.",
+    );
+  }
+  const targetKey = selection.targetKey;
   const targetLabel = accountPools.describeMember(targetMember);
-  const prevLabel = a.poolLease?.label ?? a.poolLease?.memberId ?? "previous account";
   if (
     a.poolLease?.poolId === pool.id &&
     a.poolLease.memberId === targetMember.id &&
-    a.poolLease.targetKey === targetKey
+    a.poolLease.targetKey === targetKey &&
+    !consent
   ) {
     return { agentId: a.id, poolId: pool.id, memberId: targetMember.id, mode: "noop" };
   }
@@ -861,11 +895,12 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
   const lastRealTurn = realTurns.at(-1) ?? null;
 
   let nextNativeSessions = a.nativeSessions ? a.nativeSessions.slice() : [];
-  if (a.nativeRef) {
+  if (a.nativeRef && source?.memberId === a.poolLease?.memberId) {
     nextNativeSessions = upsertAgentNativeSession(nextNativeSessions, {
       executor: a.nativeRef.executor,
       nativeId: a.nativeRef.nativeId,
       authTargetKey: a.poolLease?.targetKey ?? null,
+      authRevision: a.poolLease?.revision ?? null,
       lastSyncedTurnIndex: lastRealTurn?.index ?? 0,
       lastSyncedTurnId: lastRealTurn?.id ?? null,
       lastContextUsage: a.lastContextUsage ?? null,
@@ -875,7 +910,9 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
   }
 
   const canResume = Boolean(executors.info(a.executor)?.capabilities.resume);
-  const savedTarget = canResume ? findResumableNativeSessionByTarget(nextNativeSessions, a.executor, targetKey) : null;
+  const savedTarget = canResume
+    ? findResumableNativeSessionByTarget(nextNativeSessions, a.executor, targetKey, selection.revision)
+    : null;
   const resumeTargetRef: NativeRef | null = savedTarget
     ? { executor: a.executor, nativeId: savedTarget.nativeId }
     : null;
@@ -895,15 +932,12 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
   const skipContext = Boolean(req.skipContext);
   const preset: ContextCarryPreset = req.contextPreset ?? "standard";
 
-  let noteText = `Switched pool account from ${prevLabel} to ${targetLabel}`;
-  if (switchMode === "resume_exact" || switchMode === "resume_delta") {
-    noteText = `Switched pool account from ${prevLabel} to ${targetLabel} (resuming prior account session)`;
-  }
-
   repo.write(() => {
     const latest = repo.agent(a.id);
     if (!latest) throw new CommandError("not_found", "Agent not found");
 
+    const replacingPending = source && source.memberId !== a.poolLease?.memberId;
+    if (replacingPending) supersedePendingCarriedItems(repo, a.id);
     if (lastRealTurn && !skipContext && switchMode !== "resume_exact") {
       const ws = repo.workspace(latest.workspaceId);
       const bundle = buildCarriedContextBundle({
@@ -917,7 +951,7 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
         now: nowTs,
       });
       if (bundle.markdown.trim().length > 0) {
-        supersedePendingCarriedItems(repo, a.id);
+        if (!replacingPending) supersedePendingCarriedItems(repo, a.id);
         const nextOrder = repo.maxItemOrder(a.id, lastRealTurn.id) + 1;
         repo.saveItem({
           id: newId("i"),
@@ -933,23 +967,12 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
         });
       }
     }
-    if (lastRealTurn) {
-      const noteOrder = repo.maxItemOrder(a.id, lastRealTurn.id) + 1;
-      repo.saveItem({
-        id: newId("i"),
-        agentId: a.id,
-        turnId: lastRealTurn.id,
-        order: noteOrder,
-        createdAt: nowTs,
-        kind: "note",
-        text: noteText,
-      });
-    }
 
     const next: Agent = {
       ...latest,
       poolLease: {
         poolId: pool.id,
+        revision: selection.revision,
         memberId: targetMember.id,
         targetKey,
         label: targetLabel,
@@ -962,6 +985,19 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
       usage: null,
       updatedAt: nowTs,
     };
+    next.accountTransfer = null;
+    if (latest.accountHistory && source?.memberId !== targetMember.id) {
+      const launch = authResolver.resolveForAgent(next, null);
+      if (!launch.accountRoute || !launch.organization || launch.organization !== latest.accountHistory.organization) {
+        throw new CommandError("invalid_state", "The destination organization cannot be verified.");
+      }
+      next.accountTransfer = {
+        commandId: req.commandId,
+        from: latest.accountHistory.subject,
+        to: launch.accountRoute.subject,
+        poolRevision: pool.configRevision ?? null,
+      };
+    }
     expireMessageQuestions(repo, a.id);
     repo.saveAgent(next);
     repo.afterCommit(() => runtime.closeIdle(a.id));

@@ -215,7 +215,7 @@ const acpAdditions = [
 
 function executors(now: number): ExecutorInfo[] {
   const external = { permissionRequests: true, cancel: true, resume: true, modelCatalog: true, slashCommands: true };
-  return sortByExecutorOrder([
+  return sortByExecutorOrder<ExecutorInfo>([
     {
       id: "codex",
       name: "Codex",
@@ -264,8 +264,8 @@ function executors(now: number): ExecutorInfo[] {
                 ordinaryUsageAllowed: true,
                 spendControlReached: false,
                 windows: [
-                  { id: "5h", label: "5 小时窗口", usedPercent: 32, resetsAt: now + 3 * 3600_000 },
-                  { id: "7d", label: "7 天窗口", usedPercent: 18, resetsAt: now + 4 * 86400_000 },
+                  { id: "5h", label: "5-hour window", usedPercent: 32, resetsAt: now + 3 * 3600_000 },
+                  { id: "7d", label: "7-day window", usedPercent: 18, resetsAt: now + 4 * 86400_000 },
                 ],
                 updatedAt: now - 30_000,
               },
@@ -278,21 +278,21 @@ function executors(now: number): ExecutorInfo[] {
           supportsIsolatedProfiles: true,
           methods: [
             {
-              id: "codex_oauth",
+              id: "chatgpt_oauth",
               channel: "protocol_oauth",
-              label: "浏览器登录 ChatGPT / OpenAI",
-              description: "调用原生 app-server OAuth 流程完成登录",
+              label: "ChatGPT Subscription Sign-In",
+              description: null,
               provider: "openai",
-              remoteCompatible: true,
+              remoteCompatible: false,
               recommendedForLocal: true,
               recommendedForRemote: false,
               fields: [],
             },
             {
-              id: "codex_device",
+              id: "chatgpt_device_code",
               channel: "protocol_device_code",
-              label: "设备码登录（适合远程或手机）",
-              description: "生成一次性设备码，在任意浏览器完成授权",
+              label: "ChatGPT Device Code Sign-In",
+              description: null,
               provider: "openai",
               remoteCompatible: true,
               recommendedForLocal: false,
@@ -300,10 +300,10 @@ function executors(now: number): ExecutorInfo[] {
               fields: [],
             },
             {
-              id: "codex_apikey",
+              id: "api_key",
               channel: "api_key",
-              label: "使用 OpenAI API Key",
-              description: "将密钥安全存入 Host 密钥库并注入",
+              label: "OpenAI API Key / Compatible Gateway",
+              description: null,
               provider: "openai",
               remoteCompatible: true,
               recommendedForLocal: false,
@@ -891,7 +891,7 @@ function executors(now: number): ExecutorInfo[] {
         cancel: true,
       }),
     },
-  ]);
+  ]).map((executor) => ({ ...executor, accountRoutingVersion: 1 }));
 }
 
 function fixtureAccountFixtures(
@@ -958,6 +958,7 @@ function fixtureAccountFixtures(
     agentProfiles: [
       {
         id: "prof-codex-work",
+        configRevision: "profile-work-1",
         executor: "codex",
         name: "公司团队号 · Codex",
         mode: "managed",
@@ -966,6 +967,8 @@ function fixtureAccountFixtures(
         envOverrides: {},
         lastAccountSummary: {
           id: "acct-codex-work",
+          stableIdentity: true,
+          organizationId: "acme",
           provider: "openai",
           source: "isolated_profile",
           authKind: "subscription_oauth",
@@ -976,7 +979,15 @@ function fixtureAccountFixtures(
           plan: "Team",
           endpoint: null,
           expiresAt: null,
-          rateLimits: null,
+          rateLimits: {
+            ordinaryUsageAllowed: true,
+            spendControlReached: false,
+            updatedAt: now,
+            windows: [
+              { id: "hour", label: "5-hour window", usedPercent: 61, resetsAt: now + 7200000 },
+              { id: "week", label: "7-day window", usedPercent: 28, resetsAt: now + 172800000 },
+            ],
+          },
           isActive: false,
         },
         createdAt: now - 120 * MIN,

@@ -18,6 +18,7 @@ export const AuthKind = z.enum([
 export type AuthKind = z.infer<typeof AuthKind>;
 
 export const RateLimitWindowView = z.object({
+  modelIds: z.array(z.string().min(1)).optional(),
   id: z.string(),
   label: z.string(),
   /** Optional model-group or lane heading (e.g. "Gemini Models", "Claude and GPT models"). */
@@ -46,6 +47,9 @@ export type RateLimitSummary = z.infer<typeof RateLimitSummary>;
 
 export const AccountSummary = z.object({
   id: z.string(),
+  stableIdentity: z.boolean().optional(),
+  workspaceAccountId: z.string().min(1).optional(),
+  organizationId: z.string().min(1).optional(),
   provider: z.string(),
   source: AuthSource,
   authKind: AuthKind,
@@ -104,6 +108,7 @@ export const ExecutorAuthInfo = z.object({
   accounts: z.array(AccountSummary),
   activeAccountId: z.string().nullable(),
   canSwitchAccount: z.boolean(),
+  canPinAccount: z.boolean().optional(),
   canLogout: z.boolean(),
   supportsIsolatedProfiles: z.boolean(),
   methods: z.array(AuthMethodDescriptor),
@@ -156,6 +161,7 @@ const safeBaseUrl = z
   );
 
 export const HostCredential = z.object({
+  organizationId: z.string().min(1).optional(),
   /** Opaque identity of the launch configuration. Verification and label changes preserve it. */
   configRevision: z.string().optional(),
   id: Id,
@@ -224,6 +230,7 @@ export const AgentProfileOrigin = z.enum(["manual", "discovered", "imported"]);
 export type AgentProfileOrigin = z.infer<typeof AgentProfileOrigin>;
 
 export const AgentProfile = z.object({
+  loginUnconfirmed: z.boolean().optional(),
   /** Opaque identity of the launch configuration. Verification and label changes preserve it. */
   configRevision: z.string().optional(),
   id: Id,
@@ -309,7 +316,25 @@ export const AccountPoolMemberHealth = z.object({
 });
 export type AccountPoolMemberHealth = z.infer<typeof AccountPoolMemberHealth>;
 
+export const ExecutorBindingScope = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("executor_default") }),
+  z.object({ kind: z.literal("project"), projectId: Id }),
+  z.object({ kind: z.literal("workspace"), workspaceId: Id }),
+]);
+export type ExecutorBindingScope = z.infer<typeof ExecutorBindingScope>;
+
+export const AccountPoolPolicy = z
+  .object({
+    scope: ExecutorBindingScope,
+    allowUnknownQuota: z.boolean(),
+    paidFallbacks: z.array(z.object({ credentialId: Id, revision: Id.nullable() }).strict()).max(32),
+    contextTransfer: z.array(z.object({ targetKey: Id, revision: Id.nullable() }).strict()).max(32),
+  })
+  .strict();
+export type AccountPoolPolicy = z.infer<typeof AccountPoolPolicy>;
+
 export const AccountPool = z.object({
+  policy: AccountPoolPolicy.optional(),
   configRevision: z.string().optional(),
   id: Id,
   executor: ExecutorId,
@@ -327,6 +352,7 @@ export const AccountPool = z.object({
 export type AccountPool = z.infer<typeof AccountPool>;
 
 export const AccountPoolCreateInput = z.object({
+  policy: AccountPoolPolicy.optional(),
   executor: ExecutorId,
   name: z.string().trim().min(1).max(80),
   strategy: AccountPoolStrategy.default("priority"),
@@ -342,13 +368,15 @@ export const AccountPoolCreateInput = z.object({
     )
     .min(1)
     .max(32),
-  autoSwitchOnRateLimit: z.boolean().default(true),
-  autoSwitchOnAuthFailure: z.boolean().default(true),
+  autoSwitchOnRateLimit: z.boolean().default(false),
+  autoSwitchOnAuthFailure: z.boolean().default(false),
   maxSwitchesPerTurn: z.number().int().min(1).max(10).default(2),
 });
 export type AccountPoolCreateInput = z.input<typeof AccountPoolCreateInput>;
 
 export const AccountPoolUpdateInput = z.object({
+  expectedRevision: Id.nullable().optional(),
+  policy: AccountPoolPolicy.optional(),
   name: z.string().trim().min(1).max(80).optional(),
   strategy: AccountPoolStrategy.optional(),
   members: z
@@ -375,6 +403,8 @@ export const ExecutorBindingTarget = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("native_account"),
     accountId: z.string().min(1),
+    provider: z.string().min(1).optional(),
+    organizationId: z.string().nullable().optional(),
     workspaceAccountId: z.string().nullable().optional(),
   }),
   z.object({ kind: z.literal("host_credential"), credentialId: Id }),
@@ -382,13 +412,6 @@ export const ExecutorBindingTarget = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("account_pool"), poolId: Id }),
 ]);
 export type ExecutorBindingTarget = z.infer<typeof ExecutorBindingTarget>;
-
-export const ExecutorBindingScope = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("executor_default") }),
-  z.object({ kind: z.literal("project"), projectId: Id }),
-  z.object({ kind: z.literal("workspace"), workspaceId: Id }),
-]);
-export type ExecutorBindingScope = z.infer<typeof ExecutorBindingScope>;
 
 export const ExecutorBinding = z.object({
   id: Id,
@@ -403,7 +426,16 @@ export const ExecutorBinding = z.object({
 });
 export type ExecutorBinding = z.infer<typeof ExecutorBinding>;
 
+export const AccountBindingPreview = z.object({
+  bindingId: Id.nullable(),
+  updatedAt: z.number().int().nullable(),
+  targetRevision: Id.nullable(),
+  sharedIdentity: z.string().nullable(),
+});
+export type AccountBindingPreview = z.infer<typeof AccountBindingPreview>;
+
 export const ExecutorBindingUpsertInput = z.object({
+  expectedRevision: z.number().int().nullable().optional(),
   executor: ExecutorId,
   scope: ExecutorBindingScope,
   target: ExecutorBindingTarget,
@@ -416,7 +448,7 @@ export type ExecutorBindingUpsertInput = z.infer<typeof ExecutorBindingUpsertInp
 export function selectExecutorBinding(
   bindings: readonly ExecutorBinding[],
   executor: ExecutorBinding["executor"],
-  workspaceId: string,
+  workspaceId?: string | null,
   projectId?: string | null,
 ) {
   const eligible = bindings.filter((b) => b.executor === executor);

@@ -220,6 +220,7 @@ export function computeAuthSessionFingerprint(input: {
   const hash = createHash("sha256");
   hash.update(`v1\0${input.executor}\0${input.authEpoch}\0`);
   hash.update(JSON.stringify(input.authBindingOverride ?? null));
+  hash.update(JSON.stringify(input.launchAuth.accountRoute ?? null));
   hash.update("\0");
   hash.update(input.launchAuth.binaryOverride ?? "");
   hash.update("\0");

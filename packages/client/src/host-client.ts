@@ -318,13 +318,18 @@ import {
   type StreamProfile,
   StudioAsset,
   StudioAssetList,
+  StudioCameraCommand,
+  StudioCameraConfirmation,
   type StudioRequest,
   StudioResult,
+  StudioTimeline,
   SuitePackage,
   SuitePreview,
   SystemDoctorReport,
   SystemDoctorRoutes,
   studioAssetsRoute,
+  studioCaptureLookup,
+  studioCaptureMatches,
   studioRoute,
   type TailscaleServeEnableInput,
   TerminalBuffer,
@@ -969,6 +974,9 @@ export interface AgentAuthClient {
     executor: ExecutorId,
     input: {
       accountId: string;
+      expectedActiveAccountId?: string | null;
+      expectedActiveOrganizationId?: string | null;
+      organizationId?: string | null;
       provider?: string | null;
       workspaceAccountId?: string | null;
       profileId?: string | null;
@@ -1006,7 +1014,7 @@ export interface ExecutorBindingsClient {
   review?(input: AccountChange, signal?: AbortSignal): Promise<AccountImpact>;
   list(executor?: ExecutorId, signal?: AbortSignal): Promise<ExecutorBinding[]>;
   upsert(input: ExecutorBindingUpsertInput): Promise<ExecutorBinding>;
-  remove(id: string): Promise<void>;
+  remove(id: string, expectedRevision?: number): Promise<void>;
 }
 
 export interface AccountPoolsClient {
@@ -1657,7 +1665,7 @@ export interface HostClient {
   ): Promise<{ blob: Blob; mime: string; provider: string; voice: string }>;
   streamQwenSpeech?(input: VoiceSynthesizeRequest, signal: AbortSignal): Promise<ReadableStream<Uint8Array>>;
   getUsageSummary?(query?: UsageRange | UsageSummaryQuery, signal?: AbortSignal): Promise<UsageSummaryReport>;
-  getUsageQuotas?(signal?: AbortSignal): Promise<UsageExecutorQuota[]>;
+  getUsageQuotas?(signal?: AbortSignal, refresh?: boolean): Promise<UsageExecutorQuota[]>;
   updateUsageBudget?(config: UsageBudgetConfig, signal?: AbortSignal): Promise<UsageBudgetConfig>;
   previewChats?(input: ChatImportRequest, signal?: AbortSignal): Promise<ChatImportReview>;
   previewBackup?(input: BackupRestoreRequest, signal?: AbortSignal): Promise<BackupReview>;
@@ -1774,6 +1782,12 @@ export interface HostClient {
   studioImportAsset(workspaceId: string, file: Blob, name: string, signal?: AbortSignal): Promise<StudioAsset>;
   studioDeleteAsset(workspaceId: string, assetId: string, signal?: AbortSignal): Promise<void>;
   studioWallpaper(workspaceId: string, projectId: string, file: Blob, signal?: AbortSignal): Promise<{ path: string }>;
+  studioCameraChunks?(
+    workspaceId: string,
+    input: StudioCameraCommand,
+    data?: Blob,
+    signal?: AbortSignal,
+  ): Promise<StudioCameraConfirmation>;
   studioCamera(
     workspaceId: string,
     id: string,
@@ -1819,7 +1833,7 @@ export interface HostClient {
   createFileStreamTicket?(
     workspaceId: string,
     path: string,
-    signalOrOptions?: AbortSignal | { signal?: AbortSignal; download?: boolean },
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; download?: boolean; studioTrack?: boolean },
   ): Promise<ResolvedMediaStream | null>;
   readFilePreviewRange?(
     workspaceId: string,
@@ -3122,6 +3136,47 @@ export function createHostClient(options: HostClientOptions): HostClient {
     ...(method ? { method } : {}),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+  async function accountWrite<Schema extends z.ZodType>(
+    schema: Schema,
+    path: string,
+    init: AccessInit,
+  ): Promise<z.infer<Schema>> {
+    const commandId = `account-${newCommandId()}`;
+    const url = `${path}${path.includes("?") ? "&" : "?"}commandId=${commandId}`;
+    const requestInit = { ...init, retry: false };
+    try {
+      return await json(schema, url, requestInit);
+    } catch (error) {
+      if (error instanceof HostRequestError && error.status >= 400 && error.status < 500) throw error;
+      const receipt = await json(Receipt, HostAccessRoutes.receipt(commandId), operator()).catch(() => null);
+      if (receipt?.commandId !== commandId || receipt.status !== "accepted")
+        throw new CommandOutcomeUnknownError(commandId, error);
+      try {
+        const result = receipt.result;
+        if (init.method === "DELETE") return schema.parse({ ok: true });
+        if (result?.bindingId) {
+          const bindings = await json(z.array(ExecutorBinding), AccountVaultRoutes.bindings, operator());
+          return schema.parse(
+            bindings.find((item) => item.id === result.bindingId && String(item.updatedAt) === result.revision),
+          );
+        }
+        if (result?.poolId) {
+          const pools = await json(z.array(AccountPool), AccountVaultRoutes.pools, operator());
+          return schema.parse(
+            pools.find((item) => item.id === result.poolId && item.configRevision === result.revision),
+          );
+        }
+        if (result?.executor) {
+          const snapshot = await json(z.object({ executors: z.array(ExecutorInfo) }), Routes.snapshot, operator());
+          const executor = snapshot.executors.find((item) => item.id === result.executor);
+          if (executor) return schema.parse({ ok: true, executor });
+        }
+        throw error;
+      } catch (failure) {
+        throw new CommandOutcomeUnknownError(commandId, failure);
+      }
+    }
+  }
   const voiceOperator = (signal?: AbortSignal, method?: "POST" | "PUT", body?: unknown) => ({
     ...operator(signal, method, body),
     headers: {
@@ -4995,7 +5050,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }
       return json(UsageSummaryReport, url, operator(signal));
     },
-    getUsageQuotas: (signal) => json(z.array(UsageExecutorQuota), UsageRoutes.quotas, operator(signal)),
+    getUsageQuotas: (signal, refresh) =>
+      json(
+        z.array(UsageExecutorQuota),
+        refresh ? `${UsageRoutes.quotas}?refresh=1` : UsageRoutes.quotas,
+        operator(signal),
+      ),
     updateUsageBudget: (config, signal) =>
       json(UsageBudgetResponse, UsageRoutes.budget, operator(signal, "PUT", config)),
     previewChats: (input, signal) =>
@@ -5156,16 +5216,16 @@ export function createHostClient(options: HostClientOptions): HostClient {
           ),
         cancel: (id) => json(AuthSessionView, AuthSessionRoutes.cancel(id), operator(undefined, "POST", {})),
         switchAccount: async (executor, input) => {
-          const payload: {
-            accountId: string;
-            provider?: string | null;
-            workspaceAccountId?: string | null;
-            profileId?: string | null;
-          } = { accountId: input.accountId };
+          const payload: typeof input = { accountId: input.accountId };
+          if (input.expectedActiveAccountId !== undefined)
+            payload.expectedActiveAccountId = input.expectedActiveAccountId;
+          if (input.expectedActiveOrganizationId !== undefined)
+            payload.expectedActiveOrganizationId = input.expectedActiveOrganizationId;
+          if (input.organizationId !== undefined) payload.organizationId = input.organizationId;
           if (input.provider !== undefined) payload.provider = input.provider;
           if (input.workspaceAccountId !== undefined) payload.workspaceAccountId = input.workspaceAccountId;
           if (input.profileId !== undefined) payload.profileId = input.profileId;
-          const res = await json(
+          const res = await accountWrite(
             AccountActionResponse,
             AccountVaultRoutes.executorAccountSwitch(executor),
             operator(undefined, "POST", payload),
@@ -5243,9 +5303,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
               : AccountVaultRoutes.bindings,
             operator(signal),
           ),
-        upsert: (input) => json(ExecutorBinding, AccountVaultRoutes.bindings, operator(undefined, "POST", input)),
-        async remove(id) {
-          await request(AccountVaultRoutes.binding(id), operator(undefined, "DELETE"));
+        upsert: (input) =>
+          accountWrite(ExecutorBinding, AccountVaultRoutes.bindings, operator(undefined, "POST", input)),
+        async remove(id, expectedRevision) {
+          const query = expectedRevision === undefined ? "" : `?expectedRevision=${expectedRevision}`;
+          await accountWrite(OkResponse, `${AccountVaultRoutes.binding(id)}${query}`, operator(undefined, "DELETE"));
         },
       },
       pools: {
@@ -5257,10 +5319,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
               : AccountVaultRoutes.pools,
             operator(signal),
           ),
-        create: (input) => json(AccountPool, AccountVaultRoutes.pools, operator(undefined, "POST", input)),
-        update: (id, input) => json(AccountPool, AccountVaultRoutes.pool(id), operator(undefined, "PUT", input)),
+        create: (input) => accountWrite(AccountPool, AccountVaultRoutes.pools, operator(undefined, "POST", input)),
+        update: (id, input) =>
+          accountWrite(AccountPool, AccountVaultRoutes.pool(id), operator(undefined, "PUT", input)),
         async remove(id) {
-          await request(AccountVaultRoutes.pool(id), operator(undefined, "DELETE"));
+          await accountWrite(OkResponse, AccountVaultRoutes.pool(id), operator(undefined, "DELETE"));
         },
         probe: (id, options, signal) =>
           json(
@@ -5767,13 +5830,97 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     listFiles: (ws, path, signal) => json(z.array(FileEntry), Routes.files(ws) + q(path), { signal: signal ?? null }),
     workspaceTree: (ws, signal) => jsonConditional(WorkspaceTree, Routes.workspaceTree(ws), { signal: signal ?? null }),
-    studio: (ws, input, signal) =>
-      json(StudioResult, `${studioRoute(ws)}?cursorEffects=1&fps120=1`, {
-        method: "POST",
-        body: JSON.stringify(input),
-        signal: signal ?? null,
-        timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
-      }),
+    async studio(ws, input, signal) {
+      const submit = (payload: StudioRequest) =>
+        json(StudioResult, `${studioRoute(ws)}?cursorEffects=1&fps120=1&timelineV2=1&shortcutHints=1`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+          signal: signal ?? null,
+          timeoutMs:
+            payload.action === "get" && payload.captureOperation
+              ? 5000
+              : "capture" in payload && payload.operationId
+                ? 15000
+                : BINARY_TRANSFER_TIMEOUT_MS,
+        });
+      if (input.action === "get" && input.captureOperation) {
+        const result = await submit(input);
+        if (
+          input.id === studioCaptureLookup(input.captureOperation)?.id &&
+          studioCaptureMatches(result, ws, input.captureOperation)
+        )
+          return result;
+        throw new HostRequestError(409, "studio_version_conflict", "Studio capture did not match");
+      }
+      if ("capture" in input) {
+        const lookup = studioCaptureLookup(input);
+        if (!lookup) return submit(input);
+        try {
+          const result = await submit(input);
+          if (studioCaptureMatches(result, ws, input)) return result;
+        } catch (error) {
+          if (error instanceof HostRequestError && [400, 401, 403, 404, 409, 413, 422, 429].includes(error.status))
+            throw error;
+          if (signal?.aborted) throw error;
+        }
+        // The capture can already be running. Never send another start or
+        // adopt a similar project from list, even if the first lookup fails.
+        const recovered = await submit(lookup).catch(() => undefined);
+        if (recovered && studioCaptureMatches(recovered, ws, input)) return recovered;
+        throw new HostRequestError(502, "outcome_unknown", "Unable to confirm Studio capture", undefined, {
+          id: lookup.id,
+          operationId: input.operationId,
+        });
+      }
+      const matches = (
+        result: StudioResult,
+        id: string,
+        { action, version, operationId }: NonNullable<Extract<StudioRequest, { action: "get" }>["operation"]>,
+      ) => {
+        const project = result.projects[0];
+        const edit = result.edit;
+        return (
+          result.projects.length === 1 &&
+          project?.id === id &&
+          project.workspaceId === ws &&
+          project.lastOperation?.id === operationId &&
+          (project.version === version + 1 ||
+            (action === "render" &&
+              project.version === version + 2 &&
+              project.outputs?.delivery?.version === project.version)) &&
+          ((!result.capabilities.editOperations && !edit) ||
+            (edit?.id === id &&
+              edit.operationId === operationId &&
+              edit.action === action &&
+              edit.baseVersion === version &&
+              edit.version === version + 1))
+        );
+      };
+      if (input.action === "get" && input.operation) {
+        const result = await submit(input);
+        if (result.capabilities.editOperations && matches(result, input.id, input.operation)) return result;
+        throw new HostRequestError(409, "studio_version_conflict", "Studio operation did not match");
+      }
+      if ((input.action !== "save" && input.action !== "render") || !input.operationId) return submit(input);
+      const { id, action, version, operationId } = input;
+      const operation = { action, version, operationId };
+      const timeline = StudioTimeline.parse(input.timeline);
+      const confirmed = (result: StudioResult) =>
+        matches(result, id, operation) && JSON.stringify(result.projects[0]?.timeline) === JSON.stringify(timeline);
+      try {
+        const result = await submit({ ...input, timeline });
+        if (confirmed(result)) return result;
+      } catch (error) {
+        if (error instanceof HostRequestError && [400, 401, 403, 404, 409, 413, 422, 429].includes(error.status))
+          throw error;
+        if (signal?.aborted) throw error;
+      }
+      // Studio has its own operation record. A lost acknowledgement permits
+      // one read with the original authority, never a second submission.
+      const recovered = await submit({ action: "get", id, operation }).catch(() => undefined);
+      if (recovered?.capabilities.editOperations && confirmed(recovered)) return recovered;
+      throw new HostRequestError(502, "outcome_unknown", "Unable to confirm Studio edit", undefined, { id, operation });
+    },
     studioAssets: (ws, signal) =>
       json(StudioAssetList, studioAssetsRoute(ws), { signal: signal ?? null }).then((v) => v.assets),
     studioImportAsset: (ws, file, name, signal) => {
@@ -5800,10 +5947,30 @@ export function createHostClient(options: HostClientOptions): HostClient {
         signal: signal ?? null,
         timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
       }),
+    async studioCameraChunks(ws, input, data, signal) {
+      const command = StudioCameraCommand.parse(input);
+      if (command.action === "append" ? command.part.bytes !== data?.size : data !== undefined)
+        throw new HostRequestError(400, "studio_camera_invalid", "Invalid camera payload");
+      const path = `${studioRoute(ws)}/camera/chunks`;
+      const result = await json(StudioCameraConfirmation, path, {
+        method: "POST",
+        ...(data
+          ? {
+              body: data,
+              headers: { "content-type": "application/octet-stream", "x-studio-camera": JSON.stringify(command) },
+            }
+          : { body: JSON.stringify(command) }),
+        signal: signal ?? null,
+        timeoutMs: command.action === "finalize" ? BINARY_TRANSFER_TIMEOUT_MS : LOCAL_BINARY_TRANSFER_TIMEOUT_MS,
+      });
+      if (result.id !== command.id || ("uploadId" in command && result.uploadId !== command.uploadId))
+        throw new HostRequestError(409, "studio_camera_invalid", "Unmatched camera confirmation");
+      return result;
+    },
     studioCamera: (ws, id, takeId, blob, offsetMs, signal) =>
       json(
         StudioResult,
-        `${studioRoute(ws)}/camera?${new URLSearchParams({ id, takeId, cursorEffects: "1", fps120: "1", offsetMs: String(Math.round(offsetMs)) })}`,
+        `${studioRoute(ws)}/camera?${new URLSearchParams({ id, takeId, cursorEffects: "1", fps120: "1", timelineV2: "1", shortcutHints: "1", offsetMs: String(Math.round(offsetMs)) })}`,
         {
           method: "POST",
           body: blob,
@@ -5998,11 +6165,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     async createFileStreamTicket(ws, path, signalOrOptions) {
       const opts = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : signalOrOptions;
-      return requestMediaTicket(
+      const ticket = await requestMediaTicket(
         Routes.filePreviewTicket(ws),
         opts?.download ? { path, download: true } : { path },
         opts?.signal,
       );
+      if (!ticket || !opts?.studioTrack || opts.download) return ticket;
+      const url = new URL(ticket.url);
+      url.searchParams.set("studioTrack", "1");
+      return { ...ticket, url: url.toString() };
     },
     async readFilePreviewRange(ws, path, range, signal) {
       const format = binaryFilePreview(path);

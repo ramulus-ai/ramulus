@@ -782,6 +782,13 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     ],
   },
   {
+    id: "general.collapseCompletedWork",
+    page: "general",
+    label: "set.general.collapseCompletedWork",
+    scope: "synced",
+    keywords: ["collapse", "work", "summary", "steps", "tools", "折叠", "收起", "步骤", "工具", "过程"],
+  },
+  {
     id: "general.closeTabsOnArchive",
     page: "general",
     label: "set.general.closeTabsOnArchive",

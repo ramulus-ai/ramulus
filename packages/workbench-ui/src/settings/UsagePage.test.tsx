@@ -17,7 +17,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function renderUsagePage(client: HostClient, onNavigate = vi.fn()) {
+function renderUsagePage(client: HostClient, onNavigate = vi.fn(), platform = webPlatform()) {
   const host = createHostStore(client, { reconnectDelayMs: 50, treeCacheKey: null });
   const ui = createUiStore(null);
   const toast = vi.fn();
@@ -34,7 +34,7 @@ function renderUsagePage(client: HostClient, onNavigate = vi.fn()) {
     ui,
     host,
     overlays,
-    platform: webPlatform(),
+    platform,
     dests: {} as Parameters<typeof createShellApi>[0]["dests"],
     t: (k) => k,
     actions: () => ({
@@ -208,7 +208,8 @@ describe("UsagePage", () => {
 
       // Switch to Needs sign-in tab to inspect expired gateway accounts cleanly
       fireEvent.click(screen.getByRole("tab", { name: /需重新登录/ }));
-      expect(await screen.findByText(/Antigravity sign-in has expired/)).toBeTruthy();
+      expect(await screen.findByText(/在 Magpie 里重新授权/)).toBeTruthy();
+      expect(screen.queryByText(/Antigravity sign-in has expired/)).toBeNull();
       fireEvent.click(screen.getByRole("tab", { name: /可用 \(/ }));
 
       fireEvent.click(screen.getByRole("button", { name: /管理账户/ }));
@@ -311,6 +312,121 @@ describe("UsagePage", () => {
       fireEvent.change(limitInput, { target: { value: "120" } });
       fireEvent.keyDown(limitInput, { key: "Escape" });
       expect(limitInput.value).toBe("");
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("routes invalid keys to the credential manager and keeps unverified keys out of active usage", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const report = await fixture.getUsageSummary!("30d");
+    const key = report.quotas.find((quota) => quota.source === "host_vault")!;
+    const getUsageSummary = async () => ({
+      ...report,
+      quotas: [
+        { ...key, status: "error" as const, statusDetail: "private-detail" },
+        { ...key, id: "vault:untested", status: "unknown" as const },
+      ],
+    });
+    const view = renderUsagePage({ ...fixture, getUsageSummary });
+    try {
+      expect(await screen.findByText("鉴权失败")).toBeTruthy();
+      expect(screen.getByText("未验证")).toBeTruthy();
+      expect(screen.queryByText(/需重新登录|private-detail/)).toBeNull();
+      expect(screen.queryByRole("tab", { name: /可用/ })).toBeNull();
+      const actions = screen.getAllByRole("button", { name: "模型网关与 API 凭据" });
+      expect(actions).toHaveLength(2);
+      fireEvent.click(actions[0]!);
+      expect(view.onNavigate).toHaveBeenCalledWith("providers", "accounts.vaultSection");
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it.each(["remote Host", "unverified installation"])("keeps Magpie repair manual for a %s", async (reason) => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await fixture.snapshot();
+    const remote = reason === "remote Host";
+    const magpieApp = vi.fn(async (_action: "check" | "open") => remote);
+    const view = renderUsagePage(
+      {
+        ...fixture,
+        snapshot: async () => ({
+          ...snapshot,
+          host: { ...snapshot.host, kind: remote ? "remote" : "local" },
+        }),
+      },
+      vi.fn(),
+      { kind: "desktop", magpieApp },
+    );
+    try {
+      view.api.host.start();
+      await waitFor(() => expect(view.api.host.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByRole("tab", { name: /需重新登录/ }));
+      expect(await screen.findByText(/在 Magpie 里重新授权/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "前往 Magpie" })).toBeNull();
+      expect(screen.getByRole("button", { name: "重新检查" })).toBeTruthy();
+      expect(magpieApp.mock.calls).toEqual(remote ? [] : [["check"]]);
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("keeps the manual repair and recheck actions if launching a verified gateway fails", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const magpieApp = vi.fn(async (action: "check" | "open") => action === "check");
+    const view = renderUsagePage(fixture, vi.fn(), { kind: "desktop", magpieApp });
+    try {
+      view.api.host.start();
+      fireEvent.click(await screen.findByRole("tab", { name: /需重新登录/ }));
+      const open = await screen.findByRole("button", { name: "前往 Magpie" });
+      open.focus();
+      fireEvent.click(open);
+      await waitFor(() => expect(screen.queryByRole("button", { name: "前往 Magpie" })).toBeNull());
+      expect(magpieApp.mock.calls).toEqual([["check"], ["open"]]);
+      expect(view.toast).toHaveBeenCalledWith(expect.stringMatching(/无法打开 Magpie/), { kind: "err" });
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "重新检查" }));
+      expect(screen.getByText(/在 Magpie 里重新授权/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "重新检查" })).toBeTruthy();
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("keeps the current window readable and rechecks a partially reset report on demand", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const base = await fixture.getUsageSummary!("30d");
+    const quota = base.quotas.find((item) => item.executor === "codex" && item.windows.length)!;
+    const now = Date.now();
+    const getUsageSummary = vi.fn(async (query) => ({
+      ...base,
+      generatedAt: now - 60000,
+      quotas: [
+        {
+          ...quota,
+          status: "active" as const,
+          stale: false,
+          windows: [
+            { ...quota.windows[0]!, usedPercent: query.refresh ? 5 : 100, resetsAt: query.refresh ? now + 60000 : now },
+            { ...quota.windows[0]!, id: "week", label: "7-day window", usedPercent: 28, resetsAt: now + 120000 },
+          ],
+        },
+      ],
+    }));
+    const view = renderUsagePage({ ...fixture, getUsageSummary });
+    try {
+      expect(await screen.findByText("快照已过时")).toBeTruthy();
+      expect(screen.getByText("已用 100%")).toBeTruthy();
+      expect(screen.getByText("剩余 72%")).toBeTruthy();
+      expect(screen.getAllByRole("meter")).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
+      expect(await screen.findByText("剩余 95%")).toBeTruthy();
+      expect(screen.queryByText("快照已过时")).toBeNull();
+      expect(getUsageSummary).toHaveBeenCalledTimes(2);
     } finally {
       view.dispose();
       fixture.dispose();

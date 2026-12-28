@@ -4930,6 +4930,18 @@ fieldset {
   display: flex;
   flex-direction: column;
 }
+.m-filter {
+  display: flow-root;
+}
+.m-filter > .input-wrap {
+  margin: 4px 4px 8px;
+  min-height: 44px;
+  color: var(--secondary);
+}
+.m-filter > .input-wrap input {
+  color: var(--text);
+  padding-right: 10px;
+}
 .m-body.is-sub {
   animation: m-sub-in var(--motion-feedback) var(--ease-expo);
 }

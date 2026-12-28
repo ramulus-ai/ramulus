@@ -1127,6 +1127,7 @@ export interface WorkbenchPlatform {
   pickFolders?: (opts?: { defaultPath?: string }) => Promise<string[]>;
   /** Opens a URL outside the Workbench (system browser). Absent → a new browser tab where possible. */
   openExternal?: (url: string) => void;
+  magpieApp?: (action: "check" | "open") => Promise<boolean>;
   /** Opens a local OS privacy permission pane (e.g. macOS Accessibility or Screen Recording). Absent → unavailable. */
   openSystemPrivacySettings?: (pane: SystemPrivacyPane) => Promise<boolean>;
   /** Unified Desktop OS privacy & notification permissions inspection/request bridge. Absent → unavailable. */

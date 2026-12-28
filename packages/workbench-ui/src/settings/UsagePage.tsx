@@ -207,17 +207,20 @@ export function UsagePage({
 }: {
   hostKey: string;
   setHostKey: (key: string) => void;
-  onNavigate?: (page: SettingPageId) => void;
+  onNavigate?: (page: SettingPageId, key?: string) => void;
 }) {
   const api = useShell();
   const t = useT();
   const locale = useLocale();
   const hostSources = useHostTree((s) => s.hostSources);
-  const activeHost = hostSources?.find((s) => s.key === hostKey) ?? hostSources?.[0];
-  const effectiveHostKey = activeHost?.key ?? "local";
+  const defaultHostKind = useHostTree((s) => s.host?.kind);
+  const activeHost = hostSources?.find((s) => s.key === hostKey) ?? (!hostKey ? hostSources?.[0] : undefined);
+  const effectiveHostKey = activeHost?.key ?? (hostKey || "local");
   const isLocalHost = activeHost ? activeHost.local : true;
   const targetClient = api.host.directory?.clientForHost?.(effectiveHostKey) ?? api.host.client;
-  const available = typeof targetClient.getUsageSummary === "function";
+  const available =
+    typeof targetClient.getUsageSummary === "function" &&
+    (effectiveHostKey === "local" || Boolean(activeHost && api.host.directory?.clientForHost?.(effectiveHostKey)));
 
   const [range, setRange] = useState<UsageRange>("30d");
   const [source, setSource] = useState<UsageSourceScope>("ramulus");
@@ -231,11 +234,11 @@ export function UsagePage({
   const scope = activeHost?.reference ?? effectiveHostKey;
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
   const prefix = `usageSummary:${scope}:`;
-  const key = `${prefix}${range}:${source}:${tzOffsetMinutes}:${localDayKeyFromMs(Date.now())}`;
+  const quotaResource = accountQuotaResource(activeHost);
+  const key = `${prefix}${quotaResource.key}:${range}:${source}:${tzOffsetMinutes}:${localDayKeyFromMs(Date.now())}`;
   const summaryPolicy = { staleTimeMs: 30_000, gcTimeMs: 30 * 60_000, tags: [scope] };
   const clearOtherReports = () =>
     api.host.resources.invalidateWhere((other) => other !== key && other.startsWith(prefix), { hard: true });
-  const quotaResource = accountQuotaResource(activeHost);
   const separateQuotas = source === "ramulus" && !!targetClient.getUsageQuotas;
   const manualKey = useRef<string | null>(null);
   const summary = useHostResource(
@@ -497,6 +500,7 @@ export function UsagePage({
       q.windows.length > 0 ||
       Boolean(q.balanceDisplay) ||
       q.resetCreditsAvailable != null ||
+      (q.source === "host_vault" && q.status === "unknown") ||
       q.status === "error" ||
       q.status === "expired" ||
       q.status === "rate_limited",
@@ -1025,7 +1029,17 @@ export function UsagePage({
                 ) : undefined
               }
             >
-              <AccountQuotaList quotas={liveQuotas} now={nowTs} />
+              <AccountQuotaList
+                quotas={liveQuotas}
+                now={nowTs}
+                actions={{
+                  onManageCredentials: onNavigate ? () => onNavigate("providers", "accounts.vaultSection") : undefined,
+                  local:
+                    available && (activeHost?.local ?? (effectiveHostKey === "local" && defaultHostKind === "local")),
+                  recheck: refreshUsage,
+                  refreshing,
+                }}
+              />
             </SetSection>
           ) : null}
 

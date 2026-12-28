@@ -1,5 +1,5 @@
 // User-language labels for Agent state, attention and executors.
-import type { Agent, AgentState, AttentionKind, ToolKind } from "@ramulus/core";
+import type { Agent, AgentState, AttentionKind, ItemOf, ToolKind } from "@ramulus/core";
 import { joinLocalizedClauses, type MessageKey } from "@ramulus/i18n/runtime";
 import { useMemo } from "react";
 import { useHostTree } from "../host.tsx";
@@ -10,6 +10,10 @@ export const stateKey = (s: AgentState) => `state.${s}` as MessageKey;
 export const attentionKey = (a: AttentionKind) => `attn.${a}` as MessageKey;
 export const verbKey = (k: ToolKind) => `tool.verb.${k}` as MessageKey;
 export const countKey = (k: ToolKind) => `tool.n.${k}` as MessageKey;
+
+export function noteLabel(t: ReturnType<typeof useT>, item: ItemOf<"note">): string {
+  return item.goalEvent ? t(`goal.event.${item.goalEvent}`) : item.text;
+}
 
 /** Formats concise single-line execution summary text (e.g. `Read 1 file · Edited 1 file · Ran 1 command`). */
 export function formatWorkCounts(t: ReturnType<typeof useT>, stats: Pick<WorkStats, "counts">): string {

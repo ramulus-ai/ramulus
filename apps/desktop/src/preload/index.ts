@@ -193,6 +193,7 @@ export interface RamulusDesktopBridge {
   pickFolder(): Promise<string | null>;
   pickFolders(opts?: { defaultPath?: string }): Promise<string[]>;
   openExternal(url: string): Promise<void>;
+  magpieApp(action: "check" | "open"): Promise<boolean>;
   openSystemPrivacySettings(pane: SystemPrivacyPane): Promise<boolean>;
   systemPermissions: WorkbenchSystemPermissionsAdapter;
   refreshComputerRuntime(): Promise<boolean>;
@@ -359,6 +360,7 @@ const bridge: RamulusDesktopBridge = {
   pickFolder: () => ipcRenderer.invoke("ramulus:pick-folder"),
   pickFolders: (opts) => ipcRenderer.invoke("ramulus:pick-folders", opts),
   openExternal: (url) => ipcRenderer.invoke("ramulus:open-external", url),
+  magpieApp: (action) => ipcRenderer.invoke("ramulus:magpie-app", action),
   openSystemPrivacySettings: (pane) => ipcRenderer.invoke("ramulus:open-system-privacy", pane),
   systemPermissions: {
     inspect: (): Promise<SystemPermissionsSnapshot> => ipcRenderer.invoke("ramulus:system-permissions-inspect"),

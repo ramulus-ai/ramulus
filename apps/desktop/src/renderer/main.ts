@@ -10,16 +10,26 @@ declare global {
 }
 
 const root = document.getElementById("root");
+const shell = root?.querySelector<HTMLElement>(".boot-shell");
 const status = document.getElementById("startup-status");
 const retry = document.getElementById("startup-retry");
-if (!root || !status || !(retry instanceof HTMLButtonElement)) {
+if (!root || !shell || !status || !(retry instanceof HTMLButtonElement)) {
   throw new Error("Desktop renderer entry is incomplete");
 }
+
+// React schedules its first render. Keep the launch surface styled until that
+// commit replaces it, including while a slow start or a retry is visible.
+const bootObserver = new MutationObserver(() => {
+  if (root.contains(shell)) return;
+  bootObserver.disconnect();
+  document.documentElement.removeAttribute("data-booting");
+});
+bootObserver.observe(root, { childList: true });
 
 void runDesktopBoot({
   elements: {
     root,
-    shell: root.querySelector<HTMLElement>(".boot-shell"),
+    shell,
     status,
     detail: document.getElementById("startup-detail"),
     retry,

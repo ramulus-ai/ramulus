@@ -742,8 +742,11 @@ async function probeClaudeLogin(
           : isOAuth
             ? "subscription_oauth"
             : "api_key";
+      const accountId = str(status.accountId) || str(status.accountUuid);
       const account: AccountSummary = {
-        id: email || str(status.orgId) || "claude-active",
+        id: accountId || "claude-active",
+        stableIdentity: Boolean(accountId),
+        ...(str(status.orgId) ? { organizationId: str(status.orgId) } : {}),
         provider: apiProvider || "anthropic",
         source: env.CLAUDE_CONFIG_DIR
           ? "isolated_profile"

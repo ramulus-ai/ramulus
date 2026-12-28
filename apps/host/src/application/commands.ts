@@ -1170,9 +1170,21 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
         scheduler?.rememberFollowUp(followUpId, authorityId);
         return { followUpId };
       }
+      const consentId = a.accountTransfer?.commandId;
+      if (
+        a.accountTransfer &&
+        (!consentId ||
+          ctx.authority?.agentPrincipal ||
+          ctx.authority?.companionPrincipal ||
+          repo.receiptBinding(consentId)?.authorityId !== (ctx.authority?.id ?? "local-operator") ||
+          repo.receipt(consentId)?.status !== "accepted")
+      ) {
+        throw new CommandError("invalid_state", "Confirm the account handoff before sending this message.");
+      }
+      const sendMeta = consentId ? { ...turnMeta, accountTransferCommandId: consentId } : turnMeta;
       return (
-        scheduler?.admitInteractive(cmd, authorityId, ctx.authority?.agentPrincipal ?? null, turnMeta) ??
-        dispatchWork(ctx, cmd, now(), ctx.authority?.agentPrincipal ?? null, turnMeta)
+        scheduler?.admitInteractive(cmd, authorityId, ctx.authority?.agentPrincipal ?? null, sendMeta) ??
+        dispatchWork(ctx, cmd, now(), ctx.authority?.agentPrincipal ?? null, sendMeta)
       );
     }
     case "agent.followUp.edit":
@@ -1389,7 +1401,12 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
       const switchingExecutor = cmd.executor !== undefined && cmd.executor !== a.executor;
       const switchingAuth =
         cmd.authBindingOverride !== undefined &&
-        JSON.stringify(cmd.authBindingOverride ?? null) !== JSON.stringify(a.authBindingOverride ?? null);
+        (Boolean(a.accountTransfer) ||
+          cmd.transferConsent !== undefined ||
+          JSON.stringify(cmd.authBindingOverride ?? null) !== JSON.stringify(a.authBindingOverride ?? null));
+      if (switchingAuth && (runtime.isBusyForConfig(a.id) || repo.latestTurn(a.id)?.status === "unknown")) {
+        throw new CommandError("invalid_state", "Wait for the active turn to settle before changing accounts.");
+      }
       if (switchingExecutor) {
         if (
           a.nativeRef ||
@@ -1451,6 +1468,46 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           const latest = need(repo.agent(a.id), "Agent");
           checkVersion(latest);
           const next: Agent = { ...latest, ...nextPatch };
+          if (switchingAuth) {
+            next.accountTransfer = null;
+            const history = latest.accountHistory;
+            const consent = cmd.transferConsent;
+            if (history || latest.nativeRef || latest.pendingNativeFork) {
+              const launch = ctx.authResolver?.resolveForAgent(next, null);
+              const route = launch?.accountRoute;
+              if (!history || !route || history.executor !== next.executor) {
+                throw new CommandError(
+                  "invalid_state",
+                  "Account history cannot be verified. Start an empty conversation.",
+                );
+              }
+              if (history.subject !== route.subject) {
+                if (
+                  !consent ||
+                  consent.from !== history.subject ||
+                  consent.toReference !== route.reference ||
+                  consent.toRevision !== route.revision ||
+                  !history.organization ||
+                  history.organization !== launch?.organization ||
+                  latest.pendingNativeFork ||
+                  runtime.isBusyForConfig(latest.id)
+                ) {
+                  throw new CommandError(
+                    "invalid_state",
+                    "Review the destination and confirm transfer within the same organization or start an empty conversation.",
+                  );
+                }
+                next.accountTransfer = {
+                  commandId: cmd.commandId,
+                  from: history.subject,
+                  to: route.subject,
+                  poolRevision: route.poolId ? (repo.accountPool(route.poolId)?.configRevision ?? null) : null,
+                };
+                next.nativeRef = null;
+                next.lastContextUsage = null;
+              }
+            }
+          }
           if (switchingAuth || switchingExecutor) expireMessageQuestions(repo, a.id);
           repo.saveAgent(next);
           const prevAdoption = repo.libraryAdoption(next.id);
@@ -1632,8 +1689,10 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
         },
         {
           agentId: cmd.agentId,
+          commandId: cmd.commandId,
           poolId: selectedPool,
           memberId: cmd.memberId,
+          transferConsent: cmd.transferConsent,
           contextPreset: cmd.contextPreset,
           skipContext: cmd.skipContext,
         },

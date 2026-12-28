@@ -103,6 +103,9 @@ export type UsageQuotaStatus = z.infer<typeof UsageQuotaStatus>;
 export const UsageExecutorQuota = z.object({
   /** Stable unique identifier per concrete account / profile / gateway / vault entry. */
   id: z.string().min(1),
+  nativeAccountId: z.string().min(1).optional(),
+  workspaceAccountId: z.string().min(1).optional(),
+  organizationId: z.string().min(1).optional(),
   executor: z.string().min(1),
   executorLabel: z.string().min(1),
   accountLabel: z.string().nullable().default(null),
@@ -114,6 +117,13 @@ export const UsageExecutorQuota = z.object({
   profileId: z.string().nullable().default(null),
   profileName: z.string().nullable().default(null),
   gatewayLabel: z.string().nullable().default(null),
+  gateway: z
+    .object({
+      key: z.string().min(1),
+      origin: z.string().min(1),
+      management: z.literal("local_magpie").optional(),
+    })
+    .optional(),
   isActive: z.boolean().default(true),
   status: UsageQuotaStatus.default("active"),
   statusDetail: z.string().nullable().default(null),

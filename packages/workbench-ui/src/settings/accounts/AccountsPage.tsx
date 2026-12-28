@@ -5,6 +5,7 @@ import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import "../agents/agent-store.css";
 import { type HostClient, HostRequestError } from "@ramulus/client";
 import {
+  type AgentAuthOverride,
   type AgentProfile,
   type CredentialUsageRef,
   type DiscoveredAccountCandidate,
@@ -49,14 +50,23 @@ import {
   WizardToggleRow,
 } from "../../ui/Wizard.tsx";
 import { currentWs, writeClipboardText } from "../../workbench/actions.tsx";
+import { accountDraftScope, nativeTarget, switchSharedLogin } from "../../workbench/model/account-choice.ts";
 import { openAuthWizard } from "../agents/AuthWizard.tsx";
 import { canManageAgentAuth } from "../agents/use-agent-software.ts";
 import { useWebStepUpStatus } from "../agents/use-step-up.ts";
 import { HostPicker, PageHead, SetSection } from "../controls.tsx";
 import { StepUpInlinePanel } from "../host/StepUpInlinePanel.tsx";
+import { AccountCenter } from "./AccountCenter.tsx";
 import { AccountPoolsSection } from "./AccountPoolsSection.tsx";
 import { AccountQuotaList } from "./AccountQuotaList.tsx";
-import { accountQuotaResource, quotaProfile } from "./account-quotas.ts";
+import { accountSearchProps } from "./account-center.ts";
+import {
+  accountQuotaResource,
+  accountStatus,
+  quotaNativeAccount,
+  quotaProfile,
+  quotaSummary,
+} from "./account-quotas.ts";
 import { openDiscoverAccountsWizard, openImportCredentialWizard } from "./ProfileImportWizards.tsx";
 
 const MAX_INLINE_MODELS = 18;
@@ -329,26 +339,27 @@ export function AccountsPage({
   const defaultHostKind = useHostTree((s) => s.host?.kind);
   const defaultConnected = useHostTree((s) => s.connection === "live");
 
-  const activeSource = sources?.find((s) => s.key === hostKey) ?? sources?.[0];
-  const effectiveKey = activeSource?.key ?? "local";
+  const activeSource = sources?.find((s) => s.key === hostKey) ?? (!hostKey ? sources?.[0] : undefined);
+  const effectiveKey = activeSource?.key ?? (hostKey || "local");
+  const unavailableHost = Boolean(
+    api.host.directory &&
+      effectiveKey !== "local" &&
+      (!activeSource || !api.host.directory.clientForHost?.(effectiveKey)),
+  );
   const hostState = useHostTree((s) => api.host.directory?.hostState?.(effectiveKey) ?? s);
   const executors = hostState.executors;
   const credentials = hostState.vaultCredentials ?? [];
   const profiles = hostState.agentProfiles ?? [];
   const bindings = hostState.executorBindings ?? [];
   const accountPools = hostState.accountPools ?? [];
-  const connected = activeSource ? activeSource.connection === "live" : defaultConnected;
-  const local = !activeSource || activeSource.local;
+  const connected = !unavailableHost && (activeSource ? activeSource.connection === "live" : defaultConnected);
   const hostKind = activeSource ? (activeSource.local ? "local" : "remote") : defaultHostKind;
+  const local = activeSource?.local ?? (effectiveKey === "local" && hostKind === "local");
   const targetClient = api.host.directory?.clientForHost?.(effectiveKey) ?? api.host.client;
   const webStepUp = useWebStepUpStatus(targetClient, api.platform.kind, connected && local);
-  const canAuth = canManageAgentAuth(
-    api.platform.kind,
-    hostKind,
-    targetClient.baseUrl,
-    activeSource,
-    webStepUp.elevated,
-  );
+  const canAuth =
+    !unavailableHost &&
+    canManageAgentAuth(api.platform.kind, hostKind, targetClient.baseUrl, activeSource, webStepUp.elevated);
   const showWebStepUpBanner =
     api.platform.kind === "web" &&
     local &&
@@ -364,13 +375,16 @@ export function AccountsPage({
   const quotaResource = accountQuotaResource(activeSource);
   const canReadQuotas = !activeSource?.capabilities || activeSource.capabilities.includes("read");
   const getQuotas = targetClient.getUsageQuotas;
+  const forceQuotaRefresh = useRef<string | null>(null);
   const quotas = useHostResource(
     api.host,
     getQuotas && canReadQuotas ? quotaResource.key : null,
     async (signal) => {
       if (!getQuotas) return null;
       try {
-        return await getQuotas(signal);
+        const force = forceQuotaRefresh.current === quotaResource.key;
+        forceQuotaRefresh.current = null;
+        return await getQuotas(signal, force);
       } catch (err) {
         if (err instanceof HostRequestError && (err.status === 401 || err.status === 403)) return null;
         throw err;
@@ -380,8 +394,38 @@ export function AccountsPage({
   );
 
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const recheckQuotas = () => {
+    if (!connected || quotas.loading || quotas.refreshing) return;
+    forceQuotaRefresh.current = quotaResource.key;
+    void quotas.refresh();
+  };
+  const advanced = useRef<HTMLDivElement>(null);
   const [profileSearch, setProfileSearch] = useState("");
+  const [revealProfile, setRevealProfile] = useState<{ scope: string; id: string } | null>(null);
   const [probingProfileId, setProbingProfileId] = useState<string | null>(null);
+  const probeProfile = async (profile: AgentProfile, checkQuota = false) => {
+    if (!connected || !targetClient.profiles || probingProfileId) return;
+    setProbingProfileId(profile.id);
+    try {
+      const result = await targetClient.profiles.probe(profile.id);
+      const name = profile.name;
+      if (result.state === "authenticated" && checkQuota) {
+        const summary = quotaSummary(t, locale, result.account?.rateLimits);
+        if (summary.remaining === null) api.overlays.toast(summary.text, { kind: "info" });
+      } else if (result.state === "authenticated") {
+        const account = result.account?.email ?? result.account?.displayName ?? name;
+        api.overlays.toast(t("accounts.profileProbeAuthed", { name, account }), { kind: "ok" });
+      } else {
+        const key =
+          result.state === "unauthenticated" ? "accounts.profileProbeUnauthed" : "accounts.profileProbeUnknown";
+        api.overlays.toast(t(key, { name }), { kind: "info" });
+      }
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
+    } finally {
+      setProbingProfileId(null);
+    }
+  };
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
   const [justAdopted, setJustAdopted] = useState<JustAdoptedNotice | null>(null);
   const [highlightedCredId, setHighlightedCredId] = useState<string | null>(null);
@@ -737,9 +781,21 @@ export function AccountsPage({
     return api.host.getState().workspaces.find((w) => !w.archived && !w.unavailable && matches(w.id))?.id;
   };
   const canOpenChat = !!chatWorkspace();
-  const startChat = (executor: ExecutorInfo, profile?: AgentProfile) => {
+  const startChat = (executor: ExecutorInfo, target: AgentAuthOverride) => {
     const ws = chatWorkspace();
-    if (!ws) return;
+    if (!ws || !executor.accountRoutingVersion || unavailableHost) {
+      api.overlays.toast(
+        t(
+          !ws
+            ? "draft.noWorkspaceBody"
+            : !executor.accountRoutingVersion
+              ? "accountChoice.upgrade"
+              : "host.disconnected",
+        ),
+        { kind: "err" },
+      );
+      return;
+    }
     const key = draftKey(ws);
     const exec =
       findExecutorByRawKey(api.host.executorsForWorkspace?.(ws) ?? api.host.getState().executors, executor.id) ??
@@ -752,6 +808,12 @@ export function AccountsPage({
         ...s.comp,
         [key]: {
           ...composerOf(s, key),
+          accountChoice: {
+            executor: rawExecId(exec.id),
+            hostKey: effectiveKey,
+            scope: accountDraftScope(api.host, ws),
+            target,
+          },
           executor: exec.id,
           executorTouched: true,
           workspaceId: ws,
@@ -760,9 +822,18 @@ export function AccountsPage({
           fast: preferred.fast,
         },
       },
-      draftAccountRequest: { key, executor: rawExecId(exec.id), profileId: profile?.id ?? null, hostKey: effectiveKey },
     }));
     api.openTab(key, { dest: "workbench" });
+  };
+  const startProfileChat = (executor: ExecutorInfo, profile: AgentProfile) => {
+    const latest = (api.host.directory?.hostState?.(effectiveKey) ?? api.host.getState()).agentProfiles?.find(
+      (item) => item.id === profile.id && item.executor === profile.executor,
+    );
+    startChat(executor, {
+      kind: "isolated_profile",
+      profileId: profile.id,
+      expectedRevision: (latest ?? profile).configRevision ?? null,
+    });
   };
   const signInProfile = (executor: ExecutorInfo, profile: AgentProfile) => {
     openAuthWizard(api, {
@@ -773,7 +844,8 @@ export function AccountsPage({
       profileName: profile.name,
       profileMode: profile.mode,
       onSuccess: () => void quotas.refresh(),
-      ...(canOpenChat ? { onDonePrimary: () => startChat(executor, profile) } : {}),
+      onSuccessClose: () => setRevealProfile({ scope: quotaResource.key, id: profile.id }),
+      ...(canOpenChat ? { onDonePrimary: () => startProfileChat(executor, profile) } : {}),
     });
   };
   const openAddProfileWizard = (initialExecutor?: string) => {
@@ -788,6 +860,7 @@ export function AccountsPage({
     api.overlays.dialog(
       (close) => (
         <AddProfileWizardBody
+          hostName={activeSource?.alias || activeSource?.name || hostState.host?.name || effectiveKey}
           executors={availableExecs}
           existing={profiles}
           initialExecutor={initialExecutor}
@@ -828,6 +901,7 @@ export function AccountsPage({
 
   const removeCred = async (cred: HostCredential) => {
     if (!targetClient.vault) return;
+    if (showReferences("host_credential", cred.id)) return;
     const blockingRefs = cred.usedBy.filter((u) => u.kind !== "builtin_engine");
     const ok = await api.overlays.confirm({
       title: `${t("common.delete")} ${cred.label}`,
@@ -882,6 +956,31 @@ export function AccountsPage({
     }
   };
 
+  const showReferences = (kind: "host_credential" | "isolated_profile", id: string) => {
+    const matches = (target?: ExecutorBinding["target"] | null) =>
+      target?.kind === kind && (target.kind === "host_credential" ? target.credentialId : target.profileId) === id;
+    const references = [
+      ...accountPools.filter((pool) => pool.members.some(({ target }) => matches(target))).map((pool) => pool.name),
+      ...bindings.filter(({ target }) => matches(target)).map((binding) => binding.executor),
+      ...hostState.agents.filter((agent) => matches(agent.authBindingOverride)).map((agent) => agent.title),
+    ];
+    if (!references.length) return false;
+    api.overlays.toast(`${t("accountChoice.referenced")} ${formatList(references.slice(0, 5), locale)}`, {
+      kind: "err",
+    });
+    return true;
+  };
+  const scopeRevision = (
+    executor: string,
+    scope: { kind: "project"; projectId: string } | { kind: "workspace"; workspaceId: string },
+  ) =>
+    bindings.find(
+      (binding) =>
+        binding.executor === executor &&
+        (scope.kind === "project"
+          ? binding.scope.kind === "project" && binding.scope.projectId === scope.projectId
+          : binding.scope.kind === "workspace" && binding.scope.workspaceId === scope.workspaceId),
+    )?.updatedAt ?? null;
   const toggleCredentialAgentBinding = async (cred: HostCredential, exec: ExecutorInfo, isBound: boolean) => {
     if (!targetClient.bindings) return;
     const execRaw = rawExecId(exec.id);
@@ -896,19 +995,21 @@ export function AccountsPage({
           if (hasExtraOverrides) {
             await targetClient.bindings.upsert({
               executor: execRaw,
+              expectedRevision: existing.updatedAt,
               scope: { kind: "executor_default" },
               target: { kind: "native_default" },
               envOverrides: existing.envOverrides,
               customBinary: existing.customBinary,
             });
           } else {
-            await targetClient.bindings.remove(existing.id);
+            await targetClient.bindings.remove(existing.id, existing.updatedAt);
           }
         }
         api.overlays.toast(t("accounts.vaultAssignSavedOff", { agent: exec.name }), { kind: "ok" });
       } else {
         await targetClient.bindings.upsert({
           executor: execRaw,
+          expectedRevision: existing?.updatedAt ?? null,
           scope: { kind: "executor_default" },
           target: { kind: "host_credential", credentialId: cred.id },
           ...(existing?.envOverrides ? { envOverrides: existing.envOverrides } : {}),
@@ -927,24 +1028,34 @@ export function AccountsPage({
     if (!targetClient.bindings) return;
     try {
       const existing = bindings.find((b) => b.executor === profile.executor && b.scope.kind === "executor_default");
+      if (
+        !(await api.overlays.confirm({
+          title: profile.name,
+          body: t("accountChoice.impact", { scope: t("accounts.scopeDefault"), executor: profile.executor }),
+          ok: t(isDefault ? "accountChoice.inherit" : "accounts.profileBindDefault"),
+        }))
+      )
+        return;
       const hasExtraOverrides = Boolean(existing?.customBinary || Object.keys(existing?.envOverrides ?? {}).length > 0);
       if (isDefault) {
         if (existing) {
           if (hasExtraOverrides) {
             await targetClient.bindings.upsert({
               executor: profile.executor,
+              expectedRevision: existing.updatedAt,
               scope: { kind: "executor_default" },
               target: { kind: "native_default" },
               envOverrides: existing.envOverrides,
               customBinary: existing.customBinary,
             });
           } else {
-            await targetClient.bindings.remove(existing.id);
+            await targetClient.bindings.remove(existing.id, existing.updatedAt);
           }
         }
       } else {
         await targetClient.bindings.upsert({
           executor: profile.executor,
+          expectedRevision: existing?.updatedAt ?? null,
           scope: { kind: "executor_default" },
           target: { kind: "isolated_profile", profileId: profile.id },
           ...(existing?.envOverrides ? { envOverrides: existing.envOverrides } : {}),
@@ -959,6 +1070,7 @@ export function AccountsPage({
 
   const removeProfile = async (profile: AgentProfile) => {
     if (!targetClient.profiles) return;
+    if (showReferences("isolated_profile", profile.id)) return;
     const ok = await api.overlays.confirm({
       title: `${t("common.delete")} ${profile.name}`,
       body: profile.mode === "external" ? t("accounts.profileExternalDeleteSafe") : profile.directory,
@@ -984,10 +1096,19 @@ export function AccountsPage({
     if (!targetClient.bindings || bindingBusyKey) return;
     const execRaw = rawExecId(exec.id);
     const busyKey = `${cred.id}:scope:${scope.kind}:${scope.kind === "project" ? scope.projectId : scope.workspaceId}`;
+    if (
+      !(await api.overlays.confirm({
+        title: cred.label,
+        body: t("accountChoice.impact", { scope: scope.label, executor: exec.name }),
+        ok: t("common.save"),
+      }))
+    )
+      return;
     setBindingBusyKey(busyKey);
     try {
       await targetClient.bindings.upsert({
         executor: execRaw,
+        expectedRevision: scopeRevision(execRaw, scope),
         scope:
           scope.kind === "project"
             ? { kind: "project", projectId: scope.projectId }
@@ -1010,10 +1131,19 @@ export function AccountsPage({
   ) => {
     if (!targetClient.bindings || bindingBusyKey) return;
     const busyKey = `${profile.id}:scope:${scope.kind}:${scope.kind === "project" ? scope.projectId : scope.workspaceId}`;
+    if (
+      !(await api.overlays.confirm({
+        title: profile.name,
+        body: t("accountChoice.impact", { scope: scope.label, executor: profile.executor }),
+        ok: t("common.save"),
+      }))
+    )
+      return;
     setBindingBusyKey(busyKey);
     try {
       await targetClient.bindings.upsert({
         executor: profile.executor,
+        expectedRevision: scopeRevision(profile.executor, scope),
         scope:
           scope.kind === "project"
             ? { kind: "project", projectId: scope.projectId }
@@ -1032,7 +1162,20 @@ export function AccountsPage({
     if (!targetClient.bindings || bindingBusyKey) return;
     setBindingBusyKey(`rm:${bindingId}`);
     try {
-      await targetClient.bindings.remove(bindingId);
+      const before = bindings.find((item) => item.id === bindingId);
+      if (
+        !before ||
+        !(await api.overlays.confirm({
+          title: t("accountChoice.inherit"),
+          body: t("accountChoice.impact", {
+            scope: t(before.scope.kind === "project" ? "accounts.scopeProject" : "accounts.scopeWorkspace"),
+            executor: before.executor,
+          }),
+          ok: t("accountChoice.inherit"),
+        }))
+      )
+        return;
+      await targetClient.bindings.remove(bindingId, before.updatedAt);
       api.overlays.toast(t("common.delete"), { kind: "ok" });
     } catch (err) {
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
@@ -1377,7 +1520,8 @@ export function AccountsPage({
                               <small
                                 className={exec.readiness.status === "needs-login" && !isBoundToThis ? "is-att" : ""}
                               >
-                                {subText}
+                                {subText} ·{" "}
+                                {t("accountChoice.impact", { scope: t("accounts.scopeDefault"), executor: exec.name })}
                               </small>
                             </div>
                             <button
@@ -1386,7 +1530,7 @@ export function AccountsPage({
                               className="switch"
                               aria-checked={isBoundToThis}
                               aria-label={`${cred.label} · ${exec.name}`}
-                              disabled={busy || bindingBusyKey !== null}
+                              disabled={!exec.accountRoutingVersion || busy || bindingBusyKey !== null}
                               onClick={() => void toggleCredentialAgentBinding(cred, exec, isBoundToThis)}
                             />
                           </div>
@@ -1608,31 +1752,29 @@ export function AccountsPage({
                             return diff !== 0 ? diff : Number(b.isActive) - Number(a.isActive);
                           })
                           .map((a) => {
+                            const status = accountStatus(a);
                             const statusLabel =
-                              a.status === "rate_limited"
+                              status === "rate_limited"
                                 ? t("accounts.statusRateLimited")
-                                : a.status === "expired"
+                                : status === "expired"
                                   ? t("accounts.statusExpired")
                                   : null;
                             return {
                               label: a.email ?? a.displayName ?? a.id,
-                              sub: [statusLabel, a.plan, a.orgOrWorkspace].filter(Boolean).join(" · ") || a.provider,
+                              sub: [t("accountChoice.shared"), statusLabel, a.plan, a.orgOrWorkspace]
+                                .filter(Boolean)
+                                .join(" · "),
                               checked: a.isActive,
+                              disabled:
+                                a.isActive ||
+                                a.source !== "native_store" ||
+                                status === "expired" ||
+                                status === "invalid",
                               run: async () => {
                                 setAuthActionBusy(rawId);
                                 try {
-                                  await targetClient.agentAuth?.switchAccount(rawId, {
-                                    accountId: a.id,
-                                    provider: a.provider,
-                                  });
-                                  api.overlays.toast(
-                                    t("accounts.switchOk", { account: a.email ?? a.displayName ?? a.id }),
-                                    { kind: "ok" },
-                                  );
-                                } catch (err) {
-                                  api.overlays.toast(t("accounts.switchFailed", { error: formatUserError(err, t) }), {
-                                    kind: "err",
-                                  });
+                                  if (await switchSharedLogin(api, effectiveKey, e, rawId, a, chatWorkspace()))
+                                    void quotas.refresh();
                                 } finally {
                                   setAuthActionBusy(null);
                                 }
@@ -1729,16 +1871,8 @@ export function AccountsPage({
     (retryingOverview && quotas.loading) ||
     (credentials.length === 0 && !quotas.loading);
 
-  return (
-    <div ref={pageRootRef}>
-      <PageHead
-        title={t("accounts.title")}
-        lead={t("accounts.subtitle")}
-        actions={<HostPicker sources={sources} value={effectiveKey} onChange={setHostKey} />}
-      />
-
-      {showWebStepUpBanner ? <StepUpInlinePanel client={targetClient} onUnlocked={() => loadVaultStatus()} /> : null}
-
+  const advancedSections = (
+    <>
       {/* 1. Native CLI sign-ins */}
       {nativeSectionNode}
 
@@ -1893,11 +2027,9 @@ export function AccountsPage({
             <div className="acct-profile-search">
               <input
                 className="input"
-                type="search"
+                {...accountSearchProps(profileSearch, setProfileSearch)}
                 aria-label={t("accounts.profileSearch")}
                 placeholder={t("accounts.profileSearch")}
-                value={profileSearch}
-                onChange={(e) => setProfileSearch(e.target.value)}
               />
               <span className="num">
                 {visibleProfiles.length} / {profiles.length}
@@ -1925,13 +2057,14 @@ export function AccountsPage({
             const exec = executors.find((e) => rawExecId(e.id) === prof.executor);
             const execInstalled = Boolean(exec && exec.readiness.status !== "not-installed");
             const profAcct = prof.lastAccountSummary;
-            const profSignedIn = Boolean(profAcct && profAcct.status !== "expired" && profAcct.status !== "invalid");
+            const status = accountStatus(profAcct, prof);
+            const profSignedIn = Boolean(profAcct && status !== "expired" && status !== "invalid");
             const profStatusBadge =
-              profAcct?.status === "expired"
+              status === "expired"
                 ? { cls: "err", label: t("accounts.statusExpired") }
-                : profAcct?.status === "invalid"
+                : status === "invalid"
                   ? { cls: "err", label: t("accounts.poolStatusInvalid") }
-                  : profAcct?.status === "rate_limited"
+                  : status === "rate_limited"
                     ? { cls: "att", label: t("accounts.statusRateLimited") }
                     : profSignedIn
                       ? { cls: "ok", label: t("set.agents.ready") }
@@ -2012,34 +2145,8 @@ export function AccountsPage({
                 items.push({
                   label: t("accounts.profileProbe"),
                   icon: "reload",
-                  disabled: probingProfileId === prof.id,
-                  run: async () => {
-                    setProbingProfileId(prof.id);
-                    try {
-                      const res = await targetClient.profiles?.probe(prof.id);
-                      if (res?.state === "authenticated") {
-                        api.overlays.toast(
-                          t("accounts.profileProbeAuthed", {
-                            name: prof.name,
-                            account: res.account?.email ?? res.account?.displayName ?? "OK",
-                          }),
-                          { kind: "ok" },
-                        );
-                      } else if (res?.state === "unauthenticated") {
-                        api.overlays.toast(t("accounts.profileProbeUnauthed", { name: prof.name }), {
-                          kind: "info",
-                        });
-                      } else {
-                        api.overlays.toast(t("accounts.profileProbeUnknown", { name: prof.name }), {
-                          kind: "info",
-                        });
-                      }
-                    } catch (err) {
-                      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-                    } finally {
-                      setProbingProfileId(null);
-                    }
-                  },
+                  disabled: Boolean(probingProfileId),
+                  run: () => probeProfile(prof),
                 });
               }
               if (targetClient.bindings) {
@@ -2130,7 +2237,7 @@ export function AccountsPage({
                         type="button"
                         className="btn sm"
                         disabled={!connected}
-                        onClick={() => startChat(exec, prof)}
+                        onClick={() => startProfileChat(exec, prof)}
                       >
                         {t("accounts.quotaActionChat")}
                       </button>
@@ -2228,6 +2335,21 @@ export function AccountsPage({
               now={Date.now()}
               showAll
               actions={{
+                local: local && !unavailableHost,
+                onManageCredentials: (quota) => {
+                  const credential = credentials.find((item) => quota.id === `vault:${item.id}`);
+                  if (credential && canAuth && targetVault) return openEditCredentialDialog(credential);
+                  const section = advanced.current?.querySelector<HTMLElement>(
+                    '[data-setting="accounts.vaultSection"]',
+                  );
+                  if (section) {
+                    section.tabIndex = -1;
+                    section.focus({ preventScroll: true });
+                    section.scrollIntoView?.({ block: "start" });
+                  }
+                },
+                recheck: connected && canReadQuotas && getQuotas ? recheckQuotas : undefined,
+                refreshing: quotas.loading || quotas.refreshing,
                 busyId: authActionBusy,
                 canRelogin: (q) =>
                   canAuth &&
@@ -2256,47 +2378,44 @@ export function AccountsPage({
                   )
                     return false;
                   const exec = executors.find((e) => rawExecId(e.id) === q.executor);
-                  if (!exec?.auth?.canSwitchAccount || exec.auth.accounts.length <= 1) return false;
-                  const match = exec.auth.accounts.find(
-                    (a) =>
-                      (q.email && a.email === q.email) ||
-                      (q.accountLabel && a.displayName === q.accountLabel) ||
-                      a.id === q.id,
-                  );
+                  if (!exec?.accountRoutingVersion || !exec.auth?.canSwitchAccount || exec.auth.accounts.length <= 1)
+                    return false;
+                  const match = quotaNativeAccount(q, exec.auth.accounts);
                   return Boolean(match && !match.isActive);
                 },
                 onSwitch: async (q) => {
                   const exec = executors.find((e) => rawExecId(e.id) === q.executor);
-                  const match = exec?.auth?.accounts.find(
-                    (a) =>
-                      (q.email && a.email === q.email) ||
-                      (q.accountLabel && a.displayName === q.accountLabel) ||
-                      a.id === q.id,
-                  );
+                  const match = quotaNativeAccount(q, exec?.auth?.accounts ?? []);
                   if (!exec || !match || !targetClient.agentAuth) return;
                   setAuthActionBusy(q.id);
                   try {
-                    await targetClient.agentAuth.switchAccount(rawExecId(exec.id), {
-                      accountId: match.id,
-                      ...(match.provider ? { provider: match.provider } : {}),
-                    });
-                    api.overlays.toast(t("accounts.quotaSwitched", { name: exec.name }), { kind: "ok" });
-                    void quotas.refresh();
-                  } catch (err) {
-                    api.overlays.toast(t("accounts.switchFailed", { error: formatUserError(err, t) }), { kind: "err" });
+                    if (await switchSharedLogin(api, effectiveKey, exec, rawExecId(exec.id), match, chatWorkspace()))
+                      void quotas.refresh();
                   } finally {
                     setAuthActionBusy(null);
                   }
                 },
-                canStartChat: (q) =>
-                  q.source !== "gateway_live" &&
-                  quotaProfile(q, profiles) !== null &&
-                  canOpenChat &&
-                  executors.some((e) => rawExecId(e.id) === q.executor && e.readiness.status !== "not-installed"),
+                canStartChat: (q) => {
+                  const executor = executors.find((item) => rawExecId(item.id) === q.executor);
+                  if (
+                    !canOpenChat ||
+                    !executor?.accountRoutingVersion ||
+                    executor.readiness.status === "not-installed" ||
+                    q.source === "gateway_live"
+                  )
+                    return false;
+                  return Boolean(
+                    quotaProfile(q, profiles) ||
+                      (executor.auth?.canPinAccount && quotaNativeAccount(q, executor.auth.accounts)?.stableIdentity),
+                  );
+                },
                 onStartChat: (q) => {
                   const executor = executors.find((e) => rawExecId(e.id) === q.executor);
                   const profile = quotaProfile(q, profiles);
-                  if (executor && profile !== null) startChat(executor, profile);
+                  if (!executor) return;
+                  if (profile) return startProfileChat(executor, profile);
+                  const native = quotaNativeAccount(q, executor.auth?.accounts ?? []);
+                  if (native?.stableIdentity && executor.auth?.canPinAccount) startChat(executor, nativeTarget(native));
                 },
               }}
             />
@@ -2315,6 +2434,81 @@ export function AccountsPage({
           ) : null}
         </SetSection>
       ) : null}
+    </>
+  );
+
+  return (
+    <div ref={pageRootRef}>
+      <PageHead
+        title={t("accounts.title")}
+        actions={<HostPicker sources={sources} value={effectiveKey} onChange={setHostKey} />}
+      />
+
+      {showWebStepUpBanner ? <StepUpInlinePanel client={targetClient} onUnlocked={() => loadVaultStatus()} /> : null}
+
+      {unavailableHost ? (
+        <div role="status" className="notice">
+          {t("host.disconnected")}
+        </div>
+      ) : (
+        <>
+          <AccountCenter
+            key={quotaResource.key}
+            local={local && !unavailableHost}
+            revealProfile={revealProfile?.scope === quotaResource.key ? revealProfile : null}
+            api={api}
+            hostKey={effectiveKey}
+            workspaceId={chatWorkspace() ?? undefined}
+            targetClient={targetClient}
+            profiles={profiles}
+            credentials={credentials}
+            executors={executors}
+            pools={accountPools}
+            projects={projects}
+            workspaces={workspaces}
+            bindings={bindings}
+            quotas={quotas.data ?? []}
+            canAuth={canAuth}
+            connected={connected}
+            loading={quotas.loading || quotas.refreshing}
+            error={quotas.error}
+            onRefresh={recheckQuotas}
+            canRefresh={Boolean(getQuotas && canReadQuotas)}
+            probingProfileId={probingProfileId}
+            onProbe={(profile) => probeProfile(profile, true)}
+            onAddProfile={openAddProfileWizard}
+            onAddCredential={() => openAddCredentialWizard()}
+            onChat={startChat}
+            onEdit={(row) => {
+              if (row.credential) openEditCredentialDialog(row.credential);
+            }}
+            onLogin={(row) => {
+              if (!row.executor) return;
+              if (row.profile) signInProfile(row.executor, row.profile);
+              else
+                openAuthWizard(api, {
+                  executor: row.executor,
+                  hostKey: effectiveKey,
+                  remoteHost: !local,
+                  onSuccess: recheckQuotas,
+                });
+            }}
+            onAdvanced={() => {
+              const details = advanced.current?.querySelector("details");
+              if (details) {
+                details.open = true;
+                details.querySelector("summary")?.focus();
+                details.scrollIntoView?.({ block: "start" });
+              }
+            }}
+          />
+          <div ref={advanced}>
+            <Disclosure variant="section" summary={t("accountChoice.advanced")} bodyClassName="account-center-advanced">
+              {advancedSections}
+            </Disclosure>
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -2926,6 +3120,7 @@ function EditCredentialDialogBody({
 }
 
 function AddProfileWizardBody({
+  hostName,
   executors,
   existing,
   initialExecutor,
@@ -2934,6 +3129,7 @@ function AddProfileWizardBody({
   onCreate,
   close,
 }: {
+  hostName: string;
   executors: ExecutorInfo[];
   existing: readonly AgentProfile[];
   initialExecutor?: string | undefined;
@@ -2999,13 +3195,11 @@ function AddProfileWizardBody({
   return (
     <div className="wiz-shell">
       <WizardStep stepKey="profile">
-        <WizardHead title={selected?.name ?? t("set.agents")} sub={t("accounts.profilesSubtitle")} />
+        <WizardHead title={`${selected?.name ?? t("set.agents")} · ${hostName}`} sub={t("accounts.profilesSubtitle")} />
         {executors.length > 6 ? (
           <input
-            type="search"
+            {...accountSearchProps(search, setSearch)}
             className="input"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
             aria-label={t("set.agents.search")}
             placeholder={t("set.agents.search")}
           />

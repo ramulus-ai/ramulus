@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+For the [AI account center](../../docs/en/product/ai-account-center.md), adapters distinguish stable identities, native login changes and isolated launches. Only implement `pinAccount` if the adapter can select the exact identity independently of the shared login.
+
 For a Host-bound Codex Agent, Ramulus passes the CLI path, session identity, Agent credential, Host connection and scope through per-thread shell settings. This keeps the CLI bound when Codex inherits only core variables. The adapter leaves the user's configuration file and general inheritance policy unchanged.
 
 Library targets follow registered external executors. Factory Droid accepts native subagent Profiles in global and project `.factory/droids` directories. Native Sync retains source-specific frontmatter at the original destination when updating imported Profiles.
@@ -198,6 +200,8 @@ The composer chip (Always ask `ask` / Auto `auto` / Full access `full`) selects 
 ## Capabilities
 
 Codex maps `thread/goal/get`, `set` (including status-preserving `edit`), `clear` and the two change notifications to [session goals](../../docs/en/architecture/native-capabilities.md#session-goals). Pi (`@schovest/pi-goal`) and ACP runtimes with structured goal telemetry (`grok` `_x.ai/session/update` `goal_updated`, `codebuddy` `goalSnapshotReplay` + `session_info_update` `_meta["codebuddy.ai/goal*"]`, and `devin` `_meta["cognition.ai/goal"]`) project native `NativeGoal` snapshots with per-action `controls` and execute supported `updateGoal` actions natively over RPC / ACP. Prompt-only goal commands (`/goal`, `/autopilot`, Goose `/grind`) discovered through Claude Code and ACP go through the normal native prompt path. Each runtime defines its own controls and extensions.
+
+Codex can report usage for the previous goal status while acknowledging a pause or resume. If a conflicting update arrives during the command, the adapter reads back the current goal once. It listens for the native turn throughout the read and never repeats the mutation or sends a second prompt.
 
 Pi reads `@schovest/pi-goal` state from the current branch of `get_entries` and defers publishing a new session reference until Pi persists the file. Claude Code projects confirmed task-tool results as plans. ACP keeps explicit empty catalogs distinct from authentication failures and timeouts. The Hermes 1.0.2 gateway additionally exposes its verified `/goal` route when its editor menu omits it.
 

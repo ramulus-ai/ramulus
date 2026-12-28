@@ -4,6 +4,7 @@ import {
   nextOccurrence,
   permissionModeAvailable,
   previousOccurrence,
+  SCHEDULE_ACCOUNT_REVIEW,
   type Schedule,
   type ScheduleCadence,
   type ScheduleForecast,
@@ -226,7 +227,9 @@ export class Scheduler implements TurnScheduling {
 
   heldRunForAgent(agentId: string): RunRecord | null {
     return (
-      this.store.liveRuns().find((record) => record.run.agentId === agentId && record.run.status === "held") ?? null
+      this.store
+        .liveRuns()
+        .find(({ run }) => run.agentId === agentId && run.status === "held" && run.trigger === "interactive") ?? null
     );
   }
 
@@ -235,7 +238,7 @@ export class Scheduler implements TurnScheduling {
     if (this.closed) return false;
     return this.store.write(() => {
       const record = this.store.run(runId);
-      if (!record || record.run.status !== "held") return false;
+      if (!record || record.run.status !== "held" || record.run.trigger !== "interactive") return false;
       if (!this.canRun(record)) return false;
       this.change({ ...record, expiresAt: null }, { status: "queued", reason: null });
       this.store.afterCommit(() => this.wake());
@@ -249,7 +252,7 @@ export class Scheduler implements TurnScheduling {
    */
   admitAutoResume(
     command: CommandOf<"agent.send" | "agent.followUp.continue">,
-    authorityId: string | null,
+    originalRun: RunRecord | null,
     turnMeta?: TurnStartMeta,
   ): { admitted: boolean; result: Record<string, string> } {
     this.requireOpen();
@@ -258,6 +261,7 @@ export class Scheduler implements TurnScheduling {
       if (existing) {
         return { admitted: false, result: existing.result ?? {} };
       }
+      const authorityId = originalRun?.authorityId ?? null;
       const work = prepareWork(this.ctx, command);
       if (
         !this.authorized(authorityId, work.workspaceId, null, command) ||
@@ -272,6 +276,14 @@ export class Scheduler implements TurnScheduling {
       }
       const now = this.now();
       const record = this.newRun(work, authorityId, null, null, command.commandId, now);
+      if (originalRun && command.type === "agent.send") {
+        const { scheduleId, scheduleRevision } = originalRun.inheritedSchedule ?? originalRun.run;
+        if (scheduleId) {
+          record.inheritedSchedule = { scheduleId, scheduleRevision };
+          record.executionGrantId = originalRun.executionGrantId;
+          if (!this.scheduleGrantValid(record)) throw new CommandError("schedule_disabled", "Schedule grant changed");
+        }
+      }
       const result = this.claim(record, null, turnMeta);
       this.ctx.repo.saveReceipt({
         commandId: command.commandId,
@@ -618,7 +630,19 @@ export class Scheduler implements TurnScheduling {
       throw new CommandError("forbidden", "Execution grant for this task was revoked");
     }
     const live = this.store.liveRuns();
-    if (work.agentId && live.some((entry) => entry.run.agentId === work.agentId)) {
+    if (
+      work.agentId &&
+      live.some(
+        ({ run }) =>
+          run.agentId === work.agentId &&
+          !(
+            turnMeta?.accountTransferCommandId &&
+            run.scheduleId &&
+            run.status === "held" &&
+            run.reason === SCHEDULE_ACCOUNT_REVIEW
+          ),
+      )
+    ) {
       throw new CommandError("run_conflict", "This Agent already has a queued, running, or unreconciled task");
     }
     const record = this.newRun(work, authorityId, null, null, command.commandId, this.now());
@@ -692,6 +716,17 @@ export class Scheduler implements TurnScheduling {
     }
     this.store.afterCommit(() => this.wake());
     return { runId: run.id };
+  }
+
+  canRetryAccount(turnId: string): boolean {
+    const record = this.store.runForTurn(turnId);
+    return !record || ((record.run.status === "starting" || record.run.status === "running") && this.canRun(record));
+  }
+
+  retryAccount(turnId: string, nextTurnId: string): void {
+    const record = this.store.runForTurn(turnId);
+    if (!record || !isActiveRun(record.run)) return;
+    this.change(record, { turnId: nextTurnId, status: "starting", dispatchAt: null, startedAt: null });
   }
 
   dispatching(turnId: string): void {
@@ -933,13 +968,18 @@ export class Scheduler implements TurnScheduling {
       (!run.workspaceId || !this.authorized(this.store.followUpAuthority(work.command.itemId), run.workspaceId))
     )
       return false;
-    if (!run.scheduleId) return true;
-    const plan = this.store.schedule(run.scheduleId);
+    return this.scheduleGrantValid(record);
+  }
+
+  scheduleGrantValid(record: RunRecord): boolean {
+    const { scheduleId, scheduleRevision } = record.inheritedSchedule ?? record.run;
+    if (!scheduleId) return true;
+    const plan = this.store.schedule(scheduleId);
     return (
       !!record.executionGrantId &&
       plan?.executionGrantId === record.executionGrantId &&
       plan.schedule.enabled &&
-      plan.schedule.revision === run.scheduleRevision &&
+      plan.schedule.revision === scheduleRevision &&
       plan.schedule.deletedAt === null
     );
   }
@@ -978,6 +1018,14 @@ export class Scheduler implements TurnScheduling {
       explicitCallerPrincipal ?? (agentId !== null ? (this.ctx.agentAccess?.principalForAgent(agentId) ?? null) : null);
     if (agentId !== null && !callerPrincipal) {
       throw new CommandError("forbidden", "Originating Agent is no longer active");
+    }
+    if (
+      record.run.scheduleId &&
+      record.work.agentId &&
+      this.ctx.runtime.scheduledAccountNeedsReview(record.work.agentId)
+    ) {
+      this.change(record, { status: "held", reason: SCHEDULE_ACCOUNT_REVIEW });
+      return { runId: record.run.id, agentId: record.work.agentId };
     }
     const result = dispatchWork(
       this.ctx,

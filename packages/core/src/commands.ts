@@ -2,6 +2,7 @@
 // same receipt for a repeated commandId instead of applying it twice.
 
 import { z } from "zod";
+import { AccountBindingPreview } from "./accounts.ts";
 import { AttachmentRef, Mention, RequestAnswer, ReviewTarget } from "./agent-protocol.ts";
 import { AgentAutoResumeOverride } from "./auto-resume.ts";
 import { EntityAvatar } from "./avatar.ts";
@@ -326,6 +327,7 @@ export const Command = z
       pushFirst: z.boolean().default(true).optional(),
     }),
     cmd("agent.create", {
+      expectedDefault: AccountBindingPreview.optional(),
       startAsGoal: z.boolean().optional(),
       workspaceId: Id,
       executor: ExecutorId,
@@ -548,6 +550,7 @@ export const Command = z
     cmd("agent.configure", {
       expectedConfig: z.string().min(1).max(128).optional(),
       agentId: Id,
+      transferConsent: z.object({ from: Id, toReference: Id, toRevision: Id }).optional(),
       /** Allowed only before a native session or deferred native fork is established (e.g. pre-send context-carried fork). */
       executor: ExecutorId.optional(),
       model: z.string().nullable(),
@@ -580,6 +583,14 @@ export const Command = z
     cmd("agent.switchAccount", {
       expectedConfig: z.string().min(1).max(128).optional(),
       agentId: Id,
+      transferConsent: z
+        .object({
+          fromMemberId: Id,
+          poolRevision: Id.nullable(),
+          fromRevision: Id.nullable(),
+          toRevision: Id.nullable(),
+        })
+        .optional(),
       /** Pool ID to switch within (defaults to the Agent's effective bound pool). */
       poolId: Id.nullable().optional(),
       /** Target pool member ID to pin as the conversation's new sticky lease. */

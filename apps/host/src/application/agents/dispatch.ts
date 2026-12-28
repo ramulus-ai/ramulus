@@ -1,5 +1,6 @@
 import {
   type Agent,
+  accountBindingPreview,
   type ExecutorInfo,
   type HostPolicyProvider,
   isAllBuiltinSkillsEnabled,
@@ -64,6 +65,22 @@ export function prepareWork({ repo, executors, runtime }: DispatchContext, comma
 
   const info = executors.info(executor);
   if (!info) throw new CommandError("not_found", "Executor not found");
+  if (command.type === "agent.create" && command.expectedDefault && !command.authBindingOverride) {
+    const current = accountBindingPreview(findEffectiveBinding(repo, workspaceId, executor), {
+      profile: (id) => repo.agentProfile(id),
+      credential: (id) => repo.vaultCredential(id),
+      pool: (id) => repo.accountPool(id),
+      accounts: info.auth?.accounts,
+    });
+    const expected = command.expectedDefault;
+    if (
+      expected.bindingId !== current.bindingId ||
+      expected.updatedAt !== current.updatedAt ||
+      expected.targetRevision !== current.targetRevision ||
+      expected.sharedIdentity !== current.sharedIdentity
+    )
+      throw new CommandError("account_changed", "The default account changed. Review it before sending.");
+  }
   // A profile signs in independently of the native CLI. Only relax the native
   // login check for the verified identity that will actually launch this work.
   const parent = command.type === "agent.create" && command.parentId ? repo.agent(command.parentId) : null;
@@ -79,6 +96,24 @@ export function prepareWork({ repo, executors, runtime }: DispatchContext, comma
     override ??
     (info.readiness.status === "needs-login" ? findEffectiveBinding(repo, workspaceId, executor)?.target : null);
   const profile = target?.kind === "isolated_profile" ? repo.agentProfile(target.profileId) : null;
+  // Accepting the first message replaces the draft with a conversation. Check
+  // the reviewed target before committing that receipt, even for an unversioned record.
+  const reviewed = command.type === "agent.create" ? command.authBindingOverride : null;
+  if (reviewed && "expectedRevision" in reviewed && reviewed.expectedRevision !== undefined) {
+    const record =
+      reviewed.kind === "account_pool"
+        ? repo.accountPool(reviewed.poolId)
+        : reviewed.kind === "host_credential"
+          ? repo.vaultCredential(reviewed.credentialId)
+          : profile;
+    if (
+      !record ||
+      ("executor" in record && record.executor !== executor) ||
+      (record.configRevision ?? null) !== reviewed.expectedRevision
+    ) {
+      throw new CommandError("account_changed", "The selected account changed. Review it before sending.");
+    }
+  }
   if (target?.kind === "isolated_profile" && (!profile || profile.executor !== executor)) {
     throw new CommandError("not_found", "Isolated account profile not found");
   }

@@ -1,9 +1,11 @@
 import { createHostStore } from "@ramulus/client";
+import type { ExecutorBinding } from "@ramulus/core";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { primaryModifier, selectWorktrees } from "../shell/navigation.test-support.ts";
+import { formatChordText } from "../state/shortcuts.ts";
 import { preloadSettings, Workbench } from "../Workbench.tsx";
 
 afterEach(() => {
@@ -16,7 +18,7 @@ function activeNewWrap(): HTMLElement | null {
 }
 
 async function openNewAgentTab() {
-  fireEvent.click(await screen.findByRole("button", { name: /^(开始新对话|新建 Agent) / }));
+  fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
   await waitFor(() => expect(activeNewWrap()).not.toBeNull());
 }
 
@@ -35,7 +37,215 @@ async function pickExecutorInActiveNew(name: string) {
   await waitFor(() => expect(activeNewWrap()?.querySelector(".chip.prof")?.textContent).toContain(name));
 }
 
+function createStudyDraft(target: ExecutorBinding["target"], storageKey: string | null = null) {
+  const client = createFixtureClient({ script: false, latencyMs: 0, accountList: "study" });
+  const store = createHostStore({
+    ...client,
+    snapshot: async (signal) => ({
+      ...(await client.snapshot(signal)),
+      executorBindings: [
+        {
+          id: "default-codex",
+          executor: "codex",
+          scope: { kind: "executor_default" },
+          target,
+          envOverrides: {},
+          customBinary: null,
+          updatedAt: 1,
+        },
+      ],
+    }),
+  });
+  const view = render(<Workbench store={store} platform={webPlatform()} storageKey={storageKey} synthetic />);
+  return { client, store, view };
+}
+
+async function enterAccountDraft(storageKey: string, fixed: boolean) {
+  const session = createStudyDraft({ kind: "isolated_profile", profileId: "example-01" }, storageKey);
+  await waitFor(() => expect(session.store.getState().connection).toBe("live"));
+  await openNewAgentTab();
+  if (!activeNewWrap()?.querySelector(".chip.prof")?.textContent?.includes("Codex")) {
+    await pickExecutorInActiveNew("Codex");
+  }
+  const draft = activeNewWrap()!;
+  const summary = () => draft.querySelector(".new-account-summary")?.textContent;
+  await waitFor(() => expect(summary()).toContain("01 · Acme Engineering"));
+  if (fixed) {
+    fireEvent.click(within(draft).getByRole("button", { name: /01 · Acme Engineering/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^档案 · 02 · Acme Engineering/ }));
+    await waitFor(() => expect(summary()).toContain("仅本次对话"));
+  }
+  fireEvent(draft.querySelector(".ProseMirror")!, new CustomEvent("ramulus:set-value", { detail: "保留原收件账号" }));
+  return session;
+}
+
+function closeDraftSession(session: ReturnType<typeof createStudyDraft>) {
+  session.view.unmount();
+  session.store.stop();
+  session.client.dispose();
+}
+
 describe("New Agent memory, draft persistence, and recovery", () => {
+  it.each(["unchanged", "changed", "stashed", "malformed"] as const)(
+    "restores the reviewed default after reload (%s)",
+    async (mode) => {
+      const storageKey = "ramulus.test.reviewed-default";
+      const first = await enterAccountDraft(storageKey, false);
+      if (mode === "stashed") {
+        fireEvent.click(document.querySelector<HTMLButtonElement>('.tab[aria-selected="true"] .x')!);
+        await waitFor(() => expect(activeNewWrap()).toBeNull());
+      }
+      closeDraftSession(first);
+      if (mode === "malformed") {
+        const saved = JSON.parse(localStorage.getItem(storageKey)!);
+        const drafts = Object.values<{ reviewedDefault?: unknown }>(saved.state.comp);
+        const reviewed = drafts.find((entry) => typeof entry.reviewedDefault === "string");
+        expect(reviewed).toBeDefined();
+        reviewed!.reviewedDefault = {};
+        localStorage.setItem(storageKey, JSON.stringify(saved));
+      }
+      const profileId = mode === "unchanged" ? "example-01" : "example-02";
+      const second = createStudyDraft({ kind: "isolated_profile", profileId }, storageKey);
+      try {
+        await waitFor(() => expect(second.store.getState().connection).toBe("live"));
+        if (mode === "stashed") await openNewAgentTab();
+        await waitFor(() =>
+          expect(activeNewWrap()?.querySelector(".ProseMirror")?.textContent).toContain("保留原收件账号"),
+        );
+        const draft = activeNewWrap()!;
+        const summary = () => draft.querySelector(".new-account-summary")?.textContent;
+        if (mode === "unchanged") {
+          await waitFor(() => expect(summary()).toContain("01 · Acme Engineering"));
+        } else {
+          await waitFor(() => expect(summary()).toContain("请核对后重新选择"));
+          expect(draft.querySelector(".ProseMirror")?.getAttribute("contenteditable")).toBe("true");
+          fireEvent.click(within(draft).getByRole("button", { name: "重新选择账号" }));
+          expect(screen.queryByRole("menuitemradio", { checked: true })).toBeNull();
+          fireEvent.click(await screen.findByRole("menuitemradio", { name: /默认.*02 · Acme Engineering/ }));
+          await waitFor(() => expect(summary()).toContain("02 · Acme Engineering"));
+        }
+        expect(draft.querySelector(".blocked-note")).toBeNull();
+        expect(draft.querySelector(".ProseMirror")?.textContent).toContain("保留原收件账号");
+      } finally {
+        closeDraftSession(second);
+      }
+    },
+  );
+
+  it.each([false, true])("keeps an explicit account when restoring a closed draft (sole tab %s)", async (sole) => {
+    const storageKey = "ramulus.test.closed-account";
+    const first = await enterAccountDraft(storageKey, true);
+    if (sole) {
+      for (const close of document.querySelectorAll<HTMLElement>('.tab[aria-selected="false"] .x')) {
+        fireEvent.click(close);
+      }
+    }
+    fireEvent.click(document.querySelector<HTMLButtonElement>('.tab[aria-selected="true"] .x')!);
+    await waitFor(() => expect(activeNewWrap()?.querySelector(".ProseMirror")?.textContent ?? "").toBe(""));
+    closeDraftSession(first);
+    const second = createStudyDraft({ kind: "isolated_profile", profileId: "example-01" }, storageKey);
+    try {
+      await waitFor(() => expect(second.store.getState().connection).toBe("live"));
+      if (sole) {
+        await waitFor(() => expect(activeNewWrap()).not.toBeNull());
+        fireEvent.click(activeNewWrap()!.querySelector<HTMLElement>("[data-composer-add]")!);
+        fireEvent.click(await screen.findByText("恢复已保存的草稿"));
+      } else {
+        await openNewAgentTab();
+      }
+      await waitFor(() =>
+        expect(activeNewWrap()?.querySelector(".ProseMirror")?.textContent).toContain("保留原收件账号"),
+      );
+      const summary = activeNewWrap()?.querySelector(".new-account-summary")?.textContent;
+      expect(summary).toContain("02 · Acme Engineering");
+      expect(summary).toContain("仅本次对话");
+    } finally {
+      closeDraftSession(second);
+    }
+  });
+
+  it("distinguishes an inherited profile, an automatic pool and a gateway in the draft summary", async () => {
+    const { client, store, view } = createStudyDraft({ kind: "isolated_profile", profileId: "example-01" });
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await openNewAgentTab();
+      if (!activeNewWrap()?.querySelector(".chip.prof")?.textContent?.includes("Codex")) {
+        await pickExecutorInActiveNew("Codex");
+      }
+      const summary = () => activeNewWrap()?.querySelector(".new-account-summary")?.textContent;
+      await waitFor(() => expect(summary()).toContain("01 · Acme Engineering"));
+      expect(summary()).toContain("全局默认");
+      expect(summary()).toContain("剩余 39%");
+      expect(summary()).toContain("额度用尽时暂停");
+      expect(summary()).not.toContain("仅本次对话");
+      const selector = within(activeNewWrap()!).getByRole("button", { name: /01 · Acme Engineering/ });
+      fireEvent.click(selector);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /Acme Team/ }));
+      await waitFor(() => expect(summary()).toContain("预计分配给 02 · Acme Engineering"));
+      expect(summary()).toContain("剩余 64%");
+      expect(summary()).toContain("可自动切换的备用账号 1 个");
+      expect(summary()).not.toContain("额度用尽时暂停");
+      fireEvent.click(selector);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /Magpie 本地网关/ }));
+      await waitFor(() => expect(summary()).toContain("仅本次对话"));
+      expect(summary()).toContain("实际账号不可见");
+      expect(summary()).toContain("额度未知");
+      expect(summary()).not.toContain("剩余 64%");
+      expect(summary()).not.toContain("剩余 39%");
+      expect(summary()).not.toContain("全局默认");
+    } finally {
+      view.unmount();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps a draft when the inherited pool loses every member and allows an explicit replacement", async () => {
+    const { client, store, view } = createStudyDraft({ kind: "account_pool", poolId: "example-pool" });
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await openNewAgentTab();
+      if (!activeNewWrap()?.querySelector(".chip.prof")?.textContent?.includes("Codex")) {
+        await pickExecutorInActiveNew("Codex");
+      }
+      const draft = activeNewWrap()!;
+      const summary = () => draft.querySelector(".new-account-summary")?.textContent;
+      await waitFor(() => expect(summary()).toContain("预计分配给 02"));
+      const editor = draft.querySelector<HTMLElement>(".ProseMirror")!;
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "保留这条未发送的草稿" }));
+      const pool = store.getState().accountPools![0]!;
+      await act(async () => {
+        await client.pools!.update(pool.id, {
+          expectedRevision: pool.configRevision ?? null,
+          members: pool.members.map((member) => ({ ...member, enabled: false })),
+        });
+      });
+      const recover = await within(draft).findByRole("button", { name: "重新选择账号" });
+      expect(summary()).toContain("Acme Team");
+      expect(summary()).toContain("已停用");
+      expect(draft.querySelector(".blocked-note")?.textContent).toContain("尚未发送，内容已保留");
+      expect(summary()).not.toContain("预计分配");
+      expect(editor.getAttribute("contenteditable")).toBe("true");
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "保留这条未发送的草稿，继续编辑" }));
+      fireEvent.click(recover);
+      const options = await screen.findAllByRole("menuitemradio", { name: /Acme Team/ });
+      expect(options).toHaveLength(2);
+      for (const option of options) {
+        expect(option.getAttribute("aria-disabled")).toBe("true");
+        expect(option.textContent).toContain("已停用");
+      }
+      expect(screen.queryByRole("menuitemradio", { checked: true })).toBeNull();
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /01 · Acme Engineering/ }));
+      await waitFor(() => expect(summary()).toContain("剩余 39%"));
+      expect(draft.querySelector(".ProseMirror")?.textContent).toContain("保留这条未发送的草稿，继续编辑");
+      expect(within(draft).queryByRole("button", { name: "重新选择账号" })).toBeNull();
+    } finally {
+      view.unmount();
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("persists Agent, model, effort, Suite/Profile/Grant, and draft text across tab switches, reload, and fresh drafts", async () => {
     const storageKey = "ramulus.test.new-agent-memory.v1";
     const client = createFixtureClient({ script: false, latencyMs: 0 });

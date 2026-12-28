@@ -291,6 +291,7 @@ export const preferenceFields: readonly PreferenceField[] = [
   ),
   field("general.tabRows", "tabRows", win, [1, 2, 3], "标签行数"),
   field("general.sendBusy", "sendBusy", sync, ["steer", "queue"], "忙时 发送", "general.busy"),
+  field("general.collapseCompletedWork", "collapseCompletedWork", sync, bool, "收起 完成 过程"),
   field("general.closeTabsOnArchive", "closeTabsOnArchive", sync, bool, "归档 关闭"),
   field("general.webLinks", "webLinks", win, { values: ["auto", "internal", "external"], operator: true }, "链接"),
   field("general.haptics", "hapticsEnabled", device, { values: bool, touch: true }, "触感"),

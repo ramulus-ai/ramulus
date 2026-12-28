@@ -534,14 +534,22 @@ export function makePicker(
           },
         },
         {
-          label: s.micLabel || l.defaultDevice,
+          label: s.micId ? l.defaultDevice : s.micLabel || l.defaultDevice,
           type: "radio",
-          checked: s.mic,
-          enabled: s.canMic,
+          checked: s.mic && !s.micId,
+          enabled: s.canMic && !s.pending,
           click: () => {
             if (!s.mic) send({ action: "mic" });
+            else if (s.micId) send({ action: "micDevice", id: "" });
           },
         },
+        ...(s.microphones ?? []).map((m) => ({
+          label: m.label,
+          type: "radio" as const,
+          checked: s.mic && s.micId === m.id,
+          enabled: s.canMic && !s.pending,
+          click: () => send({ action: "micDevice", id: m.id }),
+        })),
         { type: "separator" },
         {
           label: l.spoken,
@@ -619,11 +627,24 @@ export function makePicker(
     menu([
       {
         label: l.cursor,
+        sublabel: s.cursorDescription ?? "",
         type: "checkbox",
         enabled: s.canCursor,
         checked: s.canCursor && s.separateCursor,
         click: () => send({ action: "cursor" }),
       },
+      ...(s.shortcutLabel && s.targets.some((t) => t.id === s.selected && t.kind === "window")
+        ? [
+            {
+              label: s.shortcutLabel,
+              sublabel: s.shortcutDescription ?? "",
+              type: "checkbox" as const,
+              enabled: !!s.canShortcuts,
+              checked: !!s.canShortcuts && !!s.shortcutHints,
+              click: () => send({ action: "shortcutHints", id: s.selected ?? "" }),
+            },
+          ]
+        : []),
       {
         label: l.outline,
         type: "checkbox",

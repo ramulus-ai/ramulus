@@ -1,6 +1,6 @@
 // Conversation entries: user · prose · think · tool · process · plan · approval · question · fail · note ·
 // unknownTurn · live — a unified 2-level model where contiguous reasoning/tool runs of 2+ steps share one
-// chronological ProcessGroup, expanded for live work and folded when opening history.
+// chronological ProcessGroup, collapsed by default throughout the turn.
 
 import {
   type Agent,
@@ -78,11 +78,17 @@ import { writeClipboardText } from "./actions.tsx";
 import { CarriedContextCard, ForkMarker } from "./CarriedContextCard.tsx";
 import { CodemodeRow } from "./CodemodeRow.tsx";
 import { extractGoalCommand, formatGoalDuration } from "./GoalDock.tsx";
-import { extractExecuteInput, LiveActivityHoverPeek, ThinkHoverPeek, ToolCallHoverPeek } from "./HoverPeeks.tsx";
+import {
+  extractExecuteInput,
+  hasShellInput,
+  LiveActivityHoverPeek,
+  ThinkHoverPeek,
+  ToolCallHoverPeek,
+} from "./HoverPeeks.tsx";
 import { InlineDiff } from "./InlineDiff.tsx";
 import { agentKey } from "./keys.ts";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
-import { formatCompactDuration, formatHumanDuration, formatWorkCounts, verbKey } from "./labels.ts";
+import { formatCompactDuration, formatHumanDuration, formatWorkCounts, noteLabel, verbKey } from "./labels.ts";
 import {
   approvalGuidanceKey,
   approvalReason,
@@ -170,11 +176,13 @@ import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
 import { useNow, useStreamHidden } from "./use-now.ts";
 import { LIVE_MIN_DWELL_MS, useSettledActivity } from "./use-settled-activity.ts";
 import { snapCodePointEnd } from "./use-smooth-stream.ts";
+import { MessageFoldContext, useMessageFold, useThreadOpenState } from "./use-thread-open.ts";
 import {
+  afterThreadDisclosure,
   followReplyLines,
+  hasReadingFold,
   readScrollMemory,
   rememberVirtualCorrection,
-  THREAD_DISCLOSURE_MS,
   THREAD_DISCLOSURE_SELECTOR,
   type ThreadReadingAnchor,
   threadScrollScale,
@@ -306,7 +314,7 @@ export interface ThreadMeta {
   findAutoExpandEntryIds?: ReadonlySet<string> | null;
   checkpointsByTurn?: ReadonlyMap<string, TurnCheckpoint> | null;
   turnBranches?: ReadonlyMap<string, TurnBranchInfo> | null;
-  completedGoal?: NativeGoal | null | undefined;
+  goalReceipt?: { entryId: string; goal: NativeGoal } | null;
 }
 
 function sameTurnBranch(a: TurnBranchInfo | undefined, b: TurnBranchInfo | undefined): boolean {
@@ -452,50 +460,30 @@ function Elapsed({ since, cls }: { since: number; cls: string }) {
 /** A saved turn keeps its own disclosure and speech state, separate from the live tab. */
 const SnapshotContext = createContext<{ hostScopeId: string | undefined } | null>(null);
 
-function useThreadOpenState(agentId: string, id: string): [boolean | undefined, (next: boolean) => void] {
-  const api = useShell();
-  const snapshot = useContext(SnapshotContext);
-  const local = useState<boolean>();
-  const key = `thread:${agentId}:${id}`;
-  const stored = useUi((s) => (snapshot ? undefined : s.open[key]));
-  const setStored = useCallback(
-    (next: boolean) =>
-      api.ui.getState().set((s) => ({
-        open: { ...s.open, [key]: next },
-      })),
-    [api, key],
-  );
-  return snapshot ? local : [stored, setStored];
-}
-
-/** Granular disclosure subscription: toggling one item re-renders ONLY that single item. */
-function useThreadOpen(agentId: string, id: string, dflt = false): [boolean, () => void] {
-  const [stored, setStored] = useThreadOpenState(agentId, id);
-  const open = stored ?? dflt;
-  const toggle = useCallback(() => setStored(!open), [open, setStored]);
-  return [open, toggle];
+function threadOpenKey(agentId: string, id: string) {
+  return `thread:${agentId}:${id}`;
 }
 
 /** Disclosure state that synchronously auto-expands when an active find hit lands inside without mutating stored prefs. */
 function useFindAwareOpen(
   agentId: string,
   id: string,
-  dflt: boolean,
   autoExpandKey: string | null | undefined,
 ): [boolean, () => void] {
-  const [storedOpen, toggleStored] = useThreadOpen(agentId, id, dflt);
+  const snapshot = useContext(SnapshotContext);
+  const [storedOpen, setStored] = useThreadOpenState(snapshot ? null : threadOpenKey(agentId, id));
   const [suppressedKey, setSuppressedKey] = useState<string | null>(null);
   const effectiveKey = autoExpandKey ?? null;
   const autoOpen = effectiveKey !== null && suppressedKey !== effectiveKey;
-  const open = storedOpen || autoOpen;
+  const open = !!storedOpen || autoOpen;
   const toggle = useCallback(() => {
     if (autoOpen && !storedOpen) {
       setSuppressedKey(effectiveKey);
       return;
     }
     if (suppressedKey !== null) setSuppressedKey(null);
-    toggleStored();
-  }, [autoOpen, effectiveKey, storedOpen, suppressedKey, toggleStored]);
+    setStored(!storedOpen);
+  }, [autoOpen, effectiveKey, storedOpen, suppressedKey, setStored]);
   return [open, toggle];
 }
 
@@ -754,7 +742,7 @@ function UserBubble({
   const threadEntries = useContext(ThreadEntriesContext);
   const rowRef = useRef<HTMLDivElement>(null);
   const editEditorRef = useRef<ComposerEditorHandle>(null);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded = false, setExpanded] = useMessageFold("resume");
   const [capsuleBodyMounted, setCapsuleBodyMounted] = useState(false);
   if (expanded && !capsuleBodyMounted) setCapsuleBodyMounted(true);
   useEffect(() => {
@@ -843,7 +831,7 @@ function UserBubble({
             type="button"
             className="auto-resume-capsule-head"
             aria-expanded={expanded}
-            onClick={() => setExpanded((v) => !v)}
+            onClick={() => setExpanded(!expanded)}
           >
             <span className="auto-resume-capsule-ic" aria-hidden="true">
               <Icon name="reload" cls="xs" />
@@ -1293,12 +1281,7 @@ const DiffRow = memo(function DiffRow({
 }) {
   const t = useT();
   const workspaces = actions.workspaces;
-  const [open, toggle] = useFindAwareOpen(
-    actions.agent.id,
-    `diff:${itemId}:${diff.path}:${diffIndex}`,
-    false,
-    autoExpandKey,
-  );
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `diff:${itemId}:${diff.path}:${diffIndex}`, autoExpandKey);
   const { triggerProps: diffHoverProps } = useHoverCard({
     key: `diff-peek:${itemId}:${diffIndex}`,
     disabled: open || !toolItem,
@@ -1615,6 +1598,16 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps) {
   return <ToolRowBody {...props} />;
 });
 
+const TOOL_IMAGE_PATH = /\.(png|jpe?g|webp|gif|avif|svg)$/i;
+
+function toolHeading(item: ToolCallItem, t: ReturnType<typeof useT>) {
+  const isExec = item.toolKind === "execute";
+  const verb = isExec ? "" : t(verbKey(item.toolKind));
+  const displayTitle = isExec ? item.title : stripLeadingVerb(item.title, verb);
+  const showVerb = !isExec && displayTitle.toLowerCase() !== verb.toLowerCase();
+  return { isExec, verb, displayTitle, showVerb };
+}
+
 const ToolRowBody = memo(function ToolRowBody({
   item,
   actions,
@@ -1629,7 +1622,7 @@ const ToolRowBody = memo(function ToolRowBody({
   const workspaces = actions.workspaces;
   const running = item.status === "running";
   const failed = item.status === "failed";
-  const [open, toggle] = useFindAwareOpen(actions.agent.id, `tool:${item.id}`, false, autoExpandKey);
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `tool:${item.id}`, autoExpandKey);
   const [fullOut, setFullOut] = useState<{ text: string; offset: number; hasMore: boolean; loading: boolean } | null>(
     null,
   );
@@ -1669,7 +1662,7 @@ const ToolRowBody = memo(function ToolRowBody({
       if (!loc.path) continue;
       const target = resolveToolPathTarget(loc.path, loc.external, actions.agent.workspaceId, workspaces);
       if (!target) continue;
-      if (!/\.(png|jpe?g|webp|gif|avif|svg)$/i.test(target.path)) continue;
+      if (!TOOL_IMAGE_PATH.test(target.path)) continue;
       const key = `${target.workspaceId}:${target.path}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1698,10 +1691,8 @@ const ToolRowBody = memo(function ToolRowBody({
     Boolean(open && !running && !rendersStandaloneDiffs && item.detailOmitted && actions.loadItemDetail),
     actions.loadItemDetail,
   );
-  const isExec = item.toolKind === "execute";
-  const verb = isExec ? "" : t(verbKey(item.toolKind));
-  const displayTitle = isExec ? item.title : stripLeadingVerb(item.title, verb);
-  const showVerb = !isExec && displayTitle.toLowerCase() !== verb.toLowerCase();
+  const { isExec, verb, displayTitle, showVerb } = toolHeading(item, t);
+  const shell = hasShellInput(item);
   const durationSecs =
     !running && item.completedAt && item.completedAt > item.createdAt
       ? Math.max(0, Math.round((item.completedAt - item.createdAt) / 1000))
@@ -1710,7 +1701,7 @@ const ToolRowBody = memo(function ToolRowBody({
     key: `tool-peek:${item.id}`,
     disabled: open || isCodemode || rendersStandaloneDiffs,
     side: "auto",
-    size: isExec ? "wide" : "default",
+    size: shell ? "wide" : "default",
     ariaLabel: item.title,
     render: (ctx) => (
       <ToolCallHoverPeek item={item} actions={actions} onExpandInline={expandable ? toggle : undefined} ctx={ctx} />
@@ -1896,7 +1887,7 @@ const ToolRowBody = memo(function ToolRowBody({
         <Collapsible open={open} className="tool-out-collapse step-collapse" startingStyle>
           <div className="tool-detail">
             {item.locations.length > 0 ? <ToolLocations locations={item.locations} actions={actions} /> : null}
-            <ToolInput execute={isExec} input={item.input} title={item.title} />
+            <ToolInput execute={shell} input={item.input} title={item.title} />
             {renderedOutput ? <AnsiOutput text={renderedOutput} /> : null}
             {item.diffs.length > 0 && !running
               ? groupDiffsByPath(item.diffs).map((g) => {
@@ -2017,7 +2008,7 @@ const ThinkBody = memo(function ThinkBody({
   autoExpandKey,
 }: ThinkProps & { item: ThinkEntryLike["item"] }) {
   const t = useT();
-  const [o, toggle] = useFindAwareOpen(actions.agent.id, `think:${e.id}`, false, autoExpandKey);
+  const [o, toggle] = useFindAwareOpen(actions.agent.id, `think:${e.id}`, autoExpandKey);
   const live = item.streaming;
   const preview = live ? textExcerpt(item.text) : e.preview;
   const livePeek = useMemo(() => {
@@ -2102,38 +2093,216 @@ const ThinkBody = memo(function ThinkBody({
   );
 });
 
+// Reserve one line per folded tool below the initial viewport. Each row
+// mounts once, without reconciling the entire process on every batch.
+type PendingTools = Map<Element, () => void>;
+const INITIAL_TOOL_ROWS = 32;
+const IDLE_TOOL_BATCH = 8;
+
+function DeferredTool({
+  pending,
+  item,
+  eager,
+  children,
+}: {
+  pending: PendingTools;
+  item: ToolCallItem;
+  eager: boolean;
+  children: ReactNode;
+}) {
+  const t = useT();
+  const [ready, setReady] = useState(eager);
+  if (!ready && eager) setReady(true);
+  const register = useCallback(
+    (row: HTMLDivElement | null) => {
+      if (!row) return;
+      pending.set(row, () => setReady(true));
+      return () => {
+        pending.delete(row);
+      };
+    },
+    [pending],
+  );
+  if (ready) return children;
+  // A scrollbar jump may paint before IntersectionObserver delivers.
+  // Keep the real title at its final position even in that first frame.
+  const { isExec, verb, displayTitle, showVerb } = toolHeading(item, t);
+  return (
+    <div
+      ref={register}
+      className={isExec ? "proc-pending is-cmd" : "proc-pending"}
+      data-find-entry={item.id}
+      data-verb={showVerb ? verb : undefined}
+    >
+      {displayTitle}
+    </div>
+  );
+}
+
+function usePendingTools(steps: readonly ProcessStep[], agentId: string, active: boolean, open: boolean) {
+  const [queue] = useState(() => {
+    if (
+      active ||
+      steps.length <= INITIAL_TOOL_ROWS + 2 * IDLE_TOOL_BATCH ||
+      typeof IntersectionObserver === "undefined"
+    ) {
+      return null;
+    }
+    const bookmark = readScrollMemory(agentId);
+    const anchor = !bookmark?.pinned && bookmark?.anchor?.entryId;
+    const start = anchor ? steps.findIndex((step) => step.id === anchor) : -1;
+    // Only defer rows that were offscreen at mount. Do not introduce
+    // placeholders into an ongoing turn or move a row back into the queue.
+    const ids = new Set<string>();
+    for (let i = INITIAL_TOOL_ROWS; i < steps.length; i++) {
+      const step = steps[i];
+      if (step?.k === "tool" && (i < start || i >= start + INITIAL_TOOL_ROWS)) ids.add(step.id);
+    }
+    return ids.size ? { ids, pending: new Map<Element, () => void>() } : null;
+  });
+  useEffect(() => {
+    if (!open || !queue?.pending.size) return;
+    const { pending } = queue;
+    let stopped = false;
+    const reveal = (row: Element) => {
+      observer.unobserve(row);
+      pending.get(row)?.();
+      pending.delete(row);
+    };
+    // A fling or a restored bookmark can skip directly to the end.
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (stopped) return;
+        for (const entry of entries) if (entry.isIntersecting) reveal(entry.target);
+      },
+      { root: pending.keys().next().value?.closest(".scroll") ?? null, rootMargin: "320px 0px" },
+    );
+    for (const row of pending.keys()) observer.observe(row);
+    // Make the rest available to selection and keyboard navigation without
+    // competing with the disclosure animation or an intervening gesture.
+    let idle: number | undefined;
+    let frame: number | undefined;
+    const fill = () => {
+      let count = 0;
+      for (const row of pending.keys()) {
+        reveal(row);
+        if (++count === IDLE_TOOL_BATCH) break;
+      }
+      if (!pending.size) return;
+      if (typeof window.requestIdleCallback === "function") idle = window.requestIdleCallback(fill, { timeout: 500 });
+      else frame = requestAnimationFrame(fill);
+    };
+    const cancel = afterThreadDisclosure(fill);
+    return () => {
+      stopped = true;
+      cancel();
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [open, queue]);
+  return queue;
+}
+
 // Collapsible owns the lifetime of the rows, including the exit transition.
-// Closed groups can render their summary without building each child element.
 function ProcessSteps({
   steps,
   actions,
   meta,
-  seenSteps,
+  active,
+  open,
 }: {
   steps: readonly ProcessStep[];
   actions: ThreadActions;
   meta: ThreadMeta;
-  seenSteps: ReadonlySet<string> | null;
+  active: boolean;
+  open: boolean;
 }) {
+  // Only animate steps that arrive while the reader has the group open.
+  const [seenSteps, setSeenSteps] = useState(() => new Set(active ? steps.map((step) => step.id) : []));
+  const streamHidden = useStreamHidden(active);
+  const wasHidden = useRef(streamHidden);
+  const catchingUp = streamHidden || wasHidden.current;
+  const unseenStepIds = useMemo(
+    () => (active ? steps.filter((s) => !seenSteps.has(s.id)).map((s) => s.id) : []),
+    [active, steps, seenSteps],
+  );
+  useEffect(() => {
+    wasHidden.current = streamHidden;
+    if (unseenStepIds.length === 0) return;
+    const remember = () => setSeenSteps((seen) => new Set([...seen, ...unseenStepIds]));
+    if (catchingUp) {
+      remember();
+      return;
+    }
+    const timer = setTimeout(remember, 320);
+    return () => clearTimeout(timer);
+  }, [catchingUp, streamHidden, unseenStepIds]);
   const tasks = meta.nativeTasks;
+  const api = useShell();
+  const hidden = useTabHidden();
+  const queue = usePendingTools(steps, actions.agent.id, active, open && !hidden);
+  const choices = queue && api.ui.getState().open;
   return (
     <div className="act-body proc-body">
       {steps.map((step) => {
-        const isFresh = seenSteps !== null && !seenSteps.has(step.id);
-        return step.k === "tool" ? (
-          <ToolRow
+        const isFresh = active && !catchingUp && !seenSteps.has(step.id);
+        const findState = itemFindState(step.id, meta);
+        const autoExpandKey = itemAutoExpandKey(step.id, meta);
+        if (step.k === "tool") {
+          const item = step.item;
+          const row = (
+            <ToolRow
+              key={step.id}
+              backgroundCount={tasks?.byItem.get(step.id)}
+              connected={tasks?.live}
+              item={item}
+              actions={actions}
+              live={item.status === "running"}
+              fresh={isFresh}
+              findState={findState}
+              autoExpandKey={autoExpandKey}
+            />
+          );
+          if (!queue?.ids.has(step.id)) return row;
+          // Only single-line, folded tools have a predictable footprint.
+          const eager = Boolean(
+            active ||
+              findState ||
+              autoExpandKey ||
+              choices?.[`thread:${actions.agent.id}:tool:${step.id}`] ||
+              item.status !== "completed" ||
+              item.diffs.length ||
+              isCodemodeToolCall(item) ||
+              item.locations.some((loc) => TOOL_IMAGE_PATH.test(loc.path)),
+          );
+          return (
+            <DeferredTool key={step.id} pending={queue.pending} item={item} eager={eager}>
+              {row}
+            </DeferredTool>
+          );
+        }
+        if (step.k === "prose") {
+          return (
+            <ProseEntry
+              key={step.id}
+              e={step}
+              actions={actions}
+              fresh={false}
+              canRestore={false}
+              findState={findState}
+            />
+          );
+        }
+        return step.k === "plan" ? (
+          <Plan
             key={step.id}
-            backgroundCount={tasks?.byItem.get(step.id)}
-            connected={tasks?.live}
             item={step.item}
-            actions={actions}
-            live={step.item.status === "running"}
             fresh={isFresh}
-            findState={itemFindState(step.id, meta)}
-            autoExpandKey={itemAutoExpandKey(step.id, meta)}
+            findState={findState}
+            autoExpandKey={autoExpandKey}
+            nested
           />
-        ) : step.k === "plan" ? (
-          <Plan key={step.id} item={step.item} fresh={isFresh} findState={itemFindState(step.id, meta)} nested />
         ) : (
           <Think
             key={step.id}
@@ -2141,8 +2310,8 @@ function ProcessSteps({
             actions={actions}
             fresh={isFresh}
             nested
-            findState={itemFindState(step.id, meta)}
-            autoExpandKey={itemAutoExpandKey(step.id, meta)}
+            findState={findState}
+            autoExpandKey={autoExpandKey}
           />
         );
       })}
@@ -2166,76 +2335,7 @@ function ProcessGroup({
   autoExpandKey?: string | null | undefined;
 }) {
   const t = useT();
-  const api = useShell();
-  // An idle gap is still active. Only inspect explicit child choices when the
-  // segment ends, so an open output or diff survives the incoming reply.
-  const [wasActive, setWasActive] = useState(e.active);
-  const [keepOpen, setKeepOpen] = useState(false);
-  const [autoFold, setAutoFold] = useState(false);
-  if (wasActive !== e.active) {
-    setWasActive(e.active);
-    setAutoFold(!e.active);
-    const choices = api.ui.getState().open;
-    const prefix = `thread:${actions.agent.id}:`;
-    setKeepOpen(
-      !e.active &&
-        e.steps.some((step) => {
-          if (step.k === "plan") return false;
-          if (choices[`${prefix}${step.k}:${step.id}`]) return true;
-          return (
-            step.k === "tool" &&
-            step.item.diffs.length > 0 &&
-            groupDiffsByPath(step.item.diffs).some((diff, i) => choices[`${prefix}diff:${step.id}:${diff.path}:${i}`])
-          );
-        }),
-    );
-  }
-  const [open, toggle] = useFindAwareOpen(
-    actions.agent.id,
-    e.id,
-    (e.active && !e.computerLive) || keepOpen,
-    autoExpandKey,
-  );
-  if (open && autoFold) setAutoFold(false);
-
-  // Track which step IDs existed on first sight so newly spawned steps glide in once,
-  // then retire into `seenSteps` so virtualizer remounts never replay entrance animations.
-  const seenStepsRef = useRef<Set<string> | null>(null);
-  if (e.active && seenStepsRef.current === null) {
-    // When a single row becomes a group, keep that first row visible and
-    // let the second arrive like any later step. History mounts stay still.
-    const promoting = fresh && e.steps.length === 2;
-    seenStepsRef.current = new Set((promoting ? e.steps.slice(0, 1) : e.steps).map((s) => s.id));
-  }
-  const seenSteps = e.active ? seenStepsRef.current : null;
-  const hidden = useStreamHidden(e.active);
-  const wasHidden = useRef(hidden);
-  const catchingUp = hidden || wasHidden.current;
-  const unseenStepIds = useMemo(
-    () => (seenSteps ? e.steps.filter((s) => !seenSteps.has(s.id)).map((s) => s.id) : []),
-    [e.steps, seenSteps],
-  );
-  const [, setSeenStepsEpoch] = useState(0);
-  useEffect(() => {
-    wasHidden.current = hidden;
-    if (!seenSteps || unseenStepIds.length === 0) return;
-    if (catchingUp) {
-      for (const id of unseenStepIds) seenSteps.add(id);
-      return;
-    }
-    const timer = setTimeout(() => {
-      let added = false;
-      for (const id of unseenStepIds) {
-        if (!seenSteps.has(id)) {
-          seenSteps.add(id);
-          added = true;
-        }
-      }
-      if (added) setSeenStepsEpoch((v) => v + 1);
-    }, 320);
-    return () => clearTimeout(timer);
-  }, [catchingUp, hidden, seenSteps, unseenStepIds]);
-
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, e.id, autoExpandKey);
   const tasks = meta.nativeTasks;
   const hiddenTasks = !open && tasks ? e.steps.reduce((count, step) => count + (tasks.byItem.get(step.id) ?? 0), 0) : 0;
   const archivedPlan = useMemo(() => {
@@ -2251,7 +2351,7 @@ function ProcessGroup({
         return p.total > 0 ? t("plan.summary", { done: p.done, total: p.total }) : "";
       })()
     : "";
-  const isPureReasoning = e.stats.stepCount === 0 && !archivedPlan;
+  const isPureReasoning = e.reasoningCount === e.steps.length;
   const countsDigest = formatWorkCounts(t, e.stats);
   const workDigest = [countsDigest, planDigest].filter(Boolean).join(" · ");
   let primaryTitle: string;
@@ -2314,14 +2414,8 @@ function ProcessGroup({
           <Icon name="chev" cls="chv xs" />
         </span>
       </button>
-      <Collapsible
-        open={open}
-        className={
-          open ? "act-collapse" : autoFold ? "act-collapse proc-closing proc-auto-closing" : "act-collapse proc-closing"
-        }
-        startingStyle
-      >
-        <ProcessSteps steps={e.steps} actions={actions} meta={meta} seenSteps={catchingUp ? null : seenSteps} />
+      <Collapsible open={open} className={open ? "act-collapse" : "act-collapse proc-closing"} startingStyle>
+        <ProcessSteps steps={e.steps} actions={actions} meta={meta} active={e.active} open={open} />
       </Collapsible>
     </div>
   );
@@ -2343,7 +2437,7 @@ function Plan({
   nested?: boolean;
 }) {
   const t = useT();
-  const [open, toggle] = useFindAwareOpen(agentId ?? item.agentId, `plan:${item.id}`, false, autoExpandKey);
+  const [open, toggle] = useFindAwareOpen(agentId ?? item.agentId, `plan:${item.id}`, autoExpandKey);
   const { total, done, ratio, allDone } = planProgress(item.entries);
   if (total === 0) return null;
 
@@ -2608,7 +2702,7 @@ function QuestionEntry({
 }) {
   const t = useT();
   const locale = useLocale();
-  const [open, toggle] = useFindAwareOpen(actions.agent.id, `q:${item.id}`, false, autoExpandKey);
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `q:${item.id}`, autoExpandKey);
   const first = item.questions[0];
   if (item.status === "pending") {
     return (
@@ -2744,7 +2838,7 @@ function CompactNote({
 }) {
   const t = useT();
   const locale = useLocale();
-  const [open, toggle] = useFindAwareOpen(actions.agent.id, `compact:${id}`, false, autoExpandKey);
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `compact:${id}`, autoExpandKey);
   const { before, after, summary } = compact;
   const tokens = (value: string) => (/^\d+$/.test(value) ? formatNumber(Number(value), locale) : value);
   const range =
@@ -2803,7 +2897,9 @@ function Live({
   const showReconnect = useDelayedPending(reconnecting, LIVE_MIN_DWELL_MS);
   // A held phase may outlive its tool. Don't borrow the next phase's
   // visibility flag and flash the old path again between calls.
-  const showDetail = a === e.activity && !e.detailVisibleAbove;
+  const processId = e.detailProcessId;
+  const processOpen = useUi((s) => processId && s.open[threadOpenKey(e.turn.agentId, processId)]);
+  const showDetail = a === e.activity && !e.detailVisibleAbove && !processOpen;
   const reasoning = useStreamingItem(e.reasoning, a.kind === "thinking");
   const waiting = showReconnect || a.kind === "approval" || a.kind === "question";
   const replying = a.kind === "replying";
@@ -3705,6 +3801,7 @@ const ProseEntryBody = memo(function ProseEntryBody({
   const wasStreamingRef = useRef(e.item.streaming);
   if (e.item.streaming) wasStreamingRef.current = true;
   const usage = !e.foot?.computerLive && e.foot?.usage;
+  const goalDuration = completedGoal?.timeUsedSeconds ?? 0;
   const [localForking, setLocalForking] = useState(false);
   const forking = localForking || Boolean(forkingTurn);
   const [reverting, setReverting] = useState(false);
@@ -3842,15 +3939,17 @@ const ProseEntryBody = memo(function ProseEntryBody({
             <button
               type="button"
               className="goal-achieved-receipt"
+              aria-label={
+                goalDuration > 0
+                  ? t("goal.achievedIn", { duration: formatGoalDuration(goalDuration, locale) })
+                  : undefined
+              }
               disabled={!actions.openGoalEditor}
               onClick={() => actions.openGoalEditor?.()}
             >
               <Icon name="check" cls="xs" />
-              <span>
-                {completedGoal.timeUsedSeconds > 0
-                  ? t("goal.achievedIn", { duration: formatGoalDuration(completedGoal.timeUsedSeconds, locale) })
-                  : t("goal.achieved")}
-              </span>
+              <span>{t("goal.achieved")}</span>
+              {goalDuration > 0 ? <span className="num">{formatCompactDuration(goalDuration)}</span> : null}
             </button>
           ) : null}
           {branch && branch.total >= 2 ? <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} /> : null}
@@ -3929,6 +4028,8 @@ interface EntryViewProps {
   showBranchOnUser?: boolean | undefined;
   completedGoal?: NativeGoal | null | undefined;
 }
+
+const goalEventIcons = { started: "goal", paused: "pause", resumed: "play" } as const;
 
 const EntryView = memo(
   function EntryView({
@@ -4049,7 +4150,7 @@ const EntryView = memo(
             findState={findState}
           />
         );
-      case "note":
+      case "note": {
         if (e.compaction) {
           return (
             <CompactNote
@@ -4061,17 +4162,21 @@ const EntryView = memo(
             />
           );
         }
+        const event = e.item.goalEvent;
         return (
           <div
             className="decided"
+            data-goal-event={event}
             data-find-entry={e.id}
             data-find-hit={findState}
             data-fresh={fresh ? "true" : undefined}
           >
-            <Icon name="info" />
-            <span>{e.item.text}</span>
+            <Icon name={event ? goalEventIcons[event] : "info"} />
+            <span>{noteLabel(t, e.item)}</span>
+            {event ? <time>{clock(t, e.item.createdAt)}</time> : null}
           </div>
         );
+      }
       case "delegation": {
         const activeDelegId =
           meta.activeFindEntryId && e.items.some((it) => it.id === meta.activeFindEntryId)
@@ -4184,6 +4289,10 @@ function sameTaskStatus(entry: Entry, a?: ThreadTasks, b?: ThreadTasks) {
   return entry.k === "tool" ? same(entry.id) : entry.steps.every((step) => same(step.id));
 }
 
+function goalForEntry(entry: Entry, meta: ThreadMeta) {
+  return entry.k === "prose" && meta.goalReceipt?.entryId === entry.id ? meta.goalReceipt.goal : null;
+}
+
 // ThreadMeta is shared by the list, but each entry consumes only a small subset of it. Compare
 // those inputs per unit so an active task or find highlight does not invalidate the whole history.
 function sameEntryMeta(entry: Entry, previous: ThreadMeta, next: ThreadMeta): boolean {
@@ -4211,7 +4320,7 @@ function sameEntryMeta(entry: Entry, previous: ThreadMeta, next: ThreadMeta): bo
     ) {
       return false;
     }
-    if (entry.k === "prose" && previous.completedGoal !== next.completedGoal) return false;
+    if (goalForEntry(entry, previous) !== goalForEntry(entry, next)) return false;
   }
   if (entry.k === "approval") {
     if (previous.requestErrors[entry.item.requestId] !== next.requestErrors[entry.item.requestId]) return false;
@@ -4262,13 +4371,6 @@ function renderEntry(
       ? meta.turnBranches?.get(e.item.turnId)
       : undefined;
   const showBranchOnUser = e.k === "user" && !e.optimistic && Boolean(branch) && !turnsWithProseFoot.has(e.item.turnId);
-  const completedGoal =
-    e.k === "prose" &&
-    e.foot &&
-    meta.completedGoal &&
-    (meta.completedGoal.completedTurnId ? e.item.turnId === meta.completedGoal.completedTurnId : e.foot.latest)
-      ? meta.completedGoal
-      : null;
   return (
     <EntryView
       key={stableKey}
@@ -4289,7 +4391,7 @@ function renderEntry(
       findSubSig={findSubSig}
       branch={branch}
       showBranchOnUser={showBranchOnUser}
-      completedGoal={completedGoal}
+      completedGoal={goalForEntry(e, meta)}
     />
   );
 }
@@ -4536,7 +4638,7 @@ export function estimateUnitHeight(unit: ThreadUnit, containerWidth = DEFAULT_VI
       return Math.min(1400, Math.max(60, 28 + estLines * 25 + fenceBoost + tableBoost + (unit.entry.foot ? 28 : 0)));
     }
     case "process":
-      return unit.entry.active ? 44 + unit.entry.steps.length * (narrow ? 36 : 30) : 44;
+      return 44;
     case "tool":
       return narrow ? 44 : 38;
     case "live":
@@ -4583,7 +4685,15 @@ function renderThreadUnit(
       </div>
     );
   }
-  return <Fragment key={unit.key}>{renderEntry(unit.entry, actions, meta, freshIds, turnsWithProseFoot)}</Fragment>;
+  const content = renderEntry(unit.entry, actions, meta, freshIds, turnsWithProseFoot);
+  if (unit.entry.k === "user" || unit.entry.k === "prose") {
+    return (
+      <MessageFoldContext.Provider key={unit.key} value={`thread:${actions.agent.id}:message:${unit.entry.id}`}>
+        {content}
+      </MessageFoldContext.Provider>
+    );
+  }
+  return <Fragment key={unit.key}>{content}</Fragment>;
 }
 
 type ThreadUnitContentProps = {
@@ -4635,6 +4745,12 @@ function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor):
   return scroller.scrollTop + (rect.top - viewport.top) / scale - offset;
 }
 
+interface VirtualThreadWindow {
+  items: VirtualItem[];
+  indexes: number[];
+  height: number;
+}
+
 const VirtualizedThreadUnits = forwardRef<
   ThreadViewHandle,
   {
@@ -4672,8 +4788,7 @@ const VirtualizedThreadUnits = forwardRef<
   const widthBucketRef = useRef(threadWidthBucket(DEFAULT_VIRTUAL_RECT.width));
   const [mountedScrollEl, setMountedScrollEl] = useState<HTMLDivElement | null>(() => scrollRef.current);
   const [scrollMargin, setScrollMargin] = useState(0);
-  const lastValidItemsRef = useRef<VirtualItem[]>([]);
-  const lastTotalSizeRef = useRef(0);
+  const lastWindow = useRef<VirtualThreadWindow | null>(null);
   const refineRafRef = useRef<number | null>(null);
   const agentIdRef = useRef(actions.agent.id);
   agentIdRef.current = actions.agent.id;
@@ -5002,29 +5117,32 @@ const VirtualizedThreadUnits = forwardRef<
     return saved.scrollTop;
   }, [computeEstimatedTailOffset, estimateUnit, initialPinned, mountedScrollEl, scrollRef, units]);
 
-  // A tail disclosure can move the first visible row each frame. Retain
-  // the mounted window while it still covers the viewport, so opening and
-  // reversing don't repeatedly tear down and recreate nearby Markdown.
-  const [foldWindow, setFoldWindow] = useState<number[] | null>(null);
+  // Retain the mounted rows only while they cover the viewport. A stale
+  // minimum height would hide a shrinking fold from the column observer,
+  // leaving the virtualizer to move the reader on the next measurement.
+  const [fold, setFold] = useState<{ firstKey: string | undefined; indexes: number[] } | null>(null);
+  // A prepend changes the meaning of every captured index.
+  const foldWindow = fold?.firstKey === firstKey ? fold?.indexes : undefined;
   useEffect(() => {
-    if (!foldWindow) return;
-    const timer = setTimeout(() => setFoldWindow(null), THREAD_DISCLOSURE_MS);
-    return () => clearTimeout(timer);
-  }, [foldWindow]);
+    if (!fold) return;
+    return afterThreadDisclosure(() => setFold(null));
+  }, [fold]);
   const extractRange = useCallback<typeof defaultRangeExtractor>(
     (range) => {
       const first = foldWindow?.[0];
+      const last = foldWindow?.at(-1);
       if (
         foldWindow &&
         first !== undefined &&
-        foldWindow.at(-1) === range.count - 1 &&
-        range.startIndex >= first &&
-        range.startIndex - first <= range.overscan * 2
+        last !== undefined &&
+        last < range.count &&
+        (hasReadingFold(scrollRef.current) ||
+          (range.endIndex <= last && range.startIndex >= first && range.startIndex - first <= range.overscan * 2))
       )
         return foldWindow;
       return defaultRangeExtractor(range);
     },
-    [foldWindow],
+    [foldWindow, scrollRef],
   );
   const virtualizer = useVirtualizer({
     count: units.length,
@@ -5038,8 +5156,9 @@ const VirtualizedThreadUnits = forwardRef<
     rangeExtractor: extractRange,
     // Rows are in normal flow. While reading, compensate new overscan rows
     // and late resizes above the reader in the same paint as their layout.
-    // The live tail still batches measurements outside observer delivery.
-    useAnimationFrameWithResizeObserver: pinned,
+    // Measure incoming overscan before a fold releases its height guard.
+    // A stale estimate here can otherwise restore several screens of space.
+    useAnimationFrameWithResizeObserver: pinned && !foldWindow,
     scrollMargin,
     initialRect,
     initialOffset: computeInitialOffset,
@@ -5055,10 +5174,14 @@ const VirtualizedThreadUnits = forwardRef<
     previousFirstKey.current = firstKey;
   }, [firstKey]);
 
-  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
     const scroller = scrollRef.current;
     if (!scroller || tabHidden || scroller.clientHeight <= 0) return false;
-    if (scroller.dataset.restoringAnchor === "true" || isKeyboardAnimating()) return false;
+    if (scroller.dataset.restoringAnchor === "true" || hasReadingFold(scroller) || isKeyboardAnimating()) return false;
+    // While following, the browser already clamps to a shrinking bottom.
+    // A delayed negative correction would apply the shrink a second time,
+    // sometimes against a stale minimum height, then glide back down.
+    if (pinned && delta < 0) return false;
     const scrollOffset = instance.scrollOffset ?? 0;
     // TanStack records the measurement immediately after this predicate runs.
     const isFirstMeasure = !instance.itemSizeCache.has(item.key);
@@ -5123,15 +5246,31 @@ const VirtualizedThreadUnits = forwardRef<
 
   const liveItems = virtualizer.getVirtualItems();
   const liveTotalSize = virtualizer.getTotalSize();
-  if (liveItems.length > 0 && !tabHidden) {
-    lastValidItemsRef.current = liveItems;
-    lastTotalSizeRef.current = liveTotalSize;
+  // Detaching the scroller loses the space below the list. Its temporary
+  // clamped range mounts extra Markdown rows on hide and drops them on reveal.
+  // Preserve the measured tail until reattachment, unless the history changed.
+  const previous = lastWindow.current;
+  let windowRows: VirtualThreadWindow;
+  if (
+    previous &&
+    !virtualizer.scrollElement &&
+    previous.items.at(-1)?.index === units.length - 1 &&
+    previous.items.every((item) => units[item.index]?.key === item.key)
+  ) {
+    windowRows = previous;
+  } else if (liveItems.length) {
+    // Keep the virtualizer's stable index array across measurement updates.
+    windowRows = { items: liveItems, indexes: virtualizer.getVirtualIndexes(), height: liveTotalSize };
+    if (!tabHidden) lastWindow.current = windowRows;
+  } else {
+    const items = previous?.items.filter((item) => item.index < units.length) ?? [];
+    windowRows = {
+      items,
+      indexes: items.map((item) => item.index),
+      height: Math.max(liveTotalSize, previous?.height ?? 0),
+    };
   }
-
-  // Keep the same positioned container structure across keep-alive display:none hides so entries
-  // never unmount/remount or replay entrance animations when switching tabs.
-  const vItems = liveItems.length > 0 ? liveItems : lastValidItemsRef.current.filter((vi) => vi.index < units.length);
-  const totalHeight = liveItems.length > 0 ? liveTotalSize : Math.max(liveTotalSize, lastTotalSizeRef.current);
+  const { items: vItems, indexes, height: totalHeight } = windowRows;
   // Releasing the old minimum in a synchronous row correction would resize
   // the observed parent column inside ResizeObserver delivery. Defer only
   // this floor, never the row offsets or the reader's scroll adjustment.
@@ -5147,10 +5286,7 @@ const VirtualizedThreadUnits = forwardRef<
   const liveTail = pinned && last?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
-  // The virtualizer publishes new measurements on each frame of a row
-  // transition. Its index list stays stable until the visible range changes.
   // Only the outer spacer needs the changing heights, except for iOS holds.
-  const indexes = liveItems.length ? virtualizer.getVirtualIndexes() : vItems.map((vi) => vi.index);
   const firstMargin = Math.min(0, before);
   const measureElement = virtualizer.measureElement;
   const rows = useMemo(() => {
@@ -5204,18 +5340,17 @@ const VirtualizedThreadUnits = forwardRef<
       ref={listRef}
       className="thread-vlist"
       onClickCapture={(event) => {
-        if (
-          last?.index === units.length - 1 &&
-          event.target instanceof Element &&
-          event.target.closest(THREAD_DISCLOSURE_SELECTOR)
-        ) {
-          setFoldWindow(indexes.slice());
+        if (event.target instanceof Element && event.target.closest(THREAD_DISCLOSURE_SELECTOR)) {
+          setFold({ firstKey, indexes: indexes.slice() });
         }
       }}
       style={{
-        // Live previews and automatic folds shrink between virtual measurements.
+        // Live previews and closing disclosures shrink between virtual measurements.
         // Let the mounted tail set the bottom while the thread follows it.
-        minHeight: liveTail || indexes === foldWindow ? undefined : minHeight,
+        minHeight:
+          liveTail || indexes === foldWindow || (foldWindow && pinned && last?.index === units.length - 1)
+            ? undefined
+            : minHeight,
         paddingTop: Math.max(0, before),
         paddingBottom: after,
       }}

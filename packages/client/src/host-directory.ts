@@ -759,6 +759,7 @@ export function createHostDirectoryStore(
     if (prefixOrTag === "accountQuotas:") {
       const scope = sourceId(entry.store.getState(), entry.binding) ?? entry.key;
       resources.invalidate(`accountQuotas:${scope}`, { ...invOpts, exact: true });
+      resources.invalidate(`accountQuotas:${scope}:`, { ...invOpts, exact: false });
       return;
     }
     const colon = prefixOrTag.indexOf(":");
@@ -8489,13 +8490,13 @@ export function createHostDirectoryStore(
       }
       return target.store.client.getUsageSummary(query, signal);
     },
-    async getUsageQuotas(signal) {
+    async getUsageQuotas(signal, refresh) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.getUsageQuotas) {
         throw new HostRequestError(404, "usage_unavailable", "Account quotas are unavailable on this Host");
       }
-      return target.store.client.getUsageQuotas(signal);
+      return target.store.client.getUsageQuotas(signal, refresh);
     },
     async updateUsageBudget(config, signal) {
       const target = activePrimaryEntry();
@@ -8710,15 +8711,18 @@ export function createHostDirectoryStore(
           throw new HostRequestError(400, "studio_host_mismatch", "Studio resources must share a Host");
         return target.value;
       };
+      const localize = (request: typeof input) => {
+        const req =
+          "capture" in request
+            ? { ...request, capture: { ...request.capture, targetId: local(request.capture.targetId) } }
+            : request;
+        return "agentId" in req && req.agentId ? { ...req, agentId: local(req.agentId) } : req;
+      };
       const req =
-        "capture" in input
-          ? { ...input, capture: { ...input.capture, targetId: local(input.capture.targetId) } }
-          : input;
-      const result = await entry.store.client.studio(
-        value,
-        "agentId" in req && req.agentId ? { ...req, agentId: local(req.agentId) } : req,
-        signal,
-      );
+        input.action === "get" && input.captureOperation
+          ? { ...input, captureOperation: localize(input.captureOperation) as typeof input.captureOperation }
+          : localize(input);
+      const result = await entry.store.client.studio(value, req, signal);
       return { ...result, projects: result.projects.map((p) => ({ ...p, workspaceId: id })) };
     },
     async studioAssets(id, signal) {
@@ -8736,6 +8740,12 @@ export function createHostDirectoryStore(
     async studioWallpaper(ws, id, file, signal) {
       const { entry, value } = route(ws);
       return entry.store.client.studioWallpaper(value, id, file, signal);
+    },
+    async studioCameraChunks(id, input, data, signal) {
+      const { entry, value } = route(id);
+      if (entry !== local || !entry.store.client.studioCameraChunks)
+        throw new HostRequestError(403, "studio_forbidden", "Camera uploads require a local workspace");
+      return entry.store.client.studioCameraChunks(value, input, data, signal);
     },
     async studioCamera(id, project, take, blob, offset, signal) {
       const { entry, value } = route(id);
