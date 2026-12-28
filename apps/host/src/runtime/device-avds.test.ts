@@ -1,0 +1,79 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { NativeAvdName, type NativeInventory, NativeRequest } from "@ramulus/core";
+import { expect, it, vi } from "vitest";
+import { avdTools, manageAvd } from "./device-avds.ts";
+
+it("rejects unsafe virtual device names and arbitrary image packages", () => {
+  for (const name of ["../demo", "a\nb", "-unsafe", "CON", "a.", "", "a b"])
+    expect(NativeAvdName.safeParse(name).success).toBe(false);
+  expect(
+    NativeRequest.safeParse({
+      instance: crypto.randomUUID(),
+      commandId: `c-${crypto.randomUUID()}`,
+      action: { kind: "avdImage", id: "avd:image", image: "platform-tools" },
+    }).success,
+  ).toBe(false);
+});
+it.skipIf(process.platform === "win32")(
+  "requires a stopped AVD and typed name, and blocks image installs outside the offered package",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "native-avds-"));
+    try {
+      const env = { ANDROID_HOME: root, ANDROID_AVD_HOME: root, PATH: root, HOME: root };
+      const profile = join(root, "Phone.avd");
+      mkdirSync(profile);
+      writeFileSync(join(root, "Phone.ini"), `path=${profile}`);
+      writeFileSync(join(profile, "config.ini"), "hw.device.name=pixel_6");
+      for (const name of ["avdmanager", "sdkmanager"])
+        writeFileSync(join(root, name), `#!/bin/sh\necho "$@" >> "${root}/calls"\n`, { mode: 0o755 });
+      const before: NativeInventory = {
+        instance: "test",
+        devices: [{ kind: "avd", id: "avd:Phone", name: "Phone", state: "stopped", detail: "android-36" }],
+        issues: [],
+      };
+      const discover = vi.fn(async () => before);
+      const remove = { kind: "avdDelete", id: "avd:Phone", confirmName: "Phone" } as const;
+      expect(await manageAvd(env, root, { ...remove, confirmName: "phone" }, discover)).toBe("unavailable");
+      discover.mockResolvedValueOnce({
+        ...before,
+        devices: [
+          {
+            kind: "android",
+            avd: "Phone",
+            id: "android:2:emulator-5554",
+            name: "Phone",
+            detail: "emulator-5554",
+            state: "ready",
+          },
+        ],
+      });
+      expect(await manageAvd(env, root, remove, discover)).toBe("unavailable");
+      discover.mockResolvedValueOnce({ ...before, issues: ["adb"] });
+      expect(await manageAvd(env, root, remove, discover)).toBe("unavailable");
+      expect(
+        await manageAvd(
+          env,
+          root,
+          { kind: "avdImage", id: "avd:image", image: "system-images;android-30;default;x86_64" },
+          discover,
+        ),
+      ).toBe("unavailable");
+      const lock = join(profile, "hardware-qemu.ini.lock");
+      writeFileSync(lock, "");
+      expect(await manageAvd(env, root, remove, discover)).toBe("unavailable");
+      rmSync(lock);
+      const image = (await avdTools(env))!.install!;
+      expect(await manageAvd(env, root, { kind: "avdImage", id: "avd:image", image }, discover)).toBe("manual");
+      discover.mockResolvedValueOnce(before).mockResolvedValueOnce({ ...before, devices: [] });
+      expect(await manageAvd(env, root, remove, discover)).toBe("ok");
+      expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n")).toEqual([
+        `--sdk_root=${root} --install ${image}`,
+        "delete avd -n Phone",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

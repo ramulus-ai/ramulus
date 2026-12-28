@@ -125,6 +125,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "mobileTools.start": "Запустить",
   "mobileTools.stopping": "Выключение…",
   "mobileTools.failed": "Ошибка операции. Проверьте соединение и обновите список.",
+  "mobileTools.screenFailed": "Не удалось загрузить экран",
   "mobileTools.screen": "Экран",
   "mobileTools.logs": "Свежие записи",
   "mobileTools.filterLogs": "Фильтр журналов…",

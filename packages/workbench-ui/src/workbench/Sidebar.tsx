@@ -25,6 +25,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import { assignmentCompanion } from "../companion/companion-ref.ts";
 import { formatUserError } from "../errors.ts";
@@ -409,6 +410,7 @@ export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
         options={segs}
         onChange={(k) => api.ui.getState().set(() => ({ wbStatus: k }))}
       />
+      <div className="wb-view-slot" />
     </>
   );
 });
@@ -899,9 +901,13 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     },
     [api.host, cancelAgentPrefetch],
   );
-  const attachHeader = useCallback(
+  // Keep the controls on the sidebar material. Only the rows scroll, so a
+  // translucent header never needs a second tint to cover passing text.
+  const [headerSlot, setHeaderSlot] = useState<HTMLElement | null>(null);
+  const attachList = useCallback(
     (node: HTMLDivElement | null) => {
       const list = node?.closest<HTMLElement>(".sbb") ?? null;
+      setHeaderSlot(list?.closest(".sb")?.querySelector<HTMLElement>(".wb-view-slot") ?? null);
       scrollRef.current = list;
       list?.addEventListener("scroll", cancelAgentPrefetch, { passive: true });
       return () => {
@@ -1066,11 +1072,11 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
   // Workspaces with visible activity stay open while their other rows disappear.
   // Animate those height changes alongside the normal disclosure transitions.
   const resizing = useRef<{ list: HTMLElement; height: number }[]>([]);
-  const toggleWorktrees = (button: HTMLButtonElement) => {
-    if (typeof button.animate === "function" && !prefersReducedMotion()) {
-      const lists = button
-        .closest(".sbb")
-        ?.querySelectorAll<HTMLElement>('.sb-ws-group > .sb-collapse[data-open="true"] > .sb-collapse-inner');
+  const toggleWorktrees = () => {
+    if (typeof scrollRef.current?.animate === "function" && !prefersReducedMotion()) {
+      const lists = scrollRef.current?.querySelectorAll<HTMLElement>(
+        '.sb-ws-group > .sb-collapse[data-open="true"] > .sb-collapse-inner',
+      );
       resizing.current = Array.from(lists ?? [], (list) => ({ list, height: list.offsetHeight }));
     }
     setFolds(folded ? null : {});
@@ -1118,8 +1124,8 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
   const hasRemoteHost = Boolean(hostSources?.some((src) => !src.local));
   const multiHost = labels.multiple;
 
-  const renderViewHeader = (foldLabel: string, collapsed: boolean, toggleFold: (button: HTMLButtonElement) => void) => (
-    <div ref={attachHeader} className="sh sb-proj-head">
+  const renderViewHeader = (foldLabel: string, collapsed: boolean, toggleFold: () => void) => (
+    <div className="sh sb-proj-head">
       {tier === "mobile" ? (
         <span className="t">{t("wb.projects")}</span>
       ) : (
@@ -1132,7 +1138,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
         aria-label={foldLabel}
         data-tip={foldLabel}
         disabled={!orderedProjects.length || (!visibleProjects.length && !visibleUnboundSessions.length)}
-        onClick={(e) => toggleFold(e.currentTarget)}
+        onClick={toggleFold}
       >
         <Icon name="collapseAll" cls="sm" />
       </button>
@@ -1653,9 +1659,11 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     const label = threads
       ? t(collapsed ? (folds ? "wb.restoreProjects" : "wb.expandProjects") : "wb.foldProjects")
       : t(folded ? "wb.restoreTree" : "wb.foldTree");
+    const header = renderViewHeader(label, collapsed, threads ? toggleProjects : toggleWorktrees);
     return (
       <>
-        {renderViewHeader(label, collapsed, threads ? toggleProjects : toggleWorktrees)}
+        <div hidden ref={attachList} />
+        {headerSlot ? createPortal(header, headerSlot) : header}
         {hiddenByFilter && tier !== "mobile" ? (
           <button
             type="button"

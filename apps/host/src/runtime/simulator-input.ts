@@ -6,7 +6,8 @@ import { nativeBinary, nativeRun } from "./native-tools.ts";
 import { display, screen, simulatorReply } from "./simulator-session.ts";
 
 type Env = NodeJS.ProcessEnv;
-type Gesture = Exclude<NativeDeviceAction, { kind: "start" | "stop" }>;
+type Gesture = Extract<NativeDeviceAction, { kind: "tap" | "swipe" | "key" }>;
+type Input = Gesture | Extract<NativeDeviceAction, { kind: "text" | "rotate" }>;
 type State = NativeResult["state"];
 
 // "axe" also names unrelated tools. Resolve links and verify the publisher
@@ -80,7 +81,7 @@ export async function sendSimulatorInput(
   env: Env,
   path: string,
   udid: string,
-  input: Gesture,
+  input: Input,
   matchBooted: () => Promise<boolean>,
   run = nativeRun,
   session?: { request: (command: string[]) => Promise<unknown> },
@@ -105,6 +106,25 @@ export async function sendSimulatorInput(
     .catch(() => null);
   if (!(await booted) || !info || info.udid.toUpperCase() !== udid.toUpperCase()) return "unavailable";
   const panel = info.activeScreen;
+  if (input.kind === "text" || input.kind === "rotate") {
+    if (input.kind === "rotate" && input.direction !== "left" && input.direction !== "right") return "unavailable";
+    const flags = input.kind === "text" ? ["type", "--stdin", "--input-mode", "selected"] : ["rotate", input.direction];
+    try {
+      const bytes = await run(
+        clean,
+        path,
+        ["--output", "json", ...flags, ...target, "--screen-id", String(panel.id), "--screen-uuid", panel.uuid],
+        {
+          timeout: 15000,
+          ...(input.kind === "text" ? { stdin: input.text } : {}),
+        },
+      );
+      simulatorReply(bytes, input.kind === "text" ? "type" : "rotate");
+      return "ok";
+    } catch {
+      return "unknown";
+    }
+  }
   const args = gesture(input, panel);
   if (!args) return "unavailable";
   // Bind the actual injection to the same screen, even if the active panel

@@ -113,6 +113,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "mobileTools.start": "시작",
   "mobileTools.stopping": "종료 중…",
   "mobileTools.failed": "작업에 실패했습니다. 연결을 확인하고 새로 고치세요.",
+  "mobileTools.screenFailed": "화면을 불러올 수 없습니다",
   "mobileTools.screen": "화면",
   "mobileTools.logs": "최근 로그",
   "mobileTools.filterLogs": "로그 필터링…",

@@ -111,6 +111,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "mobileTools.start": "啟動",
   "mobileTools.stopping": "關機中…",
   "mobileTools.failed": "操作失敗，請檢查連線後重新整理。",
+  "mobileTools.screenFailed": "無法載入畫面",
   "mobileTools.screen": "畫面",
   "mobileTools.logs": "最近記錄",
   "mobileTools.filterLogs": "篩選記錄…",

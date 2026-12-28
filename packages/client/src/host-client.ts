@@ -217,18 +217,29 @@ import {
   MediaPlaybackInfo,
   MediaStreamTicket,
   ModelEffortOptions,
+  NATIVE_APK_MAX_BYTES,
+  NATIVE_FILE_MAX_BYTES,
+  NATIVE_PREVIEW_TYPE,
+  NATIVE_VIDEO_TYPE,
+  type NativeApkRequest,
+  NativeApps,
   NativeCliReport,
+  NativeFiles,
   NativeImportBatchResult,
   type NativeImportItemSpec,
   NativeInventory,
   NativeInventorySnapshot,
   type NativeInventorySource,
   NativeLogs,
+  type NativeRead,
   type NativeRequest,
   NativeResult,
   NativeRoutes,
   NativeSessionSummary,
+  NativeSnapshots,
   NativeSyncStatus,
+  type NativeUpload,
+  type NativeVideoFrame,
   type NotificationClearInput,
   NotificationListResponse,
   type NotificationReadAllInput,
@@ -372,6 +383,8 @@ import {
 import { z } from "zod";
 import { type BrowserClient, createBrowserClient } from "./browser-client.ts";
 import { type ComputerClient, createComputerClient } from "./computer-client.ts";
+import { devicePreview } from "./device-preview.ts";
+import { deviceVideo } from "./device-video.ts";
 import {
   CommandOutcomeUnknownError,
   HostEventDecodeError,
@@ -1548,7 +1561,20 @@ export interface HostClient {
   nativeDevices?: {
     list(signal?: AbortSignal): Promise<NativeInventory>;
     screen(id: string, signal?: AbortSignal, previous?: Blob): Promise<Blob>;
+    preview?(id: string, signal: AbortSignal): AsyncIterable<Blob>;
+    video?(id: string, avd: string, signal: AbortSignal): AsyncIterable<NativeVideoFrame>;
     logs(id: string, signal?: AbortSignal): Promise<{ text: string }>;
+    snapshots?(id: string, avd: string, signal?: AbortSignal): Promise<NativeSnapshots>;
+    apps?(id: string, signal?: AbortSignal): Promise<NativeApps>;
+    artwork?(
+      input: Extract<NativeRead, { kind: "appIcon" | "snapshotImage" }>,
+      signal: AbortSignal,
+    ): Promise<Blob | null>;
+    files?(id: string, avd: string, signal: AbortSignal): Promise<NativeFiles>;
+    download?(id: string, avd: string, name: string, signal: AbortSignal): Promise<Blob>;
+    upload?(input: Omit<NativeUpload, "digest">, file: Blob, signal: AbortSignal): Promise<NativeResult>;
+    cancelUpload?(key: Pick<NativeResult, "instance" | "commandId">): Promise<NativeResult>;
+    installApk?(input: NativeApkRequest, file: Blob, signal?: AbortSignal): Promise<NativeResult>;
     perform(input: NativeRequest, signal?: AbortSignal): Promise<NativeResult>;
     result(key: Pick<NativeRequest, "instance" | "commandId">, signal?: AbortSignal): Promise<NativeResult>;
   };
@@ -2463,7 +2489,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const isSse = headers.get("accept")?.toLowerCase().includes("text/event-stream") === true;
     const isDuplex = headers.get("accept")?.toLowerCase() === "application/x-ramulus-terminal-v1";
     const isStreamingRead =
-      isSse || isDuplex || headers.get("accept") === QWEN_PCM_TYPE || path.includes("/stream-http");
+      isSse ||
+      isDuplex ||
+      headers.get("accept") === NATIVE_PREVIEW_TYPE ||
+      headers.get("accept") === NATIVE_VIDEO_TYPE ||
+      headers.get("accept") === QWEN_PCM_TYPE ||
+      path.includes("/stream-http");
     const isRead = method === "GET" || method === "HEAD";
     const canRetry = isRead && retry !== false && !isStreamingRead;
     const priority = isStreamingRead ? 0 : classifyRequestPriority(method, path, headers);
@@ -3084,6 +3115,10 @@ export function createHostClient(options: HostClientOptions): HostClient {
     return params.size ? `${route}?${params}` : route;
   }
 
+  const conserveDeviceBandwidth = () => {
+    const mode = options.getLowBandwidthMode?.() ?? "auto";
+    return mode === "on" || (mode === "auto" && !!options.getLinkQuality?.().constrained);
+  };
   const frameDigests = new WeakMap<Blob, { id: string; digest: string }>();
   const operatorAvailable = !options.agentToken && (options.token || options.getToken) && isLoopbackOrigin(base);
   const browserStepUpCapable = !options.agentToken && !options.device && !options.token && !options.getToken;
@@ -4650,6 +4685,38 @@ export function createHostClient(options: HostClientOptions): HostClient {
     getNativeCliTools: (signal) => json(NativeCliReport, SystemDoctorRoutes.nativeCli, operator(signal)),
     nativeDevices: {
       list: (signal) => json(NativeInventory, NativeRoutes.inventory, operator(signal)),
+      async *video(id, avd, signal) {
+        if (conserveDeviceBandwidth()) return;
+        const frames = deviceVideo(
+          (readSignal) =>
+            request(NativeRoutes.read, {
+              ...operator(readSignal, "POST", { id, avd, kind: "video" }),
+              headers: { accept: NATIVE_VIDEO_TYPE },
+              retry: false,
+            }),
+          signal,
+        );
+        for await (const frame of frames) {
+          if (conserveDeviceBandwidth()) return;
+          yield frame;
+        }
+      },
+      async *preview(id, signal) {
+        if (conserveDeviceBandwidth()) return;
+        const frames = devicePreview(
+          (readSignal) =>
+            request(NativeRoutes.read, {
+              ...operator(readSignal, "POST", { id, kind: "preview" }),
+              headers: { accept: NATIVE_PREVIEW_TYPE },
+              retry: false,
+            }),
+          signal,
+        );
+        for await (const frame of frames) {
+          if (conserveDeviceBandwidth()) return;
+          yield frame;
+        }
+      },
       screen: async (id, signal, previous) => {
         const known = previous && frameDigests.get(previous);
         const match = known?.id === id ? known.digest : undefined;
@@ -4666,6 +4733,61 @@ export function createHostClient(options: HostClientOptions): HostClient {
         return frame;
       },
       logs: (id, signal) => json(NativeLogs, NativeRoutes.read, operator(signal, "POST", { id, kind: "logs" })),
+      snapshots: (id, avd, signal) =>
+        json(NativeSnapshots, NativeRoutes.read, operator(signal, "POST", { id, avd, kind: "snapshots" })),
+      async artwork(input, signal) {
+        const response = await request(NativeRoutes.read, { ...operator(signal, "POST", input), retry: false });
+        if (response.status === 204) return null;
+        if (!/^image\/(png|webp|jpeg)\b/.test(response.headers.get("content-type") ?? ""))
+          throw new HostRequestError(502, "invalid_frame", "Invalid device artwork");
+        return measureBody(response, response.blob());
+      },
+      apps: (id, signal) => json(NativeApps, NativeRoutes.read, operator(signal, "POST", { id, kind: "apps" })),
+      files: (id, avd, signal) =>
+        json(NativeFiles, NativeRoutes.read, operator(signal, "POST", { id, avd, kind: "files" })),
+      async download(id, avd, name, signal) {
+        const response = await request(NativeRoutes.read, {
+          ...operator(signal, "POST", { kind: "download", id, avd, name }),
+          retry: false,
+          timeoutMs: 90000,
+        });
+        const blob = await measureBody(response, response.blob());
+        if (
+          blob.type !== "application/octet-stream" ||
+          blob.size > NATIVE_FILE_MAX_BYTES ||
+          response.headers.get("etag") !== `"${await deviceFileDigest(blob)}"`
+        )
+          throw new HostRequestError(502, "invalid_file", "Invalid device file");
+        return blob;
+      },
+      async upload(input, file, signal) {
+        if (file.size > NATIVE_FILE_MAX_BYTES) throw new RangeError("Invalid file size");
+        const digest = await deviceFileDigest(file);
+        signal.throwIfAborted();
+        const body = new FormData();
+        body.set("request", JSON.stringify({ ...input, digest }));
+        body.set("file", file, "upload.bin");
+        return json(NativeResult, NativeRoutes.upload, {
+          ...operator(signal, "POST"),
+          body,
+          retry: false,
+          timeoutMs: 180000,
+        });
+      },
+      cancelUpload: (key) =>
+        json(NativeResult, NativeRoutes.cancelUpload, { ...operator(undefined, "POST", key), retry: false }),
+      installApk: async (input, file, signal) => {
+        if (!file.size || file.size > NATIVE_APK_MAX_BYTES) throw new RangeError("Invalid APK size");
+        const body = new FormData();
+        body.set("request", JSON.stringify(input));
+        body.set("apk", file, "app.apk");
+        return json(NativeResult, NativeRoutes.apk, {
+          ...operator(signal, "POST"),
+          body,
+          retry: false,
+          timeoutMs: 180_000,
+        });
+      },
       perform: (input, signal) =>
         json(NativeResult, NativeRoutes.perform, { ...operator(signal, "POST", input), retry: false }),
       result: ({ instance, commandId }, signal) =>
@@ -6805,4 +6927,9 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }
     },
   };
+}
+
+async function deviceFileDigest(blob: Blob) {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()));
+  return Array.from(bytes, (x) => x.toString(16).padStart(2, "0")).join("");
 }

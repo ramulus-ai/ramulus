@@ -34,7 +34,7 @@ impl UnchangedFrames {
         };
         if previous.geometry_epoch == sample.geometry_epoch
             && previous.blackout_gen == sample.blackout_gen
-            && same_pixels(&previous.buffer, &sample.buffer)
+            && same_pixels(&previous.buffer, &sample.buffer, super::K_CV_PIXEL_FORMAT_420F)
         {
             return true;
         }
@@ -44,7 +44,8 @@ impl UnchangedFrames {
     }
 }
 
-fn same_pixels(a: &CVPixelBuffer, b: &CVPixelBuffer) -> bool {
+// Each producer accepts BGRA and its own NV12 pixel range.
+pub(super) fn same_pixels(a: &CVPixelBuffer, b: &CVPixelBuffer, nv12_format: u32) -> bool {
     let format = a.pixel_format();
     let width = a.width();
     let height = a.height();
@@ -64,7 +65,7 @@ fn same_pixels(a: &CVPixelBuffer, b: &CVPixelBuffer) -> bool {
             height,
         );
     }
-    if format != super::K_CV_PIXEL_FORMAT_420F || a.plane_count() != 2 || b.plane_count() != 2 {
+    if format != nv12_format || a.plane_count() != 2 || b.plane_count() != 2 {
         return false;
     }
     for (plane, bytes, rows) in [(0, width, height), (1, width.div_ceil(2) * 2, height.div_ceil(2))] {
@@ -166,7 +167,7 @@ mod tests {
                     lock.as_slice_mut().unwrap()[offset] = 129;
                 }
             }
-            assert!(!same_pixels(&next.buffer, &changed.buffer));
+            assert!(!same_pixels(&next.buffer, &changed.buffer, K_CV_PIXEL_FORMAT_420F));
             let changed = WindowSample {
                 buffer: changed.buffer,
                 ..next.clone()
@@ -217,6 +218,7 @@ mod tests {
                         capture_ts_us: pts,
                         geometry_epoch: 1,
                         is_config_change: false,
+                        output_slot: None,
                         submitted_at: Instant::now(),
                     },
                 )
@@ -253,7 +255,8 @@ mod tests {
         assert!(!rows_match(&[], 2, &[], 2, 2, 2));
         assert!(!same_pixels(
             &sample(K_CV_PIXEL_FORMAT_420F).buffer,
-            &sample(u32::from_be_bytes(*b"BGRA")).buffer
+            &sample(u32::from_be_bytes(*b"BGRA")).buffer,
+            K_CV_PIXEL_FORMAT_420F
         ));
     }
 }

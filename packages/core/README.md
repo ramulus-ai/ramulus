@@ -4,6 +4,20 @@
 
 The native contracts distinguish connected Android transports, saved AVDs and iOS simulators. The optional `androidApi` field carries the API level of a matched emulator when known. Install plans enumerate supported packages. An in-progress receipt can identify the current component. Device actions and installer requests are strict unions with a Host instance and command ID. The optional `simulatorInput` field distinguishes available AXe, setup and incompatible installations. Missing capability means view only. Simulator taps and swipes carry `frame` dimensions in screenshot pixels. Android keeps its existing payload.
 
+An optional `androidVideo` capability enables a `video` read with a live device ID and AVD name. The v1 binary format uses a 16-byte big-endian header with a 32-bit byte count, one flags byte (bit 0 for an independent picture, bits 1–2 for counterclockwise quarter turns), three zero bytes and a 64-bit capture time in microseconds. Each payload is one H.264 Annex B access unit up to 8 MiB. Empty packets indicate liveness only.
+
+`NativeVideoPackets.push(bytes)` copies borrowed input. With `push(bytes, "take")`, the caller gives up ownership. A single validated packet occupying an entire `ArrayBuffer` can then pass through unchanged. Fragmented packets, coalesced packets and partial views still yield separate buffers so the consumer can transfer each one independently.
+
+The optional `androidPreview` capability enables a `preview` read on the existing operator route. Each packet starts with a big-endian 32-bit unsigned length, followed by one JPEG or PNG. Zero confirms the previous image. The reserved length `0xffffffff` requests a new authorized read. The optional `androidContact` flag covers single-pointer `contact` actions. One UUID links down, move and up or cancel on the same transport. An emulator with the selected ADB Keyboard input method can advertise `androidIme: "adbKeyboard"` for committed UTF-8 input.
+
+The optional inventory fields `androidArtwork`, `androidFiles` and `avdManager` cover launcher and snapshot images, single-file transfers and virtual device management. A snapshot image request identifies the AVD, name and save time. A file request carries a validated leaf name within `/sdcard/Download`. The 32 MiB upload contract includes the digest and an explicit replacement flag. AVD actions use advertised image IDs and require a matching name for deletion.
+
+The optional `NativeInventory.management` flag advertises simulator lifecycle actions, package reads and actions, device controls and the Android APK route. Clients should hide these actions when the flag is absent. The Host validates app identifiers and limits text to 256 UTF-8 bytes and APKs to 128 MiB. Erasing a stopped simulator requires its exact name alongside its ID.
+
+The optional `androidKeyboard` and `apkLaunch` flags enable extended key events and opening a package after installation respectively. `NativeApps.details` can supply labels and versions for entries in `apps`. An install request with `open: true` can return `opened` separately from its installation state.
+
+Hosts supporting named Android emulator snapshots advertise `androidSnapshots`. The `snapshots` read returns valid names and optional save times in Unix milliseconds, newest first. Snapshot actions carry a transport ID, AVD name, snapshot name and operation. Names start with an ASCII letter and allow up to 64 letters, digits, periods, underscores or hyphens. The Quick Boot name `default_boot` is reserved.
+
 `NativeCliId` lists the tool IDs supported in Skill frontmatter. `NativeCliReport` contains discovery results and declaring Skill names. Commands, arguments, paths and URLs cannot be registered by a Skill.
 
 The [AI account center](../../docs/en/product/ai-account-center.md) uses `effectiveAccountBinding` and `planAccountPool` for deterministic previews and assignment. Both functions consume caller-supplied data and have no side effects.

@@ -114,6 +114,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "mobileTools.start": "Iniciar",
   "mobileTools.stopping": "Apagando…",
   "mobileTools.failed": "Error de operación. Revisa la conexión y actualiza.",
+  "mobileTools.screenFailed": "No se pudo cargar la pantalla",
   "mobileTools.screen": "Pantalla",
   "mobileTools.logs": "Registros recientes",
   "mobileTools.filterLogs": "Filtrar registros…",

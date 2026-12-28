@@ -27,7 +27,7 @@ export interface VisualContextPacket {
 }
 
 export function buildVisualContextMarkdown(packet: VisualContextPacket): string {
-  if (packet.kind === "device") return packet.title;
+  if (packet.kind === "device") return [packet.title, packet.notes?.trim()].filter(Boolean).join("\n\n");
   const lines: string[] = [];
   const cleanSessionId = packet.sessionId ? unscopeIdentifier(packet.sessionId) : null;
   const label = packet.title || packet.url || packet.targetId || cleanSessionId || packet.kind;

@@ -69,7 +69,7 @@ export function NativeCliPage({
     void waitNative(operations, { instance, commandId }, "install", controller.signal, resumed, setComponent).then(
       (result) => {
         if (controller.signal.aborted) return;
-        setOutcome(result);
+        setOutcome(result.state);
         void state.refresh();
       },
     );
@@ -91,7 +91,7 @@ export function NativeCliPage({
     );
     if (!controller.signal.aborted) {
       await state.refresh();
-      setOutcome(result);
+      setOutcome(result.state);
       setInstalling(null);
       pending.current = null;
     }

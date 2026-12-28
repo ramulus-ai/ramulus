@@ -112,12 +112,18 @@ import {
   McpMarketView,
   type McpOAuthStreamEvent,
   mayTrustDevice,
+  NATIVE_APK_MAX_BYTES,
+  NATIVE_FILE_MAX_BYTES,
+  NATIVE_PREVIEW_TYPE,
+  NATIVE_VIDEO_TYPE,
+  NativeApkRequest,
   NativeImportItemSpec,
   NativeInventorySource,
   NativeOperationKey,
   NativeRead,
   NativeRequest,
   NativeRoutes,
+  NativeUpload,
   NotificationClearInput,
   NotificationReadAllInput,
   NotificationRoutes,
@@ -277,7 +283,7 @@ import type { HostInstance } from "./host.ts";
 import { hostPerfEnd, hostPerfStart } from "./perf-instrumentation.ts";
 import { buildDoctorReport } from "./runtime/doctor.ts";
 import { inspectNativeCli } from "./runtime/native-cli.ts";
-import { inventory, readDevice } from "./runtime/native-devices.ts";
+import { inventory, previewDevice, readDevice, videoDevice } from "./runtime/native-devices.ts";
 import { installPlans } from "./runtime/native-installer.ts";
 import { nativeOperations } from "./runtime/native-operations.ts";
 import { SecretVaultError } from "./security/vault.ts";
@@ -1610,7 +1616,11 @@ export function createApp(
     if (!strictSameOrigin(c)) return null;
     const session = verifyBrowser(c);
     if (!session) return null;
-    if ((c.req.method === "POST" || c.req.method === "PUT") && !isJson(c)) return null;
+    const upload =
+      (c.req.path === NativeRoutes.apk || c.req.path === NativeRoutes.upload) &&
+      c.req.method === "POST" &&
+      isMultipart(c);
+    if ((c.req.method === "POST" || c.req.method === "PUT") && !isJson(c) && !upload) return null;
     // Paired non-proxied loopback browsers (127.0.0.1 / localhost) are auto-elevated;
     // remote / LAN / proxied browsers require explicit 12-hour Step-Up verification.
     if (!isLoopback(c) && !auth.isStepUpElevated(session.id).elevated) return null;
@@ -6216,13 +6226,23 @@ export function createApp(
     const parsed = NativeRead.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "bad_request", "Invalid device read");
     try {
-      const output = await readDevice(
-        host.runtimeManager.resolveEnv(),
-        parsed.data,
-        c.req.raw.signal,
-        nativeOperations(host.runtimeManager).screens,
-      );
-      if (output.bytes) {
+      const env = host.runtimeManager.resolveEnv();
+      const screens = nativeOperations(host.runtimeManager).screens;
+      if (parsed.data.kind === "video") {
+        const frames = await videoDevice(env, parsed.data, c.req.raw.signal, screens);
+        c.header("content-type", NATIVE_VIDEO_TYPE);
+        c.header("cache-control", "no-store, no-transform");
+        return c.body(frames);
+      }
+      if (parsed.data.kind === "preview") {
+        const frames = await previewDevice(env, parsed.data.id, c.req.raw.signal, screens);
+        c.header("content-type", NATIVE_PREVIEW_TYPE);
+        return c.body(frames);
+      }
+      const output = await readDevice(env, parsed.data, c.req.raw.signal, screens);
+      if ("missingArtwork" in output) return c.body(null, 204);
+      if ("apps" in output || "snapshots" in output || "files" in output) return c.json(output);
+      if ("bytes" in output) {
         const digest = createHash("sha256").update(output.bytes).digest("hex");
         if (parsed.data.kind === "screen" && parsed.data.previous === digest) return c.body(null, 204);
         c.header("etag", `"${digest}"`);
@@ -6233,6 +6253,64 @@ export function createApp(
     } catch {
       return fail(c, 409, "device_unavailable", "Device unavailable");
     }
+  });
+  app.post(NativeRoutes.cancelUpload, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const key = NativeOperationKey.safeParse(await c.req.json().catch(() => null));
+    if (!key.success) return fail(c, 400, "bad_request", "Invalid upload key");
+    return c.json(nativeOperations(host.runtimeManager).cancelUpload(key.data));
+  });
+  app.post(NativeRoutes.upload, limitBody(NATIVE_FILE_MAX_BYTES + 4096), async (c) => {
+    c.header("cache-control", "no-store");
+    const form = isMultipart(c) ? await c.req.formData().catch(() => null) : null;
+    const metadata = form?.get("request");
+    const file = form?.get("file");
+    if (
+      typeof metadata !== "string" ||
+      metadata.length > 4096 ||
+      !file ||
+      typeof file === "string" ||
+      file.size > NATIVE_FILE_MAX_BYTES
+    )
+      return fail(c, 400, "bad_request", "Invalid device file");
+    let raw: unknown;
+    try {
+      raw = JSON.parse(metadata);
+    } catch {
+      return fail(c, 400, "bad_request", "Invalid upload request");
+    }
+    const parsed = NativeUpload.safeParse(raw);
+    if (!parsed.success) return fail(c, 400, "bad_request", "Invalid device file target");
+    const bytes = Buffer.from(await file.arrayBuffer());
+    if (c.req.raw.signal.aborted) return fail(c, 400, "bad_request", "Interrupted upload");
+    return c.json(nativeOperations(host.runtimeManager).upload(parsed.data, bytes, host.runtimeManager.resolveEnv()));
+  });
+  app.post(NativeRoutes.apk, limitBody(NATIVE_APK_MAX_BYTES + 4096), async (c) => {
+    c.header("cache-control", "no-store");
+    const form = isMultipart(c) ? await c.req.formData().catch(() => null) : null;
+    const metadata = form?.get("request");
+    const file = form?.get("apk");
+    if (
+      typeof metadata !== "string" ||
+      metadata.length > CONTROL_BODY_BYTES ||
+      !file ||
+      typeof file === "string" ||
+      file.size < 4 ||
+      file.size > NATIVE_APK_MAX_BYTES
+    )
+      return fail(c, 400, "bad_request", "Invalid APK upload");
+    let input: unknown;
+    try {
+      input = JSON.parse(metadata);
+    } catch {
+      return fail(c, 400, "bad_request", "Invalid APK request");
+    }
+    const parsed = NativeApkRequest.safeParse(input);
+    if (!parsed.success || !parsed.data.id.startsWith("android:"))
+      return fail(c, 400, "bad_request", "Invalid APK target");
+    const bytes = Buffer.from(await file.arrayBuffer());
+    if (bytes.readUInt32BE(0) !== 0x504b0304) return fail(c, 400, "bad_request", "Invalid APK");
+    return c.json(nativeOperations(host.runtimeManager).apk(parsed.data, bytes, host.runtimeManager.resolveEnv()));
   });
   app.post(NativeRoutes.perform, limitBody(CONTROL_BODY_BYTES), async (c) => {
     c.header("cache-control", "no-store");

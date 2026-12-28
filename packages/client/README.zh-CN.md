@@ -4,6 +4,18 @@
 
 可选的 `HostClient.nativeDevices` 接口提供设备列表、二进制画面、限量日志和类型化操作。提交中断时使用原实例与命令标识调用 `result` 查询结果，不自动重试输入。传入同一台设备的上一帧 Blob 后，若画面无变化，Host 可返回 204。客户端以弱引用跟踪摘要并复用传入的 Blob。仅当 `simulatorInput` 为 `axe` 时开启模拟器输入。点击和滑动携带当前画面的原始像素尺寸，由 Host 换算坐标。
 
+当 Host 声明 `androidVideo` 且已核实 AVD 名称时，`nativeDevices.video(id, avd, signal)` 返回带采集时间和方向的编码画面。每张画面使用可单独转移的缓冲区。若一次读取的缓冲区只包含一个完整包，SDK 会直接交给解码器，省去额外的画面缓冲区分配。已接通的视频响应在发出任何字节之前就结束时，SDK 会报告 `DeviceVideoEmptyStream`。数据包截断和头部格式错误仍按协议错误处理。若已接通的视频流在启动后 6.5 秒内仍未收到完整的首个关键帧，SDK 会报告 `DeviceVideoKeyframeTimeout`。调用方主动取消时保留原始原因。SDK 在 60 秒租约到期前发起新的授权读取。原视频流持续播放，直到新流收到完整关键帧。续期被拒绝时立即停止播放。静止画面重复发送的关键帧不计入网络延迟。暂停时取消迭代。解码器不可用或连接出现积压时回退到图像预览。访问被拒绝时立即清空画面。
+
+Host 声明 `androidPreview` 时，可迭代 `nativeDevices.preview(id, signal)` 获取 Android 画面。返回同一 Blob 表示画面没有变化。SDK 收到正常续期标记后重新读取，遇到中断或格式错误则报错。隐藏视图时中止信号，保留 `screen` 作为回退路径。开启省流量模式或自动模式检测到弱网时，迭代会结束，播放中切换也会生效。此时改用截图读取。仅当 Host 声明 `androidContact` 时才发送连续触点操作。
+
+使用可选的 `nativeDevices` 方法前检查清单能力。`artwork` 可能没有图片。调用 `files`、`download` 和 `upload` 时使用已核实的 Android 传输标识和 AVD。SDK 按 ETag 中的 SHA-256 校验下载的 Blob。取消上传时用原操作标识调用 `cancelUpload`，上传中断后用 `result` 核对结果。通过 `perform` 提交虚拟设备操作，刷新清单后再选择新目标。
+
+设备清单提供 `management` 能力时，可通过可选方法 `nativeDevices.apps` 查询用户安装的应用标识。应用与模拟器操作使用 `perform`。Android 的 `installApk` 通过多部分表单发送原始操作标识、设备 ID 和单个文件。上传中断后用原始回执查询结果，避免重复发送文件。
+
+应用详情缺失时使用应用标识。仅在 Host 声明 `apkLaunch` 能力时向 `installApk` 传递 `open: true`。即使 `opened` 为假，安装仍可成功。发送方向键、向前删除或粘贴设备剪贴板命令前，先检查 `androidKeyboard`。
+
+Host 声明 `androidSnapshots` 能力时，调用 `nativeDevices.snapshots(id, avd, signal)` 查询已核实且正在运行的模拟器。通过 `perform` 发送 `snapshot` 操作，指定 `save`、`load` 或 `delete`。恢复后应刷新设备清单，因为 Android 连接可能发生变化。
+
 管理会话通过 `HostClient.getNativeCliTools` 获取类型化的 `NativeCliReport`。调用方可区分方法缺失、旧版 Host（404）和权限不足（403）。
 
 [AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)按主机和授权隔离缓存观测。绑定、账号池或共享登录变更的响应丢失时，SDK 核对原始命令回执并回读资源。

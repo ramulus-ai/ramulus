@@ -4,6 +4,20 @@
 
 原生工具契约区分已连接的 Android 设备、已保存的 AVD 和 iOS 模拟器。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
 
+可选能力 `androidVideo` 支持通过在线设备 ID 和 AVD 名称发起 `video` 读取。第一版二进制格式采用 16 字节大端包头，依次为 32 位数据长度、一个标志字节（第 0 位表示独立帧，第 1–2 位表示逆时针旋转的直角个数）、三个零字节和 64 位微秒采集时间。每个数据包最多携带 8 MiB 的单个 H.264 Annex B 访问单元。空包仅用于保活。
+
+`NativeVideoPackets.push(bytes)` 默认复制输入。使用 `push(bytes, "take")` 时，调用方交出缓冲区所有权。单个包通过校验且独占整个 `ArrayBuffer` 时，可直接交给下游。分片、粘包或局部视图仍按包分配独立缓冲区，便于下游逐个转移。
+
+可选能力 `androidPreview` 在已有操作员路由上启用 `preview` 读取。每帧以大端无符号 32 位长度开头，后接一张 JPEG 或 PNG。零表示上一帧仍然有效，保留值 `0xffffffff` 表示需要重新鉴权读取。可选能力 `androidContact` 支持单指 `contact` 操作。同一传输上的按下、移动和抬起或取消由同一 UUID 关联。已选用 ADB Keyboard 的模拟器可以通过 `androidIme: "adbKeyboard"` 声明支持已确认的 UTF-8 输入。
+
+设备清单的可选字段 `androidArtwork`、`androidFiles` 和 `avdManager` 分别提供应用图标与快照图片、单文件传输和虚拟设备管理。快照图片请求携带 AVD、快照名和保存时间。文件请求限定在 `/sdcard/Download` 下，只接受经校验的文件名。上传上限为 32 MiB，请求包含摘要和显式覆盖标记。虚拟设备操作使用清单中的镜像标识，删除时需核对完整名称。
+
+可选字段 `NativeInventory.management` 表示支持模拟器生命周期操作、应用查询与管理、设备控制和 Android APK 安装。字段缺失时客户端隐藏相关操作。Host 校验应用标识，文本上限为 256 个 UTF-8 字节，APK 上限为 128 MiB。清空已关机模拟器的数据时必须同时提交设备 ID 和完整名称。
+
+可选的 `androidKeyboard` 和 `apkLaunch` 字段分别表示支持扩展按键和安装后打开应用。`NativeApps.details` 可为 `apps` 中的应用提供名称和版本。带 `open: true` 的安装请求可通过回执的 `opened` 字段单独确认应用是否打开。
+
+支持 Android 模拟器命名快照的 Host 通过 `androidSnapshots` 声明能力。`snapshots` 查询按保存时间从新到旧返回有效名称和可选的 Unix 毫秒时间戳。快照操作携带连接 ID、AVD 名称、快照名称和操作类型。名称以英文字母开头，只能包含英文字母、数字、点、下划线和连字符，最多 64 个字符。快速启动名称 `default_boot` 为保留名称。
+
 `NativeCliId` 定义 Skill 元数据中可声明的工具标识，`NativeCliReport` 包含检测结果与声明工具的 Skill 名称。Skill 无法注册命令、参数、路径或网址。
 
 [AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)使用 `effectiveAccountBinding` 和 `planAccountPool` 预览及分配账号。两个函数仅读取调用方传入的数据，不写入状态。

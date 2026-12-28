@@ -114,6 +114,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "mobileTools.start": "起動",
   "mobileTools.stopping": "終了中…",
   "mobileTools.failed": "操作できません。接続を確認して更新してください。",
+  "mobileTools.screenFailed": "画面を読み込めませんでした",
   "mobileTools.screen": "画面",
   "mobileTools.logs": "最近のログ",
   "mobileTools.filterLogs": "ログを絞り込む…",

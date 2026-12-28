@@ -46,6 +46,35 @@ function mockRunner(screen = panel) {
 }
 
 describe("Simulator input", () => {
+  it("targets the verified display for typing and rotation and keeps text off the command line", async () => {
+    const run = mockRunner();
+    const text = "Hello 123";
+    expect(await sendSimulatorInput(env, "axe", udid, { kind: "text", id, text }, run)).toBe("ok");
+    const [, , args, options] = run.mock.calls[1]!;
+    expect(args).toEqual([
+      "--output",
+      "json",
+      "type",
+      "--stdin",
+      "--input-mode",
+      "selected",
+      "--udid",
+      udid,
+      "--device-set",
+      env.SIMULATOR_DEVICE_SET_PATH,
+      "--screen-id",
+      String(panel.id),
+      "--screen-uuid",
+      panel.uuid,
+    ]);
+    expect(options?.stdin).toBe(text);
+    expect(await sendSimulatorInput(env, "axe", udid, { kind: "rotate", id, direction: "left" }, run)).toBe("ok");
+    expect(run.mock.calls[3]?.[2]).toEqual(["--output", "json", "rotate", "left", ...args.slice(6)]);
+    expect(await sendSimulatorInput(env, "axe", udid, { kind: "rotate", id, direction: "auto" }, run)).toBe(
+      "unavailable",
+    );
+    expect(run).toHaveBeenCalledTimes(5);
+  });
   it("never injects while target verification is pending or when it fails", async () => {
     const run = mockRunner();
     let fail = () => {};

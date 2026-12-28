@@ -1,0 +1,144 @@
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import {
+  NativeAndroidImage,
+  type NativeAvdAction,
+  type NativeAvdManager,
+  NativeAvdName,
+  type NativeInventory,
+  type NativeResult,
+} from "@ramulus/core";
+import { androidSdkRoot } from "./android-sdk.ts";
+import { nativeBinary, nativeRun } from "./native-tools.ts";
+
+type Env = NodeJS.ProcessEnv;
+const abi = process.arch === "arm64" ? "arm64-v8a" : "x86_64";
+async function children(root: string) {
+  return (await readdir(root, { withFileTypes: true }).catch(() => []))
+    .filter((item) => item.isDirectory())
+    .map((item) => item.name);
+}
+export async function avdTools(env: Env): Promise<NativeAvdManager | undefined> {
+  if (!nativeBinary("avdmanager", env)) return;
+  const root = join(androidSdkRoot(env), "system-images");
+  const images: string[] = [];
+  for (const version of (await children(root)).filter((name) => /^android-[1-9]\d{0,2}$/.test(name)).slice(0, 64)) {
+    for (const tag of (await children(join(root, version))).slice(0, 32)) {
+      const pkg = ["system-images", version, tag, abi].join(";");
+      if (!NativeAndroidImage.safeParse(pkg).success) continue;
+      const dir = join(root, version, tag, abi);
+      if (
+        await stat(join(dir, "system.img"))
+          .then((s) => s.isFile())
+          .catch(() => false)
+      )
+        images.push(pkg);
+    }
+  }
+  images.sort((a, b) => Number(b.split(";")[1]?.slice(8)) - Number(a.split(";")[1]?.slice(8)));
+  const install = `system-images;android-36;default;${abi}`;
+  return {
+    images: images.slice(0, 128),
+    ...(!images.includes(install) && nativeBinary("sdkmanager", env) ? { install } : {}),
+  };
+}
+const exists = async (path: string) =>
+  lstat(path).then(
+    () => true,
+    (e: NodeJS.ErrnoException) => e.code !== "ENOENT",
+  );
+async function stoppedProfile(home: string, name: string) {
+  const root = await realpath(home);
+  const ini = join(root, `${name}.ini`);
+  if ((await realpath(ini)) !== ini) throw new Error("unavailable");
+  const path = (await readFile(ini, "utf8")).match(/^path=(.+)$/m)?.[1]?.trim();
+  const expected = join(root, `${name}.avd`);
+  if (!path || resolve(path) !== expected || (await realpath(path)) !== expected) throw new Error("unavailable");
+  const config = join(expected, "config.ini");
+  if ((await realpath(config)) !== config || (await exists(join(expected, "hardware-qemu.ini.lock"))))
+    throw new Error("unavailable");
+  return readFile(config, "utf8");
+}
+
+export async function manageAvd(
+  env: Env,
+  home: string,
+  action: NativeAvdAction,
+  discover: () => Promise<NativeInventory>,
+): Promise<NativeResult["state"]> {
+  const tool = nativeBinary("avdmanager", env);
+  const tools = await avdTools(env);
+  if (!tool || !tools) return "unavailable";
+  if (action.kind === "avdImage") {
+    const sdk = nativeBinary("sdkmanager", env);
+    if (!sdk || action.image !== tools.install) return "unavailable";
+    // Never accept SDK terms on the operator's behalf.
+    try {
+      await nativeRun(env, sdk.file, [`--sdk_root=${androidSdkRoot(env)}`, "--install", action.image], {
+        timeout: 1200000,
+        limit: 4 * 1024 * 1024,
+      });
+    } catch (e) {
+      return e instanceof Error && e.message === "interrupted" ? "unknown" : "manual";
+    }
+    return (await avdTools(env))?.images.includes(action.image) ? "ok" : "manual";
+  }
+  const source = action.id.startsWith("avd:") ? action.id.slice(4) : "";
+  if (!NativeAvdName.safeParse(source).success) return "unavailable";
+  const before = await discover();
+  // An offline or unidentified emulator could be the one about to change.
+  if (
+    before.issues.some((i) => i === "adb" || i === "emulator") ||
+    before.devices.some((d) => d.kind === "android" && /^emulator-\d+$/.test(d.detail) && !d.avd)
+  )
+    return "unavailable";
+  const destination = action.kind === "avdCreate" ? source : action.kind === "avdDelete" ? null : action.name;
+  if (
+    destination &&
+    (before.devices.some(
+      (d) => (d.avd ?? (d.kind === "avd" ? d.name : "")).toLowerCase() === destination.toLowerCase(),
+    ) ||
+      (await exists(join(home, `${destination}.ini`))) ||
+      (await exists(join(home, `${destination}.avd`))))
+  )
+    return "conflict";
+  let config = "";
+  if (action.kind !== "avdCreate") {
+    if (
+      !before.devices.some((d) => d.kind === "avd" && d.id === action.id && d.state === "stopped") ||
+      before.devices.some((d) => d.avd === source)
+    )
+      return "unavailable";
+    config = await stoppedProfile(home, source).catch(() => "");
+    if (!config) return "unavailable";
+  }
+  let args: string[];
+  if (action.kind === "avdDelete") {
+    if (action.confirmName !== source) return "unavailable";
+    args = ["delete", "avd", "-n", source];
+  } else if (action.kind === "avdRename") {
+    args = ["move", "avd", "-n", source, "-r", action.name];
+  } else {
+    // Duplicate the hardware profile and system image into a clean device.
+    // Existing writable disks, accounts, snapshots and paths never cross over.
+    const image =
+      action.kind === "avdCopy"
+        ? config
+            .match(/^image\.sysdir\.1=(.+)$/m)?.[1]
+            ?.trim()
+            .replace(/[/\\]$/, "")
+            .replaceAll(/[/\\]/g, ";")
+        : action.image;
+    const profile =
+      action.kind === "avdCopy" ? config.match(/^hw\.device\.name=([A-Za-z0-9_ .-]{1,80})$/m)?.[1] : action.profile;
+    if (!image || !tools.images.includes(image) || !profile || !destination) return "unavailable";
+    args = ["create", "avd", "-n", destination, "-k", image, "-d", profile];
+  }
+  await nativeRun(env, tool.file, args, { stdin: "no\n", timeout: 90000 });
+  const after = await discover();
+  if (after.issues.includes("emulator")) return "unknown";
+  const present = (name: string) => after.devices.some((d) => (d.kind === "avd" && d.name === name) || d.avd === name);
+  if (destination && !present(destination)) return "unknown";
+  if ((action.kind === "avdRename" || action.kind === "avdDelete") && present(source)) return "unknown";
+  return "ok";
+}

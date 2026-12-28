@@ -1,8 +1,34 @@
-# Ramulus Computer (`native/computer/`)
-
 [简体中文](README.zh-CN.md)
 
+# Ramulus Computer (`native/computer/`)
+
 Cross-platform native desktop observation and background input daemon for Ramulus, licensed under the **MIT License**.
+
+## Android emulator video on macOS
+
+The Host can start a short-lived encoder child independently of the desktop daemon. It derives a read-only shared memory name from the verified emulator port, checks ownership and geometry, and waits for a new publication. Closing stdin ends the session. This path needs no desktop screen capture or Accessibility access.
+
+The emulator writes pixels, then a frame number, then a timestamp. The reader waits for both fields to change and requires a nonzero timestamp. The frame number can wrap or skip values. Rechecking the pair after conversion catches a changed header. A single shared buffer still allows the producer to start overwriting pixels before either field changes.
+
+Once the emulator publishes a new frame, the child requests latency-sensitive scheduling from macOS for the lifetime of the stream. It uses the same activity options as Studio recording and allows idle system sleep. It makes no scheduling request while probing a missing or stale mapping.
+
+The child writes the 16-byte video header and H.264 payload together using vectored I/O on the binary pipe. It resumes partial writes at the first unsent byte. The Host still accepts split or batched packets and header-only heartbeats.
+
+The capture thread uses Accelerate to convert shared BGRA pixels into pooled Core Video NV12 buffers with video-range BT.709 color. If converter or pool creation fails, or filling a buffer fails, it falls back to pooled BGRA. Both paths recheck the publication stamp before sending an independent buffer to VideoToolbox for low-delay H.264 encoding. Only the emulator preview requests encoding speed over quality. Desktop capture retains its quality preference. The private pipe carries the original capture time.
+
+The reader predicts a 60 Hz update only when both publication and observation intervals are 13–20 ms. It counts conversion time toward an initial wait to 11 ms after detection, then checks more often near the expected update. From 14.5 to 18 ms it requests 200 µs sleeps. A late frame may be overwritten almost immediately, so the reader checks every 180 µs from 20 to 34 ms. Startup and irregular updates use the regular polling path until both clocks agree again.
+
+After 80 ms of inactivity the reader backs off to 5 ms waits. Keyframe requests and closing the control pipe wake the capture thread during longer waits. The pending flag keeps a request alive if the submission queue is full. These intervals are scheduling requests. Actual wake times depend on system load.
+
+A separate thread submits frames to VideoToolbox. The submission queue holds up to 12 pictures and the output queue holds up to 24 packets. Before converting pixels, capture reserves one slot in each queue. The output reservation follows the picture through the asynchronous encoder callback, so a full pipe cannot discard the final encoded reference when motion stops. Heartbeats use the same capacity. Skipping a duplicate or detecting a changed publication releases the reservation.
+
+For local diagnostics, set `RAMULUS_DEVICE_VIDEO_TRACE_NATIVE` to a private CSV path unique to the stream. A separate worker publishes atomic snapshots every 256 events or 500 ms and flushes the tail on shutdown. Capture, encoder and packet threads enqueue events without waiting for the filesystem. Check the whole file for rows with `kind=0` before filtering by capture time. Their `value` counts dropped timing events, which invalidate the trace. These rows have no capture timestamp. Leave tracing disabled during normal playback.
+
+If either queue is full, the reader leaves the stamp and any keyframe request pending. When capacity returns it samples the current publication. Intermediate pictures can be overwritten while the consumer is stalled.
+
+The submission thread retains one pooled buffer per stream. Before encoding a regular frame, it compares all visible bytes with the previous submission, including BGRA rows or both NV12 planes. Identical pictures keep the stream alive with periodic heartbeats. Keyframe requests always pass through, as do frames that cannot be compared. Encoded references remain intact.
+
+Between publications, a keyframe request reuses the retained picture with the latest accepted capture time. Only the encoder presentation timestamp advances for a repeat. A pending request takes priority over a heartbeat and stays pending until a picture and a queue slot are available.
 
 ## Standalone endpoints
 

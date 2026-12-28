@@ -984,6 +984,7 @@ export async function readImageThumbnail(
   rel: string,
   signal: AbortSignal,
   maxEdge = 1280,
+  mode: "cached" | "ephemeral" = "cached",
 ): Promise<ImageThumbnailResult | null> {
   signal.throwIfAborted();
   const format = binaryFilePreview(rel);
@@ -1003,7 +1004,10 @@ export async function readImageThumbnail(
     signal.throwIfAborted();
     const st = await fh.stat({ bigint: true });
     if (!st.isFile()) throw new FileAccessError(400, "Not a file");
-    if (st.size <= BigInt(THUMB_MIN_SOURCE_BYTES) || st.size > BigInt(THUMB_MAX_SOURCE_BYTES)) {
+    if (
+      st.size <= BigInt(mode === "cached" ? THUMB_MIN_SOURCE_BYTES : 4096) ||
+      st.size > BigInt(THUMB_MAX_SOURCE_BYTES)
+    ) {
       return null;
     }
     originalSize = Number(st.size);
@@ -1022,6 +1026,17 @@ export async function readImageThumbnail(
     await fh.close().catch(() => {});
   }
 
+  // Private device previews must never outlive the emulator snapshot.
+  if (mode === "ephemeral") {
+    const edge = targetLongEdge;
+    return raceAbort(
+      withThumbSlot(() => {
+        signal.throwIfAborted();
+        return generateThumbnailFile(abs, originalSize, edge, outputFormat, "");
+      }),
+      signal,
+    );
+  }
   const hit = thumbCache.get(cacheKey);
   if (hit) {
     thumbCache.delete(cacheKey);

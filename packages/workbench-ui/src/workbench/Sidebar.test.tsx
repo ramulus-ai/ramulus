@@ -303,6 +303,8 @@ describe("rebuilt destination sidebars", () => {
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       const trigger = await screen.findByRole("button", { name: "工作台视图 · 对话" });
+      expect(trigger.closest(".sb-top")).toBeTruthy();
+      expect(trigger.closest(".sbb")).toBeNull();
       trigger.focus();
       fireEvent.click(trigger, { detail: 1 });
       const views = await screen.findAllByRole("menuitemradio");

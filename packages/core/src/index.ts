@@ -26,6 +26,7 @@ export * from "./custom-acp.ts";
 export * from "./data-portability.ts";
 export * from "./dev-server-discovery.ts";
 export * from "./device-management.ts";
+export * from "./device-video.ts";
 export * from "./diff-compact.ts";
 export * from "./events.ts";
 export * from "./file-preview.ts";

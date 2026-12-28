@@ -115,6 +115,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "mobileTools.start": "Iniciar",
   "mobileTools.stopping": "Desligando…",
   "mobileTools.failed": "Falha na operação. Verifique a conexão e atualize.",
+  "mobileTools.screenFailed": "Não foi possível carregar a tela",
   "mobileTools.screen": "Tela",
   "mobileTools.logs": "Registros recentes",
   "mobileTools.filterLogs": "Filtrar registros…",
