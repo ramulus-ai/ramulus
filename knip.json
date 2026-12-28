@@ -28,7 +28,12 @@
       ],
       "project": ["src/**/*.ts"],
       "ignoreBinaries": ["ffmpeg", "ffprobe"],
-      "ignoreDependencies": ["esbuild"]
+      "ignoreDependencies": [
+        "@jitl/quickjs-wasmfile-release-sync",
+        "bun-types",
+        "esbuild",
+        "quickjs-emscripten-core"
+      ]
     },
     "apps/mobile": {
       "entry": ["src/main.ts", "scripts/*.ts"],
