@@ -48,7 +48,8 @@ export type ShortcutId =
   | "archive-agent"
   | "next-attention"
   | "expand-composer"
-  | "cycle-effort"
+  | "increase-effort"
+  | "decrease-effort"
   | "conversation-find"
   | "prev-turn"
   | "next-turn"
@@ -219,11 +220,18 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     defaults: ["⇧⌘E"],
   },
   {
-    id: "cycle-effort",
+    id: "increase-effort",
     group: "conversation",
     scope: "conversation",
-    label: "keys.cycleEffort",
-    defaults: ["⌥⌘E"],
+    label: "keys.increaseEffort",
+    defaults: ["⌥⌘ArrowUp"],
+  },
+  {
+    id: "decrease-effort",
+    group: "conversation",
+    scope: "conversation",
+    label: "keys.decreaseEffort",
+    defaults: ["⌥⌘ArrowDown"],
   },
   {
     id: "conversation-find",

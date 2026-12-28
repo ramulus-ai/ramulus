@@ -2080,17 +2080,25 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
 
     act(() => {
       ctx.ui.getState().set((state) => ({
-        prefs: { ...state.prefs, shortcuts: setShortcutChords(state.prefs.shortcuts, "cycle-effort", ["F8"]) },
+        prefs: { ...state.prefs, shortcuts: setShortcutChords(state.prefs.shortcuts, "increase-effort", ["F8"]) },
       }));
     });
-    expect(document.querySelector(".composer .chip.model")?.getAttribute("data-kbd")).toBe("F8");
+    expect(document.querySelector(".composer .chip.model")?.getAttribute("data-kbd")).toBe("F8 · ⌥⌘ArrowDown");
     const editor = document.querySelector<HTMLElement>(".composer .composer-editor")!;
     await act(async () => {
       fireEvent.keyDown(editor, { key: "F8" });
     });
     expect(onConfigureExec).toHaveBeenCalledWith(expect.objectContaining({ mode: "override", effort: "high" }));
+    // A second press at the highest level is a no-op.
     fireEvent.keyDown(editor, { key: "F8" });
-    expect(onConfigureExec).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "override", effort: "low" }));
+    expect(onConfigureExec).toHaveBeenCalledTimes(1);
+    const down = new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, ...primaryModifier() });
+    // happy-dom treats every Alt press as AltGraph.
+    vi.spyOn(down, "getModifierState").mockImplementation((name) => name === "Alt");
+    await act(async () => {
+      fireEvent(editor, down);
+    });
+    expect(onConfigureExec).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "override", effort: "medium" }));
 
     // Clicking @ opens shared ComposerTriggerPop with Matters, Workspaces & sibling Companions
     fireEvent.click(document.querySelector(".composer .chip.mention-toggle")!);

@@ -401,14 +401,14 @@ describe("<ModelChip> & ModelPopover", () => {
       },
     );
     try {
-      expect(hook.result.current.handle(new KeyboardEvent("keydown"))).toBe(true);
+      expect(hook.result.current.handle(new KeyboardEvent("keydown"), "increase-effort")).toBe(true);
       hook.rerender({ target: "second", efforts: [] });
       await act(async () => {
         finish(levels);
         await delayed;
       });
       hook.rerender({ target: "third", efforts: ["medium"] });
-      expect(hook.result.current.handle(new KeyboardEvent("keydown"))).toBe(false);
+      expect(hook.result.current.handle(new KeyboardEvent("keydown"), "increase-effort")).toBe(false);
       expect(hook.result.current.hint).toBeUndefined();
       expect(read).toHaveBeenCalledTimes(1);
       expect(apply).not.toHaveBeenCalled();

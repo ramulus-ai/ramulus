@@ -3159,7 +3159,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             }}
             onKeyDown={(e) => {
               const shortcut = resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] });
-              if (shortcut === "cycle-effort") return effortShortcut.handle(e);
+              if (effortShortcut.handle(e, shortcut)) return true;
               if (shortcut === "expand-composer") {
                 e.preventDefault();
                 toggleEditorExpanded();

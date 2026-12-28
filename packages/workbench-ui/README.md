@@ -396,7 +396,7 @@ The model button shows the selected catalog name. During a refresh it keeps the 
 
 The lightning button in the model picker toggles Fast mode independently of reasoning effort. The composer shows the lightning icon when Fast mode is on. The `/fast` command changes the same setting.
 
-With the Workbench or Companion message editor focused, press **Option+Command+E** on macOS or **Ctrl+Alt+E** on Windows and Linux to cycle through the current model’s reasoning levels. The model chip shows the new level and the draft stays in place. The last level wraps to the first. Change or clear **Cycle reasoning effort** in Settings → Keyboard shortcuts.
+In the Workbench or Companion message editor, hold **Option+Command** on macOS or **Ctrl+Alt** on Windows and Linux. Press **↑** to raise reasoning effort or **↓** to lower it by one level, stopping at the highest or lowest level the model supports. The model chip shows the new level while you keep editing your draft. Change or clear each shortcut in Settings → Keyboard shortcuts.
 
 In the model picker and plan editor, selecting an OpenCode model loads that model's effort options for the selected Workspace. The picker shows loading, retry and native defaults while preserving explicit settings on the Agent.
 

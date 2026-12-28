@@ -25,8 +25,8 @@ afterEach(() => {
 
 function pressEffort(input: HTMLElement, overrides: KeyboardEventInit = {}, altGraph = false) {
   const event = new KeyboardEvent("keydown", {
-    key: "e",
-    code: "KeyE",
+    key: "ArrowUp",
+    code: "ArrowUp",
     altKey: true,
     metaKey: isMacPlatform(),
     ctrlKey: !isMacPlatform(),
@@ -1360,35 +1360,42 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     }
   });
 
-  it("cycles only the focused composer's effort, preserving draft text and ignoring repeat and IME", async () => {
+  it("steps reasoning effort within bounds without disturbing a long draft or Shift selection", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
     const command = vi.spyOn(client, "command");
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
-      await waitFor(() => expect(store.getState().connection).toBe("live"));
       fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
       const input = await screen.findByRole("textbox", { name: "消息输入" });
-      const tier = () => input.closest(".composer")?.querySelector(".chip.model")?.getAttribute("data-effort-tier");
-      const updates = () => command.mock.calls.filter(([type]) => type === "agent.configure");
-      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "draft in progress" }));
+      const draft = "Keep this draft. ".repeat(60);
+      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: draft }));
       input.focus();
-      expect(pressEffort(document.body)).toBe(false);
-      pressEffort(input, { repeat: true });
-      pressEffort(input, { isComposing: true });
-      if (!isMacPlatform()) expect(pressEffort(input, {}, true)).toBe(false);
-      expect(updates()).toHaveLength(0);
-      expect(pressEffort(input)).toBe(true);
-      await waitFor(() => expect(tier()).toBe("low"));
-      expect(pressEffort(input)).toBe(true);
-      await waitFor(() =>
-        expect(updates().map(([, payload]) => payload)).toEqual([
-          expect.objectContaining({ agentId: "a-wiki", effort: "low" }),
-          expect.objectContaining({ agentId: "a-wiki", effort: "medium" }),
-        ]),
+      const down = { key: "ArrowDown", code: "ArrowDown" };
+      const updates = () => command.mock.calls.filter(([type]) => type === "agent.configure");
+      const tier = () => input.closest(".composer")?.querySelector(".chip.model")?.getAttribute("data-effort-tier");
+      expect(tier()).toBe("high");
+      expect(pressEffort(document.body, down)).toBe(false);
+      expect(pressEffort(input, { key: "e", code: "KeyE" })).toBe(false);
+      if (!isMacPlatform()) expect(pressEffort(input, down, true)).toBe(false);
+      expect(pressEffort(input, { ...down, shiftKey: true, altKey: false, metaKey: false, ctrlKey: false })).toBe(
+        false,
       );
+      pressEffort(input, { ...down, isComposing: true });
+      pressEffort(input, { ...down, repeat: true });
+      expect(pressEffort(input)).toBe(true);
+      expect(updates()).toHaveLength(0);
+      expect(pressEffort(input, down)).toBe(true);
       await waitFor(() => expect(tier()).toBe("medium"));
-      expect(input.textContent).toBe("draft in progress");
+      pressEffort(input, down);
+      await waitFor(() => expect(tier()).toBe("low"));
+      pressEffort(input, down);
+      pressEffort(input);
+      await waitFor(() => expect(tier()).toBe("medium"));
+      expect(updates().map(([, payload]) => payload)).toEqual(
+        ["medium", "low", "medium"].map((effort) => expect.objectContaining({ agentId: "a-wiki", effort })),
+      );
+      expect(input.textContent).toBe(draft);
       expect(document.activeElement).toBe(input);
       expect(document.querySelector(".model-pop")).toBeNull();
     } finally {
@@ -1474,7 +1481,9 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       const composer = input.closest(".composer") as HTMLElement;
 
       expect(modelEffortOptions).not.toHaveBeenCalled();
-      pressEffort(input);
+      // A burst while loading must clamp at max before stepping back down.
+      for (const key of ["ArrowUp", "ArrowUp", "ArrowUp", "ArrowDown"]) pressEffort(input, { key, code: key });
+      await waitFor(() => expect(configured.map((c) => c.effort)).toEqual(["xhigh"]));
       pressEffort(input);
       await waitFor(() => expect(configured.at(-1)?.effort).toBe("max"));
       expect(modelEffortOptions).toHaveBeenCalledTimes(1);
