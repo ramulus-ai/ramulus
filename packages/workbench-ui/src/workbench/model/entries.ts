@@ -7,6 +7,7 @@
 import {
   type AttachmentRef,
   approvalCommandSummary,
+  computeFileDiffLineStats,
   type FileDiff,
   type Item,
   type ItemOf,
@@ -341,35 +342,8 @@ const diffStatsCache = new WeakMap<FileDiff, DiffStats>();
 export function diffCounts(d: FileDiff): DiffStats {
   const cached = diffStatsCache.get(d);
   if (cached) return cached;
-  let result: DiffStats;
-  if (typeof d.addedLines === "number" && typeof d.removedLines === "number") {
-    result = { add: d.addedLines, del: d.removedLines };
-  } else if (d.patch) {
-    let add = 0;
-    let del = 0;
-    for (const line of d.patch.split("\n")) {
-      if (line.startsWith("+++") || line.startsWith("---")) continue;
-      if (line.startsWith("+")) add++;
-      else if (line.startsWith("-")) del++;
-    }
-    result = { add, del };
-  } else if (d.oldText === null && d.newText === "") {
-    result = { add: 0, del: 0 };
-  } else {
-    const before = d.oldText === null ? [] : d.oldText.split("\n");
-    const after = d.newText === "" ? [] : d.newText.split("\n");
-    const pool = new Map<string, number>();
-    for (const l of before) pool.set(l, (pool.get(l) ?? 0) + 1);
-    let add = 0;
-    for (const l of after) {
-      const n = pool.get(l) ?? 0;
-      if (n > 0) pool.set(l, n - 1);
-      else add++;
-    }
-    let del = 0;
-    for (const n of pool.values()) del += n;
-    result = { add, del };
-  }
+  const { addedLines, removedLines } = computeFileDiffLineStats(d);
+  const result = { add: addedLines, del: removedLines };
   diffStatsCache.set(d, result);
   return result;
 }

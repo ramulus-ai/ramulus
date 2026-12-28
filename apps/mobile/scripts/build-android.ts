@@ -16,6 +16,7 @@ const androidDir = resolve(mobileDir, "android");
 
 const args = process.argv.slice(2);
 const isNightly = args.includes("--nightly");
+const directApk = isNightly || args.includes("--direct");
 const isRelease = args.includes("--release") || isNightly;
 const splitAbi = args.includes("--split-abi");
 const skipWebBuild = args.includes("--skip-web-build");
@@ -161,6 +162,7 @@ console.log(`[mobile:android] Variant: ${variant} | SHA: ${buildSha} | Built at:
 
 if (!skipWebBuild) {
   run("pnpm", ["run", "build"], mobileDir, {
+    RAMULUS_DIRECT_APK: directApk ? "1" : "0",
     VITE_RAMULUS_BUILD_SHA: buildSha,
     VITE_RAMULUS_BUILD_DATE: buildDate,
     VITE_RAMULUS_BUILD_TIME: buildDate,
@@ -184,6 +186,7 @@ run("pnpm", ["exec", "cap", "sync", "android"], mobileDir);
 const gradleCmd = resolveGradleCommand();
 const gradleTask = isNightly ? "assembleNightlyRelease" : isRelease ? "assembleRelease" : "assembleDebug";
 const gradleArgs = [gradleTask, "--no-daemon"];
+if (directApk) gradleArgs.push("-PramulusDirectApk=true");
 if (isNightly) gradleArgs.push("-PramulusDistribution=nightly");
 if (splitAbi) {
   gradleArgs.push("-PsplitAbi=true");
@@ -210,6 +213,12 @@ const apks = findBuiltApks(apkDir);
 if (apks.length === 0) {
   throw new Error(`No APK produced under ${apkDir}`);
 }
+
+run(
+  process.execPath,
+  [join(scriptDir, "verify-package.mjs"), ...(directApk ? [] : ["--store-apk"]), ...apks],
+  mobileDir,
+);
 
 for (const apkPath of apks) {
   const sizeMb = (statSync(apkPath).size / (1024 * 1024)).toFixed(2);

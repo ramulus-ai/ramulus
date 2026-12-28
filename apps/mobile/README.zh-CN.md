@@ -2,6 +2,16 @@
 
 [English](README.md)
 
+商店包使用 [store-updates.ts](src/store-updates.ts)。交接时再次校验商店网址。缺失或不合规的链接只能在商店流程内重试。用 [build-android.ts](scripts/build-android.ts) 的 `--direct` 构建直装 APK。直装版需要配套的 Vite 资源和 Gradle 源集。Play 包排除 APK 分发和前端补丁。[产物检查](scripts/verify-package.mjs) 扫描 AAB 代码和 iOS 应用包中的脚本。官方 `/plugins/<publisher>/<plugin>` 链接只显示详情，安装需要独立准入。Nightly 不接管正式域链接。
+
+商店客户端只接受内置改动排行，拒绝带脚本输出、文件建议或补丁状态的画面。[产物校验](scripts/verify-package.mjs)除渠道和更新器检查，还确认包中不含文件核对、补丁写入、定时插件接口及其授权命令。直装 APK 使用单独的更新器，不能因此获得私人脚本执行权限。
+
+只有当前已核对的排行开关可以发送输入。[受限客户端](../../packages/client/src/store-plugin-views.ts)过滤私有事件，保留游标推进与撤权通知。安装包检查还会拒绝脚本运行时标识、自定义动作定义和旧版市场路由。
+
+Vite 为目标平台生成 `plugin-distribution.json`。Android 源集提供独立的 `plugin-channel.json`，Apple 应用和 TestFlight 测试版共用 `Info.plist` 中的 App Store 配置。只有 `RAMULUS_DIRECT_APK=1` 选择直装前端，与发布轨道无关。Play APK 使用 `node scripts/verify-package.mjs --store-apk <file.apk>` 检查，直装 APK、AAB 和 Apple 应用省略该标志。配套前端位于 `dist` 之外时指定 `--web-dir <directory>`。检查会逐字节核对包内 HTML、JavaScript 模块和 WebAssembly。构建记录不会授予 Host 访问权限。
+
+启动期间只保留最新的待处理插件链接。迟到的冷启动链接不会覆盖 `appUrlOpen` 已收到的新插件链接。配对流程独立投递。链接不授予安装权限，受限版本继续关闭社区操作。
+
 基于 Capacitor 9 构建的 Ramulus iOS、iPadOS 与 Android 客户端外壳。
 
 以远程 Host 优先模式通过 `createHostDirectoryStore` 挂载 `@ramulus/workbench-ui`，并经由 `WorkbenchPlatform` 及模块化生命周期桥接接入原生 Capacitor 插件。

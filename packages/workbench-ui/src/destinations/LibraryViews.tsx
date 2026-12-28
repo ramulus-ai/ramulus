@@ -2720,7 +2720,11 @@ export function LibraryPage() {
   const sectionCounts = useLibrarySectionCounts();
   const unmanagedSummary = useUnmanagedNativeSummary();
 
-  const libraryRevision = useHostTree((state) => state.library.map((e) => `${e.id}@${e.revision}`).join(","));
+  const libraryRevision = useHostTree((state) =>
+    state.library
+      .map((e) => (e.pluginBundle ? `${e.id}@${e.revision}/${e.updatedAt}/${e.disabled}` : `${e.id}@${e.revision}`))
+      .join(","),
+  );
   const nativeStatusRes = useHostResource<NativeSyncStatus>(
     host,
     host.client.libraryNativeStatus ? "library:nativeStatus" : null,
@@ -2735,6 +2739,43 @@ export function LibraryPage() {
     host.resources?.invalidate("library:native");
     host.resources?.invalidate("library:plugins", { exact: true });
   }, [host.resources]);
+
+  // Native file replacement follows the last reader. The Library revision
+  // has already advanced, so listen for the corresponding Agent transitions.
+  const waitingExecutors = useMemo(
+    () =>
+      new Set(
+        nativeSyncStatus?.executors
+          .filter((e) => e.appliedItems?.some((item) => item.waitingForTurn))
+          .map((e) => e.executor),
+      ),
+    [nativeSyncStatus],
+  );
+  const nativeReaders = useHostTree((state) => {
+    if (!waitingExecutors.size || state.connection !== "live") return null;
+    return state.agents
+      .filter(
+        (agent) =>
+          waitingExecutors.has(agent.executor) &&
+          (agent.state === "running" || agent.state === "waiting" || agent.state === "pending"),
+      )
+      .map((agent) => agent.id)
+      .join(",");
+  });
+  useEffect(() => {
+    if (nativeReaders === null) return;
+    const refresh = () => host.resources?.invalidate("library:nativeStatus", { exact: true });
+    // A turn may settle just before its first delivery status reaches the Client.
+    const timer = setTimeout(refresh, nativeReaders ? 1200 : 300);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [host.resources, nativeReaders]);
 
   const nativeDepsRef = useRef<string | null>(null);
   const nativeDepsSig = JSON.stringify([settings.nativeSync, settings.activeInstructionSetId, libraryRevision]);

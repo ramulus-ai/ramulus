@@ -47,11 +47,13 @@ import { loadSkillDirectory, parseFrontmatter } from "@ramulus/profile";
 import { newId } from "../../../util/ids.ts";
 import type { CommandStore, NativeAppliedRecord } from "../../ports.ts";
 import { resolveEntryResource, resolveInstructionText } from "../catalog.ts";
+import { containedPluginPath, resourceDigest } from "../plugin-files.ts";
 import { copySkillDirFiltered, type SkillStoreService } from "../skill-store.ts";
 import { workspaceAssetPaths } from "./assets.ts";
 import { configText, formatConfigText, readJsonConfig, readJsonObject } from "./config-text.ts";
 import { extractMarkerBlock, sha256Hex } from "./markers.ts";
 import { parseMcpFromNativeFile } from "./mcp-import.ts";
+import type { NativePluginSkills } from "./plugin-skills.ts";
 import { currentInstructionRecord, type InstructionOwner, reconcileInstructionFile } from "./project-instructions.ts";
 import { importNativeSubagent, preserveNativeFields } from "./subagent-import.ts";
 import {
@@ -68,6 +70,8 @@ const EXCLUDE_END = "# <<< ramulus-library";
 function projectExecKey(workspaceId: string, executor: string): string {
   return `ws:${workspaceId}:${executor}`;
 }
+
+type ProjectSkill = { entryId: string; skill: LibrarySkill; revision: number };
 
 type ProjectSyncOptions = {
   withdrawn?: Set<string>;
@@ -310,6 +314,7 @@ function isGitTracked(_workspacePath: string, _relPath: string): boolean {
 export class ProjectSyncService {
   readonly #repo: CommandStore;
   readonly #skillStore: SkillStoreService;
+  readonly #pluginSkills: NativePluginSkills;
   readonly #now: () => number;
   readonly #lastSyncedByWs = new Map<string, number>();
 
@@ -319,6 +324,67 @@ export class ProjectSyncService {
   get problems() {
     return [...this.#workspaceProblems.values()].flat();
   }
+  #sharedPinId(workspaceId: string, entry: LibraryEntry, executors: string[]) {
+    const ws = this.#repo.workspace(workspaceId);
+    const config = this.#repo.librarySettings().nativeSync;
+    return (
+      "pin:" +
+      resourceDigest([
+        workspaceId,
+        ws?.path,
+        ws?.archived,
+        entry.id,
+        entry.createdAt,
+        entry.revision,
+        entry.disabled,
+        entry.offHere,
+        entry.targets,
+        executors,
+        config,
+      ])
+    );
+  }
+
+  /** The operator accepted the displayed revision for these exact assignments.
+   * Ignore stale decisions. A retry returns the current status without repinning. */
+  pinSharedRevision(problem: NativeSyncProblem) {
+    const { workspaceId, entryId, affectedExecutors: executors, sharedRevision: revision } = problem;
+    if (
+      !workspaceId ||
+      !entryId ||
+      !revision ||
+      !executors ||
+      executors.length < 2 ||
+      problem.skillIssue !== "shared_revision" ||
+      problem.executor !== "shared-agents"
+    )
+      return;
+    this.#repo.write(() => {
+      const entry = this.#repo.libraryEntry(entryId);
+      const ws = this.#repo.workspace(workspaceId);
+      if (
+        !entry?.pluginBundle ||
+        entry.disabled ||
+        entry.offHere ||
+        entry.resource.kind !== "skill" ||
+        !ws ||
+        ws.archived ||
+        !existsSync(ws.path) ||
+        entry.revision !== revision ||
+        this.#sharedPinId(workspaceId, entry, executors) !== problem.id ||
+        !this.#repo.plugins.skillProjection(entry.id, revision)
+      )
+        return;
+      const selected = new Set(executors);
+      const targets = entry.targets.map((t) => {
+        if (t.workspaceId !== workspaceId || t.mode === "disable" || !selected.delete(t.executor)) return t;
+        return { ...t, pinnedRevision: revision };
+      });
+      if (selected.size) return;
+      this.#repo.saveLibraryEntry({ ...entry, targets, updatedAt: this.#now() });
+    });
+  }
+
   instructionTarget(path: string) {
     const file = NATIVE_SYNC_SPECS.map((spec) => spec.project?.instructionsFile).find(
       (f) => f && resolve(path).endsWith(sep + f.split("/").join(sep)),
@@ -346,6 +412,7 @@ export class ProjectSyncService {
   constructor(options: {
     repo: CommandStore;
     skillStore: SkillStoreService;
+    pluginSkills: NativePluginSkills;
     now?: () => number;
     backup: (path: string) => boolean;
     installed: (spec: NativeSyncTargetSpec) => boolean;
@@ -354,6 +421,7 @@ export class ProjectSyncService {
     this.#installed = options.installed;
     this.#repo = options.repo;
     this.#skillStore = options.skillStore;
+    this.#pluginSkills = options.pluginSkills;
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -394,7 +462,7 @@ export class ProjectSyncService {
       verified ??
       this.#repo
         .nativeApplied()
-        .filter((r) => r.kind !== "instruction" || (!r.meta?.mirrorFile && currentInstructionRecord(r)));
+        .filter((r) => !r.meta?.mirrorFile && (r.kind !== "instruction" || currentInstructionRecord(r)));
     return workspaces.map((ws) => {
       const git = resolveGitInfo(ws.path);
       const wsPrefix = `ws:${ws.id}:`;
@@ -455,12 +523,11 @@ export class ProjectSyncService {
     const allWorkspaces = this.#repo.workspaces();
     const wsByPath = new Map(allWorkspaces.map((w) => [resolve(w.path), w]));
     const primary = resolve(ws.path);
-    const previous = this.#repo
-      .nativeApplied()
-      .filter((r) => r.kind === "instruction" && r.executor.startsWith(`ws:${ws.id}:`));
+    const receipts = this.#repo.nativeApplied().filter((r) => r.executor.startsWith(`ws:${ws.id}:`));
+    const previous = receipts.filter((r) => r.kind === "instruction");
     const follow = active && settings.nativeSync.followWorktrees?.includes(ws.id);
     const siblingsToConsider =
-      follow || previous.some((r) => r.meta?.mirrorFile)
+      follow || receipts.some((r) => r.meta?.mirrorFile)
         ? git.worktrees
             .filter(
               (wt) =>
@@ -476,8 +543,17 @@ export class ProjectSyncService {
     const local = new Set(
       settings.nativeSync.localInstructionFiles?.filter((item) => item.workspaceId === ws.id).map((item) => item.file),
     );
-    const sharedSkillTargets: Array<{ entryId: string; skill: LibrarySkill }> = [];
-    const seenSharedSkills = new Set<string>();
+    const sharedSkills = new Map<string, (ProjectSkill & { executor: string })[]>();
+    if (!follow) {
+      for (const record of receipts) {
+        if (record.kind !== "skill" || !record.meta?.pluginDigest || !record.meta.mirrorFile) continue;
+        const root = siblingsToConsider.find((r) => record.path.startsWith(r + sep));
+        if (root) {
+          containedPluginPath(root, dirname(record.path));
+          this.#pluginSkills.withdraw(record);
+        } else this.#repo.deleteNativeApplied(record.id);
+      }
+    }
 
     for (const spec of NATIVE_SYNC_SPECS) {
       const proj = spec.project;
@@ -540,15 +616,16 @@ export class ProjectSyncService {
       if (wsEnabledEntries.length === 0 && wsDisabledMcps.length === 0 && prevRecords.length === 0) continue;
 
       // 2. Project Skills (deduplicate `.agents/skills` across shared-project-skills executors)
-      const skillItems = wsEnabledEntries.filter(
-        (x): x is { entry: LibraryEntry; resource: LibrarySkill } => x.resource.kind === "skill",
-      );
+      const skillItems = wsEnabledEntries.flatMap(({ entry, resource }) => {
+        if (resource.kind !== "skill") return [];
+        const target = resolveLibraryTarget(entry, ws.id, spec.executor);
+        return [{ entryId: entry.id, skill: resource, revision: target.pinnedRevision || entry.revision }];
+      });
       if (proj.readsSharedProjectSkills) {
         for (const s of skillItems) {
-          if (!seenSharedSkills.has(s.resource.name)) {
-            seenSharedSkills.add(s.resource.name);
-            sharedSkillTargets.push({ entryId: s.entry.id, skill: s.resource });
-          }
+          const choices = sharedSkills.get(s.skill.name) ?? [];
+          choices.push({ ...s, executor: spec.executor });
+          sharedSkills.set(s.skill.name, choices);
         }
       } else if (proj.skillsDir) {
         this.#syncProjectSkillDir(
@@ -557,7 +634,8 @@ export class ProjectSyncService {
           mirrorRoots,
           spec.executor,
           proj.skillsDir,
-          skillItems.map((s) => ({ entryId: s.entry.id, skill: s.resource })),
+          skillItems,
+          problems,
           settings.nativeSync.skillDelivery,
           excludePatterns,
           now,
@@ -623,9 +701,44 @@ export class ProjectSyncService {
       }
     }
     for (const old of previous) if (!managed.has(resolve(old.path))) this.#repo.deleteNativeApplied(old.id);
-    options.problems?.push(...problems);
+    // A single workspace path cannot honor two independent pins. Do not
+    // install whichever revision happens to be visited first.
+    const sharedSkillTargets: ProjectSkill[] = [];
+    for (const [name, choices] of sharedSkills) {
+      const first = choices[0];
+      if (!first) continue;
+      const mismatch = choices.some((s) => s.entryId !== first.entryId || s.revision !== first.revision);
+      const plugin = mismatch ? choices.find((s) => this.#repo.libraryEntry(s.entryId)?.pluginBundle) : undefined;
+      if (!plugin) {
+        sharedSkillTargets.push(first);
+        continue;
+      }
+      const affectedExecutors = choices.map((s) => s.executor);
+      const entry = this.#repo.libraryEntry(plugin.entryId);
+      const canPin =
+        entry &&
+        choices.every((s) => s.entryId === entry.id) &&
+        this.#repo.plugins.skillProjection(entry.id, entry.revision);
+      problems.push({
+        id: canPin
+          ? this.#sharedPinId(ws.id, entry, affectedExecutors)
+          : projectRecordId(ws.id, "shared-agents", "skill", name),
+        ...(canPin ? { sharedRevision: entry.revision } : {}),
+        executor: "shared-agents",
+        affectedExecutors,
+        workspaceId: ws.id,
+        kind: "skill",
+        entryId: plugin.entryId,
+        pluginSkill: true,
+        skillIssue: "shared_revision",
+        name,
+        path: join(primary, ".agents", "skills", name),
+        code: "unsupported_format",
+        message: "Choose the same Skill revision for agents sharing this workspace folder.",
+        detectedAt: now,
+      });
+    }
 
-    // Shared `<workspace>/.agents/skills` for all executors that read `.agents/skills`
     this.#syncProjectSkillDir(
       ws.id,
       ws.path,
@@ -633,10 +746,13 @@ export class ProjectSyncService {
       "shared-agents",
       ".agents/skills",
       sharedSkillTargets,
+      problems,
       settings.nativeSync.skillDelivery,
       excludePatterns,
       now,
     );
+
+    options.problems?.push(...problems);
 
     // Maintain `<gitCommonDir>/info/exclude` without ever touching `.gitignore`
     let excludedCount = 0;
@@ -651,7 +767,8 @@ export class ProjectSyncService {
       .filter(
         (r) =>
           r.executor.startsWith(wsPrefix) &&
-          (r.kind !== "instruction" || (!r.meta?.mirrorFile && currentInstructionRecord(r))),
+          !r.meta?.mirrorFile &&
+          (r.kind !== "instruction" || currentInstructionRecord(r)),
       );
     const siblings = git.worktrees
       .filter((wt) => resolve(wt.path) !== resolve(ws.path))
@@ -682,7 +799,8 @@ export class ProjectSyncService {
     mirrorRoots: readonly string[],
     executor: string,
     relSkillsDir: string,
-    items: ReadonlyArray<{ entryId: string; skill: LibrarySkill }>,
+    items: readonly ProjectSkill[],
+    problems: NativeSyncProblem[],
     delivery: "link" | "copy",
     excludePatterns: Set<string>,
     now: number,
@@ -693,6 +811,14 @@ export class ProjectSyncService {
 
     for (const prev of prevRecords) {
       if (wantedNames.has(prev.entryKey)) continue;
+      if (prev.meta?.pluginDigest || (prev.entryId && this.#repo.libraryEntry(prev.entryId)?.pluginBundle)) {
+        const root = mirrorRoots.find((root) => resolve(prev.path) === resolve(root, relSkillsDir, prev.entryKey));
+        if (root) {
+          containedPluginPath(root, dirname(prev.path));
+          this.#pluginSkills.withdraw(prev);
+        } else this.#repo.deleteNativeApplied(prev.id);
+        continue;
+      }
       for (const rootDir of mirrorRoots) {
         const dest = join(rootDir, relSkillsDir, prev.entryKey);
         try {
@@ -709,9 +835,32 @@ export class ProjectSyncService {
       this.#repo.deleteNativeApplied(prev.id);
     }
 
-    for (const { entryId, skill } of items) {
-      const srcDir = this.#skillStore.ensureMaterialized(skill);
+    for (const { entryId, skill, revision } of items) {
       const relPath = `${relSkillsDir}/${skill.name}`;
+      if (this.#repo.libraryEntry(entryId)?.pluginBundle) {
+        for (const root of mirrorRoots) {
+          const path = join(root, relPath);
+          const written = this.#pluginSkills.deliver(
+            {
+              workspaceId,
+              root,
+              mirror: resolve(root) !== resolve(primaryRoot),
+              executor,
+              entryId,
+              revision,
+              name: skill.name,
+              path,
+              delivery,
+              now,
+              problems,
+            },
+            prevRecords.find((prev) => prev.path === path),
+          );
+          if (written && !isGitTracked(root, relPath)) excludePatterns.add(`${relPath}/`);
+        }
+        continue;
+      }
+      const srcDir = this.#skillStore.ensureMaterialized(skill);
       if (!isGitTracked(primaryRoot, relPath)) excludePatterns.add(`${relPath}/`);
 
       for (const rootDir of mirrorRoots) {

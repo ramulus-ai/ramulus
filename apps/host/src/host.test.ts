@@ -1633,6 +1633,107 @@ describe("http", () => {
     ).toBe(403);
   });
 
+  it("binds the private plugin MCP endpoint to the live Agent session", async () => {
+    const h = setup();
+    const { workspaceId } = await ready(h);
+    const created = await h.cmd("agent.create", {
+      workspaceId,
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "full",
+      parentId: null,
+      text: "plugin MCP auth",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    expect(agentId).toBeTruthy();
+    const token = h.host.agentAccess.issueSessionToken(agentId);
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(
+      (
+        await h.cmd("library.settings.update", {
+          settings: {
+            ...h.host.repo.librarySettings(),
+            mcpRouter: { ...h.host.repo.librarySettings().mcpRouter, enabled: true },
+          },
+        })
+      ).status,
+    ).toBe("accepted");
+
+    const app = createApp(h.host);
+    const path = `/mcp/router/fake/${encodeURIComponent(workspaceId)}?agentId=${encodeURIComponent(agentId)}&plugins=1`;
+    const request = (authorization?: string, route = path) =>
+      app.fetch(
+        new Request(`http://127.0.0.1${route}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(authorization ? { authorization } : {}),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        }),
+        { incoming: { socket: { remoteAddress: "127.0.0.1" } } },
+      );
+
+    expect((await request()).status).toBe(401);
+    expect((await request(`Bearer ${h.host.token}`)).status).toBe(401);
+    expect((await request(`Bearer ${token}`)).status).toBe(200);
+    expect(
+      (
+        await request(
+          `Bearer ${token}`,
+          path.replace(encodeURIComponent(agentId), encodeURIComponent(`${agentId}-spoof`)),
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request(
+          `Bearer ${token}`,
+          `/mcp/router/fake/other-workspace?agentId=${encodeURIComponent(agentId)}&plugins=1`,
+        )
+      ).status,
+    ).toBe(403);
+    h.host.agentAccess.revokeSession(agentId);
+    expect((await request(`Bearer ${token}`)).status).toBe(401);
+  });
+
+  it("retires only active browser listeners at absolute expiry without extending the session", () => {
+    const { auth } = setup().host;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const now = Date.now();
+      const start = now - SESSION_MAX_AGE * 1000 + 1000;
+      const cookie = auth.redeem(auth.createPairCode(start)!.code, start)!;
+      const verification = auth.verifySession(cookie);
+      if (!verification.ok) throw Error("Expected a new browser session");
+      const { idHash } = verification;
+      const detached = vi.fn();
+      const stop = vi.fn();
+      const detach = auth.watchBrowserSession(idHash, detached);
+      auth.watchBrowserSession(idHash, () => {
+        throw Error("observer failed");
+      });
+      auth.watchBrowserSession(idHash, stop);
+      detach();
+      vi.advanceTimersByTime(999);
+      expect(auth.checkSession(cookie)).toBe(true);
+      expect(stop).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(detached).not.toHaveBeenCalled();
+      expect(auth.checkSession(cookie)).toBe(false);
+      const late = vi.fn();
+      auth.watchBrowserSession(idHash, late);
+      expect(late).toHaveBeenCalledTimes(1);
+      auth.logoutSession(cookie);
+      expect(stop).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("expires pairing codes and browser sessions at their advertised deadlines", () => {
     const { auth } = setup().host;
     const now = Date.now();
@@ -1685,6 +1786,60 @@ describe("http", () => {
     await reader.cancel();
     expect(text).toContain("event: host");
     expect((await app.request("/api/events?since=999999", { headers: auth })).status).toBe(410);
+  });
+
+  it("streams only live workspace file invalidations for the selected workspace", async () => {
+    const h = setup();
+    const { projectId, workspaceId } = await ready(h);
+    const otherPath = join(h.dir, "other-repo");
+    mkdirSync(otherPath);
+    writeFileSync(join(otherPath, "other.ts"), "export const other = true;\n");
+    const other = await h.cmd("workspace.add", { projectId, path: otherPath, name: "Other" });
+    const otherWorkspaceId = other.result?.workspaceId ?? "";
+    expect(otherWorkspaceId).toBeTruthy();
+
+    const app = createApp(h.host);
+    const auth = { authorization: `Bearer ${h.host.token}` };
+    const ctrl = new AbortController();
+    const res = await app.request(
+      `/api/events?workspaceFiles=1&workspaceId=${encodeURIComponent(workspaceId)}&streamId=workspace-files-test`,
+      { headers: auth, signal: ctrl.signal },
+    );
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    if (!res.body) throw new Error("Missing workspace file SSE body");
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+
+    h.host.repo.delta({
+      type: "workspace.changes.dirty",
+      workspaceId: otherWorkspaceId,
+      reason: "fs",
+      paths: ["other.ts"],
+      at: Date.now(),
+    });
+    h.host.repo.delta({
+      type: "workspace.changes.dirty",
+      workspaceId,
+      reason: "fs",
+      paths: ["README.md"],
+      at: Date.now(),
+    });
+
+    let text = "";
+    const deadline = Date.now() + 2000;
+    while (!text.includes('"paths":["README.md"]')) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for workspace file event");
+      const next = await reader.read();
+      if (next.done) break;
+      text += decoder.decode(next.value, { stream: true });
+    }
+    ctrl.abort();
+    await reader.cancel();
+
+    expect(text).toContain("event: workspace");
+    expect(text).toContain(`"workspaceId":"${workspaceId}"`);
+    expect(text).not.toContain(`"workspaceId":"${otherWorkspaceId}"`);
+    expect(text).not.toContain("event: host");
   });
 
   it("keeps HEAD passive and unsubscribes after a Node HTTP disconnect", async () => {

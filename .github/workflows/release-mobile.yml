@@ -147,6 +147,7 @@ jobs:
 
       - name: Build @ramulus/mobile web bundle
         env:
+          RAMULUS_DIRECT_APK: "0"
           NODE_OPTIONS: --max-old-space-size=5120
         run: pnpm --filter @ramulus/mobile build
 
@@ -202,6 +203,17 @@ jobs:
           name: ramulus-mobile-web-dist
           path: apps/mobile/dist
 
+      - name: Build isolated direct APK assets before signing
+        if: inputs.require_signing
+        working-directory: apps/mobile
+        env:
+          NODE_OPTIONS: --max-old-space-size=5120
+          VITE_RAMULUS_RELEASE_VERSION: ${{ needs.web-bundle.outputs.version }}
+          RAMULUS_DIRECT_APK: "1"
+        run: |
+          pnpm exec vite build --outDir dist-direct
+          node ../../scripts/distribution-notices.mjs mobile dist-direct
+
       - name: Setup Java 21
         uses: actions/setup-java@v6
         with:
@@ -222,6 +234,16 @@ jobs:
         run: |
           set -euo pipefail
           pnpm exec cap sync android
+          if [ -d dist-direct ]; then
+            mv android/app/src/main/assets/public "$RUNNER_TEMP/ramulus-store-public"
+            mv dist dist-store
+            mv dist-direct dist
+            pnpm exec cap copy android
+            mv android/app/src/main/assets/public "$RUNNER_TEMP/ramulus-direct-public"
+            mv "$RUNNER_TEMP/ramulus-store-public" android/app/src/main/assets/public
+            mv dist dist-direct
+            mv dist-store dist
+          fi
 
       - name: Configure optional Firebase google-services.json (FCM)
         shell: bash
@@ -283,6 +305,11 @@ jobs:
           fi
           if [ "${ANDROID_SIGNING_READY}" = "true" ]; then
             "${GRADLE_CMD}" bundleRelease --no-daemon
+            node ../scripts/verify-package.mjs app/build/outputs/bundle/release/*.aab
+            mv ../dist ../dist-store
+            mv ../dist-direct ../dist
+            mv app/src/main/assets/public "$RUNNER_TEMP/ramulus-store-public"
+            mv "$RUNNER_TEMP/ramulus-direct-public" app/src/main/assets/public
             "${GRADLE_CMD}" assembleRelease -PramulusDirectApk=true --no-daemon
           else
             echo "::notice::Building debug and unsigned release APKs (unsigned fallback mode)."
@@ -308,7 +335,11 @@ jobs:
               jarsigner -J-Duser.language=en -verify "${file}" | grep -F 'jar verified.'
             done
           fi
-          node scripts/verify-package.mjs android/app/build/outputs/{apk/**/*.apk,bundle/**/*.aab}
+          if [ "${ANDROID_SIGNING_READY}" = "true" ]; then
+            node scripts/verify-package.mjs android/app/build/outputs/apk/**/*.apk
+          else
+            node scripts/verify-package.mjs --store-apk android/app/build/outputs/apk/**/*.apk
+          fi
           if [ "${ANDROID_SIGNING_READY}" = "true" ] && [ "${{ needs.web-bundle.outputs.version }}" != "0.0.0-dev" ]; then
             rel_dir="android/app/build/outputs/release-named"
             mkdir -p "${rel_dir}"

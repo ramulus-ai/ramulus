@@ -193,30 +193,42 @@ export function targetDetails(
       ? native?.appliedItems?.find(
           (item) =>
             item.syncedAt >= entry.createdAt &&
+            (item.waitingForTurn ||
+              item.revision === undefined ||
+              item.revision === (resolved?.pinnedRevision || entry.revision)) &&
             item.kind === entry.resource.kind &&
             item.workspaceId === slot &&
             (item.entryId === localId || (!item.entryId && item.entryKey === (instructionSet ?? entry.resource.name))),
         )
       : undefined;
-  const written = !!receipt;
+  const written = !!receipt && !receipt.waitingForTurn;
   const issueKey = problem?.instructionIssue;
-  const issueText = issueKey
-    ? t(
-        (
-          {
-            shared_path: "library.protect.shared",
-            modified: "library.protect.modified",
-            unreadable: "library.protect.unreadable",
-            backup_failed: "library.protect.backupFailed",
-            write_failed: "library.protect.writeFailed",
-          } as const
-        )[issueKey],
-      )
-    : problem?.message;
+  const issueText =
+    problem?.skillIssue === "shared_revision"
+      ? t("plugins.sharedRevisionHelp")
+      : issueKey
+        ? t(
+            (
+              {
+                shared_path: "library.protect.shared",
+                modified: "library.protect.modified",
+                unreadable: "library.protect.unreadable",
+                backup_failed: "library.protect.backupFailed",
+                write_failed: "library.protect.writeFailed",
+              } as const
+            )[issueKey],
+          )
+        : problem?.kind === "skill" &&
+            entry?.pluginBundle &&
+            (problem.code === "user_modified" || problem.code === "user_owned_clash")
+          ? t("plugins.conflict")
+          : problem?.message;
   if (enabled && currentSet && !issue && !problem) {
-    if (written) hints.push(t("library.delivery.written"));
-    if (agent?.launch && agent.launch.readiness.status === "ready") hints.push(t("library.delivery.session"));
-    else if (!written) hints.push(t("library.delivery.pending"));
+    if (receipt?.waitingForTurn) hints.push(t("library.delivery.afterTurn"));
+    else if (written) hints.push(t("library.delivery.written"));
+    const canLaunch = agent?.launch?.readiness.status === "ready";
+    if (canLaunch) hints.push(t("library.delivery.session"));
+    if (!receipt && (!canLaunch || (entry?.pluginBundle && native?.enabled))) hints.push(t("library.delivery.pending"));
   }
   return {
     label: agent?.name ?? "",
@@ -229,4 +241,63 @@ export function targetDetails(
       (enabled ? (receipt?.path ?? instructionFile?.path) : undefined) ??
       (enabled && written && native && entry && !slot ? native.paths[entry.resource.kind] : undefined),
   };
+}
+
+/** Aggregate global Skill projections and outstanding project deliveries owned by this Host.
+ * A native write says nothing about the running Agent's current turn. */
+export function pluginSkillDeliveries(
+  entries: readonly LibraryEntry[],
+  status: NativeSyncStatus | null | undefined,
+  primary: string | null | undefined,
+) {
+  type Delivery = "conflict" | "pending" | "waiting" | "written";
+  const state = new Map<string, Delivery>();
+  if (!status?.enabled) return state;
+  for (const entry of entries) {
+    if (!entry.pluginBundle || entry.disabled || entry.offHere || entry.resource.kind !== "skill") continue;
+    if (entry.id.includes("~") && entry.id.split("~")[0] !== primary) continue;
+    const id = rawLibraryId(entry.id);
+    for (const problem of status.problems) {
+      if (problem.entryId === id && problem.kind === "skill" && (!problem.workspaceId || problem.pluginSkill))
+        state.set(problem.executor, "conflict");
+    }
+    for (const target of entry.targets) {
+      const key = target.executor;
+      if (target.mode === "disable" || state.get(key) === "conflict") continue;
+      const agent = status.executors.find((item) => item.executor === key);
+      if (
+        !agent?.enabled ||
+        !agent.appliedItems ||
+        !agent.installed ||
+        agent.gone ||
+        !(agent.enabledKinds ?? agent.supportedKinds).includes("skill")
+      )
+        continue;
+      if (
+        agent.appliedItems.some(
+          (row) =>
+            row.waitingForTurn &&
+            row.kind === "skill" &&
+            row.entryId === id &&
+            row.workspaceId === (target.workspaceId ? rawLibraryId(target.workspaceId) : null) &&
+            row.syncedAt >= entry.createdAt,
+        )
+      ) {
+        if (state.get(key) !== "pending") state.set(key, "waiting");
+        continue;
+      }
+      if (target.workspaceId) continue;
+      const receipt = agent.appliedItems.find(
+        (row) => row.kind === "skill" && row.entryId === id && !row.workspaceId && row.syncedAt >= entry.createdAt,
+      );
+      // Older Hosts recorded one aggregate index and optional shortcut files.
+      // A routed target is verifiable only with an individual revision receipt.
+      if (agent.skillRouterState === "routed" && !receipt?.revision) continue;
+      const revision = target.pinnedRevision || entry.revision;
+      if (receipt?.revision === revision) {
+        if (!state.has(key)) state.set(key, "written");
+      } else if (!receipt || receipt.revision !== undefined) state.set(key, "pending");
+    }
+  }
+  return state;
 }

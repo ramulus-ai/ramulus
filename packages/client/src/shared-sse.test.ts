@@ -103,6 +103,56 @@ function createMockSharedSseBus(): SharedSseEnvironment {
 }
 
 describe("createSharedSseSession (multi-tab shared SSE)", () => {
+  it("replays the operator hint to late tabs and wakes them without a new event or connection", async () => {
+    const env = createMockSharedSseBus();
+    let announce: ((value: boolean) => void) | undefined;
+    let opens = 0;
+    function openTab() {
+      const controller = new AbortController();
+      const hints: boolean[] = [];
+      const session = createSharedSseSession<HostEvent>({
+        key: "plugin-test",
+        since: 0,
+        signal: controller.signal,
+        initialFocus: null,
+        env,
+        observeOpts: { onPluginActivity: (value) => hints.push(value) },
+        async *openDirect(_since, signal, onOpen, opts) {
+          opens++;
+          onOpen?.({ instanceId: "host" });
+          announce = opts?.onPluginActivity;
+          announce?.(false);
+          yield { seq: 1, type: "host.cursor" } as const;
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      })!;
+      const events: HostEvent[] = [];
+      const done = (async () => {
+        for await (const event of session.stream) events.push(event);
+      })();
+      return {
+        hints,
+        events,
+        close: () => {
+          controller.abort();
+          return done;
+        },
+      };
+    }
+    const leader = openTab();
+    await vi.waitFor(() => expect(leader.hints).toEqual([false]));
+    const second = openTab();
+    await vi.waitFor(() => expect(second.hints).toEqual([false]));
+    announce!(true);
+    await vi.waitFor(() => expect(second.hints).toEqual([false, true]));
+    const third = openTab();
+    await vi.waitFor(() => expect(third.hints).toEqual([true]));
+    expect(opens).toBe(1);
+    for (const tab of [leader, second, third]) expect(tab.events).toEqual([{ seq: 1, type: "host.cursor" }]);
+    await Promise.all([second.close(), third.close(), leader.close()]);
+  });
+
   it("shares one stream across repeated 1/2/4-window cycles and isolates another grant", async () => {
     const env = createMockSharedSseBus();
     const opens: string[] = [];

@@ -207,6 +207,7 @@ export interface ThreadActions {
   openFile: (path: string, line?: number, opts?: FileOpenTargetOptions) => void;
   focusPin?: (att: AttachmentRef) => void;
   openDiff: (path: string, workspaceId?: string) => void;
+  reviewChanges?: (paths: string[]) => void;
   workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
   answerPermission: (item: ItemOf<"permission_request">, optionId: string) => void;
   /** Host-wide Full autopilot or a conversation-level Auto fallback. */
@@ -1383,30 +1384,40 @@ const DiffRow = memo(function DiffRow({
             />
           </div>
         ) : (
-          <InlineDiff
-            diff={diff}
-            diffs={allDiffs}
-            onOpenFull={
-              resolvedTarget && !resolvedTarget.hostFs
-                ? () => {
-                    if (resolvedTarget.crossWorkspace)
-                      actions.openDiff(resolvedTarget.path, resolvedTarget.workspaceId);
-                    else actions.openDiff(resolvedTarget.path);
-                  }
-                : undefined
-            }
-            onOpenAtLine={
-              resolvedTarget
-                ? (line) => {
-                    if (resolvedTarget.crossWorkspace) {
-                      actions.openFile(resolvedTarget.path, line, { workspaceId: resolvedTarget.workspaceId });
-                    } else {
-                      actions.openFile(resolvedTarget.path, line);
+          <>
+            <InlineDiff
+              diff={diff}
+              diffs={allDiffs}
+              onOpenFull={
+                resolvedTarget && !resolvedTarget.hostFs
+                  ? () => {
+                      if (resolvedTarget.crossWorkspace)
+                        actions.openDiff(resolvedTarget.path, resolvedTarget.workspaceId);
+                      else actions.openDiff(resolvedTarget.path);
                     }
-                  }
-                : undefined
-            }
-          />
+                  : undefined
+              }
+              onOpenAtLine={
+                resolvedTarget
+                  ? (line) => {
+                      if (resolvedTarget.crossWorkspace) {
+                        actions.openFile(resolvedTarget.path, line, { workspaceId: resolvedTarget.workspaceId });
+                      } else {
+                        actions.openFile(resolvedTarget.path, line);
+                      }
+                    }
+                  : undefined
+              }
+            />
+            {open && !diff.external && toolItem?.status === "completed" && actions.reviewChanges ? (
+              <div className="plugin-line">
+                <button type="button" className="btn sm" onClick={() => actions.reviewChanges?.([diff.path])}>
+                  <Icon name="sliders" cls="xs" />
+                  {t("plugins.forChanges")}
+                </button>
+              </div>
+            ) : null}
+          </>
         )}
       </Collapsible>
     </div>

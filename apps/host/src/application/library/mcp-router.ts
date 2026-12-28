@@ -15,6 +15,8 @@ import {
   type McpRouterConnectInfo,
   type McpRouterStatus,
   type NativeSyncStatus,
+  type PluginAgentTool,
+  type PluginAgentTools,
   resolveLibraryTarget,
 } from "@ramulus/core";
 import {
@@ -128,6 +130,19 @@ interface RoutedToolEntry {
   revision: number;
   toolName: string;
   definition: McpToolDefinition;
+  plugin?: PluginAgentTool;
+}
+
+interface PluginRouterBridge {
+  list(agentId: string, workspaceId: string): PluginAgentTools;
+  call(
+    agentId: string,
+    workspaceId: string,
+    tool: PluginAgentTool,
+    input: unknown,
+    signal?: AbortSignal,
+    requestId?: string | number | null,
+  ): Promise<McpToolCallResult>;
 }
 
 function poolKey(entryId: string, revision: number): string {
@@ -214,6 +229,51 @@ function scoreTool(tool: RoutedToolEntry, query: string): number {
   return score;
 }
 
+function pluginValueSchemaToJson(schema: PluginAgentTool["input"]): Record<string, unknown> {
+  switch (schema.kind) {
+    case "boolean":
+      return { type: "boolean" };
+    case "string":
+      return { type: "string", ...(schema.maxBytes !== undefined ? { maxLength: schema.maxBytes } : {}) };
+    case "integer":
+    case "number":
+      return {
+        type: schema.kind,
+        ...(schema.min !== undefined ? { minimum: schema.min } : {}),
+        ...(schema.max !== undefined ? { maximum: schema.max } : {}),
+      };
+    case "enum":
+      return { type: "string", enum: schema.values };
+    case "array":
+      return {
+        type: "array",
+        items: pluginValueSchemaToJson(schema.items),
+        ...(schema.maxItems !== undefined ? { maxItems: schema.maxItems } : {}),
+      };
+    case "optional":
+      return pluginValueSchemaToJson(schema.inner);
+    case "nullable":
+      return { anyOf: [pluginValueSchemaToJson(schema.inner), { type: "null" }] };
+    case "object": {
+      const required = Object.entries(schema.properties)
+        .filter(([, child]) => child.kind !== "optional")
+        .map(([key]) => key);
+      return {
+        type: "object",
+        properties: Object.fromEntries(
+          Object.entries(schema.properties).map(([key, child]) => [key, pluginValueSchemaToJson(child)]),
+        ),
+        ...(required.length ? { required } : {}),
+        additionalProperties: false,
+      };
+    }
+  }
+}
+
+function pluginToolInput(tool: PluginAgentTool, args: Record<string, unknown>): unknown {
+  return tool.input.kind === "object" ? args : args.input;
+}
+
 export interface McpServerEvent {
   entryId: string;
   serverName: string;
@@ -242,6 +302,7 @@ export class McpRouterService {
   readonly #skillStore: SkillStoreService | null;
   readonly #onSkillSaved: (() => void) | undefined;
   readonly #getNativeSyncStatus: (() => NativeSyncStatus) | undefined;
+  readonly #plugins: PluginRouterBridge | undefined;
   readonly #cards = new Map<string, CachedToolCard>();
   readonly #pool = new Map<string, BackendSlot>();
   readonly #serverEventListeners = new Set<(event: McpServerEvent) => void>();
@@ -258,6 +319,7 @@ export class McpRouterService {
     skillStore?: SkillStoreService;
     onSkillSaved?: () => void;
     getNativeSyncStatus?: () => NativeSyncStatus;
+    plugins?: PluginRouterBridge;
     env?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv);
     now?: () => number;
   }) {
@@ -271,6 +333,7 @@ export class McpRouterService {
     this.#skillStore = options.skillStore ?? null;
     this.#onSkillSaved = options.onSkillSaved;
     this.#getNativeSyncStatus = options.getNativeSyncStatus;
+    this.#plugins = options.plugins;
     const envOpt = options.env;
     this.#getEnv = typeof envOpt === "function" ? envOpt : () => envOpt ?? process.env;
     this.#now = options.now ?? (() => Date.now());
@@ -331,7 +394,9 @@ export class McpRouterService {
   private serversForScope(scope: {
     executor?: string | null;
     workspaceId?: string | null;
+    pluginOnly?: boolean;
   }): Array<LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> }> {
+    if (scope.pluginOnly) return [];
     const entries = this.#repo.library();
     const out: Array<LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> }> = [];
     for (const entry of entries) {
@@ -353,6 +418,42 @@ export class McpRouterService {
       }
     }
     return out;
+  }
+
+  private pluginToolsForScope(scope: { agentId?: string | null; workspaceId?: string | null }): RoutedToolEntry[] {
+    if (!this.#plugins || !scope.agentId || !scope.workspaceId) return [];
+    let tools: PluginAgentTools;
+    try {
+      tools = this.#plugins.list(scope.agentId, scope.workspaceId);
+    } catch {
+      return [];
+    }
+    const used = new Set<string>();
+    return tools.map((tool) => {
+      const name = routerToolName("ramulus_plugin", tool.id, used);
+      return {
+        identity: tool.digest,
+        routerName: name,
+        serverName: "ramulus-plugins",
+        entryId: tool.installationId,
+        revision: tool.generation,
+        toolName: tool.id,
+        definition: {
+          name,
+          description: tool.description,
+          inputSchema:
+            tool.input.kind === "object"
+              ? pluginValueSchemaToJson(tool.input)
+              : {
+                  type: "object",
+                  properties: { input: pluginValueSchemaToJson(tool.input) },
+                  ...(tool.input.kind === "optional" ? {} : { required: ["input"] }),
+                  additionalProperties: false,
+                },
+        },
+        plugin: tool,
+      };
+    });
   }
 
   private identity(entry: LibraryEntry) {
@@ -463,7 +564,11 @@ export class McpRouterService {
     return slot;
   }
 
-  private async collectTools(scope: { executor?: string | null; workspaceId?: string | null }): Promise<{
+  private async collectTools(scope: {
+    executor?: string | null;
+    workspaceId?: string | null;
+    pluginOnly?: boolean;
+  }): Promise<{
     tools: RoutedToolEntry[];
     servers: Array<{ name: string; description: string; toolNames: string[] }>;
   }> {
@@ -626,6 +731,9 @@ export class McpRouterService {
     tools: readonly RoutedToolEntry[],
     rawName: string,
     args: Record<string, unknown>,
+    scope?: { agentId?: string | null; workspaceId?: string | null },
+    requestId?: string | number | null,
+    signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     const target = this.resolveToolCallName(tools, rawName);
     if (!target) {
@@ -639,6 +747,28 @@ export class McpRouterService {
         isError: true,
         text: `Unknown routed MCP tool "${rawName}".${hint}`,
       };
+    }
+    if (target.plugin) {
+      if (!this.#plugins || !scope?.agentId || !scope.workspaceId) {
+        return {
+          content: [{ type: "text", text: "Plugin tool is unavailable outside an authenticated Agent session." }],
+          isError: true,
+          text: "Plugin tool is unavailable outside an authenticated Agent session.",
+        };
+      }
+      try {
+        return await this.#plugins.call(
+          scope.agentId,
+          scope.workspaceId,
+          target.plugin,
+          pluginToolInput(target.plugin, args),
+          signal,
+          requestId,
+        );
+      } catch (error) {
+        const text = error instanceof Error ? error.message : String(error);
+        return { content: [{ type: "text", text }], isError: true, text };
+      }
     }
     const rawEntry = this.#repo.libraryEntry(target.entryId);
     if (!rawEntry || rawEntry.disabled || rawEntry.offHere || rawEntry.resource.kind !== "mcp") {
@@ -708,6 +838,7 @@ export class McpRouterService {
     code: string,
     args: Record<string, unknown>,
     skillCodes: Record<string, string> = {},
+    signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     return new Promise<McpToolCallResult>((resolve) => {
       const workerScript = resolveMcpCodeWorkerScript();
@@ -728,10 +859,12 @@ export class McpRouterService {
 
       let settled = false;
       let stderr = "";
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = (result: McpToolCallResult) => {
         if (settled) return;
         settled = true;
-        clearTimeout(killTimer);
+        if (killTimer) clearTimeout(killTimer);
+        signal?.removeEventListener("abort", onAbort);
         if (!child.killed) {
           child.kill("SIGTERM");
           setTimeout(() => {
@@ -741,7 +874,19 @@ export class McpRouterService {
         resolve(result);
       };
 
-      const killTimer = setTimeout(() => {
+      const onAbort = () =>
+        finish({
+          content: [{ type: "text", text: "MCP request aborted" }],
+          isError: true,
+          text: "MCP request aborted",
+        });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      killTimer = setTimeout(() => {
         finish({
           content: [{ type: "text", text: `run_code timed out after ${Math.round(CALL_TIMEOUT_MS / 1000)}s` }],
           isError: true,
@@ -773,7 +918,7 @@ export class McpRouterService {
               msg.args && typeof msg.args === "object" && !Array.isArray(msg.args)
                 ? (msg.args as Record<string, unknown>)
                 : {};
-            void this.invokeRoutedTool(tools, msg.name, callArgs)
+            void this.invokeRoutedTool(tools, msg.name, callArgs, undefined, undefined, signal)
               .then((res) => {
                 if (child.killed || !child.stdin.writable) return;
                 if (res.isError) {
@@ -838,7 +983,13 @@ export class McpRouterService {
   /** Handles one MCP Streamable HTTP JSON-RPC 2.0 request to `/mcp/router/...`. */
   async handleHttpRequest(
     req: Request,
-    scope: { executor?: string | null; workspaceId?: string | null; forceOnDemand?: boolean },
+    scope: {
+      executor?: string | null;
+      workspaceId?: string | null;
+      agentId?: string | null;
+      forceOnDemand?: boolean;
+      pluginOnly?: boolean;
+    },
   ): Promise<Response> {
     const cfg = this.#repo.librarySettings().mcpRouter;
     if (!cfg.enabled) {
@@ -863,6 +1014,7 @@ export class McpRouterService {
     }
 
     const id = body.id ?? null;
+    const requestId = typeof id === "string" || typeof id === "number" ? id : null;
     const method = typeof body.method === "string" ? body.method : "";
     const params =
       body.params && typeof body.params === "object" && !Array.isArray(body.params)
@@ -888,7 +1040,8 @@ export class McpRouterService {
 
     if (method === "initialize") {
       const { tools, servers } = await this.collectTools(scope);
-      const onDemand = this.shouldUseOnDemand(scope, tools.length);
+      const pluginTools = this.pluginToolsForScope(scope);
+      const onDemand = this.shouldUseOnDemand(scope, tools.length + pluginTools.length);
       const headerLine = servers.length
         ? `Tools of ${servers.map((s) => (s.description ? `${s.name} (${s.description.slice(0, 60)})` : s.name)).join(", ")}.`
         : "No shared MCP servers enabled.";
@@ -898,6 +1051,12 @@ export class McpRouterService {
             `- ${s.name}: ${s.toolNames.slice(0, 12).join(", ")}${s.toolNames.length > 12 ? ` (+${s.toolNames.length - 12} more)` : ""}`,
         )
         .join("\n");
+      const pluginLine = pluginTools.length
+        ? `- ramulus-plugins: ${pluginTools
+            .map((tool) => tool.toolName)
+            .slice(0, 12)
+            .join(", ")}${pluginTools.length > 12 ? ` (+${pluginTools.length - 12} more)` : ""}`
+        : "";
       const parts = [
         headerLine,
         cfg.note ? `This router: ${cfg.note}.` : "",
@@ -906,6 +1065,7 @@ export class McpRouterService {
           : "",
         cfg.codeMode ? "Use `run_code` to batch multiple tool calls or filter large results in JS." : "",
         detailLines,
+        pluginLine,
       ].filter(Boolean);
       const instructions = parts.join("\n").slice(0, 2000);
 
@@ -923,7 +1083,9 @@ export class McpRouterService {
 
     if (method === "tools/list") {
       const { tools, servers } = await this.collectTools(scope);
-      const onDemand = this.shouldUseOnDemand(scope, tools.length);
+      const pluginTools = this.pluginToolsForScope(scope);
+      const allTools = [...tools, ...pluginTools];
+      const onDemand = this.shouldUseOnDemand(scope, allTools.length);
       const listed: McpToolDefinition[] = [];
 
       if (onDemand) {
@@ -953,7 +1115,7 @@ export class McpRouterService {
           },
         });
       } else {
-        for (const t of tools) {
+        for (const t of allTools) {
           listed.push({
             name: t.routerName,
             description: cfg.note ? `[${cfg.note}] ${t.definition.description}` : t.definition.description,
@@ -1011,11 +1173,13 @@ export class McpRouterService {
       }
 
       const { tools, servers } = await this.collectTools(scope);
+      const pluginTools = this.pluginToolsForScope(scope);
+      const allTools = [...tools, ...pluginTools];
 
       if (toolName === "find_tools") {
         const query = typeof callArgs.query === "string" ? callArgs.query.trim() : "";
         const serverFilter = typeof callArgs.server === "string" ? callArgs.server.trim().toLowerCase() : "";
-        const pool = serverFilter ? tools.filter((t) => t.serverName.toLowerCase() === serverFilter) : tools;
+        const pool = serverFilter ? allTools.filter((t) => t.serverName.toLowerCase() === serverFilter) : allTools;
         if (!query) {
           const lines = pool.map(
             (t) => `- ${t.routerName}: ${t.definition.description.split("\n")[0]?.slice(0, 120) ?? ""}`,
@@ -1057,7 +1221,7 @@ export class McpRouterService {
           callArgs.arguments && typeof callArgs.arguments === "object" && !Array.isArray(callArgs.arguments)
             ? (callArgs.arguments as Record<string, unknown>)
             : {};
-        const result = await this.invokeRoutedTool(tools, targetName, innerArgs);
+        const result = await this.invokeRoutedTool(allTools, targetName, innerArgs, scope, requestId, req.signal);
         return ok({ content: result.content, isError: result.isError });
       }
 
@@ -1070,7 +1234,7 @@ export class McpRouterService {
             ? (callArgs.args as Record<string, unknown>)
             : {};
         const skillCodes = this.#collectSkillCodes(scope);
-        const result = await this.runSandboxedCode(tools, code, scriptArgs, skillCodes);
+        const result = await this.runSandboxedCode(tools, code, scriptArgs, skillCodes, req.signal);
         if (!result.isError && callArgs.save_as) {
           const sa =
             typeof callArgs.save_as === "string"
@@ -1097,7 +1261,7 @@ export class McpRouterService {
         return ok({ content: result.content, isError: result.isError });
       }
 
-      const result = await this.invokeRoutedTool(tools, toolName, callArgs);
+      const result = await this.invokeRoutedTool(allTools, toolName, callArgs, scope, requestId, req.signal);
       return ok({ content: result.content, isError: result.isError });
     }
 

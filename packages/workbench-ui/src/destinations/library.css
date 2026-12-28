@@ -2141,6 +2141,44 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+.lib-plugin-deliveries {
+  padding: 4px 12px 10px;
+}
+.lib-plugin-deliveries .btn {
+  max-inline-size: 100%;
+  min-block-size: 32px;
+  block-size: auto;
+  white-space: normal;
+}
+.lib-plugin-deliveries .btn .ell {
+  min-inline-size: 3em;
+}
+.lib-plugin-conflict .acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.lib-plugin-conflict .acts .btn {
+  max-width: 100%;
+  min-height: 32px;
+  height: auto;
+  white-space: normal;
+}
+:root[data-pointer="coarse"] :is(.lib-plugin-deliveries, .lib-plugin-conflict) .btn.xs {
+  min-height: 44px;
+}
+:root[data-pointer="coarse"] :is(.lib-plugin-deliveries, .lib-plugin-conflict) .btn.xs::after {
+  inset: 0;
+}
+@media (pointer: coarse) {
+  :root :is(.lib-plugin-deliveries, .lib-plugin-conflict) .btn.xs {
+    min-height: 44px;
+  }
+  :root :is(.lib-plugin-deliveries, .lib-plugin-conflict) .btn.xs::after {
+    inset: 0;
+  }
+}
 .lib-plugin-content-item {
   display: inline-flex;
   align-items: center;
@@ -5396,6 +5434,12 @@
   overflow-wrap: anywhere;
   line-height: 1.5;
 }
+.library-page .lib-row-lead .library-entry-copy > small.lib-plugin-recovery {
+  display: block;
+  overflow: visible;
+  color: var(--status-attention);
+  font-size: var(--text-control);
+}
 .library-page .lib-row-lead:has(.lib-select-cb) {
   flex: 1 1 250px;
 }
@@ -5501,4 +5545,44 @@
     flex: none;
     white-space: nowrap;
   }
+}
+
+.lib-plugin-review {
+  display: grid;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.lib-plugin-review strong {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+.lib-plugin-review-head,
+.lib-plugin-review li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+.lib-plugin-review ul {
+  list-style: none;
+  margin: 0;
+  padding: 0 14px;
+  border-radius: var(--radius-nav);
+  background: var(--stage-panel);
+}
+.lib-plugin-review li {
+  padding: 10px 0;
+}
+.lib-plugin-review li + li {
+  border-top: 1px solid var(--hairline);
+}
+.lib-plugin-review li > span {
+  display: grid;
+  min-width: 0;
+}
+.lib-plugin-review li > span + span {
+  text-align: end;
+}
+.lib-plugin-review .plugin-warning {
+  color: var(--status-attention);
 }

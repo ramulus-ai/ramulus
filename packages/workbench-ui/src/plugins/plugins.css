@@ -1,0 +1,558 @@
+.plugin-card,
+.plugin-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+  gap: 12px;
+  font-size: var(--text-control);
+  overflow-wrap: anywhere;
+}
+
+.plugin-pinned {
+  margin: 0 8px 8px;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.plugin-pinned .rm-disc-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.plugin-pinned .rm-disc-body {
+  max-block-size: min(28dvh, 18rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.plugin-pinned .plugin-stack {
+  gap: 8px;
+}
+.plugin-entry .ibtn[aria-pressed="true"] {
+  color: var(--brand-accent);
+}
+
+.plugin-build-progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 20px;
+}
+.plugin-build-progress progress {
+  inline-size: 100%;
+  block-size: 6px;
+  accent-color: var(--brand-accent);
+}
+
+.plugin-draft-row-progress {
+  display: grid;
+  grid-template-columns: minmax(6rem, 12rem) auto;
+  align-items: center;
+  gap: 8px;
+  margin-block-start: 4px;
+}
+
+.plugin-draft-row-progress progress {
+  inline-size: 100%;
+  block-size: 5px;
+  accent-color: var(--brand-accent);
+}
+
+.plugin-staged {
+  max-block-size: min(30dvh, 15rem);
+  overflow: auto;
+}
+.plugin-staged .btn {
+  height: auto;
+  min-height: 36px;
+  justify-content: start;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.plugin-staged:has(> .plugin-test-target) {
+  max-block-size: none;
+  overflow: visible;
+}
+
+.plugin-workspace-batch {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 12px;
+}
+.plugin-workspace-batch .input {
+  display: block;
+  width: 100%;
+  margin-block-start: 4px;
+}
+.plugin-workspace-batch .plugin-entry,
+.plugin-workspace-batch .plugin-preview {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.plugin-workspace-tree {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+  gap: 6px;
+  max-block-size: min(30dvh, 16rem);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.plugin-workspace-tree .btn {
+  justify-content: flex-start;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plugin-workspace-tree .btn[aria-selected="true"] {
+  color: var(--brand-accent);
+  box-shadow: inset 0 0 0 1px var(--brand-accent);
+}
+.plugin-workspace-batch code {
+  overflow-wrap: anywhere;
+}
+.plugin-test-target {
+  overflow-wrap: anywhere;
+  padding: 4px;
+}
+.plugin-test-target + .plugin-test-target {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 12px;
+}
+.plugin-draft button.btn {
+  scroll-margin-block: 12px;
+}
+
+.plugin-code {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  color: var(--text);
+}
+
+.plugin-code:focus-within {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: 2px;
+}
+
+.plugin-code .cm-editor {
+  height: clamp(12rem, 36dvh, 25rem);
+  font-size: var(--text-editor, var(--text-control));
+}
+
+.plugin-code .cm-editor.cm-focused {
+  outline: none;
+}
+
+.plugin-code .cm-editor .cm-scroller {
+  font-family: var(--font-mono);
+  line-height: var(--editor-line-height, 1.65);
+  border-radius: inherit;
+  overscroll-behavior: contain;
+  overflow: auto;
+}
+
+.plugin-code .cm-editor .cm-gutters {
+  background: var(--raised);
+  border-inline-end: 1px solid var(--border);
+  color: var(--secondary);
+}
+
+.plugin-code .cm-editor .cm-content {
+  caret-color: var(--brand-accent);
+  padding-block: 8px;
+}
+
+.plugin-code .cm-editor .cm-activeLine {
+  background: var(--hover);
+}
+.plugin-code .cm-editor .cm-tooltip {
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--elevation-raised);
+  padding: 6px;
+  max-width: min(66vw, 24rem);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.plugin-code .cm-editor .cm-tooltip-autocomplete > ul > li[role="option"] {
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+}
+.plugin-code .cm-editor .cm-tooltip-autocomplete > ul > li[aria-selected="true"] {
+  background: var(--button);
+  color: var(--button-text);
+}
+
+.plugin-stack .plugin-editor {
+  min-height: 12em;
+  max-height: 46dvh;
+  width: 100%;
+  font-family: var(--font-mono);
+  line-height: 1.5;
+  white-space: pre;
+  overflow: auto;
+  resize: vertical;
+  border-radius: var(--radius-card);
+}
+.plugin-plus {
+  color: var(--diff-added-text);
+  background: var(--diff-added);
+}
+.plugin-minus {
+  color: var(--diff-removed-text);
+  background: var(--diff-removed);
+}
+
+.plugin-source {
+  max-height: min(320px, 40dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-control);
+}
+.plugin-card {
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--border);
+  padding: 16px;
+  border-radius: var(--radius-card);
+  box-shadow: var(--elevation-raised);
+  margin-block: 12px;
+}
+.plugin-draft {
+  width: min(100%, 640px);
+  margin-inline: auto;
+}
+.plugin-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.plugin-line > * {
+  min-width: 0;
+  max-width: 100%;
+}
+.plugin-draft-row .plugin-grow {
+  flex-basis: 7em;
+  overflow-wrap: anywhere;
+}
+
+@media (pointer: coarse), (max-width: 719px) {
+  :root .plugin-dialog > .plugin-draft-row > button:is(.btn, .ibtn).sm,
+  :root .plugin-draft .plugin-conversation-drafts.btn.xs {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  :root .plugin-dialog > .plugin-draft-row > button:is(.btn, .ibtn).sm::after,
+  :root .plugin-draft .plugin-conversation-drafts.btn.xs::after {
+    inset: 0;
+  }
+}
+
+.plugin-line .switch {
+  flex: none;
+}
+.plugin-stack.plugin-action-label {
+  gap: 4px;
+  align-items: flex-start;
+}
+.plugin-action-label code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.plugin-build-history.rm-disc.is-section {
+  margin-block-start: 0;
+}
+.plugin-build-history.rm-disc.is-section > .rm-disc-sum {
+  width: 100%;
+  margin: 0;
+  padding-inline: 12px;
+  font-size: var(--text-control);
+  min-block-size: 36px;
+  background: var(--surface);
+}
+.plugin-build-history .rm-disc-trail > bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--text-meta);
+  color: var(--secondary);
+}
+.plugin-build-history .rm-disc-trail {
+  min-width: 0;
+  max-width: 52%;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.plugin-build-history .rm-disc-body {
+  max-block-size: min(38dvh, 22rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.plugin-build {
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+.plugin-build + .plugin-build {
+  margin-block-start: 8px;
+}
+.plugin-build ol {
+  padding: 0;
+  margin: 6px 0 0;
+}
+.plugin-build li {
+  padding-block: 3px;
+}
+.plugin-build li::before {
+  content: "";
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: var(--radius-round);
+  background: var(--secondary);
+}
+.plugin-build [data-phase="ready"]::before {
+  background: var(--brand-accent);
+}
+.plugin-build [data-phase="failed"]::before,
+.plugin-build [data-phase="interrupted"]::before {
+  background: var(--status-attention);
+}
+.plugin-draft input[type="range"] {
+  display: block;
+  width: min(100%, 20em);
+  accent-color: var(--button);
+  margin: 4px 0;
+}
+.plugin-draft input[type="range"]:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  border-radius: var(--radius-pill);
+  outline-offset: 3px;
+}
+.plugin-grow {
+  flex: 1 1 9em;
+}
+.plugin-caption {
+  color: var(--secondary);
+  font-size: var(--text-meta);
+}
+.plugin-warning {
+  color: var(--status-attention);
+}
+.plugin-entry,
+.plugin-approval {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.plugin-preview > .plugin-caption > .plugin-grow {
+  flex-basis: auto;
+  text-wrap: balance;
+}
+
+.plugin-preview {
+  padding: 12px;
+  background: var(--surface);
+  border-radius: var(--radius-nav);
+}
+.plugin-details {
+  flex-basis: 100%;
+  border-radius: var(--radius-nav);
+  background: var(--surface);
+  padding: 12px;
+}
+.plugin-state-changes {
+  display: block;
+  margin-block-start: 4px;
+  overflow-wrap: anywhere;
+}
+.plugin-entry > .plugin-grow {
+  flex-basis: 13em;
+  overflow-wrap: anywhere;
+}
+.plugin-entry-actions {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+.plugin-entry [aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+@media (max-height: 768px) {
+  /* In a short dialog the Back row already separates the draft from the
+     header. Keep the sample and review action together above the fold. */
+  .plugin-dialog:has(> .plugin-draft),
+  .plugin-dialog > .plugin-draft,
+  .plugin-dialog > .plugin-draft > .plugin-preview {
+    gap: 8px;
+  }
+  .plugin-dialog > .plugin-draft {
+    padding: 12px;
+    margin-block: 0;
+  }
+}
+.plugin-dialog,
+.dlg.is-mobile-sheet .dlg-b > .plugin-problem {
+  padding-bottom: calc(12px + var(--sab, 0px));
+}
+.dlg.is-mobile-sheet .dlg-b > .plugin-problem {
+  flex: none;
+  overflow-wrap: anywhere;
+}
+.plugin-review .plugin-source {
+  margin: 0;
+  max-height: min(220px, 22dvh);
+  overscroll-behavior: auto;
+  unicode-bidi: plaintext;
+}
+@media (max-height: 768px), (max-width: 719px) {
+  .plugin-script,
+  .plugin-review,
+  .plugin-review > .plugin-stack {
+    gap: 8px;
+  }
+  .plugin-review .plugin-source {
+    max-height: min(132px, 16dvh);
+  }
+}
+.plugin-review .plugin-instruction {
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+}
+.plugin-review .plugin-excerpt {
+  padding: 10px 12px;
+  background: var(--surface);
+  border-radius: var(--radius-nav);
+}
+.plugin-review .plugin-source.plugin-pr-diff {
+  max-height: none;
+  overflow: visible;
+  padding: 8px;
+  background: var(--surface);
+  border-radius: var(--radius-nav);
+}
+.plugin-pr-diff .added {
+  color: var(--diff-added-text);
+  background: var(--diff-added);
+}
+.plugin-pr-diff .removed {
+  color: var(--diff-removed-text);
+  background: var(--diff-removed);
+}
+.plugin-review > .plugin-line:last-child {
+  padding-block-end: 8px;
+}
+.plugin-frame {
+  max-height: min(440px, 50dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+}
+.plugin-meter .plugin-line > bdi {
+  flex: 1 1 40%;
+  overflow-wrap: anywhere;
+}
+.plugin-meter .num {
+  min-width: 3ch;
+  text-align: end;
+}
+.plugin-bar,
+.plugin-bar > span {
+  display: block;
+  height: 6px;
+  border-radius: var(--radius-pill);
+}
+.plugin-bar {
+  margin-top: 5px;
+  background: var(--hover-strong);
+}
+.plugin-bar > span {
+  background: var(--brand-accent);
+  transition: width var(--motion-surface) var(--ease-standard);
+}
+.plugin-table {
+  overflow-x: auto;
+}
+.plugin-frame pre,
+.plugin-stack > pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.plugin-frame del {
+  color: var(--diff-removed-text);
+  background: var(--diff-removed);
+}
+.plugin-frame ins {
+  color: var(--diff-added-text);
+  background: var(--diff-added);
+}
+@media (prefers-reduced-motion: reduce) {
+  .plugin-bar > span {
+    transition: none;
+  }
+}
+@media (pointer: coarse) {
+  .plugin-test-target .rm-disc.is-pill > .rm-disc-sum,
+  .plugin-build-history.rm-disc.is-section > .rm-disc-sum,
+  .plugin-messages.rm-disc.is-section > .rm-disc-sum,
+  .plugin-draft input[type="range"] {
+    min-block-size: 44px;
+  }
+  :root .plugin-service button.btn.sm,
+  :root .plugin-details button.btn:is(.xs, .sm),
+  :root .plugin-entry-actions > button.btn:is(.xs, .sm),
+  :root .plugin-problem > button.btn.xs,
+  :root .plugin-dialog > .plugin-line > button.btn.sm {
+    min-height: 44px;
+  }
+  /* These targets already reach 44px. Extra hit padding would overlap
+     adjacent controls and extend beyond the scrolling sheet. */
+  :root .plugin-service button.btn.sm::after,
+  :root .plugin-details button.btn:is(.xs, .sm)::after,
+  :root .plugin-entry-actions > button.btn:is(.xs, .sm)::after,
+  :root .plugin-problem > button.btn.xs::after,
+  :root .plugin-dialog > .plugin-line > button.btn.sm::after {
+    inset: 0;
+  }
+  /* Include the button border when sizing the shared touch pads. */
+  :root .plugin-staged button.btn.sm,
+  :root .plugin-draft .plugin-stack button.btn.sm {
+    min-height: 34px;
+  }
+  :root .plugin-draft .plugin-stack button.btn.xs {
+    min-height: 30px;
+  }
+  .plugin-stack .btn,
+  .plugin-card .btn {
+    min-height: 40px;
+  }
+  .plugin-line:has(> .switch) {
+    min-height: 44px;
+  }
+}
+
+.plugin-text-trial textarea.input {
+  min-block-size: 5lh;
+  resize: vertical;
+}
+.plugin-text-trial pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  max-block-size: 12lh;
+  overflow: auto;
+  user-select: text;
+}

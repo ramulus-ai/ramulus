@@ -3531,6 +3531,66 @@ it.each([1, 4, 8])(
   },
 );
 
+it("refreshes the primary package list once per release and keeps it cached on target edits", async () => {
+  const local = source("plugin-changes");
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const fetch: typeof globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/snapshot") return Response.json({ ...local.cached.tree, seq: 1, library: [] });
+    if (url.pathname === "/api/events")
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    return new Response(null, { status: 404 });
+  };
+  const client = createHostClient({ baseUrl: "http://127.0.0.1:4317", token: "local", fetch });
+  const store = createHostDirectoryStore(client, () => fetch);
+  cleanup.push(() => store.dispose?.());
+  store.start();
+  await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+  const key = "library:plugins";
+  const apply = async (seq: number, event: object, stale: boolean) => {
+    store.resources.prime(key, [], { staleTimeMs: 30000 });
+    stream?.enqueue(new TextEncoder().encode(`event: host\ndata: ${JSON.stringify({ ...event, seq })}\n\n`));
+    await vi.waitFor(() => expect(store.getState().seq).toBe(seq));
+    if (stale) await vi.waitFor(() => expect(store.resources.peek(key)?.stale).toBe(true));
+    else expect(store.resources.peek(key)?.stale).toBe(false);
+  };
+  const entry = {
+    id: "skill-a",
+    revision: 1,
+    createdAt: 2,
+    updatedAt: 2,
+    pluginBundle: "demo",
+    origin: { kind: "plugin", pluginName: "demo", version: "1.0.0", importedAt: 2 },
+    targets: [],
+    resource: { kind: "skill", name: "demo", description: "Demo", text: "Test" },
+  };
+  const upsert = (change: object) => ({ type: "library.upserted", entry: { ...entry, ...change } });
+  await apply(2, upsert({}), true);
+  await apply(3, upsert({ revision: 2, updatedAt: 3, targets: [{ workspaceId: null, executor: "codex" }] }), false);
+  const release = { revision: 3, updatedAt: 4, origin: { ...entry.origin, version: "1.1.0", importedAt: 4 } };
+  await apply(4, upsert(release), true);
+  await apply(5, upsert({ ...release, disabled: true, updatedAt: 5 }), true);
+  await apply(6, { type: "library.removed", entryId: entry.id }, true);
+  await apply(7, upsert({ id: "manual", pluginBundle: undefined, origin: { kind: "manual" } }), false);
+  const invalidated = vi.fn();
+  const off = store.resources.subscribe(key, invalidated);
+  for (let seq = 8; seq <= 20; seq++) {
+    const event = { seq, ...upsert({ id: `member-${seq}` }) };
+    stream?.enqueue(new TextEncoder().encode(`event: host\ndata: ${JSON.stringify(event)}\n\n`));
+  }
+  await vi.waitFor(() => expect(store.getState().seq).toBe(20));
+  await vi.waitFor(() => expect(store.resources.peek(key)?.stale).toBe(true));
+  off();
+  expect(invalidated).toHaveBeenCalledTimes(1);
+});
+
 it.each(["auto", "relay"] as const)(
   "learns a signed Tailscale address through a stale Relay-only directory in %s mode",
   async (mode) => {

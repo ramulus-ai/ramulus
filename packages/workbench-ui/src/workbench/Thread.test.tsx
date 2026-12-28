@@ -2601,6 +2601,7 @@ describe("Conversation stream surface", () => {
       agent,
       openFile: vi.fn(),
       openDiff: vi.fn(),
+      reviewChanges: vi.fn(),
       answerPermission: vi.fn(),
       focusQuestion: vi.fn(),
       stop: vi.fn(),
@@ -2698,6 +2699,10 @@ describe("Conversation stream surface", () => {
     };
     view.rerender(thread(hydratedDiffItem));
     await waitFor(() => expect(view.container.textContent).toContain("const after = 2;"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugins for changes" }));
+    expect(actions.reviewChanges).toHaveBeenCalledTimes(1);
+    expect(actions.reviewChanges).toHaveBeenCalledWith(["src/compact.ts"]);
 
     // Compact execute ToolRow with empty preview output is still expandable and triggers loadItemDetail.
     const execBtn = screen.getByRole("button", { name: /pnpm test/ });

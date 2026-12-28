@@ -98,6 +98,7 @@ import {
   isCompanionPrincipalReadOnly,
   isHostFsWorkspaceId,
   isLoopbackHostname,
+  isPluginCommand,
   KOKORO_EN_TTS_MODEL_ID,
   LaunchOptions,
   LaunchSurface,
@@ -118,6 +119,7 @@ import {
   NativeRead,
   NativeRequest,
   NativeRoutes,
+  NativeSyncResolution,
   NotificationClearInput,
   NotificationReadAllInput,
   NotificationRoutes,
@@ -125,7 +127,19 @@ import {
   PackageInitialTargets,
   PeerHostRoutes,
   PermissionPrefs,
+  PluginAutomationRequest,
   PluginChange,
+  PluginDirectoryQuery,
+  PluginGithubLink,
+  PluginModelInput,
+  PluginPullRequest,
+  PluginRegistryMode,
+  PluginRegistrySelection,
+  PluginSelectionRequest,
+  PluginSyncQuery,
+  PluginTaskRequest,
+  PluginTextRequest,
+  PluginTurnHookRequest,
   ProfileImportPreviewRequest,
   ProfileImportRequest,
   ProjectExportBundle,
@@ -135,6 +149,7 @@ import {
   parseCompanionFsWorkspaceId,
   parseHostFsWorkspaceId,
   parseSpecFsWorkspaceId,
+  pluginBundleBytes,
   presetCompanionDefaultsPatch,
   projectAgentReports,
   projectCompactExecutor,
@@ -174,6 +189,7 @@ import {
   StreamProfile,
   StudioRequest,
   SystemDoctorRoutes,
+  storePluginSupport,
   TailscaleServeEnableInput,
   TERMINAL_INPUT_MAX_LENGTH,
   TERMINAL_WS_PING_PACKET,
@@ -272,6 +288,7 @@ import { checkCommandPolicy, checkRoutePolicy, emitHostAudit } from "./extension
 import { registerHistoryRoutes } from "./history-routes.ts";
 import type { HostInstance } from "./host.ts";
 import { hostPerfEnd, hostPerfStart } from "./perf-instrumentation.ts";
+import { applyStagedEdit, stagedPluginFile } from "./plugins/staged-file.ts";
 import { buildDoctorReport } from "./runtime/doctor.ts";
 import { inspectNativeCli } from "./runtime/native-cli.ts";
 import { inventory, readDevice } from "./runtime/native-devices.ts";
@@ -529,6 +546,7 @@ const isBinaryAvatarUpload = (c: Context) => {
 const isAttachmentUploadPath = (path: string) =>
   /^\/api\/workspaces\/[^/]+\/attachments$/.test(path) || /^\/api\/companions\/[^/]+\/attachments$/.test(path);
 const isCompanionAvatarUploadPath = (path: string) => /^\/api\/companions\/[^/]+\/avatar$/.test(path);
+const isPluginSourceUpload = (path: string) => /^\/api\/plugins\/drafts\/[a-zA-Z0-9_-]{1,128}\/blobs$/.test(path);
 const isStudioUpload = (path: string) => /^\/api\/workspaces\/[^/]+\/studio\/(assets|camera|wallpaper)$/.test(path);
 const isVoiceTranscribePath = (path: string) => path === VoiceRoutes.transcribe;
 
@@ -832,10 +850,10 @@ interface QueuedFrame {
  * Under backpressure, sheds stale droppable `item.delta` frames before disconnecting slow clients,
  * and deduplicates live frames against replayed durable sequences.
  */
-function createEventStream(defaultPingMs = PING_MS) {
+function createEventStream(auth: Pick<HostInstance["auth"], "watchBrowserSession">, defaultPingMs = PING_MS) {
   let active = 0;
   return (
-    c: Context,
+    c: Context<HostEnv>,
     subscribe: Subscribe,
     replay?: () => Iterable<ReplayFrame>,
     options?: { onBackpressure?: (paused: boolean) => void; pingMs?: number | undefined },
@@ -964,7 +982,15 @@ function createEventStream(defaultPingMs = PING_MS) {
         return next;
       };
 
+      let unwatchBrowser: (() => void) | undefined;
       try {
+        // A cookie is checked at the handshake. End the connection when
+        // that specific pairing ends, including while replay is in progress.
+        const access = c.get("access");
+        if (access?.actorKind === "browser") {
+          unwatchBrowser = auth.watchBrowserSession(access.authorityId.slice("browser:".length), abort);
+          if (stream.aborted) return;
+        }
         off = subscribe(
           (value, meta) => {
             if (stream.aborted || finished) return;
@@ -1085,6 +1111,7 @@ function createEventStream(defaultPingMs = PING_MS) {
           options?.onBackpressure?.(false);
         }
         releaseSlot();
+        unwatchBrowser?.();
         off?.();
       }
     });
@@ -1203,6 +1230,7 @@ export function createApp(
   options: {
     relay?: boolean;
     agentSocket?: boolean;
+    stageBindings?: (activate: () => void) => void;
     maintenance?: MaintenancePort;
     previousAsset?: (root: string, relative: string) => Promise<Buffer | null>;
   } = {},
@@ -1286,7 +1314,7 @@ export function createApp(
     }
     return true;
   };
-  const streamEvents = createEventStream(relay ? RELAY_PING_MS : PING_MS);
+  const streamEvents = createEventStream(auth, relay ? RELAY_PING_MS : PING_MS);
   const activeStreams = new Map<
     string,
     {
@@ -2101,7 +2129,8 @@ export function createApp(
       !isJson(c) &&
       !(
         c.req.method === "POST" &&
-        ((isStudioUpload(c.req.path) && c.req.header("content-type") === "application/octet-stream") ||
+        (((isStudioUpload(c.req.path) || isPluginSourceUpload(c.req.path)) &&
+          c.req.header("content-type") === "application/octet-stream") ||
           ((isAttachmentUploadPath(c.req.path) || isVoiceTranscribePath(c.req.path)) && isMultipart(c)) ||
           (isCompanionAvatarUploadPath(c.req.path) && (isMultipart(c) || isBinaryAvatarUpload(c))))
       )
@@ -2971,8 +3000,21 @@ export function createApp(
     const binding = repo.receiptBinding(id);
     const authorityId = c.get("access")?.authorityId;
     const receipt =
-      binding && (binding.authorityId === authorityId || authorityId === "local-operator") && repo.receipt(id);
+      binding &&
+      (binding.authorityId === authorityId ||
+        authorityId === "local-operator" ||
+        (authorityId?.startsWith("agent:") &&
+          host.pluginService.acceptsAgentReceipt(authorityId, binding.authorityId))) &&
+      repo.receipt(id);
     c.header("cache-control", "no-store");
+    if (
+      receipt &&
+      binding?.authorityId === authorityId &&
+      authorityId?.startsWith("agent:") &&
+      host.pluginService.isLegacyPluginResult(receipt.result)
+    ) {
+      return fail(c, 404, "receipt_not_found", "Original command receipt not found");
+    }
     return receipt ? c.json(receipt) : fail(c, 404, "receipt_not_found", "Original command receipt not found");
   });
 
@@ -4089,7 +4131,7 @@ export function createApp(
     const body = z
       .object({
         problemId: z.string().min(1),
-        action: z.enum(["use_ramulus", "keep_mine", "import", "take_edits"]),
+        action: NativeSyncResolution,
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return fail(c, 400, "invalid", "Provide problemId and a valid action");
@@ -4510,19 +4552,45 @@ export function createApp(
   });
 
   // ── Local MCP Router & OAuth Proxy endpoints (loopback or Bearer-authenticated, browser Origin-guarded) ──
-  const checkMcpEndpointAccess = (c: Context): Response | null => {
+  // Plugin MCP is different from the shared operator router. It carries private
+  // Agent actions, so loopback alone is not an identity boundary. Native
+  // executors send the existing RAMULUS_AGENT_TOKEN as a Bearer token and the
+  // URL-scoped Agent/workspace pair is checked against the live principal.
+  const checkMcpEndpointAccess = (
+    c: Context,
+    expected?: { agentId: string | null; workspaceId: string | null },
+  ): Response | null => {
     const origin = c.req.header("origin");
     if (origin && !isLoopbackOrigin(origin)) {
       return c.json({ error: "Cross-origin MCP requests are forbidden" }, 403);
     }
     const authHeader = c.req.header("authorization");
+    if (expected) {
+      if (!expected.agentId || !expected.workspaceId) {
+        return c.json({ error: "Plugin MCP requires an Agent and workspace binding" }, 400);
+      }
+      if (!isLoopback(c)) {
+        return c.json({ error: "Agent plugin MCP is loopback-only" }, 403);
+      }
+      const agentHeader = authHeader?.startsWith("Ramulus-Agent ")
+        ? authHeader
+        : /^Bearer\s+([A-Za-z0-9_-]{32,128})$/i.test(authHeader ?? "")
+          ? `Ramulus-Agent ${authHeader!.replace(/^Bearer\s+/i, "")}`
+          : undefined;
+      const principal = host.agentAccess.verifyHeader(agentHeader);
+      if (!principal) return c.json({ error: "Invalid or expired Agent MCP token" }, 401);
+      if (principal.agentId !== expected.agentId || principal.workspaceId !== expected.workspaceId) {
+        return c.json({ error: "Agent MCP binding does not match the live session" }, 403);
+      }
+      return null;
+    }
     if (isLoopback(c)) return null;
     if (auth.checkOperator(authHeader)) return null;
     return c.json({ error: "Unauthorized MCP endpoint caller" }, 401);
   };
 
-  const mcpRouterMethodNotAllowed = (c: Context) => {
-    const blocked = checkMcpEndpointAccess(c);
+  const mcpRouterMethodNotAllowed = (c: Context, expected?: { agentId: string | null; workspaceId: string | null }) => {
+    const blocked = checkMcpEndpointAccess(c, expected);
     if (blocked) return blocked;
     return c.json(
       { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Use POST for MCP Streamable HTTP requests" } },
@@ -4537,27 +4605,56 @@ export function createApp(
     const forceOnDemand = c.req.query("tools") === "on-demand";
     return host.mcpRouter.handleHttpRequest(c.req.raw, { forceOnDemand });
   });
-  app.on(["GET", "DELETE"], "/mcp/router/shared", mcpRouterMethodNotAllowed);
+  app.on(["GET", "DELETE"], "/mcp/router/shared", (c) => mcpRouterMethodNotAllowed(c));
 
   app.post("/mcp/router/:executor", async (c) => {
-    const blocked = checkMcpEndpointAccess(c);
+    const pluginOnly = c.req.query("plugins") === "1";
+    const expected = pluginOnly
+      ? { agentId: c.req.query("agentId") ?? null, workspaceId: c.req.query("workspaceId") ?? null }
+      : undefined;
+    const blocked = checkMcpEndpointAccess(c, expected);
     if (blocked) return blocked;
     const forceOnDemand = c.req.query("tools") === "on-demand";
-    return host.mcpRouter.handleHttpRequest(c.req.raw, { executor: c.req.param("executor"), forceOnDemand });
+    return host.mcpRouter.handleHttpRequest(c.req.raw, {
+      executor: c.req.param("executor"),
+      agentId: c.req.query("agentId") ?? null,
+      pluginOnly,
+      forceOnDemand,
+    });
   });
-  app.on(["GET", "DELETE"], "/mcp/router/:executor", mcpRouterMethodNotAllowed);
+  app.on(["GET", "DELETE"], "/mcp/router/:executor", (c) => {
+    const pluginOnly = c.req.query("plugins") === "1";
+    return mcpRouterMethodNotAllowed(
+      c,
+      pluginOnly
+        ? { agentId: c.req.query("agentId") ?? null, workspaceId: c.req.query("workspaceId") ?? null }
+        : undefined,
+    );
+  });
 
   app.post("/mcp/router/:executor/:workspaceId", async (c) => {
-    const blocked = checkMcpEndpointAccess(c);
+    const pluginOnly = c.req.query("plugins") === "1";
+    const expected = pluginOnly
+      ? { agentId: c.req.query("agentId") ?? null, workspaceId: c.req.param("workspaceId") }
+      : undefined;
+    const blocked = checkMcpEndpointAccess(c, expected);
     if (blocked) return blocked;
     const forceOnDemand = c.req.query("tools") === "on-demand";
     return host.mcpRouter.handleHttpRequest(c.req.raw, {
       executor: c.req.param("executor"),
       workspaceId: c.req.param("workspaceId"),
+      agentId: c.req.query("agentId") ?? null,
+      pluginOnly,
       forceOnDemand,
     });
   });
-  app.on(["GET", "DELETE"], "/mcp/router/:executor/:workspaceId", mcpRouterMethodNotAllowed);
+  app.on(["GET", "DELETE"], "/mcp/router/:executor/:workspaceId", (c) => {
+    const pluginOnly = c.req.query("plugins") === "1";
+    return mcpRouterMethodNotAllowed(
+      c,
+      pluginOnly ? { agentId: c.req.query("agentId") ?? null, workspaceId: c.req.param("workspaceId") } : undefined,
+    );
+  });
 
   app.all("/mcp/proxy/:entryId", async (c) => {
     const blocked = checkMcpEndpointAccess(c);
@@ -4856,6 +4953,264 @@ export function createApp(
     } catch (err) {
       return fail(c, 400, "project_import_failed", err instanceof Error ? err.message : String(err));
     }
+  });
+
+  // A paired credential authenticates the device but cannot prove its distribution.
+  // New routes stay private until explicitly included in the built-in view's protocol.
+  const pluginReader = (c: Context<HostEnv>, surface?: "catalog" | "run" | "changes") => {
+    c.header("cache-control", "no-store");
+    const access = c.get("access");
+    const workspace = c.req.query("workspaceId") ?? "";
+    if (
+      !access ||
+      access.externalPrincipal ||
+      access.companionPrincipal ||
+      (access.actorKind === "device" && (!surface || !access.grant)) ||
+      (!surface && access.agentPrincipal && host.pluginService.restrictedAgent(access.authorityId, workspace)) ||
+      !workspace ||
+      !allowedWorkspace(c, host, workspace) ||
+      (access.grant && (!access.grant.capabilities.includes("read") || !usableWorkspace(host, access.grant, workspace)))
+    )
+      throw new CommandError("not_found", "Workspace unavailable");
+    return { id: access.authorityId, workspace };
+  };
+  app.get(Routes.pluginCapabilities, (c) => {
+    c.header("cache-control", "no-store");
+    const access = c.get("access");
+    if (
+      !access ||
+      access.externalPrincipal ||
+      access.companionPrincipal ||
+      (access.actorKind === "device" && !access.grant?.capabilities.includes("read"))
+    )
+      throw new CommandError("not_found", "Workspace unavailable");
+    const restricted =
+      access.actorKind === "device" ||
+      !!(
+        access.agentPrincipal &&
+        host.pluginService.restrictedAgent(access.authorityId, access.agentPrincipal.workspaceId)
+      );
+    const support = host.pluginService.support();
+    if (access.authorityId !== "local-operator")
+      support.features = support.features.filter(
+        (feature) =>
+          feature !== "personal-github" &&
+          feature !== "private-directory" &&
+          feature !== "schedule-success-v1" &&
+          feature !== "turn-end-v1",
+      );
+    return c.json(restricted ? storePluginSupport(support) : support);
+  });
+  app.get(Routes.pluginTools, (c) => {
+    const { id, workspace } = pluginReader(c, "catalog");
+    return c.json(host.pluginService.agentTools(id, workspace));
+  });
+  const actionAvailability = (c: Context<HostEnv>) => {
+    const nodes = c.req.query("viewNodes");
+    return {
+      textActions: true,
+      restoreStatus: true,
+      recoveryInfo: true,
+      runTrace: true,
+      ...(nodes === undefined ? {} : { nodes: new Set(nodes.length <= 256 ? nodes.split(",") : []) }),
+    };
+  };
+  app.get(Routes.pluginInstallations, (c) => {
+    const { id, workspace } = pluginReader(c, "catalog");
+    return c.json(host.pluginService.list(id, workspace, c.req.query("cursor"), true, actionAvailability(c)));
+  });
+  app.post(Routes.pluginTextTrial, limitBody(104 * 1024), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginTextRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid text trial");
+    return c.json(await host.pluginService.textTrial(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginModelReview, limitBody(8192), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    const parsed = PluginModelInput.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid review request");
+    return c.json(await host.pluginService.reviewModel(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginPullTarget, limitBody(2048), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    const parsed = PluginTaskRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid run reference");
+    return c.json(await host.pluginService.pullTarget(id, workspace, parsed.data.runId, c.req.raw.signal));
+  });
+  app.post(Routes.pluginPullReview, limitBody(65536), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    const parsed = PluginPullRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid draft request");
+    return c.json(await host.pluginService.reviewPull(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.get(Routes.pluginTurnHooks, (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    return c.json(host.pluginService.automations.list(id, workspace, "turnHook"));
+  });
+  app.post(Routes.pluginTurnHookReview, limitBody(8192), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginTurnHookRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin turn hook");
+    return c.json(host.pluginService.automations.review(id, workspace, parsed.data));
+  });
+  app.get(Routes.pluginAutomations, (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    return c.json(host.pluginService.automations.list(id, workspace));
+  });
+  app.post(Routes.pluginAutomationReview, limitBody(8192), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginAutomationRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin schedule");
+    return c.json(host.pluginService.automations.review(id, workspace, parsed.data));
+  });
+  app.post(Routes.pluginTaskReview, limitBody(2048), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginTaskRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid task reference");
+    return c.json(await host.pluginService.reviewTest(id, workspace, parsed.data.runId, c.req.raw.signal));
+  });
+  app.post(Routes.pluginSelectionReview, limitBody(270336), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginSelectionRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin selection");
+    return c.json(await host.pluginService.reviewSelection(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.get(Routes.pluginActivity, (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.activity(id, workspace, c.req.query("agentId") ?? "", true, true, true));
+  });
+  app.get("/api/plugins/installations/:installation/details", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.details(id, workspace, c.req.param("installation"), true, actionAvailability(c)));
+  });
+  app.get("/api/plugins/installations/:installation/actions/:action", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(
+      host.pluginService.describe(
+        id,
+        workspace,
+        c.req.param("installation"),
+        c.req.param("action"),
+        actionAvailability(c),
+      ),
+    );
+  });
+  app.get("/api/plugins/runs/:run", async (c) => {
+    const { id, workspace } = pluginReader(c, "run");
+    return c.json(await host.pluginService.checkedRun(id, workspace, c.req.param("run"), c.req.raw.signal));
+  });
+  app.get("/api/plugins/activity/:agent/drafts", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.conversationDrafts(id, workspace, c.req.param("agent")));
+  });
+  app.get(Routes.pluginDrafts, (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.drafts(id, workspace));
+  });
+  app.get("/api/plugins/drafts/:draft/revisions/:revision/source", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(
+      host.pluginService.exportSource(id, workspace, c.req.param("draft"), Number(c.req.param("revision"))),
+    );
+  });
+  app.post(Routes.pluginSync, limitBody(4096), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    if (id !== "local-operator" || !isJson(c)) return fail(c, 404, "not_found", "Unavailable");
+    const query = PluginSyncQuery.safeParse(await c.req.json().catch(() => null));
+    if (!query.success) return fail(c, 400, "invalid", "Invalid request");
+    return c.json(await host.pluginService.sync.query(id, workspace, query.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginDirectory, limitBody(1024), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    if (id !== "local-operator" || !isJson(c)) return fail(c, 404, "not_found", "Unavailable");
+    const ref = PluginDirectoryQuery.safeParse(await c.req.json().catch(() => null));
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
+    return c.json(await host.pluginService.directory(id, workspace, ref.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginRegistry, limitBody(2048), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source");
+    const body = await c.req.json().catch(() => null);
+    const ref = typeof body === "string" ? PluginRegistryMode.safeParse(body) : PluginRegistrySelection.safeParse(body);
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
+    return c.json(await host.pluginService.registry(id, workspace, ref.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginGithubSource, limitBody(4096), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source");
+    const ref = PluginGithubLink.safeParse(await c.req.json().catch(() => null));
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
+    return c.json(await host.pluginService.prepareGithub(id, workspace, ref.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginSourceImport, limitBody(pluginBundleBytes), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid plugin source");
+    const bytes = await c.req.arrayBuffer();
+    let raw: string;
+    try {
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return fail(c, 400, "invalid", "Invalid plugin source");
+    }
+    return c.json(host.pluginService.prepareSource(id, workspace, raw));
+  });
+  app.get("/api/plugins/drafts/:draft/editing", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.editingBase(id, workspace, c.req.param("draft")));
+  });
+  app.get("/api/plugins/drafts/:draft/activity", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(
+      host.pluginService.draftActivity(id, workspace, c.req.param("draft"), true, c.req.query("agentId"), true),
+    );
+  });
+  app.get("/api/plugins/drafts/:draft/revisions/:revision", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(
+      host.pluginService.revision(
+        id,
+        workspace,
+        c.req.param("draft"),
+        Number(c.req.param("revision")),
+        c.req.query("path"),
+      ),
+    );
+  });
+  app.get("/api/plugins/drafts/:draft", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.draft(id, workspace, c.req.param("draft")));
+  });
+  app.get("/api/plugins/proposals/:proposal", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.proposal(id, workspace, c.req.param("proposal"), true));
+  });
+  app.post("/api/plugins/drafts/:draft/blobs", limitBody(256 * 1024), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    let source: string;
+    try {
+      // Hash exactly the UTF-8 file the author saved, including a leading BOM.
+      source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await c.req.arrayBuffer());
+    } catch {
+      return fail(c, 400, "invalid", "Invalid UTF-8 plugin source");
+    }
+    return c.json(host.pluginService.upload(id, workspace, c.req.param("draft"), source));
+  });
+  app.get(Routes.pluginChanges, (c) => {
+    const { id, workspace } = pluginReader(c, "changes");
+    const since = Number(c.req.query("since") ?? "0");
+    if (!Number.isSafeInteger(since) || since < 0) return fail(c, 400, "invalid", "Invalid plugin cursor");
+    return c.json(host.pluginService.changes(id, workspace, since));
   });
 
   // ── Claude / Codex / Pi Plugin Bundles (operator-only) ──
@@ -8178,6 +8533,12 @@ export function createApp(
     if (!parsed.success)
       return fail(c, 400, "invalid_command", formatZodIssue(parsed.error, "Invalid command parameters"));
     const access = c.get("access");
+    if (
+      isPluginCommand(parsed.data) &&
+      (!access || access.externalPrincipal || !allowedWorkspace(c, host, parsed.data.workspaceId))
+    ) {
+      return fail(c, 403, "forbidden", "Workspace unavailable");
+    }
     const cmdAuditMeta = {
       action: parsed.data.type,
       resourceType: "command",
@@ -9005,6 +9366,52 @@ export function createApp(
   });
 
   app.get(Routes.events, async (c) => {
+    // Plugin cursors are independent of the base stream. Old subscriptions receive no new event types.
+    if (c.req.query("plugins") === "1" && c.req.query("stream") === "plugins") {
+      const { id, workspace } = pluginReader(c, "changes");
+      let since = Number(c.req.query("since") ?? "0");
+      if (!Number.isSafeInteger(since) || since < 0) return fail(c, 400, "invalid", "Invalid plugin cursor");
+      host.pluginService.changes(id, workspace, since);
+      return streamSSE(c, async (stream) => {
+        const signal = c.req.raw.signal;
+        let ended = false;
+        let wake: (() => void) | undefined;
+        let pending = true;
+        const onChange = (changed: string) => {
+          if (changed !== workspace) return;
+          pending = true;
+          wake?.();
+        };
+        const stop = () => {
+          ended = true;
+          wake?.();
+        };
+        const source = host.pluginService.watchSource(id, workspace, stop);
+        const unsubscribe = host.pluginService.subscribe(onChange);
+        signal.addEventListener("abort", stop);
+        stream.onAbort(stop);
+        const keepalive = setInterval(() => onChange(workspace), 15000);
+        try {
+          while (!ended && !signal.aborted) {
+            if (!pending)
+              await new Promise<void>((resolve) => {
+                wake = resolve;
+              });
+            if (ended || signal.aborted || !source.active()) break;
+            pending = false;
+            const updates = host.pluginService.changes(id, workspace, since);
+            await stream.writeSSE({ event: "plugins", id: String(updates.seq), data: JSON.stringify(updates) });
+            since = updates.seq;
+            if (updates.events.length === 100) pending = true;
+          }
+        } finally {
+          clearInterval(keepalive);
+          signal.removeEventListener("abort", stop);
+          source.close();
+          unsubscribe();
+        }
+      });
+    }
     const includeSnapshot = c.req.query("includeSnapshot") === "1";
     let initialSnapshotFrame: { event: "snapshot" | "snapshot.unchanged"; payload: string; seq: number } | null = null;
     let since = Number(c.req.query("since") ?? "0");
@@ -9058,7 +9465,15 @@ export function createApp(
         return snapRes;
       }
     }
+    const workspaceFilesOnly = c.req.query("workspaceFiles") === "1";
     const lastSeqNow = repo.lastSeq();
+    if (workspaceFilesOnly && !c.req.query("workspaceId")) {
+      return fail(c, 400, "invalid", "workspaceId is required for a workspace file stream");
+    }
+    // Workspace file streams carry only ephemeral invalidation events. When a
+    // caller does not supply a durable cursor, start at the current boundary
+    // instead of replaying the entire Host event log just to discard it.
+    if (workspaceFilesOnly && c.req.query("since") === undefined) since = lastSeqNow;
     if (!Number.isSafeInteger(since) || since < repo.oldestResumableSeq() || since > lastSeqNow) {
       return fail(c, 410, "resync", "Full resync required");
     }
@@ -9080,6 +9495,9 @@ export function createApp(
     const streamKey = streamId ? `${authorityId}:${streamId}` : "";
     const rawInitialWsId = c.req.query("workspaceId")?.trim().slice(0, 128) || "";
     const initialWorkspaceId = rawInitialWsId.length > 0 ? rawInitialWsId : null;
+    if (workspaceFilesOnly && !initialWorkspaceId) {
+      return fail(c, 400, "invalid", "workspaceId is required for a workspace file stream");
+    }
     const allWorkspacesGrant = Boolean(
       grant && !ap && !companionPrincipal && (grant.scope === "all_workspaces" || grant.scope === "full"),
     );
@@ -9200,6 +9618,16 @@ export function createApp(
         };
 
         const unwatch = grant ? host.devices.watch(grant, abort) : undefined;
+        const access = c.get("access");
+        const unsubscribeAuthoring =
+          !isScoped &&
+          !access?.externalPrincipal &&
+          (access?.actorKind === "local-operator" || access?.actorKind === "browser") &&
+          c.req.query("pluginHints") === "1"
+            ? host.pluginService.watchFirstActivity((active) =>
+                push(active ? ": plugin-activity 1\n\n" : ": plugin-activity 0\n\n"),
+              )
+            : undefined;
         const unsubscribeHints =
           relay &&
           grant &&
@@ -9218,6 +9646,19 @@ export function createApp(
                 push(frame("browser-cursor", event), { droppable: true });
               });
         const unsubscribe = subscribeBroadcast((raw, getSerialized, getCompactSerialized) => {
+          if (workspaceFilesOnly) {
+            if (raw.type !== "workspace.changes.dirty" || raw.workspaceId !== initialWorkspaceId) return;
+            if (grant && !visibleEvent(host, grant, raw)) return;
+            if (ap && !host.agentAccess.workspaceVisible(ap, raw.workspaceId)) return;
+            if (
+              companionPrincipal &&
+              host.agentAccess.companionWorkspaceAccessFor(companionPrincipal, raw.workspaceId) === "none"
+            )
+              return;
+            const serialized = getSerialized();
+            push(serialized.value, { bytes: serialized.bytes, droppable: true });
+            return;
+          }
           if (isScoped && !isVisible(raw)) {
             if ("seq" in raw) collapseDurableCursor(raw.seq);
             return;
@@ -9322,6 +9763,7 @@ export function createApp(
           host.push.noteStreamClosed(pushOwnerId);
           unsubscribeCursor?.();
           unsubscribeHints?.();
+          unsubscribeAuthoring?.();
           unsubscribe();
           unwatch?.();
         };
@@ -9333,6 +9775,7 @@ export function createApp(
             seq: initialSnapshotFrame.seq,
           };
         }
+        if (workspaceFilesOnly) return;
         // Subscribe before freezing the replay boundary. The live queue covers later commits.
         const replayThrough = repo.lastSeq();
         let cursor = since;
@@ -10495,6 +10938,9 @@ export function createApp(
     return new Response(encoding === "gzip" ? stream.pipeThrough(new CompressionStream("gzip")) : stream, { headers });
   });
 
+  const bind = () => host.bindPluginWorkspace({ readChanges, stagedPluginFile, applyStagedEdit });
+  if (options.stageBindings) options.stageBindings(bind);
+  else bind();
   return app;
 }
 

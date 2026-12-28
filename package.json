@@ -32,6 +32,8 @@
     "host": "pnpm --filter @ramulus/host start",
     "start:web": "pnpm run build --filter @ramulus/web && pnpm host",
     "ramulus": "node apps/cli/src/main.ts",
+    "plugins:registry": "node apps/host/src/plugins/build-registry.ts",
+    "plugins:snapshot": "node apps/host/src/plugins/install-registry.ts",
     "build": "node scripts/verify-task.mjs build",
     "release": "node scripts/release.mjs",
     "typecheck": "node scripts/verify-task.mjs typecheck",

@@ -2,6 +2,16 @@
 
 [简体中文](README.zh-CN.md)
 
+Store bundles use [store-updates.ts](src/store-updates.ts). The store client validates the selected store URL again on handoff. Missing or rejected links leave the retry in the store flow. Build a direct APK with `--direct` in [build-android.ts](scripts/build-android.ts). A direct build needs both the matching Vite assets and the Gradle source set. Keep APK delivery and frontend patches out of the Play bundle. The [package check](scripts/verify-package.mjs) scans AAB code and the scripts in iOS app bundles. Official `/plugins/<publisher>/<plugin>` links show details and require separate admission for installation. Nightly does not claim the production link.
+
+The store client accepts only the built-in change ranking. It rejects frames containing script output, file suggestions or patch status. [Package verification](scripts/verify-package.mjs) checks that file review, patch application, scheduled plugin APIs and their approval commands are absent, alongside the existing channel and updater checks. A direct APK has a separate updater. It does not imply access to private script execution.
+
+Only the current verified ranking toggle can send input. The [restricted client](../../packages/client/src/store-plugin-views.ts) drops private events while preserving cursor movement and revocations. Artifact checks also reject script runtime identifiers, custom action definitions and the legacy marketplace route.
+
+Vite emits `plugin-distribution.json` for the intended native targets. The Android source set supplies an independent `plugin-channel.json`. The Apple app and its TestFlight build share the App Store setting in `Info.plist`. Only `RAMULUS_DIRECT_APK=1` selects direct web assets, independently of the release track. Run `node scripts/verify-package.mjs --store-apk <file.apk>` for a Play APK, omit the flag for a direct APK, an AAB or an Apple app, and use `--web-dir <directory>` when the matching web output is outside `dist`. The check compares packaged HTML, JavaScript modules and WebAssembly byte for byte. These build records never grant Host access.
+
+Plugin link delivery keeps only the latest pending intent during startup. A late launch URL cannot replace a newer plugin link received through `appUrlOpen`. Pairing retains its own delivery path. Links carry no installation authority. Restricted builds keep community actions unavailable.
+
 Capacitor 9 iOS, iPadOS, and Android shell for Ramulus.
 
 Mounts `@ramulus/workbench-ui` in remote-Host-first mode over `createHostDirectoryStore`, bridging native Capacitor plugins through `WorkbenchPlatform` and modular lifecycle bridges.

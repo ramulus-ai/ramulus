@@ -2,7 +2,7 @@
 // including through symbolic links. Protected metadata paths (.git) cannot be mutated through file APIs.
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { constants, type Dirent } from "node:fs";
+import { constants, type Dirent, renameSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -90,6 +90,26 @@ export async function resolveInside(root: string, rel: string): Promise<{ root: 
     throw new FileAccessError(404, "File not found");
   }
   if (!isInside(realRoot, abs)) throw new FileAccessError(403, "Path cannot escape the workspace");
+  return { root: realRoot, abs, rel: norm };
+}
+
+/** Resolve a user-selected directory inside a workspace. An empty relative
+ * path means the workspace root. This is deliberately separate from
+ * `resolveInside`, whose contract requires a concrete existing entry. */
+export async function resolveWorkspaceDirectory(
+  root: string,
+  rel = "",
+): Promise<{ root: string; abs: string; rel: string }> {
+  const norm = rel === "" ? "" : normalizeRelativePath(rel);
+  if (norm === null) throw new FileAccessError(400, "Path cannot escape the workspace");
+  const realRoot = await realpath(root).catch(() => {
+    throw new FileAccessError(404, "Workspace not found");
+  });
+  const abs = norm ? await realpath(join(realRoot, norm)).catch(() => null) : realRoot;
+  if (!abs) throw new FileAccessError(404, "Directory not found");
+  if (!isInside(realRoot, abs)) throw new FileAccessError(403, "Path cannot escape the workspace");
+  const st = await lstat(abs).catch(() => null);
+  if (!st?.isDirectory()) throw new FileAccessError(400, "Selected root is not a directory");
   return { root: realRoot, abs, rel: norm };
 }
 
@@ -355,6 +375,8 @@ export async function writeText(
   rel: string,
   text: string,
   expectedVersion?: string,
+  /** A scoped writer can require an exact path and recheck its lease at the final rename. */
+  authorize?: (target: string, prepared?: string) => void,
 ): Promise<FileContent> {
   const data = Buffer.from(text, "utf8");
   if (data.byteLength > MAX_TEXT_BYTES) {
@@ -406,18 +428,23 @@ export async function writeText(
   });
   if (!isInside(realRoot, realParent)) throw new FileAccessError(403, "Path cannot escape the workspace");
 
+  authorize?.(targetAbs);
   const tempPath = join(realParent, `.ramulus-tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
   let written = false;
   try {
     const fh = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
+    written = true;
     try {
       await fh.writeFile(data);
       await fh.sync().catch(() => {});
     } finally {
       await fh.close();
     }
-    written = true;
-    await rename(tempPath, targetAbs);
+    if (authorize) {
+      // Keep the final authorization and the bounded replacement in the same Host turn.
+      authorize(targetAbs, tempPath);
+      renameSync(tempPath, targetAbs);
+    } else await rename(tempPath, targetAbs);
     written = false;
   } finally {
     if (written) await unlink(tempPath).catch(() => {});
@@ -482,7 +509,26 @@ export async function createEntry(
   };
 }
 
-export async function renameEntry(root: string, fromRel: string, toRel: string): Promise<FileRenameResult> {
+async function assertEntryVersion(root: string, rel: string, st: Awaited<ReturnType<typeof lstat>>, expectedVersion?: string) {
+  if (expectedVersion === undefined) return;
+  let current: string;
+  if (st.isFile()) {
+    current = (await readText(root, rel)).version;
+  } else if (st.isDirectory()) {
+    current = statVersion(Number(st.size), Number(st.mtimeMs));
+  } else {
+    throw new FileAccessError(409, "File or folder was changed externally", { code: "file_conflict" });
+  }
+  if (current !== expectedVersion)
+    throw new FileAccessError(409, "File or folder was changed externally", { code: "file_conflict" });
+}
+
+export async function renameEntry(
+  root: string,
+  fromRel: string,
+  toRel: string,
+  expectedVersion?: string,
+): Promise<FileRenameResult> {
   const source = await resolveMutationTarget(root, fromRel);
   const dest = await resolveMutationTarget(root, toRel);
   if (source.rel === dest.rel) {
@@ -499,6 +545,7 @@ export async function renameEntry(root: string, fromRel: string, toRel: string):
     const target = await realpath(source.abs).catch(() => null);
     if (!target || !isInside(source.root, target)) throw new FileAccessError(403, "Path cannot escape the workspace");
   }
+  await assertEntryVersion(root, source.rel, srcStat, expectedVersion);
   const dstStat = await lstat(dest.abs).catch(() => null);
   if (dstStat) {
     // On case-insensitive volumes both lookups resolve to one entry. Distinct
@@ -527,10 +574,15 @@ export async function renameEntry(root: string, fromRel: string, toRel: string):
   };
 }
 
-export async function deleteEntry(root: string, rel: string): Promise<{ path: string; kind: "file" | "dir" }> {
+export async function deleteEntry(
+  root: string,
+  rel: string,
+  expectedVersion?: string,
+): Promise<{ path: string; kind: "file" | "dir" }> {
   const { root: realRoot, abs, rel: path } = await resolveMutationTarget(root, rel);
   const st = await lstat(abs).catch(() => null);
   if (!st) throw new FileAccessError(404, "File or folder not found");
+  await assertEntryVersion(root, path, st, expectedVersion);
   if (st.isSymbolicLink()) {
     const target = await realpath(abs).catch(() => null);
     if (target && !isInside(realRoot, target)) throw new FileAccessError(403, "Path cannot escape the workspace");

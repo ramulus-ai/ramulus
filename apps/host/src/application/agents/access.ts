@@ -28,6 +28,7 @@ import {
   type ExecutorInfo,
   type HostEvent,
   isCompanionPrincipalReadOnly,
+  isPluginCommand,
   type LibraryEntry,
   type LibraryMcp,
   PERMISSION_MODE_RANK,
@@ -231,6 +232,8 @@ export class AgentAccessService {
   private readonly sessionTtlMs: number;
   private readonly byHash = new Map<string, SessionTokenEntry>();
   private readonly byAgent = new Map<string, SessionTokenEntry>();
+  readonly #sessionChecks = new Map<string, Set<() => void>>();
+  readonly #pendingChecks = new Set<() => void>();
   private readonly companionByHash = new Map<string, CompanionTurnTokenEntry>();
   private readonly companionByTurn = new Map<string, CompanionTurnTokenEntry>();
   private onCompanionTurnInactiveFn: ((companionId: string) => void) | null = null;
@@ -300,11 +303,24 @@ export class AgentAccessService {
               this.noteWorkspace(ev.workspace);
             } else if (ev.type === "workspace.deleted") {
               this.workspaceScopeCache.delete(ev.workspaceId);
+            } else if (ev.type === "turn.upserted") {
+              this.sessionChanged(ev.turn.agentId);
             } else if (ev.type === "agent.upserted") {
               this.noteAgent(ev.agent);
+              this.sessionChanged(ev.agent.id);
               if (ev.agent.archived) {
                 this.revokeSession(ev.agent.id);
               }
+            }
+            if (
+              this.#sessionChecks.size &&
+              (ev.type === "host.permissions.updated" ||
+                ev.type === "workspace.upserted" ||
+                ev.type === "workspace.deleted" ||
+                ev.type === "project.upserted" ||
+                ev.type === "project.deleted")
+            ) {
+              for (const id of this.#sessionChecks.keys()) this.sessionChanged(id);
             }
           })
         : null;
@@ -514,6 +530,37 @@ export class AgentAccessService {
     };
   }
 
+  /** Observe a live session without exposing or extending its bearer token. */
+  watchSession(agentId: string, check: () => void) {
+    const checks = this.#sessionChecks.get(agentId) ?? new Set<() => void>();
+    this.#sessionChecks.set(agentId, checks);
+    checks.add(check);
+    return () => {
+      checks.delete(check);
+      if (!checks.size) this.#sessionChecks.delete(agentId);
+      this.#pendingChecks.delete(check);
+    };
+  }
+
+  /** Re-evaluate against the committed state, coalescing updates to the same
+   * turn, its principal and any delegates into a single authorization check. */
+  sessionChanged(agentId: string) {
+    const checks = this.#sessionChecks.get(agentId);
+    if (!checks?.size) return;
+    if (!this.#pendingChecks.size)
+      queueMicrotask(() => {
+        for (const check of [...this.#pendingChecks]) {
+          this.#pendingChecks.delete(check);
+          try {
+            check();
+          } catch {
+            /* A failed observer cannot block other revocations. */
+          }
+        }
+      });
+    for (const check of checks) this.#pendingChecks.add(check);
+  }
+
   /** Issues or returns a valid in-memory session token for the given active Agent. */
   issueSessionToken(agentId: string): string | null {
     const principal = this.principalForAgent(agentId);
@@ -524,7 +571,7 @@ export class AgentAccessService {
       existing.expiresAt = now + this.sessionTtlMs;
       return existing.token;
     }
-    if (existing) this.byHash.delete(existing.hash);
+    if (existing) this.revokeSession(agentId);
     const token = randomBytes(32).toString("base64url");
     const hash = hashToken(token);
     const entry: SessionTokenEntry = {
@@ -537,6 +584,12 @@ export class AgentAccessService {
     this.byHash.set(hash, entry);
     this.byAgent.set(agentId, entry);
     return token;
+  }
+
+  /** Internal binding for work admitted during a live Agent session. Never renews the session. */
+  liveSessionId(agentId: string): string | null {
+    const entry = this.byAgent.get(agentId);
+    return entry && entry.expiresAt > this.now() ? entry.hash : null;
   }
 
   /** Sliding TTL renewal when a turn starts or continues. */
@@ -552,11 +605,13 @@ export class AgentAccessService {
     if (!existing) return;
     this.byHash.delete(existing.hash);
     this.byAgent.delete(agentId);
+    this.sessionChanged(agentId);
   }
 
   clearSessions(): void {
     this.byHash.clear();
     this.byAgent.clear();
+    for (const id of this.#sessionChecks.keys()) this.sessionChanged(id);
     this.companionByHash.clear();
     this.companionByTurn.clear();
     this.workspaceScopeCache.clear();
@@ -772,7 +827,7 @@ export class AgentAccessService {
     const now = this.now();
     if (entry.expiresAt <= now) {
       this.byHash.delete(entry.hash);
-      if (this.byAgent.get(entry.agentId)?.hash === entry.hash) this.byAgent.delete(entry.agentId);
+      if (this.byAgent.get(entry.agentId)?.hash === entry.hash) this.revokeSession(entry.agentId);
       return null;
     }
     const principal = this.principalForAgent(entry.agentId);
@@ -895,6 +950,30 @@ export class AgentAccessService {
         ? null
         : deny("agent_scope_forbidden", "Only the originating workbench may be changed");
     // ── 1. Hard human-only security redlines (never allowed for any Agent) ──
+    if (isPluginCommand(cmd)) {
+      if (fence || !this.workspaceVisible(p, cmd.workspaceId)) return denyOutOfScope("Plugin workspace");
+      if (
+        cmd.type === "plugin.selection" ||
+        cmd.type === "plugin.invoke" ||
+        cmd.type === "plugin.input" ||
+        cmd.type === "plugin.view.release" ||
+        cmd.type === "plugin.cancel" ||
+        cmd.type === "plugin.preview.stop"
+      )
+        return null;
+      if (
+        cmd.type === "plugin.draft.create" ||
+        cmd.type === "plugin.draft.cancel" ||
+        cmd.type === "plugin.draft.fork" ||
+        cmd.type === "plugin.draft.retry" ||
+        cmd.type === "plugin.draft.checkpoint" ||
+        cmd.type === "plugin.propose" ||
+        (cmd.type === "plugin.preview.start" && cmd.mode === "sample")
+      ) {
+        return fullWorkspace ? null : deny("agent_scope_forbidden", "Creating a plugin needs workspace access");
+      }
+      return deny("human_only", "Plugin approvals and installation require a human operator");
+    }
     // Native goal changes carry explicit user provenance and can start autonomous work.
     if (cmd.type === "agent.goal" || (cmd.type === "agent.create" && cmd.startAsGoal))
       return deny("human_only", "Native goal controls require a human operator");
@@ -1595,6 +1674,13 @@ export class AgentAccessService {
   allowsRoute(p: AgentPrincipal, method: string, path: string): boolean {
     const fence = p.scopeFence;
     const fullWorkspace = this.canMutateWorkspace(p);
+    if (path.startsWith("/api/plugins/")) {
+      return (
+        !fence &&
+        (method === "GET" ||
+          (method === "POST" && fullWorkspace && /^\/api\/plugins\/drafts\/[^/]+\/blobs$/.test(path)))
+      );
+    }
 
     if (
       path === Routes.context ||
@@ -2112,6 +2198,8 @@ export class AgentAccessService {
     if (cmd.type === "spec.update" && cmd.status === "archived") {
       return deny("companion_scope_forbidden", "Archiving Specs requires a human operator");
     }
+
+    if (isPluginCommand(cmd)) return deny("companion_scope_forbidden", "Plugin commands require a workspace session");
 
     // Spec mutations (Main writable + workspace grant on owning workspace)
     if (cmd.type.startsWith("spec.")) {

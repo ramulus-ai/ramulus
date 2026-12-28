@@ -4,6 +4,8 @@ Ramulus is a public open-source project maintained collaboratively for long-term
 
 ## Propose a change
 
+Contribute workspace plugins through the separate `ramulus-ai/community-plugins` repository once it is public. The [distribution guide](docs/en/engineering/plugin-distribution.md) covers source review, snapshot validation and local alternatives. Keep user plugins, credentials and test accounts out of application pull requests.
+
 Search existing issues and PRs first. For a bug, include the version, platform, steps, expected behavior and observed result. Remove personal data from logs and screenshots. For a small fix, open a focused PR directly. For a public API, storage, permission or design change, describe the problem, affected users and alternatives in an issue or draft PR so maintainers can agree on a path.
 
 Use a branch in your fork, or a task branch if you have write access. Target `ramulus-ai/ramulus:main`. A first-time contributor's workflow may wait for maintainer review. Contributors need no signing keys, registry tokens or live provider accounts for ordinary checks.

@@ -14,6 +14,7 @@ import {
   validateMigrationChain,
   verifyLedger,
 } from "./migrations.ts";
+import { PLUGIN_AUDIT_SCHEMA, PLUGIN_SCHEMA } from "./plugins.ts";
 import { SCHEDULING_SCHEMA } from "./scheduling.ts";
 import {
   assertCanInitialize,
@@ -32,7 +33,7 @@ export type Db = Database.Database & {
 };
 
 export const MIN_MIGRATABLE_VERSION = 17;
-export const SCHEMA_VERSION = 34;
+export const SCHEMA_VERSION = 36;
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -712,6 +713,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS genui_surfaces_owner_op ON genui_surfaces(owne
 CREATE INDEX IF NOT EXISTS genui_surfaces_sha ON genui_surfaces(sha256);
 CREATE INDEX IF NOT EXISTS genui_surfaces_workspace ON genui_surfaces(workspace_id) WHERE workspace_id IS NOT NULL;
 ${SCHEDULING_SCHEMA}
+${PLUGIN_SCHEMA}
+${PLUGIN_AUDIT_SCHEMA}
 ${SCHEMA_MIGRATIONS_TABLE_SQL}
 `;
 
@@ -2721,6 +2724,26 @@ export const MIGRATIONS: readonly SchemaMigration[] = [
       if (columns.length && !columns.some((column) => column.name === "linked_agent_id")) {
         db.exec("ALTER TABLE workspaces ADD COLUMN linked_agent_id TEXT");
       }
+    },
+  },
+  {
+    version: 35,
+    name: "plugin_generations",
+    up(db) {
+      db.exec(PLUGIN_SCHEMA);
+    },
+  },
+  {
+    version: 36,
+    name: "plugin_run_audit",
+    up(db) {
+      db.exec(PLUGIN_AUDIT_SCHEMA);
+      // v35 did not timestamp every run. Grant the full retention window
+      // from migration and leave unknown provenance unset.
+      const now = Date.now();
+      db.prepare(
+        "INSERT OR IGNORE INTO plugin_run_audit(workspace,run_id,updated_at,inspect_after) SELECT workspace,id,?,? FROM plugin_records WHERE kind='run'",
+      ).run(now, now);
     },
   },
 ];

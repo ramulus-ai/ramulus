@@ -41,6 +41,9 @@ import { notifyPermissionChange } from "../model/host-permission-settings.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
 import { useWorkspaceFiles, WorkspaceFileLookupContext, workspaceReferencePaths } from "../model/workspace-files.ts";
+import { storeBuild } from "../plugins/channel.ts";
+import { PluginActivityCard } from "../plugins/PluginActivityCard.tsx";
+import { useChangePlugins } from "../plugins/WorkspacePlugins.tsx";
 import { createQuickEncryptedShare, isCloudShareSignedIn } from "../settings/quick-encrypted-share.ts";
 import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
 import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
@@ -1566,6 +1569,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   );
 
   const wsId = agent?.workspaceId ?? "";
+  const openChangePlugins = useChangePlugins(wsId || null);
   const [fileLookupWorkspace, setFileLookupWorkspace] = useState<string | null>(null);
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
@@ -2993,6 +2997,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 paneId,
               });
             },
+            ...(openChangePlugins
+              ? { reviewChanges: (paths: string[]) => openChangePlugins("conversation.result", paths) }
+              : {}),
             openDiff: (path, targetWsId) =>
               api.openTab(diffKey(targetWsId ?? wsId, "unstaged", path), {
                 dest: linkedDestination(api),
@@ -3390,6 +3397,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       openAgentsSettings,
       openAuthSwitcherForRetry,
       openLibrary,
+      openChangePlugins,
       openModelPicker,
       openSystemSettings,
       authBillingUrl,
@@ -4175,6 +4183,21 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             });
           }
         }
+        if (openChangePlugins && msgItem?.kind === "agent_message" && msgItem.turnId === msgTurnId) {
+          const changes = api.host
+            .getState()
+            .conversations[agentId]?.items.flatMap((item) =>
+              item.turnId === msgTurnId && item.kind === "tool_call" && item.status === "completed"
+                ? item.diffs.filter((d) => !d.external).map((d) => d.path)
+                : [],
+            );
+          if (changes?.length)
+            items.push({
+              label: t("plugins.forChanges"),
+              icon: "sliders",
+              run: () => openChangePlugins("conversation.result", changes),
+            });
+        }
         items.push(
           {
             label: t("msg.forkHere"),
@@ -4210,6 +4233,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       canSplitRight,
       canSwitchConvAuth,
       convAuth,
+      openChangePlugins,
       copyContextUpToTurn,
       exec,
       forkFromTurn,
@@ -5233,6 +5257,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                   scrollRef={scrollRef}
                 />
               </WorkspaceFileLookupContext.Provider>
+            ) : null}
+            {!storeBuild && !conv?.hasNewer && convReady ? (
+              <PluginActivityCard workspaceId={wsId} agentId={agent.id} />
             ) : null}
             {historyRecovery}
           </div>

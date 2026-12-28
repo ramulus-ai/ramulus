@@ -129,6 +129,65 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 - 执行 `executors switch-account` 或 `executors logout` 后检查命令行 JSON 输出的 `readback`。`observed` 表示已确认目标状态。结果不符时退出码为 1。若为 `unknown` 或旧 Host 省略该字段，重试前先在原生客户端复核。在外部更换账号后刷新执行器探测。锁定的账号须与当前身份一致。
 - 导入预览解析文件，不创建会话。备份预览从标准输入读取口令以校验存档并展示影响范围。缺少口令时只能查看文件大小和模式。恢复时保持文件、模式和口令一致，将 `--dry-run` 换为 `--if-version <version>`。恢复中断后先核对数据，再决定是否重试。
 
+## 工作区插件
+
+用 `ramulus plugin tools --workspace <id>` 查找当前 Agent 可以调用、且绑定了代次的动作，也可以用 `ramulus plugin list --workspace <id>` 查看完整的已安装目录。调用前先用 `ramulus plugin describe <installation> <action>` 查看参数，再传入 `--generation` 和 `--input`。例如全新安装后，`ramulus plugin invoke builtin-changes-ranking count --generation 1 --input '{"staged":true}' --workspace <id>` 会统计已暂存的路径数。用 `ramulus plugin inspect <run>` 查看返回的运行 ID 对应的结果。停用或恢复版本后重新读取代次。`not_found` 也可能表示当前会话没有访问权限，请核对工作区和可用动作。结果不确定时保留原命令 ID 核对回执。
+
+运行 `ramulus library plugin update <name> --dry-run --json` 并核对 `data.changes`。确认时将同一命令的 `--dry-run` 换成 `--if-version <version>`，版本取自返回的 `data.version`。移除时将子命令换成 `rm`。只有同意丢弃本次复核列出的本地修改时才添加 `--replace-local`。版本冲突后重新预览。包内容有变时，即使命令未变也需要重新授权 Hook。若结果为 `applied` 且含有 `data.delivery`，技能文件仍未全部同步。请在下次重启 Host 前检查本地改动和写入权限。移除的插件不再显示在列表中，请保留这份结果。
+
+`ramulus library plugin list` 会列出已回退版本、暂停待修复的包和未完成的投递。使用 `library plugin update <name>` 从同一来源修复暂停的包。同步前先核对本地修改，再手动启用修复后的包。
+
+先用 `plugin draft create --title <title>` 创建草稿，再用 `plugin draft checkpoint <draft> --base-revision 0 --file - --path plugin.ts` 从标准输入提交 UTF-8 源码。一次保存多个文件时重复传入配对的 `--file` 和 `--path`。每次写入都指定目标工作区。`plugin check <draft>` 显示实际构建阶段和最近成功的修订。先运行 `plugin preview <draft> --revision <n> --sample`，再用 `plugin propose <draft> --revision <n> --digest <sha256> --action <id>` 提交提案。操作者在工作台确认指定构建。写入中断后用 `receipt get <command-id>` 核对回执。
+
+使用单个 TS 或 TSX 文件，或以 `plugin.ts` 或 `plugin.tsx` 为根入口的目录。完整修订最多 32 个文件，单文件最多 256 KiB，合计最多 2 MiB。检查点更新草稿，安装、系统授信和 Agent 访问需分别决定。
+
+满足低风险一步保留条件的文本样例可以由操作者运行 `plugin keep <draft> --revision <n> --digest <sha256> --action <id> --run <runId> --confirm`。包含一个或多个动作的已复核包可以运行 `plugin install <draft> --revision <n> --digest <sha256> --action <id> --confirm`，命令会创建提案、重新核对准确范围、准备安装并启用。响应会返回提案和准备阶段的命令 ID。如果后续响应丢失，先复核这些命令的回执，再采取下一步操作。
+
+本机 Host 插件需要操作者明确授信。先用 `plugin describe <installation> <action>` 查看当前运行时，再运行 `plugin host trust <installation> <action> --confirm`。为每个允许使用该高权限运行时的本机 Agent 重复添加 `--agent <agent-id>`。使用 `--revoke --confirm` 撤销授信。命令会同时绑定刚读取的代次、源码摘要和 Host 提供的绑定值，并发更新会被拒绝，不会悄悄扩大权限。
+
+本地 Host 声明 `draft-watch` 时，执行 `plugin draft watch <draft> --base-revision <n> --workspace <id> --path plugin.tsx --path src/limit.ts --seconds 300 --json`。明确指定 1 至 32 个 JS、TS、TSX 或 JSON 包内路径。命令在本地 CLI 主目录下创建私人文件夹，仅取出指定文件的已保存版本。在标准错误首行 JSON 的 `directory` 中编辑。后续保存事件给出已接受的修订和命令 ID。标准输出只返回最终结果。按 Ctrl+C 停止，也可等待 1 至 1800 秒，默认 300 秒。发生冲突时保留尚未保存的编辑。私人文件夹会留在磁盘上，确认无需保留后可自行移除。文件暂时消失不会删除草稿内容，删除需显式提交。缺少安全文件打开能力的系统、旧 Host 和远端目标使用显式保存。
+
+连续保存会在上传前和提交时核对完整源码清单、Host 身份和数据世代。读取期间发生替换时最多重读三次。到时等待当前提交结算后再扫描一次。上传中止时保留未保存文件。结果未明的命令仍要核对原回执。
+
+用 `plugin draft history <draft> --json` 查看最近五次构建尝试，最新一次排在最前。每次尝试保留实际阶段、Host 时间和已有的检查点文件统计。重试同一修订会另记一次。空列表表示暂时没有构建记录。旧 Host 不支持时，使用 `plugin check <draft>`。
+
+用 `plugin draft list` 找到已有草稿。用 `plugin draft revision <draft> --revision <n>` 查看文件列表，加 `--path plugin.ts` 只读取这个文件在该修订的源码。要从旧版开始修改，先执行 `plugin draft fork <draft> --revision <n> --title <title>`。新草稿有独立身份，需单独批准。
+
+Host 提供 `private-source-bundle` 时，操作人可执行 `plugin draft export <draft> --revision <n> --file <new.json> --workspace <id> --confirm`。使用新的私有文件，分享前核对内容。在目标端执行 `plugin draft import --file <path|-> --digest <sourceDigest> --workspace <id> --confirm`，填入导出时的源码摘要。成功后得到新草稿的修订 1。先查看样例，再单独决定是否安装。
+
+源码导入和导出需要操作者权限。分享已审阅的副本时使用 [GitHub 贡献流程](../../docs/zh-CN/engineering/plugin-distribution.md)。调用 `host.full` 工具前先在 Host 核对确切的安装和代次。原生 Agent 需要单独授权。
+
+使用返回的 `next` 参数发现动作和跟进结果。`plugin invoke … --wait` 最多等候已接单的运行 30 秒。超时或断线后用 `plugin inspect <runId>` 查询原运行，避免重复提交。操作者可单独分享符合条件的普通动作给本机 Agent。启动服务或确认登记操作需要本机工作台。
+
+先检查 `plugin capabilities` 和动作的 `slots`。在通过相应验证的 Host 上，私人脚本可以要求操作者选择暂存文件或授权私人设置。Agent 可运行合成样例并发起提案。文件选择、写入批准和操作者的私人值留在工作台处理。重启后私人画面会失效，运行元数据仍可能包含最终的 `patchStatus`。
+
+### 计划成功后运行插件动作
+
+通过本机 Host 的 `plugin capabilities` 确认支持 `schedule-success-v1`。选择同一工作区中已启用的计划。下例中 `PLAN` 和 `WS` 分别为计划 ID 和工作区 ID。复核结果会给出完整的确认命令。检查触发条件、版本、输入、次数上限、截止时间和将被替换的订阅。在两分钟内用返回的句柄和请求摘要确认。列表提供授权 ID 和最近的插件运行 ID。
+
+```sh
+ramulus plugin automation review "$PLAN" builtin-changes-ranking count --workspace "$WS" --input '{"staged":true}' --runs 3 --hours 24
+ramulus plugin automation approve "$HANDLE" --workspace "$WS" --digest "$REQUEST_DIGEST" --confirm
+ramulus plugin automation list --workspace "$WS"
+ramulus plugin inspect "$RUN" --workspace "$WS"
+ramulus plugin automation revoke "$AUTHORIZATION" --workspace "$WS"
+```
+
+本机操作者可以为每个计划批准一个动作，允许 1 至 24 次，有效期 1 至 168 小时。计划每轮自动执行成功后最多触发一次。手动运行和预定时间早于批准的轮次均不计入。Host 重启、计划变更或插件代次变化后暂停，需要重新复核。删除计划或卸载插件会移除订阅。撤销订阅会保留计划。Agent 无权使用以上四个自动化命令。
+
+## 在本机交互回合成功后运行
+
+本机 Host 支持 `turn-end-v1` 时，把 `AGENT` 设为目标顶层 Agent 的 ID。复核确切版本、输入、次数上限和截止时间。新授权会替换该 Agent 的旧订阅。只有批准后新开始且成功的本机交互回合才会触发。动作读取工作区改动元数据，收不到对话内容。重启后订阅暂停。
+
+```sh
+ramulus plugin hook review "$AGENT" builtin-changes-ranking count --workspace "$WS" --input '{"staged":true}' --runs 2 --hours 1
+ramulus plugin hook approve "$HANDLE" --workspace "$WS" --digest "$REQUEST_DIGEST" --confirm
+ramulus plugin hook list --workspace "$WS"
+ramulus plugin hook revoke "$AUTHORIZATION" --workspace "$WS"
+```
+
+复核时可加 `--hook <entry>`，额外要求该 Agent 已采用且仍启用指定的资源库回合结束 Hook。条目变化后动作暂停。插件无法借此执行原生命令。
+
 ## 接续会话
 
 运行 `ramulus agent compact [agentId] [--instructions <text>]` 压缩上下文。目标默认为 `RAMULUS_AGENT_ID`。运行中的 Agent 会收到排队回执。如需压缩后继续，用 `ramulus agent send <agentId> --mode queue --text "<下一步>"` 排入一条具体任务，核对两次回执后结束当前轮次。空闲时立即压缩。要让新会话接手，使用 `ramulus agent handoff --workspace <workspaceId> --summary "<目标和下一步>"`，省略 `--target`。

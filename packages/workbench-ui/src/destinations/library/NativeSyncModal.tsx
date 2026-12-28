@@ -8,6 +8,7 @@ import type {
   NativeInventorySnapshot,
   NativePluginInventoryItem,
   NativeSyncProblem,
+  NativeSyncResolution,
   NativeSyncStatus,
 } from "@ramulus/core";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -40,7 +41,8 @@ import {
   useLibraryMutation,
   useLibrarySettings,
 } from "./shared.tsx";
-import { useTargetCatalog } from "./TargetSelection.tsx";
+import { useLibraryEntries, useTargetCatalog } from "./TargetSelection.tsx";
+import { rawLibraryId } from "./target-catalog.ts";
 
 const ALL_SYNC_KINDS: readonly LibrarySyncKind[] = ["instruction", "mcp", "skill", "hook", "profile"];
 
@@ -85,7 +87,9 @@ function backupReasonLabel(reason: string, t: ReturnType<typeof useT>): string {
   if (trimmed === "library_command" || trimmed.startsWith("startup") || trimmed.startsWith("auto"))
     return t("library.files.globalSyncing");
   if (!trimmed) return t("library.files.globalSyncing");
-  if (trimmed === "manual_sync" || trimmed === "manual-sync") return t("library.nativeSync.syncNow");
+  if (trimmed === "pin_shared_revision") return t("plugins.sharedRevision");
+  if (trimmed === "manual" || trimmed === "manual_sync" || trimmed === "manual-sync")
+    return t("library.nativeSync.syncNow");
   if (trimmed === "sync" || trimmed === "auto_sync" || trimmed === "auto-sync" || trimmed === "settings_change") {
     return t("library.files.globalSyncing");
   }
@@ -286,6 +290,7 @@ export function NativeSyncModal({
   }, [refreshCliStatus, refreshStatus]);
 
   const catalog = useTargetCatalog(status);
+  const entries = useLibraryEntries(null);
   const executorStatusById = useMemo(() => new Map((status?.executors ?? []).map((e) => [e.executor, e])), [status]);
 
   const syncTargets = Array.from(catalog.keys()).filter((id) => executorStatusById.has(id));
@@ -325,14 +330,17 @@ export function NativeSyncModal({
     });
   };
 
-  const handleManualSync = async () => {
+  const handleManualSync = async (retryId?: string) => {
     if (!host.client.libraryNativeSyncRun) return;
     setSyncing(true);
     try {
       const result = await host.client.libraryNativeSyncRun();
       setStatus(result);
+      host.resources?.invalidate("library:nativeStatus", { exact: true });
       if (result.problems.length) setTab("conflicts");
-      else api.overlays.toast(t("library.assignment.applied"), { kind: "ok" });
+      if (retryId && result.problems.some((p) => p.id === retryId))
+        api.overlays.toast(t("library.protect.unresolved"), { kind: "info" });
+      else if (retryId || !result.problems.length) api.overlays.toast(t("library.assignment.applied"), { kind: "ok" });
     } catch (err) {
       api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
     } finally {
@@ -340,11 +348,7 @@ export function NativeSyncModal({
     }
   };
 
-  const resolveProblem = async (
-    problemId: string,
-    action: "use_ramulus" | "keep_mine" | "import" | "take_edits",
-    name?: string,
-  ) => {
+  const resolveProblem = async (problemId: string, action: NativeSyncResolution, name?: string) => {
     if (!host.client.libraryNativeSyncResolve) return;
     setSyncing(true);
     try {
@@ -354,14 +358,32 @@ export function NativeSyncModal({
       } else {
         const outcome = await host.client.libraryNativeSyncResolve(problemId, action);
         setStatus(outcome);
+        host.resources?.invalidate("library:nativeStatus", { exact: true });
         const original = status?.problems.find((problem) => problem.id === problemId);
-        const unresolved = outcome.problems.some(
-          (problem) =>
-            problem.id === problemId ||
-            (original?.instructionIssue &&
-              problem.workspaceId === original.workspaceId &&
-              problem.path === original.path),
-        );
+        const missingPin =
+          action === "pin_shared_revision" &&
+          (!original?.sharedRevision ||
+            !outcome.executors.some(
+              (ex) =>
+                original.affectedExecutors?.includes(ex.executor) &&
+                ex.appliedItems?.some(
+                  (item) =>
+                    item.workspaceId === original.workspaceId &&
+                    item.entryId === original.entryId &&
+                    item.path === original.path &&
+                    item.shared &&
+                    item.revision === original.sharedRevision,
+                ),
+            ));
+        const unresolved =
+          missingPin ||
+          outcome.problems.some(
+            (problem) =>
+              problem.id === problemId ||
+              ((original?.instructionIssue || original?.skillIssue) &&
+                problem.workspaceId === original.workspaceId &&
+                problem.path === original.path),
+          );
         api.overlays.toast(t(unresolved ? "library.protect.unresolved" : "set.saved"), {
           kind: unresolved ? "err" : "ok",
         });
@@ -568,7 +590,7 @@ export function NativeSyncModal({
 
   const problems = status?.problems ?? [];
   const backups = status?.backups ?? [];
-  function backupPath(path: string) {
+  function displayPath(path: string) {
     const normalized = path.replaceAll("\\", "/");
     const project = status?.projects.find((p) =>
       normalized.startsWith(`${p.path.replaceAll("\\", "/").replace(/\/$/, "")}/`),
@@ -1053,6 +1075,78 @@ export function NativeSyncModal({
                         onEdit={close}
                       />
                     );
+                  const pluginSkill =
+                    p.kind === "skill" &&
+                    (p.pluginSkill ||
+                      entries.some((entry) => entry.pluginBundle && rawLibraryId(entry.id) === p.entryId));
+                  if (pluginSkill) {
+                    const shared = p.executor === "shared-agents";
+                    const pins = p.skillIssue === "shared_revision";
+                    const agents =
+                      pins && p.affectedExecutors?.length
+                        ? new Intl.ListFormat(locale).format(
+                            p.affectedExecutors.map((id) => catalog.get(id)?.name ?? id),
+                          )
+                        : null;
+                    const disabled = syncing || mutation.locked || loadingStatus || !!statusError;
+                    return (
+                      <div key={p.id} className="lib-conflict-card lib-plugin-conflict">
+                        <div className="lib-conflict-head">
+                          <strong>
+                            {agents ??
+                              (shared ? t("plugins.sharedFolder") : (catalog.get(p.executor)?.name ?? p.executor))}{" "}
+                            · <bdi>{p.name}</bdi>
+                          </strong>
+                          <span className="orch-pill is-warn">
+                            {pins ? t("plugins.sharedRevision") : problemCodeLabel(p.code, t)}
+                          </span>
+                        </div>
+                        <code className="mono dim" title={p.path}>
+                          {displayPath(p.path)}
+                        </code>
+                        <p>
+                          {t(
+                            pins
+                              ? "plugins.sharedRevisionHelp"
+                              : p.code === "io_error"
+                                ? "library.protect.writeFailed"
+                                : "plugins.nativePreserved",
+                          )}
+                        </p>
+                        <div className="acts">
+                          {pins && p.sharedRevision && (
+                            <button
+                              type="button"
+                              className="btn xs primary"
+                              disabled={disabled || !host.client.libraryNativeSyncResolve}
+                              onClick={() => void resolveProblem(p.id, "pin_shared_revision")}
+                            >
+                              {t("plugins.pinSharedRevision", { n: p.sharedRevision.toLocaleString(locale) })}
+                            </button>
+                          )}
+                          {!shared && !p.workspaceId && p.pluginSkill && (
+                            <button
+                              type="button"
+                              className="btn xs"
+                              disabled={disabled || !host.client.libraryNativeSyncResolve}
+                              onClick={() => void resolveProblem(p.id, "keep_mine", p.name)}
+                            >
+                              {t("plugins.nativeDetach")}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={pins && p.sharedRevision ? "btn xs" : "btn xs primary"}
+                            disabled={disabled || !host.client.libraryNativeSyncRun}
+                            onClick={() => void handleManualSync(p.id)}
+                          >
+                            {syncing ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+                            {t("plugins.nativeRetry")}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
                   const isSkillUserEdit =
                     !p.workspaceId && !p.nativeAsset && p.kind === "skill" && p.code === "user_modified";
                   return (
@@ -1143,7 +1237,7 @@ export function NativeSyncModal({
                       <strong>{new Date(b.createdAt).toLocaleString(locale)}</strong>
                       {b.paths.length ? (
                         <code className="lib-protect-path" title={b.paths[0]}>
-                          {backupPath(b.paths[0] ?? "")}
+                          {displayPath(b.paths[0] ?? "")}
                         </code>
                       ) : null}
                       <small title={b.reason}>

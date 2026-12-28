@@ -2,11 +2,59 @@
 
 [English](README.md)
 
+[源码包](src/plugins/source-bundle.ts)包含单个具名 TS 或 TSX 文件，或以 `plugin.ts` 或 `plugin.tsx` 为根入口的目录。摘要覆盖规范化相对路径和原始 UTF-8 字节。[文件限制](src/plugins/source-files.ts)按完整修订计算，含锁文件和随包依赖。
+
 原生工具契约区分已连接的 Android 设备、已保存的 AVD 和 iOS 模拟器。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
 
 `NativeCliId` 定义 Skill 元数据中可声明的工具标识，`NativeCliReport` 包含检测结果与声明工具的 Skill 名称。Skill 无法注册命令、参数、路径或网址。
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 可选的 `DeviceGrant.management` 将受信权限与配对能力、维护权限分开。`ManagementRequest` 和 `ManagementReview` 分别描述设备操作和机主决定。
+
+[公开索引](src/plugins/registry.ts)、[私有目录](src/plugins/directory.ts)和[个人同步](src/plugins/sync.ts)共用完整可核验的源码修订。更新草稿前由 Host 核查调用者、访问策略和版本。
+
+[回合结束契约](src/plugins/automation.ts)使用独立于定时计划的 `PluginTurnHookRequest`。执行器、触发条件和待批准版本由 Host 提供。指定资源库 Hook ID 后，复核结果必须包含条目修订和实际采用的 Hook 修订。请求不接受命令和自由文本。商店构建排除复核路由和授权命令。
+
+本机操作者可通过 `schedule-success-v1` [复核定时订阅](src/plugins/automation.ts)。只有自动执行成功的计划才会触发订阅。每份确认绑定计划修订、安装代次、入口、动作、改动元数据范围、受限输入、截止时间和次数。`plugin.automation.approve` 接收复核返回的句柄和请求摘要。`plugin.automation.revoke` 指定确认后的授权 ID。两条命令均保留原 `ScheduleTarget` 和已安装动作的权限。
+
+Host 声明 `tsx-children` 时，作者虚拟 SDK 的 `Panel`、`Stack` 和 `List` 接受 `Child`。子节点可以是组件、数组、`false`、`null` 或 `undefined`。渲染器收到的仍是整理并校验后的 v1 节点树。
+
+支持 `view-uses` 的 Host 可通过 `Meta.viewUses` 指定默认视图 `open` 的权限。该列表必须是 `Meta.uses` 的子集，允许为空。`ViewCapability` 类型排除仅限具名动作的四种后续步骤。省略该字段时保留默认视图的原有契约。
+
+[草稿契约](src/plugins/protocol.ts)将构建绑定到修订和摘要。整包替换还须核对目标草稿、Host 身份和数据世代。替换本身不授予执行权限。
+
+[作者 SDK](src/plugins/author-sdk.ts) 的 `optionalUses` 可声明一个在本地结果之后单独确认的步骤。对应权限也要列入 `meta.uses`。读取输入所需的权限保留在 `uses` 中。可选步骤不增加脚本可读取的数据。经认证的动作说明可以通过 `availableOptional` 返回声明中当前可用的子集。无法执行的 `PluginTask` 可通过 `issue` 标明编译、依赖、隔离或超时问题。只有实际运行的测试能报告退出码 1。
+
+[第一版契约](src/plugins/manifest.ts)将每个动作绑定到唯一入口。Core 维护[内置改动排行](src/plugins/ranking.ts)，第三方清单无法注册该入口。[作者 SDK](src/plugins/author-sdk.ts)描述普通动作、TSX 视图和显式受信工具。宿主工具声明 `host.full` 和样例。文本流或条目流必须符合最终输出模式。
+
+自动恢复后，`PluginInstallation.restoredGeneration` 可选字段指明所用内容来自哪一代。调用仍需匹配当前 `generation`。历史条目标有 `rollbackUnavailable` 时，当前契约不允许直接恢复。`PluginDetails.authoring` 指向可访问的私人草稿，对话草稿还包含所属 Agent。显示字段按需返回。每次读取和操作仍需授权。
+
+`PluginActivity` 的可选字段 `conversationDraftCount` 表明操作者可以查看 Agent 的旧草稿。删除这类草稿时，`plugin.draft.delete` 需要显式指定 `agentId`。省略该字段时仍只处理操作者本人的草稿。两种请求均须匹配修订号。
+
+`pluginRuntimePolicy` 列出启动环境对应的渠道、策略版本、已交付功能和允许的效果。实际执行时只考虑这些功能。清单可以声明尚未开放的入口。`storePluginRequest` 检查内置排行完整的解码请求。`storePluginSupport` 与 `storePluginChanges` 对能力协商和增量读取应用相同的限制。
+
+`LibraryPluginEntry.recovery` 为可选字段。`restored` 表示使用经过验证的旧版纯文本 Skill 包生成了新代次。`needsRepair` 表示无法验证的包已暂停。`delivery` 仍描述文件投递状态。旧客户端可以忽略新增字段。`PluginImpact` 在变更已提交时可用 `delivery` 标记未完成的技能文件操作。即使插件包已移除，仍可能返回 `pending` 或 `needsAttention`。旧 Host 可能省略此字段。
+
+原生 Skill 写入记录可包含 `appliedItems[].revision`。应与分配的修订或固定修订比较。旧 Host 可能省略此字段。带 `pluginSkill` 标记的 `NativeSyncProblem` 对应已安装的插件包。客户端可以重新同步，也可解除单个全局直接目标。写入记录只确认文件投递，不能证明当前 Agent 回合已加载新工具。
+
+`appliedItems[].waitingForTurn` 为真时，`revision` 仍表示原生目标当前使用的文件版本。后续同步重新读取分配和固定修订后才替换文件。缺少这一标记时，客户端无法据此判断修订不匹配的原因。
+
+共用同一工作区目录的 Skill 固定修订不一致时，Host 返回 `skillIssue: shared_revision` 及受影响的执行器。有 `sharedRevision` 时操作人可通过 `pin_shared_revision` 解决这一组分配的冲突。过时的决定不能改变其他目标。
+
+`PluginDraftIndex` 只包含当前作者的草稿。`PluginRevision` 可包含指定文件。`plugin.draft.delete` 核对当前修订，空草稿使用零，已安装代次不受影响。商店构建移除创作命令。
+
+可选能力 `draft-watch` 向有编辑权的作者提供 `PluginEditingBase`。文件表包含包内路径和内容摘要。修订零表示新草稿。客户端可以通过现有的上传和检查点命令成批保存。本机文件系统路径和监听句柄只留在本地。
+
+SDK 1.2 的 `pi-review` 给三类模型审查请求增加了显式的 `delegate: "pi"` 选项。仅 `agent.delegate` 动作接受该选项。预览包含运行时版本、内容摘要和完整系统角色。`model.request` 动作沿用原有负载，单独批准。
+
+在 [v1 协议](src/plugins/protocol.ts)中，改动入口、首次安装代次、与复核摘要绑定的回退字段变化和最多十条近期结果都是可选字段。运行成功时外部结果仍可能未知。只有带 `viewLease` 的回执才支持 `plugin.view.release`。租约只用于本次会话。
+
+[作者 SDK](src/plugins/author-sdk.ts)提供隔离动作、TSX 面板和受信系统工具的静态描述。`host.full` 工具须按版本明确授信，预览只使用声明的输出样例。
+
+`draft-watch` 通过检查点可选的 `editingBase` 绑定 Host、数据世代和前一版的文件集合摘要。`staged-modules` 的[测试目标](src/plugins/staged-tests.ts)允许 JS 或 TS 主文件搭配 `.test` 或 `.spec` 文件及最多四个同目录辅助模块。路径由操作人在私人选区请求中指定。
+
+可选的 `PluginRunTrace` 用工作区内的摘要把调用、源修订和已记录的步骤关联起来。内置项可以省略构建和审批。`firstResultMs` 是 Host 到首次记录结果的耗时。没有追踪字段的旧摘要仍有效。
+
+渲染端可声明只支持部分 v1 视图节点。[视图转换](src/plugins/views.ts)可将仪表转换为带名称的文本。缺少必需控件会使视图不可用。`unavailableActions` 保留其他动作的原始顺序和 ID。被锁定的安装可携带 `dataLocked`。`PluginBuildHistory` 最多包含五次尝试，每次记录至多六个实际步骤。
 
 `agent.delegate` 和 `assignment.apply` 的可选字段 `wakeParent` 用于请求异步跟进。Host 为符合条件的请求记录 `Assignment.parentWake`，取值为 `armed` 或 `pending`。字段缺失时保留原行为。待处理的跟进消息可通过 `delegationUpdates` 携带任务 ID、状态和报告 ID，供合并通知使用。
 

@@ -1,6 +1,6 @@
 import { type LibraryEntry, NativeSyncExecutorStatus, NativeSyncStatus } from "@ramulus/core";
 import { expect, it } from "vitest";
-import { inheritsParentTarget, readsSharedSkill, targetDetails } from "./target-catalog.ts";
+import { inheritsParentTarget, pluginSkillDeliveries, readsSharedSkill, targetDetails } from "./target-catalog.ts";
 
 const skill: LibraryEntry = {
   id: "host~review",
@@ -16,6 +16,7 @@ const target = (workspaceId: string | null, shared?: boolean) => ({
   name: "Codex",
   native: NativeSyncExecutorStatus.parse({
     executor: "codex",
+    installed: true,
     enabled: true,
     readsSharedSkills: true,
     supportedKinds: ["skill"],
@@ -132,4 +133,113 @@ it("resolves a workspace file from its exact instruction-set record and a Skill 
   expect(
     targetDetails((k) => k, agent, skill.resource, "host~one", status, { ...skill, targets: entry.targets }).path,
   ).toBe(item.path);
+});
+
+it("only reports delivery for the requested plugin revision, including a target pin", () => {
+  const agent = target(null);
+  const entry = { ...skill, pluginBundle: "review-kit", targets: [{ executor: "codex", workspaceId: null }] };
+  const applied = agent.native.appliedItems![0]!;
+  const details = (item: LibraryEntry) => targetDetails((k) => k, agent, item.resource, null, null, item);
+  expect(details(entry).hint).toContain("library.delivery.written");
+  applied.revision = 1;
+  expect(details(entry).hint).toContain("library.delivery.pending");
+  expect(details(entry).hint).not.toContain("library.delivery.written");
+  expect(details({ ...entry, targets: [{ executor: "codex", workspaceId: null, pinnedRevision: 1 }] }).hint).toContain(
+    "library.delivery.written",
+  );
+  applied.waitingForTurn = true;
+  expect(details(entry).hint).toContain("library.delivery.afterTurn");
+  expect(details(entry).hint).not.toMatch(/pending|written/);
+  delete applied.waitingForTurn;
+  applied.revision = 2;
+  expect(details(entry).hint).toContain("library.delivery.written");
+});
+
+it("explains conflicting plugin pins only to the affected workspace and executors", () => {
+  const entry = { ...skill, pluginBundle: "review-kit", targets: [{ workspaceId: "host~one", executor: "codex" }] };
+  const agent = target("one", true);
+  const path = "/repo/.agents/skills/review";
+  const status = NativeSyncStatus.parse({
+    enabled: true,
+    lastSyncedAt: 15,
+    backupsDir: "",
+    backups: [],
+    executors: [agent.native],
+    problems: [
+      {
+        id: "pin",
+        name: "review",
+        kind: "skill",
+        entryId: "review",
+        executor: "shared-agents",
+        workspaceId: "one",
+        path,
+        pluginSkill: true,
+        skillIssue: "shared_revision",
+        affectedExecutors: ["codex", "opencode"],
+        code: "unsupported_format",
+        message: "Pin",
+        detectedAt: 16,
+      },
+    ],
+  });
+  const details = (workspace: string) => targetDetails((k) => k, agent, entry.resource, workspace, status, entry);
+  expect(details("host~one")).toMatchObject({ problem: "plugins.sharedRevisionHelp", path });
+  expect(details("host~two").problem).toBeUndefined();
+  status.problems[0]!.affectedExecutors = ["opencode"];
+  expect(details("host~one").problem).toBeUndefined();
+});
+
+it("keeps native failures scoped to the owning Host while other executors advance", () => {
+  const a = target(null).native;
+  const entry = {
+    ...skill,
+    pluginBundle: "review-kit",
+    targets: [
+      { workspaceId: null, executor: "claude" },
+      { workspaceId: null, executor: "codex" },
+    ],
+  };
+  a.appliedItems![0]!.revision = 2;
+  const status = NativeSyncStatus.parse({
+    enabled: true,
+    lastSyncedAt: 15,
+    backupsDir: "",
+    backups: [],
+    executors: [a, { ...a, executor: "claude", appliedItems: [] }],
+    problems: [
+      {
+        id: "skill:claude:review",
+        executor: "claude",
+        kind: "skill",
+        entryId: "review",
+        name: "review",
+        path: "/home/.claude/skills/review",
+        code: "user_modified",
+        message: "Example",
+        detectedAt: 15,
+      },
+    ],
+  });
+  const project = () => Object.fromEntries(pluginSkillDeliveries([entry], status, "host"));
+  expect(project()).toEqual({ claude: "conflict", codex: "written" });
+  expect(pluginSkillDeliveries([entry], status, "other").size).toBe(0);
+  status.executors[0]!.skillRouterState = "routed";
+  expect(project()).toEqual({ claude: "conflict", codex: "written" });
+  const receipt = status.executors[0]!.appliedItems![0]!;
+  delete receipt.revision;
+  expect(project()).toEqual({ claude: "conflict" });
+  receipt.revision = 2;
+  status.problems = [];
+  expect(project()).toEqual({ claude: "pending", codex: "written" });
+  entry.revision = 3;
+  expect(project()).toEqual({ claude: "pending", codex: "pending" });
+  receipt.waitingForTurn = true;
+  expect(project()).toEqual({ claude: "pending", codex: "waiting" });
+  receipt.workspaceId = "project";
+  expect(project()).toEqual({ claude: "pending" });
+  const scoped = { ...entry, targets: [{ executor: "codex", workspaceId: "host~project" }] };
+  expect(Object.fromEntries(pluginSkillDeliveries([scoped], status, "host"))).toEqual({ codex: "waiting" });
+  status.enabled = false;
+  expect(project()).toEqual({});
 });

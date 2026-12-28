@@ -42,11 +42,8 @@ export function computeFileDiffLineStats(diff: FileDiff): { addedLines: number; 
     }
     return { addedLines, removedLines };
   }
-  if (diff.oldText === null && diff.newText === "") {
-    return { addedLines: 0, removedLines: 0 };
-  }
-  const before = diff.oldText === null ? [] : diff.oldText.split("\n");
-  const after = diff.newText === "" ? [] : diff.newText.split("\n");
+  const before = splitLines(diff.oldText);
+  const after = splitLines(diff.newText);
   if (before.length === 0) return { addedLines: after.length, removedLines: 0 };
   if (after.length === 0) return { addedLines: 0, removedLines: before.length };
   const pool = new Map<string, number>();

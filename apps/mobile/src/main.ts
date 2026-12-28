@@ -79,7 +79,7 @@ import {
   type MobileBuildEnvironment,
   readMobileNightlyBuildMetadata,
 } from "./build-metadata.ts";
-import { type AndroidApkUpdate, createMobileUpdates } from "./mobile-updates.ts";
+import { type AndroidApkUpdate, createMobileUpdates as createDirectUpdates } from "./mobile-updates.ts";
 import {
   type CapacitorFilesystemPlugin,
   type CapacitorSharePlugin,
@@ -97,7 +97,11 @@ import {
   installMobileShareIntake,
   parseIncomingShareUrl,
 } from "./share-intake.ts";
+import { createStoreUpdates } from "./store-updates.ts";
 
+declare const __RAMULUS_DIRECT_APK__: boolean;
+const directApk = typeof __RAMULUS_DIRECT_APK__ !== "undefined" && __RAMULUS_DIRECT_APK__;
+const createMobileUpdates = directApk ? createDirectUpdates : createStoreUpdates;
 const MOBILE_BUILD_ENV = import.meta.env as MobileBuildEnvironment;
 const MOBILE_DISTRIBUTION = MOBILE_BUILD_ENV.VITE_RAMULUS_DISTRIBUTION;
 
@@ -551,6 +555,7 @@ export function parseMobileDeepLink(
   const trimmed = rawUrl.trim();
   const detail: MobileDeepLinkDetail = { url: trimmed };
   if (!trimmed) return detail;
+  if (/^https?:\/\/ramulus\.app\/plugins(?:[/?#]|$)/i.test(trimmed)) return detail;
 
   if (/^ramulus-invite:[A-Za-z0-9_-]{1,12000}$/.test(trimmed)) {
     detail.invite = trimmed;
@@ -1527,7 +1532,7 @@ function openExternalMobile(url: string): void {
 }
 
 export function createMobilePlatform(options: CreateMobilePlatformOptions = {}): WorkbenchPlatform {
-  const patches = Capacitor.getPlatform() === "android" ? getBridgePlugin("RamulusFrontend") : null;
+  const patches = directApk && Capacitor.getPlatform() === "android" ? getBridgePlugin("RamulusFrontend") : null;
   return {
     ...(patches ? { frontendPatches: patches } : {}),
     ...readMobileNightlyBuildMetadata(MOBILE_BUILD_ENV),
@@ -2528,7 +2533,7 @@ export async function startMobileWorkbench(
   const mobileUpdates =
     nativePlatform === "android" || nativePlatform === "ios"
       ? createMobileUpdates({
-          apk: nativePlatform === "android" ? getBridgePlugin("RamulusApkUpdate") : null,
+          apk: directApk && nativePlatform === "android" ? getBridgePlugin("RamulusApkUpdate") : null,
           checkRollout: browserRollout(),
           nightly: MOBILE_DISTRIBUTION === "nightly",
           buildVersion: MOBILE_BUILD_ENV.VITE_RAMULUS_RELEASE_VERSION,

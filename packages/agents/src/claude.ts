@@ -2158,7 +2158,7 @@ class ClaudeSession implements AgentSession {
     if (frame.subtype === "task_updated") return;
 
     const parentTaskId = str(frame.parent_task_id);
-    const parentSubId = (parentTaskId ? (this.#taskToSubagent.get(parentTaskId) ?? null) : null) ?? subagentId;
+    const parentSubId = parentTaskId ? (this.#taskToSubagent.get(parentTaskId) ?? subagentId) : subagentId;
     let resolvedId = toolUseId || this.#taskToSubagent.get(taskId);
     if (!resolvedId && taskId && frame.subtype === "task_started") {
       // Some Claude versions omit tool_use_id until task_progress. Never

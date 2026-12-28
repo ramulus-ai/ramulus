@@ -2,6 +2,10 @@
 
 [English](README.md)
 
+[工作区插件服务](src/application/plugins/service.ts)负责源码审阅、安装、权限与恢复。[分发指南](../../docs/zh-CN/engineering/plugin-distribution.md)说明独立 GitHub 仓库与本机快照准备方式。
+
+[插件包复核](src/application/library/plugin-change.ts)把更新或移除绑定到已装代次、资源库条目、技能文件、候选内容、投递状态和原生同步设置。预览请求结束后即清理临时副本。确认时再次核对这些输入，再提交新代次。包内容改变时，即使命令文本不变也会清除已有的 Hook 目标。迁移旧注册表后，重新启用整个包会保留单独停用的条目。复核通过后仍未写入或删除的技能文件会在结果中标记 `delivery`。Host 重启时按原摘要重试，遇到本地修改会保留现场。
+
 仅管理会话可调用 `/api/system/cli/native/` 下的设备清单、画面与日志读取和显式操作接口。Host 复核当前目标并使用固定参数数组，画面与日志不进入持久事件。当前实例的有界内存回执用于恢复丢失的响应。重启后需重新检查设备或安装状态，不可重放结果未知的手势。
 
 对于 Android 设备，[ADB 设备模块](src/runtime/android-devices.ts) 在每次截图、读取日志或发送手势前都会核对序列号和传输 ID。设备重新连接后，如果传输 ID 发生变化，请重新选择设备。只有模拟器控制台命令单独使用序列号。[@Arvindvincentz](https://github.com/Arvindvincentz) 是 [#365](https://github.com/ramulus-ai/ramulus/pull/365) 中提出的 Android 投屏与控制流程的共同作者。Host 使用 [#475](https://github.com/ramulus-ai/ramulus/pull/475) 引入的统一实现。
@@ -15,6 +19,104 @@
 仅管理会话可访问 `GET /api/system/cli/native`。Host 检查 PATH、Android SDK 的 platform-tools 及当前选用的 Xcode 开发工具，只在 macOS 上运行带超时的系统查询。响应不含文件路径、凭据或设备标识。
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 主机在提交受信操作前复核有效授权和目标。密钥库保存公钥凭证和有限的审计记录。以 `RAMULUS_DEVICE_MANAGEMENT=0` 重启可关闭受信管理并保留配对。
+
+本机交互回合成功提交后，[回合结束动作](src/application/plugins/turn-hooks.ts)才有机会运行。Host 复核 Agent 身份、当前权限和安装信息。指定资源库条目时还会核对已采用版本和当前条目。每个 Agent 限一份生效授权，只能按次数和时限读取改动元数据。插件收不到对话和原生命令。浏览器、委派、计划、中断和失败回合都不能触发。重启后需重新授权。
+
+[定时动作](src/application/plugins/automation.ts)在[调度器](src/application/scheduling/scheduler.ts)提交自动执行成功的结果后运行。计划中的 Agent 无法继承操作者的插件权限。Host 核对执行授权、计划修订、工作区位置、安全模式修订、安装和输入。在同一事务中推进触发时间、扣除一次额度并登记插件调用。进程中断可能导致漏执行，恢复时不会补发。授权仅对当前 Host 进程生效，重启后操作者可检查、替换或撤销暂停的订阅。
+
+配对浏览器只能向 `/api/plugins/drafts/<draftId>/blobs` 同源 `POST` 一份 `application/octet-stream` 二进制插件文件。[上传入口](src/server.ts)限制单文件 256 KiB 并严格检查 UTF-8。构建过程中[会话失效](src/auth.ts)会中止构建，保留已提交的检查点，并收回相关视图、事件流、选区、待导入包和社区安装确认。Agent 回合结束后，浏览器会话内仍可试用已经生成的合成样例。另一名操作者试用时，本次交互绑定到查看者的会话。查看者中途退出，作者仍可使用最近成功的一帧。迟到的响应无法覆盖下一位查看者的结果。浏览器退出、被撤销或过期时，同时关闭工作台主事件流和插件事件流。重新配对不继承原浏览器的社区授权。既有安装为原主体保留原标识。
+
+Host 通过 `tsx-children` 声明脚本运行器能展开片段、省略 `false`、`null` 和 `undefined` 子节点并渲染空容器。只有通过现有 v1 [视图校验](../../packages/core/src/plugins/views.ts)的结果才能发给客户端。根节点仍须是单个 `Panel`。
+
+Host 提供 `view-uses` 时，[构建器](src/plugins/portable-builder.ts)分别验证默认视图与具名动作。样例与安装后的运行器都只按当前动作声明提供输入。[单次确认](src/application/plugins/access.ts)同时绑定独立句柄、操作、范围、入口和导出函数。执行前先注销句柄，再复查权限，生效前再次核对有效期。遇到未知数据分类，或依赖账号的请求缺少账号时，停止执行。
+
+同一次运行中，暂存测试、模型或草稿拉取请求的[新复核](src/application/plugins/runs.ts)会替换该步骤原有的待确认项。迟到的结果不能覆盖最新选择，检查失败后释放相应句柄。已经受理的请求仍单独保留操作记录和回执供核对。
+
+[草稿服务](src/application/plugins/drafts.ts)在每次检查点保存完整的 TypeScript 修订。预览使用最近一次有效修订。激活和运行时授信独立处理。
+
+私人安装详情可指向同一工作区内可访问的草稿。读取时 Host 复查归属与会话。编译产物损坏时可从原源码修订重建，所有者、依赖锁和内容摘要须一致。修复后隔离的安装仍保持暂停，需复核并显式启用。待修复记录保存仅供 Host 使用的原始构建记录摘要。取消或重启后仍按修复处理，不能当作首次构建覆盖已发布修订。原始记录缺失、编译器或依赖锁变化时，另存新修订并单独复核。
+
+同一工作区中的每个安装实例共用 10 MiB 的私有状态和偏好额度。值仍按主体和键隔离。替换某个值只能抵扣自身占用的字节。旧数据超过限额时仍可读取或缩减。新增内容超出限额时整个写事务回滚。
+
+[测试适配器](src/plugins/quickjs-runner.ts)只报告已知失败类型。测试失败后保留快照供核对。写入中断时，重试前先检查回执。
+
+[PluginService](src/application/plugins/service.ts) 管理草稿检查点、代次切换、私人视图偏好、限定范围的调用和恢复。工作区安全模式阻止第三方执行，取消待构建任务并清除待批提案。激活后五分钟内连续三次发生可归因于插件的故障时，可以自动恢复一次兼容的私人版本。无效输出和执行器测得的脚本超限计入故障。取消、进程池满、外部读取失败和 Host 等待超时不计入。固定版本阻止自动替换。已撤销或不兼容的候选版本不能用于恢复。偏好按主体、工作区、安装实例、动作和控件键隔离。回退保留较新的写入。
+
+[恢复历史](src/storage/plugins.ts)按最近一次卸载后启用过的内容摘要去重。详情最多列出十个旧版本，排除已知撤销项、故障版本和对象缺失或受损的版本。自动恢复会继续检查更早的保留版本，直到找到兼容内容。记录不可读时，清理过程会保留程序对象。恢复需要明确的安装起点与当前激活凭据。准备、激活、重新启用和回退前均核对实际脚本内容。触发恢复的故障只发出一次运行失败事件，同代其他未完成任务在同一事务中取消。
+
+[启动恢复](src/application/plugins/catalog.ts)检查已启用的私人插件及其引用的脚本内容。检查不执行插件，也不请求市场数据。只有激活记录和授权记录相符、操作者仍有效、状态兼容、执行路径获准且候选内容完整时才可以恢复。新代次沿用当前授权主体。其他情况暂停该安装。编译产物缺失或损坏时，可在原草稿中重试。重建同一修订必须匹配源码、所有者、构建方案、依赖锁和输出摘要。单独重建不会安装、授权或启用已暂停的插件。
+
+清理时保留仍被构建引用的对象、当前指针（含停用）、恢复窗口内的版本及替换后至少七天的对象。无法确定替换时间时暂缓清理。卸载结束安装的保留窗口，草稿引用单独保留。编译对象即将超出作者的 64 MiB 配额时，在同一事务中先清理该工作区内这位作者已可回收的对象。
+
+[Agent 输入来源](src/application/plugins/agent-source.ts)随回合或排队消息在同一事务中保存经过认证的身份，不复制提示词或访问令牌。修改和继续只能收窄权限。清理命令回执不影响队列来源，撤回或消费消息后删除该记录。自动恢复沿用原回合来源。每次请求都检查浏览器会话、设备授权及同工作区上游 Agent 的回合与会话。来源缺失或多个发起方不兼容时，插件访问关闭。配对设备发起的任务只能打开内置排行。受委派的回合可使用本委派范围内的草稿和所有发起方均有权使用的安装。新回合无法重放旧插件回执。
+
+委派插件权限时及使用期间，上游回合必须仍在运行。输入来源改变、上游结束、会话撤销或权限收窄时，Host 重新核验受影响的活动视图、选择句柄和事件流。操作者仍可检查已完成的合成样例。旧插件回执中的句柄缺少会话绑定时，Agent 不能取回，操作者仍可按原有方式核对。
+
+[插件支持信息](../../packages/core/src/plugins/manifest.ts)公开当前契约、特性与可用执行路径。已认证身份决定渠道上限。客户端可声明较少的视图节点。设备端只收到内置排行及其控件。
+
+委派草稿绑定到发起身份、实际只读权限以及各级上游回合和会话的摘要。同一次委派可持续编辑，后续的直接回合或新委派不能读取此前委派的草稿、事件和运行记录。操作者仍能查看成果并另存副本。`GET /api/plugins/activity/:agent/drafts` 向获准操作者返回最多 100 条摘要。删除操作核对指定 Agent、工作区和修订号，在同一事务中恢复前一张卡片。
+
+样例成功后，操作人可对 Agent 草稿[发起复核](src/application/plugins/drafts.ts)，回合结束后仍然可用。复核保留原作者。激活时由操作人确认，Host 核对提案编号、摘要、动作权限和预期安装代次。活动卡片按作者、草稿和安装代次选择最近的有效提案，时间相同时以插入顺序为准。每次新提案在当前工作区清理至多 128 份过期至少 30 天的复核记录。清理保留命令回执、审计记录和外部操作。
+
+[构建记录](src/application/plugins/build-history.ts)在草稿阶段变更的同一事务内保留最多五次尝试。首次 Agent 草稿通过已有事件流唤醒已订阅的操作人。只有授权范围内的读取能返回样例。人工重试会复核调用人及仍在线的作者。作者离开后，操作人的新样例使用全新的控件状态。
+
+`GET /api/plugins/drafts/:draft/editing` 检查当前编辑权、所有者、工作区和安全模式。返回已保存的文件表和身份信息给本机编辑器。每次上传和保存都会重新鉴权。Host 不读取客户端传入的本机路径。复制草稿时再次核验清单与每项内容摘要，保留已有社区血缘，原稿审批不随副本转移。
+
+在此 Host 恢复旧的 `host.db` 时，保留当前 `plugin-deletions-v1/` 目录。[日志](src/storage/plugin-erasures.ts)分别记录最近一次卸载和最近一次删除数据，只存摘要、计数与随机标记。[恢复](src/application/plugins/removal.ts)时先让旧安装及其批准失效，同时清除这份安装的定时动作。其他安装的订阅仍会保留，重启后需要重新批准。即使备份早于首次激活，重装也要重新复核。恢复出现 `plugin_deletion_uncertain` 时请同时保留数据库和日志。参见[恢复边界](../../docs/zh-CN/architecture/plugins.md#保存数据与备份)。
+
+[资源库恢复](src/application/library/plugin-installations.ts)在启动时检查已提交的包和 Skill 修订。缺失的 Skill 对象可从摘要相同的投递副本重建。纯文本 Skill 包损坏时，Host 最多检查上次卸载后已完成投递的 16 份不同的历史内容。验证通过的旧内容可写成新修订，保留当前目标、固定修订、暂停状态和设置。调用规则变化、代码、成员不兼容、本地改动或未完成投递均阻止自动替换。恢复期间不访问原远程来源。被隔离的包需从同一来源修复，检查后显式启用。保留损坏文件供核查。
+
+同源更新可以修复同一版本。Host 先验证新副本，再把坏文件移到原对象旁的 `.damaged-*` 目录。默认使用 `plugin-objects/.staging` 暂存。若目标位于另一设备，改用目标目录下的 `.ramulus-plugin-staging`，确保在同一设备上完成切换。启动时每个暂存目录最多检查 128 项，合计最多删除 8 项。只清理标记匹配、创建进程已退出且超过 24 小时的目录。标记不完整时原样保留。投递备份、隔离副本和已发布修订均保留。
+
+[安装中断恢复](src/application/library/plugin-object-claims.ts)为每个新建的包和 Skill 目录写入 SQLite 记录及目录旁的一次性标记。复用或接管时消耗标记。每次启动最多检查 32 条已满七天的记录，尝试清理其中最多四个失去所属进程的对象。清理要求原进程已退出，目录身份与内容匹配，且没有代次、Skill 修订或投递引用。仅恢复旧数据库不能授权删除。排查失败安装时应同时保留数据库和对象目录。
+
+[原生插件投递](src/application/library/native-sync/plugin-skills.ts)为每个直接投递的 Skill 目标分别保存记录，覆盖共享目录、显式分配的工作区和开启跟随的工作树镜像。每个链接指向独立副本。替换或撤回前，Host 对照记录核对路径、链接与完整目录。通过一个链接修改文件不会改变包或其他 Agent 的副本。移走冲突路径后可重新同步。旧客户端请求导入或强制覆盖同样会被拒绝。只改变分配的修订在资源内容完全一致时可沿用最近一次发布的数据。
+
+[技能路由](src/application/library/native-sync/skill-router.ts)分别记录每个技能目录、索引与可选快捷命令。更新其他成员时保留本地修改。只有投递成功的成员才进入索引。成员冲突或路由中留有未知文件时，原生同步撤回由它管理的 Claude 目录读取规则。移走冲突文件后重新同步即可恢复。撤回时只清理核实过的文件和空目录。
+
+已有目标移走前，[原生投递日志](src/application/library/native-sync/skill-swap.ts)先记录待替换的文件。下次同步时，Host 检查父目录、暂存目录、文件身份、内容及私有链接的实际目标。若只移走了旧文件且原路径空闲，先恢复旧文件。若替换完成，则在同一事务内保存投递记录并清除日志。本地修改与尚存的备份会保留。共用工作区目录的 Agent 需要使用同一修订，解除固定版本冲突后可重新同步。
+
+插件更新时，只要本 Host 管理的原生回合仍可能读取某个已核实的 Skill 文件，就保留该目标的旧版。其他目标独立更新。路由说明和快捷命令继续使用已投递的修订。重启时只恢复刷新请求。最后一个相关回合的结束状态提交后，Host 检查是否有新回合，重新解析最新分配并核对本地编辑。原生子回合同样适用。同步扫描中断时，未检查目标的等待记录仍保留。停用、解除分配和移除立即处理。恢复时先核对私有链接副本及父目录身份，确认内容树仍与日志一致才清理。中断后的候选文件不会自行变成安装版本。
+
+符合条件的源码 Host 可读取[团队目录](src/plugins/private-directory.ts)、[固定提交的公开源码](src/plugins/github-source.ts)和[审阅过的快照](src/plugins/registry.ts)。[个人同步](src/application/plugins/sync.ts)默认关闭。传输前核对账号、仓库、分支最新提交与所选草稿修订。凭据始终留在 Host。
+
+受信的 `host.full` 工具在同一信任组内共享[独立 Bun 进程](src/plugins/bun-runtime.ts)。授权与安装状态归 Host 管理。启用前请了解[运行时边界](../../docs/zh-CN/architecture/plugins.md#受信宿主工具)。
+
+[脚本调度器](src/application/plugins/script-scheduler.ts)允许每台 Host 最多同时执行四个脚本操作。同一主体在同一工作区、安装、代次和模式下的所有动作共用一个执行位置。草稿预览与安装分开排队。草稿样例检查和已批准的暂存测试也经过调度器。排队不延长原来的期限，读取状态前复核权限。取消排队会立即移除该请求。运行中的解释器要等进程关闭和 Host 状态事务结束才释放位置。取消编译后，等进程关闭才释放构建额度。
+
+更新时[目录](src/application/plugins/catalog.ts)提交新代次。兼容的只读调用可在上一代完成。[Bun 管理器](src/plugins/bun-runtime.ts)切换已加载的信任组前先预热候选进程。候选失败时原代次保持可用。
+
+排队请求、写入和带后续效果的动作没有宽限期。停用、撤权、丢弃数据或启用安全模式也会立即收回相关视图。市场签名撤销会按已知配方摘要检查旧画面及私人副本，包括缺少来源记录的副本。重启后可查回执和运行状态，画面和执行权限只在内存保留。
+
+只有受信的组合根可以提供 `HostOptions.pluginScripts`。[Darwin 适配器](src/plugins/quickjs-runner.ts)仅用于固定环境的资格验证。安装插件或更改市场策略都不能开启执行器。每次[暂存文件核对](src/plugins/staged-file.ts)将路径、输入和 Git 版本绑定到一次调用。操作者另行确认后，才可在限额内替换同一个工作区文件。中断后未决效果转为结果未知，禁止自动重放。[私人状态](src/application/plugins/private-state.ts)与运行结果在同一 Host 事务中提交，只接受已声明的布尔值和安全整数。
+
+用 `pnpm --filter @ramulus/host plugins:doctor` 检查[源码 Host](src/private-plugins.ts)，无需打开数据库、凭据库或工作区。退出码 0 代表请求的模块都通过检查，1 代表有模块不可用，2 代表选项错误。用 `pnpm --filter @ramulus/host start:private` 为本次启动开启脚本。请使用独立的 Host 主目录和工作根目录。可以把 `--plugin-connectors=github,magpie,pi,bun` 或子集作为第一个选项。Pi 依赖 Magpie。连接器仍需要单独配置账号并取得批准。单个连接器失败不影响其余合格能力。用普通入口重启可收回执行能力。
+
+用 `pnpm --filter @ramulus/host plugins:bun` 查看固定的 macOS ARM64 Bun 1.4.2 缓存。加 `--download` 或 `--import=/absolute/path` 显式安装或修复。[安装器](src/plugins/bun-install.ts)校验程序摘要和签名身份。启动时可用匹配的 `~/.bun/bin/bun` 初始化缺失的缓存，不会自动下载。组内受信工具共享系统账号与[进程](src/plugins/bun-runtime.ts)，普通动作保持隔离。可选参数 `--plugin-operations=/absolute/operations.json`、授权与服务期限见[受信宿主工具](../../docs/zh-CN/architecture/plugins.md#受信宿主工具)。
+
+显式启用后，[源码启动器](src/plugins/source-runtime.ts)核对 Node 签名，在未启用 Node 权限限制的进程内运行固定的[系统沙箱探针](src/plugins/darwin-sandbox.ts)，再编译固定的 TypeScript 动作，用独立实例验证 SDK 和执行结果。探针确认环境变量为空，读取文件元数据、创建子进程和监听回环端口都被拒绝。运行时检查失败或缺少引擎时，普通 Host 继续启动，不挂载私人脚本及其连接器。每次调用仍要通过签名及资源检查。
+
+私人具名动作可用 `optionalUses` 声明一个单独复核的后续步骤。[编译器](src/plugins/portable-builder.ts)对合并后的权限应用同一套动作限制。脚本只接收原有的读取结果。[授权代理](src/application/plugins/access.ts)在执行前复核调用者、渠道、委派、安装及适配器。适配器离线时提案仍覆盖两项权限。SDK 1.2 的动作说明支持 `optionalSteps=1`。此前的 1.2 客户端会获得当前 Host 有效的动作，更早版本无法读取不认识的效果。
+
+在 `staged-modules` 下，[测试服务](src/application/plugins/tasks.ts)只读取操作人指定的 Git 对象，在审批、执行、完成及刷新结果时核对每个路径、版本和内容。[执行器](src/plugins/quickjs-runner.ts)要求测试直接导入主文件，拒绝未使用、缺失及外部模块。插件和持久运行记录均不接收测试及辅助模块源码。
+
+达标的私人 Host 才可通过可选的 `HostOptions.pluginDrafts` 接入 [GitHub 适配器](src/plugins/github-drafts.ts)。账号选择和比较限操作者本人。五分钟审批绑定准确请求与比较结果。[效果记录](src/application/plugins/pulls.ts)不保存源码、文案或令牌。创建中断后通过查询核对，不重复提交。
+
+可选的 `HostOptions.pluginModels` 通过[本机 Magpie](src/plugins/magpie-review.ts) 处理[模型审查](src/application/plugins/model-review.ts)。操作人核对一次请求的选段、指令、账号和线路，确认有效期为 60 秒。本机网关可能将数据转发给服务商。响应丢失后禁止重发。日志仅记录结果状态，不保存提示或回复。
+
+通过环境检查的源码 Host 若还报告 `pi-review`，独立的 `agent.delegate` 动作可启动一次[隔离 Pi 审查](../../packages/agents/src/pi-review.ts)。操作人选择差异和模型。Host 将固定角色和 Pi 程序包摘要绑定到批准，再次核对选中的修订，最多发出一次请求。最多同时执行两次委派审查。原生包恢复也会按内容去重，查找上次卸载后最近 16 份已完成投递的内容，反复启停不会挤掉健康版本。
+
+[源码转移](src/application/plugins/source-transfers.ts)在内存中最多暂存四份导入，每份有效期 60 秒。提交新草稿前重新检查会话、工作区和文件摘要。私有字段改名后通过稳定键访问原值。Host 切换前在内存中校验两个版本的字段。隐藏字段或重新开放已保存的键时，须取得操作人的当前确认，准备和启用时分别复查。未开放给活动版本的字段仍可导出和恢复。同一个键不能改变类型。
+
+[运行服务](src/application/plugins/runs.ts)把视图租约绑定到调用者、会话、工作区和运行。释放视图会在在途操作结算后清除回调和临时数据。取消命令可单独中断任务。共用检查点预览由草稿维护。[近期运行](src/application/plugins/recent.ts)按操作人和安装实例索引最近十次已安装动作，恢复后重新读取外部效果状态。诊断文件排除回答、文件名、原始审批句柄和租约 ID。
+
+操作者可在详情中查看已安装插件最近十次调用。跟踪记录将审阅过的调用关联到回执，排除文件内容、模型提示和密钥。
+
+[配对 Host 派发的回合](src/cross-host-workflows.test.ts)每次请求插件时，都要有读取权限和目标 Host 对该工作区的实时 `dispatch` 授权。普通设备输入要求 `operate`。同一设备在派发后追加实时指令时，两项权限必须同时有效。旧记录若无法区分这两种来源，需通过新回合重新确认。上述入口都只开放内置排行。同一 Agent 的定时回合不能继承交互回合的插件权限。后续交互回合可以重新打开自己的草稿，需要重新选择资源。
+
+配对设备通过独立事件流接收插件更新。[配对会话测试](src/connections/connectivity.test.ts)覆盖订阅、选区和视图的设备授权。撤销配对后关闭事件流并收回设备句柄。基础工作区事件流不携带插件事件。能力协商不继承其他设备的授权。
+
+两端分别执行[渠道策略](../../packages/core/src/plugins/channel.ts)。Host 根据已认证会话确定上限。缺少分发证明的配对设备只能列出并打开内置排行，操作当前视图的控件。SDK 版本、客户端标识、请求内容和直装包更新模式均不能提高上限。
 
 已认证的非计量 Relay 会话启用穿透时，可在符合条件的附件和工作区预览区间 GET 上发送 `Want-Repr-Digest: sha-256=10`。Host 返回整个文件的 [RFC 9530 表示摘要](https://www.rfc-editor.org/rfc/rfc9530#section-3)。附件使用入库时的摘要。工作区预览按需从已授权的文件句柄分块读取，每块 64 KiB，发送前再次检查文件元数据和授权。普通读取不增加文件扫描。
 
@@ -198,7 +300,11 @@ Host 对 MCP 凭据仅保存环境变量引用或 Host `SecretVault` 凭据 ID�
 
 移动端 APNs/FCM 载荷会为 Agent、Companion 与 Plan 通知携带严格校验、与渠道无关的目标，并为旧客户端保留规范 `ramulus://` 链接。Mobile 会将支持的内部目标解析为接收版本的 Scheme；云端 Web Push / Email 桥接仍走独立的跨渠道路径。
 
-Host SQLite 数据库（`host.db`，见 `src/storage/db.ts` 与 `src/storage/migrations.ts`）当前处于 schema 版本 `34`（`v34` `worktree_agent_link` 为工作区添加可空的 `linked_agent_id`，从 `v33` 升级时保留已有创建者。`v33` `consolidate_spec_model` 将 9 张旧知识库/Spec/`doc_fts` 表收敛为单一 `specs` 表、将 `scopeFence` 简化为 `{ kind: "spec", specId, allowCodeWrite }` 并通过 `specfs_<specId>` 统一托管 Spec 文件读写，`v32` `add_account_pools` 新增 `account_pools` 与 `account_pool_member_health` 表以支持多账号池与跨重启成员冷却，`v31` `rename_pet_to_companion`，`v30` 移除跨设备草稿，`v29` 统一角色原型，`v28` 新增云端绑定表，`v27` 记录创建工作区的 Agent，`v26` `slim_contentless_fts_and_event_budget`：删除遗留外部原生历史表 `native_sessions_cache`/`native_fts_docs`/`native_fts`/`native_fts_aux`，将对话检索升级为轻量 `conv_fts_docs` + 双层无内容 `conv_fts`/`conv_fts_aux`，新增提权列 `agents.modified_files`，并对历史 `events` 表执行 32 MiB 字节预算裁剪；此前依次经历了 `v25` `retire_design_studio`、`v24` 退服 `mcp_bundles`、`v23` 退服 Wiki、`v22` 授权收敛、`v21` `remove_agent_grants` 与 `v20` `remove_goals`；同时包含 `schema_migrations`、内容寻址 HTML 存于 `<dataDir>/genui/<prefix>/<sha256>.html` 且带幂等 `op_id` 与 FTS5 标题/摘要索引的 Host 托管 `genui_surfaces`、`notifications`、`device_push_tokens`、Worktree/编排/Peer 表、内容寻址 `attachments`、Computer V2 会话/审计/配置表、`vault_credentials`、`agent_profiles`、`executor_bindings`、`account_pools`、`account_pool_member_health`、`turn_usage`、`library_entry_revisions`、`library_settings`、`library_native_applied`、`user_preferences`、`specs`，以及 `agents` 历史提权列与复合索引）。全新数据库会直接原子初始化至 `SCHEMA_VERSION`；`v17` 及以上的已有数据库在迁移前会自动通过 `VACUUM INTO` 生成单文件 WAL 一致性备份（检查两个位置的容量后，在 `<dataDir>` 或 `RAMULUS_DB_BACKUP_DIR` 以权限 `0600` 保存 `host.db.pre-v<N>.<owner>.<operation>.bak`。库外 `host.db.upgrades.json` 记录会跨重试保护验证通过的原始备份，直到核验和启动完成），随后在独占 `BEGIN IMMEDIATE` 事务中按 `v -> v+1` 顺序执行迁移：出错即完整回滚，涉及关闭外键重建表时强制执行 `PRAGMA foreign_key_check`，并严格拒绝降级打开（`user_version > SCHEMA_VERSION`）或早于 `v17` 的旧库。存在升级记录时，原库缺失或变空会阻止新建 Host。v17 必须具备旧版必要表。从 v18 起，预检和启动均要求从直接初始化或 v17 升级第一步开始的完整账本。[备份清理](src/storage/upgrade-backup.ts) 分块计算摘要，在删除已结算的快照前复核文件身份、升级记录、当前数据时间线和每个已提交步骤的备份路径。Host 关闭会取消清理。归属不明的文件保留供检查，显式离线清理也遵守这一限制。受管 Host 进程会通过 IPC 上报迁移进度（`{ type: "migrating", ... }`），使本机监督进程在大型数据库备份与迁移期间自动延长启动就绪超时。
+Host SQLite 数据库（`host.db`，见 `src/storage/db.ts` 与 `src/storage/migrations.ts`）当前处于 schema 版本 `36`（`v36` `plugin_run_audit` 新增运行元数据的保留期限索引。`v35` `plugin_generations` 新增安装指针、修订文件、投递记录与分区状态。`v34` `worktree_agent_link` 为工作区添加可空的 `linked_agent_id`，从 `v33` 升级时保留已有创建者。`v33` `consolidate_spec_model` 将 9 张旧知识库/Spec/`doc_fts` 表收敛为单一 `specs` 表、将 `scopeFence` 简化为 `{ kind: "spec", specId, allowCodeWrite }` 并通过 `specfs_<specId>` 统一托管 Spec 文件读写，`v32` `add_account_pools` 新增 `account_pools` 与 `account_pool_member_health` 表以支持多账号池与跨重启成员冷却，`v31` `rename_pet_to_companion`，`v30` 移除跨设备草稿，`v29` 统一角色原型，`v28` 新增云端绑定表，`v27` 记录创建工作区的 Agent，`v26` `slim_contentless_fts_and_event_budget`：删除遗留外部原生历史表 `native_sessions_cache`/`native_fts_docs`/`native_fts`/`native_fts_aux`，将对话检索升级为轻量 `conv_fts_docs` + 双层无内容 `conv_fts`/`conv_fts_aux`，新增提权列 `agents.modified_files`，并对历史 `events` 表执行 32 MiB 字节预算裁剪；此前依次经历了 `v25` `retire_design_studio`、`v24` 退服 `mcp_bundles`、`v23` 退服 Wiki、`v22` 授权收敛、`v21` `remove_agent_grants` 与 `v20` `remove_goals`；同时包含 `schema_migrations`、内容寻址 HTML 存于 `<dataDir>/genui/<prefix>/<sha256>.html` 且带幂等 `op_id` 与 FTS5 标题/摘要索引的 Host 托管 `genui_surfaces`、`notifications`、`device_push_tokens`、Worktree/编排/Peer 表、内容寻址 `attachments`、Computer V2 会话/审计/配置表、`vault_credentials`、`agent_profiles`、`executor_bindings`、`account_pools`、`account_pool_member_health`、`turn_usage`、`library_entry_revisions`、`library_settings`、`library_native_applied`、`user_preferences`、`specs`，以及 `agents` 历史提权列与复合索引）。全新数据库会直接原子初始化至 `SCHEMA_VERSION`；`v17` 及以上的已有数据库在迁移前会自动通过 `VACUUM INTO` 生成单文件 WAL 一致性备份（检查两个位置的容量后，在 `<dataDir>` 或 `RAMULUS_DB_BACKUP_DIR` 以权限 `0600` 保存 `host.db.pre-v<N>.<owner>.<operation>.bak`。库外 `host.db.upgrades.json` 记录会跨重试保护验证通过的原始备份，直到核验和启动完成），随后在独占 `BEGIN IMMEDIATE` 事务中按 `v -> v+1` 顺序执行迁移：出错即完整回滚，涉及关闭外键重建表时强制执行 `PRAGMA foreign_key_check`，并严格拒绝降级打开（`user_version > SCHEMA_VERSION`）或早于 `v17` 的旧库。存在升级记录时，原库缺失或变空会阻止新建 Host。v17 必须具备旧版必要表。从 v18 起，预检和启动均要求从直接初始化或 v17 升级第一步开始的完整账本。[备份清理](src/storage/upgrade-backup.ts) 分块计算摘要，在删除已结算的快照前复核文件身份、升级记录、当前数据时间线和每个已提交步骤的备份路径。Host 关闭会取消清理。归属不明的文件保留供检查，显式离线清理也遵守这一限制。受管 Host 进程会通过 IPC 上报迁移进度（`{ type: "migrating", ... }`），使本机监督进程在大型数据库备份与迁移期间自动延长启动就绪超时。
+
+在执行可重复应用的建表语句前，Host 先检查 v35 的七张插件表和 v36 运行审计表的关键列。缺少结构时停止启动，防止新建空表掩盖安装指针或未决操作丢失。[升级恢复测试](src/storage/plugin-upgrade.test.ts)分别中断从 v34 和 v35 开始的升级，重开已提交的数据库，单独恢复原始快照，再次升级恢复的副本。
+
+资源库更新插件包时先在私有存储中准备完整对象，再在同一笔事务中切换活动代次和资源库条目。首次启动按包导入映射明确的旧注册表记录，保留原注册表和用户数据，遇到歧义时提示处理。尚未完成的技能文件投递会在重启后继续，发现用户修改时保留原文件并提示冲突。固定的技能修订保留配套文件。更新时新增的贡献项默认不指定目标，发生变化的钩子需要重新审批。
 
 升级预检从已提交的页数中扣除可复用页。这个数字包含 WAL 中已提交的变更，同一页的多次修改只计一次。数据库所在卷为 WAL 预留一份有效数据的空间，再加上待写回主文件的扩容量、可能重建的表及索引大小的两倍和 32 MiB。默认按全库重建估算。空间紧张且迁移步骤都在 v30–33 范围内时，使用 SQLite 的 `dbstat` 统计其他表和索引，保持不变的会话记录和搜索索引只计入 WAL 和备份预算。新备份按有效数据的 115% 再加 32 MiB 预留。同卷时合并计算。重试时可以复用已验证的快照。
 
@@ -220,7 +326,7 @@ Host 只接受当前原生会话的 `tasks.updated` 事件。任务 ID 可以跨
 
 本机活动检查和遥测通过 SQLite 部分索引统计未归档且等待审批或提问回复的 Agent。索引随事务更新，损坏的 JSON 行不会掩盖其他 Agent 的待处理事项。
 
-WAL 检查点线程打开独立连接后，Host 会关闭写入连接的自动检查点。后台线程每三秒检查新提交，在不等待活跃读取事务的情况下将可用的 WAL 帧写回数据库，并在写入暂停后尝试回收过大的 WAL。如果读取事务阻止截断，线程会在后续空闲检查时重试，即便期间没有新提交。如果线程意外退出，Host 会恢复 SQLite 自动检查点并报告维护故障。关停时会先关闭写入连接，再关闭后台线程的连接。
+WAL 检查点线程初始化时，如果写入连接正在关停并持有锁，后台线程最多等待 500 毫秒。它会在就绪前将锁等待时间恢复为零。线程就绪后，Host 会关闭写入连接的自动检查点。后台线程每三秒检查新提交，在不等待活跃读取事务的情况下将可用的 WAL 帧写回数据库，并在写入暂停后尝试回收过大的 WAL。如果读取事务阻止截断，线程会在后续空闲检查时重试，即便期间没有新提交。如果线程意外退出，Host 会恢复 SQLite 自动检查点并报告维护故障。关停时会先关闭写入连接，再关闭后台线程的连接。
 
 Host 在启动时扫描溢出落盘的工具日志。其每 10 分钟执行一次的保留期检查在目录空闲时会跳过扫描，直至最早已知过期时间到达或触发每小时一次的文件系统对账；新增写入与复制会立即令跳过缓存失效。显式维护命令会立即扫描，清理全程保护正在进行的活跃流。
 

@@ -1,4 +1,4 @@
-import { findGitCloneProgress, newCommandId } from "@ramulus/client";
+import { findGitCloneProgress, HostRequestError, newCommandId } from "@ramulus/client";
 import type {
   LibraryEntry,
   LibraryPluginEntry,
@@ -6,12 +6,15 @@ import type {
   MarketPluginItem,
   NativeInventorySnapshot,
   NativePluginInventoryItem,
+  PluginImpact,
 } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
+import { storeBuild } from "../../plugins/channel.ts";
+import { WorkspacePlugins } from "../../plugins/WorkspacePlugins.tsx";
 import { useShell } from "../../shell/context.ts";
 import { CloneProgressCard } from "../../ui/CloneProgressCard.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
@@ -22,8 +25,8 @@ import { isNativePluginManaged, useUnmanagedNativeSummary } from "./bring-in.ts"
 import { useInitialCatalog } from "./InitialTargets.tsx";
 import { LibraryItemIcon, libraryEntryIconProps } from "./LibraryItemIcon.tsx";
 import { AgentSourceCluster, LibraryTopChrome, type NativeStatusSummary, useLibraryScope } from "./shared.tsx";
-import { TargetSelection } from "./TargetSelection.tsx";
-import { targetEligibility } from "./target-catalog.ts";
+import { TargetSelection, useLibraryEntries, useLibraryOwner, useTargetCatalog } from "./TargetSelection.tsx";
+import { pluginSkillDeliveries, targetEligibility } from "./target-catalog.ts";
 
 function PluginImportModal({ onDone, close }: { onDone: () => void; close: () => void }) {
   const t = useT();
@@ -69,12 +72,12 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
     setLoadingMarket(true);
     try {
       setMarket(await host.client.libraryPluginsMarket());
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } catch {
+      api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
     } finally {
       setLoadingMarket(false);
     }
-  }, [host.client, api.overlays]);
+  }, [host.client, api.overlays, t]);
 
   useEffect(() => {
     if (tab === "market" && market.length === 0) void loadMarket();
@@ -94,11 +97,11 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
       const res = await host.client.libraryPluginsProbe(src, { operationId: opId, signal: ac.signal });
       setProbe(res);
       setSelectedNames(new Set(res.candidates.filter((c) => !c.alreadyInstalled).map((c) => c.name)));
-    } catch (err) {
+    } catch {
       if (ac.signal.aborted) {
         api.overlays.toast(t("clone.cancelledNotice"), { kind: "info" });
       } else {
-        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+        api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
       }
     } finally {
       if (activeAbortRef.current === ac) activeAbortRef.current = null;
@@ -134,11 +137,11 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
       );
       onDone();
       close();
-    } catch (err) {
+    } catch {
       if (ac.signal.aborted) {
         api.overlays.toast(t("clone.cancelledNotice"), { kind: "info" });
       } else {
-        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+        api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
       }
     } finally {
       if (activeAbortRef.current === ac) activeAbortRef.current = null;
@@ -164,11 +167,11 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
       api.overlays.toast(t("library.plugins.installed", { name: res.installed[0]?.name ?? item.name }), { kind: "ok" });
       onDone();
       void loadMarket();
-    } catch (err) {
+    } catch {
       if (ac.signal.aborted) {
         api.overlays.toast(t("clone.cancelledNotice"), { kind: "info" });
       } else {
-        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+        api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
       }
     } finally {
       if (activeAbortRef.current === ac) activeAbortRef.current = null;
@@ -402,7 +405,7 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
   );
 }
 
-function sectionForEntryKind(kind: LibraryEntry["resource"]["kind"]): string {
+function sectionForEntryKind(kind: LibraryEntry["resource"]["kind"]) {
   switch (kind) {
     case "skill":
       return "skills";
@@ -417,6 +420,52 @@ function sectionForEntryKind(kind: LibraryEntry["resource"]["kind"]): string {
     case "suite":
       return "suites";
   }
+}
+
+function PluginChangeSummary({ impact }: { impact: PluginImpact }) {
+  const t = useT();
+  const changes = impact.changes.filter((c) => c.action !== "keep" || c.edited || c.approvalReset);
+  const actions = {
+    update: "library.plugins.update",
+    add: "plugins.reviewAdd",
+    remove: "plugins.reviewRemove",
+    disable: "library.plugins.statusOff",
+    enable: "library.plugins.statusOn",
+    keep: "library.plugins.update",
+  } as const;
+  return (
+    <div className="lib-plugin-review">
+      <div className="lib-plugin-review-head">
+        <strong>{impact.name}</strong>
+        {impact.before || impact.after ? (
+          <span className="mono">
+            {impact.before}
+            {impact.before && impact.after && impact.before !== impact.after ? " → " : ""}
+            {impact.before !== impact.after ? impact.after : null}
+          </span>
+        ) : null}
+      </div>
+      {impact.bundleEdited ? <span className="plugin-warning">{t("plugins.reviewLocal")}</span> : null}
+      {changes.length > 0 ? (
+        <ul>
+          {changes.map((change, index) => (
+            <li key={change.id ?? index}>
+              <span>
+                <strong>{change.name}</strong>
+                <span className="dim">{t(`library.section.short.${sectionForEntryKind(change.kind)}`)}</span>
+              </span>
+              <span>
+                {t(actions[change.action])}
+                {change.edited ? <strong className="plugin-warning">{t("plugins.reviewLocal")}</strong> : null}
+                {change.approvalReset ? <strong className="plugin-warning">{t("plugins.reviewReset")}</strong> : null}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {impact.nativeSync ? <span>{t("plugins.reviewSync")}</span> : null}
+    </div>
+  );
 }
 
 /** Dedicated Plugins Library page managing Claude Code, Codex, and Pi plugin bundles. */
@@ -437,20 +486,22 @@ export function PluginsSection({
   const host = useHostStore();
   const overlays = useOverlays();
   const scope = useLibraryScope();
-  const library = useHostTree((s) => s.library);
+  const library = useLibraryEntries(null);
   const [busyName, setBusyName] = useState<string | null>(null);
   const [expandedPlugin, setExpandedPlugin] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const unmanagedSummary = useUnmanagedNativeSummary();
+  const { primary } = useLibraryOwner();
+  const targets = useTargetCatalog(nativeStatus?.full);
 
-  const pluginsFn = host.client.libraryPlugins;
+  const pluginsFn = storeBuild ? undefined : host.client.libraryPlugins;
   const pluginsRes = useHostResource<LibraryPluginEntry[]>(
     host,
     pluginsFn ? "library:plugins" : null,
     (signal) => (pluginsFn ? pluginsFn(signal) : Promise.resolve([])),
     { staleTimeMs: 30_000, tags: ["library:plugins"], enabled: Boolean(pluginsFn) },
   );
-  const invFn = host.client.libraryNativeInventory;
+  const invFn = storeBuild ? undefined : host.client.libraryNativeInventory;
   const invRes = useHostResource<NativeInventorySnapshot>(
     host,
     invFn ? "library:nativeInventory" : null,
@@ -492,6 +543,21 @@ export function PluginsSection({
     }));
   };
 
+  if (storeBuild)
+    return (
+      <section className="doc library-page">
+        <div className="head-row">
+          <h1>{title}</h1>
+        </div>
+        {scope.workspace ? (
+          <WorkspacePlugins key={scope.workspace.id} workspace={scope.workspace} query="" />
+        ) : (
+          <div className="notice" role="status">
+            {t("plugins.unavailable")}
+          </div>
+        )}
+      </section>
+    );
   const jumpToPluginItem = (entry: LibraryEntry) => {
     const sec = sectionForEntryKind(entry.resource.kind);
     api.ui.getState().set((s) => ({
@@ -517,8 +583,8 @@ export function PluginsSection({
       api.overlays.toast(t("library.plugins.installed", { name: res.installed[0]?.name ?? np.name }), { kind: "ok" });
       await loadAll();
       onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } catch {
+      api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
     } finally {
       setBusyName(null);
     }
@@ -539,8 +605,8 @@ export function PluginsSection({
         try {
           const res = await host.client.libraryPluginsInstall({ source: np.importSource, executors: [np.format] });
           count += res.installed.length;
-        } catch (err) {
-          errors.push(`${np.name}: ${err instanceof Error ? err.message : String(err)}`);
+        } catch {
+          errors.push(`${np.name} · ${t("library.plugins.importFailed")}`);
         }
       }
       if (count > 0) {
@@ -578,45 +644,96 @@ export function PluginsSection({
       await host.client.libraryPluginToggle(p.name, !p.disabled);
       await loadAll();
       onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } catch {
+      api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
     } finally {
       setBusyName(null);
     }
   };
 
-  const updatePlugin = async (p: LibraryPluginEntry) => {
-    if (!host.client.libraryPluginUpdate) return;
-    setBusyName(`upd:${p.name}`);
+  const changePlugin = async (p: LibraryPluginEntry, action: "update" | "remove") => {
+    if (busyName !== null) return;
+    const remove = action === "remove";
+    setBusyName((remove ? "rm:" : "upd:") + p.name);
+    let submitted = false;
+    let delivery: PluginImpact["delivery"];
     try {
-      await host.client.libraryPluginUpdate(p.name);
-      api.overlays.toast(t("library.plugins.updated", { name: p.name }), { kind: "ok" });
-      await loadAll();
-      onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      // Only generation-aware Hosts support byte-bound review. Never fall back to
+      // a blind change if a review is declined, stale or interrupted.
+      if (p.generation) {
+        const review = host.client.libraryPluginChange;
+        if (!review) {
+          api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
+          return;
+        }
+        const input = { name: p.name, action };
+        const impact = await review(input);
+        if (impact.status === "unchanged") {
+          api.overlays.toast(t("updater.upToDate"), { kind: "ok" });
+          return;
+        }
+        if (impact.name !== p.name || impact.action !== action || impact.status !== "preview") {
+          api.overlays.toast(t("plugins.reviewStale"), { kind: "err" });
+          return;
+        }
+        const replaceLocal = impact.bundleEdited || impact.changes.some((c) => c.edited);
+        const ok = await overlays.confirm({
+          title: t(remove ? "plugins.reviewRemoval" : "plugins.reviewUpdate"),
+          body: <PluginChangeSummary impact={impact} />,
+          danger: remove || replaceLocal,
+          ok: replaceLocal
+            ? t(remove ? "plugins.reviewDelete" : "plugins.reviewReplace")
+            : t(remove ? "plugins.reviewRemove" : "library.plugins.update"),
+        });
+        if (!ok) return;
+        submitted = true;
+        const result = await review({ ...input, version: impact.version, replaceLocal });
+        if (
+          result.name !== p.name ||
+          result.action !== action ||
+          result.version !== impact.version ||
+          result.status !== "applied"
+        ) {
+          api.overlays.toast(t("plugins.reviewStale"), { kind: "err" });
+          return;
+        }
+        delivery = result.delivery;
+      } else if (remove) {
+        if (!host.client.libraryPluginRemove) return;
+        if (!(await overlays.confirm({ title: t("library.remove"), body: p.name, danger: true }))) return;
+        submitted = true;
+        await host.client.libraryPluginRemove(p.name);
+      } else {
+        if (!host.client.libraryPluginUpdate) return;
+        submitted = true;
+        delivery = (await host.client.libraryPluginUpdate(p.name)).delivery;
+      }
+      if (delivery) {
+        api.overlays.toast(t(delivery === "pending" ? "plugins.filesPending" : "plugins.filesBlocked"), {
+          kind: delivery === "pending" ? "info" : "err",
+        });
+        return;
+      }
+      api.overlays.toast(t(remove ? "library.plugins.removed" : "library.plugins.updated", { name: p.name }), {
+        kind: "ok",
+      });
+    } catch (error) {
+      const stale = error instanceof HostRequestError && error.code === "command_conflict";
+      api.overlays.toast(
+        t(
+          stale
+            ? "plugins.reviewStale"
+            : !remove && p.recovery === "needsRepair"
+              ? "plugins.bundleRepairFailed"
+              : "plugins.unavailable",
+        ),
+        { kind: "err" },
+      );
     } finally {
-      setBusyName(null);
-    }
-  };
-
-  const removePlugin = async (p: LibraryPluginEntry) => {
-    if (!host.client.libraryPluginRemove) return;
-    const ok = await overlays.confirm({
-      title: t("library.remove"),
-      body: p.name,
-      danger: true,
-    });
-    if (!ok) return;
-    setBusyName(`rm:${p.name}`);
-    try {
-      await host.client.libraryPluginRemove(p.name);
-      api.overlays.toast(t("library.plugins.removed", { name: p.name }), { kind: "ok" });
-      await loadAll();
-      onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
+      if (submitted) {
+        await loadAll();
+        onRefreshNative();
+      }
       setBusyName(null);
     }
   };
@@ -669,6 +786,7 @@ export function PluginsSection({
         onOpenBackups={() => onOpenNativeSync("conflicts")}
       />
 
+      {scope.workspace ? <WorkspacePlugins key={scope.workspace.id} workspace={scope.workspace} query={query} /> : null}
       {loading && plugins.length === 0 ? (
         <SurfacePending variant="lines" labelKey="library.loading" />
       ) : shown.length > 0 ? (
@@ -677,6 +795,9 @@ export function PluginsSection({
             const total = p.counts.skills + p.counts.mcp + p.counts.hooks + p.counts.profiles + p.counts.instructions;
             const bundledEntries = entriesByPlugin.get(p.name) ?? [];
             const expanded = expandedPlugin === p.name;
+            const deliveries = p.disabled
+              ? []
+              : [...pluginSkillDeliveries(bundledEntries, nativeStatus?.full, primary)];
             const countSummary = [
               p.description,
               p.counts.skills ? t("library.plugins.countSkills", { count: p.counts.skills }) : null,
@@ -688,7 +809,10 @@ export function PluginsSection({
               .filter(Boolean)
               .join(" · ");
             return (
-              <li key={p.name} className={`lib-expandable-item${p.disabled ? " is-paused" : ""}`}>
+              <li
+                key={p.name}
+                className={`lib-expandable-item${p.disabled && p.recovery !== "needsRepair" ? " is-paused" : ""}`}
+              >
                 <div className="lib-expandable-row">
                   <div className="lib-row-lead">
                     <button
@@ -697,7 +821,7 @@ export function PluginsSection({
                       aria-checked={!p.disabled}
                       aria-label={p.title}
                       className={`switch lib-row-switch${!p.disabled ? " on" : ""}`}
-                      disabled={busyName !== null}
+                      disabled={busyName !== null || (p.disabled && p.recovery === "needsRepair")}
                       onClick={() => void togglePlugin(p)}
                     />
                     <button
@@ -733,6 +857,16 @@ export function PluginsSection({
                           ) : null}
                         </strong>
                         <small>{countSummary}</small>
+                        {p.recovery ? (
+                          <small className="lib-plugin-recovery" role="status">
+                            {t(p.recovery === "needsRepair" ? "plugins.bundleRepair" : "plugins.bundleRestored")}
+                          </small>
+                        ) : null}
+                        {p.delivery && p.recovery !== "needsRepair" ? (
+                          <small className="lib-plugin-recovery" role="status">
+                            {t(p.delivery === "pending" ? "plugins.filesPending" : "plugins.filesBlocked")}
+                          </small>
+                        ) : null}
                       </span>
                     </button>
                   </div>
@@ -754,7 +888,7 @@ export function PluginsSection({
                       type="button"
                       className="btn xs"
                       disabled={busyName !== null}
-                      onClick={() => void updatePlugin(p)}
+                      onClick={() => void changePlugin(p, "update")}
                     >
                       {busyName === `upd:${p.name}` ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
                       <span>{t("library.plugins.update")}</span>
@@ -764,13 +898,45 @@ export function PluginsSection({
                       className="btn xs ghost"
                       disabled={busyName !== null}
                       aria-label={t("library.remove")}
-                      onClick={() => void removePlugin(p)}
+                      onClick={() => void changePlugin(p, "remove")}
                     >
                       {busyName === `rm:${p.name}` ? <span className="spin" /> : <Icon name="trash" cls="xs" />}
                     </button>
                   </div>
                 </div>
 
+                {deliveries.some(([, state]) => expanded || state !== "written") ? (
+                  <div className="lib-plugin-contents-list lib-plugin-deliveries">
+                    {deliveries.map(([key, state]) => {
+                      const name =
+                        key === "shared-agents" ? t("plugins.sharedFolder") : (targets.get(key)?.name ?? key);
+                      return (
+                        <button
+                          type="button"
+                          key={key}
+                          className="btn xs ghost"
+                          title={state === "waiting" || state === "written" ? t("library.delivery.session") : undefined}
+                          onClick={() => onOpenNativeSync(state === "conflict" ? "conflicts" : "sync")}
+                        >
+                          <Icon name={state === "written" ? "check" : "work"} cls="xs" />
+                          <bdi className="ell">{name}</bdi>
+                          <span>
+                            {t(
+                              state === "conflict"
+                                ? "library.delivery.reviewIssues"
+                                : state === "waiting"
+                                  ? "library.delivery.afterTurn"
+                                  : state === "pending"
+                                    ? "library.delivery.pending"
+                                    : "library.delivery.written",
+                            )}
+                          </span>
+                          <Icon name="chev" cls="xs" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
                 {expanded && bundledEntries.length > 0 ? (
                   <div className="lib-detail-drawer lib-plugin-contents">
                     <div className="lib-subhead">

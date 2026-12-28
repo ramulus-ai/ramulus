@@ -172,6 +172,7 @@ export const libraryMessages = {
   "library.delivery.profile": "Дополнительно при запуске с этой учётной записью",
   "library.delivery.written": "Запись зафиксирована",
   "library.delivery.session": "Для новых сеансов",
+  "library.delivery.afterTurn": "Запись после хода",
   "library.delivery.pending": "Запись не подтверждена",
   "library.delivery.coverage": "Назначено {count} из {total}",
   "library.delivery.enable": "Включить для {agent}",

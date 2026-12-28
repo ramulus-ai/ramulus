@@ -32,6 +32,7 @@
 - [Skill + CLI & orchestration](architecture/skill-cli-system.md) — self-contained Skills/Profiles/Suites, unified CLI, Worktrees, recursive delegation and multi-Host scheduling
 - [Multi-source Project import, multi-level Worktree transfer & cross-Host workflows](architecture/project-worktree-workflows.md) — multi-folder / root-folder / GitHub Project import, recursive stacked sub-worktrees, Main → Worktree transfer with dirty-change carry & trusted bootstrap, Open-Beside cross-tree orchestration & inline approval, Cross-Host `CompositeProject` organization & remote scheduling UX, Push & Create PR Delivery Hub (3-minute TTL refresh), and CLI/Skill parity
 - [Host extensions](architecture/host-extensions.md) — versioned Agent and Computer capabilities
+- [TypeScript plugins](architecture/plugins.md) — proposal for Agent authoring, portable views, scoped execution and hot reload
 - [Computer control](architecture/computer-control.md) — V2 cross-platform MIT native driver, 3-path media streaming, mobile gesture cursor, and Agent closed-loop control
 - [Browser architecture](architecture/browser.md) — Host-managed Browser coordinator, Desktop bridge and headless CDP backends, `@eN` snapshots, batching, telemetry, and live human handoff
 - [Spec architecture](architecture/spec.md) — lightweight generic + enhanced Spec workflow, Planning Boundary inline review, and global + project dual-mode storage
@@ -47,6 +48,7 @@
 - [Internationalization](engineering/i18n.md) — `@ramulus/i18n` runtime, `"system"` locale negotiation, ICU plurals, UI switchers, cross-surface boundaries, and static gates
 - [Verification](engineering/verification.md) — tests and UI verification
 - [Releases and app updates](engineering/releases.md) — preview builds, tags, update reminders and recovery
+- [Plugin distribution and review](engineering/plugin-distribution.md) — proposed channel support, community publishing and release tests
 - [Nightly builds and updates](engineering/nightly-builds.md) — regression checks, side-by-side installation and update isolation
 - [Nightly recovery and evidence](engineering/nightly-recovery.md) — delivery checks, bounded retries and withdrawal
 - [Publication review](engineering/publication.md)

@@ -23,6 +23,21 @@ describe("readSse", () => {
     ]);
   });
 
+  it("bounds unterminated messages and rejects truncated UTF-8 when requested", async () => {
+    const bytes = new TextEncoder().encode("data: 你好");
+    const drain = async (limit: number) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          for (const byte of bytes.subarray(0, -1)) c.enqueue(Uint8Array.of(byte));
+          c.close();
+        },
+      });
+      for await (const _ of readSse(stream, undefined, { maxBytes: limit, fatalUtf8: true })) throw Error();
+    };
+    await expect(drain(8)).rejects.toThrow("byte limit");
+    await expect(drain(bytes.length)).rejects.toThrow(/utf-?8|encoded data/i);
+  });
+
   it("cancels a stream when the consumer exits early", async () => {
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({

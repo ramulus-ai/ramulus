@@ -48,6 +48,7 @@ import { Agent, ExecutorId, Host, Id, Project, TurnUsage, Workspace } from "./mo
 import { NotificationRecord, NotificationRoutes } from "./notifications.ts";
 import { AgentReport, Assignment, CrossAgentQuestion } from "./orchestration.ts";
 import { HostPermissionSettings } from "./permission-settings.ts";
+import { restrictedPluginBuild } from "./plugins/channel.ts";
 import { Schedule, WorkRun } from "./scheduling.ts";
 import { Spec, SpecRoutes } from "./spec.ts";
 import { boundedTrimmedNullableString } from "./text-bounds.ts";
@@ -788,14 +789,45 @@ export const Routes = {
   libraryProjectApply: (workspaceId: string) => `/api/library/projects/${encodeURIComponent(workspaceId)}/apply`,
   libraryProjectImportOwn: (workspaceId: string) =>
     `/api/library/projects/${encodeURIComponent(workspaceId)}/import-own`,
+  pluginCapabilities: "/api/plugins/capabilities",
+  pluginTools: "/api/plugins/tools",
+  pluginActivity: restrictedPluginBuild ? "" : "/api/plugins/activity",
+  pluginTextTrial: restrictedPluginBuild ? "" : "/api/plugins/text-trial",
+  pluginModelReview: restrictedPluginBuild ? "" : "/api/plugins/model-review",
+  pluginPullTarget: restrictedPluginBuild ? "" : "/api/plugins/pull-target",
+  pluginPullReview: restrictedPluginBuild ? "" : "/api/plugins/pull-review",
+  pluginAutomationReview: restrictedPluginBuild ? "" : "/api/plugins/automations/review",
+  pluginAutomations: restrictedPluginBuild ? "" : "/api/plugins/automations",
+  pluginTurnHookReview: restrictedPluginBuild ? "" : "/api/plugins/turn-hooks/review",
+  pluginTurnHooks: restrictedPluginBuild ? "" : "/api/plugins/turn-hooks",
+  pluginTaskReview: restrictedPluginBuild ? "" : "/api/plugins/task-review",
+  pluginSelectionReview: restrictedPluginBuild ? "" : "/api/plugins/selection-review",
+  pluginInstallations: "/api/plugins/installations",
+  pluginDetails: (id: string) => `/api/plugins/installations/${encodeURIComponent(id)}/details`,
+  pluginAction: (id: string, action: string) =>
+    `/api/plugins/installations/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}`,
+  pluginRun: (id: string) => `/api/plugins/runs/${encodeURIComponent(id)}`,
+  pluginSync: restrictedPluginBuild ? "" : "/api/plugins/sources/sync",
+  pluginDirectory: restrictedPluginBuild ? "" : "/api/plugins/sources/directory",
+  pluginRegistry: restrictedPluginBuild ? "" : "/api/plugins/sources/registry",
+  pluginGithubSource: restrictedPluginBuild ? "" : "/api/plugins/sources/github",
+  pluginSourceImport: restrictedPluginBuild ? "" : "/api/plugins/drafts/import",
+  pluginDrafts: restrictedPluginBuild ? "" : "/api/plugins/drafts",
+  pluginDraft: (id: string) => (restrictedPluginBuild ? "" : `/api/plugins/drafts/${encodeURIComponent(id)}`),
+  pluginBlob: (id: string) => (restrictedPluginBuild ? "" : `/api/plugins/drafts/${encodeURIComponent(id)}/blobs`),
+  pluginProposal: (id: string) => (restrictedPluginBuild ? "" : `/api/plugins/proposals/${encodeURIComponent(id)}`),
+  pluginChanges: "/api/plugins/changes",
   libraryPlugins: "/api/library/plugins",
-  libraryPluginChange: "/api/library/plugins/change",
-  libraryPluginsMarket: "/api/library/plugins/market",
-  libraryPluginsProbe: "/api/library/plugins/probe",
-  libraryPluginsInstall: "/api/library/plugins/install",
-  libraryPluginUpdate: (name: string) => `/api/library/plugins/${encodeURIComponent(name)}/update`,
-  libraryPluginToggle: (name: string) => `/api/library/plugins/${encodeURIComponent(name)}/toggle`,
-  libraryPluginRemove: (name: string) => `/api/library/plugins/${encodeURIComponent(name)}`,
+  libraryPluginChange: restrictedPluginBuild ? "" : "/api/library/plugins/change",
+  libraryPluginsMarket: restrictedPluginBuild ? "" : "/api/library/plugins/market",
+  libraryPluginsProbe: restrictedPluginBuild ? "" : "/api/library/plugins/probe",
+  libraryPluginsInstall: restrictedPluginBuild ? "" : "/api/library/plugins/install",
+  libraryPluginUpdate: (name: string) =>
+    restrictedPluginBuild ? "" : `/api/library/plugins/${encodeURIComponent(name)}/update`,
+  libraryPluginToggle: (name: string) =>
+    restrictedPluginBuild ? "" : `/api/library/plugins/${encodeURIComponent(name)}/toggle`,
+  libraryPluginRemove: (name: string) =>
+    restrictedPluginBuild ? "" : `/api/library/plugins/${encodeURIComponent(name)}`,
   libraryPackageExport: (entryId: string) => `/api/library/packages/${encodeURIComponent(entryId)}/export`,
   libraryPackageExportCatalog: "/api/library/packages/export",
   libraryPackageImport: "/api/library/packages/import",

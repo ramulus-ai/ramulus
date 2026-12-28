@@ -991,6 +991,8 @@ export interface UiState {
   open: Record<string, boolean>;
   filter: Record<string, string>;
   changeTab: Record<string, "changes" | "commits">;
+  /** Local presentation only. One opaque panel identity per authorized workspace. */
+  changePlugin: Record<string, string>;
   wbStatus: StatusFilter;
   wbSort: AgentSort;
   threadSort: Exclude<AgentSort, "manual">;
@@ -1898,6 +1900,7 @@ const PERSISTED_KEY_MAP: Record<PersistedKey, true> = {
   open: true,
   filter: true,
   changeTab: true,
+  changePlugin: true,
   wbStatus: true,
   wbSort: true,
   threadSort: true,
@@ -2110,6 +2113,17 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     closed,
     comp,
     open: boundOpenMap(cleanedOpen),
+    changePlugin:
+      p.changePlugin && typeof p.changePlugin === "object" && !Array.isArray(p.changePlugin)
+        ? Object.fromEntries(
+            Object.entries(p.changePlugin)
+              .filter(
+                ([k, v]) =>
+                  k.startsWith("plugin-panel/") && k.length <= 1024 && typeof v === "string" && v.length <= 256,
+              )
+              .slice(-64),
+          )
+        : current.changePlugin,
     changeTab:
       p.changeTab && typeof p.changeTab === "object" && !Array.isArray(p.changeTab)
         ? Object.fromEntries(Object.entries(p.changeTab).filter(([, v]) => v === "changes" || v === "commits"))
@@ -2249,6 +2263,7 @@ export function createUiStore(
     open: {},
     filter: {},
     changeTab: {},
+    changePlugin: {},
     wbStatus: "all",
     wbSort: DEFAULT_AGENT_SORT,
     threadSort: "recent",

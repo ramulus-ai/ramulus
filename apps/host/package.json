@@ -7,6 +7,9 @@
   "scripts": {
     "dev": "node src/dev.ts",
     "start": "node src/main.ts",
+    "plugins:bun": "node src/install-plugin-bun.ts",
+    "plugins:doctor": "node src/private-plugins.ts doctor",
+    "start:private": "node src/private-plugins.ts start",
     "typecheck": "tsrs -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run --exclude 'src/{host,wave5-host,cli-e2e,worktree-orchestration,runtime-fork,runtime-recovery,server-weaknet}.test.ts' --exclude 'src/storage/migrations.test.ts' --exclude 'src/connections/connectivity.test.ts' --exclude 'src/computer/{computer,media-broker}.test.ts' --exclude 'src/browser/browser.test.ts' --exclude 'src/application/history/history.test.ts' --exclude 'src/application/library/native-sync/service.test.ts' --exclude 'src/application/companion/concurrency-recovery-regression.test.ts'",
@@ -15,6 +18,7 @@
   },
   "dependencies": {
     "@hono/node-server": "catalog:",
+    "@jitl/quickjs-wasmfile-release-sync": "catalog:",
     "@ramulus/agents": "workspace:*",
     "@ramulus/client": "workspace:*",
     "@ramulus/core": "workspace:*",
@@ -27,7 +31,9 @@
     "@ramulus/relay-transport": "workspace:*",
     "@ramulus/spec": "workspace:*",
     "@simplewebauthn/server": "catalog:",
+    "@types/node": "catalog:",
     "better-sqlite3": "catalog:",
+    "bun-types": "catalog:",
     "fflate": "catalog:",
     "hono": "catalog:",
     "mammoth": "catalog:",
@@ -35,8 +41,10 @@
     "node-pty": "catalog:",
     "papaparse": "catalog:",
     "pdfjs-dist": "catalog:",
+    "quickjs-emscripten-core": "catalog:",
     "read-excel-file": "catalog:",
     "tinyld": "catalog:",
+    "typescript": "catalog:",
     "werift": "catalog:",
     "ws": "catalog:",
     "zod": "catalog:"

@@ -702,6 +702,14 @@ describe("Host agent wiring parity regressions", () => {
     // Control check: executor with probed mcpCapabilities.http === true DOES receive the HTTP router!
     expect(withHttpServerNames).toContain("ramulus");
     expect(withHttpServerNames).not.toContain("ramulus-local-tools");
+    expect(withHttpServerNames).toContain("ramulus-plugins");
+    const pluginServer = withHttpSession.options.library?.servers.find((s) => s.name === "ramulus-plugins");
+    expect(pluginServer?.server.transport).toBe("http");
+    expect(pluginServer?.server.transport === "http" ? pluginServer.server.url : "").toContain("plugins=1");
+    expect(pluginServer?.server.transport === "http" ? pluginServer.server.url : "").toContain("agentId=");
+    expect(pluginServer?.server.transport === "http" ? pluginServer.server.bearerTokenEnv : undefined).toBe(
+      "RAMULUS_AGENT_TOKEN",
+    );
   });
 
   it("propagates remembered fast mode across executor switch in execution-defaults and derives instructionDelivery from skillInjectionMode", () => {

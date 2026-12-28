@@ -98,6 +98,7 @@ import type {
   WorkspaceDetails,
 } from "../application/ports.ts";
 import type { Db } from "./db.ts";
+import { SqlitePluginStore } from "./plugins.ts";
 import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeParseStoredRows } from "./safe-json.ts";
 
 const HOST_AUTO_RESUME_KV_KEY = "host.auto_resume";
@@ -292,6 +293,7 @@ function agentSeqOwner(event: NewEvent): string | null {
 
 export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore {
   readonly db: Db;
+  readonly plugins: SqlitePluginStore;
   private readonly readWorkspaceDetails: WorkspaceDetails;
   private readonly invalidateWorkspaceDetails: ((path?: string) => void) | null;
   private readonly listeners = new Set<Listener>();
@@ -315,6 +317,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     invalidateWorkspaceDetails?: (path?: string) => void,
   ) {
     this.db = db;
+    this.plugins = new SqlitePluginStore(db);
     this.readWorkspaceDetails = readWorkspaceDetails;
     this.corruptRowReporter = corruptRowReporter ?? null;
     this.invalidateWorkspaceDetails = invalidateWorkspaceDetails ?? null;
@@ -393,6 +396,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         return r;
       })();
     } catch (error) {
+      this.plugins.finishTransaction(false);
       // Clear memoized read caches on transaction rollback so uncommitted state can never linger.
       this.cachedLibrary = null;
       this.cachedLibraryById = null;
@@ -401,6 +405,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     } finally {
       this.pending = null;
     }
+    this.plugins.finishTransaction(true);
     // Enqueue committed events before running afterCommit hooks so nested Repo.write() calls
     // (e.g. notifications.record inside onTurnFinished/onAgentStateChanged) or subscriber writes
     // always queue behind these lower-seq events and can never publish out of seq order.
@@ -1236,6 +1241,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const deletedScheduleIds = scheduleRows.map((r) => r.id);
     const specRows = this.db.stmt<[string], { id: string }>("SELECT id FROM specs WHERE workspace_id = ?").all(id);
     const deletedSpecIds = specRows.map((r) => r.id);
+
+    this.plugins.deleteInputSources(id);
 
     // 1. Delete work_runs before schedules, turns, agents, and workspace (FK order).
     this.db.stmt<[string]>("DELETE FROM work_runs WHERE workspace_id = ?").run(id);

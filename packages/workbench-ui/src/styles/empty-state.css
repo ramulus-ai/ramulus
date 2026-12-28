@@ -869,6 +869,30 @@
   }
 }
 
+/* Landscape tablets often expose only 600–680 CSS pixels after browser
+   chrome. Keep document empty states fully actionable in that band. */
+@media (max-height: 680px) and (min-width: 720px) {
+  :root[data-vh-band="tight"] .es-doc {
+    margin-top: 14px;
+    min-height: 236px;
+    padding: 22px 24px 24px;
+  }
+
+  :root[data-vh-band="tight"] .es-doc .es-art {
+    width: 124px;
+    height: 93px;
+    margin-bottom: 6px;
+  }
+
+  :root[data-vh-band="tight"] .es-doc .es-body {
+    line-height: 1.45;
+  }
+
+  :root[data-vh-band="tight"] .es-doc .es-acts {
+    margin-top: 12px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .es,
   .es-art .es-art-float,

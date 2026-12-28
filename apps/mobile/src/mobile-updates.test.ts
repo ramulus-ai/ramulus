@@ -4,6 +4,8 @@ import { RAMULUS_URLS } from "@ramulus/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AndroidApkUpdate, createMobileUpdates } from "./mobile-updates.ts";
 
+import { createStoreUpdates } from "./store-updates.ts";
+
 vi.mock("@capacitor/app", () => ({ App: { getInfo: vi.fn() } }));
 vi.mock("@capacitor/browser", () => ({ Browser: { open: vi.fn() } }));
 
@@ -486,3 +488,59 @@ it.each(["auto", "manual", "skip", "withdraw", "notify", "cancel"] as const)(
     }
   },
 );
+
+describe("store distribution ceilings", () => {
+  it("rejects missing and forged Play links including retries and never calls injected native bridges", async () => {
+    const start = vi.fn(),
+      status = vi.fn();
+    const checkRollout = vi.fn().mockResolvedValue("prefetch");
+    const updates = createStoreUpdates({
+      ...options,
+      checkRollout,
+      apk: { start, status, cancel: vi.fn(), showDownloads: vi.fn() },
+    });
+    for (const link of [undefined, `${playStoreUrl}&redirect=1`, "https://example.invalid"]) {
+      stable({ ...android, playStoreUrl: link });
+      expect((await updates.check()).state).toBe("error");
+      await updates.openUpdate();
+      updates.openWebsite();
+    }
+    expect(checkRollout).not.toHaveBeenCalled();
+    expect(Browser.open).not.toHaveBeenCalled();
+    expect(openExternal).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(status).not.toHaveBeenCalled();
+    updates.dispose();
+  });
+  it("revalidates Play on handoff, drops the stale link and never hands off to a download", async () => {
+    stable({ ...android, playStoreUrl });
+    const updates = createStoreUpdates({ ...options, checkRollout: async () => "prefetch" });
+    expect(await updates.check()).toMatchObject({ state: "available", source: "store" });
+    vi.mocked(Browser.open).mockRejectedValue(Error("no app"));
+    await updates.openUpdate();
+    expect(Browser.open).toHaveBeenCalledTimes(1);
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(playStoreUrl);
+    stable(android);
+    await updates.openUpdate();
+    expect(updates.getState().state).toBe("error");
+    expect(Browser.open).toHaveBeenCalledTimes(1);
+    expect(openExternal).toHaveBeenCalledTimes(1);
+    expect("autoDownload" in updates).toBe(false);
+    updates.dispose();
+  });
+  it("accepts only the approved iOS and TestFlight listing forms", async () => {
+    const version = "1.2.4-beta.5";
+    const testflightUrl = "https://testflight.apple.com/join/test123";
+    reply({
+      schema: 1,
+      channels: {
+        beta: { version, tag: `v${version}`, mobile: { ios: { version, testflightUrl, appStoreUrl: apk.url } } },
+      },
+    });
+    const updates = createStoreUpdates({ ...options, platform: "ios", buildVersion: "1.2.3-beta.2" });
+    expect(await updates.check()).toMatchObject({ state: "available", source: "store", channel: "beta" });
+    await updates.openUpdate();
+    expect(Browser.open).toHaveBeenCalledExactlyOnceWith({ url: testflightUrl });
+    updates.dispose();
+  });
+});

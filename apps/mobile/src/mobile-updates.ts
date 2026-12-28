@@ -3,6 +3,8 @@ import { Browser } from "@capacitor/browser";
 import { type CheckRollout, RAMULUS_URLS, ramulusSiteUrl, type UpdateCandidate } from "@ramulus/core";
 import type { MobileUpdateChannel, MobileUpdateStatus, MobileUpdates } from "@ramulus/workbench-ui";
 
+import { installedVersion, type Manifest, type ReleaseAsset, releaseVersion, storeInfo } from "./update-version.ts";
+
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const RESUME_COOLDOWN_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -41,7 +43,7 @@ async function bounded<T>(work: Promise<T>) {
   }
 }
 
-interface MobileUpdateOptions {
+export interface MobileUpdateOptions {
   checkRollout?: CheckRollout | undefined;
   apk?: AndroidApkUpdate | null;
   platform: "android" | "ios";
@@ -49,49 +51,6 @@ interface MobileUpdateOptions {
   nightly: boolean;
   locale(): string;
   openExternal(url: string): void;
-}
-
-interface ReleaseAsset {
-  name?: unknown;
-  url?: unknown;
-  fallbackUrl?: unknown;
-  sha256?: unknown;
-  size?: unknown;
-  kind?: unknown;
-  target?: unknown;
-  signing?: unknown;
-}
-
-interface ChannelEntry {
-  version?: unknown;
-  tag?: unknown;
-  summary?: unknown;
-  mobile?: {
-    android?: { version?: unknown; tag?: unknown; playStoreUrl?: unknown; apk?: ReleaseAsset };
-    ios?: { version?: unknown; appStoreUrl?: unknown; testflightUrl?: unknown };
-  };
-}
-
-interface Manifest {
-  schema?: unknown;
-  channels?: { stable?: ChannelEntry; beta?: ChannelEntry };
-  channel?: unknown;
-  version?: unknown;
-  summary?: unknown;
-  android?: unknown;
-  signing?: { android?: unknown };
-  assets?: ReleaseAsset[];
-}
-
-function releaseVersion(value: unknown) {
-  if (typeof value !== "string" || value.length > 64) return null;
-  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(beta|nightly)\.(0|[1-9]\d*))?$/.exec(value);
-  if (!match) return null;
-  const channel: MobileUpdateChannel = match[4] === "nightly" ? "nightly" : match[4] === "beta" ? "beta" : "stable";
-  if (channel === "nightly" && match[5] === "0") return null;
-  // Android uses the global Nightly sequence as versionCode across base version changes.
-  const parts = channel === "nightly" ? [match[5]] : [match[1], match[2], match[3], match[5] ?? "0"];
-  return { version: value, channel, parts: parts.map((part) => BigInt(part ?? "0")) };
 }
 
 function validApk(
@@ -140,32 +99,13 @@ function selectRelease(manifest: Manifest, platform: MobileUpdateOptions["platfo
     targets.push({ source: "download", url, apk: { version, size: apk.size, sha256: apk.sha256, github: false } });
     summary = manifest.summary;
   } else {
-    const entry = manifest.channels?.[channel];
-    if (!entry || releaseVersion(entry.version)?.channel !== channel || entry.tag !== `v${entry.version}`) return null;
-    // Host-only releases carry forward the previous mobile component and its own version.
-    const mobile = entry.mobile;
-    version = mobile?.[platform]?.version;
-    if (typeof version !== "string" || releaseVersion(version)?.channel !== channel) return null;
-    if (version === entry.version) summary = entry.summary;
-    if (platform === "ios") {
-      const { appStoreUrl, testflightUrl } = mobile?.ios ?? {};
-      const store =
-        typeof appStoreUrl === "string" &&
-        /^https:\/\/apps\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[\w%-]+\/)?id\d+\/?$/.test(appStoreUrl)
-          ? appStoreUrl
-          : null;
-      const beta =
-        typeof testflightUrl === "string" &&
-        /^https:\/\/testflight\.apple\.com\/join\/[A-Za-z0-9]+$/.test(testflightUrl)
-          ? testflightUrl
-          : null;
-      for (const url of channel === "beta" ? [beta, store] : [store, beta]) {
-        if (url) targets.push({ source: "store", url });
-      }
-    } else {
-      const android = mobile?.android;
-      const play = "https://play.google.com/store/apps/details?id=dev.ramulus.mobile";
-      if (android?.playStoreUrl === play) targets.push({ source: "store", url: play });
+    const store = storeInfo(manifest, platform, channel);
+    if (!store) return null;
+    version = store.version;
+    summary = store.summary;
+    targets.push(...store.targets);
+    if (platform === "android") {
+      const android = store.android;
       const apk = android?.apk;
       const name = `Ramulus-${version}-android.apk`;
       if (android?.tag === `v${version}` && apk && validApk(apk, name)) {
@@ -176,7 +116,7 @@ function selectRelease(manifest: Manifest, platform: MobileUpdateOptions["platfo
             targets.push({
               source: "download",
               url,
-              apk: { version, size: apk.size, sha256: apk.sha256, github: url === github },
+              apk: { version: store.version, size: apk.size, sha256: apk.sha256, github: url === github },
             });
           }
         }
@@ -192,16 +132,6 @@ function selectRelease(manifest: Manifest, platform: MobileUpdateOptions["platfo
     source: first.source,
     summary: typeof summary === "string" ? summary.trim().slice(0, 160) : null,
   };
-}
-
-function installedVersion(options: MobileUpdateOptions, nativeVersion?: string) {
-  const build = releaseVersion(options.buildVersion);
-  const native = releaseVersion(nativeVersion?.replace(/-debug$/, ""));
-  // MARKETING_VERSION only contains the numeric prefix on TestFlight.
-  if (options.platform === "ios" && build?.channel === "beta" && native?.version === build.version.split("-")[0]) {
-    return build;
-  }
-  return native ?? build;
 }
 
 export function createMobileUpdates(options: MobileUpdateOptions) {

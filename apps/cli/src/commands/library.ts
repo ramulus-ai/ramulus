@@ -1871,9 +1871,24 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
           data: plugins,
           renderText: () =>
             plugins
-              .map(
-                (p) =>
+              .map((p) =>
+                [
                   `${p.name.padEnd(24)} [${p.format}]  ${p.disabled ? "OFF" : "ON "}  skills=${p.counts.skills} mcp=${p.counts.mcp} hooks=${p.counts.hooks}`,
+                  p.recovery === "restored" &&
+                    cliText("Restored a verified earlier version.", "已恢复到可用的旧版本。", env),
+                  p.recovery === "needsRepair" &&
+                    cliText(
+                      "Paused for repair. Update from the original source.",
+                      "文件损坏，已暂停。请更新插件后重新启用。",
+                      env,
+                    ),
+                  p.delivery === "pending" && cliText("Sync pending.", "等待同步。", env),
+                  p.delivery === "needsAttention" &&
+                    p.recovery !== "needsRepair" &&
+                    cliText("Check local edits before syncing.", "请先检查本地修改再同步。", env),
+                ]
+                  .filter(Boolean)
+                  .join("  "),
               )
               .join("\n") || "No plugin bundles installed.",
         };

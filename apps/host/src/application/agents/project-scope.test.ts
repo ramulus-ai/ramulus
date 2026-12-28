@@ -139,6 +139,60 @@ async function boot() {
 }
 
 describe("Agent & Companion project scope convergence (Option B)", () => {
+  it("rechecks plugin visibility and draft creation across project changes, Personal, Companion and Spec", async () => {
+    const { host, req, agentId, agentHeaders, opSend, ws1Id, ws2Dir, project1Id, personalWs, setScope } = await boot();
+    const second = await opSend({
+      type: "workspace.add",
+      commandId: "ps-plugin-second",
+      projectId: null,
+      path: ws2Dir,
+      name: "second",
+    });
+    const ws2Id = second.result!.workspaceId!;
+    const catalog = (workspaceId: string, headers = agentHeaders) =>
+      req(`${Routes.pluginInstallations}?workspaceId=${workspaceId}`, { headers });
+    const create = (workspaceId: string, commandId: string, headers = agentHeaders) =>
+      req(Routes.commands, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ type: "plugin.draft.create", workspaceId, commandId, title: "Scope sample" }),
+      });
+    const denied = async (workspaceId: string, commandId: string, headers = agentHeaders) => {
+      const result = await catalog(workspaceId, headers);
+      expect([403, 404], commandId).toContain(result.status);
+      expect(await result.text()).not.toContain("builtin-changes-ranking");
+      expect((await create(workspaceId, commandId, headers)).status, commandId).toBe(403);
+      expect(host.repo.receiptBinding(commandId)).toBeFalsy();
+    };
+
+    expect((await catalog(ws1Id)).status).toBe(200);
+    expect(await (await create(ws1Id, "ps-plugin-own")).json()).toMatchObject({ status: "accepted" });
+    expect((await catalog(ws2Id)).status).toBe(200);
+    await denied(personalWs.id, "ps-plugin-personal");
+    await setScope("current_project");
+    await denied(ws2Id, "ps-plugin-narrowed");
+    expect((await catalog(ws1Id)).status).toBe(200);
+
+    for (const role of ["main", "delegate"] as const) {
+      const { token } = host.agentAccess.issueCompanionToken({
+        companionId: "comp-1",
+        turnId: `turn-${role}`,
+        role,
+        ...(role === "delegate" ? { delegationId: "del-1" } : {}),
+        workspaceGrants: [{ scopeKind: "project", scopeId: project1Id, access: "workspace" }],
+      });
+      await denied(ws1Id, `ps-plugin-${role}`, { ...agentHeaders, authorization: `Ramulus-Agent ${token}` });
+    }
+    const agent = host.repo.agent(agentId)!;
+    host.repo.write(() =>
+      host.repo.saveAgent({
+        ...agent,
+        scopeFence: { kind: "spec", specId: "sp-test", allowCodeWrite: false },
+      }),
+    );
+    await denied(ws1Id, "ps-plugin-spec");
+  });
+
   it("allows non-destructive project management, empty project visibility, and cross-project spawning under all_projects while keeping project.delete and Personal protected", async () => {
     const {
       host,

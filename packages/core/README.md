@@ -2,11 +2,58 @@
 
 [简体中文](README.zh-CN.md)
 
+[Source bundles](src/plugins/source-bundle.ts) contain one named TS or TSX file or a directory rooted at `plugin.ts` or `plugin.tsx`. The digest covers normalized relative paths and exact UTF-8 bytes. The [file limits](src/plugins/source-files.ts) apply to the complete revision including locks and vendored sources.
+
 The native contracts distinguish connected Android transports, saved AVDs and iOS simulators. The optional `androidApi` field carries the API level of a matched emulator when known. Install plans enumerate supported packages. An in-progress receipt can identify the current component. Device actions and installer requests are strict unions with a Host instance and command ID. The optional `simulatorInput` field distinguishes available AXe, setup and incompatible installations. Missing capability means view only. Simulator taps and swipes carry `frame` dimensions in screenshot pixels. Android keeps its existing payload.
 
 `NativeCliId` lists the tool IDs supported in Skill frontmatter. `NativeCliReport` contains discovery results and declaring Skill names. Commands, arguments, paths and URLs cannot be registered by a Skill.
 
 [Trusted device management](../../docs/en/architecture/remote-device-access.md) — The optional `DeviceGrant.management` contract keeps trusted domains separate from pairing capabilities and maintenance. `ManagementRequest` and `ManagementReview` distinguish device tasks from owner decisions.
+
+[Registry](src/plugins/registry.ts), [private directory](src/plugins/directory.ts) and [personal sync](src/plugins/sync.ts) share a complete, verified source revision. The Host checks the caller, access policy and version before changing a draft.
+The [turn-end contract](src/plugins/automation.ts) separates `PluginTurnHookRequest` from a schedule. The Host supplies the Agent executor, trigger and approved version. An optional Library hook ID requires both the entry and effective hook revisions in the review. A hook cannot accept a command or free-form text. Store builds exclude the review routes and approval commands.
+
+With `schedule-success-v1`, the local operator can [review a subscription](src/plugins/automation.ts) to successful automatic runs. The decision binds one schedule revision, installation generation, entry, action, change metadata scope, bounded inputs, deadline and run count. `plugin.automation.approve` accepts the returned handle and request digest. `plugin.automation.revoke` targets the resulting authorization ID. Neither command changes a `ScheduleTarget` or an installed action’s permissions.
+
+On a Host with `tsx-children`, the virtual author SDK accepts `Child` in `Panel`, `Stack` and `List`. A child may be a component, an array, `false`, `null` or `undefined`. The renderer receives the existing v1 tree after grouping and validation.
+
+`Meta.viewUses` optionally declares the permissions of the default `open` view on a Host with `view-uses`. The list must be a subset of `Meta.uses`. An empty list is valid. The `ViewCapability` type excludes the four follow-up steps reserved for named actions. Omitting the field preserves the original default view contract.
+
+The [draft contract](src/plugins/protocol.ts) binds a build to a revision and digest. A full replacement also requires the expected draft, Host identity and data epoch. A replacement cannot grant execution rights.
+
+In the [author SDK](src/plugins/author-sdk.ts), `optionalUses` can name one separately approved step after a local result. Its permission also belongs in `meta.uses`. Required input reads remain in `uses`. Optional steps never grant data access to a guest. The authenticated action description can report `availableOptional`, a subset of the declared steps. An unavailable `PluginTask` can carry a closed `issue` category for compilation, dependencies, isolation or timeout. Only an executed test can report exit code 1.
+
+The [v1 contract](src/plugins/manifest.ts) binds one entry to each action. Core owns the [built-in change ranking](src/plugins/ranking.ts). Third-party manifests cannot register that entry. The [author SDK](src/plugins/author-sdk.ts) describes ordinary actions, TSX views and explicitly trusted tools. Each Host tool declares `host.full` and a sample. A text or item stream must match the final output schema.
+
+The optional `PluginInstallation.restoredGeneration` identifies the content source after automatic recovery. The current `generation` still fences calls. A history row with `rollbackUnavailable` cannot be restored directly under the current contract. `PluginDetails.authoring` identifies the accessible private draft and, for a conversation, its Agent. These display fields are opt-in. Each read and command still requires authorization.
+
+The optional `conversationDraftCount` on `PluginActivity` indicates support for operator review of earlier Agent drafts. `plugin.draft.delete` accepts an explicit `agentId` for those drafts. Omitting it still targets the operator’s own drafts. Both paths require the exact revision.
+
+`pluginRuntimePolicy` lists the distribution, policy revision, shipped features and effects for a launch context. It restricts the features considered during execution. A manifest may describe future entries that remain unavailable. `storePluginRequest` checks the complete decoded request for the shipped ranking. `storePluginSupport` and `storePluginChanges` keep negotiation and incremental reads within the same limits.
+
+`LibraryPluginEntry.recovery` is optional. `restored` reports a new generation based on a verified prior text Skill bundle. `needsRepair` signals a paused, unverifiable package. `delivery` continues to describe projection status. Older consumers can ignore the additional field. An applied `PluginImpact` can include `delivery` for outstanding Skill file changes. The Host can report `pending` or `needsAttention` even for a removed bundle. Older Hosts may omit this field.
+
+A native Skill write can report `appliedItems[].revision`. Compare it with the assigned revision or its pin. Older Hosts may omit it. A `NativeSyncProblem` tagged `pluginSkill` belongs to an installed bundle. The client can retry a normal sync and can detach a direct global target. A receipt confirms a file projection only. It cannot confirm that an active agent turn has reloaded its tools.
+
+With `appliedItems[].waitingForTurn` set, `revision` still identifies the native file in use. A later sync resolves the current assignment, including pins, before replacing it. Absence of the flag gives no reason for a revision mismatch.
+
+A shared workspace Skill with incompatible pins reports `skillIssue: shared_revision` and the affected executors. If `sharedRevision` is present, the operator can resolve that exact assignment conflict with `pin_shared_revision`. A stale decision cannot change unrelated targets.
+
+`PluginDraftIndex` contains only the current author's drafts. `PluginRevision` optionally includes one requested file. `plugin.draft.delete` checks the current revision, including zero for an empty draft. It leaves installed generations intact. Store builds omit the authoring commands.
+
+The optional `draft-watch` feature exposes `PluginEditingBase` to an authorized author. Its file map contains package paths and blob digests. A revision of zero represents a new draft. A client can stage multiple files with existing upload and checkpoint commands. Filesystem paths and watcher handles stay local.
+
+`pi-review` adds an explicit `delegate: "pi"` choice to the three model review requests in SDK 1.2. Only an `agent.delegate` action accepts this choice. Its preview includes the runtime version, content digest and exact system role. A `model.request` action preserves its original payload and requires a separate approval.
+
+The [v1 protocol](src/plugins/protocol.ts) adds optional change slots and an installation lifetime, rollback field changes bound to a review digest, and up to ten recent outcomes. A run can succeed with an unknown external outcome. Only a receipt carrying `viewLease` supports `plugin.view.release`. Treat the lease as session data.
+
+The [author SDK](src/plugins/author-sdk.ts) provides isolated actions, TSX panels and static descriptions of trusted system tools. A `host.full` tool requires an explicit version-specific trust decision. Its preview uses the declared output sample.
+
+With `draft-watch`, an optional `editingBase` on a checkpoint binds the Host, data epoch and digest of the previous file set. With `staged-modules`, [test targets](src/plugins/staged-tests.ts) pair JS or TS subjects with `.test` or `.spec` files and up to four same-directory helpers. The operator chooses the paths in the private selection request.
+
+An optional `PluginRunTrace` links an invocation to its source revision and recorded steps through workspace-scoped digests. Built-ins can omit build and approval. `firstResultMs` measures elapsed Host time to the first recorded result. Older summaries remain valid without the trace.
+
+A renderer can declare a subset of v1 view nodes. [Frame presentation](src/plugins/views.ts) can turn a meter into labeled text. A missing required control invalidates the view. `unavailableActions` preserves the order and IDs of unaffected actions. A locked installation can include `dataLocked`. `PluginBuildHistory` carries up to five attempts, with at most six observed steps each.
 
 The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. An absent field preserves the previous behavior. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses and report IDs for batching.
 

@@ -404,7 +404,15 @@ export interface AgentRuntimeHooks {
   effectivePoolIdForAgent?: (agent: Agent) => string | null;
   prepareLibraryLaunch?: (agent: Agent, adoption: LibraryAdoption, profileId?: string) => LibraryAdoption;
   onAgentImported?: (agent: Agent, workspace: Workspace, now: number) => void;
+  /** Synchronous, in the item transaction. A failure must abort admission. */
+  onFollowUpAdmission?: (
+    agentId: string,
+    itemId: string,
+    mode: "start" | "merge" | "steer" | "remove",
+    command?: string,
+  ) => void;
   onTurnStarted?: (agentId: string) => void;
+  onTurnSuccess?: (agentId: string, turnId: string) => void;
   onTurnFinished?: (agentId: string, turn: Turn) => void;
   onTurnReconciled?: (agentId: string, turn: Turn) => void;
   onAgentStateChanged?: (agentId: string, agent: Agent) => void;
@@ -3520,6 +3528,13 @@ export class AgentRuntime {
 
   private saveFollowUp(item: ItemOf<"follow_up">, patch: Partial<ItemOf<"follow_up">>) {
     this.repo.saveItem({ ...item, ...patch, revision: item.revision + 1 });
+    if (patch.status === "withdrawn" || patch.status === "admitted") {
+      this.agentHooks?.onFollowUpAdmission?.(
+        item.agentId,
+        item.id,
+        patch.status === "admitted" && item.action === "compact" ? "merge" : "remove",
+      );
+    }
   }
 
   updateFollowUp(cmd: CommandOf<"agent.followUp.edit" | "agent.followUp.move" | "agent.followUp.withdraw">) {
@@ -3599,7 +3614,7 @@ export class AgentRuntime {
     agentId: string,
     itemId: string,
     revision: number,
-    options?: { interruptIfUnsupported?: boolean | undefined },
+    options?: { interruptIfUnsupported?: boolean | undefined; commandId?: string },
   ): Promise<{ turnId: string } | null> {
     const agent = this.agent(agentId);
     if (agent.archived) throw new RuntimeError("archived", "Agent is archived");
@@ -3656,7 +3671,7 @@ export class AgentRuntime {
           throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
         }
         const ordered = idx === 0 ? pending : [current, ...pending.slice(0, idx), ...pending.slice(idx + 1)];
-        const turn = this.repo.write(() => this.admitFollowUp(agentId, ordered));
+        const turn = this.repo.write(() => this.admitFollowUp(agentId, ordered, options.commandId));
         return { turnId: turn.id };
       } catch (err) {
         if (active && r.turn !== active) {
@@ -3685,6 +3700,13 @@ export class AgentRuntime {
     }
     this.steeringFollowUps.add(itemId);
     try {
+      // Attachment resolution can yield to an edit, withdrawal or queue advance.
+      this.repo.write(() => {
+        const pending = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
+        if (!pending || pending.revision !== revision)
+          throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
+        this.agentHooks?.onFollowUpAdmission?.(agentId, itemId, "steer", options?.commandId);
+      });
       await steerFn({
         text: item.delegationUpdates ? delegationPrompt(item.text) : item.text,
         mentions: item.mentions,
@@ -3756,7 +3778,7 @@ export class AgentRuntime {
     return this.admitFollowUp(agentId, ordered);
   }
 
-  private admitFollowUp(agentId: string, pending: ItemOf<"follow_up">[]) {
+  private admitFollowUp(agentId: string, pending: ItemOf<"follow_up">[], commandId?: string) {
     const first = pending[0];
     if (!first) throw new RuntimeError("follow_up_gone", "No pending queued follow-ups");
     try {
@@ -3773,6 +3795,7 @@ export class AgentRuntime {
       },
       first.delegationUpdates ? { origin: "orchestration" } : undefined,
     );
+    this.agentHooks?.onFollowUpAdmission?.(agentId, first.id, "start", commandId);
     this.saveFollowUp(first, { status: "admitted", afterTurnId: null, admittedTurnId: turn.id });
     for (const item of pending.slice(1)) this.saveFollowUp(item, { afterTurnId: turn.id });
     return turn;
@@ -7814,6 +7837,13 @@ export class AgentRuntime {
         ) {
           r.titleGenerateAttempted = true;
           void this.maybeGenerateNativeTitle(agentId, sessionForTitle);
+        }
+      }
+      if (status === "completed" && nativeDispatched && !t.stopTimer && !t.stopping && !shuttingDown) {
+        try {
+          this.agentHooks?.onTurnSuccess?.(agentId, finished.id);
+        } catch (err) {
+          console.error("[host] onTurnSuccess hook error:", err);
         }
       }
       try {

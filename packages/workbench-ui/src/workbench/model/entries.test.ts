@@ -491,6 +491,17 @@ describe("item → entry mapping", () => {
     expect(feet).toEqual([false, true]);
   });
 
+  it("agrees with staged changes and ranking for files written by an Agent", () => {
+    const files = ["one\ntwo\n", "one\ntwo\nthree\nfour\nfive\n"];
+    const counts = files.map((newText, i) => diffCounts({ path: `${i}.ts`, oldText: null, newText }).add);
+    expect(counts).toEqual([2, 5]);
+    expect(diffCounts({ path: "deleted.ts", oldText: "one\ntwo\n", newText: "" })).toEqual({ add: 0, del: 2 });
+    expect(diffCounts({ path: "known.ts", oldText: null, newText: "", addedLines: 5, removedLines: 2 })).toEqual({
+      add: 5,
+      del: 2,
+    });
+  });
+
   it("counts diff lines", () => {
     expect(diffCounts({ path: "a", oldText: "a\nb\nc", newText: "a\nB\nc\nd" })).toEqual({ add: 2, del: 1 });
     expect(diffCounts({ path: "a", oldText: null, newText: "x\ny" })).toEqual({ add: 2, del: 0 });

@@ -2431,6 +2431,81 @@ describe("SQLite automatic forward migrations", () => {
     }
   }, 30_000);
 
+  it("gives pre-audit plugin runs the full retention period without inventing provenance", () => {
+    const file = join(makeTempDir("ramulus-run-audit-"), "host.db");
+    const old = openDb(file, { targetVersion: 35 });
+    old.exec("DROP TABLE IF EXISTS plugin_run_audit");
+    const row = JSON.stringify({ status: "succeeded", installationId: "counter", runId: "run-one" });
+    old
+      .prepare("INSERT INTO plugin_records(workspace,kind,id,owner,data) VALUES('workspace','run','run-one','actor',?)")
+      .run(row);
+    old.close();
+    const before = Date.now();
+    const db = openDb(file);
+    try {
+      const audit = db.prepare("SELECT * FROM plugin_run_audit").get() as Record<string, unknown>;
+      expect(audit).toMatchObject({
+        workspace: "workspace",
+        run_id: "run-one",
+        actor_kind: null,
+        capabilities: null,
+        command_id: null,
+        started_at: null,
+      });
+      expect(audit.updated_at).toBeGreaterThanOrEqual(before);
+      expect(audit.inspect_after).toEqual(audit.updated_at);
+      const backup = listAppliedMigrations(db).find((step) => step.version === 36)?.backupPath;
+      expect(backup).toBeTruthy();
+      const saved = new Database(backup!, { readonly: true, fileMustExist: true });
+      try {
+        expect(saved.pragma("user_version", { simple: true })).toBe(35);
+        expect(saved.prepare("SELECT data FROM plugin_records WHERE id='run-one'").get()).toEqual({ data: row });
+        expect(saved.prepare("SELECT name FROM sqlite_master WHERE name='plugin_run_audit'").get()).toBeUndefined();
+      } finally {
+        saved.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+  it("upgrades v34 without changing Library entries and retains a readable pre-plugin backup", () => {
+    const file = join(makeTempDir("ramulus-plugin-generations-"), "host.db");
+    const old = openDb(file, { targetVersion: 34 });
+    old.exec(`
+      DROP TABLE plugin_state;
+      DROP TABLE plugin_records;
+      DROP TABLE plugin_events;
+      DROP TABLE plugin_deliveries;
+      DROP TABLE plugin_skill_revisions;
+      DROP TABLE plugin_installations;
+      DROP TABLE plugin_generations;
+      INSERT INTO library_entries VALUES ('plugin-skill', 7, '{"revision":3}');
+      INSERT INTO library_entry_revisions VALUES ('plugin-skill', 3, '{"kind":"skill"}');
+    `);
+    old.close();
+    const db = openDb(file);
+    try {
+      expect(db.prepare("SELECT count(*) AS n FROM plugin_installations").get()).toEqual({ n: 0 });
+      const backup = listAppliedMigrations(db).find((step) => step.version === 35)?.backupPath;
+      expect(backup).toBeTruthy();
+      const before = new Database(backup!, { readonly: true, fileMustExist: true });
+      try {
+        expect(before.pragma("user_version", { simple: true })).toBe(34);
+        for (const table of ["library_entries", "library_entry_revisions"]) {
+          const query = `SELECT * FROM ${table}`;
+          expect(db.prepare(query).all()).toEqual(before.prepare(query).all());
+        }
+        expect(
+          before.prepare("SELECT name FROM sqlite_master WHERE name = 'plugin_installations'").get(),
+        ).toBeUndefined();
+      } finally {
+        before.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
   it("upgrades v33 workspace creators without fabricating links", () => {
     const dbPath = join(makeTempDir("ramulus-links-"), "host.db");
     const old = openDb(dbPath, { targetVersion: 33 });
