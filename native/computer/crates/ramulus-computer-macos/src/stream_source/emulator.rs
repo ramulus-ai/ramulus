@@ -367,6 +367,8 @@ fn encode_frames(encoder: VtEncoder, mut pending: mpsc::Receiver<Submission>) ->
             // Heartbeats take the same route as frames. Neither a blocked
             // encoder nor a blocked writer should look like a healthy idle screen.
             Capture::Heartbeat(capture_ts_us) => {
+                // Complete the final delta before reporting an idle screen.
+                encoder.flush();
                 output.send(EncodedUnit {
                     codec: EncodedCodec::H264AnnexB,
                     data: Vec::new(),
@@ -400,7 +402,14 @@ fn encode_frames(encoder: VtEncoder, mut pending: mpsc::Receiver<Submission>) ->
                 submitted_at: Instant::now(),
             },
         )?;
+        // Some encoders buffer even a forced keyframe until the next input.
+        // The first picture or an idle refresh may be the only submission.
+        // Keep consecutive motion frames asynchronous.
+        if key {
+            encoder.flush();
+        }
     }
+    encoder.flush();
     Ok(())
 }
 
@@ -756,25 +765,31 @@ mod tests {
         assert!(frames.try_reserve()?.is_none());
         assert!(!queue_idle(&frames, &pipeline, 16_667, true));
         assert!(pipeline.force_idr.load(Ordering::Acquire));
-        let receive = |rx: &mut mpsc::Receiver<EncodedUnit>| -> Result<EncodedUnit> {
+        let receive = |rx: &mut mpsc::Receiver<EncodedUnit>, stage: &str| -> Result<EncodedUnit> {
             let start = Instant::now();
             loop {
                 if let Ok(unit) = rx.try_recv() {
                     return Ok(unit);
                 }
-                ensure!(start.elapsed() < Duration::from_secs(3), "missing encoded picture");
+                ensure!(start.elapsed() < Duration::from_secs(3), "missing {stage}");
                 thread::sleep(Duration::from_millis(1));
             }
         };
-        let first = receive(&mut rx)?;
+        let first = receive(&mut rx, "first keyframe")?;
         assert!(first.is_keyframe);
         assert_eq!(first.capture_ts_us, 16_667);
         picture(50_001, pipeline.force_idr.swap(false, Ordering::AcqRel))?;
-        let last = receive(&mut rx)?;
+        let last = receive(&mut rx, "keyframe after pressure")?;
         assert!(last.is_keyframe);
         assert_eq!(last.capture_ts_us, 50_001);
+        pipeline.force_idr.store(true, Ordering::Release);
+        assert!(queue_idle(&frames, &pipeline, 50_001, false));
+        let refresh = receive(&mut rx, "idle refresh")?;
+        assert!(refresh.is_keyframe);
+        assert_eq!(refresh.capture_ts_us, last.capture_ts_us);
+        assert!(!refresh.data.is_empty());
         assert!(queue_idle(&frames, &pipeline, 50_001, true));
-        assert!(receive(&mut rx)?.data.is_empty());
+        assert!(receive(&mut rx, "heartbeat")?.data.is_empty());
         drop(frames);
         worker.join().unwrap()?;
         Ok(())
