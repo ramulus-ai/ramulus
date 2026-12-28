@@ -1,5 +1,5 @@
 // Minimal HTTP REST routes for Specs on the Host (4 read endpoints; file I/O uses `/api/workspaces/:id/file`).
-import { type CompanionTokenPrincipal, type DeviceGrant, SpecRoutes, SpecScope } from "@ramulus/core";
+import { type CompanionTokenPrincipal, type DeviceGrant, type Spec, SpecRoutes, SpecScope } from "@ramulus/core";
 import type { Context, Hono } from "hono";
 import type { AgentPrincipal } from "./application/agents/access.ts";
 import { CommandError } from "./application/command-error.ts";
@@ -12,6 +12,8 @@ export interface SpecRouteHelpers {
   grantOf: (c: Context) => DeviceGrant | null | undefined;
   agentPrincipalOf: (c: Context) => AgentPrincipal | null;
   companionPrincipalOf?: (c: Context) => CompanionTokenPrincipal | null;
+  searchScope: (c: Context) => string;
+  refreshSearch: (c: Context) => Promise<void>;
   fail: (c: Context, status: SpecErrorStatus, code: string, message: string) => Response;
 }
 
@@ -31,8 +33,7 @@ export function registerSpecRoutes<E extends { Variables: Record<string, unknown
 ): void {
   const { grantOf, agentPrincipalOf, companionPrincipalOf, fail } = helpers;
 
-  const canReadSpec = (c: Context, specId: string): boolean => {
-    const spec = host.repo.spec(specId);
+  const canReadRecord = (c: Context, spec: Spec | null | undefined): boolean => {
     if (!spec) return false;
     const ap = agentPrincipalOf(c);
     if (ap) return host.specs.specVisibleToAgent(ap, spec);
@@ -45,6 +46,8 @@ export function registerSpecRoutes<E extends { Variables: Record<string, unknown
     const dg = grantOf(c);
     return !dg || visibleSpec(host, dg, spec);
   };
+
+  const canReadSpec = (c: Context, specId: string) => canReadRecord(c, host.repo.spec(specId));
 
   app.get(SpecRoutes.specs, (c) => {
     try {
@@ -60,7 +63,7 @@ export function registerSpecRoutes<E extends { Variables: Record<string, unknown
     }
   });
 
-  app.get(SpecRoutes.specSearch, (c) => {
+  app.get(SpecRoutes.specSearch, async (c) => {
     try {
       const q = (c.req.query("q") ?? "").trim();
       const scopeRaw = c.req.query("scope");
@@ -68,15 +71,23 @@ export function registerSpecRoutes<E extends { Variables: Record<string, unknown
       if (scope && !scope.success) return fail(c, 400, "invalid", "Invalid scope parameter");
       const limit = Number.parseInt(c.req.query("limit") ?? "30", 10) || 30;
       const ap = agentPrincipalOf(c);
-      const hits = host.specs.searchSpecs({
+      const key = helpers.searchScope(c);
+      const hits = await host.specs.searchSpecs({
         query: q,
         ...(scope?.success ? { scope: scope.data } : {}),
         limit,
         principal: ap,
+        signal: c.req.raw.signal,
+        access: {
+          key,
+          visible: (spec) => canReadRecord(c, spec),
+          refresh: async () => {
+            await helpers.refreshSearch(c);
+            if (helpers.searchScope(c) !== key) throw new CommandError("forbidden", "Spec access changed");
+          },
+        },
       });
-      const dg = grantOf(c);
-      const cp = companionPrincipalOf?.(c);
-      return c.json(dg || cp ? hits.filter((h) => canReadSpec(c, h.specId)) : hits);
+      return c.json(hits);
     } catch (err) {
       return handleSpecError(c, err, fail);
     }

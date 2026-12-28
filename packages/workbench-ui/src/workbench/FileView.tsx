@@ -52,7 +52,7 @@ import { findWorktreeFamily, hostFsDraftWorkspace, openWorkspaceFile } from "./m
 import {
   FILE_RESOURCE_STALE_MS,
   fileResourceBytes,
-  prefetchWorkspaceFile,
+  prefetchSiblingImage,
   preloadPreviewRendererForPath,
   takePrefetchedStreamTicket,
 } from "./model/file-preload.ts";
@@ -115,11 +115,11 @@ import type { SourceSelection } from "./preview/SourcePreview.tsx";
 import { useVideoTransfer } from "./preview/VideoDownload.tsx";
 import { FileActions, fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { type LightboxImageItem, useImageLightbox } from "./rich/ImageLightbox.tsx";
-import { warmPreviewImageBlob } from "./rich/image-decode-cache.ts";
 import { resolveLocalWorkspaceFilePath, saveMediaFile } from "./rich/media-actions.ts";
 import { mediaUrlPool } from "./rich/media-pool.ts";
 import { prepareSvgTextBlob } from "./rich/svg-utils.ts";
 import { splitColonLocation } from "./rich/workspace-href.ts";
+import { useStreamHidden } from "./use-now.ts";
 
 function formatSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -521,7 +521,7 @@ export function FileView({
     return dirResource.data
       .filter((entry) => entry.kind === "file" && binaryFilePreview(entry.path)?.kind === "image")
       .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }))
-      .map((entry) => ({ path: entry.path, name: entry.name }));
+      .map((entry) => ({ path: entry.path, name: entry.name, size: entry.size }));
   }, [dirResource.data, isImageFile]);
 
   const handleSelectSiblingImage = useCallback(
@@ -532,12 +532,16 @@ export function FileView({
     [api, path, ws],
   );
 
+  const siblingSignal = useRef<AbortSignal | null>(null);
+  const prefetchHidden = useStreamHidden(isImageFile);
   const handlePrefetchSiblingImage = useCallback(
     (targetPath: string) => {
-      if (!targetPath || targetPath === path) return;
-      prefetchWorkspaceFile(host, ws, targetPath, { priority: "hover" });
+      const signal = siblingSignal.current;
+      if (!signal || signal.aborted || !targetPath || targetPath === path) return;
+      const sibling = siblingImages.find((item) => item.path === targetPath);
+      if (sibling) void prefetchSiblingImage(host, ws, sibling, signal);
     },
-    [host, path, ws],
+    [host, path, siblingImages, ws],
   );
 
   // Speculatively warm & pre-decode ±1..±2 sibling images in ResourceCache + mediaUrlPool
@@ -545,7 +549,7 @@ export function FileView({
   useEffect(() => {
     if (
       !isImageFile ||
-      hidden ||
+      prefetchHidden ||
       disconnected ||
       unauthorized ||
       siblingImages.length <= 1 ||
@@ -556,26 +560,20 @@ export function FileView({
     const idx = siblingImages.findIndex((item) => item.path === path);
     if (idx < 0) return;
     const ac = new AbortController();
+    siblingSignal.current = ac.signal;
     const offsets = [1, -1, 2, -2];
     const seen = new Set<string>([path]);
     for (const delta of offsets) {
       const target = siblingImages[(idx + delta + siblingImages.length) % siblingImages.length];
       if (!target || seen.has(target.path)) continue;
       seen.add(target.path);
-      const targetSvg = binaryFilePreview(target.path)?.mime === "image/svg+xml";
-      const targetKey = targetSvg ? `file:${ws}:${target.path}` : `filePreview:${ws}:${target.path}`;
-      const cached = host.resources?.peek<FileResource>(targetKey);
-      if (cached && !cached.stale && cached.data instanceof Blob) {
-        void warmPreviewImageBlob("file-preview", `${ws}:${target.path}`, cached.data, ac.signal);
-      } else if (targetSvg && cached && !cached.stale && !(cached.data instanceof Blob) && cached.data.text !== null) {
-        const svgBlob = prepareSvgTextBlob(cached.data.text);
-        if (svgBlob) void warmPreviewImageBlob("file-preview", `${ws}:${target.path}`, svgBlob, ac.signal);
-      } else {
-        prefetchWorkspaceFile(host, ws, target.path, { priority: "hover" });
-      }
+      void prefetchSiblingImage(host, ws, target, ac.signal);
     }
-    return () => ac.abort();
-  }, [disconnected, hidden, host, isImageFile, path, siblingImages, unauthorized, ws]);
+    return () => {
+      siblingSignal.current = null;
+      ac.abort();
+    };
+  }, [disconnected, prefetchHidden, host, isImageFile, path, siblingImages, unauthorized, ws]);
 
   const svgLiveBlobRef = useRef<Blob | null>(null);
   const activeTextRef = useRef<string | null>(null);
@@ -583,11 +581,12 @@ export function FileView({
   const handleOpenImageLightbox = useCallback(() => {
     if (!lightbox || !isImageFile) return;
     const currentBlob = resource.data instanceof Blob ? resource.data : svg ? svgLiveBlobRef.current : null;
-    const list = siblingImages.length > 0 ? siblingImages : [{ path, name: path.split("/").at(-1) ?? path }];
+    const list: MediaSiblingImage[] =
+      siblingImages.length > 0 ? siblingImages : [{ path, name: path.split("/").at(-1) ?? path }];
     const isRelay = (host.routeKindForResource?.(ws) ?? host.client.getRouteKind?.()) === "relay";
-    const readSiblingBlob = (targetPath: string, signal: AbortSignal, allowLarge: boolean): Promise<Blob> => {
+    const readSiblingBlob = (targetPath: string, signal: AbortSignal, retry = false): Promise<Blob> => {
       const key = `filePreview:${ws}:${targetPath}`;
-      const previewOpts = allowLarge ? { allowLarge: true } : undefined;
+      const previewOpts = { allowLarge: true };
       if (host.resources) {
         return host.resources.read<Blob>(
           key,
@@ -601,7 +600,7 @@ export function FileView({
             staleTimeMs: FILE_RESOURCE_STALE_MS,
             sizeOf: fileResourceBytes,
             tags: resourceTags,
-            ...(allowLarge ? { force: true } : {}),
+            force: retry,
             signal,
           },
         );
@@ -610,19 +609,9 @@ export function FileView({
     };
     const items: LightboxImageItem[] = list.map((img) => {
       const isItemSvg = binaryFilePreview(img.path)?.mime === "image/svg+xml";
-      const cachedRes = host.resources?.peek<FileResource>(
-        isItemSvg ? `file:${ws}:${img.path}` : `filePreview:${ws}:${img.path}`,
-      );
-      let warmBlob: Blob | null = null;
-      if (img.path === path) {
-        warmBlob = currentBlob;
-      } else if (cachedRes && !cachedRes.stale) {
-        if (cachedRes.data instanceof Blob) {
-          warmBlob = cachedRes.data;
-        } else if (isItemSvg && cachedRes.data.text !== null) {
-          warmBlob = prepareSvgTextBlob(cachedRes.data.text);
-        }
-      }
+      // Only the opening slide owns its source. Reading every cached Blob into
+      // the gallery array would pin the whole directory until the modal closes.
+      const warmBlob = img.path === path ? currentBlob : null;
       const previewUrl =
         mediaUrlPool.peek("file-preview", `${ws}:${img.path}`) ??
         mediaUrlPool.peek("lightbox", `ws:${ws}:${img.path}`) ??
@@ -655,10 +644,10 @@ export function FileView({
         previewUrl,
         ...(warmBlob ? { blob: warmBlob } : {}),
         ...(itemRawBlob ? { rawBlob: itemRawBlob } : {}),
-        loadFull: (signal) => readSiblingBlob(img.path, signal, true),
-        loadRawFull: (signal) => readSiblingBlob(img.path, signal, true),
+        loadFull: (signal) => readSiblingBlob(img.path, signal),
+        loadRawFull: (signal, retry) => readSiblingBlob(img.path, signal, retry),
         ...(loadStreamUrl ? { loadStreamUrl } : {}),
-        ...(!isRelay ? { prefetch: (signal) => readSiblingBlob(img.path, signal, false) } : {}),
+        ...(!isRelay ? { prefetch: (signal, warm) => prefetchSiblingImage(host, ws, img, signal, warm) } : {}),
       };
     });
     const idx = Math.max(

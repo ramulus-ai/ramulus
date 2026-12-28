@@ -1057,6 +1057,72 @@ export const CompanionDelegationAttachment = z.object({
 });
 export type CompanionDelegationAttachment = z.infer<typeof CompanionDelegationAttachment>;
 
+/** The upload service only stages bytes. Existing commands remain the commit and receipt boundary. */
+export const RELAY_CHUNK_BYTES = 256 * 1024;
+export const RELAY_UPLOAD_BYTES = 64 * 1024 * 1024;
+export const RelayUploadManifest = z
+  .object({
+    direction: z.enum(["accept", "result"]),
+    delegationId: Id.max(256),
+    version: z.number().int().nonnegative(),
+    fromCompanion: CompanionRef,
+    toCompanion: CompanionRef,
+    files: z
+      .array(
+        CompanionDelegationAttachment.extend({
+          name: z.string().min(1).max(260),
+          mime: z.string().min(1).max(160),
+          sizeBytes: z.number().int().nonnegative().max(RELAY_UPLOAD_BYTES),
+        }),
+      )
+      .min(1)
+      .max(16),
+  })
+  .refine((m) => m.files.reduce((n, f) => n + f.sizeBytes, 0) <= RELAY_UPLOAD_BYTES);
+export type RelayUploadManifest = z.infer<typeof RelayUploadManifest>;
+const RelayPosition = {
+  index: z.number().int().min(0).max(15),
+  offset: z.number().int().nonnegative().max(RELAY_UPLOAD_BYTES),
+};
+const RelayPayload = {
+  contentBase64: z
+    .string()
+    .min(1)
+    .max(Math.ceil(RELAY_CHUNK_BYTES / 3) * 4),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+};
+const RelayUploadId = z.string().uuid();
+export const RelayTransferRequest = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("capabilities") }),
+  // A separate operation keeps a pre-upgrade receiver from silently stripping
+  // a resume-only flag and allocating a new upload while its peer is draining.
+  z.object({ op: z.literal("begin"), manifest: RelayUploadManifest }),
+  z.object({ op: z.literal("resume"), manifest: RelayUploadManifest }),
+  z.object({ op: z.literal("read"), manifest: RelayUploadManifest, ...RelayPosition }),
+  z.object({ op: z.literal("append"), uploadId: RelayUploadId, ...RelayPosition, ...RelayPayload }),
+  z.object({ op: z.literal("cancel"), uploadId: RelayUploadId }),
+]);
+export type RelayTransferRequest = z.infer<typeof RelayTransferRequest>;
+export const RelayTransferResponse = z.discriminatedUnion("op", [
+  z.object({
+    op: z.literal("capabilities"),
+    protocol: z.literal(1),
+    scopedCancellation: z.literal(true).optional(),
+    chunkBytes: z.literal(RELAY_CHUNK_BYTES),
+    maxBytes: z.literal(RELAY_UPLOAD_BYTES),
+  }),
+  z.object({
+    op: z.enum(["begin", "resume"]),
+    uploadId: RelayUploadId,
+    offsets: z.array(z.number().int().nonnegative()).max(16),
+    expiresAt: z.number().int(),
+  }),
+  z.object({ op: z.literal("read"), ...RelayPosition, ...RelayPayload }),
+  z.object({ op: z.literal("append"), offset: z.number().int().nonnegative() }),
+  z.object({ op: z.literal("cancel") }),
+]);
+export type RelayTransferResponse = z.infer<typeof RelayTransferResponse>;
+
 export const CompanionDelegationArtifact = z.object({
   name: z.string(),
   mime: z.string(),
@@ -1434,6 +1500,7 @@ export const CompanionRoutes = {
     `/api/companions/${encodeURIComponent(companionId)}/triggers/${encodeURIComponent(triggerId)}/preview`,
   companionWebhookIngress: (triggerId: string) => `/api/hooks/companion/${encodeURIComponent(triggerId)}`,
   companionPublicWebhookIngress: (publicHookId: string) => `/api/hooks/public/${encodeURIComponent(publicHookId)}`,
+  companionRelayTransfer: "/api/companions/relay/transfer",
   companionRelayDelegations: "/api/companions/relay/delegations",
   companionRelayDelegation: (delegationId: string) =>
     `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}`,

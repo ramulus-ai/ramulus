@@ -14,7 +14,7 @@
 
 Nightly Host 随包提供的同源 Web 和 `nightly.ramulus.app` 单独构建的远程 PWA（`VITE_RAMULUS_WEB_MODE=remote`）都设置 `VITE_RAMULUS_DISTRIBUTION=nightly`，使用 `/manifest-nightly.webmanifest`、`ramulus-nightly-shell-*` 缓存、Nightly 图标及与安装包相同的已验证提交。远程版有独立来源，读取[当前发行索引](../../infra/releases-worker/README.zh-CN.md#nightly)。更新检查拒绝其他渠道，刷新 Web 不会更改 Host 版本。
 
-同源 `/pair#…` 链接先交换会话 Cookie，再启动订阅。配对期间跳过上次目标预取和旧缓存提示。每次从配对链接进入都使用独立的投影与 SSE 命名空间，只有成功后才保存供后续访问复用，键中不含配对码。远程 Relay 和会话视图按需加载。构建清单分别列出首屏模块和离线安装需要的附加依赖。
+同源 `/pair#…` 链接先交换会话 Cookie，再启动订阅。配对期间跳过上次目标预取和旧缓存提示。每次从配对链接进入都使用独立的投影与 SSE 命名空间，只有成功后才保存供后续访问复用，键中不含配对码。远程 Relay 和会话视图按需加载。构建清单分别列出首屏模块和离线安装需要的附加依赖。存储不可用时，当前标签页可在独立空间使用新响应。其他标签页重新配对成功后，一旦能读到新的授权范围，之前的读取就会失效。
 
 共享 Workbench 的浏览器 Web/H5 构建产物。
 
@@ -42,7 +42,13 @@ Nightly Host 随包提供的同源 Web 和 `nightly.ramulus.app` 单独构建的
 
 运行 `pnpm start:web` 可在 Host 上验证生产构建产物与浏览器配对流程。如需构建合成 UI 夹具页，运行 `pnpm --filter @ramulus/web build:fixtures` 生成 `dist-fixtures/`，再将 `RAMULUS_WEB_DIST` 显式设为该目录的绝对路径即可托管访问。
 
-生产版 HTML 预加载核心模块和当前语言包。常规同源访问会提前发起一次快照请求，在支持超时的环境中限时 30 秒。存储的校验器必须同时匹配查询路径和当前配对范围。远程页面、分享、配对、邀请及带片段的链接跳过这次读取。
+网页入口 `src/entry.ts` 在加载工作台脚本、样式和 Host 客户端之前，将 `/s/` 链接交给独立分享查看器。查看器自带中英文文案，浏览器语言变化时会更新界面，无需重新下载分享内容。无效链接也留在查看器中。入口先检查链接格式。格式有效时，分享 SDK 与查看器并行加载，文档仍由 SDK 验证。模块加载失败时可以重新加载页面。
+
+外壳在恢复配对或应用新授权时，将已保存的离线代次传给 SDK。更换授权时更新代次。重命名 Host 会保留代次，原离线树仍可使用。
+
+远程绑定和待完成的凭据交换保存在 localStorage 中。SDK 将授权范围内的目录树持久化到 IndexedDB。提交失败时，外壳在原有的 384 × 1,024 个 UTF-16 代码单元的文档上限内保留回退副本。提交成功后只清除对应的回退副本或更早的副本。时间戳相同时，无法仅凭时间判断两个窗口的先后顺序。延迟写入前会再次核对持久化的 Host、账号授权、令牌、数据代和本地绑定版本。支持 Web Locks 的浏览器会依次执行变更。旧浏览器在变更前重新读取，无法保证跨进程原子更新。
+
+在工作台路由上，生产版 HTML 预加载核心模块和当前语言包。常规同源访问会提前发起一次快照请求，在支持超时的环境中限时 30 秒。存储的校验器必须同时匹配查询路径和当前配对范围。远程页面、分享、配对、邀请及带片段的链接跳过这次读取。
 
 Service Worker 校验 HTML 中精确的构建标记。提示更新就绪前，它会缓存入口、远程和移动外壳、配对与欢迎页、键盘支持、已有会话以及 Nightly 专用的首次设置页。安装时会一并缓存静态依赖和样式，更新上一版已缓存的语言包，每批处理 6 项，复用哈希相同的资源。安装失败会丢弃未完成的缓存。根页面导航先返回缓存，再在后台检查更新；当文档标记变化时通过 `waitUntil` 保持 Worker 存活直至 `registration.update()` 完成。关闭省流模式时，激活后可预热当前语言包、编辑器、新建 Agent 模块及其静态依赖。其他懒加载分包在首次使用时缓存。API、配对和邀请请求绕过 Worker。
 
@@ -52,7 +58,7 @@ Service Worker 校验 HTML 中精确的构建标记。提示更新就绪前，�
 
 页面以 `updateViaCache: "none"` 注册 `/sw.js`，无需等待远程外壳模块加载。启动和恢复时会比对文档的 `ramulus-shell` 标记与当前 Worker 的构建标识，即使错过控制器切换事件也能提示刷新。标签页可见且联网时，Nightly 每 15 分钟检查一次，其他渠道每小时检查一次。回到前台或从前进后退缓存恢复时，距上次检查满 5 分钟就会检查。恢复联网后会补检。注册、检查或安装失败后，页面在可见且联网时依次等待 30 秒、2 分钟和 5 分钟重试。
 
-- 入口：`src/main.tsx`。挂载前会消费 PWA `manifest.webmanifest` 主屏快捷入口（`/?shortcut=new|companion|attention`）与系统分享目标（`/?share_title|text|url=...`）、启用多标签页共享 SSE（`sharedSseKey` / `sharedSse: true`）、启动 `store.start()`，并在非配对流程中通过 `preloadSavedConversation` 并行预取上次聚焦的 Agent 或 Companion 会话，同时按启动模式懒加载语言词典（远程 Relay 模式读取 `ramulus.workbench.remote.v1`，同源 Host 模式读取 `ramulus.workbench.v1`，通过 `@ramulus/i18n/runtime` 的 `resolveSavedLocale` + `loadCatalog`），使首屏词典加载与消息拉取并行重叠且零闪烁。在远程 Relay 模式（`src/remote-shell.ts`）下，网络接口变化会同步至 `store.directory.setNetworkType()`。仅带宽估计变化时会保留正在进行的路由确认。非回环源和远程会话在页面隐藏 25 秒后暂停。系统允许后台运行时，正在查看的会话每次有进展都会将连接再保留两分钟。回到前台后恢复订阅并刷新活跃会话。模块加载期间页面绘制与当前主题配色匹配的枝杈标志，Workbench 首次提交后平滑淡出，启动失败时提供一键重载。
+- 工作台从 `src/main.tsx` 启动。挂载前会消费 PWA `manifest.webmanifest` 主屏快捷入口（`/?shortcut=new|companion|attention`）与系统分享目标（`/?share_title|text|url=...`）、启用多标签页共享 SSE（`sharedSseKey` / `sharedSse: true`）、启动 `store.start()`，并在非配对流程中通过 `preloadSavedConversation` 并行预取上次聚焦的 Agent 或 Companion 会话，同时按启动模式懒加载语言词典（远程 Relay 模式读取 `ramulus.workbench.remote.v1`，同源 Host 模式读取 `ramulus.workbench.v1`，通过 `@ramulus/i18n/runtime` 的 `resolveSavedLocale` + `loadCatalog`），使首屏词典加载与消息拉取并行重叠且零闪烁。在远程 Relay 模式（`src/remote-shell.ts`）下，网络接口变化会同步至 `store.directory.setNetworkType()`。仅带宽估计变化时会保留正在进行的路由确认。非回环源和远程会话在页面隐藏 25 秒后暂停。系统允许后台运行时，正在查看的会话每次有进展都会将连接再保留两分钟。回到前台后恢复订阅并刷新活跃会话。模块加载期间页面绘制与当前主题配色匹配的枝杈标志，Workbench 首次提交后平滑淡出，启动失败时提供一键重载。
 - 工作区依赖：`@ramulus/core`、`@ramulus/client`、`@ramulus/workbench-ui`、`@ramulus/i18n`
 
 [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)

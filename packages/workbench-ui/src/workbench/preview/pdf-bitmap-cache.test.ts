@@ -25,6 +25,27 @@ it("evicts by global pixel bytes across documents while preserving a recently re
   expect(first.bitmap.width).toBe(0);
 });
 
+it("takes a canvas out of both budgets without clearing it or leaving a placeholder", () => {
+  const cache = new PdfBitmapCache(200, 2);
+  const doc = {};
+  const mounted = page(5);
+  const kept = page(5);
+  const next = page(5);
+  cache.put(doc, "mounted", mounted);
+  cache.put(doc, "kept", kept);
+  expect(cache.take(doc, "mounted")).toBe(mounted);
+  expect(cache.take(doc, "mounted")).toBeUndefined();
+  expect(cache.put(doc, "next", next)).toBe(true);
+  expect(cache.put(doc, "kept", page(9))).toBe(false);
+  expect([...cache.entries(doc)!]).toEqual([
+    ["kept", kept],
+    ["next", next],
+  ]);
+  cache.clear(doc);
+  expect(kept.bitmap.width).toBe(0);
+  expect(mounted.bitmap.width).toBe(5);
+});
+
 it("bounds page count, frees replaced canvases and ignores oversized copies", () => {
   const cache = new PdfBitmapCache(400, 1);
   const doc = {},

@@ -1,6 +1,9 @@
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type StudioClip, StudioCursorStyle, type StudioTimeline } from "@ramulus/core";
 import { expect, it } from "vitest";
-import { clipPointer, cursorAtlas, cursorImage, type Point, pointerLayers } from "./pointer.ts";
+import { clipPointer, cursorAtlas, cursorImage, type Point, pointerLayers, writePointerLayers } from "./pointer.ts";
 
 const pointerCommands = (
   track: ReturnType<typeof clipPointer>,
@@ -138,3 +141,86 @@ it("uses the pointing hand's own hotspot, preserving transparent margins and adj
   expect(red(38, 10)).toBeLessThan(60);
   expect(portable[3]).toBe(0);
 });
+
+it("preserves the original 120 Hz command stream across glyph, leave and idle boundaries at frames 256 and 512", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pointer-boundary-"));
+  try {
+    const cut = { ...clip, endMs: 5400, cursorRaw: true };
+    const samples: Parameters<typeof clipPointer>[0] = [
+      { ...move(1000, 0.2), shape: "arrow" },
+      { ...move(3125, 0.3), shape: "hand" },
+      { ...move(3133, 0.5), shape: "text" },
+      { ms: 3141, kind: "leave" },
+      { ...move(3150, 0.7), shape: "arrow" },
+      { ...move(5258, 0.4), shape: "hand" },
+      { ms: 5266, kind: "leave" },
+      { ...move(5275, 0.6), shape: "text" },
+    ];
+    await writePointerLayers(
+      { cwd, signal: undefined },
+      clipPointer(samples, cut),
+      cut,
+      120,
+      528,
+      1001,
+      1001,
+      { clips: [cut], aspect: "source", fps: 120, cursorSmooth: false },
+      samples,
+      0,
+      48,
+    );
+    // Frozen output of the pre-batching writer. A change to the shared
+    // sampler must not silently change the reference at the same time.
+    expect((await readFile(join(cwd, "cursor.cmd"), "utf8")).split("\n")).toEqual([
+      "0.000000 overlay@cursor x 200-w*0.5,overlay@cursor y 250-h*0.5;",
+      "1.000000 overlay@cursor x -4096,overlay@cursor y -4096;",
+      "2.125000 overlay@cursor x 300-w*0.5,overlay@cursor y 250-h*0.5;",
+      "2.133333 overlay@cursor x 500-w*0.5,overlay@cursor y 250-h*0.5;",
+      "2.141666 overlay@cursor x -4096,overlay@cursor y -4096;",
+      "2.150000 overlay@cursor x 700-w*0.5,overlay@cursor y 250-h*0.5;",
+      "3.150000 overlay@cursor x -4096,overlay@cursor y -4096;",
+      "4.258333 overlay@cursor x 400-w*0.5,overlay@cursor y 250-h*0.5;",
+      "4.266666 overlay@cursor x -4096,overlay@cursor y -4096;",
+      "4.275000 overlay@cursor x 600-w*0.5,overlay@cursor y 250-h*0.5;",
+    ]);
+    expect((await readFile(join(cwd, "motion.cmd"), "utf8")).split("\n")).toEqual([
+      "0.000000 crop@glyph y 0;",
+      "2.125000 crop@glyph y 116;",
+      "2.133333 crop@glyph y 232;",
+      "2.150000 crop@glyph y 0;",
+      "4.258333 crop@glyph y 116;",
+      "4.275000 crop@glyph y 232;",
+    ]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+it("writes the 72,000-frame 120 Hz cursor track without shifting or dropping commands and aborts mid-clip", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pointer-track-"));
+  try {
+    const long = { ...clip, startMs: 0, endMs: 600_000 };
+    const points = Array.from({ length: 12_000 }, (_, i) => move(i * 50, (i % 60) / 60));
+    const track = clipPointer(points, long);
+    const timeline: StudioTimeline = {
+      clips: [long],
+      aspect: "source",
+      fps: 120,
+      cursorEffects: { rotate: true, blur: 1 },
+    };
+    const args: Parameters<typeof pointerLayers> = [track, long, 120, 72_000, 1920, 1080, timeline, points, 0, 48];
+    const expected = pointerLayers(...args);
+    const actual = await writePointerLayers({ cwd, signal: undefined }, ...args);
+    expect(actual.slots).toEqual(expected.slots);
+    expect(expected.positions.split("\n").length).toBeGreaterThan(60_000);
+    expect(await readFile(join(cwd, "cursor.cmd"), "utf8")).toBe(expected.positions);
+    expect(await readFile(join(cwd, "motion.cmd"), "utf8")).toBe(expected.transforms);
+    const controller = new AbortController();
+    const writing = writePointerLayers({ cwd, signal: controller.signal }, ...args);
+    setImmediate(() => controller.abort());
+    await expect(writing).rejects.toMatchObject({ name: "AbortError" });
+    expect(await readdir(cwd)).toEqual([]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+}, 15_000);

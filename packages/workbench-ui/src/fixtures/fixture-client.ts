@@ -290,6 +290,13 @@ export interface FixtureClientOptions {
   script?: boolean;
   /** Interval between scripted stream deltas, in ms. Default 90. */
   streamIntervalMs?: number;
+  /** A controlled stream over the real SDK projection, used only by the performance fixture. */
+  replay?: {
+    turns: Turn[];
+    items: Item[];
+    incremental?: boolean;
+    connect: (source: { delta(event: StreamDelta): void; commit(item: Item): void; disconnect(): void }) => void;
+  };
 }
 
 export type FixtureClient = HostClient & {
@@ -5450,7 +5457,28 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     write(t, "$ ");
   };
 
-  if (options.script ?? true) runScript();
+  const incrementalReplay = options.replay?.incremental === true;
+  if (options.replay) {
+    const { turns, items, connect } = options.replay;
+    // Each synthetic run starts a new event history at the same sequence.
+    // The local cache must never replay a previous run's acknowledged suffix.
+    state.host.dataEpoch = `replay-${crypto.randomUUID()}`;
+    state.conversations[FIXTURE_SHOWCASE_AGENT] = { turns, items };
+    // A running Host has already published the turn before sending transient
+    // text. Give both the forced-page and delta runs the same durable cursor.
+    const running = turns.at(-1);
+    if (running) emit({ type: "turn.upserted", turn: clone(running) });
+    connect({
+      delta: emitDelta,
+      commit: putItem,
+      disconnect() {
+        for (const ch of observers) {
+          ch.closed = true;
+          ch.wake?.();
+        }
+      },
+    });
+  } else if (options.script ?? true) runScript();
 
   // Keep top-level auth synced with readiness.auth for convenience in synthetic fixture state.
   for (const ex of state.executors) {
@@ -7323,7 +7351,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
   }
 
   return {
-    baseUrl: "fixture://synthetic",
+    baseUrl: options.replay ? "fixture://stream-replay" : "fixture://synthetic",
     synthetic: true,
     async studio(workspaceId, input) {
       workspaceOf(workspaceId);
@@ -14987,7 +15015,26 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       await wait();
       if (!state.agents.some((a) => a.id === agentId)) throw new HostRequestError(404, "not_found", "找不到这个 Agent");
       const query = options && !(options instanceof AbortSignal) ? options : undefined;
+      const requestedSinceSeq = query?.sinceSeq;
       const c = conv(agentId);
+      // Model only the live overlay at an exact durable cursor. A stale
+      // cursor, another conversation or any pagination needs the normal page.
+      if (
+        incrementalReplay &&
+        agentId === FIXTURE_SHOWCASE_AGENT &&
+        query?.incremental &&
+        requestedSinceSeq !== undefined &&
+        requestedSinceSeq >= 0 &&
+        requestedSinceSeq <= seq &&
+        query.beforeTurn === undefined &&
+        query.afterTurn === undefined &&
+        query.aroundTurn === undefined
+      ) {
+        const turn = c.turns.at(-1);
+        const tail = c.items.at(-1);
+        if (turn?.status === "running" && tail?.kind === "agent_message" && tail.turnId === turn.id && tail.streaming)
+          return clone({ agentId, seq, turns: [turn], items: [tail], incremental: true });
+      }
       const allTurns = c.turns.slice().sort((a, b) => a.index - b.index);
       const limit = query?.limit ?? 40;
       let turns = allTurns;

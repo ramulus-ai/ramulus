@@ -41,6 +41,8 @@ permissions:
 
 env:
   ELECTRON_BUILDER_VERSION: "26.18.1"
+  RG_SOURCE_SHA: ${{ inputs.sha }}
+  RG_SCOPE: ${{ inputs.scope }}
 
 jobs:
   validate:
@@ -179,9 +181,49 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  desktop:
+  # Same-attempt optimization only. No secrets, release environment, restore
+  # keys or artifacts from another run. Local builds remain the fallback.
+  shared-rg:
     needs: validate
-    if: inputs.scope != 'host-npm'
+    if: >-
+      inputs.scope != 'host-npm' && inputs.macos_fallback != 'arm64' &&
+      github.repository == 'ramulus-ai/ramulus' && github.ref_protected &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
+    name: Build pinned static ripgrep (darwin-arm64)
+    runs-on: macos-15
+    timeout-minutes: 15
+    continue-on-error: true
+    outputs:
+      proof: ${{ steps.upload.outcome == 'success' && steps.compile.outputs.proof || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Require the exact hosted ARM64 source
+        run: test "$RUNNER_OS/$RUNNER_ARCH" = macOS/ARM64 && test "$(git rev-parse HEAD)" = "$RG_SOURCE_SHA"
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - id: compile
+        env:
+          RUNTIME_TARGET: darwin-arm64
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          RG_RUNNER: ${{ runner.environment }}
+        run: bash scripts/stage-release-runtimes.sh --ripgrep-only
+      - id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: shared-rg-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ramulus-runtimes/rg
+          if-no-files-found: error
+          retention-days: 1
+
+  desktop:
+    needs: [validate, shared-rg]
+    if: "!cancelled() && needs.validate.result == 'success' && inputs.scope != 'host-npm'"
     environment: ${{ fromJSON(inputs.signing)[matrix.platform] && (inputs.scope == 'nightly' && matrix.platform != 'mac' && 'nightly-signing' || 'release-signing') || 'unsigned-build' }}
     name: Desktop (${{ matrix.platform }}-${{ matrix.arch }})
     runs-on: >-
@@ -290,6 +332,15 @@ jobs:
         with:
           workspaces: native/computer
           key: ${{ env.FAST_REHEARSAL == 'true' && 'unsigned-v1' || '' }}
+      - name: Get same-attempt static ripgrep for Desktop
+        id: rg
+        if: matrix.runtime_target == 'darwin-arm64' && needs.shared-rg.outputs.proof != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: shared-rg-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-rg
+          digest-mismatch: error
       - name: Build Computer driver and Windows UIA helper
         shell: bash
         env:
@@ -334,9 +385,13 @@ jobs:
         shell: bash
         env:
           RUNTIME_TARGET: ${{ matrix.runtime_target }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.runtime_target == 'darwin-arm64' && '13.0' || '' }}
+          RG_RUNNER: ${{ runner.environment }}
+          RG_PROOF: ${{ steps.rg.outcome == 'success' && needs.shared-rg.outputs.proof || '' }}
         # Keep the driver's profile out of the standalone arm64 ripgrep build.
         run: |
           unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+          if [[ "$RUNTIME_TARGET" == darwin-arm64 ]]; then unset DEVELOPER_DIR; fi
           bash scripts/stage-release-runtimes.sh
       - name: Reuse shared Desktop/Web clients if already built
         continue-on-error: true
@@ -485,7 +540,8 @@ jobs:
             apps/desktop/dist/Ramulus-computer-source.tar.gz
 
   host:
-    needs: [validate, shared-js]
+    needs: [validate, shared-js, shared-rg]
+    if: "!cancelled() && needs.validate.result == 'success' && needs.shared-js.result == 'success'"
     name: Host (${{ matrix.target }})
     runs-on: >-
       ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.ref_protected &&
@@ -562,10 +618,21 @@ jobs:
       - name: Setup Rust toolchain for static PCRE2 ripgrep on macOS arm64
         if: matrix.target == 'darwin-arm64'
         uses: dtolnay/rust-toolchain@stable
+      - name: Get same-attempt static ripgrep for Host
+        id: rg
+        if: matrix.target == 'darwin-arm64' && needs.shared-rg.outputs.proof != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: shared-rg-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-rg
+          digest-mismatch: error
       - name: Stage pinned uv, uvx, and ripgrep from runtime-pins.json
         env:
           RUNTIME_TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'darwin-arm64' && '13.0' || '' }}
+          RG_RUNNER: ${{ runner.environment }}
+          RG_PROOF: ${{ steps.rg.outcome == 'success' && needs.shared-rg.outputs.proof || '' }}
         run: bash scripts/stage-release-runtimes.sh
       - name: Setup Rust toolchain for Linux Computer driver
         if: runner.os == 'Linux'

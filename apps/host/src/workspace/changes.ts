@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
-import { lstat, realpath, rm } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { type BigIntStats, readFileSync, statSync } from "node:fs";
+import { lstat, opendir, realpath, rm, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   type ChangeArea,
@@ -15,7 +16,7 @@ import {
   type WorkspaceCommits,
   type WorkspaceDiff,
 } from "@ramulus/core";
-import { changesCache, filterConfigCache, invalidateChangesCache } from "./changes-cache.ts";
+import { cachedChanges, filterConfigCache, invalidateChangesCache } from "./changes-cache.ts";
 import { readWorkspaceDetails } from "./directory.ts";
 import { FileAccessError, readText } from "./files.ts";
 import { hostGitLimiter } from "./git-limiter.ts";
@@ -32,11 +33,23 @@ const diffOptions = [
 
 export { invalidateChangesCache };
 
-function statSig(path: string): string {
+const MAX_PROBE_INDEX_BYTES = 16_384n;
+const MAX_PROBE_PATHS = 128;
+const MAX_PROBE_DIRS = 8;
+const MAX_ACTIVE_PROBES = 4;
+const PROBE_TIMEOUT_MS = 100;
+let activeProbes = 0;
+
+function stamp(st: BigIntStats): string {
+  return `${st.dev}:${st.ino}:${st.mode}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
+function statSig(path: string, strict = false): string {
   try {
-    const st = statSync(path, { bigint: true });
-    return `${st.ino}:${st.size}:${st.mtimeNs}`;
-  } catch {
+    const st = statSync(path, { bigint: true, throwIfNoEntry: false });
+    return st ? stamp(st) : "0";
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return "0";
   }
 }
@@ -69,18 +82,178 @@ function resolveHeadRefPath(gitDir: string, gitCommonDir: string): string | null
   }
 }
 
-function changesFingerprint(root: string, gitCommonDir: string | null): string {
-  const rootSig = statSig(root);
-  if (!gitCommonDir) return `${rootSig}|nogit`;
-  const gitDir = resolveGitDir(root) ?? gitCommonDir;
-  const dotGitSig = statSig(join(root, ".git"));
-  const headSig = statSig(join(gitDir, "HEAD"));
-  const headRefPath = resolveHeadRefPath(gitDir, gitCommonDir);
-  const headRefSig = headRefPath ? statSig(headRefPath) : "0";
-  const packedRefsSig = statSig(join(gitCommonDir, "packed-refs"));
-  const indexSig = statSig(join(gitDir, "index"));
-  const mergeSig = `${statSig(join(gitDir, "MERGE_HEAD"))}:${statSig(join(gitDir, "REBASE_HEAD"))}:${statSig(join(gitDir, "CHERRY_PICK_HEAD"))}:${statSig(join(gitDir, "REVERT_HEAD"))}`;
-  return `${rootSig}|${dotGitSig}|${headSig}|${headRefSig}|${packedRefsSig}|${indexSig}|${mergeSig}`;
+function changesFingerprint(root: string, common: string | null) {
+  try {
+    const rootSig = statSig(root, true);
+    if (rootSig === "0") return null;
+    if (!common) return { version: `${rootSig}|nogit`, smallIndex: false };
+    const dir = resolveGitDir(root);
+    if (!dir) return null;
+    const head = statSig(join(dir, "HEAD"), true);
+    if (head === "0") return null;
+    const headRef = resolveHeadRefPath(dir, common);
+    const index = statSync(join(dir, "index"), { bigint: true, throwIfNoEntry: false });
+    const paths = [
+      join(root, ".git"),
+      ...(headRef ? [headRef] : []),
+      join(common, "packed-refs"),
+      join(common, "config"),
+      join(common, "info", "exclude"),
+      join(common, "info", "attributes"),
+      ...["config.worktree", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].map((name) =>
+        join(dir, name),
+      ),
+    ];
+    const version = [rootSig, dir, common, head, index ? stamp(index) : "0", ...paths.map((p) => statSig(p, true))];
+    return {
+      version: version.join("\0"),
+      smallIndex: !!index && index.isFile() && index.size <= MAX_PROBE_INDEX_BYTES && usableStamp(index),
+    };
+  } catch {
+    // Inaccessible metadata must not look like a stable, absent ref or index.
+    return null;
+  }
+}
+
+// A timestamp rounded to seconds cannot distinguish rapid same-size rewrites.
+function usableStamp(st: BigIntStats): boolean {
+  return st.ino !== 0n && st.ctimeNs % 1_000_000_000n !== 0n;
+}
+
+// A slow mount must not hold Git behind an optional probe. A timed-out syscall
+// still owns its slot until it returns, so stuck I/O cannot accumulate.
+async function boundedProbe<T>(signal: AbortSignal, probe: (stop: AbortSignal) => Promise<T>): Promise<T | undefined> {
+  if (activeProbes >= MAX_ACTIVE_PROBES) return;
+  const controller = new AbortController();
+  const stop = AbortSignal.any([signal, controller.signal]);
+  activeProbes++;
+  const operation = probe(stop).finally(() => {
+    activeProbes--;
+  });
+  try {
+    return await Promise.race([operation, delay(PROBE_TIMEOUT_MS, undefined, { signal: stop, ref: false })]);
+  } catch {
+    signal.throwIfAborted();
+    return;
+  } finally {
+    controller.abort();
+  }
+}
+
+// Git also reads user config and ignore/attribute files outside the watched
+// checkout. Record missing paths too, so creating a default file breaks reuse.
+// Unsupported layouts and non-files (including links) fall back to Git.
+async function externalGitVersion(env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  const home = env.HOME || env.USERPROFILE;
+  if (!home || !isAbsolute(home)) return;
+  const configHome = env.XDG_CONFIG_HOME || join(home, ".config");
+  if (!isAbsolute(configHome)) return;
+  const paths = [
+    join(home, ".gitconfig"),
+    ...["config", "ignore", "attributes"].map((name) => join(configHome, "git", name)),
+  ];
+  if (process.platform !== "win32") paths.push("/etc/gitconfig", "/etc/gitattributes");
+  const stamps = [];
+  const missingDirs = new Set<string>();
+  for (const path of paths) {
+    signal.throwIfAborted();
+    try {
+      const st = await lstat(path, { bigint: true });
+      if (!st.isFile() || !usableStamp(st)) return;
+      stamps.push(stamp(st));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      stamps.push("0");
+      missingDirs.add(dirname(path));
+    }
+  }
+  return { files: stamps.join("\0"), missingDirs };
+}
+
+// A file can exist only while Git runs. Track the nearest directory whose
+// entries must change, following directory links such as /etc on macOS.
+async function missingParentStamp(start: string, signal: AbortSignal) {
+  let dir = start;
+  for (let depth = 0; depth < MAX_PROBE_DIRS; depth++) {
+    signal.throwIfAborted();
+    try {
+      const st = await stat(dir, { bigint: true });
+      if (!st.isDirectory() || !usableStamp(st)) return;
+      return { dir, version: stamp(st) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    // A dangling link's target could appear without changing its parent.
+    signal.throwIfAborted();
+    try {
+      await lstat(dir);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return;
+    dir = parent;
+  }
+}
+
+// Include filtered paths (even tracked build outputs) and directories (new or
+// removed names). Never read file contents or trust a partial traversal.
+async function captureWorktree(root: string, signal: AbortSignal, env: NodeJS.ProcessEnv) {
+  const dirs = [root];
+  const files: string[] = [];
+  const stamps = new Map<string, string>();
+  for (const dir of dirs) {
+    signal.throwIfAborted();
+    const st = await lstat(dir, { bigint: true });
+    signal.throwIfAborted();
+    if (!st.isDirectory() || !usableStamp(st) || (await realpath(dir)) !== dir) return;
+    signal.throwIfAborted();
+    stamps.set(dir, stamp(st));
+    for await (const entry of await opendir(dir, { bufferSize: 8 })) {
+      signal.throwIfAborted();
+      if (dir === root && entry.name === ".git") continue;
+      if (entry.name === ".git" || entry.name.includes("\uFFFD") || files.length + dirs.length >= MAX_PROBE_PATHS) {
+        return;
+      }
+      const path = join(dir, entry.name);
+      if (entry.isDirectory() && dirs.length < MAX_PROBE_DIRS) dirs.push(path);
+      else if (entry.isFile()) files.push(path);
+      else return;
+    }
+  }
+  for (const file of files) {
+    signal.throwIfAborted();
+    const st = await lstat(file, { bigint: true });
+    if (!st.isFile() || !usableStamp(st)) return;
+    stamps.set(file, stamp(st));
+  }
+  // Compare directory entries only across this scan. Unrelated changes since
+  // the cached config query must not disable sharing for its entire lifetime.
+  const before = await externalGitVersion(env, signal);
+  if (!before) return;
+  const parents = new Map<string, string>();
+  for (const dir of before.missingDirs) {
+    const parent = await missingParentStamp(dir, signal);
+    if (!parent) return;
+    parents.set(parent.dir, parent.version);
+  }
+  // Validate parents before their children. Each late reader needs a complete
+  // comparison starting after its own request, without blocking the Host loop.
+  return async (reader: AbortSignal, externalVersion: string) =>
+    before.files === externalVersion &&
+    (await boundedProbe(reader, async (stop) => {
+      if ((await externalGitVersion(env, stop))?.files !== before.files) return false;
+      for (const [dir, expected] of parents) {
+        stop.throwIfAborted();
+        if (stamp(await stat(dir, { bigint: true })) !== expected) return false;
+      }
+      for (const [path, expected] of stamps) {
+        stop.throwIfAborted();
+        if (stamp(await lstat(path, { bigint: true })) !== expected) return false;
+      }
+      return true;
+    })) === true;
 }
 
 export class GitReadError extends Error {
@@ -255,6 +428,7 @@ async function checkout(
   signal: AbortSignal,
   baseEnv: NodeJS.ProcessEnv = process.env,
   preloadedDetails?: ReturnType<typeof readWorkspaceDetails>,
+  onDispatch?: (externalVersion: string | undefined) => void,
 ) {
   const { branch, primary, worktree, git, unavailable } = preloadedDetails ?? readWorkspaceDetails(root);
   if (unavailable) throw new FileAccessError(404, unavailable);
@@ -271,20 +445,20 @@ async function checkout(
     "core.quotePath=false",
   ];
   const flags = [...baseFlags];
+  let externalVersion: string | undefined;
   const run = async (args: string[], ignoreExitOne = false, activeSignal: AbortSignal = signal) => {
     try {
-      const { stdout } = await hostGitLimiter.run(
-        () =>
-          exec("git", [...flags, ...args], {
-            cwd: root,
-            env: { ...env, GIT_NO_LAZY_FETCH: "1" },
-            windowsHide: true,
-            signal: activeSignal,
-            timeout: 5000,
-            maxBuffer: 1024 * 1024,
-          }),
-        activeSignal,
-      );
+      const { stdout } = await hostGitLimiter.run(() => {
+        onDispatch?.(externalVersion);
+        return exec("git", [...flags, ...args], {
+          cwd: root,
+          env: { ...env, GIT_NO_LAZY_FETCH: "1" },
+          windowsHide: true,
+          signal: activeSignal,
+          timeout: 5000,
+          maxBuffer: 1024 * 1024,
+        });
+      }, activeSignal);
       return stdout;
     } catch (error) {
       if (activeSignal.aborted) throw error;
@@ -301,36 +475,40 @@ async function checkout(
   // --no-textconv covers diff drivers. Working-tree reads also need to suppress clean/process filters.
   const commonDir = git?.gitCommonDir ?? root;
   const configSig = statSig(join(commonDir, "config"));
-  const filterKeyList = await filterConfigCache.get(
-    `${commonDir}\0${configSig}`,
+  const config = await filterConfigCache.get(
+    JSON.stringify([root, commonDir, configSig, env.HOME, env.USERPROFILE, env.XDG_CONFIG_HOME]),
     async (fetchSignal) => {
+      // Ask Git about includes and custom paths in the existing filter query.
+      // Never treat those keys as filters or pass their values on the command line.
+      const version = (await boundedProbe(fetchSignal, (stop) => externalGitVersion(env, stop)))?.files;
+      const pattern =
+        "^(filter[.].*[.](clean|process|required)|core[.](excludesfile|attributesfile)|extensions[.]worktreeconfig|include(if[.].*)?[.]path)$";
+      let keys: string[] = [];
       try {
         const { stdout } = await hostGitLimiter.run(
           () =>
-            exec(
-              "git",
-              [...baseFlags, "config", "-z", "--name-only", "--get-regexp", "^filter[.].*[.](clean|process|required)$"],
-              {
-                cwd: root,
-                env: { ...env, GIT_NO_LAZY_FETCH: "1" },
-                windowsHide: true,
-                signal: fetchSignal,
-                timeout: 5000,
-                maxBuffer: 1024 * 1024,
-              },
-            ),
+            exec("git", [...baseFlags, "config", "-z", "--name-only", "--get-regexp", pattern], {
+              cwd: root,
+              env: { ...env, GIT_NO_LAZY_FETCH: "1" },
+              windowsHide: true,
+              signal: fetchSignal,
+              timeout: 5000,
+              maxBuffer: 1024 * 1024,
+            }),
           fetchSignal,
         );
-        return [...new Set(stdout.split("\0").filter(Boolean))];
+        keys = [...new Set(stdout.split("\0").filter(Boolean))];
       } catch (error) {
         if (fetchSignal.aborted) throw error;
-        if ((error as NodeJS.ErrnoException).code?.toString() === "1") return [];
-        throw new GitReadError();
+        if ((error as NodeJS.ErrnoException).code?.toString() !== "1") throw new GitReadError();
       }
+      const filters = keys.filter((key) => key.startsWith("filter."));
+      return version && filters.length === keys.length ? { filters, externalVersion: version } : { filters };
     },
     signal,
   );
-  for (const key of filterKeyList) {
+  externalVersion = config.externalVersion;
+  for (const key of config.filters) {
     flags.push("-c", `${key}=${key.endsWith(".required") ? "false" : ""}`);
   }
   return { branch, run };
@@ -370,15 +548,22 @@ async function computeChanges(
   signal: AbortSignal,
   baseEnv?: NodeJS.ProcessEnv,
   preloadedDetails?: ReturnType<typeof readWorkspaceDetails>,
+  onDispatch?: (externalVersion: string | undefined) => void,
 ): Promise<WorkspaceChanges> {
-  const git = await checkout(root, signal, baseEnv, preloadedDetails);
+  const git = await checkout(root, signal, baseEnv, preloadedDetails, onDispatch);
   if (!git) return { branch: null, files: [] };
   const args = ["diff", ...diffOptions, "--raw", "--numstat", "-z"];
+  const failed = new AbortController();
+  const scan = AbortSignal.any([signal, failed.signal]);
   const [staged, unstaged, untracked] = await Promise.all([
-    git.run([...args, "--cached", "--"]),
-    git.run([...args, "--"]),
-    git.run(["ls-files", "--others", "--exclude-standard", "-z", "--"]),
-  ]);
+    git.run([...args, "--cached", "--"], false, scan),
+    git.run([...args, "--"], false, scan),
+    git.run(["ls-files", "--others", "--exclude-standard", "-z", "--"], false, scan),
+  ]).catch((error) => {
+    // No reader can use a partial scan. Release its remaining Git slots.
+    failed.abort();
+    throw error;
+  });
   return {
     branch: git.branch,
     files: [
@@ -405,15 +590,58 @@ export async function readChanges(
   root: string,
   signal: AbortSignal,
   cacheEpoch = 0,
-  options?: { fresh?: boolean; env?: NodeJS.ProcessEnv },
+  options?: { fresh?: boolean; env?: NodeJS.ProcessEnv; scope?: string; watchVersion?: number | null },
 ): Promise<WorkspaceChanges> {
+  signal.throwIfAborted();
   const details = readWorkspaceDetails(root);
   if (details.unavailable) throw new FileAccessError(404, details.unavailable);
   const normalizedRoot = resolve(root);
-  if (options?.fresh) invalidateChangesCache(normalizedRoot);
   const fp = changesFingerprint(normalizedRoot, details.git?.gitCommonDir ?? null);
-  const key = `${normalizedRoot}\0${cacheEpoch}\0${fp}`;
-  return changesCache.get(key, (fetchSignal) => computeChanges(root, fetchSignal, options?.env, details), signal);
+  if (fp === null) {
+    invalidateChangesCache(normalizedRoot);
+    return computeChanges(root, signal, options?.env, details);
+  }
+  const env = options?.env ?? process.env;
+  const key = JSON.stringify([
+    env.HOME,
+    env.USERPROFILE,
+    env.XDG_CONFIG_HOME,
+    options?.scope,
+    cacheEpoch,
+    options?.watchVersion,
+    details.branch,
+    details.git?.headCommit,
+    fp.version,
+  ]);
+  let dispatched = false;
+  let externalVersion: string | undefined;
+  let unchanged: Awaited<ReturnType<typeof captureWorktree>>;
+  return cachedChanges(
+    normalizedRoot,
+    key,
+    !!options?.fresh,
+    signal,
+    async (shared) => {
+      if (options?.fresh && fp.smallIndex && options.watchVersion != null) {
+        unchanged = await boundedProbe(shared, (stop) => captureWorktree(normalizedRoot, stop, env));
+        shared.throwIfAborted();
+      }
+      return computeChanges(root, shared, env, details, (version) => {
+        dispatched = true;
+        externalVersion = version;
+      });
+    },
+    // A command queued at the limiter cannot have observed the tree. Once
+    // dispatched, a matching index/ref and watcher sequence alone are insufficient.
+    () => {
+      if (!dispatched) return true;
+      if (activeProbes >= MAX_ACTIVE_PROBES) return false;
+      const check = unchanged;
+      const version = externalVersion;
+      return check && version ? (reader) => check(reader, version) : false;
+    },
+    (reader, cache) => (cache ? readChanges(root, reader, cacheEpoch, options) : computeChanges(root, reader, env)),
+  );
 }
 
 export async function stageChanges(

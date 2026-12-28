@@ -1,7 +1,13 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { TabVisibilityContext } from "../shell/context.ts";
-import { setWindowInactive, useNow, useStreamHidden, WINDOW_INACTIVE_TICK_FLOOR_MS } from "./use-now.ts";
+import {
+  setWindowInactive,
+  useNow,
+  useRemainingMs,
+  useStreamHidden,
+  WINDOW_INACTIVE_TICK_FLOOR_MS,
+} from "./use-now.ts";
 
 afterEach(() => {
   setWindowInactive(false);
@@ -13,6 +19,35 @@ afterEach(() => {
 function Reading() {
   return <output>{useNow(true)}</output>;
 }
+
+it("shares countdown ticks, stops at expiry and recomputes after a hidden tab resumes", () => {
+  vi.useFakeTimers();
+  const start = Date.now();
+  function Countdown({ expires }: { expires: number }) {
+    return <output>{useRemainingMs(expires)}</output>;
+  }
+  const view = (hidden: boolean, expires = start + 3000) => (
+    <TabVisibilityContext.Provider value={hidden}>
+      <Countdown expires={start + 1000} />
+      <Countdown expires={expires} />
+    </TabVisibilityContext.Provider>
+  );
+  const { rerender, getAllByRole } = render(view(false));
+  const values = () => getAllByRole("status").map((el) => el.textContent);
+  expect(vi.getTimerCount()).toBe(1);
+  act(() => vi.advanceTimersByTime(1000));
+  expect(values()).toEqual(["0", "2000"]);
+  rerender(view(true));
+  expect(vi.getTimerCount()).toBe(0);
+  act(() => vi.advanceTimersByTime(4000));
+  rerender(view(false));
+  expect(values()).toEqual(["0", "0"]);
+  expect(vi.getTimerCount()).toBe(0);
+  rerender(view(false, Date.now() + 1000));
+  expect(values()).toEqual(["0", "1000"]);
+  act(() => vi.advanceTimersByTime(1000));
+  expect(vi.getTimerCount()).toBe(0);
+});
 
 it("leaves finished timers asleep through tab and native visibility changes", () => {
   const seen = vi.fn();

@@ -1,5 +1,16 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1120,6 +1131,33 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     expect(memory.listRuns(companionId)[0]?.archivedFiles).toEqual(["memory/expires.md"]);
   });
 
+  it("cancels a queued memory review after same-name replacement of an oversized topic", async () => {
+    const { host, cmd, adapter } = await setupHost("queued-memory");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const root = host.repo.companion(companionId)!.workspacePath;
+    const topic = join(root, "memory", "external.md");
+    const write = (path: string, body: string) => {
+      writeFileSync(path, body);
+      truncateSync(path, 2 * 1024 * 1024 + 1);
+      utimesSync(path, 1700000000.25, 1700000000.25);
+    };
+    write(topic, "previous");
+    writeFileSync(join(root, "MEMORY.md"), "x".repeat(3600));
+    await cmd("companion.send", { companionId, text: "Keep Main occupied" });
+    const main = await adapter.waitForSend(1, 1);
+    host.companion.memory.onIdle(companionId);
+    const review = host.repo.latestCompanionMemoryReview(companionId)!;
+    expect(review.status).toBe("queued");
+
+    write(`${topic}.next`, "external edit");
+    renameSync(`${topic}.next`, topic);
+    const replacement = statSync(topic);
+    main.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(review.turnId)?.status === "cancelled");
+    expect(main.sent).toHaveLength(1);
+    expect(statSync(topic).ino).toBe(replacement.ino);
+  });
+
   it("protects memory during a private review and gives the returning user the Main slot", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { host, cmd, adapter, agentCmd } = await setupHost("review-preemption");
@@ -1219,11 +1257,13 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     });
     hostBApp = hostB.app;
     let blockPeerTraffic = false;
+    let creates = 0;
     const hostA = await setupHost("PeerA", {
       peerRouteFetch: () =>
         (async (input, init) => {
           if (blockPeerTraffic) throw new Error("Simulated network disconnect");
           const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (init?.method === "POST" && new URL(url).pathname === CompanionRoutes.companionRelayDelegations) creates++;
           return await hostBApp!.fetch(new Request(url, init));
         }) as typeof fetch,
     });
@@ -1344,6 +1384,8 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     hostA.host.companion.onPeerOnline(hostB.host.hostId);
     const bSess = await hostB.adapter.waitForSend(1, 1);
     await waitFor(() => hostA.host.repo.companionDelegation(discDelId)?.status === "running");
+    expect(creates).toBe(1);
+    expect(bSess.sent).toHaveLength(1);
 
     const bTok = bSess.options.env!.RAMULUS_AGENT_TOKEN!;
     writeFileSync(
@@ -1888,6 +1930,24 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     );
   });
 
+  it("keeps a stable private skill ledger untouched and repairs modified bytes on the next sync", async () => {
+    const { host } = await setupHost("stable-ledger");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const { sync } = host.companion;
+    const workspace = host.companion.getCompanion(companionId)!;
+    const refresh = () => sync.syncWorkspace(workspace, host.companion.getDefaults());
+    const original = refresh();
+    const ledger = join(sync.ensureStateDirectories(companionId), "skill-ledger.json");
+    const contents = readFileSync(ledger, "utf8");
+    utimesSync(ledger, 1_600_000_000, 1_600_000_000);
+    const before = statSync(ledger);
+    expect(refresh().runtimeRevision).toBe(original.runtimeRevision);
+    expect(statSync(ledger)).toMatchObject({ ino: before.ino, mtimeMs: before.mtimeMs });
+    writeFileSync(ledger, ` ${contents}`);
+    expect(refresh().runtimeRevision).toBe(original.runtimeRevision);
+    expect(readFileSync(ledger, "utf8")).toBe(contents);
+  });
+
   async function setupQuietDigest(label: string) {
     const { host, cmd } = await setupHost(label, { now: () => Date.now() });
     const companionId = host.snapshot().primaryCompanionId!;
@@ -1908,6 +1968,71 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     const digests = () => host.repo.companionTurns(companionId).filter((turn) => turn.inputPreview.includes("Digest"));
     return { host, cmd, companionId, dispatch, digests };
   }
+
+  it("admits the quiet digest at the boundary with one matching trigger run and one workspace sync", async () => {
+    const { host, companionId, dispatch, digests } = await setupQuietDigest("quiet-receipt");
+    const sync = vi.spyOn(host.companion.sync, "syncWorkspace");
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 5, 7, 59, 59) });
+    try {
+      expect((await dispatch()).outcome).toBe("quiet_deferred");
+      sync.mockClear();
+      vi.advanceTimersByTime(999);
+      expect(digests()).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(digests()).toHaveLength(1);
+      const turn = digests()[0]!;
+      expect(turn.priority).toBe("P3");
+      expect(host.repo.companionTriggerRuns(companionId).filter((r) => r.outcome === "accepted")).toEqual([
+        expect.objectContaining({ runId: turn.triggerRunId, turnId: turn.turnId, delayedDelivery: true }),
+      ]);
+      expect(sync).not.toHaveBeenCalled();
+      const memory = join(host.companion.getCompanion(companionId)!.workspacePath, "MEMORY.md");
+      const edited = "Changed on disk after trigger admission";
+      writeFileSync(memory, edited);
+      vi.advanceTimersByTime(32);
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(sync.mock.results[0]?.value.memoryFileHashes["MEMORY.md"]).toBe(
+        createHash("sha256").update(edited).digest("hex").slice(0, 16),
+      );
+      vi.advanceTimersByTime(60_000);
+      expect(digests()).toHaveLength(1);
+    } finally {
+      sync.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries a quiet digest after the receipt write rolls back without running an orphan turn", async () => {
+    const { host, companionId, dispatch, digests } = await setupQuietDigest("quiet-rollback");
+    const sync = vi.spyOn(host.companion.sync, "syncWorkspace");
+    const report = vi.spyOn(console, "error").mockImplementation(() => {});
+    const save = vi.spyOn(host.repo, "saveCompanionTriggerRun");
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 5, 7, 59, 59) });
+    try {
+      expect((await dispatch()).outcome).toBe("quiet_deferred");
+      sync.mockClear();
+      const error = new Error("receipt write interrupted");
+      save.mockImplementationOnce(() => {
+        throw error;
+      });
+      vi.advanceTimersByTime(1000);
+      expect(report).toHaveBeenCalledWith("[companion:triggers] quiet-hours flush failed:", error);
+      expect(digests()).toHaveLength(0);
+      expect(sync).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(60_000);
+      expect(digests()).toHaveLength(1);
+      const run = host.repo.companionTriggerRuns(companionId).filter((r) => r.outcome === "accepted");
+      expect(run).toHaveLength(1);
+      expect(run[0]?.turnId).toBe(digests()[0]?.turnId);
+      vi.advanceTimersByTime(32);
+      expect(sync).toHaveBeenCalledTimes(1);
+    } finally {
+      save.mockRestore();
+      report.mockRestore();
+      sync.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 
   it("checks a deferred digest only at minute boundaries overnight and delivers it once", async () => {
     const { host, dispatch, digests } = await setupQuietDigest("quiet-overnight");

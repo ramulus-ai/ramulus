@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Ramulus
 
-//! Linux live video source (`PipeWire / Wayland` + `X11 MIT-SHM / XDamage` + dynamic VA-API/NVENC).
-//!
-//! - Uses `libloading` at runtime to probe `libva.so.2` (`VA-API`) and `libnvidia-encode.so.1`
-//!   (`NVENC`) so there is zero GPL static linking and clean fallback on headless / software
-//!   machines.
-//! - On Wayland (when active), dequeues frames via compositor capture / PipeWire ScreenCast queue.
-//! - On X11, opens an event-driven `XDamage` + MIT-SHM capture loop (`DamageNotify` triggers capture,
-//!   0% CPU when screen is static) with lossless dirty-rect PNG fallback.
+//! Linux screen streaming. X11 and Wayland (including PipeWire) share a PNG
+//! publisher. Dynamic encoder probes are diagnostics only.
 
 use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
@@ -22,9 +16,9 @@ use image::{
     ColorType, ImageEncoder,
 };
 use ramulus_computer_core::blackout::{mask_bgra_in_place, mask_rgba_in_place, BlackoutConfig, BlackoutMasker};
+use ramulus_computer_core::stream_engine::{EncodedCodec, NativeVideoSource, VideoSourceFactory};
 #[cfg(target_os = "linux")]
 use ramulus_computer_core::stream_engine::{EncodedUnit, VideoSourceConfig};
-use ramulus_computer_core::stream_engine::{NativeVideoSource, VideoSourceFactory};
 use ramulus_media_core::{EncodedOpusFrame, OpusAudioEncoder, DEFAULT_OPUS_BITRATE_BPS};
 
 static GLOBAL_BLACKOUT: OnceLock<Arc<BlackoutMasker>> = OnceLock::new();
@@ -65,12 +59,13 @@ pub struct DynamicEncoderAvailability {
     pub vaapi: bool,
     pub nvenc: bool,
     pub openh264: bool,
+    /// OpenH264 handle creation and destruction succeeded. No frame was encoded.
     pub h264_self_tested: bool,
 }
 
 /// Probe runtime dynamic libraries (`libva.so.2`, `libnvidia-encode.so.1`, `libopenh264.so.7`)
-/// via `libloading` with zero GPL/proprietary static linking, and verify first-frame H.264
-/// Annex-B self-test before advertising `h264`.
+/// via `libloading`. The encoder lifecycle check alone does not verify the
+/// codec published by the capture worker or a decoded RTC frame.
 pub fn probe_dynamic_encoders() -> DynamicEncoderAvailability {
     #[cfg(target_os = "linux")]
     {
@@ -83,7 +78,7 @@ pub fn probe_dynamic_encoders() -> DynamicEncoderAvailability {
         let openh264 = unsafe { libloading::Library::new("libopenh264.so.7") }
             .ok()
             .is_some_and(|lib| unsafe { lib.get::<*const ()>(b"WelsCreateSVCEncoder\0").is_ok() });
-        let h264_self_tested = openh264 && self_test_openh264_annex_b();
+        let h264_self_tested = openh264 && probe_openh264_lifecycle();
         DynamicEncoderAvailability {
             vaapi,
             nvenc,
@@ -98,10 +93,9 @@ pub fn probe_dynamic_encoders() -> DynamicEncoderAvailability {
 }
 
 /// Self-test dynamic OpenH264 (`libopenh264.so.7`) symbol resolution & lifecycle.
-/// Only returns true if encoder creation/destruction succeeds cleanly so `daemon.hello.encoders`
-/// never advertises a broken `h264` path.
+/// Only returns true if encoder creation/destruction succeeds cleanly.
 #[cfg(target_os = "linux")]
-fn self_test_openh264_annex_b() -> bool {
+fn probe_openh264_lifecycle() -> bool {
     type CreateFn = unsafe extern "C" fn(*mut *mut std::ffi::c_void) -> i32;
     type DestroyFn = unsafe extern "C" fn(*mut std::ffi::c_void);
     let Ok(lib) = (unsafe { libloading::Library::new("libopenh264.so.7") }) else {
@@ -125,21 +119,10 @@ fn self_test_openh264_annex_b() -> bool {
     }
 }
 
-static CACHED_ENCODERS: OnceLock<Vec<String>> = OnceLock::new();
-
-/// Truthfully report encoders verified by runtime self-test (T14).
+/// Advertise only what the capture workers publish. A loadable OpenH264
+/// library cannot supply an RTC video track without an Annex-B producer.
 pub fn available_encoders() -> Vec<String> {
-    CACHED_ENCODERS
-        .get_or_init(|| {
-            let avail = probe_dynamic_encoders();
-            let mut out = Vec::new();
-            if avail.h264_self_tested {
-                out.push("h264".into());
-            }
-            out.push("lossless".into());
-            out
-        })
-        .clone()
+    vec!["lossless".into()]
 }
 
 /// Convert BGRA or RGBA surface to BT.709 planar I420 (`Y`, `U`, `V`) for VA-API / OpenH264.
@@ -1000,6 +983,10 @@ pub struct LinuxVideoSourceFactory;
 
 #[async_trait]
 impl VideoSourceFactory for LinuxVideoSourceFactory {
+    fn resolve_codec(&self, _requested: EncodedCodec) -> EncodedCodec {
+        EncodedCodec::PngLossless
+    }
+
     async fn open_source(&self, target_id: &str) -> Result<Box<dyn NativeVideoSource>> {
         #[cfg(target_os = "linux")]
         {
@@ -1118,9 +1105,52 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_encoder_probe_always_exposes_lossless() {
-        let encs = available_encoders();
-        assert!(encs.contains(&"lossless".to_owned()));
+    fn linux_first_frame_matches_the_announced_codec_and_decodes_the_fallback() {
+        use ramulus_computer_core::stream_engine::VideoSourceConfig;
+        use std::sync::{atomic::AtomicU32, Mutex};
+
+        // Exercise the actual publisher without an X11 or PipeWire session.
+        // A decoded PNG proves a still-image transport, never RTC playback.
+        assert_eq!(available_encoders(), ["lossless"]);
+        let factory = video_source_factory();
+        for requested in [
+            EncodedCodec::H264AnnexB,
+            EncodedCodec::HevcAnnexB,
+            EncodedCodec::PngLossless,
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let config = VideoSourceConfig {
+                preferred_codec: requested,
+                width: 32,
+                height: 16,
+                ..Default::default()
+            };
+            let cache = Arc::new(Mutex::new(None));
+            let start = std::time::Instant::now();
+            live_frame::publish_frame(
+                tx.try_reserve().unwrap(),
+                &cache,
+                &AtomicU32::new(1),
+                &config,
+                vec![120u8; 32 * 16 * 4],
+                (32, 16),
+                false,
+            )
+            .unwrap();
+            let frame = rx.try_recv().expect("a real first frame must be published");
+            assert_eq!(factory.resolve_codec(requested), frame.codec);
+            assert!(!frame.codec.to_media_codec().is_video());
+            assert_eq!(frame.codec, EncodedCodec::PngLossless);
+            assert!(frame.is_keyframe && !frame.is_roi);
+            let decoded = image::load_from_memory(&frame.data).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (32, 16));
+            eprintln!(
+                "publisher requested={} decoded={} elapsed_us={}",
+                requested.as_str(),
+                frame.codec.as_str(),
+                start.elapsed().as_micros()
+            );
+        }
     }
 
     #[test]

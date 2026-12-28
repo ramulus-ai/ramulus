@@ -20,6 +20,7 @@ import {
   defaultRangeExtractor,
   elementScroll,
   observeElementOffset,
+  observeElementRect,
   useVirtualizer,
   type VirtualItem,
 } from "@tanstack/react-virtual";
@@ -58,6 +59,7 @@ import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
+import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
 import { useUi } from "../state/ui-store.ts";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
 import { type ApprovalActionOption, ApprovalRequestCard } from "../ui/ApprovalRequestCard.tsx";
@@ -65,6 +67,7 @@ import { Collapsible } from "../ui/Collapsible.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useHoverCard } from "../ui/HoverCard.tsx";
 import { deferredSurface, lazyModule, recoverableLazy, SurfacePending } from "../ui/lazy-chunk.tsx";
+import { MeasuredRows } from "../ui/MeasuredRows.tsx";
 import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { ToolOutputButton } from "./ToolOutputButton.tsx";
 
@@ -175,8 +178,8 @@ import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
 import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
 import { useNow, useStreamHidden } from "./use-now.ts";
 import { LIVE_MIN_DWELL_MS, useSettledActivity } from "./use-settled-activity.ts";
-import { snapCodePointEnd } from "./use-smooth-stream.ts";
-import { MessageFoldContext, useMessageFold, useThreadOpenState } from "./use-thread-open.ts";
+import { StreamReconnectContext, snapCodePointEnd } from "./use-smooth-stream.ts";
+import { MessageFoldContext, SnapshotContext, useMessageFold, useThreadOpenState } from "./use-thread-open.ts";
 import {
   afterThreadDisclosure,
   followReplyLines,
@@ -186,6 +189,7 @@ import {
   THREAD_DISCLOSURE_SELECTOR,
   type ThreadReadingAnchor,
   threadScrollScale,
+  useThreadArrivals,
 } from "./use-thread-scroll.ts";
 import {
   primeVoiceConfig,
@@ -309,7 +313,8 @@ export interface ThreadMeta {
   hasPendingNativeFork?: boolean;
   forkingTurnId?: string | null;
   activeFindEntryId?: string | null;
-  findMatchEntryIds?: ReadonlySet<string> | null;
+  findVisitKey?: string | null;
+  findMatchEntryIds?: Pick<ReadonlySet<string>, "has" | "size"> | null;
   findAutoExpandEntryIds?: ReadonlySet<string> | null;
   checkpointsByTurn?: ReadonlyMap<string, TurnCheckpoint> | null;
   turnBranches?: ReadonlyMap<string, TurnBranchInfo> | null;
@@ -402,14 +407,14 @@ function itemFindState(id: string, meta: ThreadMeta): "active" | "match" | undef
 }
 
 function itemAutoExpandKey(id: string, meta: ThreadMeta): string | null {
-  if (meta.activeFindEntryId === id) return id;
+  if (meta.activeFindEntryId === id) return meta.findVisitKey ?? id;
   if (meta.findAutoExpandEntryIds?.has(id)) return id;
   return null;
 }
 
 function findAutoExpandTargetInEntry(entry: Entry, meta: ThreadMeta): string | null {
   if (meta.activeFindEntryId && entryContainsId(entry, meta.activeFindEntryId)) {
-    return meta.activeFindEntryId;
+    return meta.findVisitKey ?? meta.activeFindEntryId;
   }
   if (meta.findAutoExpandEntryIds && meta.findAutoExpandEntryIds.size > 0) {
     for (const id of meta.findAutoExpandEntryIds) {
@@ -431,7 +436,7 @@ function findStateOfEntry(entry: Entry, meta: ThreadMeta): "active" | "match" | 
 }
 
 function findSubSignature(entry: Entry, meta: ThreadMeta): string {
-  if (entry.k !== "process" && entry.k !== "delegation") return "";
+  if (entry.k !== "process" && entry.k !== "delegation" && entry.k !== "subagent") return "";
   if (!meta.activeFindEntryId && !meta.findMatchEntryIds?.size && !meta.findAutoExpandEntryIds?.size) return "";
   const parts: string[] = [];
   if (entry.k === "process") {
@@ -456,9 +461,6 @@ function Elapsed({ since, cls }: { since: number; cls: string }) {
   return <span className={cls}>{formatCompactDuration(secs)}</span>;
 }
 
-/** A saved turn keeps its own disclosure and speech state, separate from the live tab. */
-const SnapshotContext = createContext<{ hostScopeId: string | undefined } | null>(null);
-
 function threadOpenKey(agentId: string, id: string) {
   return `thread:${agentId}:${id}`;
 }
@@ -469,20 +471,17 @@ function useFindAwareOpen(
   id: string,
   autoExpandKey: string | null | undefined,
 ): [boolean, () => void] {
-  const snapshot = useContext(SnapshotContext);
-  const [storedOpen, setStored] = useThreadOpenState(snapshot ? null : threadOpenKey(agentId, id));
+  const [storedOpen, setStored] = useThreadOpenState(threadOpenKey(agentId, id));
   const [suppressedKey, setSuppressedKey] = useState<string | null>(null);
   const effectiveKey = autoExpandKey ?? null;
-  const autoOpen = effectiveKey !== null && suppressedKey !== effectiveKey;
-  const open = !!storedOpen || autoOpen;
+  // A manual collapse only applies to this visit. Moving to another result
+  // restores the saved preference and makes a future visit reveal the hit.
+  if (suppressedKey !== null && suppressedKey !== effectiveKey) setSuppressedKey(null);
+  const open = effectiveKey === null ? !!storedOpen : suppressedKey !== effectiveKey;
   const toggle = useCallback(() => {
-    if (autoOpen && !storedOpen) {
-      setSuppressedKey(effectiveKey);
-      return;
-    }
-    if (suppressedKey !== null) setSuppressedKey(null);
-    setStored(!storedOpen);
-  }, [autoOpen, effectiveKey, storedOpen, suppressedKey, setStored]);
+    if (effectiveKey === null) setStored(!storedOpen);
+    else setSuppressedKey(open ? effectiveKey : null);
+  }, [effectiveKey, open, setStored, storedOpen]);
   return [open, toggle];
 }
 
@@ -1814,6 +1813,7 @@ const ToolRowBody = memo(function ToolRowBody({
   return (
     <div
       className="tool-wrap"
+      data-retain-row={fullOut ? "" : undefined}
       data-status={item.status}
       data-find-entry={item.id}
       data-find-hit={findState}
@@ -2082,6 +2082,10 @@ const ThinkBody = memo(function ThinkBody({
   );
 });
 
+const STEP_ARRIVAL_TTL_MS = 320;
+const stepKey = (step: ProcessStep) => step.id;
+const unitKey = (unit: ThreadUnit) => unit.key;
+
 // Reserve one line per folded tool below the initial viewport. Each row
 // mounts once, without reconciling the entire process on every batch.
 type PendingTools = Map<Element, () => void>;
@@ -2207,103 +2211,101 @@ function ProcessSteps({
   active: boolean;
   open: boolean;
 }) {
-  // Only animate steps that arrive while the reader has the group open.
-  const [seenSteps, setSeenSteps] = useState(() => new Set(active ? steps.map((step) => step.id) : []));
-  const streamHidden = useStreamHidden(active);
-  const wasHidden = useRef(streamHidden);
-  const catchingUp = streamHidden || wasHidden.current;
-  const unseenStepIds = useMemo(
-    () => (active ? steps.filter((s) => !seenSteps.has(s.id)).map((s) => s.id) : []),
-    [active, steps, seenSteps],
-  );
-  useEffect(() => {
-    wasHidden.current = streamHidden;
-    if (unseenStepIds.length === 0) return;
-    const remember = () => setSeenSteps((seen) => new Set([...seen, ...unseenStepIds]));
-    if (catchingUp) {
-      remember();
-      return;
-    }
-    const timer = setTimeout(remember, 320);
-    return () => clearTimeout(timer);
-  }, [catchingUp, streamHidden, unseenStepIds]);
+  // Give each arrival its own deadline even while the group keeps growing.
+  const stepIds = useMemo(() => (active ? steps.map(stepKey) : []), [active, steps]);
+  const { freshIds } = useThreadArrivals(actions.agent.id, active, stepIds, false, STEP_ARRIVAL_TTL_MS);
   const tasks = meta.nativeTasks;
+  const list = useRef<HTMLDivElement>(null);
+  // Plan renders nothing for an empty update. Only include measurable rows,
+  // so a transient empty plan cannot shift every subsequent measurement.
+  const rows = useMemo(() => steps.filter((step) => step.k !== "plan" || step.item.entries.length), [steps]);
+  // Defer the folded controls in medium groups. Longer groups already
+  // mount only the viewport. A second queue would delay interactive rows.
+  const windowed = rows.length > INITIAL_TOOL_ROWS * 3;
+  const [anchor] = useState(() => {
+    const saved = readScrollMemory(actions.agent.id);
+    return !saved?.pinned ? saved?.anchor?.entryId : undefined;
+  });
   const api = useShell();
   const hidden = useTabHidden();
-  const queue = usePendingTools(steps, actions.agent.id, active, open && !hidden);
+  const queue = usePendingTools(steps, actions.agent.id, active || windowed, open && !hidden && !windowed);
   const choices = queue && api.ui.getState().open;
   return (
-    <div className="act-body proc-body">
-      {steps.map((step) => {
-        const isFresh = active && !catchingUp && !seenSteps.has(step.id);
-        const findState = itemFindState(step.id, meta);
-        const autoExpandKey = itemAutoExpandKey(step.id, meta);
-        if (step.k === "tool") {
-          const item = step.item;
-          const row = (
-            <ToolRow
+    <div className="act-body proc-body" ref={list}>
+      <MeasuredRows
+        parent={list}
+        items={rows}
+        rowKey={stepKey}
+        freshIds={freshIds}
+        estimate={36}
+        enabled={windowed}
+        target={meta.activeFindEntryId ?? anchor}
+        render={(step) => {
+          const isFresh = freshIds.has(step.id);
+          const findState = itemFindState(step.id, meta);
+          const autoExpandKey = itemAutoExpandKey(step.id, meta);
+          if (step.k === "tool") {
+            const item = step.item;
+            const row = (
+              <ToolRow
+                key={step.id}
+                backgroundCount={tasks?.byItem.get(step.id)}
+                connected={tasks?.live}
+                item={item}
+                actions={actions}
+                live={item.status === "running"}
+                fresh={isFresh}
+                findState={findState}
+                autoExpandKey={autoExpandKey}
+              />
+            );
+            if (windowed || !queue?.ids.has(step.id)) return row;
+            // Only single-line, folded tools have a predictable footprint.
+            const eager = Boolean(
+              active ||
+                findState ||
+                autoExpandKey ||
+                choices?.[`thread:${actions.agent.id}:tool:${step.id}`] ||
+                item.status !== "completed" ||
+                item.diffs.length ||
+                isCodemodeToolCall(item) ||
+                item.locations.some((loc) => TOOL_IMAGE_PATH.test(loc.path)),
+            );
+            return (
+              <DeferredTool key={step.id} pending={queue.pending} item={item} eager={eager}>
+                {row}
+              </DeferredTool>
+            );
+          }
+          if (step.k === "prose") {
+            return (
+              <MessageFoldContext.Provider key={step.id} value={threadOpenKey(actions.agent.id, `message:${step.id}`)}>
+                <ProseEntry e={step} actions={actions} fresh={false} canRestore={false} findState={findState} />
+              </MessageFoldContext.Provider>
+            );
+          }
+          return step.k === "plan" ? (
+            <Plan
               key={step.id}
-              backgroundCount={tasks?.byItem.get(step.id)}
-              connected={tasks?.live}
-              item={item}
-              actions={actions}
-              live={item.status === "running"}
+              item={step.item}
               fresh={isFresh}
+              findState={findState}
+              autoExpandKey={autoExpandKey}
+              nested
+            />
+          ) : (
+            <Think
+              key={step.id}
+              e={step}
+              actions={actions}
+              fresh={isFresh}
+              nested
               findState={findState}
               autoExpandKey={autoExpandKey}
             />
           );
-          if (!queue?.ids.has(step.id)) return row;
-          // Only single-line, folded tools have a predictable footprint.
-          const eager = Boolean(
-            active ||
-              findState ||
-              autoExpandKey ||
-              choices?.[`thread:${actions.agent.id}:tool:${step.id}`] ||
-              item.status !== "completed" ||
-              item.diffs.length ||
-              isCodemodeToolCall(item) ||
-              item.locations.some((loc) => TOOL_IMAGE_PATH.test(loc.path)),
-          );
-          return (
-            <DeferredTool key={step.id} pending={queue.pending} item={item} eager={eager}>
-              {row}
-            </DeferredTool>
-          );
-        }
-        if (step.k === "prose") {
-          return (
-            <ProseEntry
-              key={step.id}
-              e={step}
-              actions={actions}
-              fresh={false}
-              canRestore={false}
-              findState={findState}
-            />
-          );
-        }
-        return step.k === "plan" ? (
-          <Plan
-            key={step.id}
-            item={step.item}
-            fresh={isFresh}
-            findState={findState}
-            autoExpandKey={autoExpandKey}
-            nested
-          />
-        ) : (
-          <Think
-            key={step.id}
-            e={step}
-            actions={actions}
-            fresh={isFresh}
-            nested
-            findState={findState}
-            autoExpandKey={autoExpandKey}
-          />
-        );
-      })}
+        }}
+      />
     </div>
   );
 }
@@ -3059,6 +3061,33 @@ function RateLimitRetryButton({
   );
 }
 
+function ErrorDetails({
+  item,
+  autoExpandKey,
+  children,
+}: {
+  item: ItemOf<"error">;
+  autoExpandKey: string | null;
+  children: ReactNode;
+}) {
+  const t = useT();
+  const [open, toggle] = useFindAwareOpen(item.agentId, `error:${item.id}`, autoExpandKey);
+  return (
+    <Disclosure
+      variant="pill"
+      className="err-details"
+      summary={t("error.details")}
+      open={open}
+      onToggle={(next) => {
+        // Native details also fires toggle for a programmatic change to open.
+        if (next !== open) toggle();
+      }}
+    >
+      {children}
+    </Disclosure>
+  );
+}
+
 function ErrorEntryCard({
   e,
   actions,
@@ -3066,8 +3095,10 @@ function ErrorEntryCard({
   canRestore,
   authRecovered,
   findState,
+  autoExpandKey,
 }: {
   e: Extract<Entry, { k: "fail" }>;
+  autoExpandKey: string | null;
   actions: ThreadActions;
   fresh: boolean;
   canRestore: boolean;
@@ -3607,7 +3638,7 @@ function ErrorEntryCard({
       {pres.reasonPreview ? <div className="cs err-msg err-reason">{pres.reasonPreview}</div> : null}
 
       {pres.hasDetails ? (
-        <Disclosure variant="pill" className="err-details" summary={t("error.details")}>
+        <ErrorDetails item={item} autoExpandKey={autoExpandKey}>
           <div className="err-details-head">
             <div className="err-details-pills">
               <span className="err-code-pill mono">{item.code}</span>
@@ -3621,7 +3652,7 @@ function ErrorEntryCard({
             </button>
           </div>
           {pres.collapsedDetail ? <pre className="err-details-pre">{pres.collapsedDetail}</pre> : null}
-        </Disclosure>
+        </ErrorDetails>
       ) : null}
 
       {visible.length > 0 || overflow.length > 0 ? (
@@ -4136,6 +4167,7 @@ const EntryView = memo(
             fresh={fresh}
             canRestore={canRestore}
             authRecovered={authRecovered}
+            autoExpandKey={findAutoExpandKey}
             findState={findState}
           />
         );
@@ -4201,12 +4233,27 @@ const EntryView = memo(
             <ComputerLiveCard item={e.item} actions={actions} fresh={fresh} fromLive={!!e.computerLive} />
           </div>
         );
-      case "subagent":
+      case "subagent": {
+        // In a batch the first item's ID also names the entry. Only the row
+        // should own that ID, or scrolling and highlighting select its siblings.
+        const single = e.items.length === 1;
         return (
-          <div className="find-entry-wrap" data-find-entry={e.id} data-find-hit={findState}>
-            <SubagentCard items={e.items} actions={actions} fresh={fresh} />
+          <div
+            className="find-entry-wrap"
+            data-find-entry={single ? e.id : undefined}
+            data-find-hit={single ? findState : undefined}
+          >
+            <SubagentCard
+              items={e.items}
+              actions={actions}
+              fresh={fresh}
+              autoExpandKey={findState === "active" ? (meta.activeFindEntryId ?? null) : findAutoExpandKey}
+              findVisitKey={findAutoExpandKey}
+              findStateForItem={findState ? (id) => itemFindState(id, meta) : undefined}
+            />
           </div>
         );
+      }
       case "forkMarker":
         return <ForkMarker item={e.item} actions={actions} hasPendingNativeFork={hasPendingNativeFork} fresh={fresh} />;
       case "carriedContext":
@@ -4537,21 +4584,27 @@ function sumThreadRenderWeight(units: readonly ThreadUnit[]): number {
 
 // One Host update can settle a tool, replace a reply and retire its status
 // row together. Only the shared prefix is safe to keep in both indexes.
-function firstChangedEntry(previous: readonly Entry[], entries: readonly Entry[]): number {
+type EntryPrefix = { entries: readonly Entry[]; length: number };
+function firstChangedEntry(previous: readonly Entry[], entries: readonly Entry[], prefix?: EntryPrefix): number {
+  if (prefix?.entries === previous) return prefix.length;
   const limit = Math.min(previous.length, entries.length);
   let index = 0;
   while (index < limit && previous[index] === entries[index]) index++;
   return index;
 }
 
-function groupThreadEntries(entries: readonly Entry[], previous: ThreadUnitState): ThreadUnitState {
+function groupThreadEntries(
+  entries: readonly Entry[],
+  previous: ThreadUnitState,
+  prefix?: EntryPrefix,
+): ThreadUnitState {
   if (previous.entries === entries) return previous;
   if (previous.entries.length === 0) {
     const units = groupThreadEntriesFull(entries);
     return { entries, units, renderWeight: sumThreadRenderWeight(units) };
   }
 
-  const changedAt = firstChangedEntry(previous.entries, entries);
+  const changedAt = firstChangedEntry(previous.entries, entries, prefix);
   if (changedAt === previous.entries.length && changedAt === entries.length) {
     return { ...previous, entries };
   }
@@ -4567,9 +4620,11 @@ function groupThreadEntries(entries: readonly Entry[], previous: ThreadUnitState
   }
   const previousTail = previous.units.slice(rebuildUnitIndex);
   const rebuilt = groupThreadEntriesFull(entries.slice(rebuildStart), previousTail);
+  const units = previous.units.slice(0, rebuildUnitIndex);
+  for (const unit of rebuilt) units.push(unit);
   return {
     entries,
-    units: [...previous.units.slice(0, rebuildUnitIndex), ...rebuilt],
+    units,
     renderWeight: previous.renderWeight - sumThreadRenderWeight(previousTail) + sumThreadRenderWeight(rebuilt),
   };
 }
@@ -4677,7 +4732,7 @@ function renderThreadUnit(
   const content = renderEntry(unit.entry, actions, meta, freshIds, turnsWithProseFoot);
   if (unit.entry.k === "user" || unit.entry.k === "prose") {
     return (
-      <MessageFoldContext.Provider key={unit.key} value={`thread:${actions.agent.id}:message:${unit.entry.id}`}>
+      <MessageFoldContext.Provider key={unit.key} value={threadOpenKey(actions.agent.id, `message:${unit.entry.id}`)}>
         {content}
       </MessageFoldContext.Provider>
     );
@@ -4734,6 +4789,117 @@ function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor):
   return scroller.scrollTop + (rect.top - viewport.top) / scale - offset;
 }
 
+type ThreadKeySnapshot = {
+  agentId: string;
+  units: readonly ThreadUnit[];
+  measured: { has(key: string): boolean };
+  getItemKey: (index: number) => string | number;
+};
+
+// Changing getItemKey invalidates all measurements, even if just the visible
+// reply settled. ResizeObserver owns the height of measured rows. Unmeasured
+// edits still need a fresh estimate, as do insertions and changes in order.
+export function threadItemKeyGetter(
+  agentId: string,
+  units: readonly ThreadUnit[],
+  previous: ThreadKeySnapshot | null,
+): ThreadKeySnapshot["getItemKey"] {
+  if (previous?.agentId === agentId && previous.units.length === units.length) {
+    let index = 0;
+    for (; index < units.length; index++) {
+      const unit = units[index];
+      const prior = previous.units[index];
+      if (unit === prior) continue;
+      if (!unit || unit.key !== prior?.key || !previous.measured.has(unit.key)) break;
+    }
+    if (index === units.length) return previous.getItemKey;
+  }
+  // A stable callback must not hold on to an old conversation's message bodies.
+  const keys = units.map((unit) => unit.key);
+  return (index) => keys[index] ?? index;
+}
+
+// End anchoring preserves the reader's position when a page is inserted or
+// evicted. With stable edges it would also ask for the whole list's height on
+// every individual resize, even with automatic end-following disabled.
+export function threadScrollAnchor(
+  pinned: boolean,
+  units: readonly ThreadUnit[],
+  previous: readonly ThreadUnit[] | undefined,
+): "start" | "end" {
+  if (pinned || !previous) return "start";
+  return units.length !== previous.length ||
+    units[0]?.key !== previous[0]?.key ||
+    units.at(-1)?.key !== previous.at(-1)?.key
+    ? "end"
+    : "start";
+}
+
+// While a pane is between layouts, a zero rect would discard the active range.
+// Keep the last usable viewport (or initialRect) so a prepend still follows row keys.
+const observeThreadRect: typeof observeElementRect = (instance, notify) =>
+  observeElementRect(instance, (rect) => {
+    if (rect.width > 0 && rect.height > 0) notify(rect);
+  });
+
+// A nested MeasuredRows can retain its own selection and focused buttons only
+// while their outer unit exists. Track the mounted rows touched by the native
+// range (including groups between its endpoints), independently of scrolling.
+function useRetainedThreadRows(
+  listRef: RefObject<HTMLDivElement | null>,
+  units: readonly ThreadUnit[],
+  hidden: boolean,
+) {
+  type RetainedRow = { key: string; index: number };
+  const [rows, setRows] = useState<RetainedRow[]>([]);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || hidden) return;
+    const doc = list.ownerDocument;
+    const sync = () => {
+      const selection = doc.getSelection();
+      const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+      const focus = doc.activeElement;
+      const next: RetainedRow[] = [];
+      if (list.contains(focus) || range?.intersectsNode(list)) {
+        for (const row of list.children) {
+          if (!(row instanceof HTMLElement) || (!row.contains(focus) && !range?.intersectsNode(row))) continue;
+          const key = row.dataset.unitKey;
+          if (key !== undefined) next.push({ key, index: Number(row.dataset.index) });
+        }
+      }
+      setRows((prev) =>
+        prev.length === next.length && prev.every((row, i) => row.key === next[i]?.key && row.index === next[i]?.index)
+          ? prev
+          : next,
+      );
+    };
+    const blur = (event: FocusEvent) => {
+      if (event.relatedTarget instanceof Node && list.contains(event.relatedTarget)) return;
+      sync();
+    };
+    sync();
+    list.addEventListener("focusin", sync);
+    list.addEventListener("focusout", blur);
+    doc.addEventListener("selectionchange", sync);
+    return () => {
+      list.removeEventListener("focusin", sync);
+      list.removeEventListener("focusout", blur);
+      doc.removeEventListener("selectionchange", sync);
+    };
+  }, [hidden, listRef]);
+  return useMemo(() => {
+    if (rows.every(({ key, index }) => units[index]?.key === key)) return rows.map((row) => row.index);
+    // A prepend can shift every position while the interaction survives.
+    const keys = new Set(rows.map((row) => row.key));
+    const indexes: number[] = [];
+    units.forEach((unit, i) => {
+      if (keys.has(unit.key)) indexes.push(i);
+    });
+    return indexes;
+  }, [rows, units]);
+}
+
 interface VirtualThreadWindow {
   items: VirtualItem[];
   indexes: number[];
@@ -4774,10 +4940,20 @@ const VirtualizedThreadUnits = forwardRef<
   const cssZoomRef = useRef(cssZoom);
   cssZoomRef.current = cssZoom;
   const listRef = useRef<HTMLDivElement>(null);
-  const widthBucketRef = useRef(threadWidthBucket(DEFAULT_VIRTUAL_RECT.width));
   const [mountedScrollEl, setMountedScrollEl] = useState<HTMLDivElement | null>(() => scrollRef.current);
+  const [initialRect] = useState(() => {
+    const el = mountedScrollEl ?? scrollRef.current;
+    if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+      return { width: el.clientWidth, height: el.clientHeight };
+    }
+    return defaultInitialVirtualRect();
+  });
+
+  const [estimateBucket, setEstimateBucket] = useState(() => threadWidthBucket(initialRect.width));
+  const widthBucketRef = useRef(estimateBucket);
   const [scrollMargin, setScrollMargin] = useState(0);
   const lastWindow = useRef<VirtualThreadWindow | null>(null);
+  const jumpRows = useRef<Map<VirtualItem["key"], number> | null>(null);
   const refineRafRef = useRef<number | null>(null);
   const agentIdRef = useRef(actions.agent.id);
   agentIdRef.current = actions.agent.id;
@@ -4816,7 +4992,11 @@ const VirtualizedThreadUnits = forwardRef<
     if (!list || !scroller || tabHidden) return;
     const measureMargin = () => {
       if (scroller.clientHeight <= 0) return;
-      widthBucketRef.current = threadWidthBucket(scroller.clientWidth);
+      const width = scroller.clientWidth;
+      if (width > 0) {
+        widthBucketRef.current = threadWidthBucket(width);
+        if (!isShellResizing()) setEstimateBucket(widthBucketRef.current);
+      }
       // Compute layout-space margin via `offsetTop` chain up to `.scroll` (`position: relative`) so
       // GPU `transform`/`translate` animations on `.col` (keyboard / compact composer) never corrupt `scrollMargin`.
       let layoutOffset = 0;
@@ -4854,8 +5034,12 @@ const VirtualizedThreadUnits = forwardRef<
         stopKeyboardAnim();
       };
     }
-    // Observe only the scroller and siblings above `list` (never `list.parentElement` `.col`, which grows
-    // on every streaming token and would trigger synchronous layout thrash at 60fps).
+    // Keep recording measured heights at their actual width during a drag.
+    // Rebuild the unseen history only once, using the last observed bucket.
+    const stopResize = subscribeShellResizing((resizing) => {
+      if (!resizing) setEstimateBucket(widthBucketRef.current);
+    });
+    // Observe the scroller and preceding siblings only. The column grows on every streaming token.
     const ro = new ResizeObserver(measureMargin);
     const observeSiblings = () => {
       ro.disconnect();
@@ -4880,35 +5064,44 @@ const VirtualizedThreadUnits = forwardRef<
     if (parent && mo) mo.observe(parent, { childList: true });
     return () => {
       stopKeyboardAnim();
+      stopResize();
       mo?.disconnect();
       ro.disconnect();
     };
   }, [cssZoom, mountedScrollEl, scrollRef, tabHidden]);
 
-  // Attach can supply the real pane width a commit later. Keep estimates
-  // stable so that measuring the top inset doesn't reflow the unseen prefix.
-  const [initialRect] = useState(() => {
-    const el = mountedScrollEl ?? scrollRef.current;
-    if (el && el.clientWidth > 0 && el.clientHeight > 0) {
-      return { width: el.clientWidth, height: el.clientHeight };
-    }
-    return defaultInitialVirtualRect();
-  });
+  const estimateUnit = useMemo(() => {
+    // A resize above the reader may make the virtualizer walk every following
+    // row several times in one observer delivery. Keep the fallback estimate
+    // stable for this layout. Actual measurements still take precedence in
+    // itemSizeCache. A new list, conversation or width gets a fresh buffer.
+    const estimates = new Float64Array(units.length);
+    return (index: number) => {
+      const previous = estimates[index];
+      if (previous) return previous;
+      const unit = units[index];
+      if (!unit) return 64;
+      const key = threadHeightCacheKey(actions.agent.id, estimateBucket, unit.key);
+      const height = THREAD_ROW_HEIGHT_CACHE.get(key) ?? estimateUnitHeight(unit, estimateBucket);
+      estimates[index] = height;
+      return height;
+    };
+  }, [actions.agent.id, estimateBucket, units]);
 
-  const estimateBucket = threadWidthBucket(initialRect.width);
-
-  const estimateUnit = useCallback(
-    (index: number) => {
-      const u = units[index];
-      if (!u) return 64;
-      const cached = THREAD_ROW_HEIGHT_CACHE.get(threadHeightCacheKey(agentIdRef.current, estimateBucket, u.key));
-      if (cached !== undefined) return cached;
-      return estimateUnitHeight(u, estimateBucket);
-    },
-    [units, estimateBucket],
+  // TanStack memoizes offsets by getItemKey identity, independently of estimateSize.
+  // Change the getter on a bucket transition while retaining the measured item keys.
+  const committedBucket = useRef(estimateBucket);
+  const committedMargin = useRef(scrollMargin);
+  const committedKeys = useRef<ThreadKeySnapshot | null>(null);
+  const getItemKey = useMemo(
+    () =>
+      threadItemKeyGetter(
+        actions.agent.id,
+        units,
+        committedBucket.current === estimateBucket ? committedKeys.current : null,
+      ),
+    [actions.agent.id, estimateBucket, units],
   );
-
-  const getItemKey = useCallback((index: number) => units[index]?.key ?? index, [units]);
   const firstKey = units[0]?.key;
   const previousFirstKey = useRef(firstKey);
   const observedTop = useRef<number | null>(null);
@@ -5005,6 +5198,9 @@ const VirtualizedThreadUnits = forwardRef<
       // Preserve fractional line heights so the spacer matches the rows it replaces as the window moves.
       const unitKey = (el as HTMLElement).dataset?.unitKey;
       if (unitKey) {
+        // An exact estimate produces no resize callback. Consume that first
+        // observation too, so a later image or card resize still anchors.
+        if (entry && jumpRows.current?.get(unitKey) === rawHeight) jumpRows.current.delete(unitKey);
         // TanStack can rebuild estimates between rows of one ResizeObserver delivery.
         // Publishing a height before resizeItem compares it with the old estimate
         // would erase that row's scroll correction. Keep the whole batch consistent.
@@ -5116,8 +5312,20 @@ const VirtualizedThreadUnits = forwardRef<
     if (!fold) return;
     return afterThreadDisclosure(() => setFold(null));
   }, [fold]);
+  // A new estimate for the unmounted prefix can move the viewport by many
+  // screens. Keep the current rows for the commit that moves their spacer.
+  // Page changes already have their own anchor in the virtualizer.
+  const resizeWindow =
+    committedBucket.current !== estimateBucket &&
+    !tabHidden &&
+    committedKeys.current?.agentId === actions.agent.id &&
+    threadScrollAnchor(false, units, committedKeys.current.units) === "start" &&
+    lastWindow.current?.items.length
+      ? lastWindow.current.items
+      : null;
   const extractRange = useCallback<typeof defaultRangeExtractor>(
     (range) => {
+      if (resizeWindow && committedBucket.current !== estimateBucket) return resizeWindow.map((item) => item.index);
       const first = foldWindow?.[0];
       const last = foldWindow?.at(-1);
       if (
@@ -5131,7 +5339,7 @@ const VirtualizedThreadUnits = forwardRef<
         return foldWindow;
       return defaultRangeExtractor(range);
     },
-    [foldWindow, scrollRef],
+    [foldWindow, resizeWindow, estimateBucket, scrollRef],
   );
   const virtualizer = useVirtualizer({
     count: units.length,
@@ -5151,22 +5359,25 @@ const VirtualizedThreadUnits = forwardRef<
     scrollMargin,
     initialRect,
     initialOffset: computeInitialOffset,
-    // Anchor visible rows synchronously across older-turn prepends while reading (`!pinned`);
-    // while pinned to latest, switch to `"start"` so appends, sends, and turn folds never trigger
-    // a competing top-row anchor yank against `useThreadScroll`.
-    anchorTo: pinned ? "start" : "end",
+    // Row growth above the viewport is compensated separately below.
+    // useThreadScroll remains the only owner of the pinned tail.
+    anchorTo: threadScrollAnchor(pinned, units, committedKeys.current?.units),
     scrollEndThreshold: -1,
+    observeElementRect: observeThreadRect,
     observeElementOffset: observeOffset,
     scrollToFn,
   });
+  useLayoutEffect(() => {
+    committedKeys.current = { agentId: actions.agent.id, units, measured: virtualizer.itemSizeCache, getItemKey };
+  }, [actions.agent.id, units, virtualizer, getItemKey]);
   useLayoutEffect(() => {
     previousFirstKey.current = firstKey;
   }, [firstKey]);
 
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
     const scroller = scrollRef.current;
-    if (!scroller || tabHidden || scroller.clientHeight <= 0) return false;
-    if (scroller.dataset.restoringAnchor === "true" || hasReadingFold(scroller) || isKeyboardAnimating()) return false;
+    if (!scroller || tabHidden) return false;
+    if (jumpRows.current?.delete(item.key) && !pinned) return false;
     // While following, the browser already clamps to a shrinking bottom.
     // A delayed negative correction would apply the shrink a second time,
     // sometimes against a stale minimum height, then glide back down.
@@ -5179,10 +5390,18 @@ const VirtualizedThreadUnits = forwardRef<
     // drift never shoves middle-of-screen content down into a multi-frame chase. Already-measured rows
     // inside or spanning the viewport still return false so `useThreadScroll` owns live tail growth.
     const shouldAdjust = isFirstMeasure ? item.start < scrollOffset : item.end <= scrollOffset + 1;
-    if (shouldAdjust) {
-      markThreadScrollWrite(scroller);
-    }
-    return shouldAdjust;
+    // Live tail measurements never need compensation. Reading the viewport
+    // here before checking the range can force layout for each growing row.
+    if (
+      !shouldAdjust ||
+      scroller.dataset.restoringAnchor === "true" ||
+      hasReadingFold(scroller) ||
+      isKeyboardAnimating()
+    )
+      return false;
+    if (scroller.clientHeight <= 0) return false;
+    markThreadScrollWrite(scroller);
+    return true;
   };
 
   useImperativeHandle(
@@ -5250,7 +5469,6 @@ const VirtualizedThreadUnits = forwardRef<
   } else if (liveItems.length) {
     // Keep the virtualizer's stable index array across measurement updates.
     windowRows = { items: liveItems, indexes: virtualizer.getVirtualIndexes(), height: liveTotalSize };
-    if (!tabHidden) lastWindow.current = windowRows;
   } else {
     const items = previous?.items.filter((item) => item.index < units.length) ?? [];
     windowRows = {
@@ -5259,7 +5477,51 @@ const VirtualizedThreadUnits = forwardRef<
       height: Math.max(liveTotalSize, previous?.height ?? 0),
     };
   }
-  const { items: vItems, indexes, height: totalHeight } = windowRows;
+  const { items: vItems, indexes: windowIndexes, height: totalHeight } = windowRows;
+  const retained = useRetainedThreadRows(listRef, units, tabHidden);
+  const sameLayout = committedKeys.current?.getItemKey === getItemKey;
+  const scrolling = virtualizer.isScrolling;
+  useLayoutEffect(() => {
+    if (tabHidden || !sameLayout || !virtualizer.scrollElement || !scrolling || refineRafRef.current !== null) {
+      jumpRows.current = null;
+      return;
+    }
+    const old = lastWindow.current?.indexes;
+    if (!old || observedTop.current === null) return;
+    if ((windowIndexes[0] ?? 0) > (old.at(-1) ?? Infinity) || (old[0] ?? 0) > (windowIndexes.at(-1) ?? Infinity)) {
+      // A distant scroll replaced even the overscan. The new rows are
+      // already in normal flow at the requested offset. Cache their first
+      // sizes without moving the reader by the error in the estimates.
+      // Focused or selected rows can survive outside the old window.
+      const incoming = new Map<VirtualItem["key"], number>();
+      for (const item of vItems) {
+        if (!retained.includes(item.index)) incoming.set(item.key, item.size);
+      }
+      jumpRows.current = incoming;
+    }
+  }, [retained, sameLayout, scrolling, tabHidden, vItems, virtualizer, windowIndexes]);
+  useLayoutEffect(() => {
+    const oldMargin = committedMargin.current;
+    committedMargin.current = scrollMargin;
+    committedBucket.current = estimateBucket;
+    if (liveItems.length > 0 && !tabHidden) {
+      lastWindow.current = windowRows;
+    }
+    const offset = virtualizer.scrollOffset;
+    if (!resizeWindow || offset === null || !virtualizer.scrollElement) return;
+    // Overscan rows may still be estimates during a scroll. Match the visible
+    // row, leaving margin changes and actual row resizes to their usual owners.
+    const index = pinned ? resizeWindow.length - 1 : resizeWindow.findIndex((item) => item.end > offset);
+    const before = resizeWindow[index];
+    const after = liveItems[index];
+    if (!before || !after || before.key !== after.key) return;
+    const delta = (pinned ? after.end - before.end : after.start - before.start) - (scrollMargin - oldMargin);
+    if (!delta) return;
+    const top = Math.max(0, offset + delta);
+    virtualizer.scrollOffset = top;
+    markThreadScrollWrite(virtualizer.scrollElement);
+    virtualizer.scrollElement.scrollTop = top;
+  }, [estimateBucket, liveItems, pinned, resizeWindow, scrollMargin, tabHidden, virtualizer, windowRows]);
   // Releasing the old minimum in a synchronous row correction would resize
   // the observed parent column inside ResizeObserver delivery. Defer only
   // this floor, never the row offsets or the reader's scroll adjustment.
@@ -5269,13 +5531,24 @@ const VirtualizedThreadUnits = forwardRef<
   // WebKit can clamp scrollTop as rows leave the DOM, before their replacement
   // padding lands. Keep the virtual extent on the persistent list throughout
   // the swap. A minimum still lets streaming rows grow before measurement.
-  const first = vItems[0];
-  const last = vItems.at(-1);
+  // Keep the virtualizer's contiguous window for resize and fold anchoring.
+  // Only the rendered rows include interaction targets across a spacer.
+  const outside: VirtualItem[] = [];
+  for (const index of retained) {
+    if (index >= (vItems[0]?.index ?? 0) && index <= (vItems.at(-1)?.index ?? -1)) continue;
+    const item = virtualizer.measurementsCache[index];
+    if (item && item.key === units[index]?.key) outside.push(item);
+  }
+  const sparse = outside.length ? [...vItems, ...outside].sort((a, b) => a.index - b.index) : null;
+  const first = (sparse ?? vItems)[0];
+  const last = (sparse ?? vItems).at(-1);
   const tail = units.at(-1);
-  const liveTail = pinned && last?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
+  const liveTail =
+    pinned && vItems.at(-1)?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
   // Only the outer spacer needs the changing heights, except for iOS holds.
+  const indexes = sparse ? sparse.map((vi) => vi.index) : windowIndexes;
   const firstMargin = Math.min(0, before);
   const measureElement = virtualizer.measureElement;
   const rows = useMemo(() => {
@@ -5288,6 +5561,13 @@ const VirtualizedThreadUnits = forwardRef<
         prevUnit?.kind === "single" && prevUnit.entry.k === "prose" && Boolean(prevUnit.entry.foot);
       const isPrepended = unitIsPrepended(unit, prependedIds);
       const tailSlot = revealTail && index >= tailRevealStart ? String(index - tailRevealStart) : undefined;
+      const previous = sparse?.[position - 1];
+      const marginTop =
+        previous && previous.index + 1 < index
+          ? (sparse?.[position]?.start ?? previous.end) - previous.end
+          : position === 0
+            ? firstMargin
+            : 0;
       return (
         <div
           key={unit.key}
@@ -5300,7 +5580,7 @@ const VirtualizedThreadUnits = forwardRef<
           data-tail-reveal={tailSlot}
           ref={measureElement}
           // A held prepend correction on iOS can make the first offset negative.
-          style={position === 0 && firstMargin < 0 ? { marginTop: firstMargin } : undefined}
+          style={marginTop ? { marginTop } : undefined}
         >
           <ThreadUnitContent
             unit={unit}
@@ -5319,6 +5599,7 @@ const VirtualizedThreadUnits = forwardRef<
     revealTail,
     measureElement,
     firstMargin,
+    sparse,
     actions,
     meta,
     freshIds,
@@ -5330,14 +5611,14 @@ const VirtualizedThreadUnits = forwardRef<
       className="thread-vlist"
       onClickCapture={(event) => {
         if (event.target instanceof Element && event.target.closest(THREAD_DISCLOSURE_SELECTOR)) {
-          setFold({ firstKey, indexes: indexes.slice() });
+          setFold({ firstKey, indexes: windowIndexes.slice() });
         }
       }}
       style={{
         // Live previews and closing disclosures shrink between virtual measurements.
         // Let the mounted tail set the bottom while the thread follows it.
         minHeight:
-          liveTail || indexes === foldWindow || (foldWindow && pinned && last?.index === units.length - 1)
+          liveTail || windowIndexes === foldWindow || (foldWindow && pinned && last?.index === units.length - 1)
             ? undefined
             : minHeight,
         paddingTop: Math.max(0, before),
@@ -5364,7 +5645,7 @@ export const ThreadSnapshotTurn = memo(function ThreadSnapshotTurn({
   meta: ThreadMeta;
   hostScopeId?: string | undefined;
 }) {
-  const snapshot = useMemo(() => ({ hostScopeId }), [hostScopeId]);
+  const snapshot = useMemo(() => ({ hostScopeId, disclosures: new Map<string, boolean>() }), [hostScopeId]);
   const ref = useRef(entries);
   useLayoutEffect(() => {
     ref.current = entries;
@@ -5380,6 +5661,8 @@ export const ThreadSnapshotTurn = memo(function ThreadSnapshotTurn({
 
 export interface ThreadViewProps {
   entries: Entry[];
+  /** Verified by the pane during filtering. Other readers compare their own entries. */
+  entryPrefix?: EntryPrefix | undefined;
   actions: ThreadActions;
   meta: ThreadMeta;
   freshIds: Set<string>;
@@ -5390,6 +5673,8 @@ export interface ThreadViewProps {
   hasNewer?: boolean | undefined;
   revealTail?: boolean | undefined;
   scrollRef?: RefObject<HTMLDivElement | null>;
+  /** Inspector threads live below other content in a shared scrolling pane. */
+  flowParent?: RefObject<HTMLDivElement | null>;
 }
 
 export type ThreadFootState = {
@@ -5399,11 +5684,15 @@ export type ThreadFootState = {
   proseCount: number;
 };
 
-export function updateThreadFootState(entries: readonly Entry[], previous: ThreadFootState): ThreadFootState {
+export function updateThreadFootState(
+  entries: readonly Entry[],
+  previous: ThreadFootState,
+  prefix?: EntryPrefix,
+): ThreadFootState {
   if (previous.entries === entries) return previous;
   const startedAt = workbenchPerfStart();
 
-  const changedAt = firstChangedEntry(previous.entries, entries);
+  const changedAt = firstChangedEntry(previous.entries, entries, prefix);
 
   if (changedAt === previous.entries.length && changedAt === entries.length) {
     workbenchPerfEnd("threadFoot", startedAt, { count: entries.length, changed: 0 });
@@ -5415,61 +5704,47 @@ export function updateThreadFootState(entries: readonly Entry[], previous: Threa
     };
   }
 
-  let proseChanged = false;
-  for (let i = changedAt; i < previous.entries.length; i++) {
-    if (previous.entries[i]?.k === "prose") {
-      proseChanged = true;
-      break;
-    }
-  }
-  if (!proseChanged) {
-    for (let i = changedAt; i < entries.length; i++) {
-      if (entries[i]?.k === "prose") {
-        proseChanged = true;
-        break;
-      }
-    }
-  }
-  if (!proseChanged) {
-    workbenchPerfEnd("threadFoot", startedAt, { count: entries.length, changed: 0 });
-    return {
-      entries,
-      footTurns: previous.footTurns,
-      footTurnCounts: previous.footTurnCounts,
-      proseCount: previous.proseCount,
-    };
-  }
-
-  const footTurns = new Set(previous.footTurns);
-  const footTurnCounts = new Map(previous.footTurnCounts);
+  // A live reply changes the prose count without adding a footer. Clone
+  // the completed-turn collections only when a turn's footer count changes.
   let proseCount = previous.proseCount;
-  for (let i = changedAt; i < previous.entries.length; i++) {
-    const entry = previous.entries[i];
-    if (entry?.k !== "prose") continue;
-    proseCount--;
-    if (entry.foot) {
-      const nextCount = (footTurnCounts.get(entry.item.turnId) ?? 1) - 1;
-      if (nextCount > 0) footTurnCounts.set(entry.item.turnId, nextCount);
-      else {
-        footTurnCounts.delete(entry.item.turnId);
-        footTurns.delete(entry.item.turnId);
-      }
+  const deltas = new Map<string, number>();
+  const count = (rows: readonly Entry[], delta: number) => {
+    for (let i = changedAt; i < rows.length; i++) {
+      const entry = rows[i];
+      if (entry?.k !== "prose") continue;
+      proseCount += delta;
+      if (!entry.foot) continue;
+      const id = entry.item.turnId;
+      deltas.set(id, (deltas.get(id) ?? 0) + delta);
     }
-  }
-  for (let i = changedAt; i < entries.length; i++) {
-    const entry = entries[i];
-    if (entry?.k !== "prose") continue;
-    proseCount++;
-    if (entry.foot) {
-      footTurnCounts.set(entry.item.turnId, (footTurnCounts.get(entry.item.turnId) ?? 0) + 1);
-      footTurns.add(entry.item.turnId);
+  };
+  count(previous.entries, -1);
+  count(entries, 1);
+  let footTurns: Set<string> | undefined;
+  let footTurnCounts: Map<string, number> | undefined;
+  for (const [id, delta] of deltas) {
+    if (!delta) continue;
+    footTurns ??= new Set(previous.footTurns);
+    footTurnCounts ??= new Map(previous.footTurnCounts);
+    const next = (footTurnCounts.get(id) ?? 0) + delta;
+    if (next > 0) {
+      footTurnCounts.set(id, next);
+      footTurns.add(id);
+    } else {
+      footTurnCounts.delete(id);
+      footTurns.delete(id);
     }
   }
   workbenchPerfEnd("threadFoot", startedAt, {
     count: entries.length,
     changed: Math.max(0, entries.length - changedAt),
   });
-  return { entries, footTurns, footTurnCounts, proseCount };
+  return {
+    entries,
+    footTurns: footTurns ?? previous.footTurns,
+    footTurnCounts: footTurnCounts ?? previous.footTurnCounts,
+    proseCount,
+  };
 }
 
 /** Renders entries, stacking adjacent think/tools rows as one connected activity timeline. */
@@ -5486,6 +5761,7 @@ export const ThreadView = memo(
   forwardRef<ThreadViewHandle, ThreadViewProps>(function ThreadView(
     {
       entries,
+      entryPrefix,
       actions,
       meta,
       freshIds,
@@ -5495,16 +5771,17 @@ export const ThreadView = memo(
       hasMore = false,
       hasNewer = false,
       revealTail = false,
+      flowParent,
       scrollRef,
     },
     ref,
   ) {
     const previousUnitsRef = useRef<ThreadUnitState>({ entries: [], units: [], renderWeight: 0 });
     const unitState = useMemo(() => {
-      const next = groupThreadEntries(entries, previousUnitsRef.current);
+      const next = groupThreadEntries(entries, previousUnitsRef.current, entryPrefix);
       previousUnitsRef.current = next;
       return next;
-    }, [entries]);
+    }, [entries, entryPrefix]);
     const units = unitState.units;
     const renderWeight = unitState.renderWeight;
     const threadEntries = useRef(entries);
@@ -5518,10 +5795,10 @@ export const ThreadView = memo(
       proseCount: 0,
     });
     const threadFootState = useMemo(() => {
-      const next = updateThreadFootState(entries, threadFootStateRef.current);
+      const next = updateThreadFootState(entries, threadFootStateRef.current, entryPrefix);
       threadFootStateRef.current = next;
       return next;
-    }, [entries]);
+    }, [entries, entryPrefix]);
     const turnsWithProseFoot = threadFootState.footTurns;
     const hasProse = threadFootState.proseCount > 0;
     const agentId = actions.agent.id;
@@ -5611,7 +5888,7 @@ export const ThreadView = memo(
       [isVirtualized, scrollRef, units],
     );
 
-    return (
+    const content = (
       <ThreadEntriesContext.Provider value={threadEntries}>
         <VoiceConfigPrimer hasProse={hasProse} />
         {scrollRef && isVirtualized ? (
@@ -5628,6 +5905,22 @@ export const ThreadView = memo(
             revealTail={revealTail}
             turnsWithProseFoot={turnsWithProseFoot}
           />
+        ) : flowParent ? (
+          <MeasuredRows
+            parent={flowParent}
+            items={units}
+            rowKey={unitKey}
+            estimate={80}
+            render={(unit) => (
+              <ThreadUnitContent
+                unit={unit}
+                actions={actions}
+                meta={meta}
+                freshIds={freshIds}
+                turnsWithProseFoot={turnsWithProseFoot}
+              />
+            )}
+          />
         ) : (
           units.map((unit) => (
             <ThreadUnitContent
@@ -5642,5 +5935,6 @@ export const ThreadView = memo(
         )}
       </ThreadEntriesContext.Provider>
     );
+    return <StreamReconnectContext.Provider value={!!meta.reconnecting}>{content}</StreamReconnectContext.Provider>;
   }),
 );

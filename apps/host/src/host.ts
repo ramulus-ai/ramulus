@@ -36,7 +36,6 @@ import {
   type Snapshot,
   sortByExecutorOrder,
   type Workspace,
-  type WorkspaceTree,
 } from "@ramulus/core";
 import {
   agentExtension,
@@ -168,6 +167,7 @@ import { WorkspaceServiceProxy } from "./workspace/service-proxy.ts";
 import { type ResolveHostFn, SiteIconService } from "./workspace/site-icon.ts";
 import { TerminalWsGateway } from "./workspace/terminal-ws.ts";
 import { Terminals } from "./workspace/terminals.ts";
+import { WorkspaceTreePages } from "./workspace/tree-pages.ts";
 import { WorkspaceChangesWatcher } from "./workspace/watcher.ts";
 import { probeGhCli, readGitWorktreesFast, readWorktreesDirFingerprint } from "./workspace/worktree.ts";
 
@@ -182,6 +182,7 @@ interface WorkspaceScopeEntry {
   projectId: string;
   path: string;
   gitCommonDir: string | null;
+  repoKey: string | null;
 }
 
 interface HostScopeCache {
@@ -196,7 +197,7 @@ interface HostScopeCache {
 }
 
 interface HostCaches {
-  workspaceTree: CachedFetcher<string, { tree: WorkspaceTree; etag: string }>;
+  workspaceTree: WorkspaceTreePages;
   nativeSessions: CachedFetcher<string, NativeSessionSummary[]>;
   workspaceMutationEpoch(path: string): number;
   invalidateWorkspace(path?: string): void;
@@ -534,6 +535,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       projectId: ws.projectId,
       path: ws.path,
       gitCommonDir: ws.git?.gitCommonDir ?? null,
+      repoKey: ws.git?.repoKey ?? null,
     });
   };
   const hydrateWorkspaces = () => {
@@ -592,11 +594,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     },
   };
 
-  const workspaceTreeCache = new CachedFetcher<string, { tree: WorkspaceTree; etag: string }>({
-    ttlMs: 3_000,
-    maxEntries: 64,
-    ...(options.runtime?.now ? { now: options.runtime.now } : {}),
-  });
+  const workspaceTreeCache = new WorkspaceTreePages(options.runtime?.now, env.RAMULUS_WORKSPACE_TREE_PAGES === "1");
   const nativeSessionsCache = new CachedFetcher<string, NativeSessionSummary[]>({
     ttlMs: 15_000,
     maxEntries: 128,
@@ -606,7 +604,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const workspaceEpochs = new Map<string, number>();
   let worktreesRef: WorktreeService | null = null;
   let worktreeDiscoveryRef: WorktreeDiscoveryService | null = null;
-  const invalidateWorkspaceCaches = (workspacePath?: string) => {
+  const invalidateWorkspaceCaches = (workspacePath?: string, knownRepoKey?: string | null) => {
     if (!workspacePath) {
       globalWorkspaceEpoch += 1;
       workspaceEpochs.clear();
@@ -621,11 +619,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       workspaceEpochs.clear();
     }
     workspaceEpochs.set(normalized, (workspaceEpochs.get(normalized) ?? globalWorkspaceEpoch) + 1);
+    // Resolve the family before discarding cached metadata. File mutations
+    // must never turn a non-Git or unavailable path into a global flush.
+    const repoKey = knownRepoKey ?? workspaceMetaCache.read(workspacePath).git?.repoKey;
     workspaceMetaCache.invalidate(workspacePath);
     if (normalized !== workspacePath) workspaceMetaCache.invalidate(normalized);
     workspaceTreeCache.invalidatePrefix(`${workspacePath}\0`);
     workspaceTreeCache.invalidatePrefix(`${normalized}\0`);
-    worktreesRef?.invalidateTelemetry();
+    if (repoKey) worktreesRef?.invalidateTelemetry(repoKey);
   };
   const caches: HostCaches = {
     workspaceTree: workspaceTreeCache,
@@ -644,7 +645,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const workspaceWatcher = new WorkspaceChangesWatcher({
     resolveWorkspace: (workspaceId) => repo.workspace(workspaceId),
     onDirty: (workspaceId, workspacePath, reason, paths, fileSizes) => {
-      invalidateWorkspaceCaches(workspacePath);
+      invalidateWorkspaceCaches(workspacePath, scopeCache.workspace(workspaceId)?.repoKey);
       invalidateChangesCache(workspacePath);
       repo.delta({
         type: "workspace.changes.dirty",
@@ -678,7 +679,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         workspaceWatcher.dropWorkspace(ev.workspaceId);
         scopeCache.removeWorkspace(ev.workspaceId);
         if (cachedWs) {
-          invalidateWorkspaceCaches(cachedWs.path);
+          invalidateWorkspaceCaches(cachedWs.path, cachedWs.repoKey);
           workspaceEpochs.delete(resolve(cachedWs.path));
           invalidateChangesCache(cachedWs.path);
         }
@@ -746,14 +747,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         runtimeRef?.invalidateAllIdleSessions();
         break;
       case "worktreeOp.upserted":
-        invalidateWorkspaceCaches(ev.operation.targetPath);
+        invalidateWorkspaceCaches(ev.operation.targetPath, ev.operation.repoKey);
         if (ev.operation.sourceWorkspaceId) {
           const src = scopeCache.workspace(ev.operation.sourceWorkspaceId);
-          if (src) invalidateWorkspaceCaches(src.path);
+          if (src) invalidateWorkspaceCaches(src.path, src.repoKey);
         }
         if (ev.operation.workspaceId) {
           const target = scopeCache.workspace(ev.operation.workspaceId);
-          if (target) invalidateWorkspaceCaches(target.path);
+          if (target) invalidateWorkspaceCaches(target.path, target.repoKey);
         }
         break;
       case "item.upserted": {
@@ -772,10 +773,11 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
             // File edits/writes only change working-tree diffs, never `.git/HEAD` or sibling worktree topology.
             // Reserve git metadata invalidation for shell `execute` calls that may run git branch/worktree commands.
             if (item.toolKind === "execute") {
-              invalidateWorkspaceCaches(ws.path);
+              invalidateWorkspaceCaches(ws.path, ws.repoKey);
+            } else if (ws.repoKey) {
+              worktreesRef?.invalidateTelemetry(ws.repoKey);
             }
             invalidateChangesCache(ws.path);
-            worktreesRef?.invalidateTelemetry();
           }
         }
         break;
@@ -1249,6 +1251,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
   const companion = createCompanionHostModule({
+    relayUploadsEnabled: () => env.RAMULUS_RELAY_UPLOADS === "1",
     repo,
     executors,
     agentAccess,
@@ -1821,6 +1824,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
   const terminalWs = new TerminalWsGateway({
+    replayGaps: env.RAMULUS_TERMINAL_REPLAY_GAPS === "1",
     terminals,
     devices,
     allowedOrigins: () =>
@@ -1869,14 +1873,13 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     onRemoteReportEvent: (peerHostId, report) => {
       orchestrationRef?.onRemoteReport(peerHostId, report);
     },
-    onRemoteCompanionDelegationEvent: (peerHostId, delegation) => {
+    onRemoteCompanionDelegationEvent: (peerHostId, delegation, scope) => {
       health.runIsolatedAsync("companion", "remote_delegation_event", () =>
-        companion.onRemoteCompanionDelegationEvent(peerHostId, delegation),
+        companion.onRemoteCompanionDelegationEvent(peerHostId, delegation, scope),
       );
     },
-    onRemoteCompanionCatalogChanged: (peerHostId) => {
-      companion.onPeerOnline(peerHostId);
-    },
+    onRemoteCompanionCatalogChanged: (peerHostId) => companion.onRemoteCompanionCatalogChanged(peerHostId),
+    onPeerOnline: (peerHostId) => companion.onPeerOnline(peerHostId),
     ...(options.peerRouteFetch ? { routeFetch: options.peerRouteFetch } : {}),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
@@ -2008,6 +2011,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     hostId,
     hostName: config.hostName,
     getRuntimeItems: (id) => runtime.items(id),
+    getLiveItems: (id) => runtime.liveItems(id),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
   orchestration.attachHistory(history);
@@ -2511,9 +2515,9 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       void genui
         .pruneOrphanFilesAsync()
         .catch((error: unknown) => console.error("[host] startup genui orphan gc failed:", error));
-      health.runIsolated("maintenance", "startup_attachments_gc", () => {
-        attachments.gcOrphans();
-      });
+      health.runIsolatedAsync("maintenance", "startup_attachments_gc", () =>
+        attachments.collectOrphans(maintenanceAbort.signal),
+      );
       pruneToolOutputs();
     },
   ];
@@ -2595,9 +2599,9 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         }
       },
       () => {
-        health.runIsolated("maintenance", "attachments_gc", () => {
-          attachments.gcOrphans();
-        });
+        health.runIsolatedAsync("maintenance", "attachments_gc", () =>
+          attachments.collectOrphans(maintenanceAbort.signal),
+        );
       },
       async () => {
         try {
@@ -3237,12 +3241,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       const busyJobs = companionBusy + liveRuns + liveComputerSessions + liveTerminals + liveBrowserSessions;
       let nextScheduleAt: number | null = null;
       try {
-        for (const schedule of scheduler.schedules()) {
-          if (!schedule.enabled || schedule.deletedAt !== null || schedule.nextAt === null) continue;
-          if (nextScheduleAt === null || schedule.nextAt < nextScheduleAt) {
-            nextScheduleAt = schedule.nextAt;
-          }
-        }
+        nextScheduleAt = scheduler.nextScheduleAt();
       } catch (error) {
         health.record({
           subsystem: "observation",
@@ -3303,7 +3302,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       eventLoopMonitor.stop();
       scopeCache.clear();
       workspaceMetaCache.invalidateAll();
-      workspaceTreeCache.clear();
+      await workspaceTreeCache.close();
       nativeSessionsCache.clear();
       autoResume.close();
       orchestration.close();

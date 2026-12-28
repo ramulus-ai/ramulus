@@ -13,7 +13,7 @@ import { createShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { draftBlobStore } from "../state/draft-store.ts";
 import { activeKey, createGroup } from "../state/layout.ts";
-import { createUiStore, UiContext } from "../state/ui-store.ts";
+import { composerOf, createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
 import { DraftTargetBar, DraftTrayActions, type DraftWorktreeState } from "./DraftTargetPickers.tsx";
@@ -630,6 +630,7 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
   const worktreeCases = [
     { baseRef: "main", scenario: "text only" },
     { baseRef: "origin/main", scenario: "attachments" },
+    { baseRef: null, scenario: "manual account" },
     { baseRef: null, scenario: "retry" },
     { baseRef: null, scenario: "lost receipt" },
     { baseRef: null, scenario: "lost request" },
@@ -698,8 +699,12 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
       const read = vi.spyOn(client, "readAttachment");
       if (scenario === "retry") upload.mockRejectedValueOnce(new Error("Upload failed"));
       if (refs.length) await draftBlobStore.put(tabKey, blobKey, original);
-      ui.getState().set(() => ({
+      ui.getState().set((state) => ({
         ws: "w-renderer",
+        comp:
+          scenario === "manual account"
+            ? { ...state.comp, [tabKey]: { ...composerOf(state, tabKey), executor: "codex", executorTouched: true } }
+            : state.comp,
         groups: { "workbench@w-renderer": createGroup([tabKey]) },
         drafts: { [tabKey]: "Check branch" },
         draftMaterials: refs.length
@@ -752,6 +757,13 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
             </HostProvider>
           </I18nProvider>,
         );
+        const chooseProfile = async () => {
+          fireEvent.click(await screen.findByRole("menuitemradio", { name: /Profile · .*Codex/ }));
+        };
+        if (scenario === "manual account") {
+          fireEvent.click(screen.getByRole("button", { name: /^Auth ·/ }));
+          await chooseProfile();
+        }
         expect(readChanges).not.toHaveBeenCalled();
         fireEvent.click(screen.getByRole("button", { name: "New Worktree" }));
         const pop = within(document.querySelector<HTMLElement>(".wt-draft-pop")!);
@@ -802,6 +814,20 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
             carryChanges: scenario === "text only" ? "copy" : "none",
           }),
         );
+        if (scenario === "manual account") {
+          const review = await screen.findByRole("button", { name: "Choose account again" });
+          const destination = ui.getState().comp[tabKey]?.workspaceId;
+          expect(destination).toMatch(/^w-wt/);
+          expect(ui.getState().drafts[tabKey]).toBe("Check branch");
+          expect(ui.getState().draftMaterials[tabKey]).toHaveLength(2);
+          expect(ui.getState().submissions[tabKey]).toBeUndefined();
+          expect(upload).not.toHaveBeenCalled();
+          expect(screen.getByRole("button", { name: "Send" }).hasAttribute("disabled")).toBe(true);
+          fireEvent.click(review);
+          await chooseProfile();
+          expect(command.mock.calls.some(([type]) => type === "agent.create")).toBe(false);
+          fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        }
         if (scenario === "lost request") {
           await screen.findByText(/Worktree unconfirmed/);
           expect(sendButton.hasAttribute("aria-busy")).toBe(false);
@@ -834,6 +860,17 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
           if (scenario === "lost request") expect(creates[1]).toEqual(creates[0]);
         }
         const sent = command.mock.calls.find(([type]) => type === "agent.create")?.[1];
+        if (scenario === "manual account") {
+          expect(command.mock.calls.filter(([type]) => type === "agent.create")).toHaveLength(1);
+          expect(sent).toMatchObject({
+            authBindingOverride: {
+              kind: "isolated_profile",
+              profileId: "prof-codex-work",
+              expectedRevision: "profile-work-1",
+            },
+            text: "Check branch",
+          });
+        }
         if (refs.length) {
           const destination = upload.mock.calls.at(-1)![0];
           expect(upload.mock.calls.every(([id]) => id === destination)).toBe(true);

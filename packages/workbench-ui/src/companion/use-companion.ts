@@ -1312,8 +1312,29 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
     ),
   );
 
-  const [targets, setTargets] = useState<CompanionDelegationTarget[]>([]);
-  const [loadingTargets, setLoadingTargets] = useState(false);
+  const directory = useHostTree((s) => s.allCompanions ?? s.companions ?? EMPTY_COMPANIONS);
+  const origin = useMemo(() => {
+    if (!companionId) return;
+    const exact = directory.find((entry) => entry.companionId === companionId);
+    if (exact || companionId.includes("~")) return exact;
+    const matching = directory.filter((entry) => rawCompanionId(entry.companionId) === companionId);
+    return matching.length === 1 ? matching[0] : undefined;
+  }, [companionId, directory]);
+  const originHostId = origin?.hostId;
+  const originEpoch = origin?.dataEpoch;
+  const targetScope = useMemo(
+    () => ({ hostStore, companionId, originHostId, originEpoch }),
+    [hostStore, companionId, originHostId, originEpoch],
+  );
+  const request = useRef(0);
+  const [picker, setPicker] = useState<{
+    scope: typeof targetScope;
+    state: "loading" | "ready" | "failed";
+    rows: CompanionDelegationTarget[];
+  } | null>(null);
+  const currentPicker = picker?.scope === targetScope ? picker : null;
+  const targets = useMemo(() => currentPicker?.rows ?? [], [currentPicker]);
+  const loadingTargets = currentPicker?.state === "loading";
 
   const refresh = useCallback(async () => {
     if (!companionId) return [];
@@ -1324,27 +1345,43 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
     );
   }, [hostStore, companionId]);
 
-  const refreshTargets = useCallback(async () => {
-    if (!hostStore.client.companion) return [];
-    setLoadingTargets(true);
-    try {
-      const state = hostStore.getState();
-      const originHostId = companionId
-        ? (state.allCompanions ?? state.companions ?? []).find(
-            (c) => c.companionId === companionId || rawCompanionId(c.companionId) === rawCompanionId(companionId),
-          )?.hostId
-        : undefined;
-      const list = originHostId
-        ? await hostStore.client.companion.delegationTargets(originHostId)
-        : await hostStore.client.companion.delegationTargets();
-      setTargets(list);
-      return list;
-    } catch {
-      return [];
-    } finally {
-      setLoadingTargets(false);
-    }
-  }, [companionId, hostStore]);
+  const refreshTargets = useCallback(
+    async (waitForPeers = false) => {
+      const token = ++request.current;
+      const { hostStore, originHostId, originEpoch, companionId } = targetScope;
+      const client = hostStore.client.companion;
+      if (!client || (companionId && !originHostId)) {
+        setPicker({ scope: targetScope, state: "failed", rows: [] });
+        return [];
+      }
+      setPicker((prior) => ({
+        scope: targetScope,
+        state: "loading",
+        rows: prior?.scope === targetScope ? prior.rows : [],
+      }));
+      try {
+        const list =
+          (await runDedupedLoad(
+            hostStore,
+            JSON.stringify(["delegationTargets", originHostId, originEpoch, waitForPeers]),
+            0,
+            () =>
+              waitForPeers
+                ? client.delegationTargets({ waitForPeers, originHostId: originHostId ?? null })
+                : originHostId
+                  ? client.delegationTargets(originHostId)
+                  : client.delegationTargets(),
+          )) ?? [];
+        if (token !== request.current) return [];
+        setPicker({ scope: targetScope, state: "ready", rows: list });
+        return list;
+      } catch {
+        if (token === request.current) setPicker({ scope: targetScope, state: "failed", rows: [] });
+        return [];
+      }
+    },
+    [targetScope],
+  );
 
   useEffect(() => {
     if (!companionId || tabHidden) return;
@@ -1352,12 +1389,12 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
   }, [companionId, refresh, tabHidden]);
 
   const hasRemoteDelegation = delegations.some((d) => d.transportMode !== "local");
-  const fetchedTargetsForRef = useRef<string | null>(null);
+  const fetchedTargetsForRef = useRef<typeof targetScope | null>(null);
   useEffect(() => {
-    if (!companionId || tabHidden || !hasRemoteDelegation || fetchedTargetsForRef.current === companionId) return;
-    fetchedTargetsForRef.current = companionId;
+    if (!companionId || tabHidden || !hasRemoteDelegation || fetchedTargetsForRef.current === targetScope) return;
+    fetchedTargetsForRef.current = targetScope;
     void refreshTargets();
-  }, [companionId, hasRemoteDelegation, refreshTargets, tabHidden]);
+  }, [companionId, hasRemoteDelegation, refreshTargets, tabHidden, targetScope]);
 
   const startDelegation = useCallback(
     async (input: Omit<CommandInput<"companion.delegate.start">, "fromCompanionId">) => {
@@ -1402,6 +1439,8 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
     delegations,
     targets,
     loadingTargets,
+    targetState: currentPicker?.state ?? "idle",
+    originHostId,
     refresh,
     refreshTargets,
     startDelegation,
@@ -1584,25 +1623,19 @@ export function useCompanionArtifacts(companionId: string | null | undefined) {
 export function useCompanionLiveTrace(companionId: string | null | undefined, turnId: string | null | undefined) {
   const hostStore = useHostStore();
   const tabHidden = useTabHidden();
+  const enabled =
+    Boolean(companionId && turnId) && (!tabHidden || !isWorkbenchPerformanceFlagEnabled("inactivePaneDerivedWork"));
+  const snapshot = useCallback(
+    () =>
+      companionId && turnId
+        ? (hostStore.getState().companionLiveTraces?.[turnId] ?? EMPTY_LIVE_TRACE)
+        : EMPTY_LIVE_TRACE,
+    [hostStore, companionId, turnId],
+  );
   return useSyncExternalStore(
-    useCallback(
-      (l) =>
-        subscribeCompanionOrNoop(
-          hostStore,
-          companionId,
-          l,
-          !tabHidden || !isWorkbenchPerformanceFlagEnabled("inactivePaneDerivedWork"),
-        ),
-      [hostStore, companionId, tabHidden],
-    ),
-    useCallback(
-      () => (turnId ? (hostStore.getState().companionLiveTraces?.[turnId] ?? EMPTY_LIVE_TRACE) : EMPTY_LIVE_TRACE),
-      [hostStore, turnId],
-    ),
-    useCallback(
-      () => (turnId ? (hostStore.getState().companionLiveTraces?.[turnId] ?? EMPTY_LIVE_TRACE) : EMPTY_LIVE_TRACE),
-      [hostStore, turnId],
-    ),
+    useCallback((l) => subscribeCompanionOrNoop(hostStore, companionId, l, enabled), [hostStore, companionId, enabled]),
+    snapshot,
+    snapshot,
   );
 }
 
@@ -1615,18 +1648,72 @@ export function useCompanionTurnTrace(
   const hostStore = useHostStore();
   const pageSize = options?.pageSize ?? 50;
   const filter = options?.filter ?? "";
-  const [entries, setEntries] = useState<Record<string, unknown>[]>([]);
-  const [total, setTotal] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
+  const scope = useHostTree((s) => {
+    if (
+      !companionId ||
+      s.connection === "unauthorized" ||
+      hostStore.connectionForWorkspace?.(companionId) === "unauthorized"
+    )
+      return null;
+    const grant = hostStore.scopeForResource?.(companionId);
+    return grant ? cacheScopeKey(grant) : "";
+  });
+  const owner = useMemo(
+    () => ({ hostStore, scope, companionId, turnId, pageSize, filter }),
+    [hostStore, scope, companionId, turnId, pageSize, filter],
+  );
+  const empty = useMemo(
+    () => ({
+      source: owner,
+      identity: { scope, revision: 0 },
+      pages: [] as CompanionTurnTracePage["entries"][],
+      generation: undefined as string | undefined,
+      loaded: 0,
+      total: 0,
+      hasMore: false,
+      retired: null as WeakSet<CompanionTraceEntry> | null,
+    }),
+    [owner, scope],
+  );
+  const [history, setHistory] = useState(empty);
+  const cursor = useRef(empty);
+  const current = history.source === owner ? history : empty;
+  const stream = useCompanionLiveTrace(companionId, scope === null || filter.trim() ? null : turnId);
+  const liveEntries = useMemo(() => {
+    const retired = current.retired;
+    return retired ? stream.filter((item) => !retired.has(item)) : stream;
+  }, [stream, current.retired]);
+
+  // File offsets count persisted records only. Reopen paging when the live
+  // window rolls past that prefix or reconnect leaves an interior hole.
+  // The SDK can also evict this turn entirely when other turns become
+  // active. Retain only its observed high-water mark until the next reset.
+  const lastSeen = useRef({ identity: current.identity, end: 0 });
+  const coverage = useMemo(() => {
+    // Count distinct positions so replay order and duplicates cannot create
+    // or hide a hole. Only the bounded live window needs inspection.
+    const known = lastSeen.current.identity === current.identity ? lastSeen.current.end : 0;
+    let total = Math.max(current.total, current.loaded, known);
+    const suffix = new Set<number>();
+    for (const { seq } of liveEntries) {
+      if (seq < current.loaded) continue;
+      suffix.add(seq);
+      total = Math.max(total, seq + 1);
+    }
+    return { total, hasMore: current.hasMore || total > current.loaded + suffix.size };
+  }, [current, liveEntries]);
+  useLayoutEffect(() => {
+    lastSeen.current = { identity: current.identity, end: coverage.total };
+  }, [current.identity, coverage.total]);
   const [pending, setPending] = useState<"refresh" | "more" | null>(null);
   const request = useRef<AbortController | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const offsetRef = useRef(0);
 
   const fetchPage = useCallback(
     async (reset: boolean) => {
-      if (!companionId || !turnId || !hostStore.client.companion) return null;
-      const offset = reset ? 0 : offsetRef.current;
+      const client = hostStore.client.companion;
+      const previous = cursor.current;
+      if (!companionId || !turnId || !client || owner.scope === null || previous.source !== owner) return null;
       request.current?.abort();
       const controller = new AbortController();
       request.current = controller;
@@ -1639,17 +1726,60 @@ export function useCompanionTurnTrace(
           await Promise.resolve();
           if (signal.aborted) return null;
         }
-        const page: CompanionTurnTracePage = await hostStore.client.companion.turnTrace(companionId, turnId, {
-          signal,
-          offset,
-          limit: pageSize,
-          ...(filter.trim() ? { filter: filter.trim() } : {}),
-        });
-        if (signal.aborted) return null;
-        setEntries((prev) => (reset ? page.entries : [...prev, ...page.entries]));
-        offsetRef.current = offset + page.entries.length;
-        setTotal(page.total);
-        setHasMore(page.hasMore);
+        const read = async (offset: number, limit: number) => {
+          const page = await client.turnTrace(companionId, turnId, {
+            signal,
+            offset,
+            limit,
+            ...(filter.trim() ? { filter: filter.trim() } : {}),
+          });
+          return signal.aborted ? null : page;
+        };
+        // Older Hosts omit the generation. Verify one overlapping entry
+        // before extending their pages without advancing the file offset twice.
+        const offset = reset ? 0 : previous.loaded;
+        const boundary =
+          !previous.generation && offset > 0 && (previous.total > offset || !previous.hasMore)
+            ? previous.pages.at(-1)?.at(-1)
+            : undefined;
+        let page = await read(offset - (boundary ? 1 : 0), boundary ? Math.min(500, pageSize + 1) : pageSize);
+        if (!page || signal.aborted) return null;
+        const changed =
+          previous.loaded > 0 &&
+          (page.generation !== previous.generation ||
+            page.total < previous.total ||
+            page.total < previous.loaded ||
+            (boundary && JSON.stringify(boundary) !== JSON.stringify(page.entries[0])));
+        let base = previous;
+        if (changed) {
+          // Discard stale pages, search/disclosure state and the live suffix
+          // before another read. A failed restart must leave no mixed rows.
+          base = {
+            ...empty,
+            identity: { scope: owner.scope, revision: previous.identity.revision + 1 },
+            retired: new WeakSet(hostStore.getState().companionLiveTraces?.[turnId] ?? []),
+          };
+          cursor.current = base;
+          setHistory(base);
+          if (offset > 0) {
+            setPending("refresh");
+            page = await read(0, pageSize);
+            if (!page || signal.aborted) return null;
+          }
+        } else if (boundary) {
+          page = { ...page, entries: page.entries.slice(1) };
+        }
+        const replace = changed || offset === 0;
+        const next = {
+          ...base,
+          pages: replace ? [page.entries] : page.entries.length ? [...base.pages, page.entries] : base.pages,
+          generation: page.generation,
+          loaded: (replace ? 0 : offset) + page.entries.length,
+          total: page.total,
+          hasMore: page.hasMore,
+        };
+        cursor.current = next;
+        setHistory(next);
         return page;
       } catch (err) {
         if (!signal.aborted) setError(formatUserError(err));
@@ -1661,29 +1791,30 @@ export function useCompanionTurnTrace(
         }
       }
     },
-    [filter, hostStore, pageSize, companionId, turnId],
+    [filter, hostStore, pageSize, companionId, turnId, owner, empty],
   );
 
-  useEffect(() => {
-    offsetRef.current = 0;
-    setEntries([]);
-    setTotal(0);
-    setHasMore(false);
-    if (companionId && turnId) {
+  useLayoutEffect(() => {
+    cursor.current = empty;
+    setHistory(empty);
+    setError(null);
+    if (companionId && turnId && owner.scope !== null) {
       void fetchPage(true);
     } else {
       setPending(null);
     }
     return () => request.current?.abort();
-  }, [fetchPage, companionId, turnId]);
+  }, [fetchPage, companionId, turnId, owner, empty]);
 
   const loadMore = useCallback(() => fetchPage(false), [fetchPage]);
   const refresh = useCallback(() => fetchPage(true), [fetchPage]);
 
   return {
-    entries,
-    total,
-    hasMore,
+    loaded: current.loaded,
+    owner: current.identity,
+    pages: current.pages,
+    liveEntries,
+    ...coverage,
     loading: pending !== null,
     loadingMore: pending === "more",
     error,

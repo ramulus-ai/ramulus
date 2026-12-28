@@ -12,7 +12,6 @@ import {
   isBlockingQuestion,
   resolveProjectGitHub,
   titleFromText,
-  unscopeIdentifier,
   type Workspace,
 } from "@ramulus/core";
 import { formatRelativeShort, getLocaleMeta, type MessageKey } from "@ramulus/i18n/runtime";
@@ -46,7 +45,7 @@ import {
 import { runCommand, useConversation, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { AgentMark, ExecMark, Icon } from "../icons.tsx";
-import { useStableAgents } from "../model/agent-projection.ts";
+import { useStableAgent, useStableAgents } from "../model/agent-projection.ts";
 import {
   agentForList,
   agentStatusFilter,
@@ -103,7 +102,6 @@ import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import {
   agentMenuItems,
-  archiveBlockReason,
   browserSessionMenuItems,
   computerSessionMenuItems,
   deleteWorktreeImmediately,
@@ -119,7 +117,12 @@ import { openWorkspaceIdentityDialog } from "../workbench/IdentityPickerDialog.t
 import { agentKey, keyArg, keyType, termKey } from "../workbench/keys.ts";
 import { useAgentLabel } from "../workbench/labels.ts";
 import { NewAgentDraft } from "../workbench/lazy-surfaces.ts";
-import { sidebarAgentWorktrees, summarizeOwnedSessions } from "../workbench/model/agent-ownership.ts";
+import {
+  mobileArchiveBlockers,
+  mobileSessionOwners,
+  sidebarAgentWorktrees,
+  summarizeOwnedSessions,
+} from "../workbench/model/agent-ownership.ts";
 import { localizePermissionOption, pendingApprovalText } from "../workbench/model/approval-guidance.ts";
 import { sameCrumbName } from "../workbench/model/crumb.ts";
 import {
@@ -1420,6 +1423,16 @@ export function openMobileTabs(api: ShellApi, tabs: TabsDef, tabKey: string, anc
   );
 }
 
+function useMobileArchiveDisabled(agents: readonly Agent[], workspaces: readonly Workspace[]) {
+  const schedules = useHostTree((s) => s.schedules);
+  const blockers = mobileArchiveBlockers(agents, schedules);
+  const archived = useMemo(() => new Set(workspaces.filter((w) => w.archived).map((w) => w.id)), [workspaces]);
+  return useCallback(
+    (agent: Agent) => (agent.archived ? archived.has(agent.workspaceId) : blockers.has(agent.id)),
+    [archived, blockers],
+  );
+}
+
 function MobileTabsSheet({
   tabs,
   close,
@@ -1431,6 +1444,9 @@ function MobileTabsSheet({
   restore: (top: number) => void;
   scrollTop: number;
 }) {
+  const agents = useStableAgents();
+  const workspaces = useHostTree((s) => s.workspaces);
+  const archiveDisabled = useMobileArchiveDisabled(agents, workspaces);
   const cards = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (cards.current) cards.current.scrollTop = scrollTop;
@@ -1508,6 +1524,7 @@ function MobileTabsSheet({
           return (
             <MobileTabRow
               key={`${entry.paneId}:${entry.key}`}
+              archiveDisabled={archiveDisabled}
               tabs={tabs}
               paneId={entry.paneId}
               tabKey={entry.key}
@@ -1563,6 +1580,7 @@ function MobileTabsSheet({
 }
 
 function MobileTabRow({
+  archiveDisabled,
   tabs,
   paneId,
   tabKey,
@@ -1575,6 +1593,7 @@ function MobileTabRow({
   onDismissSheet,
   onDragStart,
 }: {
+  archiveDisabled: (agent: Agent) => boolean;
   tabs: TabsDef;
   paneId: string;
   tabKey: string;
@@ -1593,10 +1612,8 @@ function MobileTabRow({
   const info = tabs.useInfo(tabKey);
   const label = useAgentLabel();
   const rowRef = useRef<HTMLDivElement>(null);
-  const agent = useHostTree((s) =>
-    keyType(tabKey) === "agent" ? s.agents.find((a) => a.id === keyArg(tabKey)) : undefined,
-  );
-  const archiveWhy = useHostTree((s) => (agent ? archiveBlockReason(t, agent, s) : false));
+  const agent = useStableAgent(keyType(tabKey) === "agent" ? keyArg(tabKey) : undefined);
+  const archiveWhy = agent && archiveDisabled(agent);
   const agentSub = useMemo(() => {
     if (!agent) return null;
     const display = agentForList(agent);
@@ -2270,6 +2287,7 @@ const MobileQuickQuestionBar = memo(function MobileQuickQuestionBar({
 
 const MobileAgentCard = memo(function MobileAgentCard({
   agent,
+  archiveWhy,
   ws,
   wsName,
   wsBranch,
@@ -2281,6 +2299,7 @@ const MobileAgentCard = memo(function MobileAgentCard({
   label,
 }: {
   agent: Agent;
+  archiveWhy: boolean;
   ws: Workspace | undefined;
   wsName: string | null;
   wsBranch: string | null;
@@ -2320,7 +2339,6 @@ const MobileAgentCard = memo(function MobileAgentCard({
     haptic: (cue) => triggerHaptic(api.platform, api.ui, cue),
   });
 
-  const archiveWhy = useHostTree((s) => archiveBlockReason(t, agent, s));
   const rightActions = useMemo<SwipeAction[]>(
     () => [
       {
@@ -2731,6 +2749,9 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     return collectWorkspaceRuntimeSessions({ terminals, browserSessions, computerSessions }, activeWsId, t);
   }, [activeWsId, browserSessions, computerSessions, mobileScopeAll, t, terminals]);
 
+  const archiveDisabled = useMobileArchiveDisabled(agents, workspaces);
+  const sessionOwners = useMemo(() => mobileSessionOwners(agents, hubSessions), [agents, hubSessions]);
+
   const openHubSession = useCallback(
     (sess: RuntimeSessionView) => {
       triggerHaptic(api.platform, api.ui, "selection");
@@ -2981,15 +3002,18 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
         continue;
       }
       const subAgentMap = new Map<string, Agent>();
-      const collectDescendants = (parentId: string) => {
-        for (const k of visibleKids(idx, parentId, showArchived)) {
-          if (!subAgentMap.has(k.id)) {
-            subAgentMap.set(k.id, k);
-            collectDescendants(k.id);
-          }
+      // Iterative preorder also handles deeply nested native subagents.
+      const stack = [...directKids].reverse();
+      while (stack.length) {
+        const child = stack.pop();
+        if (!child || subAgentMap.has(child.id)) continue;
+        subAgentMap.set(child.id, child);
+        const kids = visibleKids(idx, child.id, showArchived);
+        for (let i = kids.length - 1; i >= 0; i--) {
+          const next = kids[i];
+          if (next) stack.push(next);
         }
-      };
-      collectDescendants(agent.id);
+      }
       if (assignedIds) {
         for (const targetId of assignedIds) {
           const target = allAgentsById.get(targetId);
@@ -3021,9 +3045,6 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     const wsSource = ws ? api.host.directory?.sourceForWorkspace(ws.id) : undefined;
     const wsConn = ws ? (api.host.connectionForWorkspace?.(ws.id) ?? wsSource?.connection ?? "live") : "live";
     const subAgents = subAgentsByAgent.get(agent.id) ?? EMPTY_SUB_AGENTS;
-    const agentOwnedSessions = hubSessions.filter(
-      (s) => s.agentId && (s.agentId === agent.id || unscopeIdentifier(s.agentId) === unscopeIdentifier(agent.id)),
-    );
     const personalName = labels.personal(proj, wsSource);
     const hostName = wsSource && !wsSource.local && hostSourceCount >= 2 ? labels.name(wsSource) : null;
     const projectLabel = personalName && hostName ? null : (personalName ?? proj?.name);
@@ -3045,7 +3066,8 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
         wsSource={wsSource}
         wsConn={wsConn}
         subAgents={subAgents}
-        ownedSessions={agentOwnedSessions}
+        archiveWhy={archiveDisabled(agent)}
+        ownedSessions={sessionOwners.byAgent.get(agent.id)}
         hostName={hostName}
         label={label}
       />
@@ -3242,10 +3264,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
               {hubSessions.length > 0 ? (
                 <nav className="mob-sess-strip" aria-label={t("sessions.live")}>
                   {hubSessions.map((sess) => {
-                    const ownerAgent = sess.agentId
-                      ? (allAgentsById.get(sess.agentId) ??
-                        agents.find((a) => unscopeIdentifier(a.id) === unscopeIdentifier(sess.agentId ?? "")))
-                      : undefined;
+                    const ownerAgent = sessionOwners.owners.get(sess);
                     return (
                       <button
                         key={sess.tabKey}

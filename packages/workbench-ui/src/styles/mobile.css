@@ -582,6 +582,29 @@
 .app[data-tier="mobile"][data-mob-top-floating="true"] .conv .conv-worker-strip + .scroll .col {
   padding-top: 12px;
 }
+/* The notice takes its own row below the floating header. Keep its actions
+   inside the landscape safe areas without reserving another row. */
+:root[data-short-viewport]
+  .app[data-tier="mobile"][data-mob-top-floating="true"]:not([data-portrait])
+  .conv-worker-strip.is-mobile {
+  width: auto;
+  margin-inline: calc(var(--sal) + var(--space-2)) calc(var(--sar) + var(--space-2));
+}
+/* Fade just the clipped line at the scroll edge. Cap the fade when the
+   keyboard leaves little room and keep the existing fade above the dock. */
+:root[data-short-viewport]
+  .app[data-tier="mobile"][data-mob-top-floating="true"]:not([data-portrait])
+  .scroll-stage[data-scroll-top="true"]
+  > .conv-worker-strip
+  + .scroll {
+  --thread-mask: linear-gradient(
+    to bottom,
+    transparent min(var(--space-2), 5%),
+    black min(var(--space-4), 10%),
+    var(--thread-dock-fade, black 100%)
+  );
+  scroll-padding-top: min(var(--space-4), 10%);
+}
 .app[data-tier="mobile"] :is(.conv, .mob-create-stage) .col {
   padding-inline: calc(12px + var(--sal)) calc(12px + var(--sar));
 }

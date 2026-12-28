@@ -196,18 +196,22 @@ export function WorktreeDiffView({
   const effectivePath = initialPath ?? selectedPath ?? fileList[0]?.path ?? null;
 
   // 2. Active file patch query.
+  const readPatch = useCallback(
+    async (path: string, signal: AbortSignal) => {
+      if (!worktreeDiff) throw new Error("worktreeDiff unavailable");
+      const result = await worktreeDiff.call(host.client, baseWs, targetWs, { mode: compareMode, path, signal });
+      // A stat-only response can omit the patch. An explicit read cannot:
+      // keep failed reads out of the cache and let Retry report failure.
+      if (result.patch === null) throw new Error(t("genui.kit.unableReadDiff"));
+      return result;
+    },
+    [baseWs, compareMode, host.client, t, targetWs, worktreeDiff],
+  );
   const patchResource = useHostResource<WorktreeDiffResult>(
     host,
     canRead && effectivePath ? `wtdiff:${baseWs}:${targetWs}:${compareMode}:${effectivePath}` : null,
-    (signal) => {
-      if (!worktreeDiff) return Promise.reject(new Error("worktreeDiff unavailable"));
-      return worktreeDiff.call(host.client, baseWs, targetWs, {
-        mode: compareMode,
-        ...(effectivePath ? { path: effectivePath } : {}),
-        signal,
-      });
-    },
-    { staleTimeMs: 5_000, tags, enabled: canFetch && Boolean(effectivePath), keepPreviousData: true },
+    (signal) => readPatch(effectivePath ?? "", signal),
+    { staleTimeMs: 5_000, tags, enabled: canFetch && Boolean(effectivePath) },
   );
 
   const prefetchWorktreeFile = useCallback(
@@ -217,22 +221,25 @@ export function WorktreeDiffView({
       const cached = host.resources.peek<WorktreeDiffResult>(key);
       if (cached && !cached.stale) return;
       void host.resources
-        .read<WorktreeDiffResult>(
-          key,
-          (signal) => worktreeDiff.call(host.client, baseWs, targetWs, { mode: compareMode, path: filePath, signal }),
-          { staleTimeMs: 5_000, tags },
-        )
+        .read<WorktreeDiffResult>(key, (signal) => readPatch(filePath, signal), { staleTimeMs: 5_000, tags })
         .catch(() => {});
     },
-    [baseWs, canFetch, compareMode, host.client, host.resources, tags, targetWs, worktreeDiff],
+    [baseWs, canFetch, compareMode, host.resources, readPatch, tags, targetWs, worktreeDiff],
   );
 
   const activeData = patchResource.data ?? overview.data;
-  const activeError = patchResource.error ?? overview.error;
-  const parsed = useMemo(
-    () => (patchResource.data?.patch ? parseUnifiedDiff(patchResource.data.patch, DISPLAY_LINES) : null),
-    [patchResource.data?.patch],
-  );
+  const patch = patchResource.data?.patch;
+  const activeError = patchResource.error ?? overview.error ?? (patch === null ? t("genui.kit.unableReadDiff") : null);
+  const parsed = useMemo(() => (patch ? parseUnifiedDiff(patch, DISPLAY_LINES) : null), [patch]);
+  // Keep the Git marker as evidence without rendering a binary payload.
+  const binaryMarker = parsed?.hunks.length
+    ? undefined
+    : patch?.match(/^(?:Binary files .* differ|GIT binary patch)$/m)?.[0];
+  const binary =
+    binaryMarker ||
+    patchResource.data?.files.some(
+      (file) => file.path === effectivePath && file.additions === null && file.deletions === null,
+    );
 
   const baseLabel = activeData?.baseBranch ?? baseWorkspace?.branch ?? baseWorkspace?.name ?? baseWs;
   const targetLabel = activeData?.targetBranch ?? targetWorkspace?.branch ?? targetWorkspace?.name ?? targetWs;
@@ -654,7 +661,7 @@ export function WorktreeDiffView({
         ) : null}
 
         <div className="wtdiff-head-acts">
-          {parsed && !narrowSplit ? (
+          {parsed && parsed.hunks.length > 0 && !narrowSplit ? (
             <fieldset className="seg diff-mode-seg" aria-label={t("diff.layout")}>
               <button
                 type="button"
@@ -856,7 +863,7 @@ export function WorktreeDiffView({
             title={t("file.error")}
             body={activeError}
             actions={
-              <button type="button" className="btn sm" onClick={reload}>
+              <button type="button" className="btn sm" disabled={!live} onClick={reload}>
                 {t("common.retry")}
               </button>
             }
@@ -914,7 +921,13 @@ export function WorktreeDiffView({
             targetLabel={targetLabel}
             truncatedLabel={t("changes.diffLimited", { n: DISPLAY_LINES })}
           />
-        ) : patchResource.data || (overview.data && fileList.length === 0) ? (
+        ) : binary || (!patch && patchResource.data?.files.length) ? (
+          <EmptyState surface="stage" scene="files" title={t("changes.diffUnavailable")} body={binaryMarker} />
+        ) : patch ? (
+          <pre className="change-patch">
+            <span data-tone="meta">{patch.split("\n", DISPLAY_LINES).join("\n")}</span>
+          </pre>
+        ) : patch === "" || (overview.data && fileList.length === 0) ? (
           <EmptyState
             surface="stage"
             scene="changes-clean"

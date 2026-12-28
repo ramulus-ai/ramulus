@@ -97,6 +97,7 @@ import { developmentRendererUrl, matchesRenderer, webLink } from "./renderer-url
 import { createDesktopRuntimePowerController } from "./runtime-power.ts";
 import { createSandboxFrameStore, SANDBOX_FRAME_SCHEME } from "./sandbox-frame.ts";
 import { captureDesktopScreen } from "./screen-snap.ts";
+import { startupProbe } from "./startup-probe.ts";
 import { createStudioWindows } from "./studio.ts";
 import { studioWallpapers } from "./studio-wallpapers.ts";
 import {
@@ -112,6 +113,7 @@ import type { TrayPanelController, TrayPanelHostCommand } from "./tray-panel.ts"
 import { shouldYieldToInstaller } from "./update-handoff.ts";
 import { createDesktopUpdaterController } from "./updater.ts";
 import { createMicaMaterial, createWindowMaterial, MAC_WINDOW_VIBRANCY, supportsMica } from "./window-material.ts";
+import { windowRestore } from "./window-restore.ts";
 import { newRecord, visibleBounds, windowSession } from "./window-session.ts";
 
 // A locally packaged preview shares the app identity, but must leave the
@@ -336,10 +338,16 @@ if (DESKTOP_DISTRIBUTION === "nightly") shellPrefs = { ...shellPrefs, updateChan
 declare const __RAMULUS_FRONTEND_KEYS__: Record<string, string>;
 const rendererKey =
   typeof __RAMULUS_FRONTEND_KEYS__ === "undefined" ? "" : __RAMULUS_FRONTEND_KEYS__[DESKTOP_DISTRIBUTION];
+let startup: ReturnType<typeof startupProbe> | undefined;
 let rendererPatches: ReturnType<typeof frontendPatches> | undefined;
 let rendererDeadline: ReturnType<typeof setTimeout> | undefined;
+let rendererSelection: Promise<void> | undefined;
 function startRendererPatches() {
   if (!app.isPackaged || process.mas || process.windowsStore || localPreview || !rendererKey) return;
+  function fallback(error: unknown) {
+    startup?.selected("fallback");
+    console.warn("[desktop:frontend] Using bundled renderer", error);
+  }
   try {
     const patches = frontendPatches({
       target: "desktop",
@@ -351,24 +359,40 @@ function startRendererPatches() {
       enabled: () => !quitting && shellPrefs.updateMode === "auto" && (shellPrefs.updatePausedUntil ?? 0) <= Date.now(),
     });
     rendererPatches = patches;
-    const serve = patches.boot();
-    if (!serve) return;
-    protocol.handle("file", (req) => serve(req) ?? net.fetch(req, { bypassCustomProtocolHandlers: true }));
-    if (patches.testing()) {
-      rendererDeadline = setTimeout(() => {
-        if (!patches.testing() || quitting) return;
-        protocol.unhandle("file");
-        try {
-          patches.finish(false);
-        } catch {
-          /* The trial marker still prevents a second attempt. */
-        }
-        for (const { win } of content.ordered()) if (!win.isDestroyed()) win.webContents.reloadIgnoringCache();
-      }, 30000);
-      rendererDeadline.unref();
+    if (process.env.RAMULUS_FRONTEND_VERIFY_WORKER === "1") {
+      const pending = patches.bootInWorker(shutdown.signal, startup?.patch);
+      if (pending) {
+        rendererSelection = pending
+          .then(activate)
+          .catch(fallback)
+          .finally(() => {
+            rendererSelection = undefined;
+          });
+      } else startup?.selected("bundled");
+    } else activate(patches.boot(startup?.patch));
+
+    function activate(serve: ReturnType<typeof patches.boot>) {
+      if (quitting) return;
+      startup?.selected(serve ? "verified" : "bundled");
+      if (!serve) return;
+      protocol.handle("file", (req) => serve(req) ?? net.fetch(req, { bypassCustomProtocolHandlers: true }));
+      if (patches.testing()) {
+        rendererDeadline = setTimeout(() => {
+          if (!patches.testing() || quitting) return;
+          protocol.unhandle("file");
+          startup?.fallback();
+          try {
+            patches.finish(false);
+          } catch {
+            /* The trial marker still prevents a second attempt. */
+          }
+          for (const { win } of content.ordered()) if (!win.isDestroyed()) win.webContents.reloadIgnoringCache();
+        }, 30000);
+        rendererDeadline.unref();
+      }
     }
   } catch (error) {
-    console.warn("[desktop:frontend] Using bundled renderer", error);
+    fallback(error);
   }
 }
 function pollRendererPatches() {
@@ -422,6 +446,13 @@ const content = contentWindows({
     app.quit();
   },
 });
+let launchStarted = false;
+const restoring = windowRestore<BrowserWindow>({
+  create: createWindow,
+  failed: (record) => sessionStore().close(record),
+  paused: () => quitting || content.confirmingQuit(),
+});
+shutdown.signal.addEventListener("abort", restoring.cancel, { once: true });
 const rendererReady = new WeakSet<WebContents>();
 const frameTokens = new WeakMap<WebContents, Set<string>>();
 let desktopBrowserBridge: DesktopBrowserBridgeHandle | null = null;
@@ -812,7 +843,9 @@ function focusMainWindow(target?: {
   url?: string;
   path?: string;
 }): BrowserWindow | null {
-  if (quitting) return null;
+  // Cold open-file and URL events are already queued by the deep-link manager.
+  // Do not race patch selection or bypass the saved session while awaiting app readiness.
+  if (quitting || !launchStarted) return null;
   const key = target?.agentId
     ? `agent:${target.agentId}`
     : target?.companionId
@@ -837,7 +870,10 @@ function focusMainWindow(target?: {
   const win = target?.path
     ? content.routeFile(target.path)
     : content.route(resource, target?.hostId ?? (uri && "hostId" in uri ? uri.hostId : undefined), workspace);
-  if (!win) return createWindow(sessionStore().session.recent.find((row) => row.kind === "workbench"));
+  if (!win)
+    return (
+      restoring.takeWorkbench() ?? createWindow(sessionStore().session.recent.find((row) => row.kind === "workbench"))
+    );
   if (win.isMinimized?.()) win.restore?.();
   win.show?.();
   win.focus?.();
@@ -1223,6 +1259,7 @@ function handle<A extends unknown[], R>(channel: string, fn: (win: BrowserWindow
     if (!win) {
       throw new Error("untrusted sender");
     }
+    startup?.ipc(win);
     return fn(win, ...(args as A));
   });
 }
@@ -1426,7 +1463,11 @@ handle("ramulus:windows", (win, action: WindowAction) => {
     trayStates.delete(win.webContents);
   }
   const result = content.handle(win, action);
-  if (action?.type === "ready") refreshSystemTray();
+  if (action?.type === "ready") {
+    startup?.interactive(win);
+    restoring.release(win);
+    refreshSystemTray();
+  }
   return result;
 });
 handle("ramulus:sandbox-frame-register", (win, html: unknown) => {
@@ -2388,7 +2429,7 @@ function createWindow(record = newRecord("workbench"), background = false, prefe
   if (useTitleBarOverlay) {
     installOverlayMenu(win, () => showApplicationMenu(win));
   }
-  const registration = content.attach(win, record);
+  const registration = content.attach(win, record, background);
   const tokens = new Set<string>();
   frameTokens.set(contents, tokens);
   const clearFrames = () => {
@@ -2552,6 +2593,7 @@ function createWindow(record = newRecord("workbench"), background = false, prefe
     trayStates.delete(contents);
     clearFrames();
     registration.remove(quitting);
+    if (!quitting) restoring.closed(win);
     const queued = pendingWorkbenchEvents.get(contents) ?? [];
     pendingWorkbenchEvents.delete(contents);
     if (!quitting) {
@@ -2588,7 +2630,12 @@ function createWindow(record = newRecord("workbench"), background = false, prefe
   win.on("leave-full-screen", publishFullscreen);
   browserController.attachWindow(win);
   const lifecycle = attachRendererLifecycle(win, {
-    ...(background ? { reveal: () => win.showInactive() } : {}),
+    selection: rendererSelection,
+    requestReload: (load) => restoring.recover(win, load),
+    reveal: () => {
+      if (background || getMainWindow() !== win || (isMac && app.isHidden?.())) win.showInactive?.();
+      else win.show?.();
+    },
     devUrl: DEV_URL,
     rendererFile: RENDERER_FILE,
     isQuitting: () => quitting,
@@ -2613,7 +2660,10 @@ function createWindow(record = newRecord("workbench"), background = false, prefe
     if (navigating) resetRenderer();
     navigating = true;
   });
-  win.webContents.on("render-process-gone", resetRenderer);
+  win.webContents.on("render-process-gone", () => {
+    resetRenderer();
+    restoring.release(win);
+  });
   win.webContents.on("will-frame-navigate", (e) => {
     if (
       e.isMainFrame
@@ -2742,6 +2792,10 @@ function createWindow(record = newRecord("workbench"), background = false, prefe
         isLocalFontsPermission(permission) ||
         isFullscreenPermission(permission)),
   );
+  if (startup) {
+    startup.load(win, background);
+    win.once("ready-to-show", () => startup?.paintReady(win));
+  }
   lifecycle.load();
   return win;
 }
@@ -3056,18 +3110,22 @@ if (shouldStartDesktop) {
         // Ignore duplicate handler registration in test harnesses.
       }
     }
+    if (process.env.RAMULUS_STARTUP_PROBE === "1") {
+      startup = startupProbe(
+        () => app.getAppMetrics().reduce((sum, metric) => sum + metric.memory.workingSetSize, 0),
+        (line) => {
+          console.info("[desktop:startup]", line);
+          startup = undefined;
+        },
+      );
+      shutdown.signal.addEventListener("abort", startup.finish, { once: true });
+      startup.beginSelection();
+    }
     startRendererPatches();
+    launchStarted = true;
     // Create the main window first so Chromium starts loading the renderer immediately; defer heavy
     // OS/disk/subprocess startup onto the next tick so boot IPCs (`ramulus:host`, chrome) stay uncontended.
-    const restored = getMainWindow() ? [] : sessionStore().launch();
-    for (const record of restored.slice(1).reverse()) {
-      try {
-        createWindow(record, true);
-      } catch {
-        sessionStore().close(record);
-      }
-    }
-    const initialWin = restored.length ? createWindow(restored[0]) : (getMainWindow() ?? createWindow());
+    const initialWin = getMainWindow() ?? restoring.start(sessionStore().launch()) ?? createWindow();
     if (!localPreview) updaterController.start();
     if (rendererPatches) setTimeout(pollRendererPatches, 35_000).unref();
     powerMonitor?.on("suspend", () => {

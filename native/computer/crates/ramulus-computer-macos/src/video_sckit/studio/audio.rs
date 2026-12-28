@@ -12,19 +12,38 @@ use anyhow::{anyhow, ensure, Result};
 use screencapturekit::prelude::{CMSampleBuffer, CMSampleBufferExt};
 use serde_json::json;
 
-pub(super) struct Track {
-    out: BufWriter<File>,
+// A checkpoint must not move the PCM append position. Keeping this
+// contract separate also lets an offline replay count bytes without
+// materializing hundreds of megabytes of audio.
+pub(in crate::video_sckit) trait WavFile: Write {
+    fn replace_header(&mut self, header: &[u8; 44]) -> std::io::Result<()>;
+    fn sync_all(&self) -> std::io::Result<()>;
+}
+
+impl WavFile for File {
+    fn replace_header(&mut self, header: &[u8; 44]) -> std::io::Result<()> {
+        self.write_all_at(header, 0)
+    }
+
+    fn sync_all(&self) -> std::io::Result<()> {
+        File::sync_all(self)
+    }
+}
+
+pub(in crate::video_sckit) struct Track<W: WavFile = File> {
+    out: BufWriter<W>,
     rate: u32,
     channels: u16,
     frames: u64,
     padded: u64,
     gap_frames: u64,
+    clipped: u64,
     first_offset: Option<f64>,
     microphone: bool,
 }
 
-impl Track {
-    pub fn new(file: File, microphone: bool) -> Result<Self> {
+impl<W: WavFile> Track<W> {
+    pub fn new(file: W, microphone: bool) -> Result<Self> {
         let mut out = BufWriter::new(file);
         out.write_all(&[0; 44])?;
         Ok(Self {
@@ -34,6 +53,7 @@ impl Track {
             frames: 0,
             padded: 0,
             gap_frames: 0,
+            clipped: 0,
             first_offset: None,
             microphone,
         })
@@ -95,7 +115,13 @@ impl Track {
         self.append(pts - origin, rate, channels as u16, &pcm)
     }
 
-    fn append(&mut self, offset: f64, rate: u32, channels: u16, packet: &[u8]) -> Result<()> {
+    pub(in crate::video_sckit) fn append(
+        &mut self,
+        offset: f64,
+        rate: u32,
+        channels: u16,
+        packet: &[u8],
+    ) -> Result<()> {
         if self.rate == 0 {
             self.rate = rate;
             self.channels = channels;
@@ -106,10 +132,10 @@ impl Track {
         let delta = frame.saturating_sub(self.frames as i64);
         ensure!(delta.unsigned_abs() < u64::from(rate) * 5, "discontinuous audio clock");
         let skip = delta.min(0).unsigned_abs() as usize * stride;
+        self.clipped += (packet.len().min(skip) / stride) as u64;
         if packet.len() <= skip {
             return Ok(());
         }
-        self.first_offset.get_or_insert(offset);
         let gap = delta.max(0) as u64;
         let next = self.frames + gap + ((packet.len() - skip) / stride) as u64;
         ensure!(
@@ -121,23 +147,26 @@ impl Track {
                 ensure!(gap < u64::from(rate) / 2, "microphone sample gap");
             }
             self.out.write_all(&vec![0; gap as usize * stride])?;
-            self.padded += gap;
-            // Keep startup alignment and sub-millisecond clock corrections
-            // separate from holes in the received PCM. Never inspect amplitude.
-            if self.frames > 0 && gap * 1000 > u64::from(rate) {
-                self.gap_frames += gap;
-            }
         }
         self.out.write_all(&packet[skip..])?;
+        // Commit only complete packets. A failed first write must not make
+        // a requested track ready or count padding as recoverable PCM.
+        self.padded += gap;
+        // Separate startup alignment and sub-millisecond clock adjustments
+        // from holes in the received PCM. Never inspect amplitude.
+        if self.frames > 0 && gap * 1000 > u64::from(rate) {
+            self.gap_frames += gap;
+        }
         let checkpoint = self.frames == 0 || next / u64::from(rate) != self.frames / u64::from(rate);
         self.frames = next;
         if checkpoint {
             self.write_header()?;
         }
+        self.first_offset.get_or_insert(offset);
         Ok(())
     }
 
-    fn write_header(&mut self) -> Result<()> {
+    pub(super) fn write_header(&mut self) -> Result<()> {
         let bytes_per_frame = self.channels * 2;
         let len = u32::try_from(self.frames * u64::from(bytes_per_frame))?;
         let mut header = [0u8; 44];
@@ -152,7 +181,7 @@ impl Track {
         header[36..40].copy_from_slice(b"data");
         header[40..44].copy_from_slice(&len.to_le_bytes());
         self.out.flush()?;
-        self.out.get_ref().write_all_at(&header, 0)?;
+        self.out.get_mut().replace_header(&header)?;
         Ok(())
     }
 
@@ -160,6 +189,12 @@ impl Track {
         let offset = self.first_offset.ok_or_else(|| anyhow!("missing requested audio"))?;
         self.write_header()?;
         self.out.get_ref().sync_all()?;
+        tracing::debug!(target: "recording",
+            track = if self.microphone { "mic" } else { "system" },
+            rate = self.rate, frames = self.frames, padded = self.padded, gap_frames = self.gap_frames,
+            clipped_frames = self.clipped, first_offset_us = (offset * 1e6).round() as i64,
+            end_offset_us = ((self.frames as f64 / f64::from(self.rate) - duration) * 1e6).round() as i64,
+            "recording PCM alignment");
         ensure!(
             !self.microphone || self.frames as f64 / f64::from(self.rate) + 0.5 >= duration,
             "microphone stopped before the end of the recording"
@@ -176,6 +211,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_first_checkpoint_does_not_signal_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic.wav");
+        File::create(&path).unwrap();
+        let mut track = Track::new(File::open(path).unwrap(), true).unwrap();
+        assert!(track.append(0., 48_000, 1, &[1, 2]).is_err());
+        assert!(!track.started());
+        assert!(track.finish(0.).is_err());
+    }
+
+    #[test]
     fn checkpoints_playable_pcm_without_moving_the_append_position() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("system.wav");
@@ -190,6 +236,30 @@ mod tests {
         }
         track.finish(2.5).unwrap();
         assert_eq!(std::fs::metadata(path).unwrap().len(), 480_044);
+    }
+
+    #[test]
+    fn interrupted_checkpoint_keeps_both_tracks_without_publishing_a_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracks = super::super::Tracks::default();
+        for (name, microphone) in [("mic.wav", true), ("system.wav", false)] {
+            let mut track = Track::new(File::create(dir.path().join(name)).unwrap(), microphone).unwrap();
+            track.append(0.0, 48_000, 1, &[1, 2]).unwrap();
+            track.append(1.0 / 48_000.0, 48_000, 1, &[3, 4]).unwrap();
+            if microphone {
+                tracks.mic = Some(track);
+            } else {
+                tracks.system = Some(track);
+            }
+        }
+        assert!(tracks.ready());
+        tracks.checkpoint();
+        for name in ["mic.wav", "system.wav"] {
+            let wav = std::fs::read(dir.path().join(name)).unwrap();
+            assert_eq!(&wav[40..44], &4u32.to_le_bytes());
+            assert_eq!(&wav[44..], &[1, 2, 3, 4]);
+        }
+        assert!(!dir.path().join("studio.json").exists());
     }
 
     #[test]
@@ -214,6 +284,7 @@ mod tests {
         track.append(-0.001, 1000, 1, &[0, 0, 1, 0, 2, 0]).unwrap();
         track.append(0.001, 1000, 1, &[2, 0, 3, 0]).unwrap();
         track.append(0.005, 1000, 1, &[6, 0]).unwrap();
+        assert_eq!(track.clipped, 2);
         let stats = track.finish(0.006).unwrap();
         assert_eq!(stats["frames"], 6);
         assert_eq!(stats["paddedFrames"], 2);

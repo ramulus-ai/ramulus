@@ -106,9 +106,8 @@ export function nativeAssetStatus(
   }));
 }
 
-export function workspaceAssetPaths(repo: CommandStore, workspaceId: string, root: string): string[] {
-  return repo
-    .nativeApplied(`asset:${workspaceId}`)
+export function workspaceAssetPaths(rows: readonly NativeAppliedRecord[], workspaceId: string, root: string): string[] {
+  return rows
     .filter((r) => r.meta?.workspaceId === workspaceId)
     .map((r) => relative(root, r.path).split(sep).join("/"))
     .filter((path) => path.startsWith(".") && !path.startsWith(".."));

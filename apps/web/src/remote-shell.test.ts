@@ -1,10 +1,18 @@
 // @vitest-environment happy-dom
-import { encodeHostInvitation, encodeHostInvitationWebLink, parseHostInviteInput } from "@ramulus/client";
-import type { HostBindingsDocument, HostInvitation } from "@ramulus/core";
+import {
+  createHostClient,
+  createHostDirectoryStore,
+  encodeHostInvitation,
+  encodeHostInvitationWebLink,
+  type HostDirectory,
+  parseHostInviteInput,
+} from "@ramulus/client";
+import type { CachedHostTree, HostBindingsDocument, HostInvitation, RemoteHostBinding } from "@ramulus/core";
 import { preloadSavedConversation } from "@ramulus/workbench-ui";
 import { describe, expect, it, vi } from "vitest";
 import {
   createWebBindingsStorage,
+  createWebRemoteHosts,
   detectBrowserNetworkType,
   resumePairedApp,
   watchLocalPairing,
@@ -67,6 +75,444 @@ describe("Web/H5 zero-install Remote Relay shell", () => {
       },
     };
   }
+
+  function fallback(binding: ReturnType<typeof sampleBinding>): CachedHostTree {
+    return {
+      observedAt: Date.now(),
+      grantId: binding.grant.id,
+      tree: {
+        host: {
+          id: binding.hostId,
+          dataEpoch: binding.dataEpoch,
+          name: "Paired",
+          version: "1",
+          kind: "remote",
+          status: "online",
+        },
+        executors: [],
+        agents: [],
+        projects: [],
+        workspaces: [],
+      },
+    };
+  }
+
+  it.each([1, 8, 32])(
+    "avoids synchronous tree reads and writes after SDK commits for %i paired Hosts",
+    async (count) => {
+      const hosts = Array.from({ length: count }, (_, index) => ({
+        binding: { ...sampleBinding(sampleInvitation()), hostId: `h-${index}` },
+        enabled: true,
+      }));
+      const storage = { load: vi.fn(() => ({ hosts, pending: null })), save: vi.fn(), clear: vi.fn() };
+      const manager = createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: { hosts, pending: null } });
+      for (let revision = 0; revision < 4; revision++) {
+        for (const { binding } of hosts) manager.saveTree(binding, undefined, Date.now());
+        manager.flushTrees();
+        await Promise.resolve();
+      }
+      expect(storage.load).not.toHaveBeenCalled();
+      expect(storage.save).not.toHaveBeenCalled();
+      await manager.saveBindings(hosts);
+      expect(storage.save).toHaveBeenCalledOnce();
+      expect(storage.save).toHaveBeenCalledWith({ hosts, pending: null });
+    },
+  );
+
+  it.each(["commit", "write", "alias", "alias-commit", "alias-write", "retry-commit"])(
+    "preserves an unseen same-millisecond fallback across a stale %s",
+    async (operation) => {
+      const key = "ramulus.test.web.fallback.equal";
+      const binding = sampleBinding(sampleInvitation());
+      const row = { binding, enabled: true };
+      const previous = fallback(binding);
+      const newer = fallback(binding);
+      newer.observedAt = previous.observedAt;
+      newer.tree.host.name = "Updated";
+      const storage = createWebBindingsStorage(key);
+      storage.save({ hosts: [{ ...row, cached: previous }], pending: null });
+      const tab = () =>
+        createWebRemoteHosts({} as HostDirectory, createWebBindingsStorage(key), {
+          initialBindings: storage.load(),
+        });
+      const a = tab();
+      const b = tab();
+      try {
+        if (operation === "write") a.saveTree(binding, previous);
+        b.saveTree(binding, newer);
+        b.flushTrees();
+        await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toEqual(newer));
+
+        if (operation === "commit" || operation === "retry-commit") a.saveTree(binding, undefined, previous.observedAt);
+        a.flushTrees();
+        // The edit waits for this tab's queued work and must merge the durable winner.
+        await a.saveBindings([{ ...row, binding: { ...binding, alias: "Desk" } }]);
+        if (operation === "alias-commit" || operation === "retry-commit") {
+          a.saveTree(binding, undefined, previous.observedAt);
+        }
+        if (operation === "alias-write") a.saveTree(binding, previous);
+        a.flushTrees();
+        // A second alias edit is a barrier behind the stale callback.
+        await a.saveBindings([{ ...row, binding: { ...binding, alias: "Desk" } }]);
+        expect(storage.load().hosts[0]).toMatchObject({ cached: newer, binding: { alias: "Desk" } });
+        a.saveTree(binding, undefined, newer.observedAt + 1);
+        await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toBeUndefined());
+      } finally {
+        storage.clear();
+      }
+    },
+  );
+
+  it("keeps queued and in-flight fallbacks on an ambiguous commit and ignores invalid callbacks", async () => {
+    const storage = createWebBindingsStorage("ramulus.test.web.fallback.inflight");
+    const binding = sampleBinding(sampleInvitation());
+    const row = { binding, enabled: true };
+    storage.save({ hosts: [row], pending: null });
+    const manager = createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: storage.load() });
+    const cached = fallback(binding);
+    try {
+      manager.saveTree(binding, cached);
+      manager.saveTree(binding, undefined, cached.observedAt);
+      manager.flushTrees();
+      manager.saveTree(binding, undefined, cached.observedAt);
+      manager.saveTree({ ...binding, token: "B".repeat(43) }, { ...cached, observedAt: cached.observedAt + 1 });
+      manager.saveTree(binding, { ...cached, grantId: "other", observedAt: cached.observedAt + 1 });
+      manager.flushTrees();
+      await manager.saveBindings([row]);
+      expect(storage.load().hosts[0]?.cached).toEqual(cached);
+    } finally {
+      storage.clear();
+    }
+  });
+
+  it.each(["commit", "invalidate", "revoke", "remove", "expire"])(
+    "rejects stale writes after %s and accepts a fresh authorized fallback",
+    async (operation) => {
+      const storage = createWebBindingsStorage("ramulus.test.web.fallback.rebuild");
+      const binding = sampleBinding(sampleInvitation());
+      const row = { binding, enabled: true };
+      const cached = fallback(binding);
+      storage.save({ hosts: [{ ...row, cached }], pending: null });
+      const tab = () => createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: storage.load() });
+      const a = tab();
+      const b = tab();
+      try {
+        a.saveTree(binding, cached);
+        if (operation === "commit") b.saveTree(binding, undefined, cached.observedAt);
+        if (operation === "invalidate") b.saveTree(binding, undefined);
+        if (operation === "remove") await b.saveBindings([]);
+        if (operation === "revoke" || operation === "expire") {
+          const change = operation === "expire" ? { expiresAt: Date.now() - 1 } : { revokedAt: Date.now() };
+          await b.saveBindings([{ ...row, binding: { ...binding, grant: { ...binding.grant, ...change } } }]);
+        }
+        await b.saveBindings([row]);
+        expect(storage.load().hosts[0]?.cached).toBeUndefined();
+        a.flushTrees();
+        if (operation !== "commit") {
+          await expect(a.saveBindings([row])).rejects.toMatchObject({ code: "host_connections_changed" });
+        } else {
+          await a.saveBindings([row]);
+        }
+        expect(storage.load().hosts[0]?.cached).toBeUndefined();
+        const fresh = { ...cached, observedAt: cached.observedAt + 1 };
+        b.saveTree(binding, fresh);
+        b.flushTrees();
+        await b.saveBindings([row]);
+        expect(storage.load().hosts[0]?.cached).toEqual(fresh);
+        if (operation !== "commit") {
+          a.saveTree(binding, undefined);
+          await expect(a.saveBindings([row])).rejects.toMatchObject({ code: "host_connections_changed" });
+          expect(storage.load().hosts[0]?.cached).toEqual(fresh);
+        }
+      } finally {
+        storage.clear();
+      }
+    },
+  );
+
+  it("fences delayed callbacks within one tab before and after rebuilding the same grant", async () => {
+    const storage = createWebBindingsStorage("ramulus.test.web.fallback.same-tab");
+    const binding = sampleBinding(sampleInvitation());
+    const row = { binding, enabled: true };
+    const cached = fallback(binding);
+    const initialBindings = { hosts: [row], pending: null };
+    storage.save(initialBindings);
+    const manager = createWebRemoteHosts({} as HostDirectory, storage, { initialBindings });
+    try {
+      manager.saveTree(binding, undefined, cached.observedAt + 1);
+      manager.saveTree(binding, cached);
+      manager.flushTrees();
+      await manager.saveBindings([row]);
+      expect(storage.load().hosts[0]?.cached).toBeUndefined();
+
+      manager.saveTree(binding, undefined);
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.offlineGeneration).toBeDefined());
+      manager.saveTree(binding, cached);
+      manager.flushTrees();
+      await manager.saveBindings([row]);
+      expect(storage.load().hosts[0]?.cached).toBeUndefined();
+
+      await manager.saveBindings([]);
+      const renewed = { ...binding };
+      const next = { ...row, binding: renewed };
+      await manager.saveBindings([next]);
+      manager.saveTree(renewed, cached);
+      manager.flushTrees();
+      await manager.saveBindings([next]);
+      manager.saveTree(binding, undefined);
+      await manager.saveBindings([next]);
+      expect(storage.load().hosts[0]?.cached).toEqual(cached);
+    } finally {
+      storage.clear();
+    }
+  });
+
+  it("ignores an old expiry callback after renewal and rejects a stale edit after logout", async () => {
+    const storage = createWebBindingsStorage("ramulus.test.web.fallback.renew");
+    const binding = sampleBinding(sampleInvitation());
+    const row = { binding, enabled: true };
+    const cached = fallback(binding);
+    storage.save({ hosts: [{ ...row, cached }], pending: null });
+    const tab = () => createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: storage.load() });
+    const a = tab();
+    const b = tab();
+    try {
+      const renewed = { ...binding, grant: { ...binding.grant, expiresAt: binding.grant.expiresAt + 10_000 } };
+      await b.saveBindings([{ ...row, binding: renewed }]);
+      a.saveTree(binding, undefined);
+      await expect(a.saveBindings([row])).rejects.toMatchObject({ code: "host_connections_changed" });
+      expect(storage.load().hosts[0]?.cached).toEqual(cached);
+      await b.saveBindings([]);
+      await expect(a.saveBindings([row])).rejects.toMatchObject({ code: "host_connections_changed" });
+      expect(storage.load().hosts).toEqual([]);
+    } finally {
+      storage.clear();
+    }
+  });
+
+  it("preserves another tab's newer fallback across a late commit and an alias edit", async () => {
+    const binding = sampleBinding(sampleInvitation());
+    const newer = fallback(binding);
+    newer.tree.host.name = "New offline tree";
+    const initial = { ...fallback(binding), observedAt: newer.observedAt - 2 };
+    const storage = createWebBindingsStorage("ramulus.test.web.fallback.tabs");
+    storage.save({ hosts: [{ binding, enabled: true, cached: initial }], pending: null });
+    const tab = () => createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: storage.load() });
+    const a = tab();
+    const b = tab();
+    try {
+      b.saveTree(binding, newer);
+      b.flushTrees();
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toEqual(newer));
+
+      const save = vi.spyOn(storage, "save");
+      a.saveTree(binding, undefined, newer.observedAt - 1);
+      const renamed = { ...binding, alias: "Desk" };
+      // The alias save runs behind the commit in this tab's queue.
+      await a.saveBindings([{ binding: renamed, enabled: true }]);
+      expect(save).toHaveBeenCalledOnce();
+      expect(storage.load().hosts[0]).toMatchObject({ binding: { alias: "Desk" }, cached: newer });
+
+      a.saveTree(renamed, undefined, newer.observedAt);
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toBeUndefined());
+    } finally {
+      storage.clear();
+    }
+  });
+
+  it("keeps a queued fallback ahead of older writes and commits until authorization is lost", async () => {
+    const binding = sampleBinding(sampleInvitation());
+    const newer = fallback(binding);
+    const older = { ...newer, observedAt: newer.observedAt - 1 };
+    const row = { binding, enabled: true };
+    const storage = createWebBindingsStorage("ramulus.test.web.fallback.queue");
+    storage.save({ hosts: [row], pending: null });
+    const manager = createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: storage.load() });
+    try {
+      manager.saveTree(binding, newer);
+      manager.saveTree(binding, older);
+      manager.saveTree(binding, undefined, older.observedAt);
+      manager.flushTrees();
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toEqual(newer));
+      manager.saveTree(binding, { ...newer, observedAt: newer.observedAt + 1 });
+      manager.saveTree(binding, undefined);
+      manager.flushTrees();
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toBeUndefined());
+    } finally {
+      storage.clear();
+    }
+  });
+
+  it("purges an unseen fallback on authorization loss only for the same owner", async () => {
+    const binding = sampleBinding(sampleInvitation());
+    const row = { binding, enabled: true };
+    const cached = fallback(binding);
+    const storage = createWebBindingsStorage("ramulus.test.web.fallback.purge");
+    const manager = createWebRemoteHosts({} as HostDirectory, storage, {
+      initialBindings: { hosts: [row], pending: null },
+    });
+    try {
+      storage.save({ hosts: [{ ...row, cached }], pending: null });
+      manager.saveTree({ ...binding, token: "B".repeat(43) }, undefined);
+      await Promise.resolve();
+      expect(storage.load().hosts[0]?.cached).toEqual(cached);
+      manager.saveTree(binding, undefined);
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toBeUndefined());
+    } finally {
+      storage.clear();
+    }
+  });
+
+  it("retains legacy trees offline until a commit, falls back on IDB failure and rejects delayed writes after logout", async () => {
+    const binding = sampleBinding(sampleInvitation());
+    const row = { binding, enabled: true };
+    const cached = fallback(binding);
+    const storage = createWebBindingsStorage("ramulus.test.web.fallback");
+    storage.save({ hosts: [{ ...row, cached }], pending: null });
+    const manager = createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: storage.load() });
+    try {
+      expect(storage.load().hosts[0]?.cached).toEqual(cached);
+      manager.saveTree(binding, undefined, cached.observedAt);
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toBeUndefined());
+      manager.saveTree(binding, cached);
+      manager.flushTrees();
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toEqual(cached));
+      for (const changed of [
+        { ...binding, token: "B".repeat(43) },
+        { ...binding, dataEpoch: "new" },
+        { ...binding, grant: { ...binding.grant, id: "other" } },
+        { ...binding, grant: { ...binding.grant, paths: ["relay" as const] } },
+        { ...binding, grant: { ...binding.grant, agentDispatchWorkspaceIds: ["new"] } },
+        { ...binding, grant: { ...binding.grant, revokedAt: Date.now() } },
+        { ...binding, grant: { ...binding.grant, expiresAt: Date.now() - 1 } },
+      ]) {
+        manager.saveTree(binding, cached);
+        await manager.saveBindings([{ binding: changed, enabled: true }]);
+        manager.flushTrees();
+        await manager.saveBindings([{ binding: changed, enabled: true }]);
+        expect(storage.load().hosts[0]?.cached).toBeUndefined();
+        await manager.saveBindings([row]);
+      }
+      manager.saveTree(binding, cached);
+      manager.saveTree({ ...binding, token: "B".repeat(43) }, undefined);
+      manager.flushTrees();
+      await vi.waitFor(() => expect(storage.load().hosts[0]?.cached).toEqual(cached));
+      manager.saveTree(binding, cached);
+      storage.clear();
+      manager.flushTrees();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(storage.load().hosts).toEqual([]);
+    } finally {
+      storage.clear();
+    }
+  });
+
+  it("commits the offline cache generation with a scope change before any cache cleanup", async () => {
+    const binding = sampleBinding(sampleInvitation());
+    const storage = createWebBindingsStorage("ramulus.test.web.binding.generation");
+    const boot = () => createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: storage.load() });
+    storage.clear();
+    try {
+      const manager = boot();
+      const save = (next: RemoteHostBinding) => manager.saveBindings([{ binding: next, enabled: true }]);
+      await save(binding);
+      const first = manager.treeGeneration(binding);
+      expect(first).toBeTruthy();
+      await save({ ...binding, alias: "Renamed" });
+      expect(boot().treeGeneration(binding)).toBe(first);
+      const narrow = { ...binding, grant: { ...binding.grant, agentDispatchWorkspaceIds: ["allowed"] } };
+      await save(narrow);
+      const restarted = boot();
+      expect(restarted.treeGeneration(narrow)).toBeTruthy();
+      expect(restarted.treeGeneration(narrow)).not.toBe(first);
+      expect(restarted.treeGeneration(binding)).toBeUndefined();
+    } finally {
+      storage.clear();
+    }
+  });
+
+  it("restores an offline tree across alias changes and drops it when the dispatch scope changes", async () => {
+    const binding = sampleBinding(sampleInvitation());
+    const cached = fallback(binding);
+    cached.tree.projects.push({ id: "one", name: "Private", personal: false, createdAt: 1 });
+    const network = vi.fn(async () => {
+      throw Error("Unexpected network request");
+    });
+    const store = createHostDirectoryStore(
+      createHostClient({ baseUrl: "https://example.invalid", fetch: network }),
+      () => network,
+      { remoteOnly: true, initialHosts: [{ binding, cached, enabled: false }] },
+    );
+    try {
+      // Simulate a binding document that still carries the previous offline tree.
+      const replace = (next: typeof binding) =>
+        store.directory.replaceBindings?.([{ binding: next, enabled: false, cached }]);
+      expect(store.getState().projects).toHaveLength(1);
+      await replace({ ...binding, name: "Alias" });
+      expect(store.getState().projects).toHaveLength(1);
+      const grant = { ...binding.grant, agentDispatchWorkspaceIds: ["changed"] };
+      await replace({ ...binding, grant });
+      expect(store.getState().projects).toHaveLength(0);
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      store.dispose?.();
+    }
+  });
+
+  it.each(["add", "replaceBindings"] as const)("honors offline grant lifetimes through %s", async (method) => {
+    vi.useFakeTimers();
+    const binding = sampleBinding(sampleInvitation());
+    const withExpiry = (ms: number) => ({ ...binding, grant: { ...binding.grant, expiresAt: Date.now() + ms } });
+    const network = vi.fn(async () => {
+      throw Error("Unexpected network request");
+    });
+    const store = createHostDirectoryStore(
+      createHostClient({ baseUrl: "https://example.invalid", fetch: network }),
+      () => network,
+      { remoteOnly: true, initialHosts: [{ binding: withExpiry(1000), enabled: false, cached: fallback(binding) }] },
+    );
+    try {
+      const replace = (ms: number) =>
+        method === "add"
+          ? store.directory.add(withExpiry(ms), false)
+          : store.directory.replaceBindings!([{ binding: withExpiry(ms), enabled: false, cached: fallback(binding) }]);
+      expect(store.directory.hostState?.(binding.hostId)?.host?.id).toBe(binding.hostId);
+      await replace(5000);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(store.directory.hostState?.(binding.hostId)?.host?.id).toBe(binding.hostId);
+      await replace(100);
+      await vi.advanceTimersByTimeAsync(101);
+      expect(store.directory.hostState?.(binding.hostId)?.connection).toBe("unauthorized");
+      expect(store.directory.hostState?.(binding.hostId)?.host).toBeFalsy();
+      // Extending the same token after expiry starts with no trusted offline tree.
+      await replace(5000);
+      expect(store.directory.hostState?.(binding.hostId)?.connection).not.toBe("unauthorized");
+      expect(store.directory.hostState?.(binding.hostId)?.host).toBeFalsy();
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      store.dispose?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries quota-limited localStorage with the binding and pending state intact", () => {
+    const binding = sampleBinding(sampleInvitation());
+    const storage = createWebBindingsStorage("ramulus.test.web.quota");
+    const backend = globalThis.localStorage;
+    const put = vi.fn(backend.setItem.bind(backend)).mockImplementationOnce(() => {
+      throw new DOMException("quota", "QuotaExceededError");
+    });
+    vi.stubGlobal("localStorage", { getItem: backend.getItem.bind(backend), setItem: put });
+    try {
+      storage.save({ hosts: [{ binding, enabled: true, cached: fallback(binding) }], pending: null });
+      expect(put).toHaveBeenCalledTimes(2);
+      expect(storage.load().hosts[0]?.binding.hostId).toBe(binding.hostId);
+      expect(storage.load().hosts[0]?.cached).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+      storage.clear();
+    }
+  });
 
   it("opens the installed app at a paired workspace without suppressing browser or recovery flows", () => {
     const binding = sampleBinding(sampleInvitation());

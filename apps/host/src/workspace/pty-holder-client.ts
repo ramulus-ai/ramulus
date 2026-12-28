@@ -80,6 +80,7 @@ export class PtyHolderClient {
   private readonly idleExitMs: number;
 
   private socket: Socket | null = null;
+  private resumingSocket: Socket | null = null;
   private pending = new Map<string, PendingRpc>();
   private connectPromise: Promise<void> | null = null;
   private detaching = false;
@@ -111,16 +112,16 @@ export class PtyHolderClient {
    * Probes whether an existing Holder is already running for this product home and connects to it
    * without spawning a new daemon if absent. Returns `true` when connected to a live Holder.
    */
-  async connectIfRunning(): Promise<boolean> {
+  async connectIfRunning({ resumeOnly = false } = {}): Promise<boolean> {
     if (this.isConnected()) return true;
     if (!this.isPipe) {
       if (!existsSync(this.endpointPath)) return false;
       const verdict = await probeUnixSocketLiveness(this.endpointPath, { timeoutMs: 300 });
       if (verdict !== "live") return false;
     }
-    if (!existsSync(this.keyPath)) return false;
+    if (!existsSync(this.keyPath) || (resumeOnly && this.detaching)) return false;
     try {
-      await this.connectOnly();
+      await this.openAuthenticatedSocket(ensurePtyHolderKey(this.keyPath), resumeOnly);
       return true;
     } catch {
       return false;
@@ -213,17 +214,13 @@ export class PtyHolderClient {
     );
   }
 
-  private async connectOnly(): Promise<void> {
-    const keyHex = ensurePtyHolderKey(this.keyPath);
-    await this.openAuthenticatedSocket(keyHex);
-  }
-
-  private openAuthenticatedSocket(keyHex: string): Promise<void> {
+  private openAuthenticatedSocket(keyHex: string, resumeOnly = false): Promise<void> {
     return new Promise<void>((resolveConnect, rejectConnect) => {
       let settled = false;
       const finish = (err?: Error) => {
         if (settled) return;
         settled = true;
+        if (this.resumingSocket === socket) this.resumingSocket = null;
         clearTimeout(connectTimer);
         if (err) {
           socket.destroy();
@@ -234,6 +231,7 @@ export class PtyHolderClient {
       };
 
       const socket = createConnection(this.endpointPath);
+      if (resumeOnly) this.resumingSocket = socket;
       const decoder = new StringDecoder("utf8");
       let buffer = "";
       let clientNonce: string | null = null;
@@ -247,6 +245,15 @@ export class PtyHolderClient {
       const handleMessage = (msg: PtyHolderServerMessage) => {
         if (!settled) {
           if (msg.type === "challenge") {
+            // An older Holder treats every handshake as a takeover. Only
+            // explicitly initiated connections may claim such a Holder.
+            if (
+              resumeOnly &&
+              (!("supportsResume" in msg) || msg.supportsResume !== true || msg.holderPid !== this.holderPid)
+            ) {
+              finish(new Error("PTY holder cannot resume this connection"));
+              return;
+            }
             if (msg.protocolVersion !== PTY_HOLDER_PROTOCOL_VERSION) {
               finish(new Error(`Incompatible PTY holder protocol version: ${msg.protocolVersion}`));
               return;
@@ -263,6 +270,7 @@ export class PtyHolderClient {
             });
             const reply: PtyHolderClientMessage = {
               type: "auth",
+              ...(resumeOnly ? { resumeOnly: true } : {}),
               protocolVersion: PTY_HOLDER_PROTOCOL_VERSION,
               clientNonce,
               hostId: this.options.hostId,
@@ -278,6 +286,10 @@ export class PtyHolderClient {
             return;
           }
           if (msg.type === "auth_ok") {
+            if (resumeOnly && (this.detaching || socket.destroyed)) {
+              finish(new Error("PTY holder detached"));
+              return;
+            }
             if (!clientNonce || !serverNonce) {
               finish(new Error("PTY holder sent auth_ok before challenge"));
               return;
@@ -320,6 +332,7 @@ export class PtyHolderClient {
           // Defer events onto the microtask queue so any RPC `res` (adoptAll/spawn/restart) resolved
           // earlier in the same TCP read chunk populates `this.terms` before events for it run.
           queueMicrotask(() => {
+            if (this.socket !== socket) return;
             try {
               this.options.onEvent?.(msg);
             } catch {
@@ -498,6 +511,7 @@ export class PtyHolderClient {
   /** Cleanly disconnects from the Holder WITHOUT killing any live PTYs (used on Host restart/upgrade). */
   async detach(): Promise<void> {
     this.detaching = true;
+    this.resumingSocket?.destroy();
     const socket = this.socket;
     this.socket = null;
     this.rejectAllPending(new Error("PTY holder detached"));

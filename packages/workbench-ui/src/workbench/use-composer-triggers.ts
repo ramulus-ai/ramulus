@@ -144,6 +144,8 @@ export interface UseComposerTriggersInput {
   workspaceId: string;
   currentAgentId?: string | undefined;
   files: FileEntry[] | null;
+  additionalFiles?: FileEntry[] | undefined;
+  selectedKey?: string | undefined;
   openFilePaths: ReadonlySet<string>;
   gitChangedFiles: readonly ChangedFile[];
   allAgents: readonly Agent[];
@@ -268,18 +270,76 @@ function gitStatusTone(status: ChangedFile["status"]): "git-a" | "git-m" | "git-
   return "git-m";
 }
 
-export function useComposerTriggers(input: UseComposerTriggersInput): {
+// The SDK owns scoped, immutable lists. Keep only derived strings with the
+// list that granted access. No workspace-name lookup, stale fallback or strong root.
+type FileCandidate = { readonly f: FileEntry; readonly nameLower: string; readonly pathLower: string };
+const completionIndexes = new WeakMap<readonly FileEntry[], readonly FileCandidate[]>();
+
+export function completionIndex(files: readonly FileEntry[]): readonly FileCandidate[] {
+  const cached = completionIndexes.get(files);
+  if (cached) return cached;
+  const indexed = files.map((f) => ({ f, nameLower: f.name.toLowerCase(), pathLower: f.path.toLowerCase() }));
+  completionIndexes.set(files, indexed);
+  return indexed;
+}
+
+interface TriggerResults {
   sections: TriggerSection[];
   flat: TriggerCandidate[];
   totalAvailable: number;
   kind: TriggerKind | null;
-} {
+}
+
+interface RankedMentions {
+  sections: (TriggerSection & { limit: number })[];
+  totalAvailable: number;
+  resolveFile: (path: string) => TriggerCandidate | undefined;
+}
+
+type ScoredFile = { f: FileEntry; score: number };
+
+// Keep both ordinary and attention files bounded, even for a large Git change.
+function offerFile(top: ScoredFile[], limit: number, f: FileEntry, score: number) {
+  let index = top.length;
+  while (index > 0) {
+    const prior = top[index - 1];
+    if (!prior || score < prior.score || (score === prior.score && f.name.localeCompare(prior.f.name) >= 0)) break;
+    index--;
+  }
+  if (index === limit) return;
+  if (top.length === limit) top.pop();
+  top.splice(index, 0, { f, score });
+}
+
+function selectMentions(ranked: RankedMentions, selectedKey?: string): TriggerResults {
+  // Only a displaced file needs a lookup outside the ranked rows. Resolve it
+  // against the current scoped pages, including its current query and metadata.
+  let selected: TriggerCandidate | undefined;
+  if (selectedKey) {
+    const isFile = selectedKey.startsWith("f:");
+    for (const section of ranked.sections) {
+      if (isFile !== (section.id === "attention" || section.id === "files")) continue;
+      selected = section.items.find((item) => item.key === selectedKey);
+      if (selected) break;
+    }
+    if (!selected && isFile) selected = ranked.resolveFile(selectedKey.slice(2));
+  }
+  const sections = ranked.sections.map(({ id, label, items, limit }) => {
+    const visible = items.slice(0, limit);
+    if (selected?.group === id && !visible.includes(selected)) visible[limit - 1] = selected;
+    return { id, label, items: visible };
+  });
+  return { sections, flat: sections.flatMap((s) => s.items), totalAvailable: ranked.totalAvailable, kind: "@" };
+}
+
+export function useComposerTriggers(input: UseComposerTriggersInput): TriggerResults {
   const {
     trigger,
     t,
     workspaceId,
     currentAgentId,
     files,
+    additionalFiles,
     openFilePaths,
     gitChangedFiles,
     allAgents,
@@ -303,21 +363,11 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
     return map;
   }, [gitChangedFiles]);
 
-  const indexedFiles = useMemo(
-    () =>
-      (files ?? []).map((f) => ({
-        f,
-        nameLower: f.name.toLowerCase(),
-        pathLower: f.path.toLowerCase(),
-      })),
-    [files],
-  );
-
   const triggerKind = trigger?.kind ?? null;
   const triggerQuery = trigger?.query ?? "";
   const triggerAtStart = trigger?.atStart ?? false;
 
-  return useMemo(() => {
+  const ranked = useMemo<TriggerResults | RankedMentions>(() => {
     if (!triggerKind) return { sections: [], flat: [], totalAvailable: 0, kind: null };
     const q = triggerQuery.trim();
     const qLower = q.toLowerCase();
@@ -325,10 +375,12 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
     const boostMatch = (score: number, bonus: number) => (score >= 0 ? score + bonus : -1);
 
     if (triggerKind === "@") {
-      const attention: TriggerCandidate[] = [];
-      const topFiles: Array<{ f: (typeof indexedFiles)[number]["f"]; score: number }> = [];
-      const TOP_FILE_LIMIT = 16;
-      let minTopScore = -1;
+      const pages = files ? [completionIndex(files)] : [];
+      if (files && additionalFiles?.length) pages.push(completionIndex(additionalFiles));
+      const topAttention: ScoredFile[] = [];
+      const topFiles: ScoredFile[] = [];
+      const attentionLimit = 6;
+      const maxFiles = 12;
       const agentItems: TriggerCandidate[] = [];
       const wtItems: TriggerCandidate[] = [];
       const sessionItems: TriggerCandidate[] = [];
@@ -369,80 +421,53 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
         });
       }
 
-      for (const entry of indexedFiles) {
-        const f = entry.f;
-        const s = hasQuery
+      const fileMatch = (entry: FileCandidate) =>
+        hasQuery
           ? Math.max(boostMatch(fuzzyScoreLower(qLower, entry.nameLower), 12), fuzzyScoreLower(qLower, entry.pathLower))
           : 13;
-        if (s < 0) continue;
+      const fileBonus = (path: string) => (openFilePaths.has(path) ? 55 : 0) + (changedByPath.has(path) ? 35 : 0);
+      const fileItem = ({ f, score }: ScoredFile): TriggerCandidate => {
         const isOpen = openFilePaths.has(f.path);
         const git = changedByPath.get(f.path);
-        const totalScore = s + (isOpen ? 55 : 0) + (git ? 35 : 0);
-        if (isOpen || git) {
-          attention.push({
-            kind: "file",
-            group: "attention",
-            key: `f:${f.path}`,
-            label: f.name,
-            sub: formatMentionSubPath(f.path, f.name),
-            detail: f.path,
-            ref: f.path,
-            token: fileMentionToken(f.path),
-            icon: "file",
-            tone: "file",
-            ...(isOpen
-              ? { badge: t("composer.trigger.badge.open"), badgeTone: "brand" as const }
-              : git
-                ? { badge: git.status, badgeTone: gitStatusTone(git.status), gitStatus: git.status }
-                : {}),
-            score: totalScore,
-          });
-          continue;
-        }
-        // Keep a bounded top-K list instead of allocating/sorting 20,000 TriggerCandidate objects per keystroke.
-        if (topFiles.length < TOP_FILE_LIMIT) {
-          topFiles.push({ f, score: totalScore });
-          if (topFiles.length === TOP_FILE_LIMIT) {
-            topFiles.sort((a, b) => b.score - a.score || a.f.name.localeCompare(b.f.name));
-            minTopScore = topFiles.at(-1)?.score ?? -1;
-          }
-        } else {
-          const tail = topFiles.at(-1);
-          if (
-            !tail ||
-            totalScore > minTopScore ||
-            (totalScore === minTopScore && f.name.localeCompare(tail.f.name) < 0)
-          ) {
-            topFiles[topFiles.length - 1] = { f, score: totalScore };
-            for (let i = topFiles.length - 1; i > 0; i--) {
-              const cur = topFiles[i];
-              const prev = topFiles[i - 1];
-              if (!cur || !prev) break;
-              if (cur.score > prev.score || (cur.score === prev.score && cur.f.name.localeCompare(prev.f.name) < 0)) {
-                topFiles[i] = prev;
-                topFiles[i - 1] = cur;
-              } else {
-                break;
-              }
-            }
-            minTopScore = topFiles.at(-1)?.score ?? -1;
-          }
+        return {
+          kind: "file",
+          group: isOpen || git ? "attention" : "files",
+          key: `f:${f.path}`,
+          label: f.name,
+          sub: formatMentionSubPath(f.path, f.name),
+          detail: f.path,
+          ref: f.path,
+          token: fileMentionToken(f.path),
+          icon: "file",
+          tone: "file",
+          ...(git ? { gitStatus: git.status } : {}),
+          ...(isOpen
+            ? { badge: t("composer.trigger.badge.open"), badgeTone: "brand" as const }
+            : git
+              ? { badge: git.status, badgeTone: gitStatusTone(git.status) }
+              : {}),
+          score,
+        };
+      };
+      for (const page of pages) {
+        for (const entry of page) {
+          const match = fileMatch(entry);
+          if (match < 0) continue;
+          const { f } = entry;
+          const bonus = fileBonus(f.path);
+          if (bonus) offerFile(topAttention, attentionLimit, f, match + bonus);
+          else offerFile(topFiles, maxFiles, f, match);
         }
       }
-
-      const fileItems: TriggerCandidate[] = topFiles.map(({ f, score }) => ({
-        kind: "file",
-        group: "files",
-        key: `f:${f.path}`,
-        label: f.name,
-        sub: formatMentionSubPath(f.path, f.name),
-        detail: f.path,
-        ref: f.path,
-        token: fileMentionToken(f.path),
-        icon: "file",
-        tone: "file",
-        score,
-      }));
+      const resolveFile = (path: string) => {
+        for (const page of pages) {
+          const entry = page.find(({ f }) => f.path === path);
+          if (!entry) continue;
+          const match = fileMatch(entry);
+          if (match >= 0) return fileItem({ f: entry.f, score: match + fileBonus(path) });
+        }
+        return undefined;
+      };
 
       const activeWsById = new Map(allWorkspaces.filter((w) => !w.archived).map((w) => [w.id, w]));
       const execNameById = new Map(allExecutors.map((e) => [e.id, e.name]));
@@ -509,39 +534,41 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
         }
       }
 
-      attention.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
       sessionItems.sort((a, b) => b.score - a.score || (b.sortTime ?? 0) - (a.sortTime ?? 0));
-      fileItems.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
       agentItems.sort((a, b) => b.score - a.score || (b.sortTime ?? 0) - (a.sortTime ?? 0));
       wtItems.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
 
-      const sections: TriggerSection[] = [];
-      if (attention.length) {
-        sections.push({ id: "attention", label: t("composer.trigger.group.attention"), items: attention.slice(0, 6) });
+      const sections: RankedMentions["sections"] = [];
+      if (topAttention.length) {
+        sections.push({
+          id: "attention",
+          label: t("composer.trigger.group.attention"),
+          items: topAttention.map(fileItem),
+          limit: attentionLimit,
+        });
       }
       if (sessionItems.length) {
-        sections.push({ id: "sessions", label: t("sessions.live"), items: sessionItems.slice(0, 6) });
+        sections.push({ id: "sessions", label: t("sessions.live"), items: sessionItems, limit: 6 });
       }
-      if (fileItems.length) {
-        const limit = attention.length === 0 && agentItems.length === 0 && wtItems.length === 0 ? 12 : 8;
-        sections.push({ id: "files", label: t("composer.trigger.files"), items: fileItems.slice(0, limit) });
+      if (topFiles.length) {
+        const limit = topAttention.length || agentItems.length || wtItems.length ? 8 : maxFiles;
+        sections.push({ id: "files", label: t("composer.trigger.files"), items: topFiles.map(fileItem), limit });
       }
       if (agentItems.length) {
-        const limit = attention.length === 0 && fileItems.length === 0 ? 8 : hasQuery ? 6 : 5;
-        sections.push({ id: "agents", label: t("composer.trigger.agents"), items: agentItems.slice(0, limit) });
+        const limit = topAttention.length === 0 && topFiles.length === 0 ? 8 : hasQuery ? 6 : 5;
+        sections.push({ id: "agents", label: t("composer.trigger.agents"), items: agentItems, limit });
       }
       if (wtItems.length) {
-        sections.push({ id: "worktrees", label: t("composer.trigger.worktrees"), items: wtItems.slice(0, 4) });
+        sections.push({ id: "worktrees", label: t("composer.trigger.worktrees"), items: wtItems, limit: 4 });
       }
       if (hasQuery) {
         sections.sort((a, b) => (b.items[0]?.score ?? 0) - (a.items[0]?.score ?? 0));
       }
-      const flat = sections.flatMap((s) => s.items);
       const totalAvailable =
-        indexedFiles.length +
+        pages.reduce((sum, page) => sum + page.length, 0) +
         allAgents.filter((a) => !a.archived && a.id !== currentAgentId).length +
         liveSessions.length;
-      return { sections, flat, totalAvailable, kind: "@" };
+      return { sections, totalAvailable, resolveFile };
     }
 
     if (triggerKind === "/") {
@@ -692,7 +719,8 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
     triggerKind,
     triggerQuery,
     triggerAtStart,
-    indexedFiles,
+    files,
+    additionalFiles,
     openFilePaths,
     changedByPath,
     allAgents,
@@ -711,4 +739,7 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
     gitChangedFiles,
     t,
   ]);
+
+  const { selectedKey } = input;
+  return useMemo(() => ("flat" in ranked ? ranked : selectMentions(ranked, selectedKey)), [ranked, selectedKey]);
 }

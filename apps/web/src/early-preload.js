@@ -1,5 +1,6 @@
 // Inlined into index.html by the Web build. This runs before the Workbench or SDK is available.
 ((boot) => {
+  if (/^\/s(?:\/|$)/i.test(location.pathname)) return;
   const remote =
     boot.remote ||
     /^\/(?:invite|app|remote)(?:\/|$)/i.test(location.pathname) ||
@@ -37,9 +38,8 @@
     document.head.appendChild(link);
   }
 
-  // Fragments may carry invitations. A shared document doesn't start a Host store.
-  if (remote || location.hash || /^\/(?:pair|s)(?:\/|$)/i.test(location.pathname) || typeof fetch !== "function")
-    return;
+  // Fragments may carry invitations.
+  if (remote || location.hash || /^\/pair(?:\/|$)/i.test(location.pathname) || typeof fetch !== "function") return;
   const loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
   const network = navigator.connection;
   const constrained = network?.saveData || ["slow-2g", "2g", "3g"].includes(network?.effectiveType);

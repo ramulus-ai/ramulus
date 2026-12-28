@@ -1,7 +1,11 @@
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  AcpToolOutput,
+  acpOutputFrame,
   classifyAcpToolKind,
-  computeAcpOutputDelta,
   extractAcpContentText,
   extractAcpRawOutput,
   extractAcpToolContentText,
@@ -138,22 +142,205 @@ describe("acp-tools", () => {
     });
   });
 
-  describe("computeAcpOutputDelta", () => {
-    it("computes incremental deltas for cumulative snapshots, chunks, and duplicates", () => {
-      const s1 = computeAcpOutputDelta("", "line 1\n");
-      expect(s1).toEqual({ delta: "line 1\n", tracked: "line 1\n" });
+  describe("AcpToolOutput", () => {
+    it.each([127999, 128000, 128001, 144001])("checks all %i prefix units before delivering the suffix", async (n) => {
+      const stream = new AcpToolOutput();
+      const first = `初${"尾".repeat(n - 1)}`;
+      const snapshot = (text: string) => stream.push({ mode: "snapshot", text });
+      expect(snapshot(first)).toBe(first);
+      expect(snapshot(first)).toBeNull();
+      expect(snapshot(`${first}字`)).toBe("字");
+      expect(snapshot(`${first}字`)).toBeNull();
+      expect(stream.correcting).toBe(false);
+      expect(stream.summary.length).toBeLessThanOrEqual(128000);
+      const rewritten = `新${first.slice(1)}字`;
+      expect(await snapshot(rewritten)).toBeNull();
+      expect(await stream.finish()).toBe(rewritten);
+      expect(stream.work.retainedUnits).toBe(0);
+    });
 
-      // Cumulative update
-      const s2 = computeAcpOutputDelta(s1.tracked, "line 1\nline 2\n");
-      expect(s2).toEqual({ delta: "line 2\n", tracked: "line 1\nline 2\n" });
+    it("compares every prefix but only copies new units over 1024 one-byte appends", async () => {
+      const stream = new AcpToolOutput();
+      const snapshot = (text: string) => stream.push(acpOutputFrame(undefined, { combinedOutput: text }, false)!);
+      const n = 144001;
+      const count = 1024;
+      const frames = `A${"b".repeat(n - 1)}${"!".repeat(count)}`;
+      expect(snapshot(frames.slice(0, n))).toBe(frames.slice(0, n));
+      for (let i = 1; i <= count; i++) {
+        expect(snapshot(frames.slice(0, n + i))).toBe("!");
+      }
+      expect(stream.work).toEqual({
+        comparedUnits: n * count + (count * (count - 1)) / 2,
+        hashedUnits: 0,
+        copiedUnits: n + count,
+        retainedUnits: n + count,
+        blocks: 1,
+      });
+      expect(snapshot(frames)).toBeNull();
+      expect(stream.work.copiedUnits).toBe(n + count);
+      expect(stream.summary).toBe(frames.slice(-2048));
+      const middle = Math.floor(n / 2);
+      const changed = `${frames.slice(0, middle)}c${frames.slice(middle + 1)}?`;
+      expect(await snapshot(changed)).toBeNull();
+      expect(stream.correcting).toBe(true);
+      expect(await stream.finish()).toBe(changed);
+      expect(stream.work.retainedUnits).toBe(0);
+    });
 
-      // Duplicate snapshot
-      const s3 = computeAcpOutputDelta(s2.tracked, "line 1\nline 2\n");
-      expect(s3).toEqual({ delta: null, tracked: "line 1\nline 2\n" });
+    it("checks inner blocks across a split surrogate pair, then releases the prefix on truncation", async () => {
+      const budget = { units: 0 };
+      const stream = new AcpToolOutput(tmpdir, budget);
+      const snapshot = (text: string) => stream.push({ mode: "snapshot", text });
+      const start = `${"界".repeat(127999)}\ud83d`;
+      expect(snapshot(start)).toBe(start);
+      const head = `${start}\ude0a`;
+      expect(snapshot(head)).toBe("\ude0a");
+      const middle = "字".repeat(2048);
+      const end = "😊".repeat(1024);
+      expect(stream.push({ mode: "chunk", text: middle })).toBe(middle);
+      expect(snapshot(head + middle + end)).toBe(end);
+      expect(snapshot(head + middle + end)).toBeNull();
+      expect(stream.work.blocks).toBe(3);
+      expect(stream.summary).toBe(end);
+      expect(await snapshot(`${head}改${middle.slice(1)}${end}!`)).toBeNull();
+      expect(stream.correcting).toBe(true);
+      expect(stream.work.hashedUnits).toBe(0);
+      expect(await snapshot("短")).toBeNull();
+      expect(budget.units).toBe(0);
+      expect(stream.work.retainedUnits).toBe(1);
+      expect(await snapshot("短😊")).toBeNull();
+      expect(await stream.finish()).toBe("短😊");
+      expect(stream.summary).toBe("");
+    });
 
-      // Incremental chunk
-      const s4 = computeAcpOutputDelta(s3.tracked, "line 3\n");
-      expect(s4).toEqual({ delta: "line 3\n", tracked: "line 1\nline 2\nline 3\n" });
+    it("avoids allocating a full prefix that cannot grow even once", async () => {
+      const stream = new AcpToolOutput();
+      const full = "界".repeat(1024 * 1024);
+      expect(stream.push({ mode: "snapshot", text: full })).toBe(full);
+      expect(stream.work).toMatchObject({ retainedUnits: 2048, copiedUnits: 2048, blocks: 0 });
+      expect(stream.push({ mode: "snapshot", text: `${full}!` })).toBe("!");
+      expect(stream.push({ mode: "snapshot", text: `${full}!` })).toBeNull();
+      expect(await stream.finish()).toBeNull();
+    });
+
+    it("bounds the session across calls and verifies the whole prefix even on overflow", async () => {
+      const budget = { units: 0 };
+      const first = new AcpToolOutput(tmpdir, budget);
+      const other = new AcpToolOutput(tmpdir, budget);
+      const isolated = new AcpToolOutput();
+      const limit = 1024 * 1024;
+      const large = "a".repeat(limit - 2);
+      const small = "b".repeat(144001);
+      expect(first.push({ mode: "snapshot", text: large })).toBe(large);
+      expect(first.push({ mode: "chunk", text: "😊" })).toBe("😊");
+      expect(budget.units).toBe(limit);
+      expect(other.push({ mode: "snapshot", text: small })).toBe(small);
+      expect(other.push({ mode: "snapshot", text: small })).toBeNull();
+      expect(other.work).toMatchObject({ retainedUnits: 2048, hashedUnits: 2 * small.length, blocks: 0 });
+      expect(isolated.push({ mode: "snapshot", text: small })).toBe(small);
+      expect(isolated.work.retainedUnits).toBe(small.length);
+      expect(await isolated.finish()).toBeNull();
+      expect(isolated.work.retainedUnits).toBe(0);
+      expect(budget.units).toBe(limit);
+
+      const overflow = `${large}😊!`;
+      expect(first.push({ mode: "snapshot", text: overflow })).toBe("!");
+      expect(budget.units).toBe(0);
+      expect(first.push({ mode: "snapshot", text: overflow })).toBeNull();
+      expect(first.work).toMatchObject({ retainedUnits: 2048, hashedUnits: 2 * overflow.length, blocks: 0 });
+      expect(other.push({ mode: "snapshot", text: small })).toBeNull();
+      expect(budget.units).toBe(small.length);
+      expect(other.push({ mode: "snapshot", text: `${small}?` })).toBe("?");
+      expect(other.work.hashedUnits).toBe(3 * small.length);
+      expect(budget.units).toBe(small.length + 1);
+      const changed = `${overflow.slice(0, limit / 2)}z${overflow.slice(limit / 2 + 1)}.`;
+      expect(await first.push({ mode: "snapshot", text: changed })).toBeNull();
+      expect(first.correcting).toBe(true);
+      expect(other.correcting).toBe(false);
+      expect(await first.finish()).toBe(changed);
+      expect(first.work.retainedUnits).toBe(0);
+      expect(budget.units).toBe(small.length + 1);
+      await other.dispose();
+      await other.dispose();
+      expect(budget.units).toBe(0);
+      expect(other.work.retainedUnits).toBe(0);
+    });
+
+    it("retains identical explicit chunks and does not guess a snapshot from their contents", async () => {
+      const stream = new AcpToolOutput();
+      for (const chunk of ["line", "line", "lineline"]) {
+        expect(stream.push(acpOutputFrame(undefined, { outputDelta: chunk }, false)!)).toBe(chunk);
+      }
+      expect(stream.summary).toBe("linelinelineline");
+      expect(stream.push({ mode: "snapshot", text: `${stream.summary}!` })).toBe("!");
+      expect(acpOutputFrame([], { exitCode: 0 }, true)).toBeNull();
+      expect(acpOutputFrame([], { stdout: "", stderr: "", exitCode: 0 }, true)).toBeNull();
+      expect(stream.push(acpOutputFrame([], undefined, false)!)).toBeNull();
+      expect(await stream.finish()).toBe("");
+    });
+
+    it("bounds tracking after a clear and replays repeated chunks across split UTF-16 pairs", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "acp-correction-"));
+      const stream = new AcpToolOutput(() => dir);
+      try {
+        expect(stream.push({ mode: "snapshot", text: "old" })).toBe("old");
+        expect(stream.push(acpOutputFrame([], undefined, false)!)).toBeNull();
+        const head = `${"界".repeat(128000)}\ud83d`;
+        expect(await stream.push({ mode: "chunk", text: head })).toBeNull();
+        const part = "次".repeat(1024);
+        expect(await stream.push({ mode: "chunk", text: "\ude0a" })).toBeNull();
+        for (let i = 0; i < 512; i++) {
+          expect(await stream.push({ mode: "chunk", text: part })).toBeNull();
+        }
+        const full = `${head}\ude0a${part.repeat(512)}`;
+        expect(await stream.push({ mode: "snapshot", text: full })).toBeNull();
+        expect(await stream.push({ mode: "snapshot", text: `${full}!` })).toBeNull();
+        expect(stream.summary).toBe(`${full}!`.slice(-2048));
+        expect(readdirSync(dir)).toHaveLength(1);
+        expect(await stream.finish()).toBe(`${full}!`);
+        expect(readdirSync(dir)).toEqual([]);
+      } finally {
+        await stream.dispose();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("discards a superseded spill and accepts a shorter correction or an explicit terminal clear", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "acp-superseded-"));
+      try {
+        for (const end of ["short", "rewrite", "clear", "dispose"]) {
+          const stream = new AcpToolOutput(() => dir);
+          const snapshot = (text: string) => stream.push({ mode: "snapshot", text });
+          expect(snapshot("old")).toBe("old");
+          expect(await snapshot("a".repeat(144001))).toBeNull();
+          if (end === "short") {
+            expect(await snapshot("短")).toBeNull();
+            expect(await snapshot("短😊")).toBeNull();
+            expect(await stream.finish()).toBe("短😊");
+          } else if (end === "rewrite") {
+            const next = `新${"a".repeat(144000)}`;
+            expect(await snapshot(next)).toBeNull();
+            expect(await stream.finish()).toBe(next);
+          } else if (end === "clear") {
+            expect(await stream.finish("")).toBe("");
+          } else {
+            await stream.dispose();
+          }
+          expect(readdirSync(dir)).toEqual([]);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("preserves compatible append fallback for untagged raw output", () => {
+      const stream = new AcpToolOutput();
+      const push = (text: string) => stream.push(acpOutputFrame(null, text, false)!);
+      expect(push("a")).toBe("a");
+      expect(push("ab")).toBe("b");
+      expect(push("ab")).toBeNull();
+      expect(push("c")).toBe("c");
+      expect(stream.summary).toBe("abc");
     });
   });
 

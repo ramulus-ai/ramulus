@@ -843,6 +843,7 @@ export const Command = z
         .optional(),
     }),
     cmd("companion.delegate.relayAccept", {
+      relayUploadId: z.string().uuid().optional(),
       delegation: CompanionDelegation,
       attachments: z
         .array(
@@ -858,6 +859,7 @@ export const Command = z
         .optional(),
     }),
     cmd("companion.delegate.relayDeliverResult", {
+      relayUploadId: z.string().uuid().optional(),
       delegationId: Id,
       version: z.number().int().nonnegative(),
       status: z.enum(["completed", "failed", "needs_input", "cancelled"]),
@@ -1080,6 +1082,36 @@ export type CommandType = Command["type"];
 export type CommandOf<T extends CommandType> = Extract<Command, { type: T }>;
 /** Command payload without the envelope, as passed to the Client SDK. */
 export type CommandInput<T extends CommandType> = Omit<CommandOf<T>, "type" | "commandId">;
+
+// Older Hosts discard unknown object keys and treat an empty base64 string
+// as an existing reference. A different wire discriminator makes them reject
+// the command before execution even if they replace a newer Host mid-upload.
+const relayAcceptV2 = "companion.delegate.relayAccept.v2";
+const relayResultV2 = "companion.delegate.relayDeliverResult.v2";
+
+export function httpCommandEnvelope(type: CommandType, input: object, commandId: string) {
+  let wireType: string = type;
+  if (type === "companion.delegate.relayAccept" && "relayUploadId" in input && input.relayUploadId !== undefined)
+    wireType = relayAcceptV2;
+  if (
+    type === "companion.delegate.relayDeliverResult" &&
+    (("relayUploadId" in input && input.relayUploadId !== undefined) ||
+      ("resultArtifacts" in input &&
+        Array.isArray(input.resultArtifacts) &&
+        input.resultArtifacts.some((art) => art?.contentBase64 === "" && art.sizeBytes === 0)))
+  )
+    wireType = relayResultV2;
+  return { ...input, type: wireType, commandId };
+}
+
+/** Normalize only the two versioned transfer envelopes, then apply the usual command schema. */
+export function parseHttpCommand(raw: unknown) {
+  if (raw && typeof raw === "object" && "type" in raw) {
+    if (raw.type === relayAcceptV2) return Command.safeParse({ ...raw, type: "companion.delegate.relayAccept" });
+    if (raw.type === relayResultV2) return Command.safeParse({ ...raw, type: "companion.delegate.relayDeliverResult" });
+  }
+  return Command.safeParse(raw);
+}
 
 export const Receipt = z.object({
   commandId: z.string(),

@@ -3,7 +3,7 @@
 // and `#` (staged / unstaged Git diffs). Shared by Composer and DesignChatPane.
 
 import type { ExecutorInfo } from "@ramulus/core";
-import type { RefObject } from "react";
+import { type RefObject, useLayoutEffect } from "react";
 import { useT } from "../i18n.tsx";
 import { AgentMark, ExecMark, FileIcon, Icon } from "../icons.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
@@ -15,6 +15,7 @@ import { buildHighlightSpans, type TriggerCandidate, type TriggerSection } from 
 export interface ComposerTriggerPopProps {
   popRef: RefObject<HTMLDivElement | null>;
   trigger: ComposerTrigger & { sel: number };
+  selectionSource?: "keyboard" | "pointer" | "default";
   sections: TriggerSection[];
   flat: TriggerCandidate[];
   totalAvailable: number;
@@ -26,7 +27,10 @@ export interface ComposerTriggerPopProps {
   branchName?: string | null | undefined;
   filesLoaded: boolean;
   fileSearchLive?: boolean;
+  fileSearchLimited?: boolean;
+  fileSearchPending?: boolean;
   fileSearchError?: string | null;
+  onMoreFiles?: (() => void) | null;
   onRetryFiles?: () => void;
   slashSyncing?: boolean;
   slashProbeError?: string | null;
@@ -66,6 +70,7 @@ const TRIGGER_TABS: readonly TriggerKind[] = ["@", "/", "#"];
 export function ComposerTriggerPop({
   popRef,
   trigger,
+  selectionSource,
   sections,
   flat,
   totalAvailable,
@@ -75,7 +80,10 @@ export function ComposerTriggerPop({
   branchName,
   filesLoaded,
   fileSearchLive = true,
+  fileSearchLimited = false,
+  fileSearchPending = false,
   fileSearchError,
+  onMoreFiles,
   onRetryFiles,
   slashSyncing = false,
   slashProbeError,
@@ -92,7 +100,21 @@ export function ComposerTriggerPop({
   const t = useT();
   const safeSel = flat.length ? Math.min(trigger.sel, flat.length - 1) : 0;
   const activeCand = flat[safeSel] ?? null;
-  const showFileStatus = trigger.kind === "@" && (Boolean(fileSearchError) || !filesLoaded);
+  // A continuation can move the keyboard selection before or after the next frame.
+  const keyboardRow = selectionSource === "keyboard" && activeCand ? safeSel : null;
+  useLayoutEffect(() => {
+    if (keyboardRow === null) return;
+    const frame = requestAnimationFrame(() => {
+      popRef.current
+        ?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')
+        ?.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [keyboardRow, popRef]);
+
+  const showFileStatus = trigger.kind === "@" && (Boolean(fileSearchError) || !filesLoaded || fileSearchLimited);
+  const loadingFiles = !fileSearchError && fileSearchLive && (!filesLoaded || fileSearchPending);
+  const fileAction = fileSearchError ? onRetryFiles : onMoreFiles;
 
   const heading =
     headingLabel ??
@@ -187,7 +209,7 @@ export function ComposerTriggerPop({
             </>
           ) : (
             <>
-              {!filesLoaded ? <span className="spin tp-spin" /> : null}
+              {loadingFiles ? <span className="spin tp-spin" /> : null}
               <span className="tp-ctx-count num">{totalAvailable}</span>
             </>
           )}
@@ -198,37 +220,41 @@ export function ComposerTriggerPop({
       <div className="tp-body" onScroll={() => onScrollKeepFocus()}>
         {showFileStatus ? (
           <div className="mention-group tp-section">
-            <div className="mgroup tp-group">{t("composer.trigger.files")}</div>
-            {fileSearchError ? (
-              <div className="empty-note">
-                {t("palette.fileFailed", { message: fileSearchError })}{" "}
-                {onRetryFiles ? (
+            {!filesLoaded ? <div className="mgroup tp-group">{t("composer.trigger.files")}</div> : null}
+            <div className="empty-note" role="status">
+              {fileSearchError ? (
+                t("palette.fileFailed", { message: fileSearchError })
+              ) : loadingFiles ? (
+                <SurfacePending variant="inline" labelKey="palette.loadingFiles" />
+              ) : fileSearchLive ? (
+                t("right.searchLimited")
+              ) : (
+                t("conn.reconnecting")
+              )}
+              {fileAction && !loadingFiles ? (
+                <>
+                  {" "}
                   <button
                     type="button"
                     className="link-btn"
-                    disabled={!fileSearchLive}
+                    disabled={!fileSearchLive || fileSearchPending}
+                    onPointerDown={(e) => {
+                      if (e.pointerType === "mouse") e.preventDefault();
+                    }}
                     onClick={() => {
                       onInteractEnd();
-                      onRetryFiles();
+                      fileAction();
                     }}
                   >
-                    {t("common.retry")}
+                    {t(fileSearchError ? "common.retry" : "tree.showMore")}
                   </button>
-                ) : null}
-              </div>
-            ) : (
-              <div className="empty-note">
-                {fileSearchLive ? (
-                  <SurfacePending variant="inline" labelKey="palette.loadingFiles" />
-                ) : (
-                  t("conn.reconnecting")
-                )}
-              </div>
-            )}
+                </>
+              ) : null}
+            </div>
           </div>
         ) : null}
 
-        {!flat.length && (trigger.kind !== "@" || filesLoaded) ? (
+        {!flat.length && !showFileStatus ? (
           <div className="empty-note tp-empty">
             <span>
               {trigger.kind === "#" && totalAvailable === 0
@@ -277,7 +303,7 @@ export function ComposerTriggerPop({
                     if (e.pointerType === "mouse") e.preventDefault();
                   }}
                   onMouseMove={() => {
-                    if (i !== safeSel) onHoverIndex(i);
+                    if (i !== safeSel || selectionSource === "default") onHoverIndex(i);
                   }}
                   onClick={() => {
                     onInteractEnd();

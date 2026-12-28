@@ -14,7 +14,8 @@
   - **并行冷启动、精简绑定与推送预取**：`src/bootstrap.ts` 将 `catalogReady` 传入 `startMobileWorkbench`，使已保存 Host 绑定读取、`store.start()`、通过 `preloadSavedConversation` 预取选中工作区或 Companion 的当前会话以及推送深链目标（`agentId`/`companionId`）预取与懒加载 i18n 词典完全并行执行，待词典就绪后挂载 `<Workbench>`。Host 绑定与令牌剥离 `CachedHostTree` 后优先保存在可选的 `SecureStoragePlugin` 中，不可用时回退至 Preferences 或 localStorage。精简树与快照 ETag 由 `HostDirectory` 统一持久化于 IndexedDB（`ramulus-tree-v1`）。
   - **诚实回退探测**：仅当 `Capacitor.Plugins` 中存在 `CapacitorBarcodeScanner` 或 `BarcodeScanner` 时才挂载 `device.scanQrCode`；仅当存在 `Camera`（`@capacitor/camera`）时才挂载 `device.pickMedia`。缺省时不挂载对应方法，使 `HostConnections.tsx` 能够平滑回退至浏览器相机 / JS 二维码解码器，并让 `Composer.tsx` 回退至 `<input type="file">`。
   - 扫码和拍照只请求相机权限。授权后继续原操作，拒绝后显示应用设置指引，取消后直接返回。相册独立可用。原生选择器一次只处理一个请求，以免覆盖尚未返回的回调。
-- `src/push.ts`：原生推送通知桥接（`installMobilePushBridge`、`extractPushNotificationDeepLink`、`createHostDirectoryPushTargets`）。首次自动权限申请会等待支持接收推送令牌的 Host 建立连接；桥接捕获 APNs/FCM 令牌后通过 `client.registerPushToken?.({ platform, token, deviceLabel })` 注册至各已连接远程 Host，并将通知点击路由至深链路由器。Agent、Companion 与 Plan 目标会作为与渠道无关的数据进行校验，并解析为本安装的 Scheme；旧 Host 的 `ramulus://` 目标链接继续受支持，外部 URL 与 OAuth/系统链接仍遵循各自渠道规则。
+- `src/push.ts`：原生推送通知桥接（`installMobilePushBridge`、`extractPushNotificationDeepLink`、`createHostDirectoryPushTargets`）。首次自动权限申请会等待支持接收推送令牌的 Host 建立连接。注册失败的在线 Host 各自从一秒开始重试，间隔逐次翻倍，最长一分钟。令牌或偏好变化时跳过等待，使用最新值。移除或替换客户端会取消对应的请求和计时器。桥接捕获 APNs/FCM 令牌后通过 `client.registerPushToken?.({ platform, token, deviceLabel })` 注册至各已连接远程 Host，并将通知点击路由至深链路由器。Agent、Companion 与 Plan 目标会作为与渠道无关的数据进行校验，并解析为本安装的 Scheme；旧 Host 的 `ramulus://` 目标链接继续受支持，外部 URL 与 OAuth/系统链接仍遵循各自渠道规则。通过 Host 目录首次登记前，应用会等待已保存的设备偏好就绪。明确拒绝的登记无需补偿删除。结果待确认的 POST 只在原 Host 和原授权下核对。
+  推送桥接将已确认的登记保存在本地存储中，按安装实例、平台、Host 公钥与授权隔离。令牌轮换时先按当前偏好登记新令牌，确认成功后再清理旧令牌。撤销授权时清除对应记录。本地存储不可用时，只能依据当前进程内的确认结果清理。
 - `src/biometrics.ts`：生物识别应用锁（`isBiometricLockEnabled`、`setBiometricLockEnabled`、`probeBiometricCapability`、`verifyBiometricUnlock`、`createBiometricResumeGate`）。将用户开关持久化于 `ramulus.mobile.biometricLock`，安全探测 `NativeBiometric` / `BiometricAuth`，在前台恢复时执行解锁校验，同时绝不锁死缺少生物识别硬件或原生插件的设备。
 - `src/share-intake.ts`：系统入站分享接收（`parseIncomingShareUrl`、`parseSendIntentResult`、`formatIncomingShareText`、`installMobileShareIntake`）。解析来自 iOS Share Extension 的 `ramulus://share#...` URL 与 Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` Intent，派发 `ramulus:share-intake` 事件并将分享的文本、链接与媒体填入 Workbench 草稿。
 - `src/bootstrap.ts` + `index.html`：通过 `@ramulus/workbench-ui/vite-boot` 与 `@ramulus/web` 共享的首屏枝杈标志与加载失败重载恢复机制。
@@ -101,6 +102,10 @@ iOS 系统启动屏、Capacitor Storyboard 与 Android 启动 Drawable 均与 HT
   - `app/build.gradle`：配置 `applicationId "dev.ramulus.mobile"`、`minSdk 26`、`targetSdk 37`、Release 构建的 R8 混淆与资源裁剪（及可选 `-PsplitAbi=true`）、按 `google-services.json` 存在与否条件启用 FCM，以及基于环境变量的发布签名与自动未签名回退。Nightly 构建变体使用 `dev.ramulus.mobile.nightly`、`Ramulus Nightly` 和 `ramulus-nightly://`；Stable 仍使用 `dev.ramulus.mobile` 与 `ramulus://`。仅当当前构建变体包含 Firebase 应用资源时，Android 桥接才会暴露推送通知能力。
 
 ## 移动端更新检测
+
+在隔离的 Android 调试版本上为 `RamulusStartup` 标签启用调试日志，可采样冷启动过程。首个 WebView 会报告补丁选择耗时、校验总量、首次绘制时间、每 100 毫秒轮询得到的工作台挂载时间，以及可用时的应用进程峰值 RSS。绘制和挂载指标仅供参考。实际呈现、输入延迟和渲染进程内存须使用原生工具确认。
+
+直装 APK 的调试构建可加 `-PramulusFrontendVerifyWorker=true`，对比由更新线程校验补丁的效果。只有待试用或已激活的回执会触发内置的无脚本等待页，Capacitor 按原时序注册插件。等待页和校验均完成后，当前 Activity 复核回执、灰度分组和用户偏好，再切换资源目录。超时保留候选并回退到内置资源，试用倒计时从选择结束后开始。工作台绘制应与等待页分开计量。移除该构建参数即可恢复同步校验，发行构建忽略该参数。
 
 使用 `-PramulusDirectApk=true` 构建的 Android 直装 APK 和 Android Nightly 可在非计费网络接收[签名界面修复](../../docs/zh-CN/engineering/releases.md#直装版前端补丁)。安装包须内置对应公钥。原生加载器校验私有目录中的文件，沿用原有 Capacitor 来源，保留 APK 内置资源用于恢复。在「设置 → 关于与更新」关闭「自动更新界面」，下次冷启动会使用原始界面。该设置与完整 APK 下载相互独立。单独构建 Play 应用包时不传直装参数。Play 安装和 iOS 不使用此加载器。
 

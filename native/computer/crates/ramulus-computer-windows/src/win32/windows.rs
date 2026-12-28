@@ -117,6 +117,36 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// A conservative subset of the two top-level listing sources. In particular,
+/// window_info_by_handle alone also accepts child controls. Never activate a
+/// window to qualify it, and never read the driver's own overlay title.
+pub(crate) fn focused_input_window(pid: u32) -> Option<WindowInfo> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+
+    let foreground = unsafe { GetForegroundWindow() };
+    let hwnd = foreground.0 as u64;
+    if pid == 0
+        || pid == std::process::id()
+        || hwnd == 0
+        || unsafe { GetAncestor(foreground, GA_ROOT) } != foreground
+        || window_owner_pid(hwnd) != Some(pid)
+    {
+        return None;
+    }
+    // Includes visibility, title, iconic and DWM cloak checks. Bounds come
+    // from the same physical-pixel helper used by EnumWindows.
+    let window = immersive_window_info(hwnd)?;
+    (window.pid == pid
+        && !window.minimized
+        && window.width > 1
+        && window.height > 1
+        && unsafe { IsWindowVisible(foreground) }.as_bool()
+        && unsafe { GetAncestor(foreground, GA_ROOT) } == foreground
+        && unsafe { GetForegroundWindow() } == foreground
+        && window_owner_pid(hwnd) == Some(pid))
+    .then_some(window)
+}
+
 /// Resolve one exact Win32 window without enumerating the desktop.
 pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<WindowInfo> {
     exact_window_from_probe(pid, hwnd, window_info_by_handle)

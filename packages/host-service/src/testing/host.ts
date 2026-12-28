@@ -88,6 +88,7 @@ const server = createServer((request, response) => {
     activeAgents?: number;
     pendingAgents?: number;
     busyJobs?: number;
+    nextScheduleAt?: number | null;
     activeAgentSummaries?: { id: string; title: string; executor: string; state: "running" | "waiting" | "pending" }[];
   }>(join(home, "active-agents.json"));
   const hello = localObservationResponse(url.searchParams.get("nonce"), token, {
@@ -97,6 +98,7 @@ const server = createServer((request, response) => {
     activeAgents: activity?.activeAgents ?? 0,
     pendingAgents: activity?.pendingAgents ?? 0,
     ...(activity?.busyJobs !== undefined ? { busyJobs: activity.busyJobs } : {}),
+    ...(activity?.nextScheduleAt !== undefined ? { nextScheduleAt: activity.nextScheduleAt } : {}),
     ...(activity?.activeAgentSummaries ? { activeAgentSummaries: activity.activeAgentSummaries } : {}),
   });
   response.writeHead(hello.status, Object.fromEntries(hello.headers));

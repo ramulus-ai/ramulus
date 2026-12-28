@@ -64,6 +64,7 @@ async function boot(
     earlyEtag?: string;
     current?: () => boolean;
     preload?: boolean;
+    persisted?: (tree: CachedTreeRecord["tree"], committed: boolean) => void;
   } = {},
 ) {
   const cache = createClientCacheStorage({ disableIdb: true });
@@ -105,6 +106,7 @@ async function boot(
     grantId: "current",
     cache,
     ...(options.current ? { isCurrentCacheScope: options.current } : {}),
+    ...(options.persisted ? { onTreePersisted: options.persisted } : {}),
   });
   stores.push(store);
   store.start();
@@ -222,7 +224,8 @@ it.each(["commit", "rejected", "replaced", "purged"])(
       removeItem: (k: string) => values.delete(k),
     });
     let current = true;
-    const { cache } = await boot({ response: Response.json(base, { headers }), current: () => current });
+    const persisted = vi.fn();
+    const { cache } = await boot({ response: Response.json(base, { headers }), current: () => current, persisted });
     let finish!: (committed: boolean) => void;
     const saved = new Promise<boolean>((resolve) => {
       finish = resolve;
@@ -233,6 +236,7 @@ it.each(["commit", "rejected", "replaced", "purged"])(
     await advance(600);
     expect(write).toHaveBeenCalledTimes(1);
     expect(values.has(hint)).toBe(false);
+    expect(persisted).not.toHaveBeenCalled();
     if (scenario === "replaced") {
       current = false;
       values.set(hint, "another-tab");
@@ -240,6 +244,9 @@ it.each(["commit", "rejected", "replaced", "purged"])(
     if (scenario === "purged") await cache.purgeAll();
     finish(scenario !== "rejected");
     await advance();
+    if (scenario === "commit" || scenario === "rejected") {
+      expect(persisted).toHaveBeenCalledWith(expect.objectContaining({ grantId: "current" }), scenario === "commit");
+    } else expect(persisted).not.toHaveBeenCalled();
     if (scenario === "commit")
       expect(JSON.parse(values.get(hint) ?? "null")).toEqual({ treeCacheKey: key, path, etag });
     else expect(values.get(hint)).toBe(scenario === "replaced" ? "another-tab" : undefined);

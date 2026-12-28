@@ -8,13 +8,16 @@ mod audio;
 mod input_scope;
 mod pointer;
 mod shortcuts;
-pub(super) use pointer::Tracks;
+#[cfg(test)]
+pub(super) use audio::{Track, WavFile};
+pub(super) use pointer::Tracks as InputTracks;
 pub(super) use shortcuts::shortcut_access;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, ensure, Result};
@@ -104,10 +107,69 @@ impl ApplicationAudio {
     }
 }
 
-pub(super) struct Studio {
-    root: PathBuf,
+#[derive(Default)]
+pub(super) struct Tracks {
     mic: Option<audio::Track>,
     system: Option<audio::Track>,
+    failure: Arc<OnceLock<(Interruption, Instant)>>,
+}
+
+impl Tracks {
+    pub(super) fn ready(&self) -> bool {
+        self.mic.as_ref().is_none_or(audio::Track::started) && self.system.as_ref().is_none_or(audio::Track::started)
+    }
+
+    pub(super) fn record_failure(&self, reason: Interruption) {
+        let _ = self.failure.set((reason, Instant::now()));
+    }
+
+    pub(super) fn push(&mut self, sample: &CMSampleBuffer, ty: SCStreamOutputType, origin: f64) -> Result<()> {
+        let (track, reason) = match ty {
+            SCStreamOutputType::Microphone => (self.mic.as_mut(), Interruption::Microphone),
+            SCStreamOutputType::Audio => (self.system.as_mut(), Interruption::Audio),
+            _ => return Err(anyhow!("unexpected audio output")),
+        };
+        track
+            .ok_or_else(|| anyhow!("unexpected audio output"))?
+            .push(sample, origin)
+            .inspect_err(|_| self.record_failure(reason))
+    }
+
+    pub(super) fn checkpoint(&mut self) {
+        for track in [&mut self.mic, &mut self.system].into_iter().flatten() {
+            if track.started() {
+                if let Err(err) = track.write_header() {
+                    tracing::warn!(target: "recording", %err, "could not checkpoint interrupted audio");
+                }
+            }
+        }
+    }
+}
+
+// Compute the clock and start input sampling at capture time. Only the
+// immutable checkpoint crosses to the writer, never the input sampler.
+#[must_use = "publish the first screen clock before reporting readiness"]
+pub(super) struct ScreenClock {
+    root: PathBuf,
+    ms: u64,
+}
+
+impl ScreenClock {
+    pub(super) fn publish(self) -> Result<()> {
+        publish(
+            &self.root,
+            "studio.clock.json",
+            &json!({"version": 1, "screenStartedAtMs": self.ms}),
+        )
+    }
+}
+
+pub(super) struct Studio {
+    root: PathBuf,
+    pub(super) tracks: Tracks,
+    // The FIFO owns the WAVs until drain. Keep the original track and time
+    // even when a different callback observes the worker error first.
+    failure: Arc<OnceLock<(Interruption, Instant)>>,
     application: Option<ApplicationAudio>,
     cursor: Option<pointer::Sampler>,
     pending_cursor: Option<(Option<File>, pointer::Scope)>,
@@ -220,10 +282,15 @@ impl Studio {
         } else {
             None
         };
+        let failure = Arc::default();
         Ok(Self {
             root,
-            mic,
-            system,
+            tracks: Tracks {
+                mic,
+                system,
+                failure: Arc::clone(&failure),
+            },
+            failure,
             application,
             cursor: None,
             pending_cursor,
@@ -235,7 +302,17 @@ impl Studio {
         })
     }
 
+    pub fn track_failure(&self) -> Option<(Interruption, Instant)> {
+        self.failure.get().copied()
+    }
+
     pub fn verify_scope(&mut self) -> Result<()> {
+        self.check_scope().inspect_err(|_| {
+            let _ = self.failure.set((self.scope_failure(), Instant::now()));
+        })
+    }
+
+    fn check_scope(&mut self) -> Result<()> {
         if let Some(sampler) = &mut self.cursor {
             sampler.verify_running()?;
         }
@@ -278,7 +355,7 @@ impl Studio {
             .ok_or_else(|| anyhow!("cannot verify Studio sample clock"))
     }
 
-    pub fn first_screen(&mut self, start: Instant) -> Result<()> {
+    pub fn first_screen(&mut self, start: Instant) -> Result<ScreenClock> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let ms = now
             .checked_sub(start.elapsed())
@@ -287,32 +364,15 @@ impl Studio {
         if let Some((file, scope)) = self.pending_cursor.take() {
             self.cursor = Some(pointer::Sampler::start(file, start, scope)?);
         }
-        // Commit the origin before reporting readiness. It attests only to
-        // timing, never to the presence or integrity of other tracks.
-        publish(
-            &self.root,
-            "studio.clock.json",
-            &json!({"version": 1, "screenStartedAtMs": ms}),
-        )?;
         self.first_screen_ms = Some(ms);
-        Ok(())
+        Ok(ScreenClock {
+            root: self.root.clone(),
+            ms,
+        })
     }
 
     pub fn ready(&self) -> bool {
-        self.first_screen_ms.is_some()
-            && self.mic.as_ref().is_none_or(audio::Track::started)
-            && self.system.as_ref().is_none_or(audio::Track::started)
-    }
-
-    pub fn audio(&mut self, sample: &CMSampleBuffer, ty: SCStreamOutputType, origin: f64) -> Result<()> {
-        let track = match ty {
-            SCStreamOutputType::Microphone => self.mic.as_mut(),
-            SCStreamOutputType::Audio => self.system.as_mut(),
-            _ => None,
-        };
-        track
-            .ok_or_else(|| anyhow!("unexpected audio output"))?
-            .push(sample, origin)
+        self.first_screen_ms.is_some() && self.tracks.ready()
     }
 
     pub fn stop_cursor(&mut self) -> Result<pointer::Tracks> {
@@ -346,18 +406,22 @@ impl Studio {
 
     pub fn finish_interrupted(self, duration: Duration) {
         // Each WAV has its own playable prefix, even if another track failed.
-        for track in [self.mic, self.system].into_iter().flatten() {
+        for track in [self.tracks.mic, self.tracks.system].into_iter().flatten() {
             let _ = track.finish(duration.as_secs_f64());
         }
     }
 
     pub fn finish(mut self, duration: Duration, tracks: pointer::Tracks) -> Result<()> {
-        self.verify_scope()?;
+        if let Err(err) = self.verify_scope() {
+            self.interrupt(self.scope_failure());
+            self.finish_interrupted(duration);
+            return Err(err);
+        }
         // An immediate pause can beat the watchdog. Flush both independent
         // prefixes and publish the failed track before returning the error.
         let seal = |track: audio::Track| track.finish(duration.as_secs_f64());
-        let mic = self.mic.take().map(seal).transpose();
-        let system = self.system.take().map(seal).transpose();
+        let mic = self.tracks.mic.take().map(seal).transpose();
+        let system = self.tracks.system.take().map(seal).transpose();
         let mic = mic.inspect_err(|_| self.interrupt(Interruption::Microphone))?;
         let system = system.inspect_err(|_| self.interrupt(Interruption::Audio))?;
         let mut manifest = json!({"version":1,"screenStartedAtMs":self.first_screen_ms,"durationMs":duration.as_millis() as u64,
@@ -535,7 +599,9 @@ mod tests {
             assert!(studio.origin(f64::NAN).is_err());
             let origin = Instant::now() - Duration::from_millis(250);
             let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-            studio.first_screen(origin).unwrap();
+            let clock = studio.first_screen(origin).unwrap();
+            assert!(!dir.path().join("studio.clock.json").exists());
+            clock.publish().unwrap();
             let ms = studio.first_screen_ms.unwrap();
             assert!(ms > 0 && ms <= before - 249);
             assert_eq!(read("studio.clock.json"), json!({"version":1,"screenStartedAtMs":ms}));
@@ -543,6 +609,33 @@ mod tests {
             assert_eq!(read("studio.interrupted"), json!({"version":1,"reason":label}));
             assert!(!dir.path().join("studio.json").exists());
         }
+    }
+
+    #[test]
+    fn queued_audio_failure_survives_track_transfer_and_keeps_the_first_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = Studio::prepare(
+            &dir.path().join("recording.mp4"),
+            StudioOptions {
+                microphone: true,
+                ..Default::default()
+            },
+            VideoTarget::Display { display_id: 42 },
+            CGRect::new(0., 0., 120., 120.),
+            (240, 240),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let tracks = std::mem::take(&mut studio.tracks);
+        assert!(!tracks.ready());
+        let failed_at = Instant::now();
+        tracks.failure.set((Interruption::Microphone, failed_at)).unwrap();
+        tracks.record_failure(Interruption::Screen);
+        assert_eq!(studio.track_failure(), Some((Interruption::Microphone, failed_at)));
+        studio.tracks = tracks;
+        assert!(studio.failure.set((Interruption::Input, Instant::now())).is_err());
+        assert_eq!(studio.track_failure(), Some((Interruption::Microphone, failed_at)));
     }
 
     #[test]
@@ -561,7 +654,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        studio.first_screen(Instant::now()).unwrap();
+        studio.first_screen(Instant::now()).unwrap().publish().unwrap();
         assert!(studio.finish(Duration::from_millis(725), Default::default()).is_err());
         let interrupted = std::fs::read(dir.path().join("studio.interrupted")).unwrap();
         assert_eq!(
@@ -588,7 +681,7 @@ mod tests {
         };
         let mut studio = open().unwrap();
         assert!(!studio.ready());
-        studio.first_screen(Instant::now()).unwrap();
+        studio.first_screen(Instant::now()).unwrap().publish().unwrap();
         assert!(studio.ready());
         assert!(!dir.path().join("studio.json").exists());
         studio.finish(Duration::from_millis(725), Default::default()).unwrap();

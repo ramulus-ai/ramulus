@@ -10,7 +10,8 @@
     "./errors": "./src/errors.ts",
     "./host-client": "./src/host-client.ts",
     "./release-policy": "./src/release-policy.ts",
-    "./remote-host": "./src/remote-host.ts"
+    "./remote-host": "./src/remote-host.ts",
+    "./share": "./src/share.ts"
   },
   "scripts": {
     "typecheck": "tsrs -p tsconfig.json --noEmit",

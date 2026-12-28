@@ -9,16 +9,13 @@ import {
   createReadStream,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
-  readFileSync,
   renameSync,
   rmSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
-import { open } from "node:fs/promises";
+import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { release, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -61,6 +58,15 @@ import {
 import { resolveSherpaAddonInfo, type SherpaAddonInfo, SherpaWorker } from "./sherpa-worker.ts";
 import { compressSpeech } from "./speech-encoding.ts";
 import {
+  canonicalInput,
+  conversionLimit,
+  convertWav,
+  joinTranscripts,
+  recognitionClips,
+  TranscriptionQueue,
+  type WavInput,
+} from "./stt-input.ts";
+import {
   defaultEdgeSynthesize,
   type EdgeSynthesizeFn,
   kokoroModelFiles,
@@ -86,6 +92,7 @@ export type VoiceExecFileFn = (
     maxBuffer?: number;
     windowsHide?: boolean;
     signal?: AbortSignal | undefined;
+    waitForExit?: boolean;
   },
 ) => Promise<{ stdout: string; stderr: string }>;
 
@@ -168,41 +175,7 @@ function isCanonical16kMonoWav(bytes: Buffer): boolean {
   return bytes.readUInt32LE(40) > 0;
 }
 
-function extractWavDataChunk(bytes: Buffer): Buffer | null {
-  if (bytes.byteLength < 44) return null;
-  if (bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WAVE") return null;
-  let offset = 12;
-  while (offset + 8 <= bytes.byteLength) {
-    const chunkId = bytes.toString("ascii", offset, offset + 4);
-    const chunkSize = bytes.readUInt32LE(offset + 4);
-    const dataStart = offset + 8;
-    const dataEnd = Math.min(bytes.byteLength, dataStart + chunkSize);
-    if (chunkId === "data") {
-      return bytes.subarray(dataStart, dataEnd);
-    }
-    // RIFF chunks are word-aligned (padded to even byte boundary)
-    offset = dataStart + chunkSize + (chunkSize % 2);
-  }
-  return null;
-}
-
-export function wrapPcm16kMonoWav(pcm: Buffer): Buffer {
-  const header = Buffer.alloc(44);
-  header.write("RIFF", 0, "ascii");
-  header.writeUInt32LE(36 + pcm.byteLength, 4);
-  header.write("WAVE", 8, "ascii");
-  header.write("fmt ", 12, "ascii");
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
-  header.writeUInt16LE(1, 22); // mono
-  header.writeUInt32LE(16_000, 24); // sample rate
-  header.writeUInt32LE(32_000, 28); // byte rate (16000 * 1 * 2)
-  header.writeUInt16LE(2, 32); // block align
-  header.writeUInt16LE(16, 34); // bits per sample
-  header.write("data", 36, "ascii");
-  header.writeUInt32LE(pcm.byteLength, 40);
-  return Buffer.concat([header, pcm]);
-}
+export { wrapPcm16kMonoWav } from "./stt-input.ts";
 
 function safeAudioExt(mime: string, fileName?: string): string {
   if (fileName) {
@@ -298,6 +271,7 @@ export class LocalVoiceManager {
   readonly #ttsWorker = new SherpaWorker();
   readonly #addonInfo: SherpaAddonInfo | null;
   readonly #qwenWorker = new QwenWorker();
+  readonly #transcriptions = new TranscriptionQueue();
   #qwenInference: Promise<void> = Promise.resolve();
   #qwenRequests = 0;
   readonly #qwenLifetime = new AbortController();
@@ -305,6 +279,7 @@ export class LocalVoiceManager {
   async close(): Promise<void> {
     this.#qwenLifetime.abort();
     await Promise.allSettled([
+      this.#transcriptions.close(),
       this.#asrWorker.close(),
       this.#onlineWorker.close(),
       this.#ttsWorker.close(),
@@ -323,15 +298,30 @@ export class LocalVoiceManager {
     this.#execFileFn =
       options.execFileFn ??
       (async (file, args, opts) => {
-        const res = await execFileAsync(file, [...args], {
+        if (opts.waitForExit) opts.signal?.throwIfAborted();
+        const task = execFileAsync(file, [...args], {
           encoding: "utf8",
           env: opts.env,
           timeout: opts.timeout,
           maxBuffer: opts.maxBuffer,
           windowsHide: opts.windowsHide ?? true,
-          signal: opts.signal,
+          ...(opts.waitForExit ? { killSignal: "SIGKILL" as const } : { signal: opts.signal }),
         });
-        return { stdout: String(res.stdout ?? ""), stderr: String(res.stderr ?? "") };
+        // execFile's timeout honors killSignal, but Node 24's signal path
+        // sends SIGTERM. A converter can ignore it and keep the file open.
+        const abort = () => task.child.kill("SIGKILL");
+        const closed = opts.waitForExit && new Promise<void>((resolve) => task.child.once("close", () => resolve()));
+        if (closed) opts.signal?.addEventListener("abort", abort, { once: true });
+        try {
+          const res = await task;
+          return { stdout: String(res.stdout ?? ""), stderr: String(res.stderr ?? "") };
+        } finally {
+          if (closed) {
+            await closed;
+            opts.signal?.removeEventListener("abort", abort);
+            opts.signal?.throwIfAborted();
+          }
+        }
       });
     this.#extractArchiveFn = options.extractArchiveFn ?? extractTarArchive;
     this.#edgeSynthesizeFn = options.edgeSynthesizeFn ?? defaultEdgeSynthesize;
@@ -1119,81 +1109,73 @@ export class LocalVoiceManager {
     input: TranscribeAudioInput,
     workDir: string,
     requireFfmpegForNonWav: boolean,
-  ): Promise<string> {
+  ): Promise<WavInput> {
     const ext = safeAudioExt(input.mime, input.fileName);
     const inputPath = join(workDir, `input.${ext}`);
-    writeFileSync(inputPath, input.bytes, { mode: 0o600 });
+    const signal = input.signal ?? this.#transcriptions.lifetime.signal;
     const isWav = isWavAudio(input.mime, input.fileName);
-    if (isWav) {
-      if (input.bytes.byteLength <= 44) {
-        throw new VoiceError(400, "empty_audio", "Audio payload is empty");
-      }
-      if (isCanonical16kMonoWav(input.bytes)) {
-        return inputPath;
-      }
-    }
+    if (isWav && input.bytes.byteLength <= 44) throw new VoiceError(400, "empty_audio", "Audio payload is empty");
+    await writeFile(inputPath, input.bytes, { mode: 0o600, signal });
+    if (isWav && isCanonical16kMonoWav(input.bytes)) return canonicalInput(inputPath, input.bytes);
 
     const wavPath = join(workDir, "audio-16k.wav");
     const ffmpegBin = this.#resolveFfmpegBinary();
-    if (ffmpegBin) {
+    const afconvertBin =
+      !ffmpegBin && ["m4a", "mp4", "aac", "mp3", "caf", "aif", "aiff", "wav"].includes(ext)
+        ? this.#resolveAfconvertBinary()
+        : null;
+    const converter = ffmpegBin ?? afconvertBin;
+    if (converter) {
+      const limit = await conversionLimit(workDir);
+      const args = ffmpegBin
+        ? [
+            "-nostdin",
+            "-y",
+            "-i",
+            inputPath,
+            "-vn",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            "-t",
+            String(limit.seconds),
+            "-fs",
+            String(limit.file),
+            wavPath,
+          ]
+        : ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", inputPath, wavPath];
       try {
-        await this.#execFileFn(
-          ffmpegBin,
-          ["-y", "-i", inputPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath],
-          { env: this.#getEnv(), timeout: 30_000, maxBuffer: 2 * 1024 * 1024, signal: input.signal },
+        await convertWav(wavPath, limit.file, signal, (stop) =>
+          this.#execFileFn(converter, args, {
+            env: this.#getEnv(),
+            timeout: 30_000,
+            maxBuffer: 2 * 1024 * 1024,
+            signal: stop,
+            waitForExit: true,
+          }),
         );
-        return existsSync(wavPath) ? wavPath : inputPath;
+        return { path: wavPath, pcmLimit: limit.pcm };
       } catch (err) {
-        if (isWav) return inputPath;
-        throw new VoiceError(
-          400,
-          "audio_convert_failed",
-          `Failed to convert audio to WAV via ffmpeg: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-
-    // macOS built-in CoreAudio converter supports m4a/mp4/aac/mp3/caf/aiff/wav (iOS Safari / mobile MediaRecorder fallback).
-    // `afconvert -f WAVE` writes a 40-byte WAVE_FORMAT_EXTENSIBLE fmt chunk (plus optional FLLR chunks) that
-    // `sherpa-onnx-offline` rejects (`Expected subchunk1_size 16. Given: 40`), so we extract the raw 16kHz LEI16
-    // mono PCM `data` chunk and re-wrap it in a canonical 44-byte RIFF PCM header.
-    const afconvertBin = ["m4a", "mp4", "aac", "mp3", "caf", "aif", "aiff", "wav"].includes(ext)
-      ? this.#resolveAfconvertBinary()
-      : null;
-    if (afconvertBin) {
-      const afWavPath = join(workDir, "audio-afconvert.wav");
-      try {
-        await this.#execFileFn(afconvertBin, ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", inputPath, afWavPath], {
-          env: this.#getEnv(),
-          timeout: 30_000,
-          maxBuffer: 2 * 1024 * 1024,
-          signal: input.signal,
-        });
-        if (existsSync(afWavPath)) {
-          const rawWav = readFileSync(afWavPath);
-          const pcm = extractWavDataChunk(rawWav);
-          if (!pcm || pcm.byteLength === 0) {
-            throw new VoiceError(400, "empty_audio", "Audio payload is empty");
-          }
-          writeFileSync(wavPath, wrapPcm16kMonoWav(pcm), { mode: 0o600 });
-          return wavPath;
-        }
-      } catch (err) {
+        signal.throwIfAborted();
         if (err instanceof VoiceError) throw err;
-        // Fall through to structured ffmpeg_unavailable error if afconvert cannot decode this container.
+        if (ffmpegBin && !isWav)
+          throw new VoiceError(
+            400,
+            "audio_convert_failed",
+            `Failed to convert audio to WAV via ffmpeg: ${err instanceof Error ? err.message : String(err)}`,
+          );
       }
     }
-
-    if (isWav) return inputPath;
-
-    if (requireFfmpegForNonWav) {
-      throw new VoiceError(
-        503,
-        "ffmpeg_unavailable",
-        "Converting non-WAV audio requires ffmpeg. Install ffmpeg in System Runtimes or record WAV audio.",
-      );
-    }
-    return inputPath;
+    if (isWav) return { path: inputPath, fallbackWav: true };
+    if (!requireFfmpegForNonWav) return { path: inputPath };
+    throw new VoiceError(
+      503,
+      "ffmpeg_unavailable",
+      "Converting non-WAV audio requires ffmpeg. Install ffmpeg in System Runtimes or record WAV audio.",
+    );
   }
 
   #activeStt(config: VoiceConfig) {
@@ -1285,6 +1267,10 @@ export class LocalVoiceManager {
       throw new VoiceError(413, "audio_too_large", "Audio payload exceeds the 25 MB limit");
     }
 
+    return this.#transcriptions.run(input.signal, (signal) => this.#transcribe({ ...input, signal }));
+  }
+
+  async #transcribe(input: TranscribeAudioInput): Promise<VoiceTranscribeResult> {
     const config = this.getConfig();
     const activeSpec = this.#activeStt(config);
     if (!activeSpec) {
@@ -1309,26 +1295,32 @@ export class LocalVoiceManager {
         );
       }
 
-      const workDir = mkdtempSync(join(tmpdir(), "ramulus-stt-"));
+      const workDir = await mkdtemp(join(tmpdir(), "ramulus-stt-"));
       try {
-        const audioForWhisper = await this.#ensureWavInput(input, workDir, false);
-        const args = ["-m", modelPath, "-f", audioForWhisper, "--no-timestamps"];
-        if (language && language !== "auto") {
-          args.push("-l", language);
+        const source = await this.#ensureWavInput(input, workDir, false);
+        const parts: string[] = [];
+        for await (const audioForWhisper of recognitionClips(source, workDir, input.signal)) {
+          const args = ["-m", modelPath, "-f", audioForWhisper, "--no-timestamps"];
+          if (language && language !== "auto") args.push("-l", language);
+          const { stdout } = await this.#execFileFn(whisperBin, args, {
+            env: this.#getEnv(),
+            timeout: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
+            waitForExit: true,
+            maxBuffer: 4 * 1024 * 1024,
+            signal: input.signal,
+          });
+          input.signal?.throwIfAborted();
+          parts.push(
+            stdout
+              .replace(/\r\n?/g, "\n")
+              .split("\n")
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .join(" ")
+              .trim(),
+          );
         }
-        const { stdout } = await this.#execFileFn(whisperBin, args, {
-          env: this.#getEnv(),
-          timeout: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
-          maxBuffer: 4 * 1024 * 1024,
-          signal: input.signal,
-        });
-        const text = stdout
-          .replace(/\r\n?/g, "\n")
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .join(" ")
-          .trim();
+        const text = joinTranscripts(parts);
 
         return {
           text: this.#normalizeDictation(text, config.terms),
@@ -1338,6 +1330,7 @@ export class LocalVoiceManager {
           modelId: activeSpec.id,
         };
       } catch (err) {
+        input.signal?.throwIfAborted();
         if (err instanceof VoiceError) throw err;
         throw new VoiceError(
           503,
@@ -1345,7 +1338,7 @@ export class LocalVoiceManager {
           `Local offline transcription failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       } finally {
-        rmSync(workDir, { recursive: true, force: true });
+        await rm(workDir, { recursive: true, force: true });
       }
     }
 
@@ -1371,40 +1364,58 @@ export class LocalVoiceManager {
       );
     }
 
-    const workDir = mkdtempSync(join(tmpdir(), "ramulus-stt-"));
+    const workDir = await mkdtemp(join(tmpdir(), "ramulus-stt-"));
     try {
-      const wavPath = await this.#ensureWavInput(input, workDir, true);
+      const source = await this.#ensureWavInput(input, workDir, true);
       const { args, config: recognizer } = this.#recognizer(activeSpec, language, config.terms);
       const worker = this.#workerOptions(sherpaBin);
-      const json = worker
-        ? await this.#recognitionWorker(activeSpec).run(
-            { ...worker, config: recognizer },
-            { wav: wavPath },
-            input.signal,
-          )
-        : null;
-      input.signal?.throwIfAborted();
-      const executable = activeSpec.modelKind === "x_asr" ? this.#sherpa.resolveOnlineAsrBinary()?.path : sherpaBin;
-      if (json === null && !executable)
-        throw new VoiceError(503, "stt_binary_unavailable", "Missing Sherpa online recognizer");
-      const { stdout, stderr } =
-        json !== null
-          ? { stdout: json, stderr: "" }
-          : await this.#execFileFn(executable ?? sherpaBin, [...args, "--debug=false", wavPath], {
-              env: this.#sherpa.buildExecEnv(executable ?? sherpaBin),
-              timeout: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
-              maxBuffer: 4 * 1024 * 1024,
-              signal: input.signal,
-            });
-      const parsed = parseSherpaAsrOutput(stdout, stderr, input.onTokenTiming);
+      const parts: string[] = [];
+      let detected: string | null = null;
+      // Studio expects one clock relative to the entire cue. Each recognition
+      // clip starts at zero, so multi-clip audio keeps sentence captions.
+      let timing: [unknown, unknown, unknown] | undefined;
+      const captureTiming: TranscribeAudioInput["onTokenTiming"] = input.onTokenTiming
+        ? (...values) => {
+            timing = values;
+          }
+        : undefined;
+      for await (const wavPath of recognitionClips(source, workDir, input.signal)) {
+        const json = worker
+          ? await this.#recognitionWorker(activeSpec).run(
+              { ...worker, config: recognizer },
+              { wav: wavPath },
+              input.signal,
+            )
+          : null;
+        input.signal?.throwIfAborted();
+        const executable = activeSpec.modelKind === "x_asr" ? this.#sherpa.resolveOnlineAsrBinary()?.path : sherpaBin;
+        if (json === null && !executable)
+          throw new VoiceError(503, "stt_binary_unavailable", "Missing Sherpa online recognizer");
+        const { stdout, stderr } =
+          json !== null
+            ? { stdout: json, stderr: "" }
+            : await this.#execFileFn(executable ?? sherpaBin, [...args, "--debug=false", wavPath], {
+                env: this.#sherpa.buildExecEnv(executable ?? sherpaBin),
+                timeout: DEFAULT_TRANSCRIBE_TIMEOUT_MS,
+                waitForExit: true,
+                maxBuffer: 4 * 1024 * 1024,
+                signal: input.signal,
+              });
+        input.signal?.throwIfAborted();
+        const parsed = parseSherpaAsrOutput(stdout, stderr, parts.length ? undefined : captureTiming);
+        detected ??= parsed.language;
+        parts.push(parsed.text);
+      }
+      if (parts.length === 1 && timing) input.onTokenTiming?.(...timing);
       return {
-        text: this.#normalizeDictation(parsed.text, config.terms),
-        language: parsed.language ?? (language === "auto" ? null : language),
+        text: this.#normalizeDictation(joinTranscripts(parts), config.terms),
+        language: detected ?? (language === "auto" ? null : language),
         durationMs: Math.max(0, this.#now() - startedAt),
         engine: "sherpa_onnx",
         modelId: activeSpec.id,
       };
     } catch (err) {
+      input.signal?.throwIfAborted();
       if (err instanceof VoiceError) throw err;
       throw new VoiceError(
         503,
@@ -1412,7 +1423,7 @@ export class LocalVoiceManager {
         `Local offline transcription failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
-      rmSync(workDir, { recursive: true, force: true });
+      await rm(workDir, { recursive: true, force: true });
     }
   }
 

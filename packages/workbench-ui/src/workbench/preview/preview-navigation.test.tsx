@@ -14,7 +14,7 @@ import { OverlayLayer, OverlayProvider } from "../../ui/overlays.tsx";
 import { useHoldRepeat } from "../../ui/use-hold-repeat.ts";
 import { createWheelSwipeController } from "../../ui/use-wheel-swipe.ts";
 import { ImageLightboxProvider, type LightboxImageItem, useImageLightbox } from "../rich/ImageLightbox.tsx";
-import { clearDecodedImageCacheForTest } from "../rich/image-decode-cache.ts";
+import { clearDecodedImageCacheForTest, isUrlDecoded } from "../rich/image-decode-cache.ts";
 import { mediaUrlPool } from "../rich/media-pool.ts";
 import { PreviewPager } from "./Controls.tsx";
 import MediaPreview, { type MediaSiblingImage } from "./MediaPreview.tsx";
@@ -394,6 +394,19 @@ describe("MediaPreview image paging: keyboard, touch/trackpad gestures, hold-rep
   });
 });
 
+// A 1x1 still PNG. happy-dom doesn't load object URLs, so expose the same
+// natural size to the offscreen decoder as the one in the header.
+function galleryPng() {
+  const pixel = atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+  return new Blob([Uint8Array.from(pixel, (char) => char.charCodeAt(0))], { type: "image/png" });
+}
+
+function mockGalleryDecode() {
+  vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(1);
+  vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(1);
+  return vi.spyOn(HTMLImageElement.prototype, "decode").mockResolvedValue(undefined);
+}
+
 describe("PreviewPager & ImageLightbox hold-repeat and gesture integration", () => {
   afterEach(() => {
     cleanup();
@@ -603,51 +616,60 @@ describe("PreviewPager & ImageLightbox hold-repeat and gesture integration", () 
     }
   });
 
-  it("ImageLightbox releases distant slides while keeping the current slide and neighbors available", async () => {
-    mediaUrlPool.purgeScope("lightbox");
-    let seq = 0;
-    vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:gallery-${++seq}`);
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    vi.spyOn(HTMLImageElement.prototype, "decode").mockResolvedValue(undefined);
-    const slides = Array.from({ length: 8 }, (_, index) => ({
-      id: `slide-${index}`,
-      name: `${index}.png`,
-      blob: new Blob([String(index)], { type: "image/png" }),
-    }));
-    function Launcher() {
-      const lightbox = useImageLightbox();
-      return (
-        <button type="button" onClick={() => lightbox?.open(slides, 0)}>
-          Gallery
-        </button>
-      );
-    }
-    const view = render(
-      <I18nProvider i18n={createI18n("en")}>
-        <OverlayProvider>
-          <ImageLightboxProvider>
-            <Launcher />
-          </ImageLightboxProvider>
-          <OverlayLayer />
-        </OverlayProvider>
-      </I18nProvider>,
-    );
-    try {
-      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Gallery" })));
-      for (let step = 0; step < 5; step++) {
-        await act(async () => fireEvent.keyDown(window, { key: "ArrowRight" }));
-      }
-      const retained = () => slides.filter((slide) => mediaUrlPool.peek("lightbox", slide.id)).map((slide) => slide.id);
-      act(() => mediaUrlPool.trimUnused());
-      expect(retained()).toEqual(["slide-4", "slide-5", "slide-6"]);
-      view.unmount();
-      mediaUrlPool.trimUnused();
-      expect(retained()).toEqual([]);
-    } finally {
+  it.each([true, false])(
+    "ImageLightbox releases distant slides and retains the current slide and neighbors (cold=%s)",
+    async (cold) => {
       mediaUrlPool.purgeScope("lightbox");
-      clearDecodedImageCacheForTest();
-    }
-  });
+      let seq = 0;
+      vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:gallery-${++seq}`);
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+      mockGalleryDecode();
+      const slides = Array.from({ length: 20 }, (_, index) => {
+        const blob = galleryPng();
+        return {
+          id: `slide-${index}`,
+          name: `${index}.png`,
+          ...(cold ? { loadFull: async () => blob, prefetch: async () => blob } : { blob }),
+        };
+      });
+      function Launcher() {
+        const lightbox = useImageLightbox();
+        return (
+          <button type="button" onClick={() => lightbox?.open(slides, 0)}>
+            Gallery
+          </button>
+        );
+      }
+      const view = render(
+        <I18nProvider i18n={createI18n("en")}>
+          <OverlayProvider>
+            <ImageLightboxProvider>
+              <Launcher />
+            </ImageLightboxProvider>
+            <OverlayLayer />
+          </OverlayProvider>
+        </I18nProvider>,
+      );
+      try {
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: "Gallery" })));
+        for (let step = 0; step < 18; step++) {
+          await act(async () => fireEvent.keyDown(window, { key: "ArrowRight" }));
+          const leased = slides.filter(({ id }) => mediaUrlPool.isLeased(mediaUrlPool.peek("lightbox", id) ?? ""));
+          expect(leased.map(({ id }) => id)).toEqual([`slide-${step}`, `slide-${step + 1}`, `slide-${step + 2}`]);
+        }
+        const retained = () =>
+          slides.filter((slide) => mediaUrlPool.peek("lightbox", slide.id)).map((slide) => slide.id);
+        act(() => mediaUrlPool.trimUnused());
+        expect(retained()).toEqual(["slide-17", "slide-18", "slide-19"]);
+        view.unmount();
+        mediaUrlPool.trimUnused();
+        expect(retained()).toEqual([]);
+      } finally {
+        mediaUrlPool.purgeScope("lightbox");
+        clearDecodedImageCacheForTest();
+      }
+    },
+  );
 
   it("ImageLightbox pre-warms Blob-returning prefetch neighbors into mediaUrlPool & filmstrip and passes directional transitions", async () => {
     mediaUrlPool.purgeScope("lightbox");
@@ -655,10 +677,10 @@ describe("PreviewPager & ImageLightbox hold-repeat and gesture integration", () 
     let seq = 0;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:lb-warm-${++seq}`);
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    const decodeSpy = vi.spyOn(HTMLImageElement.prototype, "decode").mockResolvedValue(undefined);
+    const decodeSpy = mockGalleryDecode();
 
-    const blob1 = new Blob(["slide-1"], { type: "image/png" });
-    const blob2 = new Blob(["slide-2"], { type: "image/png" });
+    const blob1 = galleryPng();
+    const blob2 = galleryPng();
     const loadFull2 = vi.fn(async () => blob2);
     const prefetch2 = vi.fn(async () => blob2);
 
@@ -711,14 +733,14 @@ describe("PreviewPager & ImageLightbox hold-repeat and gesture integration", () 
     }
   });
 
-  it("releases distant full images while preserving neighboring slides and the only available thumbnail", async () => {
+  it("keeps cold thumbnails during the grace period and reloads evicted images on demand", async () => {
     mediaUrlPool.purgeScope("lightbox");
     let sequence = 0;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:gallery-${++sequence}`);
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    vi.spyOn(HTMLImageElement.prototype, "decode").mockResolvedValue(undefined);
+    mockGalleryDecode();
     const slides = Array.from({ length: 7 }, (_, position) => {
-      const blob = new Blob([String(position)], { type: "image/png" });
+      const blob = galleryPng();
       return {
         id: `gallery-${position}`,
         name: `${position}.png`,
@@ -757,21 +779,85 @@ describe("PreviewPager & ImageLightbox hold-repeat and gesture integration", () 
       select(3);
       await waitFor(() => expect(pooled(4)).toBeTruthy());
       expect(pooled(1)).toBe(firstNeighbor);
+      expect(pooled(6)).toBe(onlyThumbnail);
       select(1);
       expect(slides[1]!.loadFull).not.toHaveBeenCalled();
       expect(pooled(1)).toBe(firstNeighbor);
       select(3);
       act(() => mediaUrlPool.trimUnused());
       expect(pooled(1)).toBeNull();
-      expect(pooled(6)).toBe(onlyThumbnail);
+      expect(pooled(6)).toBeNull();
       for (const position of [2, 3, 4]) expect(pooled(position)).toBeTruthy();
-      expect(document.querySelectorAll(".img-lb-thumb img")).toHaveLength(7);
+      // The numbered button remains navigable even when its only source was evicted.
+      expect(document.querySelectorAll(".img-lb-thumb")).toHaveLength(7);
+      expect(document.querySelectorAll(".img-lb-thumb img")).toHaveLength(6);
       select(1);
       await waitFor(() => expect(slides[1]!.loadFull).toHaveBeenCalledTimes(1));
       expect(pooled(1)).not.toBe(firstNeighbor);
       expect(pooled(1)).toBeTruthy();
+      select(6);
+      await waitFor(() => expect(slides[6]!.loadFull).toHaveBeenCalledTimes(1));
+      expect(pooled(6)).not.toBe(onlyThumbnail);
     } finally {
       mediaUrlPool.purgeScope("lightbox");
+    }
+  });
+
+  it("releases a pending neighbor on navigation and loads the original animation on selection", async () => {
+    const original = new Blob(["GIF89a"], { type: "image/gif" });
+    const loadFull = vi.fn(async () => original);
+    const pending = galleryPng();
+    let finish!: () => void;
+    const decoding = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const created = vi
+      .spyOn(URL, "createObjectURL")
+      .mockImplementation((blob) => (blob === pending ? "blob:pending-neighbor" : "blob:animation"));
+    const revoked = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    mockGalleryDecode().mockImplementation(function (this: HTMLImageElement) {
+      return this.src === "blob:pending-neighbor" ? decoding : Promise.resolve();
+    });
+    const slides: LightboxImageItem[] = [
+      { id: "opening", name: "first.png", previewUrl: "blob:opening" },
+      { id: "animated", name: "animated.gif", loadFull, prefetch: async () => original },
+      { id: "other", name: "other.png", previewUrl: "blob:other" },
+      { id: "pending", name: "pending.png", prefetch: async () => pending },
+    ];
+    function Launcher() {
+      const lightbox = useImageLightbox();
+      return (
+        <button type="button" onClick={() => lightbox?.open(slides)}>
+          Open slides
+        </button>
+      );
+    }
+    const view = render(
+      <I18nProvider i18n={createI18n("en")}>
+        <OverlayProvider>
+          <ImageLightboxProvider>
+            <Launcher />
+          </ImageLightboxProvider>
+        </OverlayProvider>
+      </I18nProvider>,
+    );
+    try {
+      await act(async () => fireEvent.click(screen.getByText("Open slides")));
+      expect(created).toHaveBeenCalledExactlyOnceWith(pending);
+      expect(loadFull).not.toHaveBeenCalled();
+      await act(async () => fireEvent.keyDown(window, { key: "ArrowRight" }));
+      expect(loadFull).toHaveBeenCalledTimes(1);
+      expect(created.mock.calls[1]?.[0]).toBe(original);
+      expect(revoked).toHaveBeenCalledExactlyOnceWith("blob:pending-neighbor");
+      finish();
+      await decoding;
+      expect(isUrlDecoded("blob:pending-neighbor")).toBe(false);
+      expect(mediaUrlPool.peek("lightbox", "pending")).toBeNull();
+    } finally {
+      finish();
+      view.unmount();
+      mediaUrlPool.purgeScope("lightbox");
+      clearDecodedImageCacheForTest();
     }
   });
 

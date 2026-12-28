@@ -11,7 +11,7 @@ import { workbenchBuildLimit } from "@ramulus/workbench-ui/vite-build-limit";
 import { ramulusAssetPerfPlugin, ramulusManualChunks } from "@ramulus/workbench-ui/vite-perf";
 import react from "@vitejs/plugin-react";
 import { build as bundleWorker } from "esbuild";
-import { defineConfig, type Plugin, transformWithEsbuild } from "vite";
+import { defineConfig, normalizePath, type Plugin, transformWithEsbuild } from "vite";
 
 const nightlyDev = process.env.VITE_RAMULUS_DISTRIBUTION === "nightly";
 const hostUrl = process.env.RAMULUS_HOST_URL ?? (nightlyDev ? "http://127.0.0.1:24784" : "http://127.0.0.1:4317");
@@ -87,12 +87,29 @@ function shellServiceWorker(): Plugin {
           for (const path of chunk.viteMetadata?.importedCss ?? []) graph.add(path);
           for (const path of chunk.imports) visit(path, graph);
         };
-        for (const path of initialPaths) {
-          const name = path.slice(1);
-          visit(name);
-          // The HTML entry defers the Workbench module so the launch screen can paint first.
-          const boot = bundle[name];
-          if (boot?.type === "chunk" && boot.isEntry) for (const path of boot.dynamicImports) visit(path);
+        for (const path of initialPaths) visit(path.slice(1));
+        // Only the Workbench route belongs in startup hints and the offline shell. The entry
+        // can also import the reader and, separately, the SDK for a usable share link.
+        const routeChunk = (file: string) => {
+          const id = normalizePath(resolve(import.meta.dirname, "src", file));
+          const route = Object.values(bundle).find(
+            (chunk) => chunk.type === "chunk" && (chunk.facadeModuleId === id || chunk.moduleIds.includes(id)),
+          );
+          if (!route) throw new Error(`Missing Web route: ${file}`);
+          return route.fileName;
+        };
+        const reader = new Set(startup);
+        visit(routeChunk("ShareViewer.tsx"), reader);
+        visit(routeChunk("main.tsx"));
+        // Check the emitted static graph, including HTML preloads and shared chunks. A source
+        // import test alone misses dependencies coalesced into a common chunk by Rollup.
+        for (const name of reader) {
+          const chunk = bundle[name];
+          if (chunk?.type !== "chunk") continue;
+          const eager = chunk.moduleIds.some((id) =>
+            /\/(?:packages\/(?:client|workbench-ui|i18n)\/src|node_modules\/zod)\//.test(id),
+          );
+          if (eager) throw new Error(`Unexpected dependency in the initial share viewer: ${name}`);
         }
         const entry = [...startup].map((name) => `/${name}`);
         // Cache the remote shell for offline starts without parsing it on every local visit.

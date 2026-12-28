@@ -2,7 +2,16 @@
 // coalesces fragmented `text.delta` / `reasoning.delta` chunks, pairs `tool.started` + `tool.done`
 // by `callId`, infers semantic ToolKind & readable titles/locations, extracts token usage, and
 // projects the turn into standard Workbench `Entry[]` for unified `<ThreadView>` rendering.
-import type { CompanionPublicMessage, CompanionTurn, Item, ItemOf, Location, ToolKind, Turn } from "@ramulus/core";
+import type {
+  CompanionPublicMessage,
+  CompanionTraceEntry,
+  CompanionTurn,
+  Item,
+  ItemOf,
+  Location,
+  ToolKind,
+  Turn,
+} from "@ramulus/core";
 import { buildEntries, type Entry, formatToolInput } from "../workbench/model/entries.ts";
 
 export type TraceFilterKind = "all" | "thinking" | "tools" | "replies" | "errors";
@@ -267,6 +276,7 @@ function reconcileReplies(
       (m) => m.role === "companion" && m.turnId === turn.turnId && m.companionId === turn.companionId && m.text.trim(),
     )
     .sort((a, b) => a.seq - b.seq);
+  if (!published.length) return steps;
   const answer = published.at(-1);
   const last = steps.at(-1);
   if (answer?.intent === "answer" && last?.kind === "reply" && turn.status === "completed") {
@@ -312,21 +322,102 @@ function reconcileReplies(
   );
 }
 
-export function normalizeCompanionTraceEntries(
-  entries: readonly Record<string, unknown>[],
-  turn?: CompanionTurn,
-  messages: readonly CompanionPublicMessage[] = [],
-): NormalizedCompanionTrace {
-  const steps: NormalizedTraceStep[] = [];
-  const textByKey = new Map<string, NormalizedTraceStep>();
-  const reasoningByKey = new Map<string, NormalizedTraceStep>();
-  const toolByCallId = new Map<string, NormalizedTraceStep>();
+type RawTrace = Record<string, unknown>;
+type Page = readonly RawTrace[];
 
-  let latestTurnUsage: NormalizedTraceUsage | null = null;
-  let contextFallbackUsage: NormalizedTraceUsage | null = null;
+// One projection per immutable snapshot. A new snapshot may reuse the last
+// projected items, never a chain of old snapshots. If rendering skipped a
+// revision, rebuild from the authoritative normalized steps.
+interface TraceItems {
+  turnId: string;
+  path: string | null;
+  baseTs: number;
+  live: boolean;
+  offset: number;
+  count: number;
+  items: Item[];
+}
 
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
+interface TraceRevision {
+  count: number;
+  changed: Set<number>;
+  previous: TraceItems | undefined;
+  current?: TraceItems;
+}
+const revisions = new WeakMap<readonly NormalizedTraceStep[], TraceRevision>();
+
+function traceState(previous?: TraceState, contiguous = true): TraceState {
+  return {
+    steps: previous?.steps.slice() ?? [],
+    counts: previous ? { ...previous.counts } : { all: 0, thinking: 0, tools: 0, replies: 0, errors: 0 },
+    revision: previous?.revision,
+    // A page can complete an earlier tool while live events still follow it.
+    // Inherit edits not yet published by the history accumulator.
+    changed: new Set(previous?.changed),
+    overlayEdits: previous ? new Set<number>() : undefined,
+    textByKey: new Map(contiguous ? previous?.textByKey : undefined),
+    reasoningByKey: new Map(contiguous ? previous?.reasoningByKey : undefined),
+    // The overlay is retired before history advances. Only new calls need
+    // their own map, including calls shadowing an older ID.
+    toolByCallId: new Map<string, number>(),
+    historyTools: previous?.toolByCallId,
+    latestTurnUsage: previous?.latestTurnUsage ?? null,
+    contextFallbackUsage: previous?.contextFallbackUsage ?? null,
+  };
+}
+
+interface TraceState {
+  steps: NormalizedTraceStep[];
+  counts: NormalizedCompanionTrace["counts"];
+  revision: TraceRevision | undefined;
+  changed: Set<number>;
+  overlayEdits: Set<number> | undefined;
+  textByKey: Map<string, number>;
+  reasoningByKey: Map<string, number>;
+  toolByCallId: Map<string, number>;
+  historyTools: ReadonlyMap<string, number> | undefined;
+  latestTurnUsage: NormalizedTraceUsage | null;
+  contextFallbackUsage: NormalizedTraceUsage | null;
+}
+
+function visibleStep(step: NormalizedTraceStep) {
+  return (step.kind !== "thinking" && step.kind !== "reply") || Boolean(step.text?.trim());
+}
+
+function countStep(counts: NormalizedCompanionTrace["counts"], step: NormalizedTraceStep, delta: number) {
+  if (!visibleStep(step)) return;
+  counts.all += delta;
+  if (step.kind === "thinking") counts.thinking += delta;
+  if (step.kind === "tool") counts.tools += delta;
+  if (step.kind === "reply") counts.replies += delta;
+  if (step.kind === "error" || step.status === "failed") counts.errors += delta;
+}
+
+// Pages and the live suffix share the same reducer. A later tool completion
+// or text delta replaces only the paired step, never a published snapshot.
+function appendTrace(state: TraceState, entries: Page, offset: number) {
+  const { steps, textByKey, reasoningByKey, toolByCallId } = state;
+  let { latestTurnUsage, contextFallbackUsage } = state;
+  const start = steps.length;
+  const edited = new Set<number>();
+  function editStep(index: number | undefined) {
+    if (index === undefined) return;
+    const old = steps[index];
+    if (!old) return;
+    if (index < start && !edited.has(index)) {
+      edited.add(index);
+      state.changed.add(index);
+      state.overlayEdits?.add(index);
+      countStep(state.counts, old, -1);
+    }
+    const next = { ...old };
+    steps[index] = next;
+    return next;
+  }
+
+  for (let row = 0; row < entries.length; row++) {
+    const i = row + offset;
+    const entry = entries[row];
     if (!entry) continue;
     const rawType = String(entry.type ?? entry.kind ?? entry.event ?? "").trim();
     const lower = rawType.toLowerCase();
@@ -395,7 +486,7 @@ export function normalizeCompanionTraceEntries(
       textByKey.delete("__default__");
       const key = typeof entry.key === "string" && entry.key ? entry.key : "__default__";
       const piece = typeof entry.text === "string" ? entry.text : typeof entry.delta === "string" ? entry.delta : "";
-      const existing = reasoningByKey.get(key);
+      const existing = editStep(reasoningByKey.get(key));
       if (existing) {
         if (lower === "reasoning.done") {
           existing.streaming = false;
@@ -416,7 +507,7 @@ export function normalizeCompanionTraceEntries(
           text: piece,
           raw: entry,
         };
-        if (lower !== "reasoning.done") reasoningByKey.set(key, step);
+        if (lower !== "reasoning.done") reasoningByKey.set(key, steps.length);
         steps.push(step);
       }
       continue;
@@ -427,7 +518,7 @@ export function normalizeCompanionTraceEntries(
       reasoningByKey.delete("__default__");
       const key = typeof entry.key === "string" && entry.key ? entry.key : "__default__";
       const piece = typeof entry.text === "string" ? entry.text : typeof entry.delta === "string" ? entry.delta : "";
-      const existing = textByKey.get(key);
+      const existing = editStep(textByKey.get(key));
       if (existing) {
         if (lower === "text.done") {
           existing.streaming = false;
@@ -448,7 +539,7 @@ export function normalizeCompanionTraceEntries(
           text: piece,
           raw: entry,
         };
-        if (lower !== "text.done") textByKey.set(key, step);
+        if (lower !== "text.done") textByKey.set(key, steps.length);
         steps.push(step);
       }
       continue;
@@ -460,7 +551,8 @@ export function normalizeCompanionTraceEntries(
 
     // Pair tool.started + tool.done by callId
     if (lower === "tool.started") {
-      const callId = typeof entry.callId === "string" && entry.callId ? entry.callId : `call-${i}`;
+      const id = entry.callId;
+      const callId = typeof id === "string" && id ? id : `call-${i}`;
       const toolKind = typeof entry.toolKind === "string" ? entry.toolKind : null;
       const rawTitle =
         (typeof entry.title === "string" && entry.title.trim()) ||
@@ -482,13 +574,14 @@ export function normalizeCompanionTraceEntries(
         spillRelPath: null,
         raw: entry,
       };
-      toolByCallId.set(callId, step);
+      toolByCallId.set(callId, steps.length);
       steps.push(step);
       continue;
     }
 
     if (lower === "tool.done") {
-      const callId = typeof entry.callId === "string" && entry.callId ? entry.callId : `call-${i}`;
+      const id = entry.callId;
+      const callId = typeof id === "string" && id ? id : `call-${i}`;
       const rawStatus = String(entry.status ?? "completed").toLowerCase();
       const status: "completed" | "failed" =
         rawStatus === "failed" || rawStatus === "error" || (typeof entry.exitCode === "number" && entry.exitCode !== 0)
@@ -497,7 +590,7 @@ export function normalizeCompanionTraceEntries(
       const outputText = typeof entry.output === "string" && entry.output.trim() ? entry.output : null;
       const spillRelPath = typeof entry.spillRelPath === "string" ? entry.spillRelPath : null;
       const exitCode = typeof entry.exitCode === "number" ? entry.exitCode : null;
-      const existing = toolByCallId.get(callId);
+      const existing = editStep(toolByCallId.get(callId) ?? state.historyTools?.get(callId));
       if (existing) {
         existing.status = status;
         existing.exitCode = exitCode;
@@ -528,7 +621,7 @@ export function normalizeCompanionTraceEntries(
           spillRelPath,
           raw: entry,
         };
-        toolByCallId.set(callId, step);
+        toolByCallId.set(callId, steps.length);
         steps.push(step);
       }
       continue;
@@ -595,36 +688,212 @@ export function normalizeCompanionTraceEntries(
     });
   }
 
-  // Drop empty coalesced reasoning/reply placeholders
-  const nonempty = steps.filter((s) => {
-    if ((s.kind === "thinking" || s.kind === "reply") && !(s.text ?? "").trim()) return false;
-    return true;
-  });
+  for (const i of edited) {
+    const step = steps[i];
+    if (step) countStep(state.counts, step, 1);
+  }
+  for (let i = start; i < steps.length; i++) {
+    const step = steps[i];
+    if (step) countStep(state.counts, step, 1);
+  }
+  state.contextFallbackUsage = contextFallbackUsage;
+  state.latestTurnUsage = latestTurnUsage;
+}
 
+function snapshotTrace(
+  state: TraceState,
+  turn?: CompanionTurn,
+  messages: readonly CompanionPublicMessage[] = [],
+): NormalizedCompanionTrace {
+  const { steps, latestTurnUsage, contextFallbackUsage } = state;
+  // Empty placeholders and reconciled closing replies can change positions.
+  // In that case let the adapter project the resulting order from scratch.
+  const nonempty = state.counts.all === steps.length ? steps : steps.filter(visibleStep);
   const cleaned = turn ? reconcileReplies(nonempty, turn, messages) : nonempty;
+  const published = cleaned === steps ? steps.slice() : cleaned;
+  if (nonempty === steps && (cleaned === steps || turn?.status !== "completed")) {
+    state.revision = { count: steps.length, changed: state.changed, previous: state.revision?.current };
+    revisions.set(published, state.revision);
+  } else state.revision = undefined;
+  state.changed = new Set();
+  // Reconciliation only adds or removes replies.
   const counts = {
+    ...state.counts,
     all: cleaned.length,
-    thinking: cleaned.filter((s) => s.kind === "thinking").length,
-    tools: cleaned.filter((s) => s.kind === "tool").length,
-    replies: cleaned.filter((s) => s.kind === "reply").length,
-    errors: cleaned.filter((s) => s.kind === "error" || s.status === "failed").length,
+    replies: state.counts.replies + cleaned.length - nonempty.length,
   };
 
   return {
-    steps: cleaned,
+    steps: published,
     usage: latestTurnUsage ?? contextFallbackUsage,
     counts,
   };
 }
 
+export function normalizeCompanionTraceEntries(
+  entries: Page,
+  turn?: CompanionTurn,
+  messages: readonly CompanionPublicMessage[] = [],
+) {
+  const state = traceState();
+  appendTrace(state, entries, 0);
+  return snapshotTrace(state, turn, messages);
+}
+
+export interface TraceRow {
+  key: string;
+  entry: RawTrace;
+  label: string;
+  at: number | null;
+}
+
+// The live overlay can be rebuilt or superseded by an equivalent historical
+// event. Keep its disclosure choice across that change without retaining raw data.
+export function traceDisclosureKey({ key, label, at, entry }: TraceRow) {
+  const ref = entry.id ?? entry.callId;
+  return JSON.stringify([key, label, at, typeof ref === "string" || typeof ref === "number" ? ref : null]);
+}
+
+function traceRow(entry: RawTrace, seq: number): TraceRow {
+  return {
+    entry,
+    key: String(seq),
+    label: String(entry.type ?? entry.kind ?? entry.tool ?? "event"),
+    at: typeof entry.ts === "number" ? entry.ts : typeof entry.at === "number" ? entry.at : null,
+  };
+}
+
+/** Per authorized turn and loaded pages. At most one history accumulator
+ * and one overlay for the SDK's bounded live buffer. A replaced page resets
+ * history. A replay, gap fill or a shifted live buffer resets only the overlay. */
+export function createTraceIndex() {
+  let pages: readonly Page[] = [];
+  let history = traceState();
+  let rows: TraceRow[] = [];
+  let suffix: CompanionTraceEntry[] = [];
+  let overlay: TraceState | undefined;
+  let liveRows: TraceRow[] = [];
+  // Replaying the bounded SDK window must not invalidate raw search results
+  // for retained events when a hole fills or the oldest event drops out.
+  const liveCache = new WeakMap<CompanionTraceEntry, TraceRow>();
+  function retireOverlay() {
+    const projected = overlay?.revision?.current;
+    if (projected && overlay?.overlayEdits) {
+      // The first render may already have live events. Retain its projected
+      // prefix across window shifts, undoing all overlay edits (including
+      // edits from earlier renders) before applying the replacement suffix.
+      const count = history.steps.length;
+      history.revision = { count, changed: new Set(), previous: undefined, current: { ...projected, count } };
+      history.changed = overlay.overlayEdits;
+    }
+    overlay = undefined;
+    suffix = [];
+    liveRows = [];
+  }
+  return (
+    next: readonly Page[],
+    live: readonly CompanionTraceEntry[],
+    turn?: CompanionTurn,
+    messages?: readonly CompanionPublicMessage[],
+  ) => {
+    if (pages.some((page, i) => next[i] !== page)) {
+      history = traceState();
+      rows = [];
+      pages = [];
+      overlay = undefined;
+      suffix = [];
+      liveRows = [];
+    }
+    if (next.length > pages.length) {
+      retireOverlay();
+      rows = rows.slice();
+      for (const page of next.slice(pages.length)) {
+        appendTrace(history, page, rows.length);
+        for (const entry of page) rows.push(traceRow(entry, rows.length));
+      }
+      pages = next;
+    }
+    const bySeq = new Map<number, CompanionTraceEntry>();
+    for (const item of live) {
+      if (item.seq >= rows.length && !bySeq.has(item.seq)) bySeq.set(item.seq, item);
+    }
+    const pending = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    if (suffix.some((item, i) => pending[i] !== item)) retireOverlay();
+    let expected = (suffix.at(-1)?.seq ?? rows.length - 1) + 1;
+    for (const item of pending.slice(suffix.length)) {
+      let row = liveCache.get(item);
+      if (!row) {
+        const raw = item.data
+          ? { ts: item.at, ...item.data }
+          : { ts: item.at, type: item.kind, ...(item.summary ? { text: item.summary } : {}) };
+        row = traceRow(raw, item.seq);
+        liveCache.set(item, row);
+      }
+      // A missing record could be a delta or the end of any open stream.
+      // Keep both fragments searchable, but never fabricate text across the
+      // hole. Paging or replay rebuilds this overlay from the intact prefix.
+      if (!overlay) overlay = traceState(history, item.seq === expected);
+      else if (item.seq !== expected) {
+        overlay.textByKey.clear();
+        overlay.reasoningByKey.clear();
+      }
+      appendTrace(overlay, [row.entry], item.seq);
+      liveRows.push(row);
+      expected = item.seq + 1;
+    }
+    suffix = pending;
+    return {
+      rows: liveRows.length ? rows.concat(liveRows) : rows,
+      normalized: snapshotTrace(overlay ?? history, turn, messages),
+    };
+  };
+}
+
+// Index raw JSON lazily. One derived value per retained row, never a second
+// global copy of a turn. Large rows retain only the current match bit.
+const rawSearch = new WeakMap<TraceRow, { text?: string; query: string; matches: boolean }>();
+export function matchesRawTrace(row: TraceRow, query: string) {
+  if (!query) return true;
+  const cached = rawSearch.get(row);
+  if (cached?.query === query) return cached.matches;
+  const text = cached?.text ?? JSON.stringify(row.entry).toLowerCase();
+  const matches = text.includes(query);
+  rawSearch.set(row, { query, matches, ...(text.length <= 4096 ? { text } : {}) });
+  return matches;
+}
+
+const stepSearch = new WeakMap<NormalizedTraceStep, { text?: string; query: string; matches: boolean }>();
 export function matchesTraceQuery(step: NormalizedTraceStep, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
-  const hay = [step.title, step.toolKind, step.text, step.inputText, step.outputText, step.code, step.spillRelPath]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase();
-  return hay.includes(q);
+  const cached = stepSearch.get(step);
+  if (cached?.query === q) return cached.matches;
+  const hay =
+    cached?.text ??
+    [step.title, step.toolKind, step.text, step.inputText, step.outputText, step.code, step.spillRelPath]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+  const matches = hay.includes(q);
+  stepSearch.set(step, { query: q, matches, ...(hay.length <= 4096 ? { text: hay } : {}) });
+  return matches;
+}
+
+const toolModels = new WeakMap<
+  NormalizedTraceStep,
+  {
+    path: string | null;
+    value: ReturnType<typeof resolveSemanticTool> & { callId: string };
+  }
+>();
+function traceTool(step: NormalizedTraceStep, workspace?: string | null) {
+  const path = workspace ?? null;
+  const cached = toolModels.get(step);
+  if (cached?.path === path) return cached.value;
+  const rawId = step.raw.callId;
+  const value = { ...resolveSemanticTool(step, path), callId: typeof rawId === "string" ? rawId : step.id };
+  toolModels.set(step, { path, value });
+  return value;
 }
 
 /** Keep Companion-specific trace interpretation here. Workbench owns the timeline. */
@@ -641,12 +910,12 @@ export function buildCompanionTurnThreadEntries(input: {
   const turnId = turn.turnId;
   const baseTs = turn.startedAt ?? turn.queuedAt;
   const isLive = turn.status === "running" || turn.status === "queued";
-  const items: Item[] = [];
-  const base = (id: string, createdAt = baseTs) => ({
+  let items: Item[] = [];
+  const base = (id: string, createdAt = baseTs, order = items.length) => ({
     id: `${turnId}:${id}`,
     agentId,
     turnId,
-    order: items.length,
+    order,
     createdAt,
   });
 
@@ -662,42 +931,79 @@ export function buildCompanionTurnThreadEntries(input: {
     : null;
   if (plan) items.push(plan);
 
-  for (const step of steps) {
-    const common = base(step.id, step.ts ?? baseTs);
+  const offset = items.length;
+  const project = (step: NormalizedTraceStep, index: number): Item => {
+    const common = base(step.id, step.ts ?? baseTs, offset + index);
     const streaming = isLive && step === steps.at(-1) && step.streaming === true;
     switch (step.kind) {
       case "thinking":
-        items.push({ ...common, kind: "reasoning", text: step.text ?? "", streaming });
-        break;
+        return { ...common, kind: "reasoning", text: step.text ?? "", streaming };
       case "reply":
-        items.push({ ...common, kind: "agent_message", text: step.text ?? "", streaming });
-        break;
+        return { ...common, kind: "agent_message", text: step.text ?? "", streaming };
       case "tool":
-        items.push({
+        return {
           ...common,
           kind: "tool_call",
-          callId: typeof step.raw.callId === "string" ? step.raw.callId : step.id,
-          ...resolveSemanticTool(step, companionWorkspacePath),
+          ...traceTool(step, companionWorkspacePath),
           output: [step.outputText, step.spillRelPath].filter(Boolean).join("\n"),
           status: step.status === "failed" ? "failed" : step.status === "running" && isLive ? "running" : "completed",
           exitCode: step.exitCode ?? null,
           diffs: [],
           completedAt: step.endedAt ?? null,
-        });
-        break;
+        };
       case "error":
-        items.push({
+        return {
           ...common,
           kind: "error",
           code: step.code ?? "error",
           message: step.text ?? step.title,
           retryable: true,
-        });
-        break;
+        };
       case "event":
-        items.push({ ...common, kind: "note", text: step.text ? `${step.title} · ${step.text}` : step.title });
-        break;
+        return { ...common, kind: "note", text: step.text ? `${step.title} · ${step.text}` : step.title };
     }
+  };
+
+  const path = companionWorkspacePath ?? null;
+  const revision = revisions.get(steps);
+  const prior = revision?.current ?? revision?.previous;
+  let reused = 0;
+  if (
+    revision &&
+    prior &&
+    prior.turnId === turnId &&
+    prior.path === path &&
+    prior.baseTs === baseTs &&
+    prior.live === isLive &&
+    prior.offset === offset &&
+    prior.count <= revision.count
+  ) {
+    // Keep the new prompt and plan. Public messages follow the raw steps and
+    // are always reconciled afresh, even if the trace itself did not change.
+    reused = prior.count;
+    const header = items;
+    items = prior.items.slice(0, offset + reused);
+    for (const [i, item] of header.entries()) items[i] = item;
+    for (const i of revision.changed) {
+      const step = steps[i];
+      if (i < reused && step) items[offset + i] = project(step, i);
+    }
+    // Only the last text or reasoning item can stream. Appending a new step
+    // or changing the public suffix can move that boundary in either direction.
+    const last = items.at(-1);
+    if (last && (last.kind === "agent_message" || last.kind === "reasoning")) {
+      const step = steps[reused - 1];
+      if (step && last.streaming !== (isLive && reused === steps.length && step.streaming === true))
+        items[offset + reused - 1] = project(step, reused - 1);
+    }
+  }
+  for (let i = reused; i < steps.length; ++i) {
+    const step = steps[i];
+    if (step) items.push(project(step, i));
+  }
+  if (revision) {
+    revision.current = { turnId, path, baseTs, live: isLive, offset, count: revision.count, items };
+    revision.previous = undefined;
   }
 
   const coreTurn: Turn = {

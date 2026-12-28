@@ -6,6 +6,7 @@ import { useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
 import { useOverlays } from "../../ui/overlays.tsx";
+import { useHistoryScope } from "./use-history-pages.ts";
 
 type PreviewPage = { kind: "ramulus"; data: Conversation };
 
@@ -51,13 +52,14 @@ export function useHistoryPreview(session: HistorySessionSummary, jumpTurn: numb
     if (!source || source.connection === "unauthorized") return "unauthorized";
     return source.enabled ? source.connection : "reconnecting";
   });
-  const unauthorized = connection === "unauthorized";
+  const access = useHistoryScope();
+  const unauthorized = !access || connection === "unauthorized";
   const offline = connection === "reconnecting";
   const agentId = session.agentId;
   const scope = host.scopeForResource?.(resourceId);
   const baseKey =
     !unauthorized && agentId
-      ? `history-preview:${session.key}:${JSON.stringify([scope ? cacheScopeKey(scope) : session.hostId])}`
+      ? `history-preview:${session.key}:${JSON.stringify([access, scope ? cacheScopeKey(scope) : session.hostId])}`
       : null;
   const key = baseKey ? `${baseKey}:head:${jumpTurn ?? "tail"}` : null;
   const enabled = Boolean(key && !offline && connection === "live");
@@ -81,7 +83,7 @@ export function useHistoryPreview(session: HistorySessionSummary, jumpTurn: numb
     }
   };
 
-  const cached = useHostResource(host, key, readPage, { ...PREVIEW_POLICY, enabled, keepPreviousData: true });
+  const cached = useHostResource(host, key, readPage, { ...PREVIEW_POLICY, enabled });
   const resourceData = cached.data;
   const error = unauthorized
     ? t("err.unauthorized")

@@ -3,6 +3,7 @@
 // (Claude Code), and universal context-carried fork across all 21 external Agents + Custom ACP.
 // See docs/en/architecture/fork-and-context-carry.md.
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   type Agent,
   AgentFailure,
@@ -61,6 +62,8 @@ interface ForkStore extends EnvContextStore {
   saveAgent(agent: Agent): void;
   workspace(id: string): Workspace | null;
   turns(agentId: string): Turn[];
+  agentLastSeq?(agentId: string): number;
+  turn?(id: string): Turn | null;
   saveTurn(turn: Turn): void;
   items(agentId: string): Item[];
   itemsForTurns(agentId: string, turnIds: readonly string[], includePendingFollowUps?: boolean): Item[];
@@ -493,6 +496,7 @@ export async function executeAgentFork(
   // Flush any buffered streaming deltas and live item checkpoints before inspecting source history.
   runtime.flushLiveState();
 
+  const sourceSeq = repo.agentLastSeq?.(src.id);
   const preTurns = repo.turns(src.id);
   const srcExecutorInfo = executors.info(src.executor);
   const srcAdapter = executors.adapter(src.executor);
@@ -629,12 +633,90 @@ export async function executeAgentFork(
         : src.allowedPeerHostIds;
 
   const finalPlan = plan;
+  const anchor = finalPlan.forkMode === "context_carry" ? finalPlan.targetTurn : null;
+  const buildContext = (turns: Turn[], agent: Agent, workspace: Workspace) =>
+    buildCarriedContextBundle({
+      agent,
+      workspace,
+      turns,
+      items: runtime.items(src.id),
+      upToTurnId: anchor?.id ?? null,
+      preset: cmd.contextPreset ?? "standard",
+      targetContextWindow:
+        !crossExecutor && (cmd.targetModel === undefined || cmd.targetModel === agent.model)
+          ? (agent.lastContextUsage?.contextWindow ?? agent.usage?.contextWindow ?? null)
+          : null,
+      now: nowTs,
+    });
+
+  // Silent streaming checkpoints don't advance the durable cursor. Only
+  // prepare settled history, with no await between its read and the write.
+  const prepared =
+    anchor &&
+    anchor.status !== "running" &&
+    !runtimeActive &&
+    !runtime.isActive(src.id) &&
+    sourceSeq !== undefined &&
+    repo.turn &&
+    repo.agentLastSeq?.(src.id) === sourceSeq
+      ? buildContext(preTurns, src, ws)
+      : null;
 
   return repo.write(() => {
-    const allSourceTurns = repo.turns(src.id);
-    const sourceRealTurns = allSourceTurns.filter((t) => t.index > 0).sort((a, b) => a.index - b.index);
-    const cutoffIndex = finalPlan.targetTurn?.index ?? null;
-    const copiedTurns = cutoffIndex !== null ? sourceRealTurns.filter((t) => t.index <= cutoffIndex) : [];
+    // Native handoff and spill flushes can outlive the original grant. Recheck before copying any history.
+    const source = repo.agent(src.id);
+    const workspace = repo.workspace(ws.id);
+    const target = crossWorkspace ? repo.workspace(targetWs.id) : workspace;
+    if (!source || source.workspaceId !== ws.id || !workspace || !target || target.archived || target.unavailable) {
+      throw new CommandError("not_found", "Fork source or destination is no longer available");
+    }
+    if (
+      source.permissionMode !== src.permissionMode ||
+      source.executor !== src.executor ||
+      !isDeepStrictEqual(source.allowedPeerHostIds, src.allowedPeerHostIds)
+    ) {
+      throw new CommandError("busy", "Source Agent configuration changed during fork");
+    }
+    if (callerPrincipal) {
+      const caller = agentAccess?.principalForAgent(callerPrincipal.agentId);
+      if (
+        !agentAccess ||
+        !caller ||
+        !agentAccess.canMutateWorkspace(caller) ||
+        !agentAccess.agentVisible(caller, src.id) ||
+        (crossWorkspace && !agentAccess.workspaceVisible(caller, target.id)) ||
+        PERMISSION_MODE_RANK[caller.permissionMode] < PERMISSION_MODE_RANK[effectivePermissionMode] ||
+        forkedAllowedPeers?.some((id) => !caller.allowedPeerHostIds.includes(id))
+      ) {
+        throw new CommandError("forbidden", "Fork is outside this Agent's current scope");
+      }
+    }
+
+    const copiedTurns =
+      finalPlan.forkMode === "native"
+        ? repo
+            .turns(src.id)
+            .filter((t) => t.index > 0 && t.index <= finalPlan.targetTurn.index)
+            .sort((a, b) => a.index - b.index)
+        : [];
+    let bundle = null;
+    if (anchor) {
+      const current = prepared && repo.turn?.(anchor.id);
+      // Re-read once under the write lock on drift or unversioned stores.
+      // Keep the requested turn ID pinned and never repeat a native effect.
+      bundle =
+        prepared &&
+        current?.agentId === src.id &&
+        current.index === anchor.index &&
+        current.status === anchor.status &&
+        workspace.name === ws.name &&
+        workspace.path === ws.path &&
+        workspace.branch === ws.branch &&
+        repo.agentLastSeq?.(src.id) === sourceSeq &&
+        !runtime.isActive(src.id)
+          ? prepared
+          : buildContext(repo.turns(src.id), source, workspace);
+    }
 
     const pendingNativeFork: PendingNativeFork | null =
       finalPlan.strategy === "native_deferred"
@@ -844,22 +926,7 @@ export async function executeAgentFork(
       }
     } else {
       // Context-carried fork: card-only (no duplicated parent turns/bubbles).
-      if (sourceRealTurns.length > 0 && finalPlan.targetTurn !== null) {
-        const allSourceItems = runtime.items(src.id);
-        const targetContextWindow =
-          !crossExecutor && (cmd.targetModel === undefined || cmd.targetModel === src.model)
-            ? (src.lastContextUsage?.contextWindow ?? src.usage?.contextWindow ?? null)
-            : null;
-        const bundle = buildCarriedContextBundle({
-          agent: src,
-          workspace: ws,
-          turns: allSourceTurns,
-          items: allSourceItems,
-          upToTurnId: finalPlan.targetTurn.id,
-          preset: cmd.contextPreset ?? "standard",
-          targetContextWindow,
-          now: nowTs,
-        });
+      if (bundle) {
         const turn0Id = newId("t");
         repo.saveTurn({
           id: turn0Id,

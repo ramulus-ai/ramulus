@@ -1,4 +1,5 @@
-import { createContext, type RefObject, useContext, useEffectEvent, useLayoutEffect, useMemo } from "react";
+import type { Virtualizer } from "@tanstack/react-virtual";
+import { createContext, type RefObject, useContext, useEffectEvent, useLayoutEffect, useMemo, useRef } from "react";
 import { getFileViewState, setFileViewState } from "../model/file-sessions.ts";
 
 // Only workspace text tabs share this bounded cache with the source editor.
@@ -11,13 +12,39 @@ export interface PreviewSection {
   scrollTop: number;
 }
 
+// Switching the primary pointer changes the row stride. Use the offset from
+// before layout, since a shorter canvas can already have clamped scrollTop.
+export function usePreviewRowAnchor(
+  ref: RefObject<HTMLDivElement | null>,
+  virtualizer: Virtualizer<HTMLDivElement, Element>,
+  rowHeight: number,
+  inset = 0,
+) {
+  const previousHeight = useRef(rowHeight);
+  useLayoutEffect(() => {
+    const previous = previousHeight.current;
+    previousHeight.current = rowHeight;
+    const node = ref.current;
+    if (!node || previous === rowHeight) return;
+    const top = virtualizer.scrollOffset ?? node.scrollTop;
+    if (top > inset) node.scrollTop = inset + ((top - inset) / previous) * rowHeight;
+    if (virtualizer.options.enabled) {
+      // The scroll event may arrive after paint or be coalesced with the
+      // resize. Rebuild the window at the browser's actual offset now.
+      virtualizer.scrollOffset = node.scrollTop;
+      virtualizer.measure();
+    }
+  }, [inset, ref, rowHeight, virtualizer]);
+}
+
 export function usePreviewPosition(
   ref: RefObject<HTMLElement | null>,
   {
     ready = true,
+    deferRestore = false,
     remember = true,
     section,
-  }: { ready?: boolean; remember?: boolean; section?: RefObject<PreviewSection | null> } = {},
+  }: { ready?: boolean; deferRestore?: boolean; remember?: boolean; section?: RefObject<PreviewSection | null> } = {},
 ) {
   const file = useContext(PreviewFileContext);
   const saved = useMemo(() => {
@@ -26,13 +53,20 @@ export function usePreviewPosition(
     return preview?.version === file.version ? preview : undefined;
   }, [file]);
   const canRemember = useEffectEvent(() => remember);
+  const duringLoad = useRef<{ file: typeof file; top: number; left: number } | null>(null);
 
   useLayoutEffect(() => {
     const node = ref.current;
     if (!node || !file || !ready) return;
-    if (saved) {
-      node.scrollTop = saved.top;
-      node.scrollLeft = saved.left;
+    if (duringLoad.current?.file !== file) duringLoad.current = null;
+    if (!deferRestore) {
+      // A user can scroll the first chunk before the full extent is known.
+      const position = duringLoad.current ?? saved;
+      duringLoad.current = null;
+      if (position) {
+        node.scrollTop = position.top;
+        node.scrollLeft = position.left;
+      }
     }
     // Keep scroll events local. An evicted tab can already be collapsed
     // when it unmounts, so never read the hidden layout during cleanup.
@@ -40,6 +74,9 @@ export function usePreviewPosition(
     let left = 0;
     const track = () => {
       if (!canRemember()) return;
+      // Ignore the initial origin of a partial tree. Once the reader moves,
+      // returning to the origin is a real position and must also be saved.
+      if (deferRestore && top === undefined && !node.scrollTop && !node.scrollLeft) return;
       top = Math.max(0, node.scrollTop);
       left = Math.max(0, node.scrollLeft);
     };
@@ -47,6 +84,7 @@ export function usePreviewPosition(
     return () => {
       node.removeEventListener("scroll", track);
       if (top === undefined) return;
+      if (deferRestore) duringLoad.current = { file, top, left };
       const { ws, path, version } = file;
       const anchor = section?.current;
       setFileViewState(ws, path, {
@@ -60,8 +98,8 @@ export function usePreviewPosition(
         },
       });
     };
-  }, [file, ready, ref, saved, section]);
+  }, [file, ready, deferRestore, ref, saved, section]);
 
   // Seed virtual rows before the first commit instead of painting row zero.
-  return saved;
+  return deferRestore ? undefined : saved;
 }

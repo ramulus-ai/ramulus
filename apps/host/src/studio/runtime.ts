@@ -1,6 +1,7 @@
 import type { StudioCapture } from "@ramulus/core";
 import type { ComputerActor, StudioRecordingMonitor } from "../computer/coordinator.ts";
 import type { HostInstance } from "../host.ts";
+import { StudioAssetIndex } from "./asset-index.ts";
 
 type Job = { controller: AbortController; done: Promise<void>; ownerAgentId: string | null };
 type Recording = {
@@ -19,6 +20,7 @@ type Recording = {
 // Keep active sessions, in-flight jobs and their locks across HTTP handler reloads.
 // The kernel must not import the command or workspace handlers used by Studio.
 class StudioRuntime {
+  readonly assets = new StudioAssetIndex();
   // A durable recording checkpoint can precede the native acknowledgement.
   readonly starting = new Set<string>();
   readonly recordings = new Map<string, Recording>();

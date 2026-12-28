@@ -289,7 +289,14 @@ function ModelPopover(props: ModelPopoverProps) {
   const exec = liveExec ?? p.exec;
   const fallback = exec.readiness.catalogFallback;
   const notice = catalogStatus(fallback, t, useLocale());
-  const reload = useReloadFeedback(exec.id);
+  const [choice, setModel] = useState(p.modelId);
+  const [effort, setEffort] = useState(p.effort);
+  const [fast, setFast] = useState(p.fast);
+  const resolved = resolveModel(exec, choice, effort);
+  const model = resolved.modelId;
+  // A refresh can change the catalog revision without changing the selected model.
+  const refreshKey = useMemo(() => JSON.stringify([p.workspaceId, exec.id, model]), [p.workspaceId, exec.id, model]);
+  const reload = useReloadFeedback(refreshKey);
   const catalog = useActiveExecutorCatalog(liveExec, true, { hydrate: true, menu: true });
   const refreshing = reload.phase === "spinning" || catalog.loading;
   const [manualFailed, setRefreshFailed] = useState(false);
@@ -308,10 +315,26 @@ function ModelPopover(props: ModelPopoverProps) {
     if (liveExec) wasLive.current = true;
     else if (wasLive.current) p.close();
   }, [liveExec, p.close]);
+  const manualRefresh = useRef<{ host: typeof host; key: string; controller: AbortController } | null>(null);
+  useLayoutEffect(() => {
+    setRefreshFailed(false);
+    return () => {
+      const active = manualRefresh.current;
+      if (active?.host !== host || active.key !== refreshKey) return;
+      manualRefresh.current = null;
+      active.controller.abort();
+    };
+  }, [host, refreshKey]);
   const refreshModels = () => {
+    manualRefresh.current?.controller.abort();
+    const controller = new AbortController();
+    manualRefresh.current = { host, key: refreshKey, controller };
+    const { signal } = controller;
     setRefreshFailed(false);
     void reload.run(async () => {
+      // Keep the shared catalog read alive, but only probe tiers for a current reader.
       const updated = await host.refreshExecutorModels?.(exec.id).catch(() => null);
+      if (signal.aborted) return false;
       const ok =
         !updated?.readiness.catalogFallback &&
         !updated?.readiness.probeFailure &&
@@ -323,22 +346,18 @@ function ModelPopover(props: ModelPopoverProps) {
         updated.readiness.models.some((entry) => entry.id === model)
       ) {
         try {
-          await native.refreshNative();
+          await native.refreshNative(signal);
         } catch {
-          setRefreshFailed(true);
+          if (!signal.aborted) setRefreshFailed(true);
           return false;
         }
+        if (signal.aborted) return false;
       }
       // Native failures live on the projection and clear when background recovery succeeds.
       setRefreshFailed(!updated);
       return ok;
     });
   };
-  const [choice, setModel] = useState(p.modelId);
-  const [effort, setEffort] = useState(p.effort);
-  const [fast, setFast] = useState(p.fast);
-  const resolved = resolveModel(exec, choice, effort);
-  const model = resolved.modelId;
   const m = resolved.model ?? undefined;
   const pinnedModel = p.pinnedDefault?.model
     ? matchModelOption(p.pinnedDefault.model, exec.readiness.models)?.id

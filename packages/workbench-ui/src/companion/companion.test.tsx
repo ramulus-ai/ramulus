@@ -13,7 +13,7 @@ import {
   DEFAULT_COMPANION_APPEARANCE,
   DEFAULT_COMPANION_PERSONA,
 } from "@ramulus/core";
-import { createI18n, translate } from "@ramulus/i18n";
+import { createI18n, formatTime, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { useState } from "react";
@@ -36,6 +36,7 @@ import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionCapabilitiesView } from "./CompanionCapabilitiesView.tsx";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
+import { openCompanionDelegationWizard } from "./CompanionDelegationWizard.tsx";
 import { CompanionList } from "./CompanionList.tsx";
 import { CompanionMattersView, matterBody } from "./CompanionMattersView.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
@@ -63,7 +64,9 @@ import {
 } from "./display-status.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
 import {
+  type CompanionDelegationTarget,
   useCompanionActions,
+  useCompanionDelegations,
   useCompanionPendingQuestions,
   useCompanionStream,
   useCompanionTurns,
@@ -746,6 +749,221 @@ describe("CompanionAvatar layered SVG engine", () => {
       expect(container.querySelector(".companion-avatar.is-svg")?.getAttribute("data-species")).toBe(species.id);
     }
   });
+});
+
+it.each(["en", "zh-CN"] as const)(
+  "shows remote catalog freshness without changing delegation eligibility in %s",
+  async (locale) => {
+    const stamp = 1_700_000_000_000;
+    const retry = vi.fn();
+    const peer = {
+      hostId: "peer",
+      hostName: "Peer",
+      dataEpoch: "ep",
+      slug: "test",
+      isPrimary: false,
+      status: "active" as const,
+      local: false,
+      transportMode: "peer_direct" as const,
+      eligible: true,
+      ineligibleReason: null,
+    };
+    mountWithShell(
+      ({ api }) => (
+        <button type="button" onClick={() => openCompanionDelegationWizard(api, { companionId: "companion-owl" })}>
+          Open
+        </button>
+      ),
+      locale,
+      (fixture) => {
+        vi.spyOn(fixture.companion!, "delegationTargets").mockImplementation(async (options) => {
+          if (options && typeof options === "object" && "waitForPeers" in options && options.waitForPeers) {
+            retry(options);
+            return [{ ...peer, companionId: "fresh", name: "Fresh", catalogUpdatedAt: stamp, catalogStale: false }];
+          }
+          return [
+            { ...peer, companionId: "fresh", name: "Fresh", catalogUpdatedAt: stamp, catalogStale: false },
+            {
+              ...peer,
+              companionId: "stale",
+              name: "Stale",
+              catalogUpdatedAt: stamp,
+              catalogStale: true,
+              transportMode: "client_relay",
+            },
+            {
+              ...peer,
+              companionId: "blocked",
+              name: "Blocked",
+              catalogStale: true,
+              eligible: false,
+              ineligibleReason: "Paused",
+            },
+            { ...peer, companionId: "legacy", name: "Legacy" },
+            {
+              ...peer,
+              companionId: "local",
+              name: "Local",
+              local: true,
+              transportMode: "local",
+              catalogStale: true,
+              catalogUpdatedAt: stamp,
+            },
+          ];
+        });
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    const list = await screen.findByRole("radiogroup");
+    await within(list).findByText("Stale");
+    const cards = within(list).getAllByRole<HTMLButtonElement>("radio");
+    const i18n = createI18n(locale);
+    const time = formatTime(stamp, locale);
+    const direct = translate(i18n, "companion.delegate.mode.peer_direct");
+    const relay = translate(i18n, "companion.delegate.mode.client_relay");
+    expect(cards.map((c) => c.querySelector(".wiz-opt-desc")?.textContent)).toEqual([
+      `Peer · ${direct} · ${translate(i18n, "companion.delegate.catalogUpdated", { time })}`,
+      `Peer · ${relay} · ${translate(i18n, "companion.delegate.catalogStaleAt", { time })}`,
+      `Peer · ${direct} · ${translate(i18n, "companion.delegate.catalogStale")} · Paused`,
+      `Peer · ${direct}`,
+      translate(i18n, "companion.delegate.localBadge"),
+    ]);
+    expect(cards[2]?.disabled).toBe(true);
+    fireEvent.click(cards[1]!);
+    expect(cards[1]?.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: translate(i18n, "common.retry") }));
+    await waitFor(() => expect(within(list).getAllByRole("radio")).toHaveLength(1));
+    expect(retry).toHaveBeenCalledOnce();
+    expect(within(list).getByRole("radio").getAttribute("aria-checked")).toBe("false");
+  },
+);
+
+it("keeps an empty delegation list authoritative and retries a cold peer without losing the draft", async () => {
+  const requests = vi.fn();
+  const { host } = mountWithShell(
+    ({ api }) => (
+      <button type="button" onClick={() => openCompanionDelegationWizard(api, { companionId: "companion-owl" })}>
+        Open
+      </button>
+    ),
+    "en",
+    (fixture) => {
+      vi.spyOn(fixture.companion!, "delegationTargets").mockImplementation(async (options) => {
+        requests(options);
+        if (!options || typeof options !== "object" || !("waitForPeers" in options)) return [];
+        return [
+          {
+            hostId: "peer",
+            hostName: "Peer",
+            dataEpoch: "epoch",
+            slug: "remote",
+            isPrimary: false,
+            companionId: "remote",
+            name: "Recovered",
+            status: "active",
+            local: false,
+            transportMode: "peer_direct",
+            eligible: true,
+            ineligibleReason: null,
+          },
+        ];
+      });
+    },
+  );
+  await waitFor(() => expect(host.getState().companions?.some((c) => c.companionId === "companion-owl")).toBe(true));
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  const i18n = createI18n("en");
+  await screen.findByText(translate(i18n, "companion.delegate.noTargets"));
+  expect(screen.queryByRole("radiogroup")).toBeNull();
+  const title = screen.getByPlaceholderText(translate(i18n, "companion.delegate.titlePlaceholder")) as HTMLInputElement;
+  fireEvent.change(title, { target: { value: "Keep this draft" } });
+  fireEvent.click(screen.getByRole("button", { name: translate(i18n, "companion.action.refresh") }));
+  await screen.findByText("Recovered");
+  expect(requests).toHaveBeenLastCalledWith({ originHostId: "local", waitForPeers: true });
+  expect(title.value).toBe("Keep this draft");
+});
+
+it("ignores a late eligible target after a scoped retry has revoked eligibility", async () => {
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let firstRead!: Promise<unknown>;
+  const target: CompanionDelegationTarget = {
+    hostId: "peer",
+    hostName: "Peer",
+    dataEpoch: "epoch",
+    companionId: "remote",
+    slug: "remote",
+    name: "Remote",
+    isPrimary: false,
+    status: "active",
+    local: false,
+    transportMode: "peer_direct",
+    eligible: true,
+    ineligibleReason: null,
+  };
+
+  function TargetsProbe() {
+    const { originHostId, refreshTargets, targetState, targets } = useCompanionDelegations("host-b~shared");
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => {
+            firstRead = refreshTargets();
+          }}
+        >
+          Load {originHostId}
+        </button>
+        <button type="button" onClick={() => void refreshTargets(true)}>
+          Retry
+        </button>
+        <output data-testid="target-state">{[targetState, targets[0]?.name, targets[0]?.eligible].join(" ")}</output>
+      </>
+    );
+  }
+
+  const { fixture } = mountWithShell(
+    () => <TargetsProbe />,
+    "en",
+    (client) => {
+      const snapshot = client.snapshot;
+      client.snapshot = async (...args) => {
+        const snap = await snapshot(...args);
+        const member = snap.companions?.find((c) => !c.isPrimary);
+        if (!member) throw new Error("Missing fixture Companion");
+        // The first raw ID match is deliberately on the wrong Host.
+        const scoped = ["host-a", "host-b"].map((hostId) => ({
+          ...member,
+          hostId,
+          companionId: `${hostId}~shared`,
+        }));
+        return { ...snap, companions: [...(snap.companions ?? []), ...scoped] };
+      };
+      vi.spyOn(client.companion!, "delegationTargets")
+        .mockImplementationOnce(async () => {
+          await delayed;
+          return [target];
+        })
+        .mockResolvedValue([{ ...target, eligible: false, ineligibleReason: "Disabled" }]);
+    },
+  );
+  const requests = fixture.companion!.delegationTargets;
+  fireEvent.click(await screen.findByRole("button", { name: "Load host-b" }));
+  await waitFor(() => expect(requests).toHaveBeenNthCalledWith(1, "host-b"));
+  expect(screen.getByTestId("target-state").textContent?.trim()).toBe("loading");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await screen.findByText("ready Remote false");
+  expect(requests).toHaveBeenNthCalledWith(2, { originHostId: "host-b", waitForPeers: true });
+
+  // Await the hook's continuation, including the deduplicated load and React state update.
+  await act(async () => {
+    release();
+    await firstRead;
+  });
+  expect(screen.getByTestId("target-state").textContent).toBe("ready Remote false");
+  expect(requests).toHaveBeenCalledTimes(2);
 });
 
 it("reveals results once for the same live delegation, never on history or a failed handoff", () => {

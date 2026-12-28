@@ -9,6 +9,9 @@ export const TERMINAL_WS_PKT_DATA = 0x01;
 export const TERMINAL_WS_PKT_EXIT = 0x02;
 export const TERMINAL_WS_PKT_PING = 0x03;
 export const TERMINAL_WS_PKT_PONG = 0x04;
+// Opt-in sideband before the next data packet. It carries no output, cursor or
+// credit. Older decoders ignore unfamiliar control frames.
+export const TERMINAL_WS_PKT_REPLAY_GAP = 0x05;
 
 export const TERMINAL_WS_PKT_INPUT = 0x11;
 export const TERMINAL_WS_PKT_RESIZE = 0x12;

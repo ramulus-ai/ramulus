@@ -54,11 +54,19 @@ it("keeps ShareViewer theme-color strictly dual-media and re-synced across OS fl
 });
 
 it("cancels retired share downloads and never decrypts a stale response", async () => {
-  const requests: { id: string; signal: AbortSignal; resolve: (value: unknown) => void }[] = [];
+  const requests: {
+    id: string;
+    signal: AbortSignal;
+    resolve: (value: unknown) => void;
+    reject: (error: Error) => void;
+  }[] = [];
   const getEncryptedShare = (id: string, signal: AbortSignal) =>
-    new Promise((resolve) => requests.push({ id, signal, resolve }));
+    new Promise((resolve, reject) => requests.push({ id, signal, resolve, reject }));
   const decryptShareSnapshot = vi.fn(async () => ({ title: "Current share", content: "current", createdAt: 1 }));
-  vi.doMock("@ramulus/client", () => ({ createCloudClient: () => ({ getEncryptedShare }), decryptShareSnapshot }));
+  vi.doMock("@ramulus/client/share", () => ({
+    createCloudClient: () => ({ getEncryptedShare }),
+    decryptShareSnapshot,
+  }));
   const { mountShareViewer } = await import("./ShareViewer.tsx");
   const root = document.createElement("div");
   const initial = location.href;
@@ -66,28 +74,51 @@ it("cancels retired share downloads and never decrypts a stale response", async 
     history.replaceState(null, "", hash);
     window.dispatchEvent(new Event("hashchange"));
   };
-  changeKey("#k=first");
+  const first = "A".repeat(43);
+  const second = "E".repeat(43);
+  changeKey(`#k=${first}`);
   const unmount = mountShareViewer(root, "item");
   try {
     await vi.waitFor(() => expect(requests).toHaveLength(1));
-    changeKey("#k=second");
+    changeKey(`#k=${second}`);
     expect(requests[0]?.signal.aborted).toBe(true);
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
     expect(requests[1]?.id).toBe("item");
     const envelope = { kind: "note", ciphertext: "data", iv: "iv", expiresAt: Date.now() + 10000 };
     requests[0]?.resolve(envelope);
     requests[1]?.resolve(envelope);
     await vi.waitFor(() => expect(root.textContent).toContain("Current share"));
-    expect(decryptShareSnapshot).toHaveBeenCalledExactlyOnceWith("note", "data", "iv", "second");
-    changeKey("#k=second&extra=1");
+    expect(decryptShareSnapshot).toHaveBeenCalledExactlyOnceWith("note", "data", "iv", second);
+    const language = vi.spyOn(navigator, "language", "get").mockReturnValue("zh-CN");
+    try {
+      window.dispatchEvent(new Event("languagechange"));
+      await vi.waitFor(() => expect(root.textContent).toContain("复制内容"));
+      expect(root.textContent).toContain("Current share");
+      expect(requests).toHaveLength(2);
+      expect(root.querySelector('a[href="/"]')).not.toBeNull();
+    } finally {
+      language.mockRestore();
+      window.dispatchEvent(new Event("languagechange"));
+    }
+    changeKey(`#k=${second}&extra=1`);
+    await vi.dynamicImportSettled();
     expect(requests).toHaveLength(2);
     changeKey("#k=");
     await vi.waitFor(() => expect(root.textContent).not.toContain("Current share"));
     expect(requests).toHaveLength(2);
-    changeKey("#k=third");
+    changeKey(`#k=${"I".repeat(43)}`);
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    requests[2]?.reject(new Error("expired share"));
+    await vi.waitFor(() => expect(root.querySelector("main p")?.textContent).toMatch(/has expired|已超过有效期/));
+    expect(root.textContent).not.toContain("Current share");
+    expect(root.textContent).not.toContain("expired share");
+    expect(decryptShareSnapshot).toHaveBeenCalledOnce();
+    changeKey(`#k=${"M".repeat(43)}`);
+    await vi.waitFor(() => expect(requests).toHaveLength(4));
   } finally {
     unmount();
     history.replaceState(null, "", initial);
-    vi.doUnmock("@ramulus/client");
+    vi.doUnmock("@ramulus/client/share");
   }
-  expect(requests[2]?.signal.aborted).toBe(true);
+  expect(requests[3]?.signal.aborted).toBe(true);
 });

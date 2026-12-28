@@ -1318,12 +1318,85 @@
   color: var(--status-error);
 }
 .preview-json {
-  padding: 8px 12px 24px;
+  padding: 0 12px 24px;
   font-family: var(--font-mono);
   font-size: var(--text-caption);
   line-height: 1.55;
   outline: none;
   background: var(--stage-panel);
+}
+.preview-search-box.json-filter {
+  container: json-filter / inline-size;
+  width: 210px;
+  font-size: var(--text-caption);
+}
+.json-filter-field {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+.json-filter-field > * {
+  grid-area: 1 / 1;
+}
+.json-filter-field span {
+  display: none;
+  pointer-events: none;
+}
+@container json-filter (max-width: 14em) {
+  .json-filter-field input::placeholder {
+    color: transparent;
+  }
+  .json-filter-field input:placeholder-shown + span {
+    display: block;
+    align-self: center;
+    color: var(--secondary);
+  }
+}
+.json-reader-path {
+  display: block;
+}
+.json-reader-text {
+  position: relative;
+  margin: 0;
+  padding: 12px;
+  max-height: 48dvh;
+  overflow: auto;
+  border-radius: var(--radius-control);
+  background: var(--stage-panel);
+  font-family: var(--font-mono);
+  font-size: var(--text-code);
+  line-height: var(--editor-line-height);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.json-reader[data-paged] .json-reader-text {
+  height: 48dvh;
+}
+.json-reader-text mark {
+  color: inherit;
+  background: color-mix(in oklab, var(--status-attention) 35%, transparent);
+}
+.json-reader-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.json-reader-controls .btn {
+  margin-inline-start: auto;
+}
+.json-reader-controls .preview-page-number {
+  width: 7ch;
+  padding-inline: 4px;
+}
+@media (pointer: coarse) {
+  .json-reader-controls :is(.btn, .ibtn, .input) {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 .json-virt-canvas {
   position: relative;
@@ -1341,7 +1414,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: var(--preview-row-height);
   padding-inline-end: 8px;
   border-radius: var(--radius-mark);
   white-space: nowrap;
@@ -1378,7 +1451,7 @@
   gap: 5px;
   flex: 1;
   min-width: 0;
-  height: 100%;
+  height: var(--preview-row-height);
   padding: 0;
   background: none;
   border: 0;
@@ -1413,6 +1486,9 @@
   color: var(--source-property);
   font-weight: 500;
   flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .json-idx {
   display: inline-flex;
@@ -1476,6 +1552,24 @@
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--motion-feedback) var(--ease-standard);
+}
+.preview-json[data-coarse] :is(.json-toggle-btn, .json-leaf-main) {
+  min-width: var(--preview-row-height);
+}
+.preview-json[data-coarse] .json-acts .btn.xs {
+  padding-inline: 4px;
+}
+/* Give adjacent controls real space within the row. The shared hit pads
+   would otherwise reach into the next button and the rows above and below. */
+.preview-json[data-coarse] .json-row button.xs,
+.preview-cell-bar[data-coarse] button.ibtn.xs,
+.preview-cell-bar[data-coarse] .preview-cell-input {
+  min-width: 44px;
+  min-height: 44px;
+}
+.preview-json[data-coarse] .json-row button.xs::after,
+.preview-cell-bar[data-coarse] button.ibtn.xs::after {
+  content: none;
 }
 .json-row:focus-within .json-acts,
 .json-row[data-selected="true"] .json-acts {
@@ -2974,8 +3068,6 @@
 }
 .att-preview-backdrop:is([data-pulling], .is-closing) .preview-video-hud {
   pointer-events: none;
-}
-.att-preview-backdrop:is([data-pulling], .is-closing) .preview-video-hud {
   opacity: 0;
 }
 @media (max-width: 719px), (max-height: 500px) {
@@ -3260,6 +3352,9 @@
   font-size: var(--text-caption);
   flex: none;
 }
+.preview-cell-bar[data-coarse] {
+  overflow-x: auto;
+}
 .preview-cell-coord {
   display: inline-grid;
   place-items: center;
@@ -3320,6 +3415,7 @@
   gap: 5px;
 }
 .preview-grid {
+  --preview-cell-height: 31px;
   background: var(--stage-panel);
   outline: none;
 }
@@ -3352,6 +3448,7 @@
 .preview-grid thead th {
   top: 0;
   z-index: 2;
+  height: var(--preview-row-height);
   border-bottom-color: var(--border);
 }
 .preview-grid thead th:first-child {
@@ -3397,7 +3494,7 @@
   width: 52px;
   min-width: 52px;
   text-align: center;
-  padding: 6px 6px;
+  padding: 0 6px;
 }
 .preview-grid :where(tbody tr.is-alt) td {
   background: color-mix(in oklab, var(--text) 2.2%, transparent);
@@ -3427,7 +3524,7 @@
 .preview-cell-btn {
   display: block;
   width: 100%;
-  height: 31px;
+  height: var(--preview-cell-height);
   line-height: 19px;
   padding: 6px 10px;
   text-align: inherit;
@@ -3438,13 +3535,29 @@
   cursor: cell;
 }
 .preview-grid-edit {
+  display: block;
   width: 100%;
-  height: 31px;
+  height: var(--preview-cell-height);
   border: 0;
   background: var(--control-fill);
   color: var(--text);
   font: inherit;
   padding: 6px 10px;
+}
+/* Include the divider inside the touch target so each row advances by
+   exactly the virtualizer's stride, even over thousands of rows. */
+.preview-grid[data-coarse] {
+  --preview-cell-height: var(--preview-row-height);
+}
+.preview-grid[data-coarse] :is(.preview-col-th, td[data-number]) {
+  border-bottom: 0;
+}
+.preview-grid[data-coarse] :is(.preview-col-sort, .preview-cell-btn, .preview-grid-edit) {
+  border-bottom: 1px solid var(--hairline);
+}
+.preview-grid[data-coarse] .preview-col-sort {
+  height: var(--preview-row-height);
+  border-bottom-color: var(--border);
 }
 .preview-grid-edit:focus {
   outline: none;
@@ -3760,6 +3873,12 @@
   }
 }
 @container pane (max-width: 500px) {
+  .preview-json {
+    --json-indent: 1%;
+  }
+  .json-leaf-main .json-tw.sp {
+    display: none;
+  }
   .file-preview .fv-wt-pill:not(.is-cross),
   .fv-ro-pill,
   .preview-cell-col-lbl,

@@ -128,7 +128,7 @@ import {
 } from "./mobile-shell-meta.ts";
 import { useNavigationSheet } from "./navigation-sheet.ts";
 import { beginShellResize, isShellResizing, subscribeShellResizing } from "./resize-phase.ts";
-import { Stage, trackPanelKeyframes } from "./Stage.tsx";
+import { Stage, scopeHasKeyframes, trackPanelKeyframes } from "./Stage.tsx";
 import { UpdateNotice, useUpdateAttention } from "./UpdateNotice.tsx";
 import { useWebLinks } from "./use-web-links.ts";
 
@@ -2234,7 +2234,7 @@ const KeepAliveStage = memo(function KeepAliveStage({
       activeStage.current = null;
       // Only make a departing scope resolve styles for a pause when
       // something was actually playing in its tabs or surrounding chrome.
-      el.toggleAttribute("data-still", !el.querySelector("[data-tab-keyframes]"));
+      el.toggleAttribute("data-still", !scopeHasKeyframes(el));
     };
   }, []);
   useLayoutEffect(() => {
@@ -2816,7 +2816,13 @@ const RightHead = memo(function RightHead({
 
   return (
     <>
-      <div ref={trackRef} role="toolbar" className="rtab-track" aria-label={t("shell.rightSidebar")}>
+      <div
+        ref={trackRef}
+        role="toolbar"
+        className="rtab-track"
+        data-many-tabs={right.tabs.length >= 4 || undefined}
+        aria-label={t("shell.rightSidebar")}
+      >
         <span ref={thumbRef} className="rtab-thumb" aria-hidden="true" />
         {right.tabs.map((x) => (
           <RightTabButton

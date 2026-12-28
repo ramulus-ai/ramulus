@@ -93,7 +93,7 @@ export interface InstructionOwner {
 }
 
 interface InstructionPlan {
-  repo: CommandStore;
+  repo: Pick<CommandStore, "write" | "saveNativeApplied" | "deleteNativeApplied">;
   workspaceId: string;
   root: string;
   mirror: boolean;

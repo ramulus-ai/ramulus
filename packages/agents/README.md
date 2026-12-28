@@ -132,6 +132,8 @@ Before installing or updating the Oh My Pi npm package, the runner checks the ta
 
 ## Session behavior
 
+ACP distinguishes cumulative tool output from chunks and corrections. A session shares a budget of 1,048,576 UTF-16 code units for exact prefix comparisons. Beyond that budget the tracker checks the retained suffix and full digest. The cache limit does not truncate user output.
+
 Claude Code and OpenCode report the configured effort in `nativeDefaultEffort` when the native catalog offers that level. Explicit choices take precedence. When OpenCode advertises the generic `default` variant, the adapter resolves the configured model's variant suffix, reasoning option or legacy default variant and selects the matching ACP effort. Clearing an override restores the native default without rewriting the user's files. Pi follows the effective RPC state and needs a compatible `thinkingLevelMap` to offer `xhigh` or `max`.
 
 Standard Live can deliver protected observations to the current native turn. Codex uses `turn/steer` with the expected turn and a unique client ID. A matching root item releases capacity. Older servers can echo the unique text marker. Pi uses RPC `steer` and matches the marker on a root `message_start`. Pi reserves one extra slot for an action outcome while an image waits behind a tool. Only cancelling the entire turn can clear outstanding Pi steering. Neither adapter changes native queue settings or treats a passive observation as an operator correction. Images travel inline and can appear in native history.

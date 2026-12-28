@@ -17,7 +17,9 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { createHostClient } from "./host-client.ts";
 import { createHostDirectoryStore } from "./host-directory.ts";
+import { cacheScopeKey } from "./local-cache.ts";
 import * as remoteHost from "./remote-host.ts";
+import { conversationItemEdits } from "./store.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -787,6 +789,162 @@ it("isolates overlapping IDs, scopes cached trees to the grant, and waits for pe
   expect(network).not.toHaveBeenCalled();
 });
 
+it("never hydrates a retired IDB tree after an interrupted same-grant replacement", async () => {
+  const { binding, cached } = source("offline-restart");
+  const stale = new Map<string, { tree: CachedHostTree }>();
+  stale.set(`remote:${binding.hostId}|${binding.grant.id}`, { tree: cached });
+  const boot = async (row: RemoteHostBinding, generation?: string) => {
+    const offline = vi.fn(async () => {
+      throw new TypeError("offline");
+    });
+    const store = createHostDirectoryStore(
+      createHostClient({ baseUrl: "https://local.invalid", fetch: offline }),
+      () => offline,
+      { remoteOnly: true, initialHosts: [{ binding: row, enabled: true }], treeGeneration: () => generation },
+    );
+    try {
+      const peek = vi.spyOn(store.cache!, "peekTreeRecord").mockImplementation((key) => stale.get(key) ?? null);
+      vi.spyOn(store.cache!, "getTreeRecord").mockImplementation(async (key) => stale.get(key) ?? null);
+      store.start();
+      await vi.waitFor(() => expect(peek).toHaveBeenCalled());
+      const key = peek.mock.calls[0]![0];
+      expect(key).not.toContain(row.token);
+      return { key, count: store.directory.hostState?.(row.hostId)?.projects.length };
+    } finally {
+      await store.dispose?.();
+    }
+  };
+  const first = await boot(binding, "before");
+  expect(first.count).toBe(0);
+  stale.set(first.key, { tree: cached });
+  expect((await boot({ ...binding, alias: "Renamed" }, "before")).count).toBe(1);
+  const next = { ...binding, grant: { ...binding.grant, workspaceIds: [] } };
+  expect((await boot(next, "after")).count).toBe(0);
+  const legacy = await boot(binding);
+  stale.set(legacy.key, { tree: cached });
+  expect((await boot(next)).count).toBe(0);
+});
+
+it.each(["generation", "legacy policy"])(
+  "isolates the saved conversation before the first snapshot after a same-grant replacement (%s)",
+  async (mode) => {
+    const { binding } = source("offline-conversation");
+    const id = `${encodeURIComponent(JSON.stringify([binding.hostId, binding.dataEpoch, binding.grant.id]))}~agent`;
+    const boot = (row: RemoteHostBinding, generation: string) => {
+      const store = createHostDirectoryStore(createHostClient({ baseUrl: "https://local.invalid" }), () => fetch, {
+        remoteOnly: true,
+        initialHosts: [{ binding: row, enabled: true }],
+        ...(mode === "generation" ? { treeGeneration: () => generation } : {}),
+      });
+      cleanup.push(() => store.dispose?.());
+      return store;
+    };
+    const before = boot(binding, "before").scopeForResource!(id)!;
+    const alias = boot({ ...binding, alias: "Renamed" }, "before").scopeForResource!(id)!;
+    expect(cacheScopeKey(alias)).toBe(cacheScopeKey(before));
+    const narrowed = { ...binding, grant: { ...binding.grant, workspaceIds: ["other"] } };
+    const store = boot(narrowed, "after");
+    const active = store.scopeForResource!(id)!;
+    expect(cacheScopeKey(active)).not.toBe(cacheScopeKey(before));
+    expect(cacheScopeKey(active)).not.toContain(binding.token);
+    if (mode === "generation") {
+      expect(cacheScopeKey(boot(binding, "after").scopeForResource!(id)!)).not.toBe(cacheScopeKey(before));
+    }
+    const cache = store.cache!;
+    const stale = { agentId: "agent", turns: [], items: [], hasMore: false, oldestTurnIndex: null, seq: 9 };
+    await cache.putConversation(before, stale);
+    const client = store.directory.clientForHost!(binding.hostId)!;
+    client.prepareRoute = async () => {};
+    const read = vi.spyOn(client, "conversation").mockRejectedValue(new TypeError("offline"));
+    const open = store.loadConversation(id);
+    expect(store.directory.hostState!(binding.hostId)?.conversations.agent?.status).toBe("loading");
+    await open;
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls[0]?.[1]).not.toHaveProperty("sinceSeq");
+    expect(store.directory.hostState!(binding.hostId)?.conversations.agent?.status).not.toBe("ready");
+    expect(cache.peekConversation(active, "agent")).toBeNull();
+  },
+);
+
+it("rejects offline trees for revoked grants and grants without read access at startup", () => {
+  const revoked = source("host-revoked");
+  revoked.binding.grant.revokedAt = 0;
+  const restricted = source("host-restricted");
+  restricted.binding.grant.capabilities = [];
+  const store = createHostDirectoryStore(createHostClient({ baseUrl: "https://local.invalid" }), () => fetch, {
+    remoteOnly: true,
+    initialHosts: [revoked, restricted],
+  });
+  cleanup.push(() => store.dispose?.());
+  expect(store.directory.hostState?.("host-revoked")?.connection).toBe("unauthorized");
+  expect(store.directory.hostState?.("host-revoked")?.projects).toEqual([]);
+  expect(store.directory.hostState?.("host-restricted")?.projects).toEqual([]);
+});
+
+it.each(["add", "replaceBindings"] as const)("retires only the replaced authority via %s", async (method) => {
+  const a = source("host-a");
+  a.binding.grant.hostMaintenance = true;
+  const b = source("host-b");
+  const network = vi.fn(async () => {
+    throw new Error("Unexpected network request");
+  });
+  const store = createHostDirectoryStore(
+    createHostClient({ baseUrl: "https://local.invalid", fetch: network }),
+    () => network,
+    { remoteOnly: true, initialHosts: [a, b] },
+  );
+  cleanup.push(() => store.dispose?.());
+  const update = (binding: RemoteHostBinding) =>
+    method === "add" ? store.directory.add(binding, false) : store.directory.replaceBindings!([{ ...a, binding }, b]);
+  const key = "remote:host-a|grant";
+  const cache = store.cache!;
+  const scope = { hostId: a.binding.hostId, dataEpoch: a.binding.dataEpoch, grantId: a.binding.grant.id };
+  const resource = "agentSoftware:host-a";
+  const seed = async () => {
+    await cache.putTree(key, a.cached);
+    await cache.putCompanionMessages!(scope, {
+      companionId: "private",
+      messages: [{ ...makeProjectionMessage(1), companionId: "private", hostId: scope.hostId }],
+      hasMore: false,
+      oldestSeq: 1,
+      newestSeq: 1,
+      hostSeq: 9,
+    });
+    store.resources.prime(resource, ["private"]);
+  };
+  const retired = () => {
+    expect(store.directory.hostState?.("host-a")?.projects).toEqual([]);
+    expect(cache.peekTree(key)).toBeNull();
+    expect(cache.peekCompanionMessages!(scope, "private")).toBeNull();
+    expect(store.resources.peek(resource)).toBeNull();
+    expect(store.directory.hostState?.("host-b")?.projects).toHaveLength(1);
+    expect(store.resources.peek("agentSoftware:host-b")?.data).toEqual(["sibling"]);
+  };
+  store.resources.prime("agentSoftware:host-b", ["sibling"]);
+  await seed();
+  const grant = { ...a.binding.grant, expiresAt: a.binding.grant.expiresAt + 60_000 };
+  await update({ ...a.binding, grant });
+  expect(store.directory.hostState?.("host-a")?.projects).toHaveLength(1);
+  expect(cache.peekTree(key)).toBeTruthy();
+  const narrowed = { ...a.binding, grant: { ...grant, workspaceIds: [] } };
+  await update(narrowed);
+  retired();
+  await seed();
+  const reduced = { ...narrowed, grant: { ...narrowed.grant, hostMaintenance: false } };
+  await update(reduced);
+  retired();
+  await seed();
+  await update({ ...reduced, grant: { ...reduced.grant, revokedAt: Date.now() } });
+  retired();
+  expect(store.directory.hostState?.("host-a")?.connection).toBe("unauthorized");
+  await update(a.binding);
+  expect(store.directory.hostState?.("host-a")?.projects).toEqual([]);
+  await seed();
+  await update({ ...a.binding, grant: { ...grant, id: "next-grant" } });
+  retired();
+  expect(network).not.toHaveBeenCalled();
+});
+
 it("causes ZERO slice reference churn during streaming item.delta and propagates all tree slice updates & routed APIs", async () => {
   const turn: Turn = {
     id: "t1",
@@ -885,7 +1043,12 @@ it("causes ZERO slice reference churn during streaming item.delta and propagates
         );
       }
       if (url.pathname === "/api/agents/a1/conversation") {
-        return Response.json({ agentId: "a1", turns: [turn], items: [userItem, streamItem], seq: 1 });
+        return Response.json({
+          agentId: "a1",
+          turns: [turn],
+          items: [userItem, streamItem, { ...streamItem, id: "i2", order: 2 }],
+          seq: 1,
+        });
       }
       if (url.pathname === "/api/library/composio/connect/oauth") {
         postedCommands.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
@@ -990,11 +1153,36 @@ it("causes ZERO slice reference churn during streaming item.delta and propagates
   expect(afterConv.turns).toBe(beforeConv.turns);
   expect(afterConv.items[0]).toBe(beforeConv.items[0]);
 
+  // One SSE chunk, one frame, two different items. Both must reach the scoped projection.
+  const pair = [
+    { ...delta, offset: 3, delta: "A" },
+    { ...delta, itemId: "i2", delta: "B" },
+  ];
+  sseCtrl.enqueue(enc.encode(pair.map((d) => `event: delta\ndata: ${JSON.stringify(d)}\n\n`).join("")));
+  await vi.waitFor(() =>
+    expect(store.getConversation!(scopedAgentId)?.items.slice(1)).toMatchObject([{ text: "Hi!A" }, { text: "HiB" }]),
+  );
+  expect(store.getConversation!(scopedAgentId)?.items[0]).toBe(beforeConv.items[0]);
+  expect(treeHits).toBe(0);
+
   // Previously dropped tree slices (e.g. vault.updated) MUST trigger treeListeners!
   sseCtrl.enqueue(
     enc.encode(`event: host\ndata: ${JSON.stringify({ seq: 2, type: "vault.updated", credentials: [] })}\n\n`),
   );
   await vi.waitFor(() => expect(treeHits).toBe(1));
+
+  const priorItems = store.getConversation!(scopedAgentId)!.items;
+  const added = { ...streamItem, id: "i3", order: 3, text: "new" };
+  sseCtrl.enqueue(
+    enc.encode(`event: host\ndata: ${JSON.stringify({ seq: 3, type: "item.upserted", item: added })}\n\n`),
+  );
+  await vi.waitFor(() => expect(store.getConversation!(scopedAgentId)?.items).toHaveLength(4));
+  const newItems = store.getConversation!(scopedAgentId)!.items;
+  expect(newItems[3]).toMatchObject({ agentId: scopedAgentId, text: "new" });
+  expect(newItems[1]).toBe(priorItems[1]);
+  expect(conversationItemEdits(newItems, priorItems)).toEqual([3]);
+  expect(conversationItemEdits(newItems, beforeConv.items)).toEqual([1, 2, 3]);
+  expect(conversationItemEdits(newItems, beforeConv.items.slice())).toBeUndefined();
 
   // Late-bound subscribeWorkspaceFilesInvalidated emits the properly scoped workspaceId!
   store.invalidateWorkspaceFiles?.(scopedWsId);
@@ -3598,6 +3786,7 @@ it.each(["auto", "relay"] as const)(
     const saved: RemoteHostBinding[] = [];
     const probes: string[] = [];
     const sentCredentials: boolean[] = [];
+    const treeGeneration = (row: RemoteHostBinding) => (row.grant.paths.includes("tailscale") ? "approved" : "prior");
     const store = createHostDirectoryStore(
       createHostClient({ baseUrl: "https://local.invalid" }),
       (route) => async (input, init) => {
@@ -3630,6 +3819,7 @@ it.each(["auto", "relay"] as const)(
       {
         remoteOnly: true,
         initialHosts: [row],
+        treeGeneration,
         async saveBinding(_, update) {
           if (failSave) throw new Error("Storage full");
           if (update) saved.push(update.binding);
@@ -3638,6 +3828,7 @@ it.each(["auto", "relay"] as const)(
     );
     cleanup.push(() => store.dispose?.());
     const live = () => store.getState().hostSources?.[0];
+    const write = vi.spyOn(store.cache!, "putTree");
     store.start();
     await vi.waitFor(() => expect(live()?.connection).toBe("live"));
     if (wrongGrant) {
@@ -3674,7 +3865,25 @@ it.each(["auto", "relay"] as const)(
       ]);
     for (const online of [false, true]) expect(await reconcile(online)).toBe(0);
     expect(live()).toMatchObject({ connection: "live", path: "relay", mode });
-    if (mode === "relay") return;
+    if (mode === "relay") {
+      await vi.waitFor(() => expect(write.mock.calls.at(-1)?.[2]?.generation).toBe("approved"));
+      expect(store.scopeForResource!()?.generation).toBe("approved");
+      const [key, tree] = write.mock.calls.at(-1)!;
+      const offline = async () => {
+        throw new TypeError("offline");
+      };
+      const restart = createHostDirectoryStore(createHostClient({ baseUrl: "https://local.invalid" }), () => offline, {
+        initialHosts: [{ binding: saved[0]!, enabled: true }],
+        remoteOnly: true,
+        treeGeneration,
+      });
+      cleanup.push(() => restart.dispose?.());
+      vi.spyOn(restart.cache!, "peekTreeRecord").mockImplementation((k) => (k === key ? { tree } : null));
+      vi.spyOn(restart.directory.clientForHost!(binding.hostId)!, "snapshot").mockImplementation(offline);
+      restart.start();
+      await vi.waitFor(() => expect(restart.getState().projects).toHaveLength(1));
+      return;
+    }
     wrongHost = true;
     const before = sentCredentials.length;
     await store.directory.recheck(binding.hostId);

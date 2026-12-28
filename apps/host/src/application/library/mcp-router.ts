@@ -2,11 +2,13 @@
 // disabledTools enforcement, bilingual on-demand tool discovery (`find_tools` / `call_tool`),
 // and isolated sandboxed `run_code` Code Mode.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { windowsEnv } from "@ramulus/agents";
+import { normalizeWindowsEnv } from "@ramulus/agents/launch";
 import {
   type LibraryEntry,
   type LibrarySkill,
@@ -29,12 +31,22 @@ import { isElectronAsNode } from "../../util/cli-shim.ts";
 import { newId } from "../../util/ids.ts";
 import type { CommandStore } from "../ports.ts";
 import { resolveEntryResource } from "./catalog.ts";
-import { type McpHealthService, mcpConnectionIdentity, resolveLibraryMcpConfig } from "./mcp-health.ts";
+import {
+  loadLoginShellEnv,
+  type McpHealthService,
+  mcpConnectionIdentity,
+  resolveLibraryMcpConfig,
+} from "./mcp-health.ts";
 import type { McpOAuthService } from "./mcp-oauth.ts";
+import { McpToolCards } from "./mcp-tool-cards.ts";
 import { extractSkillMetadataFromDir, type SkillStoreService } from "./skill-store.ts";
 
 const IDLE_MS = 10 * 60_000;
 const PRUNE_EVERY_MS = 15_000;
+const CARD_BATCH_MS = 10_000;
+const MAX_STARTS = 4;
+const MAX_ROUTES = 4096;
+const AGENT_PREFIX = "mcp__ramulus__";
 const LIST_TIMEOUT_MS = 40_000;
 const CALL_TIMEOUT_MS = 50_000;
 
@@ -120,7 +132,15 @@ interface BackendSlot {
   lastUsedAt: number;
 }
 
+type Scope = { executor?: string | null; workspaceId?: string | null };
+type StartPriority = "call" | "discovery";
+type ServerEntry = LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> };
+
 interface RoutedToolEntry {
+  scope: Scope;
+  generation: number;
+  qualifiedOnly: boolean;
+  acceptsAgentPrefix: boolean;
   identity: string;
   routerName: string;
   serverName: string;
@@ -136,22 +156,6 @@ function poolKey(entryId: string, revision: number): string {
 
 function sanitizeSegment(raw: string): string {
   return raw.replaceAll(/[^A-Za-z0-9_-]/g, "_");
-}
-
-function routerToolName(serverName: string, toolName: string, used: Set<string>): string {
-  const base = `${sanitizeSegment(serverName)}__${sanitizeSegment(toolName)}`.slice(0, 60);
-  if (!used.has(base)) {
-    used.add(base);
-    return base;
-  }
-  for (let n = 2; n < 100; n++) {
-    const candidate = `${base.slice(0, 56)}_${n}`;
-    if (!used.has(candidate)) {
-      used.add(candidate);
-      return candidate;
-    }
-  }
-  return `${base}_${Date.now()}`;
 }
 
 function tokenizeQuery(query: string): { ascii: string[]; cjk: string[] } {
@@ -222,11 +226,14 @@ export interface McpServerEvent {
   eventId?: string;
 }
 
-interface CachedToolCard {
-  serverName: string;
-  description: string;
-  tools: McpToolDefinition[];
-  cachedAt: number;
+interface Catalog {
+  tools: RoutedToolEntry[];
+  servers: Array<{ name: string; description: string; toolNames: string[] }>;
+}
+
+function routeNamespace(entry: ServerEntry) {
+  // Collision suffixes can truncate the base to 56 characters.
+  return `${sanitizeSegment(entry.resource.name)}__`.slice(0, 56);
 }
 
 export class McpRouterService {
@@ -238,11 +245,23 @@ export class McpRouterService {
   readonly #getHostBaseUrl: (() => string | null) | undefined;
   readonly #getEnv: () => NodeJS.ProcessEnv;
   readonly #now: () => number;
-  readonly #cardsPath: string | null;
+  readonly #cards: McpToolCards;
   readonly #skillStore: SkillStoreService | null;
   readonly #onSkillSaved: (() => void) | undefined;
   readonly #getNativeSyncStatus: (() => NativeSyncStatus) | undefined;
-  readonly #cards = new Map<string, CachedToolCard>();
+  readonly #unsubscribe: () => void;
+  readonly #routes = new Map<string, RoutedToolEntry>();
+  // A catalog refresh can come from another client of this same scope.
+  // Keep name ownership separate from the evictable backend definitions.
+  readonly #routeOwners = new Map<string, string>();
+  readonly #failures = new Map<string, { identity: string; count: number; until: number }>();
+  readonly #pendingDeliveries = new Set<{ target: RoutedToolEntry }>();
+  #loginShellEnv: NodeJS.ProcessEnv | undefined;
+  #generation = 0;
+  #pruneCards = true;
+  #starting = 0;
+  readonly #waitingCalls = new Map<BackendSlot, () => void>();
+  readonly #waitingDiscovery = new Map<BackendSlot, () => void>();
   readonly #pool = new Map<string, BackendSlot>();
   readonly #serverEventListeners = new Set<(event: McpServerEvent) => void>();
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
@@ -267,14 +286,49 @@ export class McpRouterService {
     this.#httpFetch = options.httpFetch;
     this.#mcpHealth = options.mcpHealth;
     this.#getHostBaseUrl = options.getHostBaseUrl;
-    this.#cardsPath = options.dataDir ? join(options.dataDir, "library", "mcp-hub-cards.json") : null;
+    this.#cards = new McpToolCards(options.dataDir);
     this.#skillStore = options.skillStore ?? null;
     this.#onSkillSaved = options.onSkillSaved;
     this.#getNativeSyncStatus = options.getNativeSyncStatus;
     const envOpt = options.env;
     this.#getEnv = typeof envOpt === "function" ? envOpt : () => envOpt ?? process.env;
     this.#now = options.now ?? (() => Date.now());
-    this.#loadCardsFromDisk();
+    this.#unsubscribe = this.#repo.subscribe((event) => {
+      if (
+        (event.type === "library.upserted" && event.entry.resource.kind === "mcp") ||
+        event.type === "library.removed" ||
+        event.type === "library.settings.updated" ||
+        event.type === "vault.updated" ||
+        event.type === "mcp.oauth.updated"
+      ) {
+        this.#pruneCards = true;
+        // Invalidate the generation but keep the last advertised owner. A
+        // collision must not silently transfer a name to another server.
+        this.#generation++;
+        const id =
+          event.type === "library.upserted"
+            ? event.entry.id
+            : event.type === "library.removed" || event.type === "mcp.oauth.updated"
+              ? event.entryId
+              : null;
+        if (id) {
+          for (const key of this.#failures.keys()) {
+            if (key.startsWith(`${id}@`)) this.#failures.delete(key);
+          }
+        }
+        // A re-grant can select the very same pinned revision. Once revoked,
+        // an in-flight call must stay revoked even if the grant returns.
+        for (const call of this.#pendingDeliveries) {
+          if (id && call.target.entryId !== id) continue;
+          if (
+            event.type === "library.removed" ||
+            (event.type === "mcp.oauth.updated" && event.status === "disconnected") ||
+            !this.authorizedTarget(call.target)
+          )
+            this.#pendingDeliveries.delete(call);
+        }
+      }
+    });
   }
 
   #startPruning(): void {
@@ -301,62 +355,114 @@ export class McpRouterService {
     await slot.conn?.close().catch(() => undefined);
   }
 
-  #loadCardsFromDisk(): void {
-    if (!this.#cardsPath || !existsSync(this.#cardsPath)) return;
-    try {
-      const parsed = JSON.parse(readFileSync(this.#cardsPath, "utf8")) as Record<string, CachedToolCard>;
-      if (!parsed || typeof parsed !== "object") return;
-      for (const [k, card] of Object.entries(parsed)) {
-        if (card && Array.isArray(card.tools)) this.#cards.set(k, card);
-      }
-    } catch {
-      // ignore corrupted cache
+  private serverForScope(entry: LibraryEntry, scope: Scope): ServerEntry | null {
+    if (entry.disabled || entry.offHere || entry.resource.kind !== "mcp") return null;
+    if (!scope.executor) {
+      if (entry.targets.length && entry.targets.every((t) => t.executor.startsWith("@profile/"))) return null;
+      return entry.resource.server.routerPolicy === "direct" ? null : { ...entry, resource: entry.resource };
     }
+    const res = resolveLibraryTarget(entry, scope.workspaceId ?? null, scope.executor);
+    if (!res.enabled) return null;
+    const { resource, revision } = resolveEntryResource<ServerEntry["resource"]>(this.#repo, entry, res);
+    if (res.pinnedRevision > 0 && revision !== res.pinnedRevision) return null;
+    return resource.server.routerPolicy === "direct" ? null : { ...entry, resource, revision };
   }
 
-  #saveCardsToDisk(): void {
-    if (!this.#cardsPath) return;
-    try {
-      mkdirSync(dirname(this.#cardsPath), { recursive: true });
-      const obj: Record<string, CachedToolCard> = {};
-      for (const [k, v] of this.#cards) obj[k] = v;
-      const tmp = `${this.#cardsPath}.${randomUUID().slice(0, 8)}.tmp`;
-      writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, "utf8");
-      renameSync(tmp, this.#cardsPath);
-    } catch {
-      // non-fatal
-    }
-  }
-
-  private serversForScope(scope: {
-    executor?: string | null;
-    workspaceId?: string | null;
-  }): Array<LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> }> {
-    const entries = this.#repo.library();
-    const out: Array<LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> }> = [];
-    for (const entry of entries) {
-      if (entry.disabled || entry.offHere || entry.resource.kind !== "mcp") continue;
-      if (!scope.executor) {
-        if (entry.targets.length && entry.targets.every((t) => t.executor.startsWith("@profile/"))) continue;
-        if ((entry.resource.server.routerPolicy ?? "shared") === "direct") continue;
-        out.push(entry as LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> });
-      } else {
-        const res = resolveLibraryTarget(entry, scope.workspaceId ?? null, scope.executor);
-        if (!res.enabled) continue;
-        const { resource, revision } = resolveEntryResource<Extract<LibraryEntry["resource"], { kind: "mcp" }>>(
-          this.#repo,
-          entry,
-          res,
-        );
-        if ((resource.server.routerPolicy ?? "shared") === "direct") continue;
-        out.push({ ...entry, resource, revision });
-      }
+  private serversForScope(scope: Scope): ServerEntry[] {
+    const out: ServerEntry[] = [];
+    for (const entry of this.#repo.library()) {
+      const server = this.serverForScope(entry, scope);
+      if (server) out.push(server);
     }
     return out;
   }
 
-  private identity(entry: LibraryEntry) {
-    return mcpConnectionIdentity(this.#repo, this.#oauth, entry);
+  private identity(entry: LibraryEntry, baseEnv = this.#getEnv()) {
+    const identity = mcpConnectionIdentity(this.#repo, this.#oauth, entry);
+    if (entry.resource.kind !== "mcp") return identity;
+    // Neither credentials nor a digest derived from them belong on disk.
+    // Include environment bindings and Vault references inside stdio args,
+    // which can change independently of the Library revision.
+    const server = entry.resource.server;
+    const inputs: (string | undefined)[] = [];
+    const env =
+      server.transport === "stdio" && baseEnv === process.env ? { ...this.#loginShellEnv, ...baseEnv } : baseEnv;
+    const value = (name: string) => (process.platform === "win32" ? windowsEnv(env, name.toUpperCase()) : env[name]);
+    if (server.transport === "stdio") {
+      // Even a server with no bindings can select an account from its inherited
+      // environment. Keep stdio inventories in memory and ignore shadowed keys.
+      // Path expansion reads HOME and USERPROFILE before applying overrides.
+      const windows = process.platform === "win32";
+      const inherited = windows ? normalizeWindowsEnv(env) : env;
+      const shadowed = new Set<string>();
+      inputs.push("stdio", value("HOME"), value("USERPROFILE"));
+      for (const item of server.localOverride?.env ?? server.env) {
+        shadowed.add(windows ? item.name.toUpperCase() : item.name);
+        if (!item.credentialId) inputs.push(item.variable, value(item.variable));
+      }
+      for (const key of Object.keys(inherited).sort()) {
+        if (!shadowed.has(key) && inherited[key] !== undefined) inputs.push(key, inherited[key]);
+      }
+      for (const arg of server.localOverride?.args ?? server.args) {
+        for (const match of arg.matchAll(/vault:([A-Za-z0-9_-]+):[A-Za-z0-9_.-]+/g)) {
+          const id = match[1];
+          if (!id) continue;
+          const row = this.#repo.vaultCredential(id);
+          inputs.push(id, row?.configRevision ?? String(row?.updatedAt ?? "unavailable"));
+        }
+      }
+      if (server.localOverride) inputs.push(JSON.stringify(server.localOverride));
+    } else {
+      const account = server.headerAccounts?.find((a) => a.id === server.activeHeaderAccountId);
+      const bearer = account?.bearerTokenEnv ?? server.bearerTokenEnv;
+      if (bearer) inputs.push(bearer, value(bearer));
+      if (server.activeHeaderAccountId) inputs.push(server.activeHeaderAccountId);
+      for (const header of account?.headers.length ? account.headers : (server.headers ?? [])) {
+        inputs.push(header.name, header.value);
+        for (const match of header.value.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
+          if (match[1]) inputs.push(value(match[1]));
+        }
+      }
+    }
+    return inputs.length
+      ? createHash("sha256")
+          .update(JSON.stringify([identity, inputs]))
+          .digest("hex")
+      : identity;
+  }
+
+  #admitStart() {
+    // Keep one slot free for a specific target even when a whole catalog stalls.
+    const queue = this.#waitingCalls.size ? this.#waitingCalls : this.#waitingDiscovery;
+    if (this.#starting >= (queue === this.#waitingCalls ? MAX_STARTS : MAX_STARTS - 1)) return;
+    const next = queue.entries().next().value;
+    if (!next) return;
+    const [slot, resume] = next;
+    queue.delete(slot);
+    this.#starting++;
+    resume();
+  }
+
+  async #startBackend<T>(slot: BackendSlot, priority: StartPriority, start: () => Promise<T>): Promise<T> {
+    await new Promise<void>((resolve) => {
+      const queue = priority === "call" ? this.#waitingCalls : this.#waitingDiscovery;
+      queue.set(slot, resolve);
+      this.#admitStart();
+    });
+    try {
+      return await start();
+    } finally {
+      this.#starting--;
+      this.#admitStart();
+    }
+  }
+
+  #failed(key: string, identity: string) {
+    const previous = this.#failures.get(key);
+    const count = previous?.identity === identity ? Math.min(previous.count + 1, 6) : 1;
+    const oldest = this.#failures.keys().next().value;
+    if (oldest && this.#failures.size >= 512) this.#failures.delete(oldest);
+    this.#failures.set(key, { identity, count, until: this.#now() + 1000 * 2 ** (count - 1) });
   }
 
   private tokenVersion(entry: LibraryEntry) {
@@ -370,10 +476,15 @@ export class McpRouterService {
   }
 
   private async ensureBackend(
-    entry: LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> },
+    entry: ServerEntry,
+    priority: StartPriority,
+    generation = this.#generation,
   ): Promise<BackendSlot> {
+    if (generation !== this.#generation) throw new Error("MCP selection changed");
     const key = poolKey(entry.id, entry.revision);
     const identity = this.identity(entry);
+    const failure = this.#failures.get(key);
+    if (failure?.identity === identity && failure.until > this.#now()) throw new Error("MCP backend retry deferred");
     const existing = this.#pool.get(key);
     if (existing && this.reusable(existing, entry, identity) && existing.conn) {
       if (existing.connecting) await existing.connecting;
@@ -382,7 +493,7 @@ export class McpRouterService {
     }
     if (existing && !this.reusable(existing, entry, identity)) {
       await this.#removeBackend(key, existing);
-      return this.ensureBackend(entry);
+      return this.ensureBackend(entry, priority, generation);
     }
     const existingSlot = this.#pool.get(key);
     const slot =
@@ -406,15 +517,23 @@ export class McpRouterService {
       })();
     if (!slot.conn) {
       if (!slot.connecting) {
-        slot.connecting = (async () => {
+        slot.connecting = this.#startBackend(slot, priority, async () => {
+          // A queued process must not start after its grant was revoked.
+          if (generation !== this.#generation || this.#pool.get(key) !== slot)
+            throw new Error("MCP connection retired");
           const resolved = await resolveLibraryMcpConfig(entry, entry.resource.server, {
             vault: this.#vault,
             oauth: this.#oauth,
             env: this.#getEnv(),
             httpFetch: this.#httpFetch,
           });
-          if (this.#pool.get(key) !== slot) throw new Error("MCP connection retired");
-          if (slot.identity !== this.identity(entry)) throw new Error("MCP authorization changed. Refresh the tools.");
+          if (generation !== this.#generation || this.#pool.get(key) !== slot)
+            throw new Error("MCP connection retired");
+          if (
+            slot.identity !== this.identity(entry) ||
+            (resolved.config.transport === "stdio" && slot.identity !== this.identity(entry, resolved.baseEnv))
+          )
+            throw new Error("MCP authorization changed. Refresh the tools.");
           slot.tokenVersion = this.tokenVersion(entry);
           const timeoutMs = entry.resource.server.startupTimeoutSec
             ? entry.resource.server.startupTimeoutSec * 1000
@@ -424,7 +543,7 @@ export class McpRouterService {
             httpFetch: resolved.httpFetch,
             timeoutMs,
           });
-          if (this.#pool.get(key) !== slot) {
+          if (generation !== this.#generation || this.#pool.get(key) !== slot) {
             await conn.close().catch(() => undefined);
             throw new Error("MCP server connection retired during startup");
           }
@@ -438,24 +557,25 @@ export class McpRouterService {
           if (this.#pool.get(key) !== slot || !this.reusable(slot, entry, this.identity(entry)))
             throw new Error("MCP server connection retired during discovery");
           slot.lastUsedAt = this.#now();
-          if (!identity) {
-            this.#cards.set(key, {
-              serverName: entry.resource.name,
-              description: slot.description,
-              tools: slot.tools,
-              cachedAt: slot.lastUsedAt,
-            });
-            this.#saveCardsToDisk();
-          }
+          this.#failures.delete(key);
           return conn;
-        })()
+        })
           .catch(async (error) => {
+            if (generation === this.#generation && this.#pool.get(key) === slot) this.#failed(key, identity);
             await this.#removeBackend(key, slot);
             throw error;
           })
           .finally(() => {
             slot.connecting = null;
           });
+      } else if (priority === "call") {
+        // Promote the original start so every waiter shares its authorization checks and connection.
+        const resume = this.#waitingDiscovery.get(slot);
+        if (resume) {
+          this.#waitingDiscovery.delete(slot);
+          this.#waitingCalls.set(slot, resume);
+          this.#admitStart();
+        }
       }
       await slot.connecting;
     }
@@ -463,66 +583,180 @@ export class McpRouterService {
     return slot;
   }
 
-  private async collectTools(scope: { executor?: string | null; workspaceId?: string | null }): Promise<{
-    tools: RoutedToolEntry[];
-    servers: Array<{ name: string; description: string; toolNames: string[] }>;
-  }> {
-    const entries = this.serversForScope(scope);
-    const used = new Set<string>();
-    const tools: RoutedToolEntry[] = [];
-    const servers: Array<{ name: string; description: string; toolNames: string[] }> = [];
+  private async inventory(entry: ServerEntry, priority: StartPriority) {
+    const started = hostPerfStart();
+    const generation = this.#generation;
+    const env = this.#getEnv();
+    // Match resolveLibraryMcpConfig's login shell fallback for the default environment.
+    if (entry.resource.server.transport === "stdio" && env === process.env)
+      this.#loginShellEnv = await loadLoginShellEnv(env);
+    const key = poolKey(entry.id, entry.revision);
+    const slot = this.#pool.get(key);
+    const identity = this.identity(entry, env);
+    const cached =
+      slot?.conn && !slot.connecting && this.reusable(slot, entry, identity) ? slot : !identity && this.#cards.get(key);
+    const fresh = cached ? null : await this.ensureBackend(entry, priority, generation);
+    const source = cached || fresh;
+    if (!source) throw new Error("MCP inventory unavailable");
+    hostPerfEnd("host.tool-card", started, { count: source.tools.length, cacheHit: Boolean(cached) });
+    const disabled = new Set(entry.resource.server.disabledTools);
+    return {
+      entry,
+      identity,
+      description: source.description,
+      definitions: source.tools.filter((t) => !disabled.has(t.name)),
+      fresh: !identity ? fresh : null,
+    };
+  }
 
-    await Promise.all(
+  private routeKey(scope: Scope, name: string) {
+    return JSON.stringify([scope.executor ?? null, scope.workspaceId ?? null, name]);
+  }
+
+  private routeName(
+    scope: Scope,
+    entry: ServerEntry,
+    toolName: string,
+    used: Set<string>,
+    missing: readonly ServerEntry[],
+  ): string | null {
+    const base = `${sanitizeSegment(entry.resource.name)}__${sanitizeSegment(toolName)}`.slice(0, 60);
+    const owner = JSON.stringify([entry.id, toolName]);
+    for (let n = 1; ; n++) {
+      const name = n === 1 ? base : `${base.slice(0, 56)}_${n}`;
+      if (used.has(name)) continue;
+      // An incomplete catalog cannot establish ownership in an ambiguous namespace.
+      if (missing.some((other) => name.startsWith(routeNamespace(other)))) return null;
+      const key = this.routeKey(scope, name);
+      const prior = this.#routeOwners.get(key);
+      if (prior !== undefined) {
+        if (prior === owner) return name;
+        continue;
+      }
+      if (this.#routeOwners.size < MAX_ROUTES) {
+        this.#routeOwners.set(key, owner);
+        return name;
+      }
+      // Never evict a reservation and silently transfer its name. Once full,
+      // qualify new names deterministically without retaining more owners.
+      const tag = createHash("sha256").update(owner).digest("hex").slice(0, 20);
+      const qualified = `${base.slice(0, 40)}__${tag}`;
+      if (used.has(qualified) || this.#routeOwners.has(this.routeKey(scope, qualified))) return null;
+      return qualified;
+    }
+  }
+
+  private rememberRoute(scope: Scope, name: string, target: RoutedToolEntry) {
+    const key = this.routeKey(scope, name);
+    if (!this.#routes.has(key) && this.#routes.size >= MAX_ROUTES) {
+      const first = this.#routes.keys().next().value;
+      if (first !== undefined) this.#routes.delete(first);
+    }
+    this.#routes.set(key, target);
+  }
+
+  private async collectTools(scope: Scope, callName?: string, full = false): Promise<Catalog> {
+    let unprefixed: string | undefined;
+    if (callName) {
+      const key = this.routeKey(scope, callName);
+      const cached = this.#routes.get(key);
+      if (cached?.generation === this.#generation) return { tools: [cached], servers: [] };
+      if (callName.startsWith(AGENT_PREFIX) && !this.#routeOwners.has(key)) {
+        unprefixed = callName.slice(AGENT_PREFIX.length);
+        const route = this.#routes.get(this.routeKey(scope, unprefixed));
+        if (route?.generation === this.#generation && route.acceptsAgentPrefix) return { tools: [route], servers: [] };
+      }
+    }
+    const generation = this.#generation;
+    if (this.#pruneCards) this.retainCards();
+    const all = this.serversForScope(scope);
+    // A literal server/tool name can itself start with the Agent prefix. Include
+    // undiscovered servers in this check, even when only one inventory is loaded.
+    const literalNamespaces = all
+      .map(routeNamespace)
+      .filter((ns) => ns.startsWith(AGENT_PREFIX) || AGENT_PREFIX.startsWith(ns));
+    const acceptsPrefix = (name: string) => !literalNamespaces.some((ns) => (AGENT_PREFIX + name).startsWith(ns));
+    const lookup = unprefixed && acceptsPrefix(unprefixed) ? unprefixed : callName;
+    const candidates = lookup && !full ? all.filter((entry) => lookup.startsWith(routeNamespace(entry))) : [];
+    const priority = candidates.length === 1 ? "call" : "discovery";
+    const entries = priority === "call" ? candidates : all;
+    // Keep unfinished batches private. A stalled peer must not keep the
+    // completed inventories off disk indefinitely. Later arrivals form a new batch.
+    const pending = new Map<ServerEntry, BackendSlot>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const publish = async () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (this.#generation !== generation) return;
+      for (const [entry, fresh] of pending) {
+        const key = poolKey(entry.id, entry.revision);
+        if (this.#pool.get(key) === fresh && !this.identity(entry)) this.cacheInventory(key, fresh);
+      }
+      pending.clear();
+      await this.#cards.flush();
+    };
+    const inventories = await Promise.all(
       entries.map(async (entry) => {
-        try {
-          const cardStartedAt = hostPerfStart();
-          const key = poolKey(entry.id, entry.revision);
-          const liveSlot = this.#pool.get(key);
-          const identity = this.identity(entry);
-          let cacheHit = false;
-          let desc = "";
-          let toolDefs: McpToolDefinition[];
-          if (liveSlot?.conn && !liveSlot.connecting && this.reusable(liveSlot, entry, identity)) {
-            desc = liveSlot.description;
-            toolDefs = liveSlot.tools;
-            cacheHit = true;
-          } else {
-            const diskCard = !identity && this.#cards.get(key);
-            if (diskCard) {
-              desc = diskCard.description;
-              toolDefs = diskCard.tools;
-              cacheHit = true;
-            } else {
-              const slot = await this.ensureBackend(entry);
-              desc = slot.description;
-              toolDefs = slot.tools;
-            }
-          }
-          hostPerfEnd("host.tool-card", cardStartedAt, { count: toolDefs.length, cacheHit });
-          const disabled = new Set(entry.resource.server.disabledTools ?? []);
-          const visibleNames: string[] = [];
-          for (const def of toolDefs) {
-            if (disabled.has(def.name)) continue;
-            const routerName = routerToolName(entry.resource.name, def.name, used);
-            visibleNames.push(def.name);
-            tools.push({
-              routerName,
-              identity,
-              serverName: entry.resource.name,
-              entryId: entry.id,
-              revision: entry.revision,
-              toolName: def.name,
-              definition: def,
-            });
-          }
-          servers.push({ name: entry.resource.name, description: desc, toolNames: visibleNames });
-        } catch {
-          // Leave unreachable server out of aggregated list rather than breaking the whole router
+        const inventory = await this.inventory(entry, priority).catch(() => null);
+        if (inventory?.fresh && this.#generation === generation) {
+          pending.set(entry, inventory.fresh);
+          timer ??= setTimeout(() => void publish().catch(() => {}), CARD_BATCH_MS).unref();
         }
+        return inventory;
       }),
     );
+    await publish();
+    if (this.#generation !== generation || !this.#repo.librarySettings().mcpRouter.enabled)
+      return { tools: [], servers: [] };
 
+    // Assign unclaimed suffixes in Library order. Never renumber a surviving
+    // tool when its former neighbour disappears or the catalog is reordered.
+    const used = new Set<string>();
+    const tools: RoutedToolEntry[] = [];
+    const servers: Catalog["servers"] = [];
+    const available = new Set(inventories.map((inventory) => inventory?.entry));
+    const missing = all.filter((entry) => !available.has(entry));
+    for (const inventory of inventories) {
+      if (!inventory) continue;
+      const { entry, identity, description, definitions } = inventory;
+      if (identity !== this.identity(entry)) return { tools: [], servers: [] };
+      const visibleNames: string[] = [];
+      for (const definition of definitions) {
+        const routerName = this.routeName(scope, entry, definition.name, used, missing);
+        if (!routerName) continue;
+        used.add(routerName);
+        visibleNames.push(definition.name);
+        const route = {
+          scope,
+          generation,
+          qualifiedOnly: missing.length > 0,
+          acceptsAgentPrefix: acceptsPrefix(routerName),
+          routerName,
+          identity,
+          serverName: entry.resource.name,
+          entryId: entry.id,
+          revision: entry.revision,
+          toolName: definition.name,
+          definition,
+        };
+        tools.push(route);
+        this.rememberRoute(scope, routerName, route);
+      }
+      servers.push({ name: entry.resource.name, description, toolNames: visibleNames });
+    }
+    if (callName && entries !== all && !tools.some((t) => t.routerName === lookup)) {
+      return this.collectTools(scope, callName, true);
+    }
     return { tools, servers };
+  }
+
+  private cacheInventory(key: string, slot: BackendSlot) {
+    this.#cards.set(key, {
+      serverName: slot.name,
+      description: slot.description,
+      tools: slot.tools,
+      cachedAt: slot.lastUsedAt,
+    });
   }
 
   #collectSkillCodes(scope: { executor?: string | null; workspaceId?: string | null }): Record<string, string> {
@@ -611,15 +845,43 @@ export class McpRouterService {
   private resolveToolCallName(tools: readonly RoutedToolEntry[], rawName: string): RoutedToolEntry | null {
     const exact = tools.find((t) => t.routerName === rawName);
     if (exact) return exact;
+    // A retired exact name must not fall through to a different backend's
+    // normalized alias, bare tool or shorter suffix.
+    const scope = tools[0]?.scope;
+    if (!scope || this.#routeOwners.has(this.routeKey(scope, rawName))) return null;
+    const qualifiedOnly = tools.some((t) => t.qualifiedOnly);
+    const overflowName = (name: string) => this.#routeOwners.size === MAX_ROUTES && /__[a-f0-9]{20}$/.test(name);
+    if (rawName.startsWith(AGENT_PREFIX)) {
+      const name = rawName.slice(AGENT_PREFIX.length);
+      if (this.#routeOwners.has(this.routeKey(scope, name)) || overflowName(name))
+        return tools.find((t) => t.routerName === name && (!qualifiedOnly || t.acceptsAgentPrefix)) ?? null;
+    }
+    if (qualifiedOnly || overflowName(rawName)) return null;
     const normalized = rawName.replaceAll("-", "_");
-    const byNorm = tools.find((t) => t.routerName.replaceAll("-", "_") === normalized);
-    if (byNorm) return byNorm;
+    const byNorm = tools.filter((t) => t.routerName.replaceAll("-", "_") === normalized);
+    if (byNorm.length > 1) return null;
+    if (byNorm.length === 1 && byNorm[0]) return byNorm[0];
     const byBare = tools.filter((t) => t.toolName.toLowerCase() === rawName.toLowerCase());
     if (byBare.length === 1 && byBare[0]) return byBare[0];
     // Handle agent-prefixed names like mcp__ramulus__server__tool
     const suffix = tools.filter((t) => rawName.endsWith(t.routerName));
     if (suffix.length === 1 && suffix[0]) return suffix[0];
     return null;
+  }
+
+  private authorizedTarget(target: RoutedToolEntry): ServerEntry | null {
+    if (!this.#repo.librarySettings().mcpRouter.enabled) return null;
+    const raw = this.#repo.libraryEntry(target.entryId);
+    const entry = raw && this.serverForScope(raw, target.scope);
+    if (
+      !entry ||
+      entry.revision !== target.revision ||
+      entry.resource.name !== target.serverName ||
+      entry.resource.server.disabledTools?.includes(target.toolName) ||
+      this.identity(entry) !== target.identity
+    )
+      return null;
+    return entry;
   }
 
   private async invokeRoutedTool(
@@ -640,43 +902,54 @@ export class McpRouterService {
         text: `Unknown routed MCP tool "${rawName}".${hint}`,
       };
     }
-    const rawEntry = this.#repo.libraryEntry(target.entryId);
-    if (!rawEntry || rawEntry.disabled || rawEntry.offHere || rawEntry.resource.kind !== "mcp") {
-      return {
-        content: [{ type: "text", text: `MCP server "${target.serverName}" is no longer enabled.` }],
-        isError: true,
-        text: `MCP server "${target.serverName}" is no longer enabled.`,
-      };
+    const currentRoute = () => (target.generation === this.#generation ? this.authorizedTarget(target) : null);
+    let entry = currentRoute();
+    if (entry?.resource.server.transport === "stdio" && this.#getEnv() === process.env) {
+      this.#loginShellEnv = await loadLoginShellEnv();
+      entry = currentRoute();
     }
-    const { resource, revision } = resolveEntryResource<Extract<LibraryEntry["resource"], { kind: "mcp" }>>(
-      this.#repo,
-      rawEntry,
-      { pinnedRevision: target.revision === rawEntry.revision ? 0 : target.revision },
-    );
-    const entry: LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> } = {
-      ...rawEntry,
-      resource,
-      revision,
-    };
-    const disabled = new Set(entry.resource.server.disabledTools ?? []);
-    if (disabled.has(target.toolName)) {
-      return {
-        content: [
-          { type: "text", text: `Tool "${target.toolName}" on "${target.serverName}" is disabled in Library.` },
-        ],
-        isError: true,
-        text: `Tool "${target.toolName}" on "${target.serverName}" is disabled in Library.`,
-      };
+    if (!entry) {
+      target.generation = -1;
+      const text = `MCP server "${target.serverName}" changed. Refresh the tools.`;
+      return { content: [{ type: "text", text }], isError: true, text };
     }
     let slot: BackendSlot | undefined;
+    const key = poolKey(entry.id, entry.revision);
+    const reconnect = !target.identity && !this.#pool.has(key) && this.#cards.get(key);
+    const connected = (backend: BackendSlot, current: ServerEntry) =>
+      this.#pool.get(key) === backend && this.reusable(backend, current, target.identity);
+    let dispatched: { target: RoutedToolEntry } | undefined;
+    const deliveryTarget = () => {
+      if (!dispatched) return currentRoute();
+      return this.#pendingDeliveries.has(dispatched) ? this.authorizedTarget(target) : null;
+    };
+    const changed = (): McpToolCallResult => {
+      target.generation = -1;
+      const text = dispatched
+        ? "MCP selection changed during the call. Result withheld. Check the operation before retrying."
+        : "MCP selection changed. Refresh the tools.";
+      return { content: [{ type: "text", text }], isError: true, text };
+    };
     try {
-      if (this.identity(entry) !== target.identity) throw new Error("MCP account changed. Refresh the tools.");
-      slot = await this.ensureBackend(entry);
-      if (slot.identity !== target.identity || !this.reusable(slot, entry, this.identity(entry)))
-        throw new Error("MCP account changed. Refresh the tools.");
+      slot = await this.ensureBackend(entry, "call");
+      const current = currentRoute();
+      if (!current || !connected(slot, current)) return changed();
+      if (reconnect) this.cacheInventory(key, slot);
       const conn = slot.conn;
       if (!conn) throw new Error(`MCP server "${target.serverName}" connection unavailable`);
-      const res = await conn.callTool(target.toolName, args, AbortSignal.timeout(CALL_TIMEOUT_MS));
+      let res: McpToolCallResult;
+      try {
+        if (!slot.tools.some((tool) => tool.name === target.toolName)) return changed();
+        dispatched = { target };
+        this.#pendingDeliveries.add(dispatched);
+        res = await conn.callTool(target.toolName, args, AbortSignal.timeout(CALL_TIMEOUT_MS));
+      } finally {
+        if (reconnect) await this.#cards.flush();
+      }
+      // A same-account HTTP renewal can retire the connection during the call.
+      // After the last await, check the original grant independently of pool
+      // reuse and catalog invalidation. Never dispatch the operation again.
+      if (!deliveryTarget()) return changed();
       this.emitServerEvent({
         entryId: entry.id,
         serverName: target.serverName,
@@ -690,8 +963,15 @@ export class McpRouterService {
       });
       return res;
     } catch (err) {
-      // Drop broken backend so the next call restarts cleanly
-      if (slot) await this.#removeBackend(poolKey(entry.id, entry.revision), slot);
+      if (slot) {
+        const beforeClose = deliveryTarget();
+        if (beforeClose && connected(slot, beforeClose)) this.#failed(key, slot.identity);
+        await this.#removeBackend(key, slot);
+        if (!beforeClose) return changed();
+      }
+      // Backend exceptions can carry the same private data as successful calls.
+      const current = deliveryTarget();
+      if (!current || (!dispatched && slot && !this.reusable(slot, current, target.identity))) return changed();
       const msg = `The MCP server "${target.serverName}" couldn't run "${target.toolName}": ${err instanceof Error ? err.message : String(err)}`;
       this.emitServerEvent({
         entryId: entry.id,
@@ -700,6 +980,8 @@ export class McpRouterService {
         payload: { serverName: target.serverName, toolName: target.toolName, error: msg },
       });
       return { content: [{ type: "text", text: msg }], isError: true, text: msg };
+    } finally {
+      if (dispatched) this.#pendingDeliveries.delete(dispatched);
     }
   }
 
@@ -1010,7 +1292,11 @@ export class McpRouterService {
         callArgs = params.arguments as Record<string, unknown>;
       }
 
-      const { tools, servers } = await this.collectTools(scope);
+      const requested = toolName === "call_tool" ? (typeof callArgs.name === "string" ? callArgs.name : "") : toolName;
+      const { tools, servers } = await this.collectTools(
+        scope,
+        toolName === "find_tools" || toolName === "run_code" ? undefined : requested,
+      );
 
       if (toolName === "find_tools") {
         const query = typeof callArgs.query === "string" ? callArgs.query.trim() : "";
@@ -1052,12 +1338,11 @@ export class McpRouterService {
       }
 
       if (toolName === "call_tool") {
-        const targetName = typeof callArgs.name === "string" ? callArgs.name : "";
         const innerArgs =
           callArgs.arguments && typeof callArgs.arguments === "object" && !Array.isArray(callArgs.arguments)
             ? (callArgs.arguments as Record<string, unknown>)
             : {};
-        const result = await this.invokeRoutedTool(tools, targetName, innerArgs);
+        const result = await this.invokeRoutedTool(tools, requested, innerArgs);
         return ok({ content: result.content, isError: result.isError });
       }
 
@@ -1222,7 +1507,26 @@ export class McpRouterService {
     };
   }
 
+  private retainCards() {
+    this.#cards.retain((id, revision) => {
+      const entry = this.#repo.libraryEntry(id);
+      if (!entry || entry.resource.kind !== "mcp") return false;
+      if (entry.revision === revision) return !this.identity(entry) && entry.resource.server.routerPolicy !== "direct";
+      if (!entry.targets.some((target) => target.mode !== "disable" && target.pinnedRevision === revision))
+        return false;
+      const pinned = this.#repo.libraryEntryRevision(id, revision);
+      return (
+        pinned?.kind === "mcp" &&
+        pinned.server.routerPolicy !== "direct" &&
+        !this.identity({ ...entry, resource: pinned, revision })
+      );
+    });
+    this.#pruneCards = false;
+  }
+
   async prune(): Promise<void> {
+    if (this.#pruneCards) this.retainCards();
+    await this.#cards.flush();
     if (!this.#pool.size) return;
     const cfg = this.#repo.librarySettings().mcpRouter;
     const now = this.#now();
@@ -1265,10 +1569,18 @@ export class McpRouterService {
   }
 
   async closeAll(): Promise<void> {
+    this.#unsubscribe();
+    this.#generation++;
+    this.#loginShellEnv = undefined;
+    this.#pendingDeliveries.clear();
+    this.#routes.clear();
+    this.#routeOwners.clear();
+    this.#failures.clear();
     this.#stopPruning();
     this.#serverEventListeners.clear();
     const slots = [...this.#pool.values()];
     this.#pool.clear();
     await Promise.all(slots.map((s) => s.conn?.close().catch(() => undefined)));
+    await this.#cards.flush();
   }
 }

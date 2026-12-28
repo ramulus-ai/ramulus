@@ -4,12 +4,18 @@
 // SHA-256, and 32 KiB instruction byte budget guardrails.
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type BigIntStats,
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -22,8 +28,11 @@ import { getNativeSyncSpec } from "@ramulus/agents";
 import {
   CODEX_INSTRUCTION_LIMIT_BYTES,
   COMPANION_HOT_MEMORY_MAX_BYTES,
+  COMPANION_WARM_MEMORY_WARN_BYTES,
   COMPANION_WORKSPACE_SUBDIRS,
   computeInstructionBudget,
+  isMemoryFileExpired,
+  parseMemoryFrontmatter,
   renderDefaultMemoryMd,
   renderManagedAgentsSection,
   renderSoulMd,
@@ -257,11 +266,88 @@ export function companionFileVersion(bytes: Uint8Array): string {
   return `sha256:${createHash("sha256").update(bytes).digest("hex").slice(0, 24)}`;
 }
 
+// Keep derived metadata for warm topics, never a second copy of their bodies.
+// Only the constrained hot index is needed verbatim at injection time.
+interface MemorySummary {
+  version: string | null;
+  hash: string;
+  warning: string | null;
+  bytes: number;
+  pinned: boolean;
+  expires: string | undefined;
+  hotText: string | null;
+}
+
+// Oversized external edits must invalidate queued reviews, but a file version
+// alone cannot authorize injection, indexing, expiry or a capacity review.
+type MemoryInspection = MemorySummary | { oversized: true; hash: string };
+
+const MAX_MEMORY_SUMMARIES = 4096;
+
+function memorySignature(st: BigIntStats) {
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
+function memoryVersion(st: BigIntStats) {
+  // A coarse timestamp pair cannot distinguish rapid same-size edits.
+  const reliable =
+    st.ino > 0n &&
+    st.ctimeNs > 0n &&
+    st.mtimeNs > 0n &&
+    (st.ctimeNs % 1_000_000_000n !== 0n || st.mtimeNs % 1_000_000_000n !== 0n);
+  return reliable ? memorySignature(st) : null;
+}
+
+function readMemoryText(path: string, expected: BigIntStats): string {
+  // A writer can replace the checked file with a pipe or grow it after stat.
+  // Read only the admitted bytes and never scan or cache a partial version.
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    const signature = memorySignature(expected);
+    if (!opened.isFile() || memorySignature(opened) !== signature) {
+      throw new CommandError("invalid_state", "Memory changed before reading");
+    }
+    const buffer = Buffer.allocUnsafe(Number(opened.size));
+    let offset = 0;
+    while (offset < buffer.length) {
+      const bytes = readSync(fd, buffer, offset, Math.min(buffer.length - offset, 64 * 1024), offset);
+      if (!bytes) break;
+      offset += bytes;
+    }
+    if (offset !== buffer.length || memorySignature(fstatSync(fd, { bigint: true })) !== signature) {
+      throw new CommandError("invalid_state", "Memory changed while reading");
+    }
+    return buffer.toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function hotMemoryGuidance(raw: string, bytes: number): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === renderDefaultMemoryMd().trim()) return null;
+  if (bytes <= COMPANION_HOT_MEMORY_MAX_BYTES) return trimmed;
+  // Keep only complete lines for externally edited indexes above 4 KiB.
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of trimmed.slice(0, COMPANION_HOT_MEMORY_MAX_BYTES).split("\n")) {
+    const lineBytes = Buffer.byteLength(line) + 1;
+    if (used + lineBytes > COMPANION_HOT_MEMORY_MAX_BYTES - 96) break;
+    kept.push(line);
+    used += lineBytes;
+  }
+  kept.push("<!-- truncated at 4 KiB hot memory limit; read MEMORY.md directly for full text -->");
+  return kept.join("\n");
+}
+
 export class CompanionWorkspaceSyncService {
   private readonly repo: Pick<CommandStore, "library" | "libraryEntryRevision" | "librarySettings">;
   private readonly dataDir: string;
   private readonly profileCatalog: ProfileCatalog;
   private readonly executors: Pick<Executors, "list" | "info">;
+  private readonly memorySummaries = new Map<string, MemorySummary>();
+  private cachedHotBytes = 0;
   private readonly statCache = new Map<string, StatCachedText>();
   /** Live discovered skills reported by adapters, keyed by `${companionId}:${executor}`. */
   private readonly liveDiscoveredSkills = new Map<string, SkillDiscoveryEntry[]>();
@@ -300,6 +386,9 @@ export class CompanionWorkspaceSyncService {
       if (key.startsWith(`${companionId}:`)) this.liveDiscoveredSkills.delete(key);
     }
     this.recentlyUsedSkills.delete(companionId);
+    // External directories may have been unbound or reassigned.
+    this.memorySummaries.clear();
+    this.cachedHotBytes = 0;
     this.skillConflictsByCompanion.delete(companionId);
     const prefix = `${companionStateDir(this.dataDir, companionId)}${sep}`;
     for (const key of this.statCache.keys()) {
@@ -316,7 +405,7 @@ export class CompanionWorkspaceSyncService {
       return null;
     }
     if (!st.isFile()) return null;
-    const sig = `${st.ino}:${st.size}:${st.mtimeNs}`;
+    const sig = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
     const hit = this.statCache.get(absPath);
     if (hit && hit.sig === sig) {
       this.statCache.delete(absPath);
@@ -375,13 +464,15 @@ export class CompanionWorkspaceSyncService {
     );
   }
 
-  private readSkillLedger(companionId: string): SkillLedgerEntry[] {
+  private readSkillLedger(companionId: string): { entries: SkillLedgerEntry[]; raw?: string } {
     const file = join(companionStateDir(this.dataDir, companionId), "skill-ledger.json");
-    if (!existsSync(file)) return [];
     try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(
+      const info = lstatSync(file, { throwIfNoEntry: false });
+      if (!info?.isFile()) return { entries: [] };
+      const raw = readFileSync(file, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return { entries: [] };
+      const entries = parsed.filter(
         (e): e is SkillLedgerEntry =>
           Boolean(e) &&
           typeof e === "object" &&
@@ -389,14 +480,12 @@ export class CompanionWorkspaceSyncService {
           typeof (e as SkillLedgerEntry).rootRelPath === "string" &&
           typeof (e as SkillLedgerEntry).sha256 === "string",
       );
+      // Only reuse the exact canonical bytes of a private, unshared file.
+      const reusable = info.nlink === 1 && (process.platform === "win32" || (info.mode & 0o777) === 0o600);
+      return reusable ? { entries, raw } : { entries };
     } catch {
-      return [];
+      return { entries: [] };
     }
-  }
-
-  private writeSkillLedger(companionId: string, entries: readonly SkillLedgerEntry[]): void {
-    const stateRoot = this.ensureStateDirectories(companionId);
-    atomicWriteText(join(stateRoot, "skill-ledger.json"), `${JSON.stringify(entries, null, 2)}\n`, 0o600);
   }
 
   private resolveTargetSkills(
@@ -439,9 +528,8 @@ export class CompanionWorkspaceSyncService {
     const soulCached = this.readCachedText(soulRes.absPath);
     parts.push({ label: "SOUL.md", textOrBytes: soulCached?.bytes ?? 0 });
 
-    const memRes = assertCompanionPathContained(companion.workspacePath, "MEMORY.md", { allowMissing: true });
-    const memCached = this.readCachedText(memRes.absPath);
-    parts.push({ label: "MEMORY.md", textOrBytes: memCached?.bytes ?? 0 });
+    const memCached = this.memorySummary(companion.workspacePath, "MEMORY.md");
+    parts.push({ label: "MEMORY.md", textOrBytes: memCached && "bytes" in memCached ? memCached.bytes : 0 });
 
     // All active Library instructions are mounted continuously. Explicit disable
     // bindings remain available as a compatibility escape hatch.
@@ -476,8 +564,8 @@ export class CompanionWorkspaceSyncService {
     }).executor;
     const neededRoots = [...new Set([mainExec, workerExec].map(nativeSkillRootRelForExecutor))].sort();
     const targetSkills = this.resolveTargetSkills(companion, defaults);
-    const prevLedger = this.readSkillLedger(companion.companionId);
-    const prevKeySet = new Set(prevLedger.map((e) => `${e.rootRelPath}\0${e.skillName}`));
+    const { entries: prevLedger, raw } = this.readSkillLedger(companion.companionId);
+    const byKey = new Map(prevLedger.map((e) => [`${e.rootRelPath}\0${e.skillName}`, e]));
     const desiredKeys = new Set<string>();
     const nextLedger: SkillLedgerEntry[] = [];
     const conflicts: SkillConflictEntry[] = [];
@@ -489,8 +577,6 @@ export class CompanionWorkspaceSyncService {
         const key = `${rootRelPath}\0${pkg.name}`;
         desiredKeys.add(key);
         const skillRel = `${rootRelPath}/${pkg.name}`;
-        const skillCheck = assertCompanionPathContained(companion.workspacePath, skillRel, { allowMissing: true });
-
         const header = `---\nname: ${pkg.name}\ndescription: ${JSON.stringify(pkg.description)}\n---\n\n`;
         const skillMdBody = `${header}${pkg.entryMarkdown.trim()}\n`;
         const hash = createHash("sha256");
@@ -501,8 +587,21 @@ export class CompanionWorkspaceSyncService {
         }
         const sha256 = hash.digest("hex");
 
-        const ownedByLedger = prevKeySet.has(key);
-        if (existsSync(skillCheck.absPath) && !ownedByLedger) {
+        const prevEntry = byKey.get(key);
+        // For an unchanged, direct child of the checked root two lstat calls
+        // suffice. Never follow a symlink or use this shortcut for writes.
+        const child = join(rootCheck.absPath, pkg.name);
+        if (
+          prevEntry?.sha256 === sha256 &&
+          /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(pkg.name) &&
+          lstatSync(child, { throwIfNoEntry: false })?.isDirectory() &&
+          lstatSync(join(child, "SKILL.md"), { throwIfNoEntry: false })?.isFile()
+        ) {
+          nextLedger.push({ skillName: pkg.name, rootRelPath, sha256, source });
+          continue;
+        }
+        const skillCheck = assertCompanionPathContained(companion.workspacePath, skillRel, { allowMissing: true });
+        if (!prevEntry && existsSync(skillCheck.absPath)) {
           // User-skill collision protection: NEVER overwrite a pre-existing directory not in the ledger.
           conflicts.push({
             name: pkg.name,
@@ -513,12 +612,11 @@ export class CompanionWorkspaceSyncService {
           continue;
         }
 
-        const prevEntry = prevLedger.find((e) => e.rootRelPath === rootRelPath && e.skillName === pkg.name);
-        if (!prevEntry || prevEntry.sha256 !== sha256 || !existsSync(join(skillCheck.absPath, "SKILL.md"))) {
+        const mdCheck = assertCompanionPathContained(companion.workspacePath, `${skillRel}/SKILL.md`, {
+          allowMissing: true,
+        });
+        if (!prevEntry || prevEntry.sha256 !== sha256 || !existsSync(mdCheck.absPath)) {
           mkdirSync(skillCheck.absPath, { recursive: true });
-          const mdCheck = assertCompanionPathContained(companion.workspacePath, `${skillRel}/SKILL.md`, {
-            allowMissing: true,
-          });
           atomicWriteText(mdCheck.absPath, skillMdBody);
           for (const [refRel, refBody] of refEntries) {
             if (refRel.includes("..") || isAbsolute(refRel)) continue;
@@ -552,7 +650,10 @@ export class CompanionWorkspaceSyncService {
       }
     }
 
-    this.writeSkillLedger(companion.companionId, nextLedger);
+    const next = `${JSON.stringify(nextLedger, null, 2)}\n`;
+    if (next !== raw) {
+      atomicWriteText(join(companionStateDir(this.dataDir, companion.companionId), "skill-ledger.json"), next, 0o600);
+    }
     this.skillConflictsByCompanion.set(companion.companionId, conflicts);
     return { skillRoots: neededRoots, skillConflicts: conflicts, ledgerEntries: nextLedger };
   }
@@ -653,44 +754,127 @@ export class CompanionWorkspaceSyncService {
     };
   }
 
+  private forgetSummary(key: string) {
+    const old = this.memorySummaries.get(key);
+    if (old?.hotText != null) this.cachedHotBytes -= Buffer.byteLength(old.hotText);
+    this.memorySummaries.delete(key);
+  }
+
+  private memorySummary(companionDir: string, rel: string): MemoryInspection | null {
+    const { realRoot, absPath } = assertCompanionPathContained(companionDir, rel, { allowMissing: true });
+    const key = `${realRoot}\0${rel}`;
+    const current = statSync(absPath, { bigint: true, throwIfNoEntry: false });
+    const prior = this.memorySummaries.get(key);
+    this.forgetSummary(key);
+    if (!current?.isFile()) return null;
+    if (current.size > BigInt(MAX_READ_FILE_BYTES)) {
+      const fingerprint = createHash("sha256").update(memorySignature(current)).digest("hex").slice(0, 16);
+      return { oversized: true, hash: `oversized:${fingerprint}` };
+    }
+    const version = memoryVersion(current);
+    let summary: MemorySummary;
+    if (prior && version && version === prior.version) {
+      summary = prior;
+    } else {
+      const text = readMemoryText(absPath, current);
+      const scan = scanMemorySecrets(text);
+      const frontmatter = rel === "MEMORY.md" ? null : parseMemoryFrontmatter(text).frontmatter;
+      const bytes = Buffer.byteLength(text);
+      summary = {
+        version,
+        hash: createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16),
+        warning: scan.ok ? null : scan.reason,
+        bytes,
+        pinned: !!frontmatter?.pinned,
+        expires: frontmatter?.expires,
+        hotText: rel === "MEMORY.md" && scan.ok ? hotMemoryGuidance(text, bytes) : null,
+      };
+      const latest = statSync(join(companionDir, rel), { bigint: true, throwIfNoEntry: false });
+      if (!latest || memorySignature(latest) !== memorySignature(current)) {
+        throw new CommandError("invalid_state", "Memory changed during inspection");
+      }
+      if (!version) return summary;
+    }
+    if (summary.hotText !== null) this.cachedHotBytes += Buffer.byteLength(summary.hotText);
+    this.memorySummaries.set(key, summary);
+    while (this.memorySummaries.size > MAX_MEMORY_SUMMARIES || this.cachedHotBytes > MAX_READ_FILE_BYTES) {
+      const oldest = this.memorySummaries.keys().next().value;
+      if (oldest === undefined) break;
+      this.forgetSummary(oldest);
+    }
+    return summary;
+  }
+
+  private *warmMemory(companionDir: string) {
+    const dir = assertCompanionPathContained(companionDir, "memory", { allowMissing: true });
+    if (!statSync(dir.absPath, { throwIfNoEntry: false })?.isDirectory()) return;
+    const names = readdirSync(dir.absPath)
+      .filter((name) => !name.startsWith(".") && name.endsWith(".md"))
+      .sort();
+    for (const name of names) {
+      const rel = `memory/${name}`;
+      // A direct child of the checked directory needs one lstat on a cache hit.
+      // Recheck full containment for symlinks and before any body read.
+      const key = `${dir.realRoot}\0${rel}`;
+      const cached = this.memorySummaries.get(key);
+      if (cached?.version && !name.includes("\\")) {
+        const st = lstatSync(join(dir.absPath, name), { bigint: true, throwIfNoEntry: false });
+        if (st?.isFile() && memoryVersion(st) === cached.version) {
+          this.memorySummaries.delete(key);
+          this.memorySummaries.set(key, cached);
+          yield { rel, summary: cached };
+          continue;
+        }
+      }
+      const summary = this.memorySummary(companionDir, rel);
+      if (summary) yield { rel, summary };
+    }
+    if (realpathSync(join(companionDir, "memory")) !== dir.absPath) {
+      throw new CommandError("invalid_state", "Memory directory changed during inspection");
+    }
+  }
+
+  inspectWarmMemory(companionDir: string, today: string) {
+    let hasExpired = false;
+    let nearCap = false;
+    let oversized = false;
+    for (const { summary } of this.warmMemory(companionDir)) {
+      if ("oversized" in summary) {
+        oversized = true;
+        continue;
+      }
+      if (summary.pinned || summary.warning !== null) continue;
+      if (summary.expires && isMemoryFileExpired({ expires: summary.expires }, today)) {
+        hasExpired = true;
+      } else if (summary.bytes >= COMPANION_WARM_MEMORY_WARN_BYTES) {
+        nearCap = true;
+      }
+    }
+    // The existing sweep rereads every topic, the index and the monthly archive.
+    // Defer it if any input is too large. Still check all other topics for review.
+    if (hasExpired && !oversized) {
+      for (const rel of ["MEMORY.md", `memory/.archive/${today.slice(0, 7)}.md`]) {
+        const { absPath } = assertCompanionPathContained(companionDir, rel, { allowMissing: true });
+        const st = statSync(absPath, { throwIfNoEntry: false });
+        if (st && (!st.isFile() || st.size > MAX_READ_FILE_BYTES)) oversized = true;
+      }
+    }
+    return { hasExpired: hasExpired && !oversized, nearCap };
+  }
+
   /**
    * Reads `MEMORY.md` safely for L0 Guidance injection on session start/resume.
    * Enforces symlink containment, secret scanning (never injects tainted content), and <= 4 KiB budget.
    */
   readSafeHotMemory(companionDir: string): { content: string | null; bytes: number; secretWarning: string | null } {
-    const checked = assertCompanionPathContained(companionDir, "MEMORY.md", { allowMissing: true });
-    if (!existsSync(checked.absPath) || !statSync(checked.absPath).isFile()) {
-      return { content: null, bytes: 0, secretWarning: null };
-    }
-    const raw = readFileSync(checked.absPath, "utf8");
-    const bytes = utf8ByteLength(raw);
-    const scan = scanMemorySecrets(raw);
-    if (!scan.ok) {
-      return { content: null, bytes, secretWarning: scan.reason };
-    }
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed === renderDefaultMemoryMd().trim()) {
-      return { content: null, bytes, secretWarning: null };
-    }
-    if (bytes <= COMPANION_HOT_MEMORY_MAX_BYTES) {
-      return { content: trimmed, bytes, secretWarning: null };
-    }
-    // Trim cleanly on line boundaries if user manually edited MEMORY.md above 4 KiB
-    const lines = trimmed.split("\n");
-    const kept: string[] = [];
-    let used = 0;
-    for (const line of lines) {
-      const lineBytes = utf8ByteLength(`${line}\n`);
-      if (used + lineBytes > COMPANION_HOT_MEMORY_MAX_BYTES - 96) break;
-      kept.push(line);
-      used += lineBytes;
-    }
-    kept.push("<!-- truncated at 4 KiB hot memory limit; read MEMORY.md directly for full text -->");
-    return { content: kept.join("\n"), bytes, secretWarning: null };
+    const summary = this.memorySummary(companionDir, "MEMORY.md");
+    if (!summary || "oversized" in summary) return { content: null, bytes: 0, secretWarning: null };
+    return { content: summary.hotText, bytes: summary.bytes, secretWarning: summary.warning };
   }
 
   /**
-   * Computes `memoryRevision` and per-file SHA-256 hashes strictly over `MEMORY.md` and `memory/*.md`.
+   * Computes `memoryRevision` and per-file SHA-256 hashes over `MEMORY.md` and `memory/*.md`.
+   * Files beyond the read budget get a distinct metadata fingerprint, never a partial content hash.
    * Also checks symlink containment (throws invalid_path on escaping symlink) and collects secret warnings.
    */
   computeMemorySnapshot(companionDir: string): CompanionMemoryHashSnapshot {
@@ -698,31 +882,14 @@ export class CompanionWorkspaceSyncService {
     const memoryFileHashes: Record<string, string> = {};
     const secretWarnings: Record<string, string> = {};
 
-    const visit = (rel: string) => {
-      const checked = assertCompanionPathContained(companionDir, rel, { allowMissing: true });
-      if (!existsSync(checked.absPath) || !statSync(checked.absPath).isFile()) return;
-      const cached = this.readCachedText(checked.absPath);
-      if (!cached) return;
-      const scan = scanMemorySecrets(cached.text);
-      if (!scan.ok) {
-        secretWarnings[rel] = scan.reason;
-      }
-      const fileHash = createHash("sha256").update(cached.text, "utf8").digest("hex").slice(0, 16);
-      memoryFileHashes[rel] = fileHash;
-      hash.update(`M:${rel}:${fileHash}\n`);
+    const visit = (rel: string, summary: MemoryInspection) => {
+      if ("warning" in summary && summary.warning !== null) secretWarnings[rel] = summary.warning;
+      memoryFileHashes[rel] = summary.hash;
+      hash.update(`M:${rel}:${summary.hash}\n`);
     };
-
-    visit("MEMORY.md");
-
-    const memDirCheck = assertCompanionPathContained(companionDir, "memory", { allowMissing: true });
-    if (existsSync(memDirCheck.absPath) && statSync(memDirCheck.absPath).isDirectory()) {
-      const names = readdirSync(memDirCheck.absPath)
-        .filter((n) => !n.startsWith(".") && n.endsWith(".md"))
-        .sort();
-      for (const name of names) {
-        visit(`memory/${name}`);
-      }
-    }
+    const hot = this.memorySummary(companionDir, "MEMORY.md");
+    if (hot) visit("MEMORY.md", hot);
+    for (const { rel, summary } of this.warmMemory(companionDir)) visit(rel, summary);
 
     return {
       memoryRevision: hash.digest("hex"),
@@ -771,7 +938,7 @@ export class CompanionWorkspaceSyncService {
       // ignore
     }
 
-    const ledger = ledgerEntries ?? this.readSkillLedger(companion.companionId);
+    const ledger = ledgerEntries ?? this.readSkillLedger(companion.companionId).entries;
     for (const item of [...ledger].sort((a, b) =>
       `${a.rootRelPath}/${a.skillName}`.localeCompare(`${b.rootRelPath}/${b.skillName}`),
     )) {
@@ -812,7 +979,7 @@ export class CompanionWorkspaceSyncService {
     const mainExec = resolvedMain.executor;
     const budget = this.getInstructionBudget(companion, defaults);
     const targetSkills = this.resolveTargetSkills(companion, defaults);
-    const ledger = this.readSkillLedger(companion.companionId);
+    const ledger = this.readSkillLedger(companion.companionId).entries;
     const conflicts = this.skillConflictsByCompanion.get(companion.companionId) ?? [];
     const liveEntries = this.liveDiscoveredSkills.get(`${companion.companionId}:${mainExec}`) ?? [];
     const liveByName = new Map(liveEntries.map((e) => [e.name, e]));

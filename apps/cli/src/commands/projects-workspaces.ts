@@ -34,7 +34,12 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
   const projectListHandler: Parameters<CommandRegistry["register"]>[0]["handler"] = async ({ parsed, env }) => {
     const targets = await resolveTargets(parsed, env);
     try {
-      const snaps = await Promise.all(targets.map(async (t) => ({ label: t.label, snap: await t.client.snapshot() })));
+      const snaps = await Promise.all(
+        targets.map(async (t) => ({
+          label: t.label,
+          snap: await t.client.snapshot(undefined, { compact: true, deferHeavy: true, archivedLimit: 0 }),
+        })),
+      );
       const allProjects = snaps.flatMap((s) =>
         s.snap.projects.map((p) => ({ ...p, hostLabel: s.label, hostId: s.snap.host.id })),
       );
@@ -269,7 +274,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         const rows = (
           await Promise.all(
             targets.map(async (t) => {
-              const snap = await t.client.snapshot();
+              const snap = await t.client.snapshot(undefined, { compact: true, deferHeavy: true, archivedLimit: 0 });
               return snap.workspaces
                 .filter((w) => (includeArchived || !w.archived) && (!projectFilter || w.projectId === projectFilter))
                 .map((w) => ({ ...w, hostLabel: t.label }));

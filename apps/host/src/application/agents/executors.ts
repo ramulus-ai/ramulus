@@ -186,6 +186,13 @@ function buildInfo(
   };
 }
 
+interface EffortRead {
+  key: string;
+  controller: AbortController;
+  readers: number;
+  result: Promise<ModelEffortOptions>;
+}
+
 interface PendingRecovery {
   observed: ExecutorInfo;
   scope: string | undefined;
@@ -228,7 +235,7 @@ export class Executors {
   private readonly prewarmQueue: string[] = [];
   private activePrewarms = 0;
   private prewarmPublishTimer: ReturnType<typeof setTimeout> | null = null;
-  private effortReads = 0;
+  private readonly effortReads = new Set<EffortRead>();
   private refreshing: Promise<void> | null = null;
   private lastRemoteRefreshAt = 0;
   private forcePublish = false;
@@ -304,6 +311,9 @@ export class Executors {
 
   private evictEffortOptions(executor: string): void {
     const prefix = `[${JSON.stringify(executor)},`;
+    for (const read of this.effortReads) {
+      if (read.key.startsWith(prefix)) read.controller.abort();
+    }
     for (const key of this.effortOptions.keys()) {
       if (key.startsWith(prefix)) this.effortOptions.delete(key);
     }
@@ -356,13 +366,41 @@ export class Executors {
     return { env, probeOptions, extraArgs, binaryOverride };
   }
 
+  private async readEffort(read: EffortRead, signal?: AbortSignal): Promise<ModelEffortOptions> {
+    read.readers++;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (--read.readers === 0 && signal?.aborted && this.effortReads.has(read)) read.controller.abort();
+    };
+    let onAbort: (() => void) | undefined;
+    try {
+      if (!signal) return await read.result;
+      const stop = new Promise<never>((_, reject) => {
+        onAbort = () => {
+          release();
+          reject(new AgentFailure("internal", "Model effort lookup cancelled", true));
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      });
+      return await Promise.race([read.result, stop]);
+    } finally {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      release();
+    }
+  }
+
   async modelEffortOptions(
     executor: string,
     cwd: string,
     model: string,
     callOptions?: ExecutorProbeOptions,
     refresh = false,
+    signal?: AbortSignal,
   ): Promise<ModelEffortOptions> {
+    if (signal?.aborted) throw new AgentFailure("internal", "Model effort lookup cancelled", true);
     const adapter = this.adapter(executor);
     if (!adapter?.modelEffortOptions)
       throw new AgentFailure("unsupported", "This Agent does not support reading model effort options");
@@ -398,40 +436,54 @@ export class Executors {
     const binding = callOptions && createHash("sha256").update(JSON.stringify(callOptions)).digest("hex");
     const key = JSON.stringify([executor, model, cwd, binding, this.cacheScope(executor)]);
     const now = this.now();
+    const pending = [...this.effortReads].find((read) => read.key === key && !read.controller.signal.aborted);
+    if (pending) return this.readEffort(pending, signal);
     const cached = this.effortOptions.get(key);
-    if (cached && (cached.expires === Infinity || (!refresh && cached.expires > now))) return cached.result;
-    if (this.effortReads >= 4) throw new AgentFailure("internal", "Model effort lookup is busy; retry shortly", true);
-    this.effortReads++;
+    if (!refresh && cached && cached.expires > now) return cached.result;
+    if (this.effortReads.size >= 4) {
+      // A terminating native child still owns its slot. A replacement may
+      // wait for its cleanup, but must not start a fifth process alongside it.
+      const closing = [...this.effortReads].filter((read) => read.controller.signal.aborted);
+      if (!closing.length) throw new AgentFailure("internal", "Model effort lookup is busy; retry shortly", true);
+      await Promise.race(closing.map((read) => read.result.catch(() => undefined)));
+      return this.modelEffortOptions(executor, cwd, model, callOptions, refresh, signal);
+    }
     const snapshotIdentity = executorIdentityKey(info ?? undefined);
-    const result = (
-      effortOptions ? adapter.modelEffortOptions(cwd, model, effortOptions) : adapter.modelEffortOptions(cwd, model)
-    )
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+    timeout.unref();
+    const lookup = adapter.modelEffortOptions.bind(adapter);
+    const options = { ...effortOptions, signal: controller.signal };
+    const result: Promise<ModelEffortOptions> = Promise.resolve()
+      .then(() => {
+        controller.signal.throwIfAborted();
+        // ACP discovery supports cancellation. Older adapters can ignore it.
+        return lookup(cwd, model, options);
+      })
       .then((resolvedEffort) => {
-        const current = this.effortOptions.get(key);
-        if (current?.result !== result) return resolvedEffort;
-        current.expires = this.now() + DAY;
+        controller.signal.throwIfAborted();
         if (!callOptions && !this.closed && executorIdentityKey(this.infos.get(executor)) === snapshotIdentity) {
           this.applyModelEffortUpdates(executor, { [model]: resolvedEffort }, true);
         }
+        this.effortOptions.delete(key);
+        if (this.effortOptions.size >= 512) {
+          const oldest = this.effortOptions.keys().next();
+          if (!oldest.done) this.effortOptions.delete(oldest.value);
+        }
+        this.effortOptions.set(key, { expires: this.now() + DAY, result: Promise.resolve(resolvedEffort) });
         return resolvedEffort;
       })
       .catch((error: unknown) => {
-        if (this.effortOptions.get(key)?.result === result) {
-          if (cached && cached.expires > this.now()) this.effortOptions.set(key, cached);
-          else this.effortOptions.delete(key);
-        }
+        if (controller.signal.aborted) throw new AgentFailure("internal", "Model effort lookup cancelled", true);
         throw error;
       })
       .finally(() => {
-        this.effortReads--;
+        clearTimeout(timeout);
+        this.effortReads.delete(read);
       });
-    this.effortOptions.delete(key);
-    if (this.effortOptions.size >= 512) {
-      const oldest = this.effortOptions.keys().next();
-      if (!oldest.done) this.effortOptions.delete(oldest.value);
-    }
-    this.effortOptions.set(key, { expires: Infinity, result });
-    return result;
+    const read: EffortRead = { key, controller, result, readers: 0 };
+    this.effortReads.add(read);
+    return this.readEffort(read, signal);
   }
 
   /** Probes every adapter (bounded concurrency) and publishes updates incrementally. Concurrent calls share one probe. */
@@ -880,6 +932,7 @@ export class Executors {
       ctrl.abort();
     }
     this.prewarmControllers.clear();
+    for (const read of this.effortReads) read.controller.abort();
     this.effortOptions.clear();
     return this.cache.flush();
   }

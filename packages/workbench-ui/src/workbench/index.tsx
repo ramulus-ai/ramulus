@@ -96,6 +96,7 @@ import {
 } from "./model/runtime-sessions.ts";
 import { displayTerminalTitle, type TerminalRuntime, useTerminalRuntime } from "./model/terminal.ts";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
+import { ConversationTabPending } from "./ThreadLoading.tsx";
 
 function seedFor(host: HostState, ws: string | null): string[] {
   if (!ws) return [];
@@ -618,7 +619,11 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   const activeUiWs = useUi((s) => (type === "context" ? s.ws : null));
   switch (type) {
     case "agent":
-      return <Conversation agentId={arg} paneId={paneId} />;
+      return (
+        <Suspense fallback={<ConversationTabPending agentId={arg} />}>
+          <Conversation agentId={arg} paneId={paneId} />
+        </Suspense>
+      );
     case "new":
       return <NewAgentDraft key={tabKey} tabKey={tabKey} />;
     case "file": {

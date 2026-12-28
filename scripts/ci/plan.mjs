@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { visualSurfaces } from "./pr-visual.mjs";
 
 const clients = ["desktop", "web", "mobile"];
@@ -45,6 +45,35 @@ const docs =
   /^(docs\/|[^/]+\.md$|(?:apps|packages)\/[^/]+\/README(?:\.zh-CN)?\.md$|\.github\/(?:ISSUE_TEMPLATE\/|PULL_REQUEST_TEMPLATE\.md$))/;
 const workspace = /^(apps|packages)\/[^/]+\//;
 const nonTransitiveWorkspaceFile = /(?:^|\/)[^/]+\.test\.[^/]+$|(?:^|\/)README(?:\.zh-CN)?\.md$/;
+
+// These contracts run unconditionally in both integration and development
+// policy jobs. Keep this list exact. A new script, a missing test (including
+// the old side of a rename), or any production edit gets the normal plan.
+const policyContracts = new Set([
+  "scripts/release.test.mjs",
+  "scripts/release-channels.test.mjs",
+  "scripts/release-frontend-patch.test.mjs",
+  "scripts/release-nightly.test.mjs",
+  "scripts/release-policy.test.mjs",
+  "scripts/distribution-notices.test.mjs",
+]);
+
+function policyOnlyInput(file) {
+  try {
+    if (policyContracts.has(file)) return lstatSync(file).isFile();
+    if (!file.endsWith(".md") || !(docs.test(file) || developerDocs.test(file))) return false;
+    if (!workspace.test(file)) return true;
+    const dir = dirname(file);
+    return (
+      lstatSync(dir).isDirectory() &&
+      lstatSync(file).isFile() &&
+      lstatSync(join(dir, "package.json")).isFile() &&
+      JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).name === `@ramulus/${dir.split("/")[1]}`
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Compute affected workspace package names directly from package manifests without `pnpm install`.
@@ -126,11 +155,18 @@ export function plan(event, diff, affected = (_commit, codeFiles) => workspaceAf
   const labels = Array.isArray(options.labels) ? options.labels : [];
   const crossPlatformOptIn = event === "pull_request" && labels.some((label) => crossPlatformLabels.has(label));
   const files = diff?.files ?? [];
-  const unknown = !files.length;
+  const unknown =
+    !files.length ||
+    !/^(?!0{40}$)[a-f0-9]{40}$/.test(diff?.commit) ||
+    files.some((file) => workspace.test(file) && docs.test(file) && !policyOnlyInput(file));
+  const policyOnly = event === "pull_request" && !unknown && files.every(policyOnlyInput);
   const macosRunner = files.some((file) => macosRunnerInputs.has(file));
-  const code = files.filter(
-    (file) => !docs.test(file) && !developerDocs.test(file) && !supporting.test(file) && !macosRunnerInputs.has(file),
-  );
+  const code = policyOnly
+    ? []
+    : files.filter(
+        (file) =>
+          !docs.test(file) && !developerDocs.test(file) && !supporting.test(file) && !macosRunnerInputs.has(file),
+      );
   const rust =
     manual || unknown || macosRunner || files.some((file) => !developerDocs.test(file) && rustInputs.test(file));
   const rustShared =
@@ -169,12 +205,12 @@ export function plan(event, diff, affected = (_commit, codeFiles) => workspaceAf
     platformWorkflow ||
     platformRisk ||
     (event === "pull_request" &&
-      (unknown || files.some((file) => windowsRuntimeInputs.some((pattern) => pattern.test(file)))));
+      (unknown || (!policyOnly && files.some((file) => windowsRuntimeInputs.some((pattern) => pattern.test(file))))));
   const platformMacos = manual || crossPlatformOptIn || platformWorkflow || platformRisk || macosRunner;
   const lockfileAudit = files.some((file) => dependencyLockfiles.test(file));
   const npmAudit = files.includes("pnpm-lock.yaml");
   const cargoAudit = files.includes("native/computer/Cargo.lock");
-  const prodH5 = files.some((file) => prodH5Inputs.test(file));
+  const prodH5 = !policyOnly && files.some((file) => prodH5Inputs.test(file));
   let full =
     manual ||
     event === "main" ||
@@ -231,7 +267,7 @@ export function plan(event, diff, affected = (_commit, codeFiles) => workspaceAf
       full ||
       includes("relay") ||
       includes("relay-transport") ||
-      files.some((file) => multiHostRuntimeInputs.test(file)),
+      (!policyOnly && files.some((file) => multiHostRuntimeInputs.test(file))),
     electronSmoke,
     rust,
     rustMacos,

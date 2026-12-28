@@ -95,11 +95,10 @@ import { observeAcpProcess } from "./internal/acp-process-tasks.ts";
 import { listSqliteSessions } from "./internal/acp-session-db.ts";
 import { listTranscriptSessions } from "./internal/acp-session-files.ts";
 import {
+  AcpToolOutput,
+  acpOutputFrame,
   classifyAcpToolKind,
-  computeAcpOutputDelta,
   extractAcpContentText,
-  extractAcpRawOutput,
-  extractAcpToolContentText,
   parseAcpPlanUpdate,
 } from "./internal/acp-tools.ts";
 import { AgySubagentTracker } from "./internal/agy-subagents.ts";
@@ -1764,7 +1763,9 @@ class AcpSession implements AgentSession {
   readonly #env: NodeJS.ProcessEnv;
   #cancelling = false;
   #startedTools = new Set<string>();
-  #toolOutput = new Map<string, string>();
+  // ACP tool IDs are session-local. Null seals a completed call until the next turn.
+  #toolOutput = new Map<string, AcpToolOutput | null>();
+  readonly #toolOutputBudget = { units: 0 };
   #toolMeta = new Map<
     string,
     {
@@ -1970,7 +1971,10 @@ class AcpSession implements AgentSession {
       Writable.toWeb(this.#proc.child.stdin) as WritableStream<Uint8Array>,
       Readable.toWeb(this.#proc.child.stdout) as ReadableStream<Uint8Array>,
     );
-    const processMessage = (message: unknown, controller: TransformStreamDefaultController<unknown>): void => {
+    const processMessage = (
+      message: unknown,
+      controller: TransformStreamDefaultController<unknown>,
+    ): void | Promise<void> => {
       const msg = obj(message);
       if (msg.method === "session/update" && msg.id === undefined) {
         const params = obj(msg.params);
@@ -1989,7 +1993,11 @@ class AcpSession implements AgentSession {
         // double 19-branch linear `z.union` Zod parse (`SessionUpdateRouter` + `onNotification`) while
         // preserving strict FIFO order ahead of `session/prompt` responses.
         try {
-          this.#onUpdate(params as unknown as acp.SessionNotification);
+          // The transform must wait for a correction write or replay before pulling
+          // the next chunk or forwarding the prompt response.
+          return this.#onUpdate(params as unknown as acp.SessionNotification)?.catch((err) => {
+            console.error("[acp] session/update error:", err);
+          });
         } catch (err) {
           console.error("[acp] session/update error:", err);
         }
@@ -2037,7 +2045,7 @@ class AcpSession implements AgentSession {
         transform: (message, controller) => {
           const drain = this.#core.queue.drain;
           if (drain) return drain.then(() => processMessage(message, controller));
-          processMessage(message, controller);
+          return processMessage(message, controller);
         },
       }),
     );
@@ -2085,7 +2093,7 @@ class AcpSession implements AgentSession {
       this.#core.transportClosed(
         transportLost(config.name, this.#proc.stderrTail(300) || errorMessage(this.#conn.signal.reason)),
       );
-      return this.#proc.terminate();
+      return Promise.all([this.#proc.terminate(), this.#discardToolOutputs()]);
     });
   }
 
@@ -3509,7 +3517,7 @@ class AcpSession implements AgentSession {
     this.#toolMeta.clear();
     this.#pendingSubagentTools.clear();
     this.#toolCallSubagentOwner.clear();
-    this.#toolOutput.clear();
+    if (this.#toolOutput.size) await this.#discardToolOutputs();
     this.#childPromptText.clear();
     const turn = this.#turn;
     const blocks: acp.ContentBlock[] = [];
@@ -3848,7 +3856,8 @@ class AcpSession implements AgentSession {
     // These native tool results are scoped to the prompt. Drop unobservable jobs
     // without inferring success if the prompt closes before their final frame.
     this.#turnTasks.clear();
-    this.#finalizeActiveToolSubagents(fallbackStatus);
+    await this.#finalizeActiveToolSubagents(fallbackStatus);
+    if (turn !== this.#turn || this.#core.closing || !this.#core.turnActive) return;
     const agyFailure = this.#agyTurnFailure;
     const noticeFailure = this.#lastNoticeFailure;
     this.#agyTurnFailure = null;
@@ -4010,7 +4019,8 @@ class AcpSession implements AgentSession {
     }
     this.#closeAllSegments();
     this.#turnTasks.clear();
-    this.#finalizeActiveToolSubagents(isCancelled ? "interrupted" : "failed");
+    await this.#finalizeActiveToolSubagents(isCancelled ? "interrupted" : "failed");
+    if (turn !== this.#turn || this.#core.closing || !this.#core.turnActive) return;
     this.#agyTurnFailure = null;
     this.#lastNoticeFailure = null;
     if (isCancelled || this.#cancelling) {
@@ -4310,6 +4320,7 @@ class AcpSession implements AgentSession {
     try {
       await this.#proc.terminate(graceMs);
     } finally {
+      await this.#discardToolOutputs();
       if (this.#ownedTempDir) {
         await rm(this.#ownedTempDir, { recursive: true, force: true }).catch(() => {});
       }
@@ -4382,7 +4393,7 @@ class AcpSession implements AgentSession {
         });
       });
     }
-    const cached = tool.toolCallId ? this.#toolMeta.get(tool.toolCallId) : undefined;
+    const cached = tool.toolCallId ? this.#toolMeta.get(this.#toolKey(tool.toolCallId, subagentId)) : undefined;
     const raw = tool.rawInput !== undefined && tool.rawInput !== null ? tool.rawInput : cached?.rawInput;
     const title = tool.title || cached?.title || this.#config.name;
     const baseDetail =
@@ -4611,7 +4622,46 @@ class AcpSession implements AgentSession {
     this.#ensureAcpSubagent(callId, { ...pending, parentToolCallId: callId, fromToolCall: true });
   }
 
-  #finalizeActiveToolSubagents(status: "completed" | "failed" | "interrupted") {
+  async #discardToolOutputs() {
+    for (const stream of this.#toolOutput.values()) {
+      if (stream) await stream.dispose().catch(() => {});
+    }
+    this.#toolOutput.clear();
+  }
+
+  async #finalizeActiveToolSubagents(status: "completed" | "failed" | "interrupted") {
+    // Prompt settlement may be the only terminal frame after a correction.
+    for (const [key, stream] of this.#toolOutput) {
+      if (!stream) continue;
+      if (!stream.correcting) {
+        await stream.dispose();
+        continue;
+      }
+      const drain = this.#core.queue.drain;
+      if (drain) await drain;
+      if (this.#core.closing) return;
+      this.#toolOutput.set(key, null);
+      let output: string | null;
+      try {
+        output = await stream.finish();
+      } catch {
+        await this.#discardToolOutputs();
+        this.#core.failTurn(new AgentError("internal", "Could not replay corrected ACP tool output"));
+        return;
+      }
+      if (this.#core.closing) return;
+      const [subagentId, callId] = JSON.parse(key) as [string | null, string];
+      this.#core.emit({
+        type: "tool.done",
+        callId,
+        status: status === "completed" ? "completed" : "failed",
+        output,
+        exitCode: null,
+        diffs: null,
+        ...(subagentId ? { subagentId } : {}),
+      });
+    }
+    this.#toolOutput.clear();
     for (const [callId, pending] of this.#pendingSubagentTools) {
       this.#materializeToolChild(callId);
       if (pending.result) this.#finishAcpSubagent(callId, pending.result.status, pending.result.output);
@@ -5066,12 +5116,12 @@ class AcpSession implements AgentSession {
             for (const filePath of [...locFiles, ...diffFiles]) {
               if (filePath && !entry.files.includes(filePath)) entry.files.push(filePath);
             }
-            const outText = extractAcpToolContentText(u.content) || extractAcpRawOutput(u.rawOutput, 400);
-            if (outText) {
-              const trimmedOut = outText.trim();
-              if (trimmedOut) {
-                entry.outputPreview = trimmedOut.length > 400 ? `${trimmedOut.slice(0, 399)}…` : trimmedOut;
-              }
+            const terminal = rawStatus === "completed" || rawStatus === "failed";
+            const frame = acpOutputFrame(u.content, u.rawOutput, terminal);
+            if (frame) {
+              const preview = frame.mode === "chunk" ? (entry.outputPreview ?? "") + frame.text : frame.text;
+              const trimmedOut = terminal ? preview.trim() : preview.trimStart();
+              entry.outputPreview = trimmedOut.length > 400 ? `${trimmedOut.slice(0, 399)}…` : trimmedOut || null;
             }
           }
         }
@@ -5108,7 +5158,7 @@ class AcpSession implements AgentSession {
         str(notifMeta.subagent_session_id) ||
         str(rawUpdate.subagentId);
       if (explicitSub && explicitSub !== this.#sessionId) {
-        const tool = this.#toolMeta.get(explicitSub);
+        const tool = this.#toolMeta.get(this.#toolKey(explicitSub, null));
         const owner = this.#toolCallSubagentOwner.get(explicitSub);
         if (owner) {
           routeSubagentId = owner;
@@ -5325,7 +5375,8 @@ class AcpSession implements AgentSession {
       case "tool_call": {
         const tc = update as Extract<acp.SessionUpdate, { sessionUpdate: "tool_call" }>;
         this.#closeSegment(routeSubagentId);
-        const prev = this.#toolMeta.get(tc.toolCallId);
+        const key = this.#toolKey(tc.toolCallId, routeSubagentId);
+        const prev = this.#toolMeta.get(key);
         const nextMeta = {
           title: tc.title ?? prev?.title ?? null,
           kind: tc.kind ?? prev?.kind ?? null,
@@ -5338,7 +5389,7 @@ class AcpSession implements AgentSession {
           refined: prev?.refined ?? false,
           locationsRefined: prev?.locationsRefined ?? false,
         };
-        this.#toolMeta.set(tc.toolCallId, nextMeta);
+        this.#toolMeta.set(key, nextMeta);
         const isSubagent = this.#observeSubagentTool(
           tc.toolCallId,
           nextMeta,
@@ -5356,8 +5407,8 @@ class AcpSession implements AgentSession {
           isSubagent,
         });
         const resolvedTitle = this.#toolTitle(nextMeta);
-        if (!this.#startedTools.has(tc.toolCallId)) {
-          this.#startedTools.add(tc.toolCallId);
+        if (!this.#startedTools.has(key)) {
+          this.#startedTools.add(key);
           nextMeta.emittedToolKind = resolvedKind;
           nextMeta.emittedTitle = resolvedTitle;
           nextMeta.emittedInput = tc.rawInput ?? null;
@@ -5371,16 +5422,24 @@ class AcpSession implements AgentSession {
             ...(routeSubagentId ? { subagentId: routeSubagentId } : {}),
           });
         }
-        this.#toolProgress(tc.toolCallId, tc.status ?? null, null, tc.content ?? null, tc.rawOutput, routeSubagentId, {
-          resolvedKind,
-          resolvedTitle,
-        });
-        return;
+        return this.#toolProgress(
+          tc.toolCallId,
+          tc.status ?? null,
+          null,
+          tc.content ?? null,
+          tc.rawOutput,
+          routeSubagentId,
+          {
+            resolvedKind,
+            resolvedTitle,
+          },
+        );
       }
       case "tool_call_update": {
         const tc = update as Extract<acp.SessionUpdate, { sessionUpdate: "tool_call_update" }>;
         this.#closeSegment(routeSubagentId);
-        const prev = this.#toolMeta.get(tc.toolCallId);
+        const key = this.#toolKey(tc.toolCallId, routeSubagentId);
+        const prev = this.#toolMeta.get(key);
         const nextMeta = {
           title: tc.title ?? prev?.title ?? null,
           kind: tc.kind ?? prev?.kind ?? null,
@@ -5393,7 +5452,7 @@ class AcpSession implements AgentSession {
           refined: prev?.refined ?? false,
           locationsRefined: prev?.locationsRefined ?? false,
         };
-        this.#toolMeta.set(tc.toolCallId, nextMeta);
+        this.#toolMeta.set(key, nextMeta);
         const isSubagent = this.#observeSubagentTool(
           tc.toolCallId,
           nextMeta,
@@ -5411,13 +5470,13 @@ class AcpSession implements AgentSession {
           isSubagent,
         });
         const resolvedTitle = this.#toolTitle(nextMeta);
-        const alreadyStarted = this.#startedTools.has(tc.toolCallId);
+        const alreadyStarted = this.#startedTools.has(key);
         let refinedKind: ToolKind | undefined;
         let refinedInput: unknown;
         let hasRefinedInput = false;
         let refinedLocations: { path: string; line: number | null; external?: boolean }[] | undefined;
         if (!alreadyStarted) {
-          this.#startedTools.add(tc.toolCallId);
+          this.#startedTools.add(key);
           nextMeta.emittedToolKind = resolvedKind;
           nextMeta.emittedTitle = resolvedTitle;
           nextMeta.emittedInput = nextMeta.rawInput ?? null;
@@ -5451,7 +5510,7 @@ class AcpSession implements AgentSession {
             nextMeta.locationsRefined = true;
           }
         }
-        this.#toolProgress(
+        return this.#toolProgress(
           tc.toolCallId,
           tc.status ?? null,
           tc.title || (alreadyStarted && resolvedTitle !== prev?.emittedTitle) ? resolvedTitle : null,
@@ -5466,7 +5525,6 @@ class AcpSession implements AgentSession {
             ...(refinedLocations !== undefined ? { refinedLocations } : {}),
           },
         );
-        return;
       }
       case "plan": {
         const pl = update as Extract<acp.SessionUpdate, { sessionUpdate: "plan" }>;
@@ -5708,7 +5766,11 @@ class AcpSession implements AgentSession {
     }
   }
 
-  #toolProgress(
+  #toolKey(callId: string, subagentId: string | null): string {
+    return JSON.stringify([subagentId, callId]);
+  }
+
+  async #toolProgress(
     callId: string,
     status: string | null,
     title: string | null,
@@ -5726,10 +5788,8 @@ class AcpSession implements AgentSession {
   ) {
     const diffs = diffsOf(content, this.#options.cwd);
     const subProp = subagentId ? { subagentId } : {};
-    const contentTextVal = extractAcpToolContentText(content);
-    const rawOutText = extractAcpRawOutput(rawOutput);
-    const frameOutput = contentTextVal || rawOutText || "";
-    const meta = this.#toolMeta.get(callId);
+    const key = this.#toolKey(callId, subagentId);
+    const meta = this.#toolMeta.get(key);
     if (this.#core.turnActive && !this.#cancelling && !subagentId && !this.#subagents.has(callId)) {
       if (
         this.#taskFiles &&
@@ -5741,10 +5801,40 @@ class AcpSession implements AgentSession {
       else observeAcpProcess(this.#turnTasks, this.executor, callId, status, rawOutput, meta);
     }
 
-    if (status === "completed" || status === "failed") {
-      const prevStreamed = this.#toolOutput.get(callId) ?? "";
-      this.#toolOutput.delete(callId);
-      const output = frameOutput || prevStreamed;
+    const previous = this.#toolOutput.get(key);
+    if (previous === null) return;
+    const terminal = status === "completed" || status === "failed";
+    const frame = acpOutputFrame(content, rawOutput, terminal);
+    const frameOutput = frame?.text ?? "";
+    const stream = previous ?? new AcpToolOutput(resolveSafeTempDir, this.#toolOutputBudget);
+    if (frame && !previous) this.#toolOutput.set(key, stream);
+    let outputDelta: string | null = null;
+    let finalOutput: string | null = null;
+    let summary = "";
+    try {
+      if (frame && (!terminal || frame.mode === "chunk")) {
+        const pushed = stream.push(frame);
+        outputDelta = pushed instanceof Promise ? await pushed : pushed;
+      }
+      if (terminal) {
+        this.#toolOutput.set(key, null);
+        const authoritative = frame && frame.mode !== "chunk" ? frame.text : undefined;
+        if (authoritative === undefined && !stream.correcting) summary = stream.summary;
+        finalOutput = await stream.finish(authoritative);
+      }
+    } catch {
+      // Never accept a prompt result after losing part of a correction.
+      this.#conn.close(new Error("Could not preserve ACP tool output"));
+      return;
+    }
+    if (this.#core.closing) return;
+    if (terminal) {
+      // A final chunk is still an append. Null output tells the Host to
+      // retain its whole stream, including bytes beyond the preview window.
+      if (outputDelta) {
+        this.#core.emit({ type: "tool.updated", callId, title: null, outputDelta, diffs: null, ...subProp });
+      }
+      const output = finalOutput ?? summary;
       const rawOut = obj(rawOutput);
       const exitCode = num(rawOut.exitCode) ?? num(rawOut.exit_code) ?? null;
       // A session announcement can even follow the tool result. Retain
@@ -5780,21 +5870,13 @@ class AcpSession implements AgentSession {
         callId,
         status,
         ...(details ? { details } : {}),
-        output: output || null,
+        output: finalOutput,
         exitCode,
         diffs: diffs.length ? diffs : null,
         ...(doneLocations ? { locations: doneLocations } : {}),
         ...subProp,
       });
       return;
-    }
-
-    const prevTracked = this.#toolOutput.get(callId) ?? "";
-    const { delta: outputDelta, tracked: nextTracked } = frameOutput
-      ? computeAcpOutputDelta(prevTracked, frameOutput)
-      : { delta: null, tracked: prevTracked };
-    if (nextTracked !== prevTracked) {
-      this.#toolOutput.set(callId, nextTracked);
     }
 
     const toolSub = this.#subagents.get(callId);
@@ -5810,11 +5892,10 @@ class AcpSession implements AgentSession {
       }
     }
 
-    const hasContent = Array.isArray(content) && content.length > 0;
     const hasRefinedMeta = Boolean(
       metaUpdate?.refinedKind || metaUpdate?.hasRefinedInput || metaUpdate?.refinedLocations !== undefined,
     );
-    if (outputDelta !== null || diffs.length > 0 || title !== null || hasRefinedMeta || hasContent) {
+    if (outputDelta !== null || diffs.length > 0 || title !== null || hasRefinedMeta) {
       this.#core.emit({
         type: "tool.updated",
         callId,
@@ -6107,7 +6188,10 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
     const cwd = options.cwd ?? directory;
     let session: AcpSession | undefined;
     let cleanupLaunch: (() => Promise<void>) | undefined;
-    const onAbort = () => void session?.close().catch(() => {});
+    let stopping: Promise<void> | undefined;
+    const onAbort = () => {
+      stopping = session?.close(300).catch(() => {});
+    };
     try {
       const prepareIsolation = async () =>
         config.isolateDiscovery
@@ -6147,7 +6231,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
     } finally {
       signal?.removeEventListener("abort", onAbort);
       try {
-        await session?.close(300);
+        await (stopping ?? session?.close(300));
       } finally {
         await cleanupLaunch?.().catch(() => {});
         await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }).catch((error) =>
@@ -6198,8 +6282,14 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
           modelEffortOptions: async (
             cwd: string,
             model: string,
-            callOptions?: { env?: NodeJS.ProcessEnv; extraArgs?: string[]; binaryOverride?: string | null },
+            callOptions?: {
+              env?: NodeJS.ProcessEnv;
+              extraArgs?: string[];
+              binaryOverride?: string | null;
+              signal?: AbortSignal;
+            },
           ) => {
+            callOptions?.signal?.throwIfAborted();
             const mergedEnv = callOptions?.env ? { ...options.env, ...callOptions.env } : options.env;
             const launch = await resolveAgentLaunch(
               config.id,
@@ -6212,7 +6302,12 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
             const { models, sessionEfforts } = await discover(
               launch.binary,
               "catalog",
-              { cwd, env, ...(callOptions?.extraArgs?.length ? { extraArgs: callOptions.extraArgs } : {}) },
+              {
+                cwd,
+                env,
+                ...(callOptions?.extraArgs?.length ? { extraArgs: callOptions.extraArgs } : {}),
+                ...(callOptions?.signal ? { signal: callOptions.signal } : {}),
+              },
               async (session, isolated) => session.discoverCatalog(await session.probeInitialize(), isolated, model),
             );
             const found = models.find((option) => option.id === model && option.isDefault);

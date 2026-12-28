@@ -16,6 +16,7 @@ import { UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { agentMatchesNativeSession, agentNativeSessions } from "./native-sessions.ts";
 import {
   buildRamulusEntityIndex,
+  computeScopedEntitySignature,
   createEntityCandidateScanner,
   extractRamulusEntityCandidates,
   resolveInlineRamulusIdentifier,
@@ -163,6 +164,54 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     expect(scan("a-other\na-wiki")).toEqual(["a-other", "a-wiki"]);
     expect(scan("a-other\na-wiki\na-third\na-wiki")).toEqual(["a-other", "a-wiki", "a-third"]);
     expect(scan("plain text")).toEqual([]);
+  });
+
+  it("extends only verified candidate prefixes and invalidates them on edits and Host changes", () => {
+    const agent = sampleState!.agents![0]!;
+    const title = vi.fn(() => agent.title);
+    let state = {
+      ...sampleState,
+      agents: [
+        {
+          ...agent,
+          get title() {
+            return title();
+          },
+        },
+      ],
+    } as HostState;
+    const deferred = vi.fn(async () => {});
+    const store = { getState: () => state, ensureDeferredSnapshot: deferred } as unknown as HostStore;
+    function Row({ text }: { text: string }) {
+      const index = useScopedRamulusEntityIndex(text);
+      return <span>{index.tag}</span>;
+    }
+    const view = (text: string) => (
+      <HostProvider store={store}>
+        <Row text={text} />
+      </HostProvider>
+    );
+    const check = (text: string) => {
+      const tag = computeScopedEntitySignature(extractRamulusEntityCandidates(text), buildRamulusEntityIndex(state));
+      expect(container.textContent).toBe(tag);
+    };
+    const line = "a-wiki\n";
+    const { container, rerender } = render(view(line));
+    check(line);
+    title.mockClear();
+    const extended = `${line}\`unresolved-code\`\nw-main\n`;
+    rerender(view(extended));
+    expect(title).not.toHaveBeenCalled();
+    check(extended);
+    expect(deferred).not.toHaveBeenCalled();
+    rerender(view(`${extended}r-log`));
+    expect(deferred).toHaveBeenCalledTimes(1);
+    const rewritten = "w-main\na-wiki\n";
+    rerender(view(rewritten));
+    check(rewritten);
+    state = { ...state, agents: [{ ...agent, title: "Renamed" }] };
+    rerender(view(`${rewritten}p-1`));
+    check(`${rewritten}p-1`);
   });
 
   it("leaves plain history asleep on tab switches and subscribes when a reference appears", () => {

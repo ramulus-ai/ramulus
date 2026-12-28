@@ -32,6 +32,7 @@ import { openWebLink } from "../model/web-links.ts";
 import { isLocalMediaSource, knownSmallPreview, sharePlaybackParts } from "../preview/local-media.ts";
 import { playbackSource } from "../preview/media-playback.ts";
 import { usePageHidden, useWindowInactive } from "../use-now.ts";
+import { prefersReducedMotion } from "../use-smooth-stream.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
 import { workspaceFileSource } from "./FileActions.tsx";
 import {
@@ -54,7 +55,7 @@ import { type GenuiStatePatch, patchGenuiSurfaceState, readGenuiSurfaceState } f
 import { type LightboxImageItem, useImageLightbox } from "./ImageLightbox.tsx";
 import { sanitizeUntrustedSvg } from "./InlineHtmlCard.tsx";
 import { prewarmMermaid, renderMermaidSvgForGenui } from "./InlineMermaid.tsx";
-import { adjacentImagePrefetch } from "./image-policy.ts";
+import { cachedImagePrefetch } from "./image-policy.ts";
 import { LruCache } from "./lru.ts";
 import { type LoadedMediaPreviewSource, useMediaPreview, type VideoPlaybackState } from "./MediaPreviewOverlay.tsx";
 import {
@@ -72,6 +73,8 @@ import { resolveFileTarget, type WorkspacePathCandidate } from "./workspace-href
 const GENUI_MEDIA_MIME = "application/vnd.ramulus.genui+json";
 const STREAM_PATCH_THROTTLE_MS = 85;
 const DOUBLE_BUFFER_SWAP_TIMEOUT_MS = 550;
+// Allow the 180ms surface transition to settle even if its end event is suppressed.
+const VIEW_STAGE_FALLBACK_MS = 220;
 // Only retain geometry. Virtual rows may recycle a settled document many
 // times before its sandbox can report a new intrinsic height.
 const inlineSizes = new LruCache<string, { width: number; height: number }>(256);
@@ -488,10 +491,8 @@ export const InlineGenui = memo(function InlineGenui({
   const [view, setView] = useState<"preview" | "source">("preview");
   const [viewEverSource, setViewEverSource] = useState(false);
   const viewStageRef = useRef<HTMLDivElement>(null);
-  const viewStageHeightRef = useRef<number | null>(null);
-  const viewStageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewStageHeight, setViewStageHeight] = useState<number | null>(null);
-  const [viewStageTransitioning, setViewStageTransitioning] = useState(false);
+  const viewStageTransitioning = viewStageHeight !== null;
   // A hint only seeds a new frame. Parent projections can supply a fresh
   // document object on every update long after the frame has measured itself.
   const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
@@ -1185,7 +1186,6 @@ export const InlineGenui = memo(function InlineGenui({
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       if (hoverLeaveTimerRef.current) clearTimeout(hoverLeaveTimerRef.current);
       if (streamPatchTimerRef.current) clearTimeout(streamPatchTimerRef.current);
-      if (viewStageTimerRef.current) clearTimeout(viewStageTimerRef.current);
       if (activeGenuiHoverClear === clearHoverSelfRef.current) activeGenuiHoverClear = null;
     },
     [],
@@ -1196,16 +1196,8 @@ export const InlineGenui = memo(function InlineGenui({
   const transitionView = useCallback(
     (next: "preview" | "source") => {
       if (next === view) return;
-      const currentHeight = viewStageRef.current?.getBoundingClientRect().height;
-      if (currentHeight && Number.isFinite(currentHeight)) {
-        viewStageHeightRef.current = currentHeight;
-        setViewStageHeight(currentHeight);
-        setViewStageTransitioning(true);
-      } else {
-        setViewStageHeight(null);
-        setViewStageTransitioning(false);
-      }
-      if (viewStageTimerRef.current) clearTimeout(viewStageTimerRef.current);
+      const currentHeight = prefersReducedMotion() ? null : viewStageRef.current?.getBoundingClientRect().height;
+      setViewStageHeight(currentHeight && Number.isFinite(currentHeight) ? currentHeight : null);
       setViewEverSource(true);
       setView(next);
     },
@@ -1213,27 +1205,44 @@ export const InlineGenui = memo(function InlineGenui({
   );
 
   useLayoutEffect(() => {
+    if (!viewStageTransitioning) return;
     const stage = viewStageRef.current;
-    if (!stage || viewStageHeightRef.current === null || (view !== "preview" && view !== "source")) return;
-    const active = stage.querySelector<HTMLElement>('[data-genui-view-active="true"]');
-    if (!active) return;
+    const active = stage?.querySelector<HTMLElement>(`.genui-${view}-surface`);
+    if (!stage || !active || typeof requestAnimationFrame !== "function") {
+      setViewStageHeight(null);
+      return;
+    }
 
-    const from = viewStageHeightRef.current;
-    viewStageHeightRef.current = null;
-    const settle = () => {
-      const next = Math.max(1, Math.ceil(active.getBoundingClientRect().height));
-      setViewStageHeight(next);
-      viewStageTimerRef.current = setTimeout(() => {
-        viewStageTimerRef.current = null;
-        setViewStageHeight(null);
-        setViewStageTransitioning(false);
-      }, 220);
+    // A reversal can dispatch the previous height's cancellation before the
+    // new transition starts. Only settle a cancellation after our own run.
+    let started = false;
+    const finish = () => setViewStageHeight(null);
+    const trackHeight = (event: TransitionEvent) => {
+      if (event.target !== stage || event.propertyName !== "height") return;
+      if (event.type === "transitionrun") started = true;
+      else if (event.type === "transitionend" || started) finish();
     };
-
-    setViewStageHeight(from);
-    const raf = requestAnimationFrame(settle);
-    return () => cancelAnimationFrame(raf);
-  }, [view]);
+    // Bound a suspended measurement frame as well as a missing transition event.
+    let timer = setTimeout(() => {
+      cancelAnimationFrame(raf);
+      finish();
+    }, VIEW_STAGE_FALLBACK_MS);
+    const raf = requestAnimationFrame(() => {
+      clearTimeout(timer);
+      stage.addEventListener("transitionrun", trackHeight);
+      stage.addEventListener("transitionend", trackHeight);
+      stage.addEventListener("transitioncancel", trackHeight);
+      setViewStageHeight(Math.max(1, Math.ceil(active.getBoundingClientRect().height)));
+      timer = setTimeout(finish, VIEW_STAGE_FALLBACK_MS);
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+      stage.removeEventListener("transitionrun", trackHeight);
+      stage.removeEventListener("transitionend", trackHeight);
+      stage.removeEventListener("transitioncancel", trackHeight);
+    };
+  }, [view, viewStageTransitioning]);
 
   // Fetch GenUI document via Client SDK with ResourceCache dedup + offline IndexedDB fallback.
   useEffect(() => {
@@ -1438,12 +1447,10 @@ export const InlineGenui = memo(function InlineGenui({
         /<script\b/i.test(effectiveDocHtml) ||
         /\bon[a-z]+\s*=/i.test(effectiveDocHtml) ||
         /<(?:html|head|body)\b/i.test(effectiveDocHtml) ||
-        !streamShellPainted ||
-        viewEverSource),
+        !streamShellPainted),
   );
-  const useStreamShellAsFinal = Boolean(
-    !streaming && doc && view === "preview" && streamShellPainted && !docNeedsCanonicalSwap && !viewEverSource,
-  );
+  // A declarative card keeps its patched document, state and nonce across source toggles.
+  const useStreamShellAsFinal = Boolean(!streaming && doc && streamShellPainted && !docNeedsCanonicalSwap);
   const keepStreamShellMounted = Boolean(
     (streaming && streamShellEverActivated) ||
       useStreamShellAsFinal ||
@@ -1641,11 +1648,17 @@ export const InlineGenui = memo(function InlineGenui({
   }, []);
   const hidden = tabHidden || pageHidden || inactive;
   const inlineHidden = hidden || fullscreen || !inView;
+  const inlinePaused = useRef(false);
+  const leavingPreview = view === "source" && viewStageTransitioning;
   const syncMotion = useCallback(() => {
-    postGenuiMotion(iframeRef.current, nonce, inlineHidden || doubleBufferStaging);
-    postGenuiMotion(streamIframeRef.current, streamNonce, inlineHidden);
+    // A visible preview can finish its transition. If a tab hide or fullscreen
+    // interrupts it, keep it paused until the user actually returns to preview.
+    const coveredBySource = view === "source" && (!leavingPreview || inlinePaused.current);
+    inlinePaused.current = inlineHidden || coveredBySource;
+    postGenuiMotion(iframeRef.current, nonce, inlineHidden || doubleBufferStaging, coveredBySource);
+    postGenuiMotion(streamIframeRef.current, streamNonce, inlineHidden, coveredBySource);
     postGenuiMotion(modalIframeRef.current, modalNonce, hidden);
-  }, [doubleBufferStaging, hidden, inlineHidden, modalNonce, nonce, streamNonce]);
+  }, [doubleBufferStaging, hidden, inlineHidden, leavingPreview, modalNonce, nonce, streamNonce, view]);
   useLayoutEffect(syncMotion, [syncMotion]);
 
   // Dispatch throttled incremental DOM morph patches (and immediate Track 1 final commit) into the persistent streaming shell.
@@ -1735,6 +1748,7 @@ export const InlineGenui = memo(function InlineGenui({
   // Live zero-reload synchronization of palette, appearance, typography, density, glass & radial transitions.
   useEffect(() => {
     return subscribeRamulusVisualTheme((snapshot) => {
+      if (snapshot.reducedMotion && !latestSnapshotRef.current.reducedMotion) setViewStageHeight(null);
       latestSnapshotRef.current = snapshot;
       postRamulusThemeToFrame(iframeRef.current, nonce, snapshot);
       postRamulusThemeToFrame(streamIframeRef.current, streamNonce, snapshot);
@@ -1997,7 +2011,11 @@ export const InlineGenui = memo(function InlineGenui({
               loadFull: (sig) => readFullGenuiImageBlob(ref, sig, { allowLarge: true }),
               loadRawFull: (sig, retry = false) => readFullGenuiImageBlob(ref, sig, { allowLarge: true, force: retry }),
               ...(loadStreamUrl ? { loadStreamUrl } : {}),
-              prefetch: adjacentImagePrefetch(api, ref.workspaceId, (sig) => readFullGenuiImageBlob(ref, sig)),
+              prefetch: cachedImagePrefetch(
+                api,
+                ref.workspaceId,
+                ref.assetKey ? assetKeyForCache(ref.assetKey) : `filePreview:${ref.workspaceId}:${ref.path}`,
+              ),
               sourcePath: ref.displayPath,
               ...(!ref.assetKey && onOpenFile
                 ? {
@@ -2345,6 +2363,7 @@ export const InlineGenui = memo(function InlineGenui({
     [
       api,
       doc,
+      assetKeyForCache,
       fetchGenuiArchivedAsset,
       ownerHint,
       archivedMediaSource,

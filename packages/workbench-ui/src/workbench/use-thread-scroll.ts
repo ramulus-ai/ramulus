@@ -89,6 +89,13 @@ export function followReplyLines(row: HTMLDivElement | null) {
 // arrives, well outside the usual write window. Match the next event only,
 // using the browser's clamped offset rather than an estimated row height.
 const virtualCorrections = new WeakMap<HTMLElement, number>();
+
+// Scroll-follow and pagination handle the same native event. Sample its
+// geometry once, before follow updates the edge and jump affordances.
+const scrollSamples = new WeakMap<Event, { top: number; height: number; maxTop: number }>();
+export function threadScrollSample(event: Event) {
+  return scrollSamples.get(event);
+}
 export function rememberVirtualCorrection(scroller: HTMLElement) {
   virtualCorrections.set(scroller, scroller.scrollTop);
 }
@@ -254,7 +261,12 @@ export interface ThreadReadingAnchor {
 }
 
 export function threadScrollScale(scroller: HTMLElement, viewportHeight: number): number {
-  return scroller.offsetHeight > 0 && viewportHeight > 0 ? viewportHeight / scroller.offsetHeight : 1;
+  const height = scroller.offsetHeight;
+  if (height <= 0 || viewportHeight <= 0) return 1;
+  // offsetHeight is integral. Treat subpixel rounding as layout noise, since
+  // even a small scale error moves a distant match by several pixels.
+  const zoom = scroller.currentCSSZoom || Number.parseFloat(scroller.ownerDocument.documentElement.style.zoom) || 1;
+  return Math.abs(viewportHeight / zoom - height) < 1 ? zoom : viewportHeight / height;
 }
 
 type DisclosureMotion =
@@ -1642,7 +1654,7 @@ export function useThreadScroll({
       }
     };
 
-    const onScroll = () => {
+    const onScroll = (event: Event) => {
       if (tabHiddenRef.current || restorePendingRef.current) return;
       const ch = el.clientHeight;
       if (ch > 0) hadPositiveViewportRef.current = true;
@@ -1650,7 +1662,9 @@ export function useThreadScroll({
       const sh = el.scrollHeight;
       const maxTop = Math.max(0, sh - ch);
       // Clamp to [0, maxTop] so macOS elastic rubber-band overscroll never synthesizes fake movement.
-      const top = Math.max(0, Math.min(maxTop, el.scrollTop));
+      const rawTop = el.scrollTop;
+      scrollSamples.set(event, { top: rawTop, height: ch, maxTop });
+      const top = Math.max(0, Math.min(maxTop, rawTop));
       const virtualTop = virtualCorrections.get(el);
       if (virtualTop !== undefined) virtualCorrections.delete(el);
       const prepend = prependAnchorRef.current;
@@ -2092,34 +2106,32 @@ export function useThreadArrivals(
   ready: boolean,
   entryIds: readonly string[],
   isCached = false,
+  arrivalTtlMs = FRESH_ARRIVAL_TTL_MS,
 ): ThreadArrivalState {
-  const hidden = useStreamHidden();
+  const hidden = useStreamHidden(ready);
   const [freshEpoch, setFreshEpoch] = useState(0);
   const seenRef = useRef<{
     agentId: string;
-    liveCaptured: boolean;
+    scanned: readonly string[];
     baseline: Set<string>;
     fresh: Set<string>;
     prepended: Set<string>;
     expiresAt: Map<string, number>;
     prependedExpiresAt: Map<string, number>;
-  }>({
-    agentId,
-    liveCaptured: false,
-    baseline: new Set(),
-    fresh: new Set(),
-    prepended: new Set(),
-    expiresAt: new Map(),
-    prependedExpiresAt: new Map(),
-  });
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  } | null>(null);
+  const timerRef = useRef<{ id: ReturnType<typeof setTimeout>; deadline: number } | null>(null);
 
   // Pure render computation: read-only against seenRef (zero mutation during render).
   const { freshIds, prependedIds, newlyPrepended } = useMemo(() => {
     void freshEpoch;
     const st = seenRef.current;
-    if (!ready || hidden || isCached || st.agentId !== agentId || !st.liveCaptured) {
+    if (!ready || hidden || isCached || st?.agentId !== agentId) {
       return { freshIds: EMPTY_FRESH_SET, prependedIds: EMPTY_FRESH_SET, newlyPrepended: [] as string[] };
+    }
+    // Expiry only changes the two live sets. The committed ID list is immutable
+    // and was already classified, including any prepended history.
+    if (st.scanned === entryIds) {
+      return { freshIds: st.fresh, prependedIds: st.prepended, newlyPrepended: [] as string[] };
     }
     // Locate the first already-known ID so older turns prepended before it are classified as history, not live arrivals.
     let firstKnownIdx = -1;
@@ -2130,46 +2142,49 @@ export function useThreadArrivals(
         break;
       }
     }
-    const prepended: string[] = [];
-    let hasNewLive = false;
-    for (let i = 0; i < entryIds.length; i++) {
+    const prepended = firstKnownIdx > 0 ? entryIds.slice(0, firstKnownIdx) : [];
+    let nextFresh = st.fresh;
+    for (let i = firstKnownIdx + 1; i < entryIds.length; i++) {
       const id = entryIds[i] as string;
       if (st.baseline.has(id) || st.fresh.has(id)) continue;
-      if (firstKnownIdx > 0 && i < firstKnownIdx) {
-        prepended.push(id);
-      } else {
-        hasNewLive = true;
-      }
+      if (nextFresh === st.fresh) nextFresh = new Set(st.fresh);
+      nextFresh.add(id);
     }
-    let nextFresh = st.fresh;
-    if (hasNewLive) {
-      nextFresh = new Set(st.fresh);
-      for (let i = 0; i < entryIds.length; i++) {
-        const id = entryIds[i] as string;
-        if (st.baseline.has(id) || st.fresh.has(id)) continue;
-        if (firstKnownIdx > 0 && i < firstKnownIdx) continue;
-        nextFresh.add(id);
-      }
-    }
-    let nextPrepended = st.prepended;
-    if (prepended.length > 0) {
-      nextPrepended = new Set(st.prepended);
-      for (const id of prepended) nextPrepended.add(id);
-    }
+    const nextPrepended = prepended.length ? new Set([...st.prepended, ...prepended]) : st.prepended;
     return { freshIds: nextFresh, prependedIds: nextPrepended, newlyPrepended: prepended };
   }, [agentId, entryIds, freshEpoch, hidden, isCached, ready]);
 
   useEffect(() => {
     const clearExpiryTimer = () => {
       if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
+        clearTimeout(timerRef.current.id);
         timerRef.current = null;
       }
     };
 
-    const scheduleNextExpiry = () => {
+    // A restored tab or cached page absorbs everything already present.
+    // Settled tool groups keep no per-row animation state.
+    if (hidden || !ready || isCached) {
       clearExpiryTimer();
-      const st = seenRef.current;
+      seenRef.current = null;
+      return;
+    }
+    if (seenRef.current?.agentId !== agentId) {
+      clearExpiryTimer();
+      seenRef.current = {
+        agentId,
+        scanned: entryIds,
+        baseline: new Set(entryIds),
+        fresh: new Set(),
+        prepended: new Set(),
+        expiresAt: new Map(),
+        prependedExpiresAt: new Map(),
+      };
+      return;
+    }
+    const st = seenRef.current;
+    st.scanned = entryIds;
+    const scheduleNextExpiry = () => {
       if (st.expiresAt.size === 0 && st.prependedExpiresAt.size === 0) return;
       let earliest = Number.POSITIVE_INFINITY;
       for (const ts of st.expiresAt.values()) {
@@ -2178,15 +2193,19 @@ export function useThreadArrivals(
       for (const ts of st.prependedExpiresAt.values()) {
         if (ts < earliest) earliest = ts;
       }
+      // Re-arming a timer with a 16 ms floor on each 120 Hz update would
+      // keep every earlier arrival alive until the producer stopped.
+      if (timerRef.current && timerRef.current.deadline <= earliest) return;
+      clearExpiryTimer();
       const delay = Math.max(16, earliest - Date.now());
-      timerRef.current = setTimeout(() => {
+      const timer = setTimeout(() => {
         timerRef.current = null;
-        const cur = seenRef.current;
+        const cur = st;
         const now = Date.now();
         let changed = false;
         if (cur.expiresAt.size > 0) {
           const remaining = new Set(cur.fresh);
-          for (const [id, ts] of [...cur.expiresAt.entries()]) {
+          for (const [id, ts] of cur.expiresAt) {
             if (ts <= now) {
               cur.expiresAt.delete(id);
               cur.baseline.add(id);
@@ -2197,7 +2216,7 @@ export function useThreadArrivals(
         }
         if (cur.prependedExpiresAt.size > 0) {
           const remainingPrep = new Set(cur.prepended);
-          for (const [id, ts] of [...cur.prependedExpiresAt.entries()]) {
+          for (const [id, ts] of cur.prependedExpiresAt) {
             if (ts <= now) {
               cur.prependedExpiresAt.delete(id);
               if (remainingPrep.delete(id)) changed = true;
@@ -2210,37 +2229,9 @@ export function useThreadArrivals(
         }
         scheduleNextExpiry();
       }, delay);
+      timerRef.current = { id: timer, deadline: earliest };
     };
 
-    if (seenRef.current.agentId !== agentId) {
-      clearExpiryTimer();
-      seenRef.current = {
-        agentId,
-        liveCaptured: false,
-        baseline: new Set(),
-        fresh: new Set(),
-        prepended: new Set(),
-        expiresAt: new Map(),
-        prependedExpiresAt: new Map(),
-      };
-    }
-    const st = seenRef.current;
-    if (hidden || !ready || isCached) {
-      // The first visible snapshot may contain an entire background turn.
-      // Retire its old entrance timers and take a new baseline on reveal.
-      clearExpiryTimer();
-      st.liveCaptured = false;
-      st.fresh = new Set();
-      st.prepended = new Set();
-      st.expiresAt.clear();
-      st.prependedExpiresAt.clear();
-      return;
-    }
-    if (!st.liveCaptured) {
-      st.liveCaptured = true;
-      for (const id of entryIds) st.baseline.add(id);
-      return;
-    }
     const now = Date.now();
     let needsSchedule = false;
     if (newlyPrepended.length > 0) {
@@ -2255,7 +2246,7 @@ export function useThreadArrivals(
       needsSchedule = true;
     }
     if (freshIds !== st.fresh && freshIds !== EMPTY_FRESH_SET) {
-      const expireAt = now + FRESH_ARRIVAL_TTL_MS;
+      const expireAt = now + arrivalTtlMs;
       for (const id of freshIds) {
         if (!st.fresh.has(id) && !st.expiresAt.has(id)) {
           st.expiresAt.set(id, expireAt);
@@ -2265,12 +2256,12 @@ export function useThreadArrivals(
       needsSchedule = true;
     }
     if (needsSchedule) scheduleNextExpiry();
-  }, [agentId, entryIds, freshIds, hidden, isCached, newlyPrepended, prependedIds, ready]);
+  }, [agentId, arrivalTtlMs, entryIds, freshIds, hidden, isCached, newlyPrepended, prependedIds, ready]);
 
   useEffect(
     () => () => {
       if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
+        clearTimeout(timerRef.current.id);
         timerRef.current = null;
       }
     },

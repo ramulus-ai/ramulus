@@ -1,9 +1,10 @@
 // First-class Delegation Handoff Card used both in Companion conversation stream
 // and in the flat right panel (Outbound / Inbound delegation sections).
+import { relayDeliveryKey } from "@ramulus/client";
 import type { CompanionDelegation, CompanionSummary } from "@ramulus/core";
 import { DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
 import { useLayoutEffect, useRef, useState } from "react";
-import { useHostTree } from "../host.tsx";
+import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
@@ -62,6 +63,9 @@ export function CompanionDelegationCard({
   const t = useT();
   const { allCompanions, hostGroups } = useCompanionsDirectory();
   const peerHosts = useHostTree((s) => s.peerHosts);
+  const { retryRelayDelivery } = useHostStore();
+  const issueKey = relayDeliveryKey(delegation);
+  const deliveryIssue = useHostTree((s) => s.relayDeliveryIssues?.[issueKey]);
   const { selectCompanion, setView } = useCompanionActions();
 
   const [replyText, setReplyText] = useState("");
@@ -230,6 +234,16 @@ export function CompanionDelegationCard({
       <div className="companion-del-body">
         <div className="companion-del-title">{delegation.title}</div>
         {delegation.brief && variant === "stream" ? <p className="companion-del-brief">{delegation.brief}</p> : null}
+        {deliveryIssue ? (
+          <p role="alert" className="companion-del-err">
+            {t(`companion.delegate.transfer.${deliveryIssue}`)}
+            {deliveryIssue === "interrupted" && retryRelayDelivery ? (
+              <button type="button" className="btn xs ghost" onClick={() => retryRelayDelivery(issueKey)}>
+                {t("common.retry")}
+              </button>
+            ) : null}
+          </p>
+        ) : null}
         {delegation.resultSummary ? (
           <div className="companion-del-result">
             <Icon name="check" cls="xs" />

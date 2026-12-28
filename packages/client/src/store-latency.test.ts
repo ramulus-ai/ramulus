@@ -10,7 +10,14 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createHostClient, type HostClient, HostRequestError, SILENT_RECONNECT_GRACE_MS } from "./host-client.ts";
 import { type CachedTreeRecord, createClientCacheStorage } from "./local-cache.ts";
-import { createHostStore, type HostStore, type HostStoreOptions, scheduleBackgroundSuspend } from "./store.ts";
+import {
+  conversationItemEdits,
+  conversationLayout,
+  createHostStore,
+  type HostStore,
+  type HostStoreOptions,
+  scheduleBackgroundSuspend,
+} from "./store.ts";
 
 const snapshot: Snapshot = {
   seq: 3,
@@ -121,6 +128,154 @@ function reply(text: string, streaming = false) {
   } satisfies Item;
 }
 
+it("retires observers, timers and visibility handlers over 100 suspend and resume cycles", async () => {
+  const cursors: number[] = [];
+  let active = 0;
+  const read = vi.fn(async () => snapshot);
+  const { store, doc } = await start({
+    snapshot: read,
+    async *observe(since, signal, open) {
+      cursors.push(since);
+      active++;
+      try {
+        open?.();
+        yield { type: "item.removed", agentId: "a", itemId: "old", seq: since + 1 };
+        if (!signal.aborted)
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      } finally {
+        active--;
+      }
+    },
+  });
+  const add = vi.spyOn(doc, "addEventListener");
+  const remove = vi.spyOn(doc, "removeEventListener");
+  for (let i = 0; i < 100; i++) {
+    store.suspend?.();
+    await advance();
+    expect(active).toBe(0);
+    store.resume?.();
+    store.resume?.();
+    await advance();
+    expect(active).toBe(1);
+    expect(store.getState()).toMatchObject({ connection: "live", seq: 5 + i });
+  }
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(cursors).toEqual(Array.from({ length: 101 }, (_, i) => i + 3));
+  store.dispose?.();
+  await advance();
+  expect(active).toBe(0);
+  expect(add.mock.calls.length).toBeGreaterThanOrEqual(100);
+  for (const [event, handler] of add.mock.calls) expect(remove).toHaveBeenCalledWith(event, handler);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["suspended", "released", "removed", "echoed", "expired"] as const)(
+  "retires the queued compaction overlay once %s",
+  async (stage) => {
+    const ack = deferred<Awaited<ReturnType<HostClient["command"]>>>();
+    const { store, send } = await start({
+      command: () => ack.promise,
+      conversation: async (agentId) => ({
+        agentId,
+        seq: 3,
+        turns: [{ id: "turn", agentId, index: 1, status: "running", startedAt: 1, endedAt: null, message: null }],
+        items: [],
+      }),
+    });
+    await store.loadConversation("a");
+    const items = () => store.getConversation?.("a")?.items;
+    const receipt = store.command("agent.compact", { agentId: "a" }, "compact");
+    expect(items()?.[0]?.id).toBe("opt-compact:compact");
+    if (stage === "suspended") store.suspend?.();
+    ack.resolve({
+      commandId: "compact",
+      at: 4,
+      status: "accepted",
+      result: { queued: "true", followUpId: "queued" },
+      error: null,
+    });
+    expect((await receipt).status).toBe("accepted");
+    if (stage === "suspended") expect(items()).toEqual([]);
+    else {
+      expect(items()?.[0]?.id).toBe("queued");
+      if (stage === "removed") {
+        await send({ type: "item.removed", seq: 4, agentId: "a", itemId: "queued" });
+        expect(items()).toEqual([]);
+      } else if (stage === "echoed") {
+        const queued = items()?.[0];
+        if (queued?.kind !== "follow_up") throw new Error("Expected compaction");
+        await send({ type: "item.upserted", seq: 4, item: { ...queued, text: "confirmed" } });
+        expect(items()).toMatchObject([{ id: "queued", text: "confirmed" }]);
+      } else if (stage === "expired") {
+        await advance(4999);
+        expect(items()?.[0]?.id).toBe("queued");
+        await advance(1);
+        expect(items()).toEqual([]);
+      }
+    }
+    store.dispose?.();
+    await advance();
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it.each(["scheduled", "reading", "closed", "racing"] as const)(
+  "releases a %s question recheck on disposal without replaying the answer",
+  async (phase) => {
+    const question = {
+      kind: "question",
+      id: "item",
+      agentId: "a",
+      turnId: "turn",
+      order: 1,
+      createdAt: 1,
+      requestId: "request",
+      status: "pending",
+      answers: null,
+      questions: [],
+      skipPolicy: "individual",
+    } satisfies Item;
+    const ack = deferred<Awaited<ReturnType<HostClient["command"]>>>();
+    const item = deferred<Item>();
+    const detail = vi.fn((_agent: string, _id: string, _signal?: AbortSignal) => item.promise);
+    const command = vi.fn(() => ack.promise);
+    const { store } = await start({
+      command,
+      conversationItem: detail,
+      conversation: async (agentId) => ({ agentId, seq: 3, turns: [], items: [question] }),
+    });
+    await store.loadConversation("a");
+    const receipt = store.command(
+      "agent.answer",
+      {
+        agentId: "a",
+        requestId: "request",
+        answer: { kind: "question", answers: null },
+      },
+      "answer",
+    );
+    const accepted = { commandId: "answer", status: "accepted", at: 4, result: null, error: null } as const;
+    if (phase === "reading" || phase === "racing") await advance(1500);
+    if (phase === "closed" || phase === "racing") {
+      ack.resolve({ ...accepted, status: "rejected", error: { code: "request_closed", message: "closed" } });
+      await receipt;
+    }
+    expect(detail).toHaveBeenCalledTimes(phase === "scheduled" ? 0 : 1);
+    store.dispose?.();
+    await advance();
+    const remaining = vi.getTimerCount();
+    const aborted = detail.mock.calls[0]?.[2]?.aborted;
+    item.resolve({ ...question, status: "cancelled" });
+    if (phase === "reading" || phase === "scheduled") ack.resolve(accepted);
+    await receipt;
+    await advance();
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(remaining).toBe(0);
+    if (phase !== "scheduled") expect(aborted).toBe(true);
+    expect(store.getConversation?.("a")?.items[0]).toMatchObject({ status: "pending" });
+  },
+);
+
 it("keeps healthy loopback streams quiet when the directory supplies a local profile", async () => {
   const read = vi.fn(async () => snapshot);
   const conversation = vi.fn(paginated);
@@ -175,6 +330,75 @@ const running = {
   endedAt: null,
   message: null,
 } as const;
+
+it.each(["eof", "network", "hidden", "quiet", "unobserved", "explicit"] as const)(
+  "expedites only the first interrupted foreground stream retry (%s)",
+  async (mode) => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const gate = deferred<void>();
+    const close = deferred<void>();
+    const attempts: number[] = [];
+    const { store, doc } = await start(
+      {
+        conversation: async () => ({ agentId: "a", seq: 3, turns: [running], items: [reply("a", true)] }),
+        async *observe(_since, _signal, open) {
+          attempts.push(Date.now());
+          open?.();
+          // Subsequent connections end without delivering any data.
+          if (attempts.length > 1) return;
+          await gate.promise;
+          yield { type: "item.delta", agentId: "a", itemId: "reply", field: "text", offset: 1, delta: "b" };
+          await close.promise;
+          if (mode === "network") throw new TypeError("Failed to fetch");
+        },
+      },
+      mode === "explicit" ? { reconnectDelayMs: 90 } : {},
+    );
+    store.setObservedAgents?.(["a"]);
+    await store.loadConversation("a");
+    await advance(500);
+    gate.resolve();
+    await advance(mode === "quiet" ? 500 : 40);
+    expect(store.getConversation?.("a")?.items).toEqual([reply("ab", true)]);
+    if (mode === "hidden") doc.visibilityState = "hidden";
+    if (mode === "unobserved") store.setObservedAgents?.([]);
+    const closedAt = Date.now();
+    close.resolve();
+    const delay = mode === "explicit" ? 90 : mode === "eof" || mode === "network" ? 32 : 150;
+    await advance(delay);
+    expect(attempts.slice(1)).toEqual([closedAt + delay]);
+    const backoff = mode === "explicit" ? 90 : 300;
+    await advance(backoff);
+    expect(attempts.slice(1)).toEqual([closedAt + delay, closedAt + delay + backoff]);
+  },
+);
+
+it("rate limits the short retry even when flapping streams each carry fresh text", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  const gates = [deferred<void>(), deferred<void>(), deferred<void>()];
+  const attempts: number[] = [];
+  const { store } = await start({
+    conversation: async () => ({ agentId: "a", seq: 3, turns: [running], items: [reply("a", true)] }),
+    async *observe(_since, _signal, open) {
+      const index = attempts.length;
+      attempts.push(Date.now());
+      open?.();
+      const gate = gates[index];
+      if (!gate) return;
+      await gate.promise;
+      yield { type: "item.delta", agentId: "a", itemId: "reply", field: "text", offset: index + 1, delta: "b" };
+    },
+  });
+  store.setObservedAgents?.(["a"]);
+  await store.loadConversation("a");
+  for (const [index, gate] of gates.entries()) {
+    await advance(index === 2 ? 5_000 : 500);
+    const lost = Date.now();
+    gate.resolve();
+    await advance(160);
+    expect(attempts[index + 1]).toBe(lost + (index === 1 ? 150 : 32));
+  }
+});
 
 it("keeps reading a running tail after a brief return when HTTP works but the Relay stream went silent", async () => {
   const cursors: number[] = [];
@@ -539,6 +763,29 @@ it("backs off incremental Companion reads on a quiet stream and stops when the r
   leave();
   await advance(60_000);
   expect(messages).toHaveBeenCalledTimes(3);
+});
+
+it("protects a settled preload while a newer snapshot starts a slow catch-up read", async () => {
+  const tree = deferred<Snapshot>();
+  const catchUp = deferred<Conversation>();
+  const conversation = vi
+    .fn<HostClient["conversation"]>()
+    .mockResolvedValueOnce({ agentId: "a", seq: 3, turns: [], items: [reply("old")] })
+    .mockReturnValueOnce(catchUp.promise);
+  const { store, send } = await start({ snapshot: () => tree.promise, conversation });
+  await store.loadConversation("a", { silent: true });
+  tree.resolve({ ...snapshot, seq: 6 });
+  await advance();
+  expect(conversation).toHaveBeenCalledTimes(2);
+  expect(conversation).toHaveBeenLastCalledWith("a", expect.objectContaining({ sinceSeq: 3 }));
+  const sibling = { ...reply("live"), id: "other", order: 2 };
+  await send({ type: "item.upserted", item: sibling, seq: 7 });
+  expect(store.getState().seq).toBe(7);
+  expect(store.getConversation?.("a")).toMatchObject({ seq: 3, items: [reply("old"), sibling] });
+  catchUp.resolve({ agentId: "a", seq: 6, incremental: true, turns: [], items: [reply("missed")] });
+  await advance();
+  expect(store.getConversation?.("a")).toMatchObject({ seq: 7, items: [reply("missed"), sibling] });
+  expect(conversation).toHaveBeenCalledTimes(2);
 });
 
 it("catches up once if the snapshot moves past an in-flight conversation response", async () => {
@@ -1042,6 +1289,31 @@ it.each([false, true])("retries a cold Companion read after the initial handshak
   unsubscribe();
 });
 
+it("retires pending Agent and Companion retry timers after re-pairing", async () => {
+  let current = true;
+  const transient = new TypeError("Failed to fetch");
+  const conversation = vi.fn<HostClient["conversation"]>().mockRejectedValue(transient);
+  const client = createHostClient({ baseUrl: "https://host.local" });
+  const messages = vi.spyOn(client.companion!, "messages").mockRejectedValue(transient);
+  const { store } = await start(
+    { conversation, companion: client.companion! },
+    { getProfile: () => "lan", isCurrentCacheScope: () => current },
+  );
+  store.setObservedAgents?.(["a"]);
+  const leave = store.subscribeCompanion!("c", () => {});
+  await store.loadConversation("a", { silent: true, reuseCurrent: true });
+  await store.loadCompanionMessages!("c");
+  expect(store.getConversation?.("a")?.status).toBe("loading");
+  expect(store.getCompanionConversation!("c")?.status).toBe("loading");
+  current = false;
+  await advance(1_500);
+  expect(store.getConversation?.("a")).toBeUndefined();
+  expect(store.getCompanionConversation!("c")).toBeUndefined();
+  expect(conversation).toHaveBeenCalledTimes(1);
+  expect(messages).toHaveBeenCalledTimes(1);
+  leave();
+});
+
 it("retries transient first reads of the observed Agent and Companion without flashing errors", async () => {
   const transient = new TypeError("Failed to fetch");
   const conversation = vi
@@ -1355,6 +1627,32 @@ const paginated: HostClient["conversation"] = async (agentId, options) => {
   };
 };
 
+it.each(["open", "older", "newer", "denied"])("drops a late Agent response after re-pairing (%s)", async (mode) => {
+  let current = true;
+  const conversation = vi.fn(paginated);
+  const { store, cache } = await start({ conversation }, { isCurrentCacheScope: () => current });
+  if (mode === "older" || mode === "newer") {
+    conversation.mockResolvedValueOnce(await paginated("a", { beforeTurn: 100 }));
+    await store.loadConversation("a");
+  }
+  const before = store.getConversation?.("a");
+  const write = vi.spyOn(cache, "putConversation");
+  conversation.mockImplementationOnce(async (id, options) => {
+    current = false;
+    if (mode === "denied") throw new HostRequestError(401, "unauthorized", "Retired");
+    return paginated(id, options);
+  });
+  if (mode === "older") await store.loadOlderTurns!("a");
+  else if (mode === "newer") await store.loadNewerTurns!("a");
+  else await store.loadConversation("a");
+  expect(store.getState().connection).toBe("live");
+  expect(store.getConversation?.("a")).toEqual(before);
+  expect(write).not.toHaveBeenCalled();
+  conversation.mockClear();
+  await store.loadConversation("a");
+  expect(conversation).not.toHaveBeenCalled();
+});
+
 it("trims distant history, retains the cached tail and refills both directions without gaps", async () => {
   const { store, cache } = await start({ conversation: paginated }, { maxRamConversationBytes: 200_000 });
   await store.loadConversation("a");
@@ -1558,6 +1856,29 @@ it.each(["cursor", "gap"])("fills a filtered %s during a successful focus change
     expect.objectContaining({ sinceSeq: 3, incremental: true }),
   );
   expect(store.getConversation?.("a")?.items).toEqual([reply("missed")]);
+});
+
+it("recovers the filtered interval when its first visible event updates the same conversation", async () => {
+  const ack = deferred<void>();
+  const sibling = { ...reply("visible"), id: "sibling", order: 2 };
+  const conversation = vi
+    .fn<HostClient["conversation"]>()
+    .mockResolvedValueOnce({ agentId: "a", seq: 3, turns: [], items: [] })
+    .mockResolvedValueOnce({ agentId: "a", seq: 5, incremental: true, turns: [], items: [reply("missed")] });
+  const { store, send } = await start(
+    { conversation, updateEventFocus: () => ack.promise },
+    { getProfile: () => "lan" },
+  );
+  await store.loadConversation("a");
+  store.setObservedAgents?.(["a"]);
+  await send({ type: "item.upserted", item: sibling, seq: 5 });
+  expect(store.getState().seq).toBe(5);
+  expect(store.getConversation?.("a")?.items).toEqual([sibling]);
+  ack.resolve();
+  await advance();
+  expect(conversation).toHaveBeenCalledTimes(2);
+  expect(conversation).toHaveBeenLastCalledWith("a", expect.objectContaining({ sinceSeq: 3, incremental: true }));
+  expect(store.getConversation?.("a")?.items).toEqual([reply("missed"), sibling]);
 });
 
 it("does not fetch a second page when only a contiguous notification arrives during a focus change", async () => {
@@ -1791,6 +2112,352 @@ const preview = {
 } satisfies Item;
 const fullTool = { ...preview, detailOmitted: undefined, output: "long" };
 
+it.each(["message", "reasoning", "tool", "metadata"] as const)(
+  "tracks uncommitted %s progress at a fixed cursor without polling a quiet tail",
+  async (kind) => {
+    let step = 0;
+    const active = (): Item => {
+      if (kind === "message") return reply("a".repeat(step + 1), true);
+      if (kind === "reasoning") return { ...reply("a".repeat(step + 1), true), kind: "reasoning" };
+      return {
+        ...preview,
+        turnId: running.id,
+        status: "running",
+        exitCode: null,
+        output: kind === "tool" ? `step ${step}` : "unchanged preview",
+        outputTotalBytes: kind === "metadata" ? 100 + step : 100,
+        outputTruncated: true,
+      };
+    };
+    const conversation = vi.fn<HostClient["conversation"]>(async (agentId, opts) => {
+      const delta = opts && "sinceSeq" in opts;
+      return { agentId, seq: 3, turns: delta ? [] : [running], items: [active()], incremental: Boolean(delta) };
+    });
+    const { store } = await start(
+      {
+        conversation,
+        async *observe() {
+          yield* [];
+          throw new TypeError("SSE unavailable");
+        },
+      },
+      { getProfile: () => "lan", reconnectDelayMs: 60_000 },
+    );
+    store.setObservedAgents?.(["a"]);
+    await store.loadConversation("a");
+    for (step = 1; step <= 3; step++) {
+      await advance(1_500);
+      expect(conversation).toHaveBeenCalledTimes(step + 1);
+      expect(store.getConversation?.("a")?.items).toEqual([active()]);
+      expect(store.getConversation?.("a")?.seq).toBe(3);
+    }
+    step = 3;
+    await advance(1_500);
+    expect(conversation).toHaveBeenCalledTimes(5);
+    await advance(4_000);
+    expect(conversation).toHaveBeenCalledTimes(5);
+    store.setObservedAgents?.([]);
+    await advance(30_000);
+    expect(conversation).toHaveBeenCalledTimes(5);
+  },
+);
+
+it("limits incremental edits to the exact array when the durable cursor changes", async () => {
+  const earlier = { ...reply("earlier"), id: "sibling", order: 0 };
+  const conversation = vi
+    .fn<HostClient["conversation"]>()
+    .mockResolvedValueOnce({ agentId: "a", seq: 3, turns: [running], items: [earlier, reply("a", true)] })
+    .mockResolvedValueOnce({ agentId: "a", seq: 4, incremental: true, turns: [], items: [reply("ab", true)] })
+    .mockResolvedValueOnce({ agentId: "a", seq: 5, incremental: true, turns: [], items: [reply("abc")] })
+    .mockResolvedValueOnce({
+      agentId: "a",
+      seq: 6,
+      incremental: true,
+      turns: [],
+      items: [{ ...earlier, order: 2 }],
+    });
+  const { store } = await start({ conversation });
+  const load = async () => {
+    await store.loadConversation("a", { silent: true });
+    const conversation = store.getConversation?.("a");
+    if (!conversation) throw new Error("Missing conversation after load");
+    return conversation.items;
+  };
+  const original = await load();
+  const append = await load();
+  expect(append[0]).toBe(original[0]);
+  expect(conversationItemEdits(append, original)).toEqual([1]);
+  const done = await load();
+  expect(conversationItemEdits(done, append)).toEqual([1]);
+  expect(conversationItemEdits(done, original)).toBeUndefined();
+  const moved = await load();
+  expect(moved.map((item) => item.id)).toEqual(["reply", "sibling"]);
+  expect(conversationItemEdits(moved, done)).toBeUndefined();
+});
+
+it.each([true, false])(
+  "retains only a proven streaming text layout during catch-up (incremental %s)",
+  async (incremental) => {
+    const sibling = { ...reply("history"), id: "sibling", order: 0 };
+    const page = { agentId: "a", seq: 3, turns: [running], items: [sibling, reply("a", true)] };
+    const conversation = vi.fn<HostClient["conversation"]>().mockResolvedValueOnce(page);
+    const { store } = await start({ conversation });
+    const load = async () => {
+      await store.loadConversation("a", { silent: true });
+      return store.getState().conversations.a!;
+    };
+    const initial = await load();
+    const refresh = (item: Item, changes: Partial<Conversation> = {}) => {
+      conversation.mockResolvedValueOnce({
+        ...page,
+        turns: [{ ...running }],
+        incremental,
+        items: incremental ? [item] : [{ ...sibling }, item],
+        ...changes,
+      });
+      return load();
+    };
+    const extended = await refresh(reply("ab", true));
+    expect(extended.items.at(-1)).toMatchObject({ text: "ab" });
+    expect(conversationLayout(extended)).toBe(initial);
+    const continued = await refresh(reply("abc", true));
+    expect(conversationLayout(continued)).toBe(initial);
+    expect(conversationItemEdits(continued.items, initial.items)).toEqual([1]);
+    const corrected = await refresh(reply("edited", true));
+    expect(conversationLayout(corrected)).toBe(corrected);
+    const retargeted = await refresh({ ...reply("edited+", true), subagentId: "worker" });
+    expect(conversationLayout(retargeted)).toBe(retargeted);
+    const recreated = await refresh(reply("edited++", true), { recreatedItemIds: ["reply"] });
+    expect(conversationLayout(recreated)).toBe(recreated);
+    const resumed = await refresh(reply("edited+++", true));
+    expect(conversationLayout(resumed)).toBe(recreated);
+    const advanced = await refresh(reply("edited++++", true), { seq: 4 });
+    expect(conversationLayout(advanced)).toBe(advanced);
+    expect(conversationItemEdits(advanced.items, recreated.items)).toEqual([1]);
+    const done = await refresh(reply("edited+++++"), { seq: 4 });
+    expect(conversationLayout(done)).toBe(done);
+    expect(initial.items[1]).toEqual(reply("a", true));
+  },
+);
+
+it("reuses verified full-page rows but publishes corrections, removals and changed ranks", async () => {
+  const earlier = { ...reply("history"), id: "sibling", order: 0 };
+  const last = { ...reply("live", true), order: 2 };
+  const page = { agentId: "a", seq: 3, turns: [running], items: [earlier, reply("first"), last] };
+  const conversation = vi
+    .fn<HostClient["conversation"]>()
+    .mockResolvedValueOnce({ ...page, items: [earlier, { ...reply("first"), id: "middle" }, last] })
+    .mockResolvedValueOnce({
+      ...page,
+      turns: [{ ...running }],
+      items: [{ ...earlier }, { ...reply("first"), id: "middle" }, { ...last, text: "live output" }],
+    })
+    .mockResolvedValueOnce({
+      ...page,
+      seq: 5,
+      items: [
+        { ...earlier, createdAt: 7 },
+        { ...reply("edited"), id: "middle" },
+        { ...last, text: "live output" },
+      ],
+    })
+    .mockResolvedValueOnce({ ...page, seq: 6, items: [{ ...earlier, order: 4 }, last] });
+  const { store } = await start({ conversation });
+  const read = async () => {
+    await store.loadConversation("a", { silent: true });
+    const view = store.getConversation?.("a");
+    if (!view) throw new Error("Missing conversation");
+    return view;
+  };
+  const original = await read();
+  const extended = await read();
+  expect(extended.items[0]).toBe(original.items[0]);
+  expect(extended.turns).toBe(original.turns);
+  expect(conversationItemEdits(extended.items, original.items)).toEqual([2]);
+  const corrected = await read();
+  expect(corrected.items[0]?.createdAt).toBe(7);
+  expect(corrected.items[1]).toMatchObject({ text: "edited" });
+  expect(corrected.items[2]).toBe(extended.items[2]);
+  expect(conversationItemEdits(corrected.items, extended.items)).toEqual([0, 1]);
+  const removed = await read();
+  expect(removed.items.map((i) => i.id)).toEqual(["reply", "sibling"]);
+  expect(conversationItemEdits(removed.items, corrected.items)).toBeUndefined();
+  expect(original.items[2]).toMatchObject({ text: "live" });
+});
+
+it.each(["finish", "event", "cancel"])("keeps a large full-page refresh atomic across a yield (%s)", async (step) => {
+  const items = Array.from({ length: 5000 }, (_, order) => ({ ...reply("history"), order, id: String(order) }));
+  const page = { agentId: "a", seq: 3, turns: [running], items };
+  const fresh = {
+    ...structuredClone(page),
+    turns: step === "cancel" ? [running, { ...running, id: "next", index: 2 }] : [running],
+  };
+  fresh.items[3500]!.text = "correction";
+  const conversation = vi.fn<HostClient["conversation"]>().mockResolvedValueOnce(page).mockResolvedValueOnce(fresh);
+  const { store, send } = await start({ conversation });
+  await store.loadConversation("a");
+  const initial = store.getState().conversations.a!.items;
+  const paused = deferred<void>();
+  const release = deferred<void>();
+  vi.stubGlobal("scheduler", {
+    postTask: () => {
+      paused.resolve();
+      return release.promise;
+    },
+  });
+  const controller = new AbortController();
+  const read =
+    step === "cancel"
+      ? store.loadConversationAroundTurn!("a", 2, controller.signal)
+      : store.loadConversation("a", { silent: true });
+  await paused.promise;
+  expect(store.getConversation?.("a")?.items).toBe(initial);
+  if (step === "cancel") controller.abort();
+  if (step === "event") {
+    await send({ type: "item.upserted", seq: 4, item: { ...items[3500]!, text: "event" } });
+    expect(store.getConversation?.("a")?.items[3500]).toMatchObject({ text: "event" });
+  }
+  release.resolve();
+  await read;
+  const current = store.getState().conversations.a!.items;
+  expect(initial[3500]).toMatchObject({ text: "history" });
+  expect(fresh.items[3500]?.text).toBe("correction");
+  expect(fresh.items[0]).not.toBe(initial[0]);
+  expect(current[0]).toBe(initial[0]);
+  if (step === "cancel") expect(current).toBe(initial);
+  else if (step === "event") expect(current[3500]).toMatchObject({ text: "event" });
+  else {
+    expect(current[3500]).toMatchObject({ text: "correction" });
+    expect(conversationItemEdits(current, initial)).toEqual([3500]);
+  }
+});
+
+it("reuses a large HTTP page across a sparse correction, an unchanged response and a stale streaming row", async () => {
+  vi.stubGlobal("scheduler", { postTask: async () => undefined });
+  const urls: string[] = [];
+  const items = Array.from({ length: 5000 }, (_, order) => ({ ...reply("part", true), order, id: String(order) }));
+  const http = createHostClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async (url) => {
+      urls.push(String(url));
+      items[3500]!.text = urls.length === 2 || urls.length === 3 ? "part two" : "part";
+      return Response.json({ agentId: "a", turns: [running], items, seq: 3 });
+    },
+  });
+  const { store } = await start({ conversation: http.conversation });
+  const read = async () => {
+    await store.loadConversation("a", { silent: true });
+    return store.getState().conversations.a!;
+  };
+  const initial = await read();
+  const extended = await read();
+  expect(urls[1]).toContain("sinceSeq=3");
+  expect(extended.items[3500]).toMatchObject({ text: "part two" });
+  expect(extended.items[4999]).toBe(initial.items[4999]);
+  expect(conversationItemEdits(extended.items, initial.items)).toEqual([3500]);
+  expect(conversationLayout(extended)).toBe(initial);
+  expect((await read()).items).toBe(extended.items);
+  expect((await read()).items).toBe(extended.items);
+  expect(initial.items[3500]).toMatchObject({ text: "part" });
+  expect(urls).toHaveLength(4);
+});
+
+it("rechecks changed turn ranks between batches and abandons sparse hints for broad updates", async () => {
+  vi.stubGlobal("scheduler", { postTask: async () => undefined });
+  const items = Array.from({ length: 4096 }, (_, order) => ({
+    ...reply("first"),
+    order,
+    id: String(order),
+    turnId: order < 1024 ? "turn" : "other",
+  }));
+  const other = { ...running, id: "other", index: 2 };
+  const page = { agentId: "a", seq: 3, items, turns: [running, other] };
+  const changed = items.map((row, i) => (i < 65 ? { ...row, text: "corrected" } : row));
+  const conversation = vi
+    .fn<HostClient["conversation"]>()
+    .mockResolvedValueOnce(page)
+    .mockResolvedValueOnce({ ...page, items: changed })
+    .mockResolvedValueOnce({ ...page, items: changed, turns: [other, { ...running, index: 3 }] });
+  const { store } = await start({ conversation });
+  const read = async () => {
+    await store.loadConversation("a", { silent: true });
+    return store.getState().conversations.a!.items;
+  };
+  const initial = await read();
+  const corrected = await read();
+  expect(corrected[64]).toMatchObject({ text: "corrected" });
+  expect(conversationItemEdits(corrected, initial)).toBeUndefined();
+  const reordered = await read();
+  expect(reordered[0]).toBe(corrected[1024]);
+  expect(reordered.at(-1)).toBe(corrected[1023]);
+  expect(conversationItemEdits(reordered, corrected)).toBeUndefined();
+  expect(changed[0]?.id).toBe("0");
+});
+
+it("merges only proven tool details and leaves cached large pages immutable across a cursor gap", async () => {
+  vi.stubGlobal("scheduler", { postTask: async () => undefined });
+  const rows = Array.from({ length: 4096 }, (_, i) => ({ ...reply("body"), order: i + 2, id: String(i) }));
+  const tool = { ...fullTool, turnId: "turn" };
+  const compact = { ...preview, turnId: "turn" };
+  const page = { agentId: "a", seq: 3, turns: [{ ...running, index: 42 }], items: [compact, ...rows], hasMore: true };
+  const conversation = vi
+    .fn<HostClient["conversation"]>()
+    .mockResolvedValueOnce({ ...page, items: [tool, ...rows] })
+    .mockResolvedValueOnce({ ...page, seq: 4 })
+    .mockResolvedValueOnce({ ...page, seq: 7 });
+  const { store } = await start({ conversation });
+  const read = async () => {
+    await store.loadConversation("a", { silent: true });
+    return store.getState().conversations.a!.items;
+  };
+  const initial = await read();
+  expect((await read())[0]).toBe(tool);
+  const replaced = await read();
+  expect(replaced[0]).toBe(compact);
+  expect(replaced[1]).toBe(initial[1]);
+  expect(initial[0]).toBe(tool);
+  expect(page.items[0]).toBe(compact);
+  expect(store.getState().conversations.a?.hasMore).toBe(true);
+  expect(conversation).toHaveBeenCalledTimes(3);
+});
+
+it("attests sparse incremental changes in index order and falls back on structural edits", async () => {
+  const items = Array.from({ length: 512 }, (_, order) => ({ ...reply("body", true), order, id: String(order) }));
+  const page = { agentId: "a", seq: 3, turns: [running], items };
+  const delta = { ...page, incremental: true, turns: [{ ...running }] };
+  const conversation = vi
+    .fn<HostClient["conversation"]>()
+    .mockResolvedValueOnce(page)
+    .mockResolvedValueOnce({
+      ...delta,
+      items: [{ ...items[511]!, text: "body!" }, { ...items[12]!, text: "changed" }, { ...items[21]! }],
+    })
+    .mockResolvedValueOnce({
+      ...delta,
+      seq: 4,
+      items: [
+        { ...items[511]!, text: "body!!" },
+        { ...items[12]!, order: 600 },
+      ],
+    });
+  const { store } = await start({ conversation });
+  const read = async () => {
+    await store.loadConversation("a", { silent: true });
+    const view = store.getConversation?.("a");
+    if (!view) throw new Error("Missing conversation");
+    return view;
+  };
+  const initial = await read();
+  const sparse = await read();
+  expect(sparse.turns).toBe(initial.turns);
+  expect(conversationItemEdits(sparse.items, initial.items)).toEqual([12, 511]);
+  expect(sparse.items[21]).toBe(initial.items[21]);
+  const moved = await read();
+  expect(moved.items.at(-1)?.id).toBe("12");
+  expect(moved.items.at(-2)).toMatchObject({ id: "511", text: "body!!" });
+  expect(conversationItemEdits(moved.items, sparse.items)).toBeUndefined();
+});
+
 it("keeps hydrated tools and streamed text when a resume snapshot overlaps paged history", async () => {
   const tail = await paginated("a", { limit: 1 });
   const message = { ...reply("already visible", true), turnId: "t430", order: 2 };
@@ -1810,8 +2477,10 @@ it("keeps hydrated tools and streamed text when a resume snapshot overlaps paged
       { ...message, text: "already" },
     ],
   });
+  conversation.mockResolvedValueOnce({ ...(await paginated("a", { beforeTurn: 430, limit: 40 })), seq: 4 });
   await resume();
-  expect(conversation).toHaveBeenLastCalledWith("a", expect.objectContaining({ sinceSeq: 3, incremental: true }));
+  expect(conversation).toHaveBeenNthCalledWith(3, "a", expect.objectContaining({ sinceSeq: 3, incremental: true }));
+  expect(conversation).toHaveBeenLastCalledWith("a", expect.objectContaining({ beforeTurn: 430, limit: 40 }));
   const next = store.getConversation?.("a");
   expect(next?.turns[0]).toBe(first);
   expect(next?.items.slice(-2)).toMatchObject([{ output: "long" }, { text: "already visible" }]);

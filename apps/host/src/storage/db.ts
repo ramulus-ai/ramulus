@@ -14,7 +14,7 @@ import {
   validateMigrationChain,
   verifyLedger,
 } from "./migrations.ts";
-import { SCHEDULING_SCHEMA } from "./scheduling.ts";
+import { PENDING_RUN_INDEXES, SCHEDULING_SCHEMA } from "./scheduling.ts";
 import {
   assertCanInitialize,
   assertDatabasePresent,
@@ -27,12 +27,13 @@ export { listAppliedMigrations };
 
 export type Db = Database.Database & {
   snapshotRevision(): number;
+  scheduleRevision(): number;
   historyRevision(): number;
   stmt<P extends unknown[] = unknown[], R = unknown>(sql: string): Database.Statement<P, R>;
 };
 
 export const MIN_MIGRATABLE_VERSION = 17;
-export const SCHEMA_VERSION = 34;
+export const SCHEMA_VERSION = 35;
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -80,6 +81,30 @@ const pendingAgentFilter = `archived = 0 AND
 export function countPendingAgents(db: Db): number {
   return db.stmt<[], { n: number }>(`SELECT COUNT(*) AS n FROM agents WHERE ${pendingAgentFilter}`).get()?.n ?? 0;
 }
+
+// Share the exact expressions with the partial index. CASE also protects a scan without the index.
+// json_extract alone returns text for arrays and objects as well as genuine string identifiers.
+function nativeSubagentKey(field: "ownerAgentId" | "nativeId"): string {
+  const path = `$.nativeSubagent.${field}`;
+  return `CASE WHEN NOT json_valid(data) THEN NULL
+    WHEN json_type(data, '${path}') = 'text' THEN json_extract(data, '${path}') END`;
+}
+
+const subagentOwner = nativeSubagentKey("ownerAgentId");
+const subagentNativeId = nativeSubagentKey("nativeId");
+
+// Older databases may contain duplicate pairs. Preserve the first match in table order.
+export const NATIVE_SUBAGENT_LOOKUP_SQL = `SELECT data FROM agents
+  WHERE ${subagentOwner} = ? AND ${subagentNativeId} = ?
+  ORDER BY rowid LIMIT 1`;
+
+// Keep derived lookups out of historical migration steps. Existing databases
+// build them inside v35, after the WAL-consistent backup has succeeded.
+const LOOKUP_INDEXES = `
+CREATE INDEX IF NOT EXISTS agents_native_subagent ON agents(${subagentOwner}, ${subagentNativeId})
+  WHERE ${subagentOwner} IS NOT NULL AND ${subagentNativeId} IS NOT NULL;
+${PENDING_RUN_INDEXES}
+`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS host_identity (
@@ -2723,6 +2748,13 @@ export const MIGRATIONS: readonly SchemaMigration[] = [
       }
     },
   },
+  {
+    version: 35,
+    name: "index_native_subagents_and_pending_runs",
+    up(db) {
+      db.exec(LOOKUP_INDEXES);
+    },
+  },
 ];
 
 /** Advisory check in the replacement runtime while the current Host still owns its lease. */
@@ -2767,7 +2799,8 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
     db.pragma("foreign_keys = ON");
     db.pragma("busy_timeout = 5000");
     // A journal fsync must never get ahead of the SQLite commits it describes.
-    const upgrading = initVer > 0 && initVer < (options?.targetVersion ?? SCHEMA_VERSION);
+    const targetVersion = options?.targetVersion ?? SCHEMA_VERSION;
+    const upgrading = initVer > 0 && initVer < targetVersion;
     db.pragma(upgrading ? "synchronous = FULL" : "synchronous = NORMAL");
     db.pragma("temp_store = MEMORY");
     db.pragma("cache_size = -64000");
@@ -2776,9 +2809,9 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
     applySchemaAndMigrations({
       db,
       file,
-      schemaSql: SCHEMA,
+      schemaSql: targetVersion >= 35 ? SCHEMA + LOOKUP_INDEXES : SCHEMA,
       minMigratableVersion: MIN_MIGRATABLE_VERSION,
-      targetVersion: options?.targetVersion ?? SCHEMA_VERSION,
+      targetVersion,
       migrations: options?.migrations ?? MIGRATIONS,
       ...(options ? { options } : {}),
     });
@@ -2830,6 +2863,11 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
     ];
     let snapshotRevision = 0;
     let historyRevision = 0;
+    let scheduleRevision = 0;
+    db.function("ramulus_schedule_changed", () => {
+      scheduleRevision++;
+      return ++snapshotRevision;
+    });
     db.function("ramulus_snapshot_changed", () => ++snapshotRevision);
     db.function("ramulus_history_changed", () => ++historyRevision);
     // `snapshotAgents()` only reads `agents.data`; exclude history-only promoted counters
@@ -2842,8 +2880,9 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
       for (const action of ["insert", "update", "delete"]) {
         // Streaming item/turn writes update only `agents.last_seq`; skip invalidating snapshot cache for those.
         const clause = table === "agents" && action === "update" ? `update OF ${AGENT_SNAPSHOT_COLS}` : action;
+        const notify = table === "schedules" ? "ramulus_schedule_changed" : "ramulus_snapshot_changed";
         db.exec(`CREATE TEMP TRIGGER snapshot_${table}_${action} AFTER ${clause} ON main.${table}
-          BEGIN SELECT ramulus_snapshot_changed(); END`);
+          BEGIN SELECT ${notify}(); END`);
       }
     }
     const historyTables = ["projects", "workspaces", "agents", "agent_native_sessions"];
@@ -2855,6 +2894,7 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
       }
     }
     wrapped.snapshotRevision = () => snapshotRevision;
+    wrapped.scheduleRevision = () => scheduleRevision;
     wrapped.historyRevision = () => historyRevision;
     wrapped.stmt = <P extends unknown[] = unknown[], R = unknown>(sql: string) => prepareCached<P, R>(db, sql);
     const originalClose = db.close.bind(db);

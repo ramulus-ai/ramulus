@@ -8,6 +8,7 @@ import { repairCodexSubagents } from "./application/agents/codex-subagent-repair
 import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost, type HostInstance } from "./host.ts";
+import { createApp } from "./server.ts";
 import { createControlledAdapter } from "./testing/controlled-adapter.ts";
 
 const cleanup: (() => unknown)[] = [];
@@ -77,6 +78,83 @@ async function createParentAgent(h: ReturnType<typeof setupHost>) {
 }
 
 describe("Host native subagent child-Agent projection", () => {
+  it("accepts a dedicated native lookup miss without reading the 30000-Agent inventory", async () => {
+    const h = setupHost();
+    const { parentId, workspaceId, session } = await createParentAgent(h);
+    const { repo } = h.host;
+    repo.db
+      .prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 30000)
+      INSERT INTO agents (id, workspace_id, data)
+      SELECT 'bulk-' || i, ?, json_object('id', 'bulk-' || i, 'createdAt', i) FROM ids`)
+      .run(workspaceId);
+    const inventory = vi.spyOn(repo, "agents");
+    const lookup = vi.spyOn(repo, "nativeSubagentAgent");
+    try {
+      session.emit({ type: "subagent.started", subagentId: "fresh", parentToolCallId: "launch", title: "Review" });
+      await until(() => repo.items(parentId).some((i) => i.kind === "subagent" && i.subagentId === "fresh"));
+      expect(lookup).toHaveBeenCalledWith(parentId, "fresh");
+      expect(lookup).toHaveReturnedWith(null);
+      expect(inventory).not.toHaveBeenCalled();
+    } finally {
+      inventory.mockRestore();
+      lookup.mockRestore();
+      repo.db.prepare("DELETE FROM agents WHERE id GLOB 'bulk-*'").run();
+    }
+  });
+
+  it.each(["missing lookup method", "corrupt row"])(
+    "reuses the child after restart with a %s and only scans the inventory if lookup is unavailable",
+    async (condition) => {
+      const h = setupHost();
+      const { parentId, workspaceId, session } = await createParentAgent(h);
+      const { repo } = h.host;
+      const child = {
+        type: "subagent.started",
+        subagentId: "known",
+        parentToolCallId: "launch",
+        title: "Review",
+      } as const;
+      session.emit(child);
+      session.emit({ type: "subagent.done", subagentId: "known", status: "completed", summary: "Done" });
+      session.emit({ type: "turn.done", status: "completed", message: null });
+      await until(() => repo.agent(parentId)?.state === "idle");
+      const id = repo.nativeSubagentAgent(parentId, "known")!.id;
+      await h.host.close();
+      const adapter = createControlledAdapter();
+      const restarted = createHost(h.config, { adapters: [adapter], probeOnStart: false });
+      cleanup.push(() => restarted.close());
+      await restarted.executors.refresh();
+      restarted.runtime.startTurn(parentId, { text: "Resume", mentions: [] });
+      const next = await adapter.waitForSend(1);
+      const store = restarted.repo;
+      const missingLookup = condition === "missing lookup method";
+      if (missingLookup) {
+        Object.defineProperty(store, "nativeSubagentAgent", { configurable: true, value: undefined });
+      } else {
+        // An unreadable row ahead of the child must not force an inventory read.
+        store.db
+          .prepare("INSERT INTO agents (rowid, id, workspace_id, data) VALUES (-1, 'damaged', ?, '{')")
+          .run(workspaceId);
+      }
+      const inventory = vi.spyOn(store, "agents");
+      try {
+        next.emit(child);
+        await until(() => store.agent(id)?.state === "running");
+        expect(inventory).toHaveBeenCalledTimes(missingLookup ? 1 : 0);
+      } finally {
+        inventory.mockRestore();
+        if (missingLookup) Reflect.deleteProperty(store, "nativeSubagentAgent");
+        else store.db.prepare("DELETE FROM agents WHERE id = 'damaged'").run();
+      }
+      expect(
+        store
+          .agents()
+          .filter((a) => a.nativeSubagent?.nativeId === "known")
+          .map((a) => a.id),
+      ).toEqual([id]);
+    },
+  );
+
   it("scopes live tasks to the current session and clears them after late completion and close", async () => {
     const h = setupHost();
     const { parentId, session } = await createParentAgent(h);
@@ -765,6 +843,195 @@ describe("Host native subagent child-Agent projection", () => {
       expect.arrayContaining(["user_message", "reasoning", "plan", "tool_call", "agent_message"]),
     );
   }, 15_000);
+
+  it("skips durable writes for repeated nested metadata while preserving text, order and failure", async () => {
+    const h = setupHost();
+    const { parentId, session } = await createParentAgent(h);
+    const { repo, runtime } = h.host;
+    const callId = "cm";
+    const nestedCalls = Array.from({ length: 128 }, (_, index) => ({
+      id: `cm/${index}`,
+      name: "read",
+      status: "running" as const,
+    }));
+    const progress = {
+      type: "tool.updated",
+      callId,
+      title: null,
+      outputDelta: null,
+      diffs: null,
+      nestedCalls,
+    } as const;
+    session.emit({ type: "tool.started", callId, toolKind: "execute", title: "codemode", input: {}, locations: [] });
+    session.emit(progress);
+    const tool = () => runtime.items(parentId).find((item) => item.kind === "tool_call");
+    await until(() => tool()?.nestedCalls?.length === 128);
+    const seq = repo.lastSeq();
+    const writes = vi.spyOn(repo, "write");
+    for (let i = 0; i < 1000; i++) session.emit(progress);
+    session.emit({ ...progress, outputDelta: "result" });
+    await until(() => tool()?.output === "result");
+    expect(writes).not.toHaveBeenCalled();
+    writes.mockRestore();
+    const updates = () =>
+      repo.eventsSince(seq).filter((e) => e.type === "item.upserted" && e.item.kind === "tool_call");
+    expect(updates()).toHaveLength(0);
+    const final = nestedCalls.toReversed().map((call, i) => ({
+      ...call,
+      status: i === 0 ? ("failed" as const) : ("completed" as const),
+    }));
+    session.emit({ ...progress, nestedCalls: final, outputDelta: "!" });
+    session.emit({
+      type: "tool.done",
+      callId,
+      status: "failed",
+      nestedCalls: final,
+      output: null,
+      exitCode: 7,
+      diffs: null,
+    });
+    session.emit({ ...progress, outputDelta: "late" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => repo.agent(parentId)?.state === "idle");
+    expect(updates()).toHaveLength(2);
+    expect(tool()).toMatchObject({ status: "failed", nestedCalls: final, output: "result!", exitCode: 7 });
+  });
+
+  it("replays corrected tool output and retains spilled text when the last frame is empty", async () => {
+    const h = setupHost();
+    const { parentId, session } = await createParentAgent(h);
+    const { repo, commandOutputs, runtime } = h.host;
+    // Split a three-byte character at 64 KiB and a four-byte one at 128 KiB.
+    const original = `A${"x".repeat(65534)}界${"y".repeat(65531)}🌱${"z".repeat(13000)}界`;
+    const cases = [null, `B${original.slice(1)}`, "shorter", "界🌱Z", ""];
+    for (const [index, output] of cases.entries()) {
+      const callId = `output-${index}`;
+      session.emit({ type: "tool.started", callId, toolKind: "execute", title: "run", input: {}, locations: [] });
+      const update = { type: "tool.updated", callId, title: null, diffs: null } as const;
+      session.emit({ ...update, outputDelta: original.slice(0, -1) });
+      session.emit({ ...update, outputDelta: original.slice(-1) });
+      session.emit({ type: "tool.done", callId, status: "failed", output, exitCode: 17, diffs: null });
+      session.emit({ ...update, outputDelta: "late" });
+    }
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => repo.agent(parentId)?.state === "idle");
+    const tools = repo.items(parentId).filter((i) => i.kind === "tool_call");
+    expect(tools).toHaveLength(cases.length);
+    for (const [index, output] of cases.entries()) {
+      const item = tools.find((i) => i.callId === `output-${index}`)!;
+      const expected = output ?? original;
+      const bytes = Buffer.from(expected);
+      expect(item).toMatchObject({ status: "failed", exitCode: 17, outputTruncated: bytes.length > 40960 });
+      expect(commandOutputs.snapshot(parentId, item.id)).toMatchObject({
+        text: bytes.subarray(-65536).toString(),
+        totalBytes: bytes.length,
+        completed: true,
+        exitCode: 17,
+      });
+      for (const limit of bytes.length > 40960 ? [65536, 131072] : [1, 4]) {
+        let offset = 0;
+        let text = "";
+        for (;;) {
+          const page = await runtime.readToolOutput(parentId, item.id, offset, limit);
+          expect(page).toMatchObject({ itemId: item.id, offset, totalBytes: bytes.length });
+          expect(page.text).not.toContain("\uFFFD");
+          const step = Buffer.byteLength(page.text);
+          expect(step).toBeLessThanOrEqual(Math.max(limit, 4));
+          text += page.text;
+          offset += step;
+          expect(page.hasMore).toBe(offset < bytes.length);
+          if (!page.hasMore) break;
+          expect(step).toBeGreaterThan(0);
+        }
+        expect(text).toBe(expected);
+      }
+      if (output === "") {
+        expect(await h.host.toolOutputs.readPageAsync(parentId, item.id, 0, 1)).toMatchObject({
+          text: "",
+          totalBytes: 0,
+          hasMore: false,
+        });
+      } else if (output === "界🌱Z") {
+        // A legacy byte cursor inside 界 resumes at the next complete code point.
+        const seek = { text: "🌱", offset: 3, totalBytes: 8, hasMore: true };
+        expect(await runtime.readToolOutput(parentId, item.id, 1, 1)).toMatchObject(seek);
+        expect(await h.host.toolOutputs.readPageAsync(parentId, item.id, 1, 1)).toMatchObject(seek);
+        expect(await h.host.toolOutputs.readPageAsync(parentId, "missing", 1, 1, output)).toMatchObject(seek);
+      }
+    }
+  });
+
+  it("replaces an expanded command's snapshot before completing an equal-byte rewrite", async () => {
+    const h = setupHost();
+    const { parentId, session } = await createParentAgent(h);
+    const { commandOutputs, runtime } = h.host;
+    const callId = "rewrite";
+    session.emit({ type: "tool.started", callId, toolKind: "execute", title: "run", input: {}, locations: [] });
+    session.emit({ type: "tool.updated", callId, title: null, diffs: null, outputDelta: "old" });
+    const tool = () => runtime.items(parentId).find((item) => item.kind === "tool_call");
+    await until(() => tool()?.output === "old");
+    const id = tool()!.id;
+    const response = await createApp(h.host).request(`/api/agents/${parentId}/commands/${id}/output?stream=1`, {
+      headers: { authorization: `Bearer ${h.host.token}` },
+    });
+    expect(response.status).toBe(200);
+    expect(commandOutputs.subscriberCount(parentId, id)).toBe(1);
+    // Leave the initial SSE write pending while the terminal update arrives.
+    session.emit({ type: "tool.done", callId, status: "failed", output: "新", exitCode: 17, diffs: null });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => commandOutputs.snapshot(parentId, id)?.completed === true);
+    const frames = (await response.text())
+      .trim()
+      .split("\n\n")
+      .map((frame) => {
+        const [event, data] = frame.split("\n");
+        return { event, data: JSON.parse(data!.slice("data: ".length)) };
+      });
+    expect(frames).toMatchObject([
+      { event: "event: snapshot", data: { text: "old", totalBytes: 3, completed: false, seq: 1 } },
+      { event: "event: snapshot", data: { text: "新", totalBytes: 3, completed: false, seq: 2 } },
+      { event: "event: complete", data: { delta: "", completed: true, exitCode: 17, seq: 3 } },
+    ]);
+    expect(commandOutputs.subscriberCount(parentId, id)).toBe(0);
+    expect(await runtime.readToolOutput(parentId, id)).toMatchObject({ text: "新", totalBytes: 3 });
+  });
+
+  it("rejects excess command streams before opening SSE and keeps the oldest waiter until its real exit", async () => {
+    const h = setupHost();
+    const { parentId, session } = await createParentAgent(h);
+    const { commandOutputs } = h.host;
+    const oldest = vi.fn();
+    const leave = Array.from({ length: 256 }, (_, i) =>
+      commandOutputs.subscribe(parentId, `waiting-${i}`, i === 0 ? oldest : () => {}),
+    );
+    try {
+      const app = createApp(h.host);
+      const url = `/api/agents/${parentId}/commands/extra/output?stream=1`;
+      const headers = { authorization: `Bearer ${h.host.token}` };
+      const busy = await app.request(url, { headers });
+      expect(busy.status).toBe(503);
+      expect(await busy.json()).toMatchObject({ error: { code: "streams_busy" } });
+      expect(commandOutputs.subscriberCount(parentId, "extra")).toBe(0);
+      expect(commandOutputs.subscriberCount(parentId, "waiting-0")).toBe(1);
+      expect(oldest).not.toHaveBeenCalled();
+      const joined = commandOutputs.subscribe(parentId, "waiting-0", () => {});
+      expect(commandOutputs.subscriberCount(parentId, "waiting-0")).toBe(2);
+      joined();
+      leave[1]!();
+      const admitted = await app.request(url, { headers });
+      expect(admitted.status).toBe(200);
+      commandOutputs.complete(parentId, "extra", 0);
+      expect(await admitted.text()).toContain("event: complete");
+      commandOutputs.append(parentId, "waiting-0", "real output");
+      commandOutputs.complete(parentId, "waiting-0", 7);
+      expect(oldest).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ type: "complete", delta: "real output", exitCode: 7 }),
+      );
+    } finally {
+      for (const stop of leave) stop();
+      session.emit({ type: "turn.done", status: "completed", message: null });
+    }
+  });
 
   it("persists codemode nestedCalls across Host restart without spawning child subagents and cancels running nested calls on stop", async () => {
     const adapter = createFakeAdapter({

@@ -1,7 +1,7 @@
 /**
  * Reproducible, synthetic Workbench hot-path benchmark.
  *
- * Usage: node scripts/bench-workbench-performance.ts --output /tmp/summary.json
+ * Usage: node scripts/bench-workbench-performance.ts --output=summary.json [--replay]
  * The generated data contains no user text, paths, tokens, or Host credentials.
  */
 
@@ -179,7 +179,7 @@ function benchStreamingDeltaRate(size: number) {
     durations.push(performance.now() - started);
     current = next;
   }
-  return { size, deltaPerSecond: 60, samples: iterations, projection: summary(durations) };
+  return { size, clocked: false, samples: iterations, entryBuild: summary(durations) };
 }
 
 const samples: unknown[] = [];
@@ -189,7 +189,7 @@ const output = process.argv
   .find((arg) => arg.startsWith("--output="))
   ?.slice("--output=".length);
 const result = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   generatedAt: new Date().toISOString(),
   revision: process.env.GIT_COMMIT ?? "working-tree",
   transportProfile: "in-process-synthetic",
@@ -201,13 +201,31 @@ const result = {
     specialItems: ["agent_message", "user_message", "reasoning", "tool_call"],
     mutationScenarios: ["tail_append", "tail_replace", "prepend_history", "remove_tail", "recovery_replay"],
     deltaScenarios: ["contiguous_offset", "offset_gap", "duplicate_seq"],
-    hostTopologies: ["electron-local", "web-loopback", "lan", "relay"],
+    hostTopologies: ["in-process-synthetic"],
   },
   conversation: SIZES.map(benchEntries),
   companion: COMPANION_SIZES.map(benchCompanion),
-  streaming60Delta: [1_000, 10_000, 50_000].map(benchStreamingDeltaRate),
+  unpacedEntryBuilds: SIZES.map(benchStreamingDeltaRate),
   deltaChecks: benchDeltaScenarios(),
   instrumentationSamples: samples.length,
 };
+configureWorkbenchPerfInstrumentation();
+if (process.argv.includes("--replay")) {
+  const { createStreamReplay } = await import("../packages/workbench-ui/src/fixtures/stream-replay.ts");
+  const runs = [];
+  for (const size of SIZES) {
+    for (const scenario of ["normal", "gap", "replay", "disconnect", "suspend"] as const) {
+      if (size !== 1000 && scenario !== "normal") continue;
+      const replay = createStreamReplay(size);
+      try {
+        replay.store.start();
+        runs.push(await replay.run(scenario, 3600));
+      } finally {
+        replay.dispose();
+      }
+    }
+  }
+  Object.assign(result, { clockedSdkReplay: runs });
+}
 if (output) writeFileSync(output, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 });
 console.log(JSON.stringify(result, null, 2));

@@ -42,7 +42,7 @@ import { renderKatexSync, renderKatexToHtml } from "../rich/InlineMath.tsx";
 import { renderMermaidSvgForGenui } from "../rich/InlineMermaid.tsx";
 import { isUrlDecoded, markUrlDecoded } from "../rich/image-decode-cache.ts";
 import {
-  adjacentImagePrefetch,
+  cachedImagePrefetch,
   desiredWorkspaceThumbEdge,
   isLocalMediaHost,
   isSaveDataEnabled,
@@ -1012,7 +1012,7 @@ export default function DocumentPreview({
         loadFull: (sig) => readFullWorkspaceImg(sig, true),
         loadRawFull: (sig) => readRawWorkspaceImg(sig, true),
         ...(loadStreamUrl ? { loadStreamUrl } : {}),
-        prefetch: adjacentImagePrefetch(api, targetWs, (sig) => readFullWorkspaceImg(sig, false)),
+        prefetch: cachedImagePrefetch(api, targetWs, fullKey),
         onLocate: () =>
           openWorkspaceFileLink(api, {
             href: rawSrc,

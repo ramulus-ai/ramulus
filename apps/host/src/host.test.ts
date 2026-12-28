@@ -1609,6 +1609,56 @@ describe("http", () => {
     expect(() => loadToken(dir)).toThrow("Host token is empty");
   });
 
+  it("accepts only same-origin paired Studio asset forms without opening unrelated browser writes", async () => {
+    const h = setup();
+    const { workspaceId } = await ready(h);
+    const app = createApp(h.host);
+    const origin = "http://localhost";
+    const invitation = await app.request("/api/pair-codes", {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.host.token}` },
+    });
+    const { code } = (await invitation.json()) as { code: string };
+    const paired = await app.request("/api/pair", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    const cookie = paired.headers.get("set-cookie")?.split(";")[0] ?? "";
+    expect(cookie.length).toBeGreaterThan(0);
+    const file = new Blob(
+      [
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+          "base64",
+        ),
+      ],
+      { type: "image/png" },
+    );
+    const send = (path: string, source: string) => {
+      const form = new FormData();
+      form.append("file", file, "image.png");
+      return app.request(origin + path, { method: "POST", headers: { cookie, origin: source }, body: form });
+    };
+    const path = `/api/workspaces/${workspaceId}/studio/assets`;
+    expect((await send(path, "https://other.invalid")).status).toBe(403);
+    expect((await send("/api/commands", origin)).status).toBe(400);
+    expect((await send(path.replace(/assets$/, "camera"), origin)).status).toBe(400);
+    const client = createHostClient({
+      baseUrl: origin,
+      retryDelaysMs: [],
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        request.headers.set("origin", origin);
+        request.headers.set("cookie", cookie);
+        return app.request(request);
+      },
+    });
+    const asset = await client.studioImportAsset(workspaceId, file, "image.png");
+    expect(asset.name).toBe("image.png");
+    expect((await client.studioAssets(workspaceId)).map((a) => a.id)).toEqual([asset.id]);
+  });
+
   it("requires the token or a paired browser session", async () => {
     const h = setup();
     const app = createApp(h.host);

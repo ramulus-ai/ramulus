@@ -1,8 +1,11 @@
 // Frame-paced text reveal for live SSE/streaming updates: absorbs bursty network deltas into
 // 60/120fps motion with word/CJK boundary snapping, adaptive catch-up speed, and instant history/reduced-motion.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, use, useCallback, useEffect, useRef, useState } from "react";
 import { usePrefersReducedMotion } from "../model/use-resolved-theme.ts";
 import { useStreamHidden } from "./use-now.ts";
+
+/** Only active streams in this thread observe an interruption. */
+export const StreamReconnectContext = createContext(false);
 
 export function prefersReducedMotion(): boolean {
   return !!globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -36,7 +39,7 @@ interface FenceCursor {
  */
 export function advancePastActiveVisualFence(text: string, cur: number, cursor?: FenceCursor): number {
   if (cur <= 0 || cur >= text.length) return cur;
-  const resume = cursor && cursor.offset <= cur && (text === cursor.source || text.startsWith(cursor.source));
+  const resume = cursor && cursor.offset <= cur && text.slice(0, cursor.source.length) === cursor.source;
   let pos = resume ? cursor.offset : 0;
   let openChar = resume ? (cursor.marker ?? null) : null;
   let openLen = resume ? (cursor.length ?? 0) : 0;
@@ -125,7 +128,7 @@ function snapGraphemeEnd(text: string, end: number): number {
  * Snap reveal boundary to avoid splitting graphemes, short ASCII words, or stalling on
  * bare inline Markdown opener/closer delimiters (`*`, `**`, `~`, `~~`, `` ` ``) when content is buffered.
  */
-export function snapWordBoundary(text: string, index: number): number {
+export function snapWordBoundary(text: string, index: number, allowShortTail = false): number {
   let safe = snapCodePointEnd(text, index);
   if (safe <= 0 || safe >= text.length) return safe;
 
@@ -149,7 +152,9 @@ export function snapWordBoundary(text: string, index: number): number {
     const limit = Math.min(text.length, safe + 10);
     let end = safe;
     while (end < limit && /[A-Za-z0-9_]/.test(text[end] ?? "")) end++;
-    if (end < text.length && !/[A-Za-z0-9_]/.test(text[end] ?? "")) safe = end;
+    // A live packet can end mid-word. Only complete a short tail within
+    // one frame of the usual reading budget after sustained deliveries.
+    if (end < text.length ? !/[A-Za-z0-9_]/.test(text[end] ?? "") : allowShortTail && end - safe <= 3) safe = end;
   }
 
   // Include an immediately following closing inline delimiter so formatted spans settle in one smooth step.
@@ -173,7 +178,13 @@ export function snapWordBoundary(text: string, index: number): number {
 function firstRevealEnd(text: string): number {
   const fence = /^ {0,3}(?:`{3,}|~{3,})[^\n]*(?:\n|$)/.exec(text);
   if (fence) return advancePastActiveVisualFence(text, fence[0].length);
-  return snapWordBoundary(text, 1);
+  // Tokenizers often include one leading space. Do not spend the initial
+  // reveal on a collapsed space when the first glyph is already available.
+  return snapWordBoundary(text, text[0] === " " && /\S/.test(text[1] ?? "") ? 2 : 1);
+}
+
+function startsNextWord(text: string, cursor: number): boolean {
+  return text[cursor] === " " && /\S/.test(text[cursor - 1] ?? "") && /[A-Za-z0-9_]/.test(text[cursor + 1] ?? "");
 }
 
 const PREFIX_WINDOW = 32;
@@ -212,8 +223,14 @@ const VELOCITY_TAU_MS = 95;
 // Keep the normal reading cadence for small deltas. For a large buffered burst,
 // consume the excess over a short time window instead of queuing seconds of animation.
 const BURST_CATCHUP_MS = 140;
+// During sustained output the producer can outrun reading speed by an
+// order of magnitude. Keep several frames in reserve even at that rate.
+const FLOW_BUFFER_MS = BURST_CATCHUP_MS / 2;
 const NORMAL_BACKLOG_CHARS = 80;
 const READING_BUFFER_MS = 300;
+// Keep the longer jitter buffer for sparse or bursty links. After several
+// close deliveries the normal soft tail already covers multiple packets.
+const FREQUENT_DELIVERIES = 4;
 const MAX_PACKET_GAP_MS = 1000;
 // Let a foreground 120 Hz display advance on every frame, including on touch devices.
 const MIN_STEP_INTERVAL_MS = 8;
@@ -243,6 +260,7 @@ export function computeSmoothStreamCps(opts: {
   draining: boolean;
   drainRemainingMs?: number;
   deliveryGapMs?: number;
+  frequent?: boolean;
 }): number {
   const { backlog, arrivalCps, draining, drainRemainingMs = 0 } = opts;
   if (backlog <= 0) return STREAM_MIN_CPS;
@@ -257,8 +275,9 @@ export function computeSmoothStreamCps(opts: {
   // empty the buffer well before the next packet. Leave headroom for
   // jitter and never stretch the reveal to match a connection outage.
   const gap = opts.deliveryGapMs ?? 0;
-  const bufferMs =
-    gap > 0 && gap < MAX_PACKET_GAP_MS && backlog <= NORMAL_BACKLOG_CHARS
+  const bufferMs = opts.frequent
+    ? SOFT_TAIL_SECONDS * 1000
+    : gap > 0 && gap < MAX_PACKET_GAP_MS && backlog <= NORMAL_BACKLOG_CHARS
       ? Math.max(READING_BUFFER_MS, Math.min(READING_BUFFER_MS * 2, (gap * 2) / 3))
       : READING_BUFFER_MS;
   const readingCps = Math.min(
@@ -288,8 +307,10 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
   const rafRef = useRef<number | null>(null);
   const lastTsRef = useRef<number | null>(null);
   const arrivalCpsRef = useRef<number | null>(null);
+  const flow = useRef({ chars: 0, ms: 0 });
   const velocityCpsRef = useRef<number | null>(null);
   const lastArrivalTsRef = useRef<number | null>(null);
+  const frequent = useRef(0);
   const deliveryGapMsRef = useRef(0);
   const wasStreamingRef = useRef(streaming);
   const drainEndAtRef = useRef<number | null>(null);
@@ -298,6 +319,13 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
   // embeds. Only unfinished reveals need to wake up on visibility changes.
   const revealing = streaming || shownLen < text.length;
   const hidden = useStreamHidden(revealing);
+  const reconnecting = streaming && use(StreamReconnectContext);
+  const retryUntil = useRef(0);
+  useEffect(() => {
+    // Bound the tail to one normal settle window, even if the connection
+    // stays down. An ordinary pause between packets must not re-arm it.
+    retryUntil.current = reconnecting ? performance.now() + STREAM_SETTLE_MS : 0;
+  }, [reconnecting]);
   const fenceCursor = useRef<FenceCursor>({ source: "", offset: 0 });
   const wasHidden = useRef(hidden);
   const prefersReduced = usePrefersReducedMotion(revealing);
@@ -378,41 +406,120 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
     } else {
       drainEndAtRef.current = null;
     }
-    if (lastTsRef.current !== null && now - lastTsRef.current < MIN_STEP_INTERVAL_MS) {
+    // Compare deadlines directly. Subtracting fractional timestamps can turn
+    // an eligible 8 ms frame (e.g. 516.3 - 508.3) into a missed frame.
+    if (lastTsRef.current !== null && now < lastTsRef.current + MIN_STEP_INTERVAL_MS) {
       rafRef.current = requestAnimationFrame(tick);
       return;
     }
 
     // A blocked main thread should not pay back several missed frames of
     // rendering work in the first frame that can paint again.
-    const dt = lastTsRef.current === null ? 16 : Math.min(24, now - lastTsRef.current);
+    const elapsed = lastTsRef.current === null ? 16 : now - lastTsRef.current;
+    const dt = Math.min(24, elapsed);
     lastTsRef.current = now;
 
     const backlog = target.length - cur;
     const drainRemainingMs = draining && drainEndAtRef.current !== null ? Math.max(0, drainEndAtRef.current - now) : 0;
-    const targetCps = computeSmoothStreamCps({
+    const readingCps = computeSmoothStreamCps({
       backlog,
       arrivalCps: arrivalCpsRef.current ?? DEFAULT_ARRIVAL_CPS,
       deliveryGapMs: deliveryGapMsRef.current,
+      frequent: frequent.current >= FREQUENT_DELIVERIES,
       draining,
       drainRemainingMs,
     });
+    // Match a sustained producer before a large queue builds up. Both
+    // bounds fall away for a short burst, a small tail or an explicit drain.
+    const { chars, ms } = flow.current;
+    const producerCps =
+      !draining && backlog > NORMAL_BACKLOG_CHARS && ms >= RATE_SAMPLE_MS / 4
+        ? Math.min((chars * 1000) / ms, (backlog * 1000) / FLOW_BUFFER_MS)
+        : 0;
+    // At 30 Hz a steady stream delivers 33 ms of output per frame. Counting
+    // only 24 ms forever builds a second queue. Use the measured interval for
+    // sustained fast output, preserving at least half the jitter buffer.
+    // A stalled frame, an isolated burst or a drain keeps the normal cap.
+    const sustained =
+      producerCps > STREAM_MAX_CPS &&
+      ms >= RATE_SAMPLE_MS / 2 &&
+      elapsed <= RATE_SAMPLE_MS / 2 &&
+      lastArrivalTsRef.current !== null &&
+      now - lastArrivalTsRef.current <= RATE_SAMPLE_MS / 2;
+    const stepMs = sustained ? Math.min(elapsed, FLOW_BUFFER_MS / 2) : dt;
+    // Matching the producer alone never repays an earlier missed frame.
+    // Ease just the excess back into the buffer without a single large jump.
+    const reserve = Math.max(NORMAL_BACKLOG_CHARS, (producerCps * FLOW_BUFFER_MS) / 1000);
+    const catchUp = sustained
+      ? Math.min(producerCps / 4, (Math.max(0, backlog - reserve) * 1000) / BURST_CATCHUP_MS)
+      : 0;
+    // Once packet timing is stable, ease any backlog beyond one measured
+    // sample back into the reading range. Otherwise a reconnect can keep
+    // every subsequent word a full soft tail behind indefinitely. Multiple
+    // packets with the same timestamp provide no evidence of a steady rate.
+    const recoveryCps =
+      !draining && frequent.current === FREQUENT_DELIVERIES && ms >= RATE_SAMPLE_MS / 4
+        ? Math.min(STREAM_MAX_CPS, (backlog * 1000) / RATE_SAMPLE_MS)
+        : 0;
+    const targetCps = Math.max(readingCps, producerCps + catchUp, recoveryCps);
+    const starting = !draining && velocityCpsRef.current === null;
     let charsPerSec: number;
     if (draining || velocityCpsRef.current === null) {
       velocityCpsRef.current = targetCps;
       charsPerSec = targetCps;
     } else {
-      const alpha = 1 - Math.exp(-dt / VELOCITY_TAU_MS);
+      // Fast, sustained output already has a jitter buffer in producerCps.
+      // Ramp up within that window instead of adding another reading-speed
+      // delay. Keep the normal ease-out for short tails and packet gaps.
+      const accelerating = producerCps > Math.max(STREAM_MAX_CPS, velocityCpsRef.current);
+      const alpha = 1 - Math.exp(-dt / (accelerating ? FLOW_BUFFER_MS / 2 : VELOCITY_TAU_MS));
       velocityCpsRef.current += (targetCps - velocityCpsRef.current) * alpha;
       charsPerSec = velocityCpsRef.current;
     }
 
-    carryRef.current += (charsPerSec * dt) / 1000;
-    const step = Math.floor(carryRef.current);
+    // Only pace the already buffered tail during an actual transport retry.
+    // Limit the slowdown to one third for at most one settle window. Keep
+    // the original velocity for recovery and for the final drain.
+    const retryMs = retryUntil.current - now;
+    const pacingRetry =
+      !draining && retryMs > dt && frequent.current === FREQUENT_DELIVERIES && backlog <= NORMAL_BACKLOG_CHARS;
+    const pace = pacingRetry
+      ? Math.min(charsPerSec, Math.max(STREAM_MIN_CPS, (charsPerSec * 2) / 3, (backlog * 1000) / retryMs))
+      : charsPerSec;
+    const advance = (pace * stepMs) / 1000;
+    carryRef.current += advance;
+    // A word snap can borrow more than a 90/120 Hz frame during ramp-up.
+    // Repay it over subsequent frames without pausing a growing backlog.
+    // A leading space in a continuation deserves the same first visible
+    // word as a fresh message, even before there is a second rate sample.
+    const startsWord = startsNextWord(target, cur);
+    const firstWord = starting && startsWord && backlog <= NORMAL_BACKLOG_CHARS;
+    const floor = firstWord || (!draining && backlog > NORMAL_BACKLOG_CHARS && advance >= 1) ? 1 : 0;
+    const step = Math.max(floor, Math.floor(carryRef.current));
     if (step > 0) {
-      const nextLen = snapWordBoundary(target, Math.min(target.length, cur + step));
+      // A single inter-word space is invisible in prose. If the next word is
+      // already buffered, use its first glyph for the normal word snap and
+      // account for the space in the same step. Keep indentation and line
+      // breaks on their own cadence.
+      const end = snapWordBoundary(
+        target,
+        Math.min(target.length, cur + (startsWord ? Math.max(step, 2) : step)),
+        firstWord || (startsWord && !draining && frequent.current === FREQUENT_DELIVERIES),
+      );
+      // A trailing space between buffered words costs a character but adds no
+      // visible text. Paint it with the next word so a one-character surplus
+      // cannot push the next step into a second word and snap both at once.
+      const holdSpace =
+        !draining &&
+        frequent.current === FREQUENT_DELIVERIES &&
+        backlog <= NORMAL_BACKLOG_CHARS &&
+        end > cur + 1 &&
+        target[end - 1] === " " &&
+        /[A-Za-z0-9_]/.test(target[end - 2] ?? "") &&
+        /[A-Za-z0-9_]/.test(target[end] ?? "");
+      const nextLen = holdSpace ? end - 1 : end;
       // Keep bounded negative debt on word-snap overshoot so short words glide at an even cadence.
-      carryRef.current = Math.max(-MAX_OVERSHOOT_DEBT, carryRef.current - (nextLen - cur));
+      carryRef.current = Math.max(firstWord ? 0 : -MAX_OVERSHOOT_DEBT, carryRef.current - (end - cur));
       shownRef.current = nextLen;
       setShownLen(nextLen);
     }
@@ -439,7 +546,30 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
     if (streaming && isAppend && text.length > prevLen) {
       const deltaChars = text.length - prevLen;
-      const deltaMs = lastArrivalTsRef.current === null ? 250 : now - lastArrivalTsRef.current;
+      const lastArrival = lastArrivalTsRef.current;
+      const deltaMs = lastArrival === null ? 250 : now - lastArrival;
+      const close = lastArrival !== null && now > lastArrival && now <= lastArrival + RATE_SAMPLE_MS / 2;
+      const sampled = flow.current.ms >= RATE_SAMPLE_MS / 4;
+      // Weight characters and elapsed time together. A delayed packet and
+      // its close neighbour should have the same influence as regular input.
+      if (close) {
+        const decay = Math.exp(-deltaMs / RATE_SAMPLE_MS);
+        flow.current.chars = flow.current.chars * decay + deltaChars;
+        flow.current.ms = flow.current.ms * decay + deltaMs;
+      } else {
+        flow.current.chars = 0;
+        flow.current.ms = 0;
+      }
+      // Several commits can share one clock reading. They cannot establish
+      // a cadence, but a small continuation shouldn't break an established one.
+      const continuation =
+        now === lastArrival &&
+        frequent.current === FREQUENT_DELIVERIES &&
+        text.length - shownRef.current <= NORMAL_BACKLOG_CHARS;
+      if (!continuation) {
+        frequent.current =
+          close && deltaChars <= NORMAL_BACKLOG_CHARS ? Math.min(frequent.current + 1, FREQUENT_DELIVERIES) : 0;
+      }
       // If the next delivery overtook us, go back to catching up immediately.
       deliveryGapMsRef.current = shownRef.current >= prevLen && deltaChars <= NORMAL_BACKLOG_CHARS ? deltaMs : 0;
       // Catch-up speed belongs to the old backlog. Do not dump the next
@@ -448,6 +578,28 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
         velocityCpsRef.current = Math.min(STREAM_MAX_CPS, velocityCpsRef.current);
       }
       arrivalCpsRef.current = updateArrivalRateEwma(arrivalCpsRef.current, deltaChars, deltaMs);
+      // The first packet has no measured interval. Its conservative estimate
+      // can otherwise leave a whole word waiting behind the first word snap.
+      // Seed the pace once from two distinct intervals, retaining the jitter
+      // buffer and the normal reading limit. A lone burst cannot qualify.
+      const { chars, ms } = flow.current;
+      const backlog = text.length - shownRef.current;
+      // Initial SDK publications may land only a few milliseconds apart.
+      // Wait for a full sample even if it takes more than two intervals.
+      if (
+        frequent.current >= 2 &&
+        (frequent.current === 2 || !sampled) &&
+        ms >= RATE_SAMPLE_MS / 4 &&
+        backlog <= NORMAL_BACKLOG_CHARS
+      ) {
+        // A completed word may have already borrowed part of the first
+        // sample. Pace the next word over the measured interval. Keep the
+        // full buffer mid-word so one snap cannot reveal two words.
+        const windowMs = startsNextWord(text, shownRef.current) ? Math.min(FLOW_BUFFER_MS, ms) : FLOW_BUFFER_MS;
+        const pace = Math.min(STREAM_MAX_CPS, (chars * 1000) / ms, (backlog * 1000) / windowMs);
+        arrivalCpsRef.current = Math.max(arrivalCpsRef.current, pace);
+        velocityCpsRef.current = Math.max(velocityCpsRef.current ?? 0, pace);
+      }
       lastArrivalTsRef.current = now;
       drainEndAtRef.current = null;
     }
@@ -457,8 +609,11 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
       carryRef.current = 0;
       drainEndAtRef.current = null;
       arrivalCpsRef.current = null;
+      flow.current.chars = 0;
+      flow.current.ms = 0;
       velocityCpsRef.current = null;
       lastArrivalTsRef.current = null;
+      frequent.current = 0;
       deliveryGapMsRef.current = 0;
       if (shownRef.current !== text.length) {
         shownRef.current = text.length;

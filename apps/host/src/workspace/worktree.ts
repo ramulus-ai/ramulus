@@ -40,16 +40,12 @@ import { readWorkspaceDetails } from "./directory.ts";
 import { buildCloneGitEnv, GitCloneError, type ParsedGitCloneProgress, runGitClone } from "./git-clone.ts";
 import { hostGitLimiter } from "./git-limiter.ts";
 
-const DIRTY_FILES_CONCURRENCY = 4;
-const PREFETCH_TTL_MS = 2_000;
-
 interface GitRequestContext {
   signal?: AbortSignal | undefined;
   env?: NodeJS.ProcessEnv | undefined;
 }
 
 const gitRequestContext = new AsyncLocalStorage<GitRequestContext>();
-const prefetchedDirtyFiles = new Map<string, { promise: Promise<string[]>; expiresAt: number }>();
 
 /** Returns the AbortSignal scoped to the current async execution tree, if any. */
 export function currentGitAbortSignal(): AbortSignal | undefined {
@@ -151,7 +147,7 @@ export interface PorcelainWorktree {
   prunable: boolean;
 }
 
-async function computeDirtyFilesOf(repoPath: string, signal?: AbortSignal): Promise<string[]> {
+export async function dirtyFilesOf(repoPath: string, signal?: AbortSignal): Promise<string[]> {
   const res = await runGit(
     repoPath,
     ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignore-submodules=dirty"],
@@ -169,52 +165,6 @@ async function computeDirtyFilesOf(repoPath: string, signal?: AbortSignal): Prom
     if (/[RC]/.test(row.slice(0, 2))) i++;
   }
   return files;
-}
-
-function prefetchDirtyFilesBounded(paths: readonly string[], signal?: AbortSignal): void {
-  if (paths.length <= 1) return;
-  const now = Date.now();
-  // Sweep stale entries before queuing a new batch.
-  for (const [k, v] of prefetchedDirtyFiles) {
-    if (v.expiresAt <= now) prefetchedDirtyFiles.delete(k);
-  }
-  const resolvers = new Map<string, { resolve: (v: string[]) => void; reject: (err: unknown) => void }>();
-  for (const p of paths) {
-    let resFn!: (v: string[]) => void;
-    let rejFn!: (err: unknown) => void;
-    const promise = new Promise<string[]>((res, rej) => {
-      resFn = res;
-      rejFn = rej;
-    });
-    // Prevent unhandled rejections if the caller stops before consuming all entries.
-    promise.catch(() => {});
-    resolvers.set(p, { resolve: resFn, reject: rejFn });
-    prefetchedDirtyFiles.set(p, { promise, expiresAt: now + PREFETCH_TTL_MS });
-  }
-
-  let cursor = 0;
-  const runWorker = async () => {
-    while (cursor < paths.length) {
-      const target = paths[cursor++];
-      if (!target) continue;
-      const deferred = resolvers.get(target);
-      if (!deferred) continue;
-      if (signal?.aborted) {
-        deferred.reject(signal.reason ?? Object.assign(new Error("Git operation aborted"), { name: "AbortError" }));
-        continue;
-      }
-      try {
-        deferred.resolve(await computeDirtyFilesOf(target, signal));
-      } catch (err) {
-        deferred.reject(err);
-      }
-    }
-  };
-
-  const workers = Math.min(DIRTY_FILES_CONCURRENCY, paths.length);
-  for (let i = 0; i < workers; i++) {
-    void runWorker();
-  }
 }
 
 export interface FastGitWorktreeEntry {
@@ -414,11 +364,7 @@ export function readGitWorktreesFast(
   return { entries, registeredPaths, prunableCount, initializingCount, dirFingerprint };
 }
 
-export async function listWorktreesPorcelain(
-  repoPath: string,
-  signal?: AbortSignal,
-  options?: { prefetchDirty?: boolean },
-): Promise<PorcelainWorktree[]> {
+export async function listWorktreesPorcelain(repoPath: string, signal?: AbortSignal): Promise<PorcelainWorktree[]> {
   const effectiveSignal = resolveSignal(signal);
   const res = await runGit(
     repoPath,
@@ -465,22 +411,7 @@ export async function listWorktreesPorcelain(
     }
     items.push({ path: canonical, head, branch, bare, detached, locked, prunable });
   }
-  if (options?.prefetchDirty !== false) {
-    const activePaths = items.filter((wt) => !wt.prunable && existsSync(wt.path)).map((wt) => wt.path);
-    prefetchDirtyFilesBounded(activePaths, effectiveSignal);
-  }
   return items;
-}
-
-export async function dirtyFilesOf(repoPath: string, signal?: AbortSignal): Promise<string[]> {
-  const prefetched = prefetchedDirtyFiles.get(repoPath);
-  if (prefetched) {
-    prefetchedDirtyFiles.delete(repoPath);
-    if (prefetched.expiresAt > Date.now()) {
-      return prefetched.promise;
-    }
-  }
-  return computeDirtyFilesOf(repoPath, signal);
 }
 
 async function isDirtyWorkingTree(repoPath: string, signal?: AbortSignal): Promise<boolean> {
@@ -665,7 +596,7 @@ export async function removeGitWorktree(options: {
   let branchToDelete = options.deleteBranch ?? null;
   if (!branchToDelete && options.inferDeleteBranch && baseExists) {
     try {
-      const entries = await listWorktreesPorcelain(effectiveBase, undefined, { prefetchDirty: false });
+      const entries = await listWorktreesPorcelain(effectiveBase);
       const matched = entries.find((entry) => canonicalizePath(entry.path) === canonicalTarget);
       if (matched?.branch) branchToDelete = matched.branch;
     } catch {
@@ -708,6 +639,30 @@ export async function removeGitWorktree(options: {
   }
 }
 
+function filePathspecs(path: string, other?: string): string[] {
+  // Even a literal file path recurses if it is a directory on the other side.
+  if (!other?.startsWith(`${path}/`)) return [`:(literal)${path}`, `:(exclude,literal)${path}/`];
+
+  // For file -> file/nested, excluding file/ would hide the destination.
+  // Quote the last character too so Git matches a glob even for a plain name.
+  // Use single-byte classes where possible to avoid Windows path separators.
+  const pattern = path.replace(/[\\*?[]|.$/gsu, (char) =>
+    char.charCodeAt(0) > 127 || "\\!^".includes(char) ? `\\${char}` : `[${char}]`,
+  );
+  // Git also tries the pattern verbatim, which can be another file.
+  return [`:(glob)${pattern}`, `:(exclude,literal)${pattern}`];
+}
+
+function fileDiffArgs(commits: string[], path: string, source?: string): string[] {
+  const args = [...commits, ...filePathspecs(path, source)];
+  // Keep the source for similarity detection, but omit a modified source's own patch.
+  if (source) {
+    args.unshift("--diff-filter=RC", "--no-color", "--no-ext-diff");
+    args.push(...filePathspecs(source, path));
+  }
+  return args;
+}
+
 export async function diffGitRefs(options: {
   repoKey: string;
   repoPath: string;
@@ -720,22 +675,77 @@ export async function diffGitRefs(options: {
   targetRef: string;
   mode: "three-dot" | "two-dot";
   statOnly?: boolean;
+  includeFirstPatch?: boolean;
   path?: string;
   signal?: AbortSignal;
 }): Promise<WorktreeDiffResult> {
   const signal = resolveSignal(options.signal);
-  const range =
-    options.mode === "three-dot"
-      ? `${options.baseRef}...${options.targetRef}`
-      : `${options.baseRef}..${options.targetRef}`;
-  const diff = ["--literal-pathspecs", "-c", "core.quotePath=false", "diff"];
-  const commonArgs = [range, ...(options.path ? ["--", options.path.replaceAll("\\", "/")] : [])];
-  const [statRes, shortStatRes, mbRes, headRes, targetDirtyFiles] = await Promise.all([
-    runGit(options.repoPath, [...diff, "--numstat", "-z", ...commonArgs], 30_000, signal),
-    runGit(options.repoPath, [...diff, "--stat", ...commonArgs], 30_000, signal),
-    runGit(options.repoPath, ["merge-base", options.baseRef, options.targetRef], 30_000, signal),
-    runGit(options.repoPath, ["rev-parse", options.targetRef], 30_000, signal),
+  // Resolve both refs in one invocation. A branch may move while Git is queued,
+  // so neither the statistics nor the optional patch can use symbolic names.
+  const [refs, targetDirtyFiles] = await Promise.all([
+    runGit(
+      options.repoPath,
+      ["rev-parse", "--revs-only", "--end-of-options", `${options.baseRef}^{commit}`, `${options.targetRef}^{commit}`],
+      30_000,
+      signal,
+    ),
     dirtyFilesOf(options.targetPath, signal),
+  ]);
+  const [base, target, extra] = refs.stdout.trim().split(/\r?\n/);
+  if (
+    !refs.ok ||
+    !base ||
+    !target ||
+    extra ||
+    ![base, target].every((oid) => /^(?:[\da-f]{40}|[\da-f]{64})$/.test(oid))
+  ) {
+    throw new GitWorktreeError("git_diff_failed", "Failed to resolve worktree commits", refs.stderr);
+  }
+  const mbRes = await runGit(options.repoPath, ["merge-base", base, target], 30_000, signal);
+  const mergeBase = mbRes.ok ? mbRes.stdout.trim() : null;
+  if (options.mode === "three-dot" && !mergeBase) {
+    throw new GitWorktreeError("git_diff_failed", "Failed to resolve worktree merge base", mbRes.stderr);
+  }
+  const diff = ["-c", "core.quotePath=false", "diff"];
+  const commits = [options.mode === "three-dot" && mergeBase ? mergeBase : base, target, "--"];
+  let selected = options.path;
+  let sourcePath: string | undefined;
+  let isCopy = false;
+  let args = commits;
+  if (selected) {
+    // Git applies pathspecs before rename detection. Resolve the pair from names
+    // only, then limit both line counts and patch generation to that exact pair.
+    // A backslash can also be a literal byte in a Git path. In that case
+    // consult ordinary destinations too, before falling back to Windows syntax.
+    const requested = selected;
+    const windowsPath = requested.replaceAll("\\", "/");
+    const names = await runGit(
+      options.repoPath,
+      [...diff, "--name-status", ...(windowsPath === requested ? ["--diff-filter=RC"] : []), "-z", ...commits],
+      30_000,
+      signal,
+    );
+    if (!names.ok) throw new GitWorktreeError("git_diff_failed", "Failed to resolve worktree renames", names.stderr);
+    const records = names.stdout.split("\0");
+    selected = windowsPath;
+    for (let i = 0; i + 1 < records.length; ) {
+      const kind = records[i++]?.[0];
+      const source = kind === "R" || kind === "C" ? records[i++] : undefined;
+      const destination = records[i++];
+      if (destination !== requested && destination !== windowsPath) continue;
+      selected = destination;
+      sourcePath = source;
+      isCopy = kind === "C";
+      if (destination === requested) break;
+    }
+    args = fileDiffArgs(commits, selected, sourcePath);
+  }
+  // For a selected file Git appends the human stat after the last NUL.
+  // Combining the two keeps the lookup within the same command budget.
+  const [statRes, shortStatRes, selectedPatch] = await Promise.all([
+    runGit(options.repoPath, [...diff, "--numstat", "-z", ...(selected ? ["--stat"] : []), ...args], 30_000, signal),
+    selected ? null : runGit(options.repoPath, [...diff, "--stat", ...commits], 30_000, signal),
+    selected && !options.statOnly ? runGit(options.repoPath, [...diff, ...args], 30_000, signal) : null,
   ]);
   if (!statRes.ok) {
     throw new GitWorktreeError(
@@ -746,12 +756,19 @@ export async function diffGitRefs(options: {
   }
   const files: WorktreeDiffResult["files"] = [];
   const stats = statRes.stdout.split("\0");
+  const stat = selected ? (stats.pop() ?? "").trim() : shortStatRes?.ok ? shortStatRes.stdout.trim() : "";
   for (let i = 0; i < stats.length; i++) {
     const row = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(stats[i] ?? "");
     if (!row) continue;
     const [, addRaw, delRaw, path] = row;
     // For a rename or copy, --numstat -z emits an empty field, then old and new names.
-    if (!path) i += 2;
+    if (!path) {
+      if (!selected) {
+        if (!files.length) sourcePath = stats[i + 1];
+        else if (sourcePath && stats[i + 1] === sourcePath) isCopy = true;
+      }
+      i += 2;
+    }
     const filePath = path || stats[i];
     if (!filePath) continue;
     files.push({
@@ -762,9 +779,18 @@ export async function diffGitRefs(options: {
     });
   }
   let patch: string | null = null;
-  if (!options.statOnly) {
-    const patchRes = await runGit(options.repoPath, [...diff, ...commonArgs], 30_000, signal);
-    if (patchRes.ok) patch = patchRes.stdout;
+  const first = options.statOnly && options.includeFirstPatch && !options.path ? files[0]?.path : undefined;
+  if (!options.statOnly || first) {
+    const patchArgs = first ? fileDiffArgs(commits, first, sourcePath) : args;
+    const patchRes = selectedPatch ?? (await runGit(options.repoPath, [...diff, ...patchArgs], 30_000, signal));
+    if (patchRes.ok) {
+      patch = patchRes.stdout;
+      // Git calls the last use of a deleted source a rename. A path-limited
+      // diff sees only one use, but the overview identifies the first as a copy.
+      if ((first || selected) && isCopy) {
+        patch = patch.replace(/\nrename from ([^\n]*)\nrename to /, "\ncopy from $1\ncopy to ");
+      }
+    }
   }
   return {
     repoKey: options.repoKey,
@@ -772,9 +798,10 @@ export async function diffGitRefs(options: {
     targetWorkspaceId: options.targetWorkspaceId,
     baseBranch: options.baseBranch,
     targetBranch: options.targetBranch,
-    mergeBase: mbRes.ok ? mbRes.stdout.trim() : null,
-    targetHead: headRes.ok ? headRes.stdout.trim() : null,
-    stat: shortStatRes.ok ? shortStatRes.stdout.trim() : "",
+    mergeBase,
+    targetHead: target,
+    ...(first && patch !== null ? { firstPatchPath: first } : {}),
+    stat,
     files,
     patch,
     targetDirtyFiles,
@@ -983,6 +1010,7 @@ export async function getUpstreamStatus(
   repoPath: string,
   branch: string | null,
   signal?: AbortSignal,
+  compare: typeof revListAheadBehind = revListAheadBehind,
 ): Promise<{ upstream: string | null; ahead: number | null; behind: number | null }> {
   if (!branch) return { upstream: null, ahead: null, behind: null };
   const upRes = await runGit(
@@ -993,7 +1021,7 @@ export async function getUpstreamStatus(
   );
   if (!upRes.ok || !upRes.stdout.trim()) return { upstream: null, ahead: null, behind: null };
   const upstream = upRes.stdout.trim();
-  const counts = await revListAheadBehind(repoPath, upstream, branch, signal);
+  const counts = await compare(repoPath, upstream, branch, signal);
   return {
     upstream,
     ahead: counts?.ahead ?? null,

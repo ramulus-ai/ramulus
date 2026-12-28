@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { toCompanionRef } from "../companion/companion-ref.ts";
 import { Icon } from "../icons.tsx";
+import { sameDraftTargets } from "../state/draft-store.ts";
 import {
   allKeys,
   closeTab,
@@ -87,6 +88,28 @@ export function transferItems(api: ShellApi, key: string, pane: string, tabs: st
     items.push({ label: api.t("window.return"), run: () => moveView(api, { key, pane, back: true }) });
   if (items.length) items.push({ sep: true });
   return items;
+}
+
+// Keep this in sync with windowSummary, protectedState and bindWindowOwners.
+// Transfers and close/pagehide always flush and validate the complete live state.
+export function windowReportChanged(state: UiState, previous: UiState) {
+  return (
+    state.groups !== previous.groups ||
+    state.dest !== previous.dest ||
+    state.ws !== previous.ws ||
+    state.selectedCompanionRef !== previous.selectedCompanionRef ||
+    state.terms !== previous.terms ||
+    state.browsers !== previous.browsers ||
+    state.prefs.shortcuts !== previous.prefs.shortcuts ||
+    state.comp !== previous.comp ||
+    state.workspaceRegistration !== previous.workspaceRegistration ||
+    state.newDraftStash !== previous.newDraftStash ||
+    state.submissions !== previous.submissions ||
+    state.planSubmissions !== previous.planSubmissions ||
+    state.draftMaterials !== previous.draftMaterials ||
+    state.draftTokens !== previous.draftTokens ||
+    !sameDraftTargets(previous.drafts, state.drafts)
+  );
 }
 
 function protectedState(state: UiState) {
@@ -563,7 +586,7 @@ export function useDesktopWindows(api: ShellApi) {
     const detach = ui.subscribe((state, previous) => {
       if (state.groups !== previous.groups)
         releaseClosedSnapshots(new Set(Object.values(state.groups).flatMap(allKeys)));
-      schedule();
+      if (windowReportChanged(state, previous)) schedule();
     });
     const detachQueue = outboxStore.subscribe(schedule);
     const detachFiles = subscribeDirty(report);

@@ -151,3 +151,11 @@ export function useNow(active: boolean, ms = 1000): number {
   }, [effectiveMs]);
   return now;
 }
+
+/** Use the shared visible clock only while a countdown can still change. */
+export function useRemainingMs(expiresAt: number | null | undefined): number {
+  const deadline = expiresAt ?? 0;
+  const time = Date.now();
+  const now = useNow(deadline > time);
+  return Math.max(0, deadline - Math.max(now, time));
+}

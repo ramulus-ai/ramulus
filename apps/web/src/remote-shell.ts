@@ -21,9 +21,11 @@ import {
   scheduleBackgroundSuspend,
 } from "@ramulus/client";
 import {
-  type CachedHostTree,
+  CachedHostTree,
   HostBindingsDocument,
+  Id,
   isLoopbackHostname,
+  normalizePersistedDeviceCapabilities,
   normalizePersistedHostBindingsDocument,
   type RemoteHostBinding,
 } from "@ramulus/core";
@@ -39,7 +41,7 @@ import {
 import { extractInviteFromLocation } from "./web-launch.ts";
 
 const DEFAULT_WEB_REMOTE_BINDINGS_KEY = "ramulus.web.remoteBindings.v1";
-const MAX_BINDINGS_BYTES = 384 * 1024;
+const MAX_BINDINGS_UNITS = 384 * 1024;
 
 export function detectBrowserNetworkType(): "wifi" | "cellular" | "none" | "unknown" {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return "none";
@@ -52,10 +54,28 @@ export function detectBrowserNetworkType(): "wifi" | "cellular" | "none" | "unkn
   return "unknown";
 }
 
+// Web-only, optional fields on the existing row. Legacy clients strip them.
+// The generation changes on loss/replacement of authority, never on startup.
+const WebBindings = HostBindingsDocument.extend({
+  hosts: HostBindingsDocument.shape.hosts.element
+    .extend({
+      offlineGeneration: Id.optional(),
+      clearedThrough: CachedHostTree.shape.observedAt.optional(),
+    })
+    .array()
+    .max(32),
+});
+type WebRow = HostBindingsDocument["hosts"][number] & {
+  offlineGeneration?: string | undefined;
+  clearedThrough?: number | undefined;
+};
+type WebDocument = Omit<HostBindingsDocument, "hosts"> & { hosts: WebRow[] };
+
 export interface WebBindingsStorage {
-  load(): HostBindingsDocument;
-  save(document: HostBindingsDocument): void;
+  load(): WebDocument;
+  save(document: WebDocument): void;
   clear(): void;
+  exclusive?(work: () => void): Promise<void>;
 }
 
 function emptyBindingsDocument(): HostBindingsDocument {
@@ -110,7 +130,25 @@ export function watchLocalPairing(
 
 export function createWebBindingsStorage(storageKey = DEFAULT_WEB_REMOTE_BINDINGS_KEY): WebBindingsStorage {
   return {
-    load(): HostBindingsDocument {
+    async exclusive(work) {
+      // Serialize the entire read/modify/write across windows. Keep synchronous
+      // localStorage recovery available on insecure origins and restricted profiles.
+      let entered = false;
+      try {
+        const locks = globalThis.navigator?.locks;
+        if (locks?.request) {
+          await locks.request(storageKey, async () => {
+            entered = true;
+            work();
+          });
+          return;
+        }
+      } catch (error) {
+        if (entered) throw error;
+      }
+      work();
+    },
+    load(): WebDocument {
       let raw: string | null = null;
       try {
         raw = globalThis.localStorage?.getItem(storageKey) ?? null;
@@ -119,19 +157,30 @@ export function createWebBindingsStorage(storageKey = DEFAULT_WEB_REMOTE_BINDING
       }
       if (!raw || !raw.trim()) return emptyBindingsDocument();
       const parsedJson: unknown = JSON.parse(raw);
-      return HostBindingsDocument.parse(normalizePersistedHostBindingsDocument(parsedJson).value);
+      return WebBindings.parse(normalizePersistedHostBindingsDocument(parsedJson).value);
     },
-    save(document: HostBindingsDocument): void {
-      const validated = HostBindingsDocument.parse(document);
-      let serialized = JSON.stringify(validated);
-      if (serialized.length > MAX_BINDINGS_BYTES) {
-        const stripped: HostBindingsDocument = {
-          ...validated,
-          hosts: validated.hosts.map(({ binding, enabled }) => ({ binding, enabled })),
-        };
-        serialized = JSON.stringify(stripped);
+    save(document: WebDocument): void {
+      const validated = WebBindings.parse(document);
+      const serialized = JSON.stringify(validated);
+      if (!validated.hosts.some((row) => row.cached)) {
+        globalThis.localStorage?.setItem(storageKey, serialized);
+        return;
       }
-      globalThis.localStorage?.setItem(storageKey, serialized);
+      if (serialized.length <= MAX_BINDINGS_UNITS) {
+        try {
+          globalThis.localStorage?.setItem(storageKey, serialized);
+          return;
+        } catch {
+          // Retry without the optional offline fallback, preserving pairing and rotation.
+        }
+      }
+      globalThis.localStorage?.setItem(
+        storageKey,
+        JSON.stringify({
+          ...validated,
+          hosts: validated.hosts.map(({ cached: _cached, ...row }) => row),
+        }),
+      );
     },
     clear(): void {
       try {
@@ -144,14 +193,63 @@ export function createWebBindingsStorage(storageKey = DEFAULT_WEB_REMOTE_BINDING
 }
 
 interface WebRemoteHostsController {
+  treeGeneration(binding: RemoteHostBinding): string | undefined;
   remoteHosts: NonNullable<WorkbenchPlatform["remoteHosts"]>;
   saveBindings(hosts: { binding: RemoteHostBinding; enabled: boolean }[]): Promise<void>;
-  saveTree(binding: RemoteHostBinding, cached: CachedHostTree | undefined): void;
+  saveTree(binding: RemoteHostBinding, cached: CachedHostTree | undefined, committedThrough?: number): void;
   flushTrees(): void;
   adoptFirstPairing(document: HostBindingsDocument): void;
 }
 
-function createWebRemoteHosts(
+function capabilities({ grant }: RemoteHostBinding) {
+  return JSON.stringify(
+    normalizePersistedDeviceCapabilities(grant.capabilities, grant.agentDispatchWorkspaceIds).capabilities,
+  );
+}
+
+function sameTreeOwner(a: RemoteHostBinding, b: RemoteHostBinding): boolean {
+  return (
+    a.hostId === b.hostId &&
+    a.dataEpoch === b.dataEpoch &&
+    a.publicKey === b.publicKey &&
+    a.grant.id === b.grant.id &&
+    a.token === b.token &&
+    a.grant.revokedAt === b.grant.revokedAt &&
+    a.grant.hostMaintenance === b.grant.hostMaintenance &&
+    JSON.stringify(a.grant.management) === JSON.stringify(b.grant.management) &&
+    a.grant.scope === b.grant.scope &&
+    a.grant.devicePublicKey === b.grant.devicePublicKey &&
+    JSON.stringify(a.grant.paths) === JSON.stringify(b.grant.paths) &&
+    JSON.stringify(a.grant.agentDispatchWorkspaceIds) === JSON.stringify(b.grant.agentDispatchWorkspaceIds) &&
+    JSON.stringify(a.grant.workspaceIds) === JSON.stringify(b.grant.workspaceIds) &&
+    capabilities(a) === capabilities(b)
+  );
+}
+
+function sameAuthorization(a: RemoteHostBinding, b: RemoteHostBinding) {
+  return a === b || (a.grant.expiresAt === b.grant.expiresAt && sameTreeOwner(a, b));
+}
+
+function sameGeneration(a: WebRow, b: WebRow) {
+  return a.offlineGeneration === b.offlineGeneration && sameAuthorization(a.binding, b.binding);
+}
+
+function newGeneration() {
+  // getRandomValues also works on non-secure LAN origins.
+  return crypto.getRandomValues(new Uint32Array(4)).join("-");
+}
+
+function acceptsTree(binding: RemoteHostBinding, cached: CachedHostTree) {
+  return (
+    binding.grant.revokedAt === null &&
+    binding.grant.expiresAt > Date.now() &&
+    cached.grantId === binding.grant.id &&
+    cached.tree.host.id === binding.hostId &&
+    cached.tree.host.dataEpoch === binding.dataEpoch
+  );
+}
+
+export function createWebRemoteHosts(
   directory: HostDirectory,
   storage: WebBindingsStorage,
   options: {
@@ -161,23 +259,114 @@ function createWebRemoteHosts(
   } = {},
 ): WebRemoteHostsController {
   const fetchRoute = options.fetchRoute ?? defaultRouteFetch;
-  let bindings: HostBindingsDocument = options.initialBindings ?? emptyBindingsDocument();
+  let bindings: WebDocument = options.initialBindings ?? emptyBindingsDocument();
   let saveQueue: Promise<void> = Promise.resolve();
   let storageError: unknown = options.initialStorageError;
 
-  function save(update: (current: HostBindingsDocument) => HostBindingsDocument): Promise<void> {
-    const work = saveQueue.then(async () => {
-      if (storageError) throw storageError;
-      const next = update(bindings);
-      storage.save(next);
-      bindings = next;
-    });
-    saveQueue = work.catch(() => {});
-    return work;
+  // The SDK may finish work with an earlier binding object after a remove/add
+  // cycle. Remember its issuance even when all credential fields happen to match.
+  const issued = new WeakMap<RemoteHostBinding, string | undefined>();
+  const committed = new Map<string, number>();
+  const byHost = new Map<string, WebRow>();
+  // A metadata save may adopt another tab's fallback without the SDK
+  // observing it. A late callback for the old tree can carry the very same
+  // timestamp. Keep that ambiguity across re-reads without retaining trees.
+  const ambiguous = new WeakSet<CachedHostTree>();
+  function noteMerge(previous: WebRow, next: WebRow) {
+    const before = previous.cached;
+    const after = next.cached;
+    if (!before || !after || before === after || before.observedAt !== after.observedAt) return;
+    if (ambiguous.has(before) || JSON.stringify(before) !== JSON.stringify(after)) ambiguous.add(after);
   }
 
-  const queuedTrees = new Map<string, { binding: RemoteHostBinding; cached: CachedHostTree | undefined }>();
+  function remember(document: WebDocument) {
+    byHost.clear();
+    for (const row of document.hosts) {
+      byHost.set(row.binding.hostId, row);
+      issued.set(row.binding, row.offlineGeneration);
+    }
+  }
+  remember(bindings);
+
+  function enqueue(work: () => void): Promise<void> {
+    const result = saveQueue.then(() => (storage.exclusive ? storage.exclusive(work) : work()));
+    saveQueue = result.catch(() => {});
+    return result;
+  }
+
+  function save(update: (current: WebDocument) => WebDocument): Promise<void> {
+    return enqueue(() => {
+      if (storageError) throw storageError;
+      // Alias, route and pending-exchange edits must not bring back an old
+      // in-memory fallback, or silently replace a different tab's sign-in.
+      const current = storage.load();
+      // The SDK constructs redemption input in a different field order from the persisted schema.
+      const pending = HostBindingsDocument.shape.pending.parse(bindings.pending);
+      const rotation = HostBindingsDocument.shape.pendingRotation.parse(bindings.pendingRotation);
+      const prior = byHost;
+      if (
+        current.hosts.length !== prior.size ||
+        current.hosts.some((row) => {
+          const old = prior.get(row.binding.hostId);
+          return !old || !sameGeneration(old, row);
+        }) ||
+        JSON.stringify(current.pending) !== JSON.stringify(pending) ||
+        JSON.stringify(current.pendingRotation) !== JSON.stringify(rotation)
+      ) {
+        throw new HostRequestError(409, "host_connections_changed", "Host connection changed during review");
+      }
+      const next = update(current);
+      storage.save(next);
+      for (const [key, old] of prior) {
+        const retained = next.hosts.find((row) => row.binding.hostId === key);
+        if (retained && sameGeneration(retained, old)) {
+          noteMerge(old, retained);
+          continue;
+        }
+        queuedTrees.delete(key);
+        committed.delete(key);
+      }
+      bindings = next;
+      remember(next);
+    });
+  }
+
+  type Update = { base: WebRow; cached: CachedHostTree | undefined; observedAt: number | undefined };
+  const queuedTrees = new Map<string, Update>();
+  const savingFallback = new Map<string, Update>();
   let treeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function applyTree(row: WebRow, update: Update): WebRow {
+    const { base, cached, observedAt } = update;
+    const { cached: previous, ...rest } = row;
+    if (observedAt === undefined) {
+      // An expired grant cannot accept any writes. Avoid re-marking it on each boot.
+      if (!previous && (row.binding.grant.revokedAt !== null || row.binding.grant.expiresAt <= Date.now())) return row;
+      return { binding: row.binding, enabled: row.enabled, offlineGeneration: newGeneration() };
+    }
+    if (cached && !acceptsTree(row.binding, cached)) return row;
+    if (previous) {
+      if (previous.observedAt > observedAt) return row;
+      // An equal wall-clock timestamp proves no ordering. Only replace or
+      // retire the exact fallback known when this callback was queued.
+      if (
+        previous.observedAt === observedAt &&
+        (base.cached?.observedAt !== observedAt ||
+          ambiguous.has(base.cached) ||
+          JSON.stringify(previous) !== JSON.stringify(base.cached))
+      )
+        return row;
+    } else {
+      if (!cached) return row;
+      if (
+        row.clearedThrough !== undefined &&
+        (observedAt < row.clearedThrough ||
+          (observedAt === row.clearedThrough && row.clearedThrough !== base.clearedThrough))
+      )
+        return row;
+    }
+    return cached ? { ...rest, cached } : { ...rest, clearedThrough: observedAt };
+  }
 
   function flushTrees(): void {
     if (treeTimer !== undefined) {
@@ -187,24 +376,38 @@ function createWebRemoteHosts(
     const updates = new Map(queuedTrees);
     queuedTrees.clear();
     if (!updates.size) return;
-    void save((current) => ({
-      ...current,
-      hosts: current.hosts.map((row) => {
-        const update = updates.get(row.binding.hostId);
-        if (
-          !update ||
-          row.binding.grant.id !== update.binding.grant.id ||
-          row.binding.dataEpoch !== update.binding.dataEpoch
-        ) {
-          return row;
-        }
-        return {
-          binding: row.binding,
-          enabled: row.enabled,
-          ...(update.cached ? { cached: update.cached } : {}),
-        };
-      }),
-    })).catch(console.error);
+    for (const [key, update] of updates) if (update.cached) savingFallback.set(key, update);
+    void enqueue(() => {
+      if (storageError) return;
+      const durable = storage.load();
+      const retained = new Map<string, WebRow>();
+      const hosts = durable.hosts.map((row) => {
+        const key = row.binding.hostId;
+        const update = updates.get(key);
+        if (!update || !sameGeneration(row, update.base)) return row;
+        const next = applyTree(row, update);
+        if (next === row) noteMerge(update.base, row);
+        retained.set(key, next);
+        return next;
+      });
+      if (hosts.some((row, index) => row !== durable.hosts[index])) storage.save({ ...durable, hosts });
+      bindings = {
+        ...bindings,
+        hosts: bindings.hosts.map((row) => {
+          const saved = retained.get(row.binding.hostId);
+          if (!saved) return row;
+          const next = { ...saved, binding: row.binding, enabled: row.enabled };
+          byHost.set(row.binding.hostId, next);
+          return next;
+        }),
+      };
+    })
+      .finally(() => {
+        for (const [key, update] of updates) if (savingFallback.get(key) === update) savingFallback.delete(key);
+      })
+      .catch(() => {
+        // A denied/quota-limited storage backend must not block later binding changes.
+      });
   }
 
   let pairing = false;
@@ -272,17 +475,18 @@ function createWebRemoteHosts(
     }),
     resetCorruptedStorage: () =>
       pairOnce(async () => {
-        const work = saveQueue.then(async () => {
+        const work = enqueue(() => {
           if (treeTimer !== undefined) {
             clearTimeout(treeTimer);
             treeTimer = undefined;
           }
           queuedTrees.clear();
+          committed.clear();
+          byHost.clear();
           storage.clear();
           storageError = undefined;
           bindings = emptyBindingsDocument();
         });
-        saveQueue = work.catch(() => {});
         await work;
       }),
     setAlias: (key, alias) => directory.setAlias(key, alias),
@@ -290,12 +494,17 @@ function createWebRemoteHosts(
 
   return {
     remoteHosts,
+    treeGeneration(binding) {
+      const row = byHost.get(binding.hostId);
+      return row && sameTreeOwner(row.binding, binding) ? row.offlineGeneration : undefined;
+    },
     adoptFirstPairing(document) {
       if (pairing || storageError || bindings.hosts.length || bindings.pending || bindings.pendingRotation) return;
       if (!directory.replaceBindings) return;
       // The other tab has already committed the device. Hydrate this empty
       // directory in place without another redemption, write or page reload.
       bindings = document;
+      remember(document);
       void directory.replaceBindings(document.hosts).catch(() => {
         // The grant is durable. Reloading the app can restore it normally.
       });
@@ -314,16 +523,56 @@ function createWebRemoteHosts(
           ...(preserve ? { pendingRotation } : {}),
           hosts: hosts.map(({ binding, enabled }) => {
             const old = prior.get(binding.hostId);
-            const cached =
-              old?.binding.grant.id === binding.grant.id && old.binding.dataEpoch === binding.dataEpoch
-                ? old.cached
-                : undefined;
-            return { binding, enabled, ...(cached ? { cached } : {}) };
+            if (
+              !old ||
+              !sameTreeOwner(old.binding, binding) ||
+              (old.binding.grant.expiresAt !== binding.grant.expiresAt &&
+                Math.min(old.binding.grant.expiresAt, binding.grant.expiresAt) <= Date.now())
+            ) {
+              return { binding, enabled, offlineGeneration: newGeneration() };
+            }
+            const { cached, ...rest } = old;
+            return { ...rest, binding, enabled, ...(cached && acceptsTree(binding, cached) ? { cached } : {}) };
           }),
         };
       }),
-    saveTree(binding, cached) {
-      queuedTrees.set(binding.hostId, { binding, cached });
+    saveTree(binding, cached, committedThrough) {
+      const key = binding.hostId;
+      const base = byHost.get(key);
+      if (!base) return;
+      const known = issued.has(binding);
+      const changed = issued.get(binding) !== base.offlineGeneration;
+      if (known && changed) {
+        // A successful fresh snapshot can re-authorize the same SDK entry.
+        if (
+          binding !== base.binding ||
+          (!cached && committedThrough === undefined) ||
+          directory.hostState?.(key)?.connection !== "live"
+        )
+          return;
+      }
+      if (cached && cached.observedAt < (committed.get(key) ?? -Infinity)) return;
+      const pending = queuedTrees.get(key);
+      const saving = savingFallback.get(key);
+      // Normal IndexedDB commits require no synchronous storage or tree validation.
+      if (!sameAuthorization(base.binding, binding) || (cached && !acceptsTree(binding, cached))) return;
+      if (!known || changed) issued.set(binding, base.offlineGeneration);
+      if (committedThrough !== undefined) {
+        committed.set(key, Math.max(committedThrough, committed.get(key) ?? -Infinity));
+        if (!pending && !saving && !base.cached) return;
+      } else if (!cached) {
+        committed.delete(key);
+      }
+      const observedAt = cached?.observedAt ?? committedThrough;
+      const latest = pending ?? saving;
+      if (
+        latest?.cached &&
+        sameGeneration(base, latest.base) &&
+        observedAt !== undefined &&
+        (latest.cached.observedAt > observedAt || (!cached && latest.cached.observedAt === observedAt))
+      )
+        return;
+      queuedTrees.set(key, { base, cached, observedAt });
       if (!cached) flushTrees();
       else treeTimer ??= setTimeout(flushTrees, 1000);
     },
@@ -346,7 +595,7 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
   const storage = options.storage ?? createWebBindingsStorage();
   const fetchRoute = options.fetchRoute ?? defaultRouteFetch;
 
-  let initialBindings: HostBindingsDocument = emptyBindingsDocument();
+  let initialBindings: WebDocument = emptyBindingsDocument();
   let initialStorageError: unknown;
   try {
     initialBindings = storage.load();
@@ -366,10 +615,14 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
   let manager: WebRemoteHostsController | null = null;
   const store = createHostDirectoryStore(noLocalClient, fetchRoute, {
     initialHosts: initialBindings.hosts,
+    treeGeneration: (binding) =>
+      manager
+        ? manager.treeGeneration(binding)
+        : initialBindings.hosts.find((row) => row.binding === binding)?.offlineGeneration,
     remoteOnly: true,
     sharedSse: true,
     saveBindings: (rows) => manager?.saveBindings(rows) ?? Promise.resolve(),
-    saveTree: (binding, cached) => manager?.saveTree(binding, cached),
+    saveTreeFallback: (binding, cached, committedThrough) => manager?.saveTree(binding, cached, committedThrough),
   });
   manager = createWebRemoteHosts(store.directory, storage, {
     initialBindings,

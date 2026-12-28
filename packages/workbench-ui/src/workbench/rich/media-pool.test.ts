@@ -6,6 +6,7 @@ import {
   isUrlDecoded,
   markUrlDecoded,
   predecodeImageUrl,
+  warmPreviewImageBlob,
 } from "./image-decode-cache.ts";
 import { mediaUrlPool } from "./media-pool.ts";
 import { getPreparedImageBlobSync, prepareSvgTextBlob } from "./svg-utils.ts";
@@ -72,15 +73,83 @@ it("ignores a retired decode even when the same source is already being retried"
   vi.stubGlobal("Image", StubImage);
   const src = "blob:retry";
   const first = predecodeImageUrl(src);
+  const lateLoad = images[0]!.onload!;
   forgetDecodedImageUrl(src);
   const retry = predecodeImageUrl(src);
-  images[0]!.onload!();
+  expect(images[0]!.onload).toBeNull();
+  lateLoad();
   expect(await first).toBeNull();
   expect(isUrlDecoded(src)).toBe(false);
   expect(predecodeImageUrl(src)).toBe(retry);
   images[1]!.onload!();
   expect(await retry).toEqual({ width: 12, height: 8 });
   expect(images).toHaveLength(2);
+});
+
+it("shares a decode re-entered from src and holds the URL after the original warmer aborts", async () => {
+  const ac = new AbortController();
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:shared");
+  const images: StubImage[] = [];
+  let explicit!: ReturnType<typeof predecodeImageUrl>;
+  class StubImage {
+    naturalWidth = 16;
+    naturalHeight = 8;
+    onload: (() => void) | null = null;
+    set src(src: string) {
+      images.push(this);
+      if (images.length === 1) {
+        explicit = predecodeImageUrl(src);
+        ac.abort();
+      }
+    }
+  }
+  vi.stubGlobal("Image", StubImage);
+  expect(await warmPreviewImageBlob("test", "shared", new Blob(["pixels"]), ac.signal)).toBeNull();
+  mediaUrlPool.trimUnused();
+  expect(images).toHaveLength(1);
+  expect(mediaUrlPool.isLeased("blob:shared")).toBe(true);
+  expect(revoke).not.toHaveBeenCalled();
+  images[0]!.onload!();
+  expect(await explicit).toEqual({ width: 16, height: 8 });
+  expect(mediaUrlPool.isLeased("blob:shared")).toBe(false);
+  expect(isUrlDecoded("blob:shared")).toBe(true);
+  expect(await predecodeImageUrl("blob:shared", ac.signal)).toBeNull();
+  mediaUrlPool.trimUnused();
+  expect(revoke).toHaveBeenCalledExactlyOnceWith("blob:shared");
+});
+
+it("detaches on the last abort and drops a late decode without retiring a retry", async () => {
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const decode = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(undefined);
+  const remove = vi.fn();
+  class StubImage {
+    naturalWidth = 16;
+    naturalHeight = 8;
+    complete = true;
+    decode = decode;
+    removeAttribute = remove;
+  }
+  vi.stubGlobal("Image", StubImage);
+  const left = new AbortController();
+  const right = new AbortController();
+  const a = predecodeImageUrl("blob:late", left.signal);
+  const b = predecodeImageUrl("blob:late", right.signal);
+  left.abort();
+  expect(remove).not.toHaveBeenCalled();
+  right.abort();
+  expect(remove).toHaveBeenCalledExactlyOnceWith("src");
+  const retry = predecodeImageUrl("blob:late");
+  expect(await Promise.all([a, b])).toEqual([null, null]);
+  expect(await retry).toEqual({ width: 16, height: 8 });
+  forgetDecodedImageUrl("blob:late");
+  finish();
+  await pending;
+  expect(isUrlDecoded("blob:late")).toBe(false);
+  expect(decode).toHaveBeenCalledTimes(2);
 });
 
 it("decodes an already complete image once even when load fires during decode", async () => {

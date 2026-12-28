@@ -28,16 +28,24 @@ public class MainActivity extends BridgeActivity {
     registerPlugin(RamulusNativeChromePlugin.class);
     registerPlugin(RamulusLocalNetworkPlugin.class);
     registerPlugin(RamulusApkUpdatePlugin.class);
+    FrontendStartupProbe probe = FrontendStartupProbe.start();
     FrontendPatches frontend = FrontendPatches.forInstallation(this);
+    FrontendLaunch launch = null;
     if (frontend != null) {
       registerPlugin(RamulusFrontendPlugin.class);
-      frontend.prepare(bridgeBuilder);
+      launch = frontend.prepare(bridgeBuilder, probe);
     }
+    if (probe != null && launch == null) probe.selected();
     super.load();
 
     if (bridge != null && bridge.getWebView() != null) {
       RamulusNativeChromePlugin.configureWebView(bridge.getWebView());
+      if (launch != null) {
+        frontend.resume(this, bridge, launch, probe);
+        return;
+      }
       if (frontend != null) frontend.watch(this, bridge);
+      if (probe != null) probe.observe(this, bridge.getWebView());
     }
   }
 }

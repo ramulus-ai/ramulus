@@ -817,11 +817,14 @@ setInterval(() => {}, 1000);`,
     const childPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
     expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
 
+    // Shutdown can settle the pending launch before the child has exited.
+    // Observe its rejection before triggering cancellation.
+    const rejected = expect(launchPromise).rejects.toThrow(/shut down during launch/i);
     const startedAt = Date.now();
     await driver.shutdown();
     const elapsedMs = Date.now() - startedAt;
 
-    await expect(launchPromise).rejects.toThrow(/shut down during launch/i);
+    await rejected;
     // Must abort immediately instead of stalling for the 12s DevTools startup timeout.
     expect(elapsedMs).toBeLessThan(3_000);
     expect(() => process.kill(childPid, 0)).toThrow(/ESRCH/);

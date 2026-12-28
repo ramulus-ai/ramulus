@@ -7,6 +7,7 @@ import {
   isLocalMagpieEndpoint,
   magpieProfileDirectory,
   type NativeRateLimitSnapshot,
+  type NativeUsageRecord,
   type NativeUsageRootTarget,
   NativeUsageScanCache,
   type NativeUsageScanResult,
@@ -16,6 +17,8 @@ import {
   scanNativeUsage,
 } from "@ramulus/agents";
 import {
+  type AccountSummary,
+  type ExecutorInfo,
   estimateModelCostUsd,
   estimatePromptCacheSavingsUsd,
   type RateLimitSummary,
@@ -272,6 +275,14 @@ interface WorkspaceMatchEntry {
   normPath: string;
 }
 
+function nativeExecutorKey(executor: string): string {
+  return executor.toLowerCase();
+}
+
+function nativeSessionKey(executor: string, nativeId: string): string {
+  return `${nativeExecutorKey(executor)}:${nativeId}`;
+}
+
 function matchWorkspace(normCwd: string, workspaces: readonly WorkspaceMatchEntry[]): WorkspaceMatchEntry | null {
   if (!normCwd) return null;
   for (const ws of workspaces) {
@@ -329,6 +340,22 @@ interface LiveQuotaProbeResult {
   byExecutor: Map<string, RateLimitSummary>;
   byProfile: Map<string, RateLimitSummary>;
   gatewayQuotas: UsageExecutorQuota[];
+}
+
+function activeQuotaAccount(executor: ExecutorInfo): AccountSummary | undefined {
+  const active = executor.auth?.accounts.filter((account) => account.isActive);
+  return active?.length === 1 ? active[0] : undefined;
+}
+
+function quotaIdentity(executor: string, account: AccountSummary, index: number) {
+  return [
+    executor,
+    account.provider,
+    account.source,
+    account.id || index,
+    account.workspaceAccountId,
+    account.organizationId,
+  ];
 }
 
 function toUsageQuotaWindows(rl: RateLimitSummary | null | undefined): UsageQuotaWindow[] {
@@ -411,10 +438,13 @@ export class UsageAnalyticsService {
   #inflightNativeScan: { sinceMs: number; refresh: boolean; task: Promise<NativeUsageScanResult> } | null = null;
   #cachedLiveQuotas: { probedAt: number; result: LiveQuotaProbeResult } | null = null;
   #inflightLiveQuotas: { refresh: boolean; task: Promise<LiveQuotaProbeResult> } | null = null;
-  readonly #seededExecutorRateLimits = new Map<string, RateLimitSummary>();
+  #quotaGeneration = 0;
+  #quotaScope = "";
+  readonly #seededExecutorRateLimits = new WeakMap<AccountSummary, RateLimitSummary>();
 
   constructor(options: UsageAnalyticsServiceOptions) {
     this.#db = options.db;
+    this.#db.function("usage_executor_key", { deterministic: true }, nativeExecutorKey);
     this.#repo = options.repo;
     this.#executors = options.executors;
     this.#vault = options.vault;
@@ -591,7 +621,11 @@ export class UsageAnalyticsService {
     return endpoints;
   }
 
-  async #probeLiveQuotas(refresh: boolean, signal?: AbortSignal): Promise<LiveQuotaProbeResult> {
+  async #probeLiveQuotas(
+    executors: ExecutorInfo[],
+    refresh: boolean,
+    signal?: AbortSignal,
+  ): Promise<LiveQuotaProbeResult> {
     const empty: LiveQuotaProbeResult = { byExecutor: new Map(), byProfile: new Map(), gatewayQuotas: [] };
     if (!this.#enableLiveQuotas) return empty;
     const now = this.#now();
@@ -631,15 +665,14 @@ export class UsageAnalyticsService {
       const tasks: Promise<void>[] = [];
 
       const runtimeEnv = this.#executors?.runtimeEnv() ?? this.#env;
-      const executors = this.#executors?.list() ?? [];
       for (const ex of executors) {
         if (ex.id === "ramulus") continue;
         if (ex.readiness.status !== "ready" && ex.readiness.status !== "partial") continue;
         const adapter = this.#executors?.adapter(ex.id);
         const reader = adapter?.auth?.readRateLimits;
         if (!reader) continue;
-        const activeAcct = ex.auth?.accounts.find((a) => a.isActive) ?? ex.auth?.accounts[0] ?? null;
-        const seededRl = this.#seededExecutorRateLimits.get(ex.id) ?? null;
+        const activeAcct = activeQuotaAccount(ex);
+        const seededRl = activeAcct && this.#seededExecutorRateLimits.get(activeAcct);
         const cachedRl =
           seededRl && (!activeAcct?.rateLimits || seededRl.updatedAt >= activeAcct.rateLimits.updatedAt)
             ? seededRl
@@ -728,12 +761,12 @@ export class UsageAnalyticsService {
   }
 
   #collectQuotas(
+    executors: ExecutorInfo[],
     nativeRateLimits: readonly NativeRateLimitSnapshot[],
     live: LiveQuotaProbeResult,
   ): UsageExecutorQuota[] {
     const now = this.#now();
     const out: UsageExecutorQuota[] = [];
-    const executors = this.#executors?.list() ?? [];
 
     // 1. All authenticated native accounts across external executors (every account in multi-account/multi-provider pools).
     for (const ex of executors) {
@@ -741,8 +774,7 @@ export class UsageAnalyticsService {
       const auth = ex.auth;
       if (!auth || auth.accounts.length === 0) continue;
       const liveRl = live.byExecutor.get(ex.id) ?? null;
-      const activeAccounts = auth.accounts.filter((acct) => acct.isActive);
-      const activeAccount = activeAccounts.length === 1 ? activeAccounts[0] : undefined;
+      const activeAccount = activeQuotaAccount(ex);
 
       const occurrences = new Map<string, number>();
       const ids = new Set<string>();
@@ -776,14 +808,7 @@ export class UsageAnalyticsService {
 
         const plan = normalizePlanLabel(acct.plan);
         const accountLabel = acct.displayName ?? acct.email ?? null;
-        const identity = JSON.stringify([
-          ex.id,
-          acct.provider,
-          acct.source,
-          acct.id || idx,
-          acct.workspaceAccountId,
-          acct.organizationId,
-        ]);
+        const identity = JSON.stringify(quotaIdentity(ex.id, acct, idx));
         const ordinal = occurrences.get(identity) ?? 0;
         occurrences.set(identity, ordinal + 1);
         out.push({
@@ -1025,27 +1050,174 @@ export class UsageAnalyticsService {
     return out;
   }
 
+  #quotaExecutors() {
+    const executors = this.#executors?.list() ?? [];
+    // Discovery can observe a different login without an explicit switch request.
+    const scope = JSON.stringify(
+      executors.map((ex) => {
+        const account = activeQuotaAccount(ex);
+        return account ? quotaIdentity(ex.id, account, 0) : [ex.id, ex.auth?.activeAccountId];
+      }),
+    );
+    if (scope !== this.#quotaScope) {
+      this.#quotaScope = scope;
+      this.invalidateQuotas();
+    }
+    return executors;
+  }
+
   async #readQuotaSources(sinceMs: number | null, refresh: boolean, signal?: AbortSignal) {
+    const executors = this.#quotaExecutors();
+    const generation = this.#quotaGeneration;
     const [nativeScan, live] = await Promise.all([
       sinceMs === null ? null : this.#scanNative(sinceMs, refresh, signal),
-      this.#probeLiveQuotas(refresh, signal),
+      this.#probeLiveQuotas(executors, refresh, signal),
     ]);
-    return { nativeScan, quotas: this.#collectQuotas(nativeScan?.rateLimits ?? [], live) };
+    const current = this.#quotaExecutors();
+    // Never attach an earlier probe to the account that became active while we waited.
+    const valid = generation === this.#quotaGeneration ? live : this.#cachedLiveQuotas?.result;
+    const quotas = valid ? this.#collectQuotas(current, nativeScan?.rateLimits ?? [], valid) : [];
+    return { nativeScan, quotas };
   }
 
   seedExecutorRateLimit(executor: string, rateLimits: RateLimitSummary): void {
-    this.#seededExecutorRateLimits.set(executor, rateLimits);
-    this.#cachedLiveQuotas = null;
+    // Pool completion invalidates live reads immediately after seeding. Only the
+    // exact observed account can reuse its seed across that invalidation.
+    const info = this.#executors?.info(executor);
+    const account = info && activeQuotaAccount(info);
+    if (account) this.#seededExecutorRateLimits.set(account, rateLimits);
+    this.invalidateQuotas();
   }
 
   invalidateQuotas(): void {
+    this.#quotaGeneration++;
     this.#cachedLiveQuotas = null;
+    this.#inflightLiveQuotas = null;
   }
 
   async getQuotas(signal?: AbortSignal, refresh = false): Promise<UsageExecutorQuota[]> {
     // Live account & gateway quota probes only — never crawl external CLI disk logs in the background.
     const { quotas } = await this.#readQuotaSources(null, refresh, signal);
     return quotas;
+  }
+
+  #ramulusRows(since: number, now: number, allowed: ReadonlySet<string> | null): JoinedUsageRow[] {
+    if (allowed?.size === 0) return [];
+    const scope = allowed ? "AND a.workspace_id IN (SELECT value FROM json_each(?))" : "";
+    const params: (string | number)[] = [since, now];
+    if (allowed) params.push(JSON.stringify([...allowed]));
+    return this.#db
+      .stmt<(string | number)[], JoinedUsageRow>(
+        `SELECT
+           tu.turn_id,
+           tu.agent_id,
+           tu.input_tokens,
+           tu.output_tokens,
+           tu.cache_read_tokens,
+           tu.cache_write_tokens,
+           tu.cost_usd,
+           tu.recorded_at,
+           coalesce(
+             CASE WHEN json_valid(t.data) THEN coalesce(
+               json_extract(t.data, '$.usage.executor'), json_extract(t.data, '$.executor')) END,
+             nullif(a.executor, ''),
+             CASE WHEN json_valid(a.data) THEN json_extract(a.data, '$.executor') END
+           ) AS executor,
+           coalesce(
+             CASE WHEN json_valid(t.data) THEN coalesce(
+               json_extract(t.data, '$.runtimeModel.model'),
+               json_extract(t.data, '$.usage.model'),
+               json_extract(t.data, '$.model')) END,
+             CASE WHEN json_valid(a.data) THEN json_extract(a.data, '$.model') END
+           ) AS model,
+           CASE WHEN json_valid(t.data) THEN json_extract(t.data, '$.usage.reasoningTokens') END AS reasoning_tokens,
+           a.title AS agent_title,
+           a.native_executor AS agent_native_executor, a.native_id AS agent_native_id,
+           a.workspace_id, w.name AS workspace_name, w.project_id, p.name AS project_name
+         FROM turn_usage tu
+         LEFT JOIN agents a ON a.id = tu.agent_id
+         LEFT JOIN turns t ON t.id = tu.turn_id
+         LEFT JOIN workspaces w ON w.id = a.workspace_id
+         LEFT JOIN projects p ON p.id = w.project_id
+         WHERE tu.recorded_at BETWEEN ? AND ? ${scope}
+         ORDER BY tu.recorded_at ASC`,
+      )
+      .all(...params);
+  }
+
+  #scopedNativeRecords(records: NativeUsageRecord[], allowed: ReadonlySet<string> | null): NativeUsageRecord[] {
+    if (!allowed || !records.length) return records;
+    if (!allowed.size) return [];
+    // A cwd can narrow visibility but cannot override a hidden current or historical
+    // binding. Check both indexes even when no turn was billed in the requested range.
+    const candidates = new Map<string, [string, string]>();
+    for (const { executor, nativeId } of records) {
+      const key = nativeSessionKey(executor, nativeId);
+      if (!candidates.has(key)) candidates.set(key, [nativeExecutorKey(executor), nativeId]);
+    }
+    // Seek to the next distinct executor in each (executor, native_id) index. Fold
+    // only those spellings, then probe both indexes with exact pairs, keeping IDs case-sensitive.
+    const hidden = this.#db
+      .stmt<[string, string], { executor: string; native_id: string }>(
+        `WITH RECURSIVE current_names(name) AS (
+           SELECT min(native_executor) FROM agents WHERE native_id IS NOT NULL
+           UNION ALL
+           SELECT (SELECT min(native_executor) FROM agents WHERE native_id IS NOT NULL AND native_executor > n.name)
+           FROM current_names n WHERE n.name IS NOT NULL
+         ), historical_names(name) AS (
+           SELECT min(executor) FROM agent_native_sessions
+           UNION ALL
+           SELECT (SELECT min(executor) FROM agent_native_sessions WHERE executor > n.name)
+           FROM historical_names n WHERE n.name IS NOT NULL
+         ), spellings(name) AS (
+           SELECT name FROM current_names WHERE name IS NOT NULL
+           UNION SELECT name FROM historical_names WHERE name IS NOT NULL
+         ), requested(executor, native_id) AS MATERIALIZED (
+           SELECT value ->> 0, value ->> 1 FROM json_each(?)
+         ), candidates(executor, native_id) AS MATERIALIZED (
+           SELECT s.name, r.native_id FROM spellings s
+           JOIN requested r ON r.executor = usage_executor_key(s.name)
+         ), allowed(id) AS (SELECT value FROM json_each(?))
+         SELECT c.executor, c.native_id FROM candidates c
+         WHERE EXISTS (
+           SELECT 1 FROM agents a
+           WHERE a.native_id IS NOT NULL AND a.native_executor = c.executor AND a.native_id = c.native_id
+             AND a.workspace_id NOT IN (SELECT id FROM allowed)
+         ) OR EXISTS (
+           SELECT 1 FROM agent_native_sessions s JOIN agents a ON a.id = s.agent_id
+           WHERE s.executor = c.executor AND s.native_id = c.native_id
+             AND a.workspace_id NOT IN (SELECT id FROM allowed)
+         )`,
+      )
+      .all(JSON.stringify([...candidates.values()]), JSON.stringify([...allowed]));
+    if (!hidden.length) return records;
+    for (const row of hidden) candidates.delete(nativeSessionKey(row.executor, row.native_id));
+    return records.filter((rec) => candidates.has(nativeSessionKey(rec.executor, rec.nativeId)));
+  }
+
+  async #nativeWorkspaces(records: NativeUsageRecord[]) {
+    const cwds = new Set<string>();
+    for (const rec of records) if (rec.cwd) cwds.add(rec.cwd);
+    const matches = new Map<string, WorkspaceMatchEntry | null>();
+    if (!cwds.size) return matches;
+    // Include hidden roots so a nested workspace cannot fall through to its visible parent.
+    const projects = new Map(this.#repo.projects().map((p) => [p.id, p.name]));
+    const workspaces = await Promise.all(
+      this.#repo.workspaces().map(async (ws) => ({
+        id: ws.id,
+        name: ws.name,
+        projectId: ws.projectId,
+        projectName: projects.get(ws.projectId) ?? ws.name,
+        normPath: await normalizeCwdKey(ws.path),
+      })),
+    );
+    workspaces.sort((a, b) => b.normPath.length - a.normPath.length);
+    await Promise.all(
+      [...cwds].map(async (cwd) => {
+        matches.set(cwd, matchWorkspace(await normalizeCwdKey(cwd), workspaces));
+      }),
+    );
+    return matches;
   }
 
   async getSummary(rawRange: string = "30d", options?: GetUsageSummaryOptions): Promise<UsageSummaryReport> {
@@ -1070,53 +1242,22 @@ export class UsageAnalyticsService {
     const allowedWs = options?.allowedWorkspaceIds ?? null;
     const querySince = Math.min(cutoff, monthStartMs);
 
-    // 1. Read Ramulus SQLite `turn_usage` rows
-    // Extract only billing metadata. Returning full turn messages and repeating an Agent's
-    // entire JSON document for every row makes the heap grow with transcript size.
-    const ramulusRows =
-      sourceScope === "native"
-        ? []
-        : this.#db
-            .stmt<[number, number], JoinedUsageRow>(
-              `SELECT
-           tu.turn_id,
-           tu.agent_id,
-           tu.input_tokens,
-           tu.output_tokens,
-           tu.cache_read_tokens,
-           tu.cache_write_tokens,
-           tu.cost_usd,
-           tu.recorded_at,
-           coalesce(
-             CASE WHEN json_valid(t.data) THEN coalesce(
-               json_extract(t.data, '$.usage.executor'), json_extract(t.data, '$.executor')) END,
-             nullif(a.executor, ''),
-             CASE WHEN json_valid(a.data) THEN json_extract(a.data, '$.executor') END
-           ) AS executor,
-           coalesce(
-             CASE WHEN json_valid(t.data) THEN coalesce(
-               json_extract(t.data, '$.runtimeModel.model'),
-               json_extract(t.data, '$.usage.model'),
-               json_extract(t.data, '$.model')) END,
-             CASE WHEN json_valid(a.data) THEN json_extract(a.data, '$.model') END
-           ) AS model,
-           CASE WHEN json_valid(t.data) THEN json_extract(t.data, '$.usage.reasoningTokens') END AS reasoning_tokens,
-           a.title AS agent_title,
-           a.native_executor AS agent_native_executor,
-           a.native_id AS agent_native_id,
-           a.workspace_id AS workspace_id,
-           w.name AS workspace_name,
-           w.project_id AS project_id,
-           p.name AS project_name
-         FROM turn_usage tu
-         LEFT JOIN turns t ON t.id = tu.turn_id
-         LEFT JOIN agents a ON a.id = tu.agent_id
-         LEFT JOIN workspaces w ON w.id = a.workspace_id
-         LEFT JOIN projects p ON p.id = w.project_id
-         WHERE tu.recorded_at BETWEEN ? AND ?
-         ORDER BY tu.recorded_at ASC`,
-            )
-            .all(querySince, now);
+    const scanSince = sourceScope === "ramulus" ? null : querySince;
+    const refresh = Boolean(options?.refresh);
+    const { nativeScan, quotas } =
+      options?.includeQuotas === false
+        ? {
+            nativeScan: scanSince === null ? null : await this.#scanNative(scanSince, refresh, options.signal),
+            quotas: [],
+          }
+        : await this.#readQuotaSources(scanSince, refresh, options?.signal);
+    const records = nativeScan && allowedWs?.size !== 0 ? nativeScan.records : [];
+    const nativeWorkspaces = records.length ? await this.#nativeWorkspaces(records) : null;
+
+    // Read ownership after asynchronous work. Scope the shared scan per caller before
+    // either legacy replacement or deduplication can affect the report.
+    const nativeRecords = this.#scopedNativeRecords(records, allowedWs);
+    const ramulusRows = sourceScope === "native" ? [] : this.#ramulusRows(querySince, now, allowedWs);
 
     // Track native session keys already recorded in Ramulus `turn_usage` so `"all"` mode never double-counts.
     // Also detect legacy context-only sessions (all rows have 0 output, 0 cache, null cost) so richer
@@ -1133,7 +1274,7 @@ export class UsageAnalyticsService {
     const ramulusNativeSessions = new Map<string, RamulusNativeSessionMeta>();
     for (const row of sourceScope === "all" ? ramulusRows : []) {
       if (row.agent_native_executor && row.agent_native_id) {
-        const nativeKey = `${row.agent_native_executor.toLowerCase()}:${row.agent_native_id}`;
+        const nativeKey = nativeSessionKey(row.agent_native_executor, row.agent_native_id);
         const rowIsRich =
           Math.trunc(row.output_tokens || 0) > 0 ||
           Math.trunc(row.cache_read_tokens || 0) > 0 ||
@@ -1156,23 +1297,12 @@ export class UsageAnalyticsService {
       }
     }
 
-    // 2. Scan native local CLI sessions AND probe live account/gateway quotas concurrently
-    const scanSince = sourceScope === "ramulus" ? null : querySince;
-    const refresh = Boolean(options?.refresh);
-    const { nativeScan, quotas } =
-      options?.includeQuotas === false
-        ? {
-            nativeScan: scanSince === null ? null : await this.#scanNative(scanSince, refresh, options.signal),
-            quotas: [],
-          }
-        : await this.#readQuotaSources(scanSince, refresh, options?.signal);
-
     const supersededRamulusNativeKeys = new Set<string>();
-    if (sourceScope === "all" && nativeScan) {
+    if (sourceScope === "all" && nativeRecords.length) {
       const nativeKeysWithOutput = new Set<string>();
-      for (const rec of nativeScan.records) {
+      for (const rec of nativeRecords) {
         if (rec.outputTokens > 0 && rec.timestamp >= querySince && rec.timestamp <= now) {
-          nativeKeysWithOutput.add(`${rec.executor.toLowerCase()}:${rec.nativeId}`);
+          nativeKeysWithOutput.add(nativeSessionKey(rec.executor, rec.nativeId));
         }
       }
       for (const [nativeKey, meta] of ramulusNativeSessions) {
@@ -1379,7 +1509,7 @@ export class UsageAnalyticsService {
         }
         const nativeKey =
           row.agent_native_executor && row.agent_native_id
-            ? `${row.agent_native_executor.toLowerCase()}:${row.agent_native_id}`
+            ? nativeSessionKey(row.agent_native_executor, row.agent_native_id)
             : null;
         if (nativeKey && supersededRamulusNativeKeys.has(nativeKey)) {
           continue;
@@ -1416,41 +1546,18 @@ export class UsageAnalyticsService {
     }
 
     // Ingest Native CLI records (when source !== "ramulus")
-    if (nativeScan && sourceScope !== "ramulus") {
-      // Local usage rows already carry their workspace. Only native logs require filesystem lookups.
-      const projectsById = new Map(this.#repo.projects().map((p) => [p.id, p]));
-      const workspaceEntries: WorkspaceMatchEntry[] = (
-        await Promise.all(
-          this.#repo.workspaces().map(async (ws) => ({
-            id: ws.id,
-            name: ws.name,
-            projectId: ws.projectId,
-            projectName: projectsById.get(ws.projectId)?.name ?? ws.name,
-            normPath: await normalizeCwdKey(ws.path),
-          })),
-        )
-      ).sort((a, b) => b.normPath.length - a.normPath.length);
-      const uniqueCwds = new Set<string>();
-      for (const rec of nativeScan.records) {
-        if (rec.cwd) uniqueCwds.add(rec.cwd);
-      }
-      const normCwdMap = new Map<string, string>();
-      await Promise.all(
-        [...uniqueCwds].map(async (rawCwd) => {
-          normCwdMap.set(rawCwd, await normalizeCwdKey(rawCwd));
-        }),
-      );
-      for (const rec of nativeScan.records) {
-        const dedupKey = `${rec.executor.toLowerCase()}:${rec.nativeId}`;
+    if (nativeWorkspaces) {
+      for (const rec of nativeRecords) {
+        const dedupKey = nativeSessionKey(rec.executor, rec.nativeId);
         const superseded = supersededRamulusNativeKeys.has(dedupKey);
-        if (sourceScope === "all" && ramulusNativeSessions.has(dedupKey) && !superseded) {
-          sourceAccs.get(rec.source)?.dedupSessions.add(rec.nativeId);
-          continue;
-        }
         const ramMeta = superseded ? ramulusNativeSessions.get(dedupKey) : undefined;
-        const matchedWs = rec.cwd ? matchWorkspace(normCwdMap.get(rec.cwd) ?? "", workspaceEntries) : null;
+        const matchedWs = rec.cwd ? nativeWorkspaces.get(rec.cwd) : null;
         const effectiveWorkspaceId = ramMeta?.workspaceId ?? matchedWs?.id ?? null;
         if (allowedWs && (!effectiveWorkspaceId || !allowedWs.has(effectiveWorkspaceId))) {
+          continue;
+        }
+        if (sourceScope === "all" && ramulusNativeSessions.has(dedupKey) && !superseded) {
+          sourceAccs.get(rec.source)?.dedupSessions.add(rec.nativeId);
           continue;
         }
         const cwdLeaf = rec.cwd ? basename(rec.cwd) || rec.cwd : null;

@@ -21,6 +21,7 @@ interface InFlightEntry<V> {
   controller: AbortController;
   waiters: number;
   invalidated: boolean;
+  refreshPending: boolean;
 }
 
 function toAbortError(signal: AbortSignal): Error {
@@ -78,11 +79,14 @@ export class CachedFetcher<K = string, V = unknown> {
    * Returns a cached value if fresh, joins an active in-flight fetch for the same key,
    * or starts a new single-flight fetch.
    */
-  get(key: K, fetcher: (signal: AbortSignal) => Promise<V>, signal?: AbortSignal): Promise<V> {
+  get(key: K, fetcher: (signal: AbortSignal) => Promise<V>, signal?: AbortSignal, fresh = false): Promise<V> {
     if (signal?.aborted) {
       return Promise.reject(toAbortError(signal));
     }
 
+    // Forced reads can coalesce up to dispatch. After that the existing
+    // fetch may have observed state from before this caller's write.
+    if (fresh && !this.inFlight.get(key)?.refreshPending) this.invalidate(key);
     const cached = this.peek(key);
     if (cached !== undefined) {
       return Promise.resolve(cached);
@@ -96,10 +100,17 @@ export class CachedFetcher<K = string, V = unknown> {
         controller,
         waiters: 0,
         invalidated: false,
+        refreshPending: fresh,
       };
       let rawPromise: Promise<V>;
       try {
-        rawPromise = Promise.resolve(fetcher(controller.signal));
+        rawPromise = fresh
+          ? Promise.resolve().then(() => {
+              created.refreshPending = false;
+              controller.signal.throwIfAborted();
+              return fetcher(controller.signal);
+            })
+          : Promise.resolve(fetcher(controller.signal));
       } catch (err) {
         rawPromise = Promise.reject(err);
       }

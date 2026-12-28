@@ -68,6 +68,26 @@ impl Tool for ListWindowsTool {
         use ramulus_computer_core::tool_args::ArgsExt;
         let filter_pid = args.opt_u64("pid").map(|v| v as u32);
         let on_screen_only = args.bool_or("on_screen_only", false);
+        // Only the in-process native-pixel adapter can supply this marker.
+        // Stay inside normal list_windows admission (including revocation
+        // and private observation consent). The daemon checks the exact ID
+        // before it can use this one foreground candidate.
+        if cfg!(debug_assertions)
+            && args.get(ramulus_computer_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG) == Some(&Value::Bool(true))
+            && crate::desktop::desktop() == crate::desktop::Desktop::X11
+            && on_screen_only
+            && args.get("app").is_none()
+            && std::env::var("RAMULUS_COMPUTER_EXPERIMENTAL_INPUT_WINDOW").as_deref() == Ok("1")
+        {
+            if let Some(pid) = filter_pid {
+                let candidate = tokio::task::spawn_blocking(move || crate::x11::focused_input_window(pid)).await;
+                let Ok(candidate) = candidate else {
+                    return ToolResult::error("Window lookup failed");
+                };
+                let windows = candidate.iter().map(window_record_json).collect::<Vec<_>>();
+                return ToolResult::text("").with_structured(json!({ "input_probe": true, "windows": windows }));
+            }
+        }
         let mut windows = tokio::task::spawn_blocking(move || crate::wayland::list_windows_dispatch(filter_pid))
             .await
             .unwrap_or_default();

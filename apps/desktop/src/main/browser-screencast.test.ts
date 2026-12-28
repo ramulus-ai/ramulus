@@ -1,12 +1,43 @@
 import { EventEmitter } from "node:events";
 import type { NativeImage, WebContents } from "electron";
 import { expect, it, vi } from "vitest";
-import { BrowserScreencast, type BrowserSurface } from "./browser-screencast.ts";
+import { BrowserScreencast, type BrowserSurface, nativeSurface } from "./browser-screencast.ts";
 
 const options = { quality: 78, maxWidth: 1440, maxHeight: 900 };
 const image = () => ({
   getSize: () => ({ width: 1280, height: 800 }),
   toJPEG: vi.fn(() => Buffer.from("frame")),
+});
+
+it.each([
+  [70, 85, 70],
+  [70, 70, 85],
+])("reuses native encodes in viewer order %i, %i, %i", (...qualities) => {
+  const source = image();
+  const resized = image();
+  const native = Object.assign(source, { resize: vi.fn(() => resized) }) as unknown as NativeImage;
+  const paint = nativeSurface(native);
+  const frames = qualities.map((quality) => paint.jpeg({ ...options, quality }));
+  expect(source.toJPEG).toHaveBeenCalledTimes(2);
+  expect(frames[0]).toBe(frames[qualities.lastIndexOf(70)]);
+  paint.jpeg({ ...options, maxWidth: 640, quality: 70 });
+  expect(resized.toJPEG).toHaveBeenCalledOnce();
+  nativeSurface(native).jpeg({ ...options, quality: 70 });
+  expect(source.toJPEG).toHaveBeenCalledTimes(3);
+});
+
+it("bounds variants per paint, snapshots mutable parameters and bypasses oversized encodes", () => {
+  const source = image();
+  const paint = nativeSurface(source as unknown as NativeImage);
+  const limits = { ...options };
+  const first = paint.jpeg(limits);
+  limits.quality++;
+  expect(paint.jpeg(limits)).not.toBe(first);
+  for (const quality of [80, 81, 82]) paint.jpeg({ ...options, quality });
+  expect(paint.jpeg(options)).not.toBe(first);
+  source.toJPEG.mockReturnValue(Buffer.alloc(8 * 1024 * 1024 + 1));
+  for (let i = 0; i < 2; i++) paint.jpeg({ ...options, quality: 90 });
+  expect(source.toJPEG).toHaveBeenCalledTimes(8);
 });
 
 it("shares one offscreen paint and one JPEG encode, then restores the remaining viewer's rate", () => {

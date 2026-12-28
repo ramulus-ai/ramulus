@@ -291,6 +291,57 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     }
   });
 
+  it("fades only the scrolled edge below a short landscape worker notice and preserves the dock fade", () => {
+    const doc = document.implementation.createHTMLDocument();
+    const style = doc.createElement("style");
+    const sheets = ["thread", "orchestration", "mobile", "touch"].map((file) =>
+      readFileSync(resolve(STYLES_DIR, `${file}.css`), "utf8"),
+    );
+    style.textContent = [baseCss, ...sheets].join("\n");
+    doc.head.appendChild(style);
+    const root = doc.documentElement;
+    root.dataset.tier = "mobile";
+    root.style.setProperty("--sal", "24px");
+    root.style.setProperty("--sar", "16px");
+    // Use fresh descendants so happy-dom re-evaluates ancestor selectors on rotation.
+    const reading = ({ top = true, bottom = false, short = true, portrait = false, notice = true } = {}) => {
+      root.toggleAttribute("data-short-viewport", short);
+      doc.body.innerHTML = `
+        <div class="app" data-tier="mobile" data-mob-top-floating="true">
+          <div class="conv">
+            <div class="scroll-stage" data-scroll-top="${top}" data-scroll-bottom="${bottom}">
+              ${notice ? '<div class="conv-worker-strip is-mobile"></div>' : ""}
+              <div class="scroll"><div class="col"></div></div>
+            </div>
+            <div class="dock"></div>
+          </div>
+        </div>`;
+      doc.querySelector(".app")!.toggleAttribute("data-portrait", portrait);
+      return getComputedStyle(doc.querySelector(".scroll")!);
+    };
+
+    const tail = reading();
+    const strip = getComputedStyle(doc.querySelector(".conv-worker-strip")!);
+    expect(strip.position).not.toMatch(/absolute|fixed/);
+    expect(strip.flexShrink).toBe("0");
+    expect(strip.marginInline).toMatch(/24px.*16px/);
+    expect(tail.maskImage).toContain("transparent min(8px, 5%)");
+    expect(tail.maskImage).toContain("black min(16px, 10%)");
+    expect(tail.maskImage).not.toContain("transparent 100%");
+    expect(tail.scrollPaddingTop).toBe("min(16px, 10%)");
+    expect(getComputedStyle(doc.querySelector(".col")!).paddingTop).toBe("12px");
+
+    const history = reading({ bottom: true });
+    expect(history.maskImage).toContain("transparent min(8px, 5%)");
+    expect(history.maskImage).toContain("transparent 100%");
+    expect(reading({ top: false }).maskImage).toBe("none");
+    expect(reading({ portrait: true }).maskImage).toBe("none");
+    expect(reading({ short: false }).maskImage).toBe("none");
+    const header = reading({ notice: false });
+    expect(header.maskImage).not.toContain("transparent min(8px, 5%)");
+    expect(header.maskImage).not.toBe("none");
+  });
+
   it("starts phone headers at the status bar surface and keeps the shadow fade above the controls", () => {
     const mobile = readFileSync(resolve(STYLES_DIR, "mobile.css"), "utf8");
     const settings = readFileSync(resolve(STYLES_DIR, "settings.css"), "utf8");

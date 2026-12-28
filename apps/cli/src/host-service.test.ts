@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
-import { resolveCliLocalHostEntry } from "./host-service.ts";
+import { describe, expect, it, vi } from "vitest";
+import { createCliStatusReader, resolveCliLocalHostEntry } from "./host-service.ts";
 
 describe("resolveCliLocalHostEntry", () => {
   it("honors RAMULUS_HOST_ENTRY override first", () => {
@@ -24,4 +24,19 @@ describe("resolveCliLocalHostEntry", () => {
     const exists = (p: string) => p === devHost;
     expect(resolveCliLocalHostEntry(resolve("/repo/apps/cli/src"), {}, exists)).toBe(devHost);
   });
+});
+
+const createControl = vi.hoisted(() => vi.fn());
+vi.mock("@ramulus/host-service/client", () => ({ createLocalHostControl: createControl }));
+
+it("reuses authenticated service control without caching a stale Host observation", async () => {
+  const env = { RAMULUS_HOST_ENTRY: resolve("fixture/entry.mjs") };
+  const status = vi.fn().mockResolvedValueOnce({ state: "absent" }).mockResolvedValueOnce({ state: "running" });
+  createControl.mockReturnValueOnce({ status });
+  const read = createCliStatusReader(env);
+  await expect(read()).resolves.toEqual({ state: "absent" });
+  await expect(read()).resolves.toEqual({ state: "running" });
+  expect(status).toHaveBeenCalledTimes(2);
+  expect(createControl).toHaveBeenCalledTimes(1);
+  expect(createControl).toHaveBeenCalledWith(env.RAMULUS_HOST_ENTRY, env);
 });

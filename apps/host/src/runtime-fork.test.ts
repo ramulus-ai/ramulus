@@ -688,6 +688,47 @@ describe("Native fork writer handoff", () => {
     return { host, codex, agentId, open, fork };
   }
 
+  it.each([false, true])(
+    "keeps prepared context outside the transaction unless history changes (drift = %s)",
+    async (drift) => {
+      const { host, agentId, codex } = await setupWriter();
+      const reads: boolean[] = [];
+      const items = host.runtime.items.bind(host.runtime);
+      const read = vi.spyOn(host.runtime, "items").mockImplementation((id) => {
+        const result = items(id);
+        if (id !== agentId) return result;
+        reads.push(host.repo.db.inTransaction);
+        if (drift && reads.length === 1) {
+          const message = result.find((item) => item.kind === "user_message")!;
+          host.repo.write(() => host.repo.saveItem({ ...message, text: "revised history" }));
+        }
+        return result;
+      });
+      const fork = await host.runtime.forkAgent(agentId, undefined, { mode: "context_carry" });
+      read.mockRestore();
+      expect(reads).toEqual(drift ? [false, true] : [false]);
+      const card = host.repo.items(fork.agentId).find((item) => item.kind === "carried_context")!;
+      expect(card.bundle.markdown).toContain(drift ? "revised history" : "parent history");
+      expect(host.repo.agents().filter((a) => a.forkOf === agentId)).toHaveLength(1);
+      expect(codex.forks).toHaveLength(0);
+    },
+  );
+
+  it("discards prepared context when the source permission changes before commit", async () => {
+    const { host, agentId } = await setupWriter();
+    const items = host.runtime.items.bind(host.runtime);
+    vi.spyOn(host.runtime, "items").mockImplementationOnce((id) => {
+      const result = items(id);
+      const source = host.repo.agent(agentId)!;
+      host.repo.write(() => host.repo.saveAgent({ ...source, permissionMode: "read-only" }));
+      return result;
+    });
+    await expect(host.runtime.forkAgent(agentId, undefined, { mode: "context_carry" })).rejects.toMatchObject({
+      code: "busy",
+    });
+    expect(host.repo.agents().some((a) => a.forkOf === agentId)).toBe(false);
+  });
+
   it("publishes only after close and immediately resumes the child without replacing the parent", async () => {
     const { host, codex, agentId, open, fork } = await setupWriter();
     const parent = host.repo.agent(agentId)!.nativeRef!;
@@ -2208,6 +2249,7 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
     });
 
     // 1. /account/switch with profileId forwards profile env + extraArgs
+    const invalidateQuotas = vi.spyOn(host.usage, "invalidateQuotas");
     const swRes = await app.request(
       "/api/executors/cline/account/switch",
       {
@@ -2218,6 +2260,8 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
       loopbackEnv,
     );
     expect(swRes.status).toBe(200);
+    expect(invalidateQuotas).toHaveBeenCalled();
+    invalidateQuotas.mockClear();
     expect(switchCalls).toHaveLength(1);
     expect(switchCalls[0]).toMatchObject({
       accountId: "acct-2",
@@ -2254,6 +2298,7 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
     ).toBe(400);
 
     // 2. /account/logout with profileId forwards profile env + extraArgs, and without profileId keeps default env
+    expect(invalidateQuotas).not.toHaveBeenCalled();
     const loProfileRes = await app.request(
       "/api/executors/cline/account/logout",
       {
@@ -2264,6 +2309,8 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
       loopbackEnv,
     );
     expect(loProfileRes.status).toBe(200);
+    expect(invalidateQuotas).toHaveBeenCalled();
+    invalidateQuotas.mockClear();
     expect(logoutCalls[0]).toMatchObject({
       accountId: "acct-2",
       env: expect.objectContaining({ CLINE_DIR: profile.directory }),
@@ -2280,6 +2327,8 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
       loopbackEnv,
     );
     expect(loDefaultRes.status).toBe(200);
+    expect(invalidateQuotas).toHaveBeenCalled();
+    invalidateQuotas.mockRestore();
     expect(logoutCalls[1]?.extraArgs).toBeUndefined();
     expect(logoutCalls[1]?.env.CLINE_DIR).not.toBe(profile.directory);
 

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   type AccountSummary,
   type AgentAdapter,
@@ -922,6 +923,9 @@ interface PiNestedContainer {
   callId: string;
   subagentId: string | null;
   calls: NestedToolCall[];
+  publishedCalls: NestedToolCall[];
+  publishedDiffCount: number;
+  publishedLocationCount: number;
   diffs: FileDiff[];
   locations: Location[];
   locationKeys: Set<string>;
@@ -1853,6 +1857,9 @@ class PiSession implements AgentSession {
       callId,
       subagentId,
       calls: [],
+      publishedCalls: [],
+      publishedDiffCount: 0,
+      publishedLocationCount: 0,
       diffs: [],
       locations: [],
       locationKeys: new Set(),
@@ -1872,14 +1879,23 @@ class PiSession implements AgentSession {
   }
 
   #emitContainerUpdate(container: PiNestedContainer, outputDelta: string | null = null) {
+    // Calls are replaced, never mutated. Locations and diffs only append.
+    // A text-only update must not re-emit the last 128 calls or their metadata.
+    const callsChanged = !isDeepStrictEqual(container.calls, container.publishedCalls);
+    const locationsChanged = container.locations.length !== container.publishedLocationCount;
+    const diffsChanged = container.diffs.length !== container.publishedDiffCount;
+    if (!callsChanged && !locationsChanged && !diffsChanged && !outputDelta) return;
+    if (callsChanged) container.publishedCalls = container.calls.slice();
+    container.publishedLocationCount = container.locations.length;
+    container.publishedDiffCount = container.diffs.length;
     this.#core.emit({
       type: "tool.updated",
       callId: container.callId,
       title: null,
       outputDelta,
-      diffs: container.diffs.length > 0 ? [...container.diffs] : null,
-      ...(container.locations.length > 0 ? { locations: [...container.locations] } : {}),
-      nestedCalls: container.calls.map((c) => ({ ...c })),
+      diffs: diffsChanged ? [...container.diffs] : null,
+      ...(locationsChanged ? { locations: [...container.locations] } : {}),
+      ...(callsChanged ? { nestedCalls: container.publishedCalls } : {}),
       ...(container.subagentId ? { subagentId: container.subagentId } : {}),
     });
   }
@@ -1904,7 +1920,10 @@ class PiSession implements AgentSession {
 
       let targetIdx = -1;
       if (!isPlaceholder) {
-        targetIdx = container.calls.findIndex((c, i) => !matchedIndices.has(i) && c.id === rawId);
+        targetIdx =
+          container.calls[idx]?.id === rawId && !matchedIndices.has(idx)
+            ? idx
+            : container.calls.findIndex((c, i) => !matchedIndices.has(i) && c.id === rawId);
       }
       if (targetIdx < 0 && isPlaceholder) {
         // Reconcile Pi codemode's temporary `${toolCallId}/?` entry with an active or same-name call.
@@ -1935,17 +1954,28 @@ class PiSession implements AgentSession {
           : finalize && cur.id === placeholderId
             ? `${container.callId}/call-${idx + 1}`
             : cur.id;
-        const nextStatus: NestedToolCall["status"] =
-          finalize && status === "running"
-            ? cur.status === "running"
+        const nextStatus =
+          cur.status === "failed" || (cur.status !== "running" && status === "running")
+            ? cur.status
+            : finalize && status === "running"
               ? "cancelled"
-              : cur.status
-            : cur.status !== "running" && status === "running"
-              ? cur.status
               : status;
+        if (
+          nextId === cur.id &&
+          name === cur.name &&
+          nextStatus === cur.status &&
+          !parsed?.summary &&
+          !parsed?.locations.length &&
+          (durationMs === null || durationMs === cur.durationMs) &&
+          (costUsd === null || costUsd === cur.costUsd) &&
+          (!errText || errText === cur.error)
+        )
+          continue;
         container.calls[targetIdx] = {
           ...cur,
           id: nextId,
+          name,
+          toolKind: piToolKind(name),
           status: nextStatus,
           ...(cur.summary ? {} : parsed?.summary ? { summary: parsed.summary } : {}),
           ...(durationMs !== null ? { durationMs } : {}),
@@ -1975,6 +2005,17 @@ class PiSession implements AgentSession {
       }
     }
 
+    // A complete ordered snapshot may reorder calls. Partial detail lists
+    // retain the position of calls that were not included in this frame.
+    if (matchedIndices.size === container.calls.length) {
+      let expected = 0;
+      for (const index of matchedIndices) {
+        if (index !== expected++) {
+          container.calls = Array.from(matchedIndices, (i) => container.calls[i]).filter((call) => call !== undefined);
+          break;
+        }
+      }
+    }
     if (finalize) {
       for (let i = 0; i < container.calls.length; i++) {
         const cur = container.calls[i];
@@ -2146,6 +2187,8 @@ class PiSession implements AgentSession {
       }
       case "tool_execution_start": {
         const callId = str(frame.toolCallId);
+        if (this.#tools.get(callId)?.settled || (parentToolCallId && this.#tools.get(parentToolCallId)?.settled))
+          return;
         const name = str(frame.toolName);
         const args = obj(frame.args);
         const isNestedInNonSubagent = Boolean(parentToolCallId && !this.#activeSubagents.has(parentToolCallId));
@@ -2174,8 +2217,9 @@ class PiSession implements AgentSession {
             status: "running",
             ...(locations.length > 0 ? { locations } : {}),
           };
-          if (existingIdx >= 0) {
-            container.calls[existingIdx] = { ...container.calls[existingIdx], ...nextCall };
+          const previous = container.calls[existingIdx];
+          if (previous) {
+            container.calls[existingIdx] = { ...previous, ...nextCall, status: previous.status };
           } else if (container.calls.length < MAX_NESTED_CALLS) {
             container.calls.push(nextCall);
           }
@@ -2251,7 +2295,7 @@ class PiSession implements AgentSession {
           return;
         }
         const callId = str(frame.toolCallId);
-        if (!callId) return;
+        if (!callId || this.#tools.get(callId)?.settled) return;
         const partial = obj(frame.partialResult);
         const partialText = contentText(partial.content);
         let outputDelta: string | null = null;
@@ -2284,6 +2328,7 @@ class PiSession implements AgentSession {
         const callId = str(frame.toolCallId);
         this.#toolOutputPrev.delete(callId);
         const tool = this.#tools.get(callId);
+        if (tool?.settled) return;
         if (tool) tool.settled = true;
         const failed = frame.isError === true;
         const resultObj = obj(frame.result);
@@ -2308,6 +2353,7 @@ class PiSession implements AgentSession {
 
         if (parentToolCallId && !this.#activeSubagents.has(parentToolCallId)) {
           const containerId = this.#resolveNestedContainerId(parentToolCallId);
+          if (this.#tools.get(containerId)?.settled) return;
           const containerOwner =
             this.#tools.get(containerId)?.subagentId ?? this.#resolveOwningSubagent(parentToolCallId);
           const container = this.#ensureNestedContainer(containerId, containerOwner);
@@ -2317,7 +2363,7 @@ class PiSession implements AgentSession {
           if (existingCall) {
             container.calls[idx] = {
               ...existingCall,
-              status: failed ? "failed" : "completed",
+              status: failed || existingCall.status === "failed" ? "failed" : "completed",
               ...(durationMs !== null ? { durationMs } : {}),
               ...(errText ? { error: errText } : {}),
             };

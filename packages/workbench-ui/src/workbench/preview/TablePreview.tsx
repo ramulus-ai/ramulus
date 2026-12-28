@@ -8,6 +8,7 @@ import { type CSSProperties, memo, useCallback, useDeferredValue, useEffect, use
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useShell } from "../../shell/context.ts";
+import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import type { MenuItem } from "../../ui/overlays.tsx";
 import { clipTableBody } from "../../ui/table-scroll.ts";
@@ -22,14 +23,13 @@ import {
   parseCsvInWorker,
   parseCsvSync,
 } from "./parse-client.ts";
-import { usePreviewPosition } from "./preview-position.ts";
+import { usePreviewPosition, usePreviewRowAnchor } from "./preview-position.ts";
 import type { PreviewSheet, TableCell } from "./table.ts";
 
 const VIRTUALIZE_THRESHOLD = 60;
 const HORIZONTAL_VIRTUALIZE_THRESHOLD = 24;
 const COLUMNS_PER_PAGE = 32;
 const ROW_NUM_COL_WIDTH = 52;
-const TABLE_ROW_HEIGHT = 32;
 const DEFAULT_VIRTUAL_RECT = { width: 960, height: 720 };
 
 const COL_SPACER_TH_STYLE: CSSProperties = {
@@ -75,7 +75,7 @@ function looksLikeNumeric(value: TableCell | undefined): boolean {
 }
 
 function numericValue(value: TableCell | undefined): number | null {
-  if (typeof value === "number") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value !== "string") return null;
   const cleaned = value.trim().replace(/,/g, "").replace(/%$/, "");
   if (!cleaned) return null;
@@ -277,6 +277,54 @@ interface IndexedRow {
   cells: TableCell[];
 }
 
+export function sortTableRows(rows: IndexedRow[], { col, dir }: SortState, collator: Intl.Collator) {
+  const mult = dir === "asc" ? 1 : -1;
+  return rows
+    .map((row) => {
+      const value = row.cells[col];
+      const numeric = numericValue(value);
+      const text = cellText(value);
+      // Keep blanks, numbers and text in distinct groups. Pairwise coercion can
+      // otherwise produce cycles such as 20 < "1,200" < "3x" < 20.
+      const group = text === "" ? 0 : numeric !== null ? 1 : 2;
+      return { row, numeric, text, group };
+    })
+    .sort((a, b) => {
+      if (a.group !== b.group) return (a.group - b.group) * mult;
+      const order = a.numeric !== null && b.numeric !== null ? a.numeric - b.numeric : collator.compare(a.text, b.text);
+      return order * mult;
+    })
+    .map(({ row }) => row);
+}
+
+export function useColumnStats(indexedRows: IndexedRow[], col: number | undefined, headerRow?: TableCell[]) {
+  return useMemo(() => {
+    if (col === undefined) return null;
+    let count = 0;
+    let sum = 0;
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < indexedRows.length; i++) {
+      const n = numericValue(indexedRows[i]?.cells[col]);
+      if (n !== null) {
+        count++;
+        sum += n;
+        if (n < min) min = n;
+        if (n > max) max = n;
+      }
+    }
+    if (count < 2) return null;
+    return {
+      colLabel: headerRow ? cellText(headerRow[col]) || columnName(col) : columnName(col),
+      count,
+      sum,
+      avg: sum / count,
+      min,
+      max,
+    };
+  }, [col, indexedRows, headerRow]);
+}
+
 interface VisibleColumn {
   col: number;
   style: CSSProperties;
@@ -298,7 +346,7 @@ const SheetRow = memo(function SheetRow({
   onStartEdit,
   onDraftChange,
   onCommitEdit,
-  onCancelEdit,
+  onSelectedButton,
 }: {
   rowIndex: number;
   origRow: number;
@@ -315,7 +363,7 @@ const SheetRow = memo(function SheetRow({
   onStartEdit: (origRow: number, col: number, initial: string) => void;
   onDraftChange: (origRow: number, col: number, draft: string) => void;
   onCommitEdit: (origRow: number, col: number, value: string) => void;
-  onCancelEdit: () => void;
+  onSelectedButton: (button: HTMLButtonElement | null) => void;
 }) {
   return (
     <tr className={rowIndex % 2 === 1 ? "is-alt" : undefined}>
@@ -329,6 +377,7 @@ const SheetRow = memo(function SheetRow({
         const isSel = selectedCol === col;
         const isEdit = editingCol === col;
         const isMatch = !!needle && label.toLowerCase().includes(needle);
+        const select = isSel ? undefined : () => onSelectCell(origRow, col);
         return (
           <td
             key={col}
@@ -344,32 +393,19 @@ const SheetRow = memo(function SheetRow({
                 autoFocus
                 value={editingDraft}
                 onChange={(e) => onDraftChange(origRow, col, e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    onCommitEdit(origRow, col, editingDraft);
-                  } else if (e.key === "Escape") {
-                    onCancelEdit();
-                  }
-                }}
                 onBlur={() => onCommitEdit(origRow, col, editingDraft)}
               />
             ) : (
               <button
+                ref={isSel ? onSelectedButton : undefined}
                 type="button"
                 className="preview-cell-btn"
                 title={label.length > 36 ? label : undefined}
-                onClick={() => onSelectCell(origRow, col)}
+                onFocus={select}
+                onClick={select}
                 onDoubleClick={() => {
-                  onSelectCell(origRow, col);
+                  select?.();
                   if (canEdit) onStartEdit(origRow, col, label);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "F2" && canEdit) {
-                    e.preventDefault();
-                    onSelectCell(origRow, col);
-                    onStartEdit(origRow, col, label);
-                  }
                 }}
               >
                 {label || "\u00A0"}
@@ -403,6 +439,8 @@ function SheetGrid({
   const t = useT();
   const locale = useLocale();
   const api = useShell();
+  const coarse = useDeviceEnvironment().input.primaryPointer === "coarse";
+  const rowHeight = coarse ? 44 : 32;
   const scrollRef = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState("");
   const deferredFilter = useDeferredValue(filter);
@@ -436,26 +474,15 @@ function SheetGrid({
     return offsets;
   }, [sheet.columns, colWidths]);
 
+  const collator = useMemo(() => new Intl.Collator(locale, { numeric: true, sensitivity: "base" }), [locale]);
   const indexedRows = useMemo<IndexedRow[]>(() => {
     const out: IndexedRow[] = [];
     for (let i = dataStartIndex; i < sheet.rows.length; i++) {
       if (needle && !(searchCorpus[i]?.includes(needle) ?? false)) continue;
       out.push({ origRow: i, cells: sheet.rows[i] as TableCell[] });
     }
-    if (sort) {
-      const { col, dir } = sort;
-      const mult = dir === "asc" ? 1 : -1;
-      out.sort((a, b) => {
-        const av = a.cells[col];
-        const bv = b.cells[col];
-        const an = numericValue(av);
-        const bn = numericValue(bv);
-        if (an !== null && bn !== null) return (an - bn) * mult;
-        return cellText(av).localeCompare(cellText(bv), undefined, { numeric: true, sensitivity: "base" }) * mult;
-      });
-    }
-    return out;
-  }, [sheet.rows, dataStartIndex, needle, searchCorpus, sort]);
+    return sort ? sortTableRows(out, sort, collator) : out;
+  }, [sheet.rows, dataStartIndex, needle, searchCorpus, sort, collator]);
 
   // O(1) lookup from original sheet row index -> current filtered/sorted row index for keyboard navigation.
   const origRowToIndex = useMemo(() => {
@@ -468,32 +495,7 @@ function SheetGrid({
   }, [indexedRows]);
 
   // Compute live numeric summary stats for the active column when a cell is selected.
-  const columnStats = useMemo(() => {
-    if (!selectedCell) return null;
-    const col = selectedCell.col;
-    let count = 0;
-    let sum = 0;
-    let min = Number.POSITIVE_INFINITY;
-    let max = Number.NEGATIVE_INFINITY;
-    for (let i = 0; i < indexedRows.length; i++) {
-      const n = numericValue(indexedRows[i]?.cells[col]);
-      if (n !== null) {
-        count++;
-        sum += n;
-        if (n < min) min = n;
-        if (n > max) max = n;
-      }
-    }
-    if (count < 2) return null;
-    return {
-      colLabel: headerRow ? cellText(headerRow[col]) || columnName(col) : columnName(col),
-      count,
-      sum,
-      avg: sum / count,
-      min,
-      max,
-    };
-  }, [selectedCell, indexedRows, headerRow]);
+  const columnStats = useColumnStats(indexedRows, selectedCell?.col, headerRow);
 
   const shouldVirtualizeCols = sheet.columns > HORIZONTAL_VIRTUALIZE_THRESHOLD;
   const saved = usePreviewPosition(scrollRef, { remember: !needle && !sort });
@@ -575,13 +577,18 @@ function SheetGrid({
     count: shouldVirtualize ? indexedRows.length : 0,
     getScrollElement: () => scrollRef.current,
     initialOffset: () => scrollRef.current?.scrollTop ?? saved?.top ?? 0,
-    estimateSize: () => TABLE_ROW_HEIGHT,
+    estimateSize: () => rowHeight,
+    // The sticky header occupies the first row in the scroller, outside tbody.
+    paddingStart: rowHeight,
+    scrollPaddingStart: rowHeight,
     getItemKey,
     overscan: 16,
     initialRect: DEFAULT_VIRTUAL_RECT,
     observeElementRect: observeNonZeroElementRect,
     enabled: shouldVirtualize,
   });
+
+  usePreviewRowAnchor(scrollRef, virtualizer, rowHeight);
 
   const prevScrollKeyRef = useRef({ needle, sort });
   useEffect(() => {
@@ -615,7 +622,18 @@ function SheetGrid({
     [onEditRows, sheet.rows],
   );
 
+  // A virtualized destination may mount after the scroll. Only keyboard moves
+  // and explicit edit completion should focus it, never ordinary remounts.
+  const focusFrom = useRef<HTMLElement | null>(null);
+  const handleSelectedButton = useCallback((button: HTMLButtonElement | null) => {
+    const from = focusFrom.current;
+    if (!button || !from) return;
+    focusFrom.current = null;
+    const { activeElement, body } = button.ownerDocument;
+    if (activeElement === from || activeElement === body) button.focus();
+  }, []);
   const handleSelectCell = useCallback((origRow: number, col: number) => {
+    focusFrom.current = null;
     setSelectedCell({ origRow, col });
   }, []);
   const handleStartEdit = useCallback((origRow: number, col: number, draft: string) => {
@@ -624,7 +642,6 @@ function SheetGrid({
   const handleDraftChange = useCallback((origRow: number, col: number, draft: string) => {
     setEditingCell({ origRow, col, draft });
   }, []);
-  const handleCancelEdit = useCallback(() => setEditingCell(null), []);
 
   const hasGridData = sheet.rows.length > 0 && sheet.columns > 0;
 
@@ -712,7 +729,7 @@ function SheetGrid({
   if (!hasGridData) return <EmptyState surface="stage" scene="files" title={t("preview.sheetEmpty")} />;
 
   const virtualItems = shouldVirtualize ? virtualizer.getVirtualItems() : [];
-  const topPad = shouldVirtualize && virtualItems.length > 0 ? (virtualItems[0]?.start ?? 0) : 0;
+  const topPad = Math.max(0, (virtualItems[0]?.start ?? 0) - rowHeight);
   const bottomPad =
     shouldVirtualize && virtualItems.length > 0
       ? Math.max(0, virtualizer.getTotalSize() - (virtualItems[virtualItems.length - 1]?.end ?? 0))
@@ -771,7 +788,7 @@ function SheetGrid({
       </PreviewHeaderControls>
 
       {selectedCell ? (
-        <div className="preview-cell-bar">
+        <div className="preview-cell-bar" data-coarse={coarse || undefined}>
           <span className="preview-cell-coord mono">{activeCellCoord}</span>
           {activeCellHeader ? <span className="preview-cell-col-lbl ell">{activeCellHeader}</span> : null}
           {onEditRows ? (
@@ -852,6 +869,14 @@ function SheetGrid({
       <div
         ref={scrollRef}
         className="preview-scroll preview-grid"
+        data-coarse={coarse || undefined}
+        style={
+          {
+            "--preview-row-height": `${rowHeight}px`,
+            scrollPaddingTop: rowHeight,
+            scrollPaddingLeft: ROW_NUM_COL_WIDTH,
+          } as CSSProperties
+        }
         onScroll={(event) => {
           const grid = event.currentTarget;
           const left = Math.max(0, grid.scrollLeft);
@@ -860,7 +885,17 @@ function SheetGrid({
           grid.style.setProperty("--grid-scroll-x", `${left}px`);
         }}
         onKeyDown={(e) => {
-          if (editingCell || !selectedCell || (e.target as HTMLElement).tagName === "INPUT") return;
+          const target = e.target as HTMLElement;
+          if (e.nativeEvent.isComposing || e.defaultPrevented) return;
+          if (editingCell && target.classList.contains("preview-grid-edit")) {
+            if (e.key !== "Enter" && e.key !== "Escape") return;
+            e.preventDefault();
+            focusFrom.current = target;
+            if (e.key === "Enter") commitCellEdit(editingCell.origRow, editingCell.col, editingCell.draft);
+            else setEditingCell(null);
+            return;
+          }
+          if (editingCell || !selectedCell || !target.classList.contains("preview-cell-btn")) return;
           if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
             e.preventDefault();
             void writeClipboardText(activeCellValue).then((ok) => {
@@ -868,8 +903,7 @@ function SheetGrid({
             });
             return;
           }
-          // Leave tab navigation to the shell while keeping plain Tab and Shift+Tab for cells.
-          if ((e.key === "Tab" || e.key.startsWith("Arrow")) && (e.ctrlKey || e.metaKey || e.altKey)) return;
+          if (e.ctrlKey || e.metaKey || e.altKey) return;
           const curIdx = origRowToIndex.get(selectedCell.origRow);
           if (curIdx === undefined) return;
           let nextIdx = curIdx;
@@ -880,16 +914,25 @@ function SheetGrid({
             nextCol = Math.min(sheet.columns - 1, selectedCell.col + 1);
           else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey))
             nextCol = Math.max(0, selectedCell.col - 1);
-          else if (e.key === "Enter" && onEditRows) {
+          else if ((e.key === "Enter" || e.key === "F2") && onEditRows) {
             e.preventDefault();
             setEditingCell({ origRow: selectedCell.origRow, col: selectedCell.col, draft: activeCellValue });
             return;
           } else {
             return;
           }
+          // Follow the filtered order even when the next row or column is not mounted.
+          // At the two ends leave native focus traversal free to exit the grid.
+          if (e.key === "Tab" && nextCol === selectedCell.col) {
+            nextIdx += e.shiftKey ? -1 : 1;
+            if (nextIdx < 0 || nextIdx >= indexedRows.length) return;
+            nextCol = e.shiftKey ? sheet.columns - 1 : 0;
+          }
           e.preventDefault();
+          if (nextIdx === curIdx && nextCol === selectedCell.col) return;
           const targetRow = indexedRows[nextIdx];
           if (!targetRow) return;
+          focusFrom.current = target;
           setSelectedCell({ origRow: targetRow.origRow, col: nextCol });
           if (shouldVirtualize && nextIdx !== curIdx) virtualizer.scrollToIndex(nextIdx, { align: "auto" });
           if (nextCol !== selectedCell.col) scrollToColumn(nextCol, "auto");
@@ -979,7 +1022,7 @@ function SheetGrid({
                         onStartEdit={handleStartEdit}
                         onDraftChange={handleDraftChange}
                         onCommitEdit={commitCellEdit}
-                        onCancelEdit={handleCancelEdit}
+                        onSelectedButton={handleSelectedButton}
                       />
                     );
                   })}
@@ -1014,7 +1057,7 @@ function SheetGrid({
                       onStartEdit={handleStartEdit}
                       onDraftChange={handleDraftChange}
                       onCommitEdit={commitCellEdit}
-                      onCancelEdit={handleCancelEdit}
+                      onSelectedButton={handleSelectedButton}
                     />
                   );
                 })

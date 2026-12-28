@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ComputerActor } from "../computer/coordinator.ts";
 import type { HostInstance } from "../host.ts";
 import { studioChanges } from "./agent-edits.ts";
-import { roughCut } from "./analysis.ts";
+import * as analysis from "./analysis.ts";
 import { studioRuntime } from "./runtime.ts";
 import { StudioService, studioResponse } from "./service.ts";
 import { StudioStore } from "./store.ts";
@@ -347,7 +347,7 @@ it("lets older clients read 120 fps projects without letting a 60 fps projection
 
 it("applies person cutout to opted-in camera takes only", () => {
   const take = { ...project.takes[0]!, camera: "camera.webm" };
-  const clips = roughCut(
+  const clips = analysis.roughCut(
     [take, { ...take, id: "second", cameraCutout: true }, { ...project.takes[0]!, id: "third", cameraCutout: true }],
     [],
   );
@@ -770,6 +770,53 @@ it("recovers a compatible save from current-only history after a lost reply and 
   expect(await readFile(join(folder, "v1.json"), "utf8")).toBe(original);
   expect(await store.get(id, 1)).toEqual(project);
   expect(await store.get(id)).toMatchObject({ version: 2, timeline: next });
+});
+
+it("recovers a lost SDK save receipt during analysis and after cancellation at the same revision", async () => {
+  const { id, version } = project;
+  const operation = { action: "save", version, operationId: "before-analysis" } as const;
+  const timeline = { ...project.timeline, subtitles: true };
+  const calls: StudioRequest[] = [];
+  const scan = vi.spyOn(analysis, "transcribeTake").mockImplementationOnce(async (_, _v, signal) => {
+    signal.throwIfAborted();
+    return new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  const client = createHostClient({
+    baseUrl: "http://studio.test",
+    fetch: async (_path, init) => {
+      const input = StudioRequest.parse(JSON.parse(String(init?.body)));
+      calls.push(input);
+      const result = await request(input);
+      if (input.action === "save") {
+        await request({ action: "analyze", id, version: version + 1 });
+        throw new TypeError("response lost after commit");
+      }
+      return Response.json(await studioResponse(result, true, true, true, true, true));
+    },
+  });
+  const write = { ...operation, id, timeline };
+  const read = { action: "get", id, operation } as const;
+  const recovered = await client.studio("w", write);
+  expect(calls).toEqual([write, read]);
+  expect(recovered.edit).toMatchObject({ ...operation, baseVersion: version, version: version + 1 });
+  expect(recovered.projects[0]).toEqual(await store.get(id, version + 1));
+  expect((await store.get(id)).status).toBe("processing");
+  await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce());
+  const cancelled = (await request({ action: "cancel", id, version: version + 1 })).projects[0]!;
+  expect(cancelled.status).toBe("cancelled");
+  expect(cancelled.lastOperation).toBeUndefined();
+  expect((await client.studio("w", read)).edit).toEqual(recovered.edit);
+  await expect(request(read, { ...human, actorId: "other" })).rejects.toMatchObject({
+    code: "studio_version_conflict",
+  });
+  await expect(request({ ...read, operation: { ...operation, action: "render" } })).rejects.toMatchObject({
+    code: "studio_version_conflict",
+  });
+  expect(await store.get(id)).toEqual(cancelled);
+  await rm(join(store.directory, id, `v${cancelled.version}.json`));
+  await expect(request(read)).rejects.toMatchObject({ status: 409, code: "studio_version_conflict" });
 });
 
 it("A22 recovers the original revision read-only after reopening and a later edit", async () => {

@@ -4856,30 +4856,41 @@ export class OrchestrationService {
   graphImpact(targetKind: "agent" | "workspace", targetId: string): GraphImpact {
     const allActiveAgents = this.repo.activeAgents();
     const allAssignments = this.repo.assignments();
+    const sources: AgentRef[] = [];
     let scopedAgents: Agent[];
     if (targetKind === "workspace") {
       scopedAgents = this.repo.agentsByWorkspace(targetId);
     } else {
       const byId = new Map(allActiveAgents.map((a) => [a.id, a]));
-      const includedIds = new Set<string>();
-      const queue: string[] = [targetId];
-      while (queue.length > 0) {
-        const curId = queue.shift();
-        if (!curId || includedIds.has(curId)) continue;
-        includedIds.add(curId);
-        for (const a of allActiveAgents) {
-          if (!includedIds.has(a.id) && (a.parentId === curId || a.spawnedByAgentId === curId)) {
-            queue.push(a.id);
-          }
+      // Preserve breadth-first order. Direct children precede assignments,
+      // and both groups retain the order of their respective repository reads.
+      const children = new Map<string, string[]>();
+      const link = (source: string | null | undefined, child: string) => {
+        if (!source) return;
+        const siblings = children.get(source);
+        if (siblings) siblings.push(child);
+        else children.set(source, [child]);
+      };
+      for (const agent of allActiveAgents) {
+        link(agent.parentId, agent.id);
+        if (agent.spawnedByAgentId !== agent.parentId) link(agent.spawnedByAgentId, agent.id);
+      }
+      for (const assignment of allAssignments) {
+        const source = assignment.fromAgent;
+        sources.push(source);
+        if (source.hostId === this.hostId && assignment.toAgent?.hostId === this.hostId) {
+          link(source.agentId, assignment.toAgent.agentId);
         }
-        for (const asgn of allAssignments) {
-          if (
-            asgn.fromAgent.agentId === curId &&
-            asgn.toAgent?.hostId === this.hostId &&
-            !includedIds.has(asgn.toAgent.agentId)
-          ) {
-            queue.push(asgn.toAgent.agentId);
-          }
+      }
+      const includedIds = new Set<string>([targetId]);
+      const queue: string[] = [targetId];
+      for (let i = 0; i < queue.length; i++) {
+        const id = queue[i];
+        if (!id) continue;
+        for (const child of children.get(id) ?? []) {
+          if (!child || includedIds.has(child)) continue;
+          includedIds.add(child);
+          queue.push(child);
         }
       }
       scopedAgents = [...includedIds].flatMap((id) => {
@@ -4901,12 +4912,13 @@ export class OrchestrationService {
 
     const activeAgents = activeScopedAgents.map((a) => this.nodeSummaryFromAgent(a, 0, cache));
     const scopedIds = new Set(scopedAgents.map((a) => a.id));
+    const localMember = (ref: AgentRef) => ref.hostId === this.hostId && scopedIds.has(ref.agentId);
     const activeAssignments = allAssignments.filter(
-      (a) =>
+      (a, index) =>
         !["completed", "failed", "cancelled"].includes(a.status) &&
-        ((targetKind === "workspace" && a.targetWorkspaceId === targetId) ||
-          scopedIds.has(a.fromAgent.agentId) ||
-          (!!a.toAgent && scopedIds.has(a.toAgent.agentId))),
+        ((targetKind === "workspace" && a.targetHostId === this.hostId && a.targetWorkspaceId === targetId) ||
+          localMember(sources[index] ?? a.fromAgent) ||
+          (!!a.toAgent && localMember(a.toAgent))),
     );
     const activeAsgnIds = new Set(activeAssignments.map((a) => a.id));
     const waitingDownstream = allAssignments.filter(

@@ -510,7 +510,7 @@ export function studioMarkerNeedsConfirmation(p: StudioProject) {
     p.warnings.some(
       (code) =>
         code === "studio_audio_missing" || code === "studio_mic_interrupted" || code === "audio_duration_mismatch",
-    ) || p.takes.some((take) => !take.mic || take.screenStartedAtMs == null)
+    ) || p.takes.some((take) => !take.mic || (take.screenStartedAtMs ?? 0) <= 0)
   );
 }
 

@@ -14,7 +14,7 @@ import {
   type WorkbenchSystemPermissionsAdapter,
   webPlatform,
 } from "@ramulus/workbench-ui";
-import { createFixtureClient } from "@ramulus/workbench-ui/fixtures";
+import { createFixtureClient, createStreamReplay, type ReplayScenario } from "@ramulus/workbench-ui/fixtures";
 import "@ramulus/workbench-ui/styles.css";
 import { applyDevBootParams, hasAnyDevBootOverride, parseDevBootParams } from "./dev-boot-params.ts";
 import { createWebAppInstallation } from "./install.ts";
@@ -23,12 +23,24 @@ const root = document.getElementById("root");
 if (!root) throw new Error("#root missing");
 const params = new URLSearchParams(location.search);
 const accounts = params.get("accounts");
-const client = createFixtureClient({
-  script: params.get("script") !== "0",
-  accountList: accounts === "32" ? "large" : accounts === "study" ? "study" : "default",
-  ...(accounts === "slow" ? { latencyMs: 850 } : {}),
-});
-const store = createHostStore(client, { reconnectDelayMs: 500 });
+const replayTable = params.get("replayContent") === "table";
+const replay = params.has("replay")
+  ? createStreamReplay(Number(params.get("items") ?? 1000), {
+      timeline: params.get("replayTrace") === "1",
+      recovery: params.get("replayRecovery") === "incremental" ? "incremental" : "page",
+      content: replayTable ? "table" : "text",
+    })
+  : null;
+const store =
+  replay?.store ??
+  createHostStore(
+    createFixtureClient({
+      script: params.get("script") !== "0",
+      accountList: accounts === "32" ? "large" : accounts === "study" ? "study" : "default",
+      ...(accounts === "slow" ? { latencyMs: 850 } : {}),
+    }),
+    { reconnectDelayMs: 500 },
+  );
 
 const fixtureBrowser: WorkbenchBrowserAdapter = {
   nativeWebview: false,
@@ -1075,4 +1087,21 @@ void loadCatalog(resolveSavedLocale(storageKey ?? undefined))
       storageKey,
       autoOnboard: params.has("onboarding") && !fixtureOverrides.skipOnboarding,
     });
+    if (replay) {
+      const scenarios: ReplayScenario[] = ["normal", "gap", "replay", "disconnect", "suspend"];
+      const mode = scenarios.find((s) => s === params.get("replay")) ?? "normal";
+      const result = (state: unknown) => Object.assign(window, { ramulusReplay: state });
+      result({ status: "running" });
+      window.addEventListener("pagehide", () => replay.dispose(), { once: true });
+      const count = Number(params.get("count") ?? (replayTable ? 100 : 3600));
+      const run = params.has("replayRounds")
+        ? replay.runSeries(mode, Number(params.get("replayRounds")), count, root, (completed, latest) =>
+            result({ status: "running", completed, latest }),
+          )
+        : replay.run(mode, count, root);
+      void run.then(
+        (report) => result({ status: "complete", report }),
+        (error: unknown) => result({ status: "failed", error: String(error) }),
+      );
+    }
   });

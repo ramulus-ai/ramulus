@@ -3,7 +3,6 @@
 // and the preload engine ensures preloaded chunks render synchronously on frame 0 everywhere.
 import { createElement } from "react";
 import { deferredSurface, recoverableLazy, SurfacePending } from "../ui/lazy-chunk.tsx";
-import { ThreadPanePending } from "./ThreadLoading.tsx";
 
 export const FileView = deferredSurface(
   () => import("./FileView.tsx").then((m) => ({ default: m.FileView })),
@@ -37,9 +36,9 @@ export const ChangesPanel = deferredSurface(
   () => import("./ChangesPanel.tsx").then((m) => ({ default: m.ChangesPanel })),
   createElement(SurfacePending, { variant: "sidebar" }),
 );
-export const Conversation = deferredSurface(
-  () => import("./Conversation.tsx").then((m) => ({ default: m.Conversation })),
-  createElement(ThreadPanePending),
+// The tab supplies a per-Agent fallback so it can start the data read while this chunk loads.
+export const Conversation = recoverableLazy(() =>
+  import("./Conversation.tsx").then((m) => ({ default: m.Conversation })),
 );
 export const preloadConversation = () => Conversation.preload();
 export const NewAgentDraft = deferredSurface(() =>

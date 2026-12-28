@@ -25,9 +25,6 @@
   <body>
     <div id="root"></div>
     <!-- RAMULUS_CLIENT_BOOT_SCREEN -->
-    <!-- Load the Workbench stylesheet with its modules so it cannot delay the launch paint. -->
-    <script type="module">
-      void import("/src/main.tsx");
-    </script>
+    <script type="module" src="/src/entry.ts"></script>
   </body>
 </html>

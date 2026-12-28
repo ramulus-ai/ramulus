@@ -732,98 +732,69 @@ export function buildCarriedContextBundle(params: BuildCarriedContextParams): Ca
 
   const recentCount = RECENT_TURNS_BY_PRESET[preset];
   const recentStartIdx = Math.max(0, timelineEntries.length - recentCount);
-  const turnSections: Array<{ turnIndex: number; text: string }> = [];
+  const turnSections: string[] = [];
   for (const [idx, entry] of timelineEntries.entries()) {
     const isRecent = idx >= recentStartIdx;
     const isLastTurn = entry.turn.id === includedTurns.at(-1)?.id;
     const rendered = renderTurnSection(entry.turn, entry.items, isRecent, isLastTurn, workspacePath, showExecutorTag);
     if (rendered) {
-      turnSections.push({ turnIndex: entry.turn.index, text: rendered });
+      turnSections.push(rendered);
     }
   }
 
   const footerBlock = `_Source Agent ID: \`${sourceAgentId}\` — inspect omitted details via \`ramulus agent read ${sourceAgentId}\` when authorized._`;
 
-  const assemble = (
-    headers: string[],
-    turnsList: Array<{ turnIndex: number; text: string }>,
-    droppedTurnsCount: number,
-  ) => {
-    const blocks = [...headers];
-    if (turnsList.length > 0 || droppedTurnsCount > 0) {
-      const timelineLines: string[] = ["## Conversation Timeline"];
-      if (droppedTurnsCount > 0) {
-        timelineLines.push(
-          `> _[${droppedTurnsCount} earlier turn(s) omitted to fit ${preset} budget; inspect via \`ramulus agent read ${sourceAgentId}\`]._`,
-        );
-      }
-      for (const s of turnsList) timelineLines.push(s.text);
-      blocks.push(timelineLines.join("\n\n"));
-    }
-    blocks.push(footerBlock);
-    return blocks.join("\n\n");
-  };
-
-  // 5. Enforce preset / adaptive target-window budget, trimming oldest sections first.
+  // Count each separator with the block that precedes the footer. Moving the
+  // first retained turn never copies the remaining text or shifts the array.
+  const separator = "\n\n";
+  const heading = "## Conversation Timeline";
+  const omission = (count: number) =>
+    `> _[${count} earlier turn(s) omitted to fit ${preset} budget; inspect via \`ramulus agent read ${sourceAgentId}\`]._`;
   const charBudget = resolveCharBudget(preset, params.targetContextWindow);
-  const fullMarkdown = assemble(headerBlocks, turnSections, 0);
-  let markdown = fullMarkdown;
-  let truncated = false;
-  let omittedChars = 0;
+  const fullLength =
+    headerBlocks.reduce((size, header) => size + header.length + separator.length, footerBlock.length) +
+    (turnSections.length ? heading.length + separator.length : 0) +
+    turnSections.reduce((size, section) => size + section.length + separator.length, 0);
+  const truncated = fullLength > charBudget;
+  let length = fullLength;
+  let first = 0;
+  let droppedChars = 0;
 
-  if (fullMarkdown.length > charBudget) {
-    truncated = true;
-    const keptTurns = [...turnSections];
-    let droppedCount = 0;
-    let droppedChars = 0;
-
-    // Phase A: drop oldest turn sections first while keeping at least the most recent turn.
-    while (keptTurns.length > 1 && assemble(headerBlocks, keptTurns, droppedCount).length > charBudget) {
-      const removed = keptTurns.shift();
-      if (!removed) break;
-      droppedCount += 1;
-      droppedChars += removed.text.length;
-    }
-
-    const currentHeaders = [...headerBlocks];
-    let candidate = assemble(currentHeaders, keptTurns, droppedCount);
-
-    // Phase B: if still over budget, trim oldest remaining turn body (or compaction summary) cleanly.
-    const targetIdx = 0;
-    const targetTurn = keptTurns[targetIdx];
-    if (candidate.length > charBudget && targetTurn) {
-      const excess = candidate.length - charBudget;
-      const allowedForTurn = Math.max(120, targetTurn.text.length - excess - 48);
-      const { text: trimmedTurn, omitted } = trimStringToBudget(targetTurn.text, allowedForTurn);
-      keptTurns[targetIdx] = { ...targetTurn, text: trimmedTurn };
-      droppedChars += omitted;
-      candidate = assemble(currentHeaders, keptTurns, droppedCount);
-    }
-
-    // Phase C: if header + compaction summary itself still exceeds tiny budget, trim non-essential header blocks.
-    if (candidate.length > charBudget && currentHeaders.length > 1) {
-      for (let i = currentHeaders.length - 1; i >= 1 && candidate.length > charBudget; i--) {
-        const headerBlock = currentHeaders[i];
-        if (headerBlock === undefined) continue;
-        const excess = candidate.length - charBudget;
-        const allowed = Math.max(120, headerBlock.length - excess - 48);
-        const { text: trimmedBlock, omitted } = trimStringToBudget(headerBlock, allowed);
-        currentHeaders[i] = trimmedBlock;
-        droppedChars += omitted;
-        candidate = assemble(currentHeaders, keptTurns, droppedCount);
-      }
-    }
-
-    // Final safety cap to guarantee budget compliance.
-    if (candidate.length > charBudget) {
-      const { text: capped, omitted } = trimStringToBudget(candidate, charBudget);
-      candidate = capped;
-      droppedChars += omitted;
-    }
-
-    markdown = candidate;
-    omittedChars = Math.max(1, droppedChars, fullMarkdown.length - markdown.length);
+  // Keep the newest turn. The omission notice grows at 10, 100, ... turns.
+  while (length > charBudget && first + 1 < turnSections.length) {
+    const removed = turnSections[first++];
+    if (removed === undefined) break;
+    droppedChars += removed.length;
+    length -= removed.length + separator.length;
+    if (first === 1) length += omission(first).length + separator.length;
+    else length += String(first).length - String(first - 1).length;
   }
+
+  // Retain the original head/tail trimming policy for an oversized last turn
+  // and for optional header blocks, including a compaction summary.
+  const trimBlock = (block: string) => {
+    const allowed = Math.max(120, block.length - (length - charBudget) - 48);
+    const trimmed = trimStringToBudget(block, allowed);
+    length += trimmed.text.length - block.length;
+    droppedChars += trimmed.omitted;
+    return trimmed.text;
+  };
+  const firstSection = turnSections[first];
+  if (length > charBudget && firstSection !== undefined) {
+    turnSections[first] = trimBlock(firstSection);
+  }
+  for (let i = headerBlocks.length - 1; i >= 1 && length > charBudget; i--) {
+    const block = headerBlocks[i];
+    if (block !== undefined) headerBlocks[i] = trimBlock(block);
+  }
+
+  const blocks = headerBlocks;
+  if (turnSections.length) blocks.push(heading);
+  if (first > 0) blocks.push(omission(first));
+  for (const section of turnSections.slice(first)) blocks.push(section);
+  blocks.push(footerBlock);
+  const { text: markdown, omitted } = trimStringToBudget(blocks.join(separator), charBudget);
+  const omittedChars = truncated ? Math.max(1, droppedChars + omitted, fullLength - markdown.length) : 0;
 
   // Build crisp 1-2 line preview preferring latest User message / latest Assistant reply.
   const previewCandidates: string[] = [];

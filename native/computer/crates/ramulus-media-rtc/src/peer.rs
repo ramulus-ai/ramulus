@@ -202,7 +202,63 @@ pub struct RtcPeerHandle {
     cmd_tx: mpsc::Sender<PeerCommand>,
 }
 
+#[cfg(test)]
+pub(super) struct TestPeer(mpsc::Receiver<PeerCommand>);
+
+#[cfg(test)]
+impl TestPeer {
+    pub(super) async fn wait_full(&self) {
+        while self.0.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        // Keep the receiver alive, as run_peer_loop does during transport shutdown.
+        self.0.close();
+    }
+
+    pub(super) async fn expect_video(&mut self, seq: u32) {
+        let Some(PeerCommand::SendVideo { frame, .. }) = self.0.recv().await else {
+            panic!("expected video frame {seq}");
+        };
+        assert_eq!(frame.meta.frame_seq, seq);
+    }
+
+    pub(super) async fn expect_end(&mut self, reason: Option<&str>) {
+        if let Some(expected) = reason {
+            let Some(PeerCommand::Close(actual)) = self.0.recv().await else {
+                panic!("missing close command for {expected}");
+            };
+            assert_eq!(actual, expected);
+        }
+        assert!(self.0.recv().await.is_none(), "unexpected command after detach");
+    }
+}
+
 impl RtcPeerHandle {
+    #[cfg(test)]
+    pub(super) fn controlled(id: &str) -> (Self, TestPeer) {
+        let (cmd_tx, receiver) = mpsc::channel(1);
+        (
+            Self {
+                peer_id: id.into(),
+                session_id: "test-session".into(),
+                device_grant_id: Some(id.into()),
+                cmd_tx,
+            },
+            TestPeer(receiver),
+        )
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.cmd_tx.closed().await;
+    }
+
+    pub(crate) fn same_peer(&self, other: &Self) -> bool {
+        self.cmd_tx.same_channel(&other.cmd_tx)
+    }
+
     pub async fn add_remote_candidate(&self, candidate_sdp: String) -> Result<()> {
         self.cmd_tx
             .send(PeerCommand::AddRemoteCandidate(candidate_sdp))
@@ -256,6 +312,17 @@ impl RtcPeerHandle {
 
     pub async fn close(&self, reason: impl Into<String>) {
         let _ = self.cmd_tx.send(PeerCommand::Close(reason.into())).await;
+    }
+
+    // Only a saturated peer needs a waiter during a multi-peer close. Keep
+    // the command behind queued media and let the manager join every waiter.
+    pub(super) fn queue_close(&self, reason: &str, pending: &mut tokio::task::JoinSet<()>) {
+        if let Err(mpsc::error::TrySendError::Full(command)) = self.cmd_tx.try_send(PeerCommand::Close(reason.into())) {
+            let tx = self.cmd_tx.clone();
+            pending.spawn(async move {
+                let _ = tx.send(command).await;
+            });
+        }
     }
 }
 
@@ -901,6 +968,8 @@ async fn run_peer_loop(
         }
     }
 
+    // Release a quiet subscription before transport teardown can block.
+    cmd_rx.close();
     transport.shutdown().await;
     let _ = event_tx.send(RtcPeerEvent::Closed {
         peer_id: cfg.peer_id,
@@ -935,7 +1004,8 @@ pub fn drive_in_memory_rtc_pair(
                     if drop_every_n.is_some_and(|n| pkt_idx.is_multiple_of(n)) {
                         continue;
                     }
-                    if let Ok(contents) = tx.contents.as_ref().try_into() {
+                    let packet: &[u8] = &tx.contents;
+                    if let Ok(contents) = packet.try_into() {
                         let _ = receiver.handle_input(Input::Receive(
                             now,
                             Receive {
@@ -959,7 +1029,8 @@ pub fn drive_in_memory_rtc_pair(
                 Output::Transmit(tx) => {
                     progressed = true;
                     transmitted += 1;
-                    if let Ok(contents) = tx.contents.as_ref().try_into() {
+                    let packet: &[u8] = &tx.contents;
+                    if let Ok(contents) = packet.try_into() {
                         let _ = sender.handle_input(Input::Receive(
                             now,
                             Receive {
@@ -989,6 +1060,88 @@ mod tests {
     use super::*;
     use crate::opus::{OPUS_FRAME_PCM16_BYTES, OPUS_FRAME_SAMPLES};
     use str0m::media::Direction;
+
+    #[tokio::test]
+    async fn remote_dtls_close_stops_the_quiet_forwarder() {
+        use crate::RtcMediaManager;
+        use ramulus_media_core::SubscriberHub;
+        use tokio::net::UdpSocket;
+
+        // Reserve loopback endpoints for the transport. Drive the handshake
+        // and close in memory so delivery needs no network or timer races.
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = socket.local_addr().unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+        let mut now = Instant::now();
+        let provider = Arc::new(str0m_rust_crypto::default_provider());
+        let build = || Rtc::builder().set_crypto_provider(provider.clone()).build(now);
+        let mut host = build();
+        let mut client = build();
+        host.add_local_candidate(Candidate::host(local_addr, "udp").unwrap());
+        client.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
+        let mut change = client.sdp_api();
+        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = change.apply().unwrap();
+        let answer = host.sdp_api().accept_offer(offer).unwrap();
+        client.sdp_api().accept_answer(pending, answer).unwrap();
+        for _ in 0..40 {
+            now += Duration::from_millis(25);
+            host.handle_input(Input::Timeout(now)).unwrap();
+            client.handle_input(Input::Timeout(now)).unwrap();
+            drive_in_memory_rtc_pair(&mut host, &mut client, local_addr, client_addr, now, None);
+            if host.is_connected() && client.is_connected() {
+                break;
+            }
+        }
+        assert!(host.is_connected() && client.is_connected());
+
+        let (manager, _events) = RtcMediaManager::new();
+        let hub = Arc::new(SubscriberHub::new());
+        let (peer, pump) = manager.attach_test_peer(&hub, "remote").await;
+        // Leave the resulting Event::Closed for the production peer loop.
+        client.close().unwrap();
+        let mut delivered = 0;
+        for _ in 0..64 {
+            match client.poll_output().unwrap() {
+                Output::Transmit(tx) => {
+                    host.handle_input(Input::Receive(now, (&tx).try_into().unwrap()))
+                        .unwrap();
+                    delivered += 1;
+                }
+                Output::Event(_) => {}
+                Output::Timeout(_) => break,
+            }
+        }
+        assert!(delivered > 0, "client did not emit a close packet");
+        let transport = BoundIceTransport::DirectUdp {
+            socket,
+            local_addr,
+            candidates: Vec::new(),
+        };
+        let cfg = RtcPeerConfig {
+            peer_id: "remote".into(),
+            handshake_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            run_peer_loop(cfg, host, transport, None, None, None, None, peer.0, tx).await;
+            assert!(matches!(
+                events.recv().await,
+                Some(RtcPeerEvent::Closed { peer_id, reason }) if peer_id == "remote" && reason == "remote_closed"
+            ));
+            assert!(events.recv().await.is_none());
+            while !pump.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(hub.subscriber_count(), 0);
+            assert_eq!(manager.active_peer_count().await, 0);
+            assert!(!manager.close_peer("remote", "repeat").await);
+        })
+        .await
+        .expect("remote DTLS close retained an idle pump");
+    }
 
     #[test]
     fn str0m_end_to_end_dtls_h264_opus_datachannel_and_pli() {

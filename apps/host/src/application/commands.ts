@@ -52,7 +52,7 @@ import { CommandError } from "./command-error.ts";
 import type { LibraryCatalogService } from "./library/catalog.ts";
 import { changeLibrary } from "./library.ts";
 import type { NotificationService } from "./notifications.ts";
-import type { CommandStore, CompanionHostModule, WorkspaceDirectory } from "./ports.ts";
+import type { CommandStore, CompanionCommandContext, CompanionHostModule, WorkspaceDirectory } from "./ports.ts";
 import type { Scheduler } from "./scheduling/scheduler.ts";
 import type { SpecCommand, SpecService } from "./spec/service.ts";
 import type { WorktreeService } from "./worktree.ts";
@@ -105,6 +105,7 @@ export interface CommandContext {
   ) => void;
   closeAgentRuntimeSessions?: (agentId: string) => void;
   resolveWorkspaceDirectory: WorkspaceDirectory;
+  assertRelayAccess?: () => void;
   now?: () => number;
   authority?: {
     id: string;
@@ -349,6 +350,26 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
   const now = ctx.now ?? Date.now;
   const accept = (result: Result): Receipt => ({ commandId, status: "accepted", result, error: null, at: now() });
   let reserved = false;
+  const stagedRelay =
+    (cmd.type === "companion.delegate.relayAccept" || cmd.type === "companion.delegate.relayDeliverResult") &&
+    !!cmd.relayUploadId;
+  // Staging verifies bytes asynchronously. Only the final synchronous write can
+  // confirm their publication with the delegation and scheduled turn.
+  const confirmRelay = (result: Record<string, string>) => {
+    const current = repo.receiptBinding(commandId);
+    if (!current || !sameBinding(current, binding) || repo.receipt(commandId)?.error?.code !== "outcome_unknown")
+      throw new CommandError("command_conflict", "Relay command reservation changed");
+    repo.finishReceipt(accept(result));
+  };
+  const committedRelay = () => {
+    if (!stagedRelay || !reserved) return;
+    const current = repo.receiptBinding(commandId);
+    if (!current || !sameBinding(current, binding)) return conflict(commandId, now());
+    // A rollback leaves the original reservation pending. A callback alone
+    // cannot tell us whether the outer transaction committed.
+    const saved = repo.receipt(commandId);
+    if (saved?.status === "accepted") return saved;
+  };
   try {
     const live =
       (cmd.type === "agent.create" || cmd.type === "agent.send") &&
@@ -365,7 +386,13 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
       }
       repo.bindReceipt(commandId, binding.authorityId, binding.digest);
       live?.check();
-      const result = apply(ctx, live?.input ?? cmd, now, live ? { protectedInput: live.protectedInput } : undefined);
+      const result = apply(
+        ctx,
+        live?.input ?? cmd,
+        now,
+        live ? { protectedInput: live.protectedInput } : undefined,
+        stagedRelay ? confirmRelay : undefined,
+      );
       if (typeof result === "function") {
         if (live && cmd.type === "agent.send") live.bind(cmd.agentId);
         // If the Host loses the native acknowledgement, keep this outcome for the original ID.
@@ -390,12 +417,16 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
     reserved = true;
     live?.check();
     const effectResult = await admission();
+    const published = committedRelay();
+    if (published) return published;
     const receipt = accept(effectResult ?? null);
     repo.write(() => {
       repo.finishReceipt(receipt);
     });
     return receipt;
   } catch (err) {
+    const published = committedRelay();
+    if (published) return published;
     if (
       !(err instanceof CommandError) &&
       !(err instanceof RuntimeError) &&
@@ -436,9 +467,20 @@ function assertInteractiveAgent(agent: Agent, action = "This action"): void {
   }
 }
 
-function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: TurnStartMeta): Result | NativeEffect {
+function apply(
+  ctx: CommandContext,
+  cmd: Command,
+  now: () => number,
+  turnMeta?: TurnStartMeta,
+  confirmRelay?: CompanionCommandContext["confirmRelay"],
+): Result | NativeEffect {
   const { repo, runtime, scheduler } = ctx;
   const authorityId = ctx.authority?.deviceGrant || ctx.authority?.workspaceIds ? ctx.authority.id : null;
+  // Deferred work outlives the requesting session. Keep the Agent identity
+  // without treating it as a device grant for operator-only commands.
+  const followUpAuthorityId = ctx.authority?.agentPrincipal
+    ? `agent:${ctx.authority.agentPrincipal.agentId}`
+    : authorityId;
   const hasDeviceCap = (cap: DeviceCapability): boolean =>
     !ctx.authority?.agentPrincipal &&
     Boolean(ctx.authority?.deviceGrant?.capabilities.includes(cap) || ctx.authority?.capabilities?.includes(cap));
@@ -619,6 +661,8 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
       }
       return async () => {
         const result = await companion.handleCommand(cmd, {
+          receiptOwner: ctx.authority?.id ?? "local-operator",
+          ...(confirmRelay ? { confirmRelay, assertRelayAccess: ctx.assertRelayAccess } : {}),
           authorityId,
           companionPrincipal,
           now: now(),
@@ -1125,7 +1169,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
               ? runtime.steer(a.id, input, { protectedInput: turnMeta.protectedInput })
               : runtime.steer(a.id, input);
         const followUpId = runtime.enqueue(a.id, input);
-        scheduler?.rememberFollowUp(followUpId, authorityId);
+        scheduler?.rememberFollowUp(followUpId, followUpAuthorityId);
         return { followUpId };
       }
       const consentId = a.accountTransfer?.commandId;
@@ -1161,7 +1205,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
       ctx.notifications?.markAllRead({ agentId: cmd.agentId });
       const pendingTarget = repo.pendingFollowUps(a.id).find((entry) => entry.id === cmd.itemId);
       if (pendingTarget?.action === "compact") {
-        scheduler?.assertContinueFollowUpAuthorized(cmd, a.workspaceId, authorityId);
+        scheduler?.assertContinueFollowUpAuthorized(cmd, a.workspaceId, followUpAuthorityId);
         return async () => {
           const result = await runtime.continueCompactFollowUp(a.id, cmd.itemId);
           scheduler?.forgetFollowUp(cmd.itemId);
@@ -1169,7 +1213,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
         };
       }
       return (
-        scheduler?.admitInteractive(cmd, authorityId, ctx.authority?.agentPrincipal ?? null) ??
+        scheduler?.admitInteractive(cmd, followUpAuthorityId, ctx.authority?.agentPrincipal ?? null) ??
         dispatchWork(ctx, cmd, now(), ctx.authority?.agentPrincipal ?? null)
       );
     }
@@ -1183,6 +1227,9 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
       if (a.archived) throw new CommandError("archived", "Agent is archived");
       ctx.autoResume?.onManualActivity(a.id);
       return async () => {
+        if (scheduler && !scheduler.canContinueFollowUp(cmd.itemId, a.workspaceId)) {
+          throw new CommandError("forbidden", "Execution grant for this task was revoked");
+        }
         const result = await runtime.steerFollowUp(a.id, cmd.itemId, cmd.revision, {
           interruptIfUnsupported: cmd.interruptIfUnsupported,
         });
@@ -1666,7 +1713,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
       if (a.archived) throw new CommandError("archived", "Agent is archived");
       if (runtime.hasActiveTurn(a.id)) {
         const { followUpId, updated } = runtime.enqueueCompact(a.id, cmd.instructions ?? undefined);
-        if (!updated) scheduler?.rememberFollowUp(followUpId, authorityId);
+        if (!updated) scheduler?.rememberFollowUp(followUpId, followUpAuthorityId);
         return { queued: "true", followUpId };
       }
       return () => runtime.compact(cmd.agentId, cmd.instructions ?? undefined);

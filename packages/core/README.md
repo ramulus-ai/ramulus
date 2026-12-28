@@ -218,6 +218,8 @@ Unified identifier and markup rules (`identifiers.ts`) define built-in executor 
 
 Resilient read-model decoding (`text-bounds.ts`, `resilience.ts`) provides UTF-16 surrogate-safe bounded display clamping for Host-projected metadata (`AssignmentBlockerDetail`, `CompanionStreamPhase`, `ComputerTarget`, `CompanionPendingPermission`, `CompanionTurn`, `NotificationRecord`, `BrowserSession`, `Agent.pendingNativeTitle`) and layered fault-isolated decoders (`parseSnapshotResilient`, `parseHostEventResilient`, `parseConversationResilient`) that salvage or quarantine individual malformed records while keeping strict validation on Tier-A structural identity/cursor fields and caller write commands.
 
+For large responses, `parseConversationBatches` validates one group of items per step. Only the final result exposes the conversation. A malformed row triggers repair within its group. The decoder preserves item order and the shared diagnostic limit across turns, items and metadata.
+
 - Entry: `src/index.ts`
 - Workspace dependencies: none
 
@@ -284,3 +286,13 @@ The `AccountChange` contract distinguishes resolution from a reviewed binding or
 Use `agentPreferenceOperation` to check action eligibility before applying the Host's live authorization rules. `ComposioOAuthInput` and `ComposioApiKeyInput` share assignment validation. `AccountReadback` distinguishes observed, mismatched and unknown native outcomes. `AccountImpact` separates identity changes, launch settings and active leases.
 
 `SkillFileChange` distinguishes preview (omit `expectedHash`), creation (write with `null`) and replacement or deletion (supply the reviewed hash). `SkillFileResult` reports the previous and current hashes, byte count and outcome without including the file contents.
+
+An incremental `Conversation` may include `recreatedItemIds` when a removal and a replacement share an ID within the requested interval. A listed replacement starts a new lifetime. Discard previously hydrated detail and terminal state for that item before applying the new row. `removedItemIds` contains only final removals. Older senders omit the optional list.
+
+## Companion relay transfer
+
+An optional `scopedCancellation: true` in a protocol 1 capabilities reply advertises support for per-authority cancellation IDs. With this flag the client can use `relay-cancel-v2-` followed by a 64-character lowercase hexadecimal digest. This separates command receipts. Authorization still comes from the authenticated request. Receivers without the flag retain their existing cancellation format.
+
+Small requests keep the inline command format. The optional `relayUploadId` on `companion.delegate.relayAccept` and `companion.delegate.relayDeliverResult` references a completed upload. `CompanionRoutes.companionRelayTransfer` accepts `RelayTransferRequest` frames and returns `RelayTransferResponse`. Negotiate version 1 on both Hosts before sending large files. A manifest binds the two Companion references, data epochs, direction, delegation ID, version and ordered file metadata. The protocol accepts up to 16 files and 64 MiB combined. An append carries a 256 KiB block or the final remainder and its SHA-256 digest. Repeating `begin` with the same owner and manifest returns the session and offsets. The `resume` operation requires that existing session and never creates one. A reference cannot be combined with inline content.
+
+For HTTP, a staged request uses `companion.delegate.relayAccept.v2` or `companion.delegate.relayDeliverResult.v2`. An inline result containing an empty file with an empty base64 string also uses the latter. Older Hosts reject these envelopes before execution, including after a rollback. A compatible Host restores the original command type before validation, authorization and receipt lookup. Other inline requests keep their existing wire format.

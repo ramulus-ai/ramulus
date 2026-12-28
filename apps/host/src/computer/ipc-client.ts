@@ -116,6 +116,8 @@ export interface DaemonMediaDirectCandidate {
 
 export interface DaemonMediaDirectStateNotify {
   connId: string;
+  /** Present on successful connections from daemons advertising reportsTicketHash. */
+  ticketHash?: string;
   sessionId: string;
   actorId: string;
   deviceGrantId?: string | null;
@@ -1061,7 +1063,7 @@ export class PersistentIpcClient extends EventEmitter<PersistentIpcEvents> {
       port?: number;
     },
     signal?: AbortSignal,
-  ): Promise<{ candidates: DaemonMediaDirectCandidate[] }> {
+  ): Promise<{ candidates: DaemonMediaDirectCandidate[]; reportsTicketHash?: boolean }> {
     return this.call("media.direct.configure", params, signal);
   }
 

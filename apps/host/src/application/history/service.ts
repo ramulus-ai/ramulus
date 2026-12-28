@@ -4,6 +4,7 @@
 //   with bounded reverse-rowid recall, BM25 weighting, recency boost, exact-title boost & highlights
 // - Full-conversation search (`GET /api/agents/:id/search`) including live streaming items
 // - Redacted Markdown/JSON export and strict 4-actor authorization enforcement
+import { setImmediate } from "node:timers/promises";
 import {
   type Agent,
   buildFts5MatchExpr,
@@ -11,7 +12,6 @@ import {
   type ConversationSearchHit,
   type ConversationSearchResponse,
   type ConversationSearchScope,
-  computeHighlightRanges,
   type DeviceGrant,
   degradeRamulusMarkup,
   extractSnippetWithHighlights,
@@ -38,16 +38,16 @@ import {
   parseHistoryQuery,
   parseSessionIdentifier,
   resolveTimeBucketRange,
-  type Turn,
   type Workspace,
 } from "@ramulus/core";
+import { REPLAY_READ_BYTES } from "../../storage/conversation-delta.ts";
 import type { Db } from "../../storage/db.ts";
 import type { Repo } from "../../storage/repo.ts";
 import type { AgentAccessService, AgentPrincipal } from "../agents/access.ts";
 import type { Executors } from "../agents/executors.ts";
 import { CommandError } from "../command-error.ts";
 import { type ExportConversationOptions, exportRamulusSession } from "./export.ts";
-import { type ConversationSearchIndexer, extractItemSearchDoc, sanitizeHistoryText } from "./indexer.ts";
+import { type ConversationSearchIndexer, extractItemSearchDoc, sanitizeHistoryText, toolDiffText } from "./indexer.ts";
 import { selectHistoryPage } from "./list-page.ts";
 
 const FTS_RECALL_LIMIT = 600;
@@ -56,11 +56,134 @@ const FTS_PRIMARY_SCAN_LIMIT = 3_000;
 const FTS_AUX_SCAN_LIMIT = 1_500;
 const FTS_CROSS_TERM_SCAN_LIMIT = 2_000;
 const SHORT_QUERY_CONV_DOC_LIMIT = 1_500;
+const SEARCH_BASE_TTL_MS = 60_000;
+const SEARCH_FULL_SESSION_LIMIT = 20_000;
+const SEARCH_INDEX_BUDGET = 64 * 1024 * 1024;
 const SANITIZED_PLACEHOLDERS_LOWER = "[redacted private key][data_uri_omitted]…[truncated]…";
 
 function formatHistoryPreview(content: string): string | null {
   const clean = degradeRamulusMarkup(content, "preview");
   return clean.length > 220 ? `${clean.slice(0, 219)}…` : clean || null;
+}
+
+const searchKinds: Record<ConversationSearchScope, readonly Item["kind"][] | null> = {
+  all: null,
+  messages: [
+    "user_message",
+    "agent_message",
+    "note",
+    "agent_report",
+    "question",
+    "cross_question",
+    "plan",
+    "follow_up",
+  ],
+  tools: ["tool_call", "worktree_op", "computer_activity", "delegation", "subagent"],
+  errors: ["error", "tool_call"],
+  reasoning: ["reasoning"],
+};
+
+// Count on the same case-folded text used for inclusion. Snippet clipping,
+// whitespace normalization and adjacent highlight merging are display-only.
+function countMatches(text: string, needles: readonly string[]): number {
+  if (needles.length === 1) {
+    const needle = needles[0];
+    if (!needle) return 0;
+    let count = 0;
+    for (let start = text.indexOf(needle); start !== -1; start = text.indexOf(needle, start + needle.length)) {
+      count++;
+    }
+    return count;
+  }
+
+  // Merge overlapping terms in position order, retaining one cursor per
+  // term instead of a highlight range per occurrence. Adjacent hits count twice.
+  const cursors = needles.map((term) => ({ term, start: term ? text.indexOf(term) : -1 }));
+  let count = 0;
+  let end = 0;
+  for (;;) {
+    let next: (typeof cursors)[number] | undefined;
+    for (const cursor of cursors) {
+      if (cursor.start !== -1 && (!next || cursor.start < next.start)) next = cursor;
+    }
+    if (!next) return count;
+    if (next.start >= end) count++;
+    const after = next.start + next.term.length;
+    end = Math.max(end, after);
+    next.start = text.indexOf(next.term, after);
+  }
+}
+
+const CONVERSATION_SNIPPET_CHARS = 220;
+const MATCH_CONTEXT_CHARS = 2 * CONVERSATION_SNIPPET_CHARS;
+
+type ConversationRank = { idx: number; ord: number; position: number };
+type ConversationCandidate = ConversationRank & { itemId: string; matchCountInItem: number };
+
+function compareRank(a: ConversationRank, b: ConversationRank): number {
+  return a.idx - b.idx || a.ord - b.ord || a.position - b.position;
+}
+
+// The least desirable rank sits at the root once the page fills. Imported
+// items can arrive in reverse order, replacing that root on every match.
+function retainCandidate(
+  page: ConversationCandidate[],
+  candidate: ConversationCandidate,
+  limit: number,
+  backward: boolean,
+): void {
+  const direction = backward ? -1 : 1;
+  if (page.length < limit) {
+    page.push(candidate);
+    if (page.length === limit) page.sort((a, b) => direction * compareRank(b, a));
+    return;
+  }
+  const root = page[0];
+  if (!root || direction * compareRank(candidate, root) >= 0) return;
+  let index = 0;
+  for (;;) {
+    let child = 2 * index + 1;
+    const left = page[child];
+    if (!left) break;
+    const right = page[child + 1];
+    if (right && direction * compareRank(right, left) > 0) child++;
+    const worse = page[child];
+    if (!worse || direction * compareRank(worse, candidate) <= 0) break;
+    page[index] = worse;
+    index = child;
+  }
+  page[index] = candidate;
+}
+
+// Only the selected page needs a window. Detach it so a slice cannot pin
+// a multi-megabyte message across subsequent page reads.
+function conversationMatchWindow(
+  text: string,
+  lower: string,
+  needles: readonly string[],
+  counts: ConversationSearchParams["counts"],
+): string {
+  if (counts) counts.windows = (counts.windows ?? 0) + 1;
+  const radius = MATCH_CONTEXT_CHARS;
+  if (text.length <= 2 * radius) return text;
+  let first = lower.length;
+  for (const needle of needles) {
+    const at = lower.indexOf(needle);
+    if (at >= 0 && at < first) first = at;
+  }
+  // Lowercasing can expand a code point. Translate the folded offset back
+  // before slicing so a long prefix cannot push the match out of the window.
+  if (text.length !== lower.length) {
+    let offset = 0;
+    for (const ch of text) {
+      if (first <= 0) break;
+      first -= ch.toLowerCase().length;
+      offset += ch.length;
+    }
+    first = offset;
+  }
+  const window = text.slice(Math.max(0, first - radius), first + radius);
+  return Buffer.from(window, "utf16le").toString("utf16le");
 }
 
 function rawStringCouldMatch(raw: string, lowerRawQuery: string, lowerTerms: readonly string[]): boolean {
@@ -104,15 +227,7 @@ function rawItemCouldMatch(item: Item, lowerRawQuery: string, lowerTerms: readon
       for (const loc of item.locations) {
         if (loc.path) parts.push(loc.path);
       }
-      for (const diff of item.diffs) {
-        if (diff.path) parts.push(diff.path);
-        if (diff.changeKind) parts.push(diff.changeKind);
-        if (diff.patch) parts.push(diff.patch);
-        else {
-          if (diff.oldText) parts.push(diff.oldText);
-          if (diff.newText) parts.push(diff.newText);
-        }
-      }
+      for (const diff of item.diffs) parts.push(toolDiffText(diff));
       return rawStringCouldMatch(parts.join("\n"), lowerRawQuery, lowerTerms);
     }
     default:
@@ -153,6 +268,17 @@ export interface ConversationSearchParams {
   q: string;
   scope?: ConversationSearchScope;
   limit?: number;
+  page?: "first" | "last" | "before" | "after" | "at";
+  anchorItemId?: string;
+  signal?: AbortSignal;
+  counts?: {
+    batches: number;
+    items: number;
+    bytes: number;
+    snippets: number;
+    windows?: number;
+    maxCandidateChars?: number;
+  };
 }
 
 export interface HistoryServiceOptions {
@@ -164,6 +290,7 @@ export interface HistoryServiceOptions {
   hostId: string;
   hostName: string;
   getRuntimeItems?: (agentId: string) => Item[];
+  getLiveItems?: (agentId: string) => Item[];
   now?: () => number;
 }
 
@@ -230,6 +357,66 @@ interface EffectiveFilters {
   has: HistoryHasFlag[];
   files: string[];
   tzOffsetMin: number;
+}
+
+// Large searches retain only filter, sort and aggregate columns. Resolve
+// display-only agent fields from the same database revision for page IDs.
+function sessionDetails(agent: Agent, archivedAt: number | null) {
+  return {
+    nativeRef: agent.nativeRef,
+    attention: agent.attention,
+    archivedAt: agent.archived ? (agent.archivedAt ?? archivedAt ?? agent.updatedAt) : null,
+    pinned: agent.pinned,
+    parentId: agent.parentId,
+    forkOf: agent.forkOf,
+    forkMode: agent.forkMode ?? null,
+    coordinationId: agent.coordinationId ?? null,
+    profile: agent.profile ?? null,
+  };
+}
+
+type SearchSession = Omit<HistorySessionSummary, keyof ReturnType<typeof sessionDetails>>;
+
+function hasSessionDetails(session: SearchSession): session is HistorySessionSummary {
+  return "nativeRef" in session;
+}
+
+// One index per Host, sharing the summary's scope, revision and expiry. Charge
+// a fixed allowance for each row, map slot and flags plus its variable strings.
+// An oversized index is served in full once and never partially cached.
+function fitsSearchIndex(base: SearchBase): boolean {
+  if (base.sessions.length <= SEARCH_FULL_SESSION_LIMIT) return true;
+  let remaining = SEARCH_INDEX_BUDGET - 2 * base.key.length;
+  for (const s of base.sessions) {
+    // Session IDs also occur in exclusion, short-query and facet keys.
+    let chars =
+      5 * s.key.length + s.title.length + s.executor.length + (s.model?.length ?? 0) + (s.scheduleId?.length ?? 0);
+    for (const path of s.modifiedFiles) chars += path.length;
+    remaining -= 512 + 2 * chars;
+    if (remaining < 0) return false;
+  }
+  return true;
+}
+
+interface SessionLoadOptions {
+  skipPreviews?: boolean;
+  skipDiffs?: boolean;
+  page?: { agentIds: string[] | null; workspaces: Workspace[]; projects: Project[] };
+  search?: boolean;
+}
+
+interface LoadedSessions<T> {
+  sessions: T[];
+  byKey: Map<string, T>;
+}
+
+interface SearchBase extends LoadedSessions<SearchSession> {
+  key: string;
+  since: number;
+  revision: { changes: number; version: number } | undefined;
+  short?: { key: string; docs: MatchedDocEntry[]; truncated: boolean };
+  excluded?: { key: string; ids: Set<string> };
+  facets?: { key: string; from: number; until: number; value: HistoryFacets };
 }
 
 interface MatchedDocEntry {
@@ -322,7 +509,7 @@ function includesAnyCaseInsensitive(haystack: string, needles: readonly string[]
   return false;
 }
 
-function sortValOf(session: HistorySessionSummary, sort: HistorySortBy, score = 0): number {
+function sortValOf(session: SearchSession, sort: HistorySortBy, score = 0): number {
   switch (sort) {
     case "relevance":
       return score;
@@ -365,12 +552,16 @@ function parseRamulusSessionKey(key: string, hostId: string): { agentId: string 
 
 export class HistoryService {
   private readonly db: Db;
+  private searchBase: SearchBase | null = null;
+  private searchBaseExpiry: ReturnType<typeof setTimeout> | undefined;
+  private readonly shutdown = new AbortController();
   private readonly repo: Repo;
   private readonly executors: Executors;
   private readonly agentAccess: AgentAccessService;
   private readonly indexer: ConversationSearchIndexer;
   private readonly hostId: string;
   private readonly hostName: string;
+  private readonly getLiveItems: HistoryServiceOptions["getLiveItems"];
   private readonly getRuntimeItems: ((agentId: string) => Item[]) | null;
   private readonly now: () => number;
 
@@ -383,6 +574,7 @@ export class HistoryService {
     this.indexer = options.indexer;
     this.hostId = options.hostId;
     this.hostName = options.hostName;
+    this.getLiveItems = options.getLiveItems;
     this.getRuntimeItems = options.getRuntimeItems ?? null;
     this.now = options.now ?? Date.now;
   }
@@ -449,13 +641,16 @@ export class HistoryService {
    * then reading ONLY that single item from `items` (zero full-body duplication in `conv_fts_docs`).
    */
   private loadAgentPreview(agentId: string): string | null {
-    const itemById = this.db.stmt<[string], { data: string }>("SELECT data FROM items WHERE id = ?");
+    const itemById = this.db.stmt<[string, string], { data: string }>(
+      "SELECT data FROM items WHERE id = ? AND agent_id = ?",
+    );
     const extractFromItemId = (itemId: string | null): string | null => {
       if (!itemId) return null;
-      const row = itemById.get(itemId);
+      const row = itemById.get(itemId, agentId);
       if (!row) return null;
       try {
         const item = JSON.parse(row.data) as Item;
+        if (item.id !== itemId || item.agentId !== agentId) return null;
         const extracted = extractItemSearchDoc(item);
         if (extracted.action === "upsert" && extracted.content) {
           return formatHistoryPreview(extracted.content);
@@ -613,29 +808,23 @@ export class HistoryService {
    */
   private loadAuthorizedSessions(
     actor: HistoryActor,
-    opts: {
-      skipPreviews?: boolean;
-      skipDiffs?: boolean;
-      page?: { agentIds: string[]; workspaces: Workspace[]; projects: Project[] };
-    } = {},
-  ): {
-    sessions: HistorySessionSummary[];
-    byKey: Map<string, HistorySessionSummary>;
-    workspacesById: Map<string, Workspace>;
-    projectsById: Map<string, Project>;
-  } {
+    opts?: SessionLoadOptions & { search?: false },
+  ): LoadedSessions<HistorySessionSummary>;
+  private loadAuthorizedSessions(actor: HistoryActor, opts: SessionLoadOptions): LoadedSessions<SearchSession>;
+  private loadAuthorizedSessions(actor: HistoryActor, opts: SessionLoadOptions = {}): LoadedSessions<SearchSession> {
     const workspaces = opts.page?.workspaces ?? this.repo.workspaces();
     const workspacesById = new Map<string, Workspace>(workspaces.map((w) => [w.id, w]));
     const projects = opts.page?.projects ?? this.repo.projects();
     const projectsById = new Map<string, Project>(projects.map((p) => [p.id, p]));
-    if (opts.page && opts.page.agentIds.length === 0) {
-      return { sessions: [], byKey: new Map(), workspacesById, projectsById };
+    const agentIds = opts.page?.agentIds ?? undefined;
+    if (agentIds?.length === 0) {
+      return { sessions: [], byKey: new Map() };
     }
 
-    const usageTotals = this.repo.turnUsageTotals(opts.page?.agentIds);
-    const agentArgs = opts.page ? [JSON.stringify(opts.page.agentIds)] : [];
+    const usageTotals = this.repo.turnUsageTotals(agentIds);
+    const agentArgs = agentIds ? [JSON.stringify(agentIds)] : [];
     const onlyAgents = (column: string, prefix = "AND") =>
-      opts.page ? ` ${prefix} ${column} IN (SELECT value FROM json_each(?))` : "";
+      agentIds ? ` ${prefix} ${column} IN (SELECT value FROM json_each(?))` : "";
     const deviceVisibleWs = actor.kind === "device" ? this.deviceVisibleWorkspaceIds(actor.grant, workspaces) : null;
 
     const scheduleByAgent = new Map<string, string>();
@@ -698,8 +887,9 @@ export class HistoryService {
       }
     }
 
-    const sessions: HistorySessionSummary[] = [];
-    const byKey = new Map<string, HistorySessionSummary>();
+    const compact = opts.search && agentRows.length > SEARCH_FULL_SESSION_LIMIT;
+    const sessions: SearchSession[] = [];
+    const byKey = new Map<string, SearchSession>();
 
     for (const row of agentRows) {
       if (deviceVisibleWs && !deviceVisibleWs.has(row.workspace_id)) continue;
@@ -712,6 +902,8 @@ export class HistoryService {
       } catch {
         continue;
       }
+      // Never use a mismatched payload to look up another agent's details.
+      if (opts.search && parsed?.id !== row.id) continue;
 
       const ws = workspacesById.get(row.workspace_id) ?? null;
       const project = ws ? (projectsById.get(ws.projectId) ?? null) : null;
@@ -730,7 +922,7 @@ export class HistoryService {
       if (scheduleId !== null) flags.push("schedule");
 
       const key = `ramulus:${parsed.id}`;
-      const summary: HistorySessionSummary = {
+      const summary: SearchSession = {
         key,
         origin: "ramulus",
         hostId: this.hostId,
@@ -743,22 +935,13 @@ export class HistoryService {
         branch: ws?.branch ?? null,
         repoKey: ws?.git?.repoKey ?? null,
         agentId: parsed.id,
-        nativeRef: parsed.nativeRef,
         title: parsed.title,
         preview: opts.skipPreviews ? null : this.loadAgentPreview(row.id),
         executor: parsed.executor,
         model: parsed.model,
         state: parsed.state,
-        attention: parsed.attention,
         archived: parsed.archived,
-        archivedAt: parsed.archived ? (parsed.archivedAt ?? row.archived_at ?? parsed.updatedAt) : null,
-        pinned: parsed.pinned,
-        parentId: parsed.parentId,
-        forkOf: parsed.forkOf,
-        forkMode: parsed.forkMode ?? null,
         scheduleId,
-        coordinationId: parsed.coordinationId ?? null,
-        profile: parsed.profile ?? null,
         turnCount: Math.max(0, row.turn_count),
         inputTokens: usage
           ? usage.inputTokens
@@ -772,11 +955,130 @@ export class HistoryService {
         createdAt: Math.trunc(parsed.createdAt),
         updatedAt: Math.trunc(parsed.updatedAt),
       };
+      if (!compact) Object.assign(summary, sessionDetails(parsed, row.archived_at));
       sessions.push(summary);
       byKey.set(key, summary);
     }
 
-    return { sessions, byKey, workspacesById, projectsById };
+    return { sessions, byKey };
+  }
+
+  // Scope and the actual workspace projection can change without a write
+  // (grant updates, project policy, branch switches). Recompute both before
+  // considering the one short-lived, per-Host search base. Never cache a page.
+  private searchSessions(actor: HistoryActor, skipDiffs: boolean, now: number): SearchBase {
+    const workspaces = this.repo.workspaces();
+    const projects = this.repo.projects();
+    const revision = this.db
+      .stmt<[], { changes: number; version: number }>(
+        "SELECT total_changes() AS changes, data_version AS version FROM pragma_data_version",
+      )
+      .get();
+    const visible = actor.kind === "device" ? this.deviceVisibleWorkspaceIds(actor.grant, workspaces) : null;
+    const allowedAgents =
+      actor.kind === "operator" || actor.kind === "device"
+        ? null
+        : this.db
+            .stmt<[], { id: string }>("SELECT id FROM agents ORDER BY id")
+            .all()
+            .flatMap(({ id }) =>
+              (
+                actor.kind === "agent"
+                  ? this.agentAccess.agentVisible(actor.principal, id)
+                  : this.agentAccess.companionAgentVisible(actor.principal, id)
+              )
+                ? [id]
+                : [],
+            );
+    const identity =
+      actor.kind === "device"
+        ? actor.grant.id
+        : actor.kind === "agent"
+          ? actor.principal.agentId
+          : actor.kind === "companion"
+            ? [actor.principal.companionId, actor.principal.turnId]
+            : null;
+    const key = JSON.stringify([
+      revision,
+      skipDiffs,
+      actor.kind,
+      identity,
+      visible && [...visible],
+      allowedAgents,
+      workspaces.map((ws) => [ws.id, ws.projectId, ws.name, ws.path, ws.branch, ws.git?.repoKey]),
+      projects.map((p) => [p.id, p.name]),
+    ]);
+    const cached = this.searchBase;
+    if (
+      !this.db.inTransaction &&
+      revision &&
+      cached?.key === key &&
+      cached.since <= now &&
+      now - cached.since < SEARCH_BASE_TTL_MS
+    )
+      return cached;
+    const agentIds =
+      allowedAgents ??
+      (visible
+        ? this.db
+            .stmt<[string], { id: string }>(
+              "SELECT id FROM agents WHERE workspace_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+            )
+            .all(JSON.stringify([...visible]))
+            .map(({ id }) => id)
+        : null);
+    const { sessions, byKey } = this.loadAuthorizedSessions(actor, {
+      search: !!revision && !this.db.inTransaction,
+      skipPreviews: true,
+      skipDiffs,
+      page: { agentIds, workspaces, projects },
+    });
+    const base: SearchBase = { key, since: now, revision, sessions, byKey };
+    clearTimeout(this.searchBaseExpiry);
+    this.searchBase = !this.db.inTransaction && revision && fitsSearchIndex(base) ? base : null;
+    if (this.searchBase) {
+      this.searchBaseExpiry = setTimeout(() => {
+        this.searchBase = null;
+        this.searchBaseExpiry = undefined;
+      }, SEARCH_BASE_TTL_MS);
+      this.searchBaseExpiry.unref();
+    }
+    return base;
+  }
+
+  private searchPage<T extends { session: SearchSession }>(
+    hits: T[],
+    base: SearchBase | undefined,
+  ): (T & { session: HistorySessionSummary })[] {
+    const targets = new Map<string, string>();
+    for (const { session } of hits) {
+      if (!hasSessionDetails(session) && session.agentId && session.workspaceId) {
+        targets.set(session.agentId, session.workspaceId);
+      }
+    }
+    const details = new Map<string, ReturnType<typeof sessionDetails>>();
+    if (targets.size) {
+      const revision = base?.revision;
+      if (!revision) throw new CommandError("conflict", "History changed during search");
+      const rows = this.db
+        .stmt<[string, number, number], Pick<AgentRow, "id" | "archived_at" | "data">>(
+          `SELECT a.id, a.archived_at, a.data FROM json_each(?) k CROSS JOIN agents a
+           WHERE a.id = k.key AND a.workspace_id = k.value AND json_valid(a.data)
+             AND (SELECT data_version FROM pragma_data_version) = ? AND total_changes() = ?`,
+        )
+        .iterate(JSON.stringify(Object.fromEntries(targets)), revision.version, revision.changes);
+      for (const row of rows) {
+        const agent = JSON.parse(row.data) as Agent;
+        if (agent?.id === row.id) details.set(row.id, sessionDetails(agent, row.archived_at));
+      }
+    }
+    return hits.map((hit) => {
+      const session = base ? structuredClone(hit.session) : hit.session;
+      if (hasSessionDetails(session)) return { ...hit, session };
+      const fields = session.agentId && details.get(session.agentId);
+      if (!fields) throw new CommandError("conflict", "History changed during search");
+      return { ...hit, session: { ...session, ...fields } };
+    });
   }
 
   private buildFileMatchedSessionKeys(filePatterns: readonly string[]): Set<string> | null {
@@ -859,7 +1161,7 @@ export class HistoryService {
   }
 
   private matchesFilters(
-    s: HistorySessionSummary,
+    s: SearchSession,
     f: EffectiveFilters,
     fileDocKeys: ReadonlySet<string> | null,
     omit?: "time" | "lifecycle" | "project" | "workspace" | "executor",
@@ -942,11 +1244,24 @@ export class HistoryService {
   }
 
   private computeFacets(
-    baseSessions: readonly HistorySessionSummary[],
+    baseSessions: readonly SearchSession[],
     filters: EffectiveFilters,
     fileDocKeys: ReadonlySet<string> | null,
     now: number,
+    base?: SearchBase,
   ): HistoryFacets {
+    const key = base ? JSON.stringify([filters, baseSessions.map((s) => s.key)]) : "";
+    const cached = base?.facets;
+    if (
+      cached &&
+      cached.key === key &&
+      now >= cached.from &&
+      now < cached.until &&
+      cached.value.byExecutor.every((e) => (this.executors.info(e.id)?.name ?? e.id) === e.label)
+    )
+      return structuredClone(cached.value);
+    const yesterday = resolveTimeBucketRange("yesterday", now, filters.tzOffsetMin);
+    let until = (yesterday.beforeMs ?? now) + 1 + 86_400_000;
     const byTime: HistoryFacets["byTime"] = {
       all: 0,
       day: 0,
@@ -965,6 +1280,12 @@ export class HistoryService {
       if (this.matchesFilters(s, filters, fileDocKeys)) total += 1;
 
       if (this.matchesFilters(s, filters, fileDocKeys, "time")) {
+        if (base) {
+          for (const days of [1, 7, 30]) {
+            const expires = s.updatedAt + days * 86_400_000 + 1;
+            if (expires > now && expires < until) until = expires;
+          }
+        }
         for (const b of matchingTimeBuckets(s.updatedAt, now, filters.tzOffsetMin)) {
           byTime[b] += 1;
         }
@@ -1010,7 +1331,7 @@ export class HistoryService {
     }
 
     const sortFacet = (a: FacetCount, b: FacetCount) => b.count - a.count || a.label.localeCompare(b.label);
-    return {
+    const value = {
       total,
       byTime,
       byLifecycle,
@@ -1019,6 +1340,8 @@ export class HistoryService {
       byExecutor: [...executorCounts.values()].sort(sortFacet),
       byHost: [{ id: this.hostId, label: this.hostName, count: total }],
     };
+    if (base) base.facets = { key, from: now, until, value: structuredClone(value) };
+    return value;
   }
 
   private resolveFilters(
@@ -1167,11 +1490,14 @@ export class HistoryService {
    * avoiding N+1 full-table doc reads across candidate sessions.
    */
   private findExcludedSessionKeys(
-    sessions: readonly HistorySessionSummary[],
+    sessions: readonly SearchSession[],
     excludeTerms: readonly string[],
+    base?: SearchBase,
   ): Set<string> {
     const excluded = new Set<string>();
     if (excludeTerms.length === 0 || sessions.length === 0) return excluded;
+    const key = base ? JSON.stringify([excludeTerms, sessions.map((s) => s.key)]) : "";
+    if (base?.excluded?.key === key) return base.excluded.ids;
 
     const longExcludes: string[] = [];
     const shortExcludes: string[] = [];
@@ -1214,50 +1540,43 @@ export class HistoryService {
     }
 
     if (shortExcludes.length > 0) {
-      const lowerShorts = shortExcludes.map((t) => t.toLowerCase());
-      for (const s of sessions) {
-        if (excluded.has(s.key) || !s.agentId) continue;
-        const agentId = s.agentId;
-        const hit = lowerShorts.some((needle) =>
-          Boolean(
-            this.db
-              .stmt<[string, string, string], { hit: number }>(
-                `SELECT 1 AS hit FROM conv_fts_docs
-                 WHERE agent_id = ? AND (instr(lower(title), ?) > 0 OR instr(lower(meta), ?) > 0)
-                 LIMIT 1`,
-              )
-              .get(agentId, needle, needle) ||
-              this.db
-                .stmt<[string, string], { hit: number }>(
-                  "SELECT 1 AS hit FROM items WHERE agent_id = ? AND instr(lower(data), ?) > 0 LIMIT 1",
-                )
-                .get(agentId, needle),
-          ),
-        );
-        if (hit) excluded.add(s.key);
-      }
+      const candidates = ramulusIds.filter((id) => !excluded.has(`ramulus:${id}`));
+      const rows = this.db
+        .stmt<[string, string], { id: string }>(
+          `WITH needles AS (SELECT value AS term FROM json_each(?))
+         SELECT a.value AS id FROM json_each(?) a
+         WHERE EXISTS (SELECT 1 FROM conv_fts_docs d, needles n WHERE d.agent_id = a.value
+           AND (instr(lower(d.title), n.term) > 0 OR instr(lower(d.meta), n.term) > 0))
+         OR EXISTS (SELECT 1 FROM items i, needles n WHERE i.agent_id = a.value AND instr(lower(i.data), n.term) > 0)`,
+        )
+        .all(JSON.stringify(shortExcludes.map((t) => t.toLowerCase())), JSON.stringify(candidates));
+      for (const row of rows) excluded.add(`ramulus:${row.id}`);
     }
-
+    if (base) base.excluded = { key, ids: excluded };
     return excluded;
   }
 
-  private hydrateWinningDocsForPage(docs: readonly MatchedDocEntry[]): void {
-    const itemIds = new Set<string>();
+  private hydrateWinningDocsForPage(docs: readonly MatchedDocEntry[], includeToolOutput: boolean): void {
+    // A stale search document can outlive a deletion and reuse of its item
+    // ID. Bind every body lookup to the authorized owner, including previews.
+    const itemIds = new Map<string, string>();
     for (const d of docs) {
       if (d.itemId && !d.content && !d.aux) {
-        itemIds.add(d.itemId);
+        itemIds.set(d.itemId, d.sessionKey);
       }
     }
     if (itemIds.size === 0) return;
     const rows = this.db
-      .stmt<[string], { id: string; data: string }>(
-        "SELECT id, data FROM items WHERE id IN (SELECT value FROM json_each(?))",
+      .stmt<[string], { id: string; agent_id: string; data: string }>(
+        `SELECT i.id, i.agent_id, i.data FROM json_each(?) k CROSS JOIN items i
+         WHERE i.id = k.key AND 'ramulus:' || i.agent_id = k.value`,
       )
-      .all(JSON.stringify([...itemIds]));
+      .all(JSON.stringify(Object.fromEntries(itemIds)));
     const extractedByItem = new Map<string, { title: string; meta: string; content: string; aux: string }>();
     for (const r of rows) {
       try {
         const item = JSON.parse(r.data) as Item;
+        if (item.id !== r.id || item.agentId !== r.agent_id) continue;
         const ex = extractItemSearchDoc(item);
         if (ex.action === "upsert") {
           extractedByItem.set(r.id, {
@@ -1272,13 +1591,15 @@ export class HistoryService {
       }
     }
     for (const d of docs) {
-      if (!d.itemId || d.content || d.aux) continue;
+      if (!d.itemId || d.content || d.aux || d.sessionKey !== itemIds.get(d.itemId)) continue;
       const ex = extractedByItem.get(d.itemId);
       if (!ex) continue;
       if (!d.title && ex.title) d.title = ex.title;
       if (!d.meta && ex.meta) d.meta = ex.meta;
       d.content = ex.content;
-      d.aux = ex.aux;
+      // A title and a path can jointly match. Do not let the snippet picker
+      // replace them with a stronger match in explicitly excluded output.
+      if (includeToolOutput || d.kind !== "tool_call") d.aux = ex.aux;
     }
   }
 
@@ -1511,42 +1832,40 @@ export class HistoryService {
       else docsBySession.set(entry.sessionKey, [entry]);
     };
 
+    const base = ast.longTerms.length === 0 ? this.searchSessions(actor, deferDiffs, now) : undefined;
     if (!hasFreeTerms) {
       // ── Case C: Pure structured filters (and optional -excludeTerms) ──
-      const { sessions } = this.loadAuthorizedSessions(actor, {
-        skipPreviews: true,
-        skipDiffs: deferDiffs,
-      });
-      const excludedSet = this.findExcludedSessionKeys(sessions, ast.excludeTerms);
+      const { sessions } = base ?? this.searchSessions(actor, deferDiffs, now);
+      const excludedSet = this.findExcludedSessionKeys(sessions, ast.excludeTerms, base);
       const eligible = excludedSet.size > 0 ? sessions.filter((s) => !excludedSet.has(s.key)) : sessions;
-      const facets = this.computeFacets(eligible, filters, fileDocKeys, now);
+      const facets = this.computeFacets(eligible, filters, fileDocKeys, now, base);
       const filtered = eligible.filter((s) => this.matchesFilters(s, filters, fileDocKeys));
 
       const effectiveSort: HistorySortBy = sort === "relevance" ? "updated" : sort;
-      const hits: HistorySearchHit[] = filtered.map((session) => ({
-        session,
-        score: 1,
-        matchCount: 0,
-        matchedFields: [],
-        snippets: [],
-      }));
-      hits.sort((a, b) =>
+      filtered.sort((a, b) =>
         compareDescTuple(
-          sortValOf(a.session, effectiveSort, a.score),
-          a.session.updatedAt,
-          a.session.key,
-          sortValOf(b.session, effectiveSort, b.score),
-          b.session.updatedAt,
-          b.session.key,
+          sortValOf(a, effectiveSort, 1),
+          a.updatedAt,
+          a.key,
+          sortValOf(b, effectiveSort, 1),
+          b.updatedAt,
+          b.key,
         ),
       );
 
       const afterCursor = cursor
-        ? hits.filter((h) =>
-            isAfterCursor(sortValOf(h.session, effectiveSort, h.score), h.session.updatedAt, h.session.key, cursor),
-          )
-        : hits;
-      const page = afterCursor.slice(0, limit);
+        ? filtered.filter((s) => isAfterCursor(sortValOf(s, effectiveSort, 1), s.updatedAt, s.key, cursor))
+        : filtered;
+      const page: HistorySearchHit[] = this.searchPage(
+        afterCursor.slice(0, limit).map((session) => ({
+          session,
+          score: 1,
+          matchCount: 0,
+          matchedFields: [],
+          snippets: [],
+        })),
+        base,
+      );
       this.hydrateSessions(
         page.map((h) => h.session),
         { previews: true, diffs: deferDiffs },
@@ -1568,14 +1887,14 @@ export class HistoryService {
         normalizedQuery: ast.normalized,
         hits: page,
         nextCursor,
-        totalHits: hits.length,
+        totalHits: filtered.length,
         truncated: false,
         facets,
         hostStates: [this.hostState()],
       };
     }
 
-    let byKey: Map<string, HistorySessionSummary>;
+    let byKey: Map<string, SearchSession>;
     let deferredPreviews = false;
 
     if (ast.longTerms.length > 0) {
@@ -1722,10 +2041,14 @@ export class HistoryService {
                 )
                 .get(session.agentId, needle, needle) ||
                 this.db
-                  .stmt<[string, string], { hit: number }>(
-                    "SELECT 1 AS hit FROM items WHERE agent_id = ? AND instr(lower(data), ?) > 0 LIMIT 1",
+                  .stmt<[string, number, number, string], { hit: number }>(
+                    `SELECT 1 AS hit FROM items
+                     WHERE agent_id = ? AND (? OR kind != 'reasoning')
+                       AND instr(lower(CASE WHEN ? OR kind != 'tool_call' THEN data
+                         WHEN json_valid(data) THEN json_remove(data, '$.output') END), ?) > 0
+                     LIMIT 1`,
                   )
-                  .get(session.agentId, needle),
+                  .get(session.agentId, allowReasoningFallback ? 1 : 0, allowToolOutputFallback ? 1 : 0, needle),
             );
             if (!found) {
               allMatched = false;
@@ -1742,10 +2065,7 @@ export class HistoryService {
       deferredPreviews = true;
       const includeReasoningShort = allowReasoningFallback;
       const includeToolOutputShort = allowToolOutputFallback;
-      const loaded = this.loadAuthorizedSessions(actor, {
-        skipPreviews: true,
-        skipDiffs: deferDiffs,
-      });
+      const loaded = base ?? this.searchSessions(actor, deferDiffs, now);
       const sessions = loaded.sessions;
       byKey = loaded.byKey;
       shortQueryFallback = true;
@@ -1778,9 +2098,15 @@ export class HistoryService {
       const ownerIds = sessions.flatMap((s) =>
         s.agentId && this.matchesFilters(s, filters, fileDocKeys) ? [s.agentId] : [],
       );
-      const convRows = this.db
-        .stmt<[string, number, number, number], FtsDocRow & { item_data: string | null }>(
-          `WITH recent AS MATERIALIZED (
+      const shortKey = JSON.stringify([ownerIds, lowerShorts, includeReasoningShort, includeToolOutputShort]);
+      if (loaded.short?.key === shortKey) {
+        truncated = loaded.short.truncated;
+        for (const doc of loaded.short.docs) pushDoc({ ...doc });
+      } else {
+        const docs: MatchedDocEntry[] = [];
+        const convRows = this.db
+          .stmt<[string, number, number, number], FtsDocRow & { item_data: string | null }>(
+            `WITH recent AS MATERIALIZED (
              SELECT d.rowid AS id, d.created_at
              FROM conv_fts_docs d
              WHERE d.agent_id IN (SELECT value FROM json_each(?))
@@ -1794,93 +2120,98 @@ export class HistoryService {
                   i.data AS item_data
            FROM recent r
            JOIN conv_fts_docs d ON d.rowid = r.id
-           LEFT JOIN items i ON i.id = d.item_id
+           LEFT JOIN items i ON i.id = d.item_id AND i.agent_id = d.agent_id
            ORDER BY r.created_at DESC, r.id DESC`,
-        )
-        .iterate(
-          JSON.stringify(ownerIds),
-          includeReasoningShort ? 1 : 0,
-          includeToolOutputShort ? 1 : 0,
-          SHORT_QUERY_CONV_DOC_LIMIT + 1,
-        );
+          )
+          .iterate(
+            JSON.stringify(ownerIds),
+            includeReasoningShort ? 1 : 0,
+            includeToolOutputShort ? 1 : 0,
+            SHORT_QUERY_CONV_DOC_LIMIT + 1,
+          );
 
-      let scanned = 0;
-      for (const row of convRows) {
-        if (++scanned > SHORT_QUERY_CONV_DOC_LIMIT) {
-          truncated = true;
-          break;
-        }
-        const sk = `ramulus:${row.owner_id}`;
-        if (!byKey.has(sk)) continue;
-        const rawCombined = `${row.title}\n${row.meta}\n${row.item_data ?? ""}`.toLowerCase();
-        if (!lowerShorts.every((n) => rawCombined.includes(n))) continue;
-        let content = "";
-        let aux = "";
-        let title = row.title;
-        let meta = row.meta;
-        if (row.item_data) {
-          try {
-            const parsed = JSON.parse(row.item_data) as Item;
-            const ex = extractItemSearchDoc(parsed);
-            if (ex.action !== "upsert") continue;
-            title = ex.title ?? title;
-            meta = ex.meta ?? meta;
-            content = ex.content ?? "";
-            aux = ex.aux ?? "";
-          } catch {
-            continue;
+        let scanned = 0;
+        for (const row of convRows) {
+          if (++scanned > SHORT_QUERY_CONV_DOC_LIMIT) {
+            truncated = true;
+            break;
           }
+          const sk = `ramulus:${row.owner_id}`;
+          if (!byKey.has(sk) || (row.item_id && !row.item_data)) continue;
+          const rawCombined = `${row.title}\n${row.meta}\n${row.item_data ?? ""}`.toLowerCase();
+          if (!lowerShorts.every((n) => rawCombined.includes(n))) continue;
+          let content = "";
+          let aux = "";
+          let title = row.title;
+          let meta = row.meta;
+          if (row.item_data) {
+            try {
+              const parsed = JSON.parse(row.item_data) as Item;
+              if (parsed.id !== row.item_id || parsed.agentId !== row.owner_id) continue;
+              const ex = extractItemSearchDoc(parsed);
+              if (ex.action !== "upsert") continue;
+              title = ex.title ?? title;
+              meta = ex.meta ?? meta;
+              content = ex.content ?? "";
+              aux = ex.aux ?? "";
+            } catch {
+              continue;
+            }
+          }
+          const searchable = (row.kind === "reasoning" ? includeReasoningShort : includeToolOutputShort)
+            ? `${title}\n${meta}\n${content}\n${aux}`
+            : `${title}\n${meta}\n${content}`;
+          if (!includesAllCaseInsensitive(searchable, ast.shortTerms)) continue;
+          const weight = includesAllCaseInsensitive(title, ast.shortTerms)
+            ? 8.0
+            : includesAllCaseInsensitive(meta, ast.shortTerms)
+              ? 4.0
+              : includesAllCaseInsensitive(content, ast.shortTerms)
+                ? 1.5
+                : 0.6;
+          docs.push({
+            sessionKey: sk,
+            turnId: row.turn_id,
+            turnIndex: row.turn_idx,
+            itemId: row.item_id,
+            kind: row.kind,
+            fieldHint: normalizeMatchField(row.field_hint),
+            contextLabel: row.context_label,
+            timestamp: row.created_at,
+            title,
+            meta,
+            content: "",
+            aux: "",
+            score: weight,
+          });
         }
-        const searchable = includeToolOutputShort
-          ? `${title}\n${meta}\n${content}\n${aux}`
-          : `${title}\n${meta}\n${content}`;
-        if (!includesAllCaseInsensitive(searchable, ast.shortTerms)) continue;
-        const weight = includesAllCaseInsensitive(title, ast.shortTerms)
-          ? 8.0
-          : includesAllCaseInsensitive(meta, ast.shortTerms)
-            ? 4.0
-            : includesAllCaseInsensitive(content, ast.shortTerms)
-              ? 1.5
-              : 0.6;
-        pushDoc({
-          sessionKey: sk,
-          turnId: row.turn_id,
-          turnIndex: row.turn_idx,
-          itemId: row.item_id,
-          kind: row.kind,
-          fieldHint: normalizeMatchField(row.field_hint),
-          contextLabel: row.context_label,
-          timestamp: row.created_at,
-          title,
-          meta,
-          content,
-          aux,
-          score: weight,
-        });
+        // Only winning documents will hydrate text, independently on each page.
+        loaded.short = { key: shortKey, docs, truncated };
+        for (const doc of docs) pushDoc({ ...doc });
       }
     }
 
     // Apply exclusion terms across matched sessions in batch via FTS5.
     if (ast.excludeTerms.length > 0 && docsBySession.size > 0) {
-      const candidateSessions: HistorySessionSummary[] = [];
+      const candidateSessions: SearchSession[] = [];
       for (const sk of docsBySession.keys()) {
         const s = byKey.get(sk);
         if (s) candidateSessions.push(s);
       }
-      const excluded = this.findExcludedSessionKeys(candidateSessions, ast.excludeTerms);
+      const excluded = this.findExcludedSessionKeys(candidateSessions, ast.excludeTerms, base);
       for (const sk of excluded) docsBySession.delete(sk);
     }
 
-    const matchedBaseSessions: HistorySessionSummary[] = [];
+    const matchedBaseSessions: SearchSession[] = [];
     for (const sk of docsBySession.keys()) {
       const s = byKey.get(sk);
       if (s) matchedBaseSessions.push(s);
     }
 
-    const facets = this.computeFacets(matchedBaseSessions, filters, fileDocKeys, now);
+    const facets = this.computeFacets(matchedBaseSessions, filters, fileDocKeys, now, base);
 
     // Aggregate per-session scores first and defer snippet extraction to the final paginated slice.
-    const ranked: Array<{ session: HistorySessionSummary; score: number; docs: MatchedDocEntry[] }> = [];
+    const ranked: Array<{ session: SearchSession; score: number; docs: MatchedDocEntry[] }> = [];
     for (const session of matchedBaseSessions) {
       if (!this.matchesFilters(session, filters, fileDocKeys)) continue;
       const docs = docsBySession.get(session.key) ?? [];
@@ -1920,7 +2251,7 @@ export class HistoryService {
         )
       : ranked;
 
-    const pageSlice = afterCursor.slice(0, limit);
+    const pageSlice = this.searchPage(afterCursor.slice(0, limit), base);
     this.hydrateSessions(
       pageSlice.map((h) => h.session),
       { previews: deferredPreviews, diffs: deferDiffs },
@@ -1947,7 +2278,10 @@ export class HistoryService {
       }
       return { session, score, docs, chosenDocs };
     });
-    this.hydrateWinningDocsForPage(pageChoices.flatMap((c) => c.chosenDocs));
+    this.hydrateWinningDocsForPage(
+      pageChoices.flatMap((c) => c.chosenDocs),
+      allowToolOutputFallback,
+    );
 
     const page: HistorySearchHit[] = pageChoices.map(({ session, score, docs, chosenDocs }) => {
       const matchedFieldsSet = new Set<HistoryMatchField>();
@@ -2042,37 +2376,44 @@ export class HistoryService {
     return out;
   }
 
-  /** Single-conversation full-history search across ALL persisted turns/items of an Agent. */
-  searchConversation(
-    agentId: string,
-    params: ConversationSearchParams,
-    actor: HistoryActor,
-  ): ConversationSearchResponse {
+  private checkConversationAccess(agentId: string, actor: HistoryActor): void {
     this.assertCanReadHistory(actor);
     const agent = this.repo.agent(agentId);
     if (!agent) throw new CommandError("not_found", "Agent not found");
+    if (
+      actor.kind === "device" &&
+      !this.deviceVisibleWorkspaceIds(actor.grant, this.repo.workspaces()).has(agent.workspaceId)
+    )
+      throw new CommandError("not_found", "Agent not found");
+    if (actor.kind === "agent" && !this.agentAccess.agentVisible(actor.principal, agent.id))
+      throw new CommandError("forbidden", "Target Agent is outside current scope");
+    if (actor.kind === "companion" && !this.agentAccess.companionAgentVisible(actor.principal, agent.id))
+      throw new CommandError("forbidden", "Target Agent is outside current Companion scope");
+  }
 
-    if (actor.kind === "device") {
-      const visible = this.deviceVisibleWorkspaceIds(actor.grant, this.repo.workspaces());
-      if (!visible.has(agent.workspaceId)) {
-        throw new CommandError("not_found", "Agent not found");
-      }
-    } else if (actor.kind === "agent") {
-      if (!this.agentAccess.agentVisible(actor.principal, agent.id)) {
-        throw new CommandError("forbidden", "Target Agent is outside current scope");
-      }
-    } else if (actor.kind === "companion") {
-      if (!this.agentAccess.companionAgentVisible(actor.principal, agent.id)) {
-        throw new CommandError("forbidden", "Target Agent is outside current Companion scope");
-      }
-    }
-
+  /** Single-conversation full-history search, including uncheckpointed live text. */
+  async searchConversation(
+    agentId: string,
+    params: ConversationSearchParams,
+    actor: HistoryActor,
+  ): Promise<ConversationSearchResponse & { offset?: number }> {
+    const { counts } = params;
+    const signal = params.signal ? AbortSignal.any([params.signal, this.shutdown.signal]) : this.shutdown.signal;
+    signal.throwIfAborted();
+    this.checkConversationAccess(agentId, actor);
     const rawQuery = (params.q ?? "").trim();
     const scope: ConversationSearchScope = params.scope ?? "all";
     const limit = Math.min(500, Math.max(1, Math.trunc(params.limit ?? 200)));
 
+    const { page, anchorItemId } = params;
+    const backward = page === "last" || page === "before";
+    const anchored = page === "after" || page === "before" || page === "at";
+    if (anchored ? !anchorItemId : anchorItemId !== undefined) {
+      throw new CommandError("invalid", "Invalid conversation search anchor");
+    }
     if (!rawQuery) {
       return {
+        ...(page ? { offset: 0 } : {}),
         agentId,
         query: params.q ?? "",
         totalItems: 0,
@@ -2085,68 +2426,31 @@ export class HistoryService {
     const ast = parseHistoryQuery(rawQuery, this.now());
     const terms = ast.terms.length > 0 ? ast.terms : [rawQuery];
 
-    const turns = this.repo.turns(agentId);
-    const turnById = new Map<string, Turn>(turns.map((t) => [t.id, t]));
-    const items = this.getRuntimeItems ? this.getRuntimeItems(agentId) : this.repo.items(agentId);
-
-    const orderedItems = items
-      .filter((it) => turnById.has(it.turnId))
-      .sort((a, b) => {
-        const ta = turnById.get(a.turnId)?.index ?? 0;
-        const tb = turnById.get(b.turnId)?.index ?? 0;
-        return ta - tb || a.order - b.order;
-      });
-
-    const matchesScope = (item: Item): boolean => {
-      switch (scope) {
-        case "all":
-          return true;
-        case "messages":
-          return (
-            item.kind === "user_message" ||
-            item.kind === "agent_message" ||
-            item.kind === "note" ||
-            item.kind === "agent_report" ||
-            item.kind === "question" ||
-            item.kind === "cross_question" ||
-            item.kind === "plan" ||
-            item.kind === "follow_up"
-          );
-        case "tools":
-          return (
-            item.kind === "tool_call" ||
-            item.kind === "worktree_op" ||
-            item.kind === "computer_activity" ||
-            item.kind === "delegation" ||
-            item.kind === "subagent"
-          );
-        case "errors":
-          return (
-            item.kind === "error" ||
-            (item.kind === "tool_call" && (item.status === "failed" || (item.exitCode !== null && item.exitCode !== 0)))
-          );
-        case "reasoning":
-          return item.kind === "reasoning";
-      }
-    };
-
-    const hits: ConversationSearchHit[] = [];
-    let totalItems = 0;
-    let totalOccurrences = 0;
-    let truncated = false;
+    const kinds = searchKinds[scope];
     const lowerRawQuery = rawQuery.toLowerCase();
+    const literal = [lowerRawQuery];
+    const excluded = ast.excludeTerms.map((t) => t.toLowerCase());
     const lowerTerms = terms.map((t) => t.toLowerCase());
     const mayMatchSanitizedPlaceholder =
       SANITIZED_PLACEHOLDERS_LOWER.includes(lowerRawQuery) ||
       lowerTerms.some((t) => SANITIZED_PLACEHOLDERS_LOWER.includes(t));
 
-    for (const item of orderedItems) {
-      if (!matchesScope(item)) continue;
+    // Use the same sanitizer, scope and literal/term semantics for the count
+    // and the page read. Neither a stored body nor a slice survives selection.
+    const matchItem = (item: Item) => {
+      if (item.agentId !== agentId || (kinds && !kinds.includes(item.kind))) return null;
+      if (
+        scope === "errors" &&
+        item.kind === "tool_call" &&
+        item.status !== "failed" &&
+        (item.exitCode === null || item.exitCode === 0)
+      )
+        return null;
       if (!mayMatchSanitizedPlaceholder && !rawItemCouldMatch(item, lowerRawQuery, lowerTerms)) {
-        continue;
+        return null;
       }
       // Extract clean sanitized text using the shared extractor (also handles live streaming items!).
-      let extracted = extractItemSearchDoc(item);
+      let extracted = extractItemSearchDoc(item, "conversation");
       if (extracted.action === "skip") {
         // Live streaming text/reasoning/running tool in current conversation should still be findable in ⌘F!
         if (item.kind === "agent_message" && item.text.trim()) {
@@ -2177,72 +2481,192 @@ export class HistoryService {
             aux: sanitizeHistoryText(item.output),
           };
         } else {
-          continue;
+          return null;
         }
       }
-      if (extracted.action !== "upsert") continue;
+      if (extracted.action !== "upsert") return null;
 
-      const combined = [extracted.title, extracted.content, extracted.meta, extracted.aux]
-        .filter((s): s is string => Boolean(s && s.trim()))
-        .join("\n");
-      if (!combined) continue;
+      const fields = [extracted.title, extracted.content, extracted.meta, extracted.aux].filter((s): s is string =>
+        Boolean(s && s.trim()),
+      );
+      const first = fields[0];
+      if (!first) return null;
+      const combined = fields.length === 1 ? first : fields.join("\n");
 
       const combinedLower = combined.toLowerCase();
       const verbatimMatch = combinedLower.includes(lowerRawQuery);
       const multiMatch = !verbatimMatch && lowerTerms.length > 1 && lowerTerms.every((t) => combinedLower.includes(t));
-      if (!verbatimMatch && !multiMatch) continue;
-      if (ast.excludeTerms.length > 0 && includesAnyCaseInsensitive(combined, ast.excludeTerms)) continue;
+      if (!verbatimMatch && !multiMatch) return null;
+      if (excluded.length && excluded.some((term) => combinedLower.includes(term))) return null;
 
-      const activeNeedles = verbatimMatch ? [rawQuery] : terms;
-      const turn = turnById.get(item.turnId);
-      if (!turn) continue;
-
-      // Pick best column for snippet & count occurrences across all columns of this item
-      const cols = [extracted.content, extracted.title, extracted.meta, extracted.aux].filter((s): s is string =>
-        Boolean(s && s.trim()),
-      );
-      const bestCol =
-        cols.length <= 1
-          ? combined
-          : (cols.find((c) => includesAllCaseInsensitive(c, activeNeedles)) ??
-            cols.find((c) => includesAnyCaseInsensitive(c, activeNeedles)) ??
-            combined);
-
-      const snippetRes = extractSnippetWithHighlights(bestCol, activeNeedles, 220);
-      const fullMatchCount =
-        cols.length <= 1
-          ? snippetRes.totalMatches
-          : computeHighlightRanges(combined.replace(/\s+/g, " ").trim(), activeNeedles, 100).length;
-      const matchCountInItem = Math.max(1, fullMatchCount, snippetRes.totalMatches);
-
-      totalItems += 1;
-      totalOccurrences += matchCountInItem;
-
-      if (hits.length < limit) {
-        hits.push({
-          turnId: item.turnId,
-          turnIndex: Math.max(1, turn.index),
-          itemId: item.id,
-          kind: item.kind,
-          field: extracted.fieldHint ?? "note",
-          matchCountInItem,
-          snippet: snippetRes.text,
-          highlights: snippetRes.highlights,
-          timestamp: item.createdAt,
-        });
-      } else {
-        truncated = true;
-      }
-    }
-
-    return {
-      agentId,
-      query: params.q ?? "",
-      totalItems,
-      totalOccurrences,
-      hits,
-      truncated,
+      const needles = verbatimMatch ? literal : lowerTerms;
+      const matchCountInItem = countMatches(combinedLower, needles);
+      return { extracted, combined, combinedLower, fields, needles, matchCountInItem };
     };
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const winners: ConversationCandidate[] = [];
+      let eligible = 0;
+      let totalItems = 0;
+      let totalOccurrences = 0;
+      const version = this.repo.agentLastSeq(agentId);
+      const through = this.repo.conversationSearchEnd(agentId);
+      const overlay = this.getLiveItems?.(agentId) ?? this.getRuntimeItems?.(agentId) ?? [];
+      const live = new Map(overlay.map((item) => [item.id, item]));
+      // Resolve the cursor inside the authorized conversation on each attempt.
+      // Match the scan's stable tie-breaker even for equal turn and item orders.
+      const anchor = anchorItemId
+        ? this.db
+            .stmt<[string, string], ConversationRank>(
+              `SELECT t.idx, json_extract(i.data, '$.order') AS ord, i.rowid AS position
+               FROM items i JOIN turns t ON t.id = i.turn_id AND t.agent_id = i.agent_id
+               WHERE i.agent_id = ? AND i.id = ? AND json_valid(i.data)`,
+            )
+            .get(agentId, anchorItemId)
+        : undefined;
+      if (anchorItemId && !anchor) throw new CommandError("search_anchor_gone", "Search anchor is no longer available");
+      if (anchor && anchorItemId) anchor.ord = live.get(anchorItemId)?.order ?? anchor.ord;
+      let anchorMatched = !anchor;
+      let after = 0;
+      while (after < through) {
+        await setImmediate();
+        signal.throwIfAborted();
+        const batch = this.repo.conversationSearchBatch(agentId, after, through, kinds);
+        if (counts) {
+          counts.batches++;
+          counts.bytes += batch.bytes;
+          counts.items += batch.items.length;
+        }
+        if (after === batch.end) break;
+        after = batch.end;
+        for (const { item: stored, turnIndex, position } of batch.items) {
+          const item = live.get(stored.id) ?? stored;
+          const match = matchItem(item);
+          if (!match) continue;
+          totalItems++;
+          totalOccurrences += match.matchCountInItem;
+
+          // An anchor restricts navigation, never the full-conversation counts.
+          const rank = {
+            idx: turnIndex,
+            ord: item.order,
+            position,
+            itemId: item.id,
+            matchCountInItem: match.matchCountInItem,
+          };
+          if (anchor) {
+            const side = compareRank(rank, anchor);
+            if (position === anchor.position && item.id === anchorItemId) anchorMatched = true;
+            if (backward ? side >= 0 : page === "at" ? side < 0 : side <= 0) continue;
+          }
+          eligible++;
+          retainCandidate(winners, rank, limit, backward);
+        }
+      }
+
+      // Re-read only winning rowids, scoped to this agent and the same live
+      // overlay. Close each SQLite iterator before yielding or restarting.
+      if (winners.length) await setImmediate();
+      signal.throwIfAborted();
+      this.checkConversationAccess(agentId, actor);
+      if (version !== this.repo.agentLastSeq(agentId)) continue;
+      if (!anchorMatched) throw new CommandError("search_anchor_gone", "Search anchor is no longer available");
+      const pending = new Map(winners.map((winner) => [winner.position, winner]));
+      const windows: {
+        rank: ConversationRank;
+        text: string;
+        needles: readonly string[];
+        summary: Omit<ConversationSearchHit, "snippet" | "highlights">;
+      }[] = [];
+      readPage: while (pending.size) {
+        const rows = this.db
+          .stmt<[string, string], { position: number; id: string; turnIndex: number; data: string }>(
+            `SELECT i.rowid AS position, i.id, t.idx AS turnIndex, i.data
+             FROM json_each(?) k CROSS JOIN items i CROSS JOIN turns t
+             WHERE i.rowid = k.value AND i.agent_id = ? AND t.id = i.turn_id AND t.agent_id = i.agent_id
+               AND json_valid(i.data) AND json_valid(t.data)
+             LIMIT 256`,
+          )
+          .iterate(JSON.stringify([...pending.keys()]), agentId);
+        let bytes = 0;
+        const before = pending.size;
+        for (const row of rows) {
+          const rank = pending.get(row.position);
+          if (!rank || row.id !== rank.itemId || row.turnIndex !== rank.idx) break readPage;
+          const overlayItem = live.get(row.id);
+          const item = overlayItem ?? (JSON.parse(row.data) as Item);
+          if (item?.id !== rank.itemId || item.order !== rank.ord) break readPage;
+          const match = matchItem(item);
+          if (!match || match.matchCountInItem !== rank.matchCountInItem) break readPage;
+          const { extracted, combined, combinedLower, fields, needles, matchCountInItem } = match;
+          // Prefer a single field containing all terms. Avoid another full
+          // case-fold for the common single-body message.
+          let text = combined;
+          let lower = combinedLower;
+          if (fields.length > 1) {
+            for (const col of [extracted.content, extracted.title, extracted.meta, extracted.aux]) {
+              if (!col) continue;
+              const folded = col.toLowerCase();
+              const all = needles.every((term) => folded.includes(term));
+              if (all || (text === combined && needles.some((term) => folded.includes(term)))) {
+                text = col;
+                lower = folded;
+                if (all) break;
+              }
+            }
+          }
+          const context = conversationMatchWindow(text, lower, needles, counts);
+          if (counts) counts.maxCandidateChars = Math.max(counts.maxCandidateChars ?? 0, context.length);
+          windows.push({
+            rank,
+            text: context,
+            needles,
+            summary: {
+              turnId: item.turnId,
+              turnIndex: Math.max(1, rank.idx),
+              itemId: item.id,
+              kind: item.kind,
+              field: extracted.fieldHint ?? "note",
+              matchCountInItem,
+              timestamp: item.createdAt,
+            },
+          });
+          pending.delete(row.position);
+          bytes += Buffer.byteLength(row.data) + (overlayItem ? Buffer.byteLength(combined) : 0);
+          if (bytes >= REPLAY_READ_BYTES) break;
+        }
+        if (pending.size === before || !pending.size) break;
+        await setImmediate();
+        signal.throwIfAborted();
+        this.checkConversationAccess(agentId, actor);
+        if (version !== this.repo.agentLastSeq(agentId)) break;
+      }
+      signal.throwIfAborted();
+      if (pending.size || version !== this.repo.agentLastSeq(agentId)) continue;
+
+      const hits = windows
+        .sort((a, b) => compareRank(a.rank, b.rank))
+        .map(({ text, needles, summary }) => {
+          // A literal longer than the retained context can only display its
+          // prefix. Inclusion and occurrence counts above use the complete term.
+          const visible = needles.some((n) => n.length > MATCH_CONTEXT_CHARS)
+            ? needles.map((n) => n.slice(0, MATCH_CONTEXT_CHARS))
+            : needles;
+          const snippet = extractSnippetWithHighlights(text, visible, CONVERSATION_SNIPPET_CHARS);
+          if (counts) counts.snippets++;
+          return { ...summary, snippet: snippet.text, highlights: snippet.highlights };
+        });
+      return {
+        agentId,
+        query: params.q ?? "",
+        totalItems,
+        totalOccurrences,
+        ...(page ? { offset: backward ? eligible - hits.length : totalItems - eligible } : {}),
+        hits,
+        truncated: totalItems > hits.length,
+      };
+    }
+    throw new CommandError("conflict", "Conversation changed during search");
   }
 
   /** Exports a Ramulus conversation (`ramulus:<id>` or bare `<id>`) as redacted Markdown/JSON. */
@@ -2289,6 +2713,10 @@ export class HistoryService {
   }
 
   dispose(): void {
+    this.shutdown.abort();
+    clearTimeout(this.searchBaseExpiry);
+    this.searchBaseExpiry = undefined;
+    this.searchBase = null;
     this.indexer.dispose();
   }
 }

@@ -1,8 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { StudioAsset, StudioAssetList, type StudioRequest, StudioResult, studioRoute } from "@ramulus/core";
+import {
+  MediaStreamTicket,
+  StudioAsset,
+  StudioAssetList,
+  type StudioRequest,
+  StudioResult,
+  studioRoute,
+} from "@ramulus/core";
 import { expect, it } from "vitest";
 import { executeCommand } from "../application/commands.ts";
 import { createHost } from "../host.ts";
@@ -136,6 +143,101 @@ it("A16 applies version, lock, protection and schema checks at the Agent HTTP bo
   }
 }, 30000);
 
+function assetRequests(app: ReturnType<typeof createApp>, url: string, token: string) {
+  async function upload(name: string, file: Blob) {
+    const body = new FormData();
+    body.append("file", file, name);
+    const response = await app.request(`http://localhost${url}/assets`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body,
+    });
+    expect(response.status).toBe(201);
+    return StudioAsset.parse(await response.json());
+  }
+  function preview(path: string) {
+    return app.request(`http://localhost${url.replace("/studio", "")}/file-preview/ticket`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+  }
+  return { upload, preview };
+}
+
+it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
+  "streams a WebM ticket after a .bin promotion and legacy video repair",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-webm-"));
+    const host = studioTestHost(dir);
+    try {
+      const app = createApp(host);
+      const ws = host.repo.workspaces()[0]!;
+      const url = studioRoute(ws.id);
+      const { upload, preview } = assetRequests(app, url, host.token);
+      const store = new StudioStore(host.config.dataDir, ws.id, ws.path);
+      const file = join(dir, "source.webm");
+      execFileSync(
+        "ffmpeg",
+        [
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "testsrc2=duration=0.5:size=160x90:rate=10",
+          "-c:v",
+          "libvpx",
+          "-threads",
+          "1",
+          "-deadline",
+          "realtime",
+          file,
+        ],
+        { timeout: 10000 },
+      );
+      const source = new Uint8Array(readFileSync(file));
+      const generic = await upload("source.bin", new Blob([source], { type: "application/octet-stream" }));
+      expect(generic.kind).toBe("other");
+      expect((await preview(generic.path)).status).toBe(400);
+      const webm = new Blob([source], { type: "video/webm" });
+      const promoted = await upload("source.bin", webm);
+      expect(promoted).toMatchObject({ id: generic.id, kind: "video", mime: webm.type, width: 160, height: 90 });
+      expect(await upload("again.webm", webm)).toEqual(promoted);
+      async function checkPreview(path: string) {
+        const response = await preview(path);
+        expect(response.status).toBe(200);
+        const ticket = MediaStreamTicket.parse(await response.json());
+        expect(ticket).toMatchObject({ mime: webm.type, size: source.length });
+        const stream = await app.request(`http://localhost${ticket.path}`, { headers: { range: "bytes=0-31" } });
+        expect(stream.status).toBe(206);
+        expect(stream.headers.get("content-type")).toBe(webm.type);
+        expect(new Uint8Array(await stream.arrayBuffer())).toEqual(source.slice(0, 32));
+      }
+      await checkPreview(promoted.path);
+
+      // Reproduce the old Host's video metadata pointing at the original .bin.
+      const legacy = { ...promoted, name: generic.name, path: generic.path };
+      writeFileSync(join(store.libraryRoot, generic.id, "asset.json"), JSON.stringify(legacy));
+      const listed = await app.request(`http://localhost${url}/assets`, {
+        headers: { authorization: `Bearer ${host.token}` },
+      });
+      expect(StudioAssetList.parse(await listed.json()).assets).toEqual([legacy]);
+      const repaired = await upload("restored.webm", webm);
+      expect(repaired.id).toBe(generic.id);
+      await checkPreview(repaired.path);
+      expect(await store.listAssets()).toEqual([repaired]);
+      for (const path of [generic.path, promoted.path]) {
+        expect(new Uint8Array(readFileSync(await store.asset(path)))).toEqual(source);
+      }
+    } finally {
+      await host.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  30000,
+);
+
 it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
   "routes a real workspace import through the Host, enforces revision and source scope, renders a playable version",
   async () => {
@@ -158,18 +260,11 @@ it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
         expect(res.status, JSON.stringify(body).slice(0, 350)).toBe(200);
         return StudioResult.parse(body).projects[0]!;
       }
+      const { upload, preview } = assetRequests(app, url, host.token);
       const assetBytes = new Uint8Array([
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 82, 0, 0, 0, 1, 0, 0, 0, 0, 1,
       ]);
-      const assetForm = new FormData();
-      assetForm.append("file", new Blob([assetBytes], { type: "image/png" }), "library.png");
-      const assetResponse = await app.request(`http://localhost${url}/assets`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${host.token}` },
-        body: assetForm,
-      });
-      expect(assetResponse.status).toBe(201);
-      const asset = StudioAsset.parse(await assetResponse.json());
+      const asset = await upload("library.png", new Blob([assetBytes], { type: "image/png" }));
       expect(
         StudioAssetList.parse(
           await (
@@ -179,12 +274,7 @@ it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
           ).json(),
         ).assets,
       ).toEqual([expect.objectContaining({ id: asset.id })]);
-      const assetPreview = await app.request(`http://localhost${url.replace("/studio", "")}/file-preview/ticket`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${host.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ path: asset.path }),
-      });
-      expect(assetPreview.status).toBe(200);
+      expect((await preview(asset.path)).status).toBe(200);
       expect(
         (
           await app.request(`http://localhost${url}/assets/${asset.id}`, {
@@ -215,6 +305,22 @@ it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
         "aac",
         join(ws.path, "source.mp4"),
       ]);
+      const source = new Uint8Array(readFileSync(join(ws.path, "source.mp4")));
+      const generic = await upload("source.bin", new Blob([source], { type: "application/octet-stream" }));
+      expect(generic.kind).toBe("other");
+      const mp4 = new Blob([source], { type: "video/mp4" });
+      const video = await upload("source.mp4", mp4);
+      expect(video).toMatchObject({
+        id: generic.id,
+        kind: "video",
+        mime: "video/mp4",
+        width: 320,
+        height: 180,
+        hasAudio: true,
+      });
+      expect(video.durationMs).toBeGreaterThanOrEqual(1990);
+      expect(await upload("again.mp4", mp4)).toEqual(video);
+      expect(await (await preview(video.path)).json()).toMatchObject({ mime: "video/mp4", size: source.length });
       const p = await request({ action: "import", screen: "source.mp4" });
       expect(p.takes[0]?.durationMs).toBeGreaterThanOrEqual(1990);
       const { id } = p;
@@ -271,6 +377,36 @@ it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
   60000,
 );
 
+it("validates the declared media type even when the library already contains identical bytes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "studio-types-"));
+  const service = new StudioService({ config: { dataDir: root } } as never);
+  try {
+    const invalid = new Uint8Array([1, 2, 3, 4]).buffer;
+    const generic = await service.importAsset("w", root, "data.bin", "application/octet-stream", invalid);
+    await expect(service.importAsset("w", root, "fake.png", "image/png", invalid)).rejects.toMatchObject({
+      status: 400,
+      code: "studio_invalid_media",
+    });
+    const png = new Uint8Array(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    );
+    const image = await service.importAsset("w", root, "image.png", "image/png", png.buffer);
+    await expect(service.importAsset("w", root, "wrong.jpg", "image/jpeg", png.buffer)).rejects.toMatchObject({
+      code: "studio_invalid_media",
+    });
+    expect(await service.importAsset("w", root, "alias.bin", "application/octet-stream", png.buffer)).toEqual(image);
+    expect((await service.listAssets("w", root)).map((asset) => asset.id).sort()).toEqual(
+      [generic.id, image.id].sort(),
+    );
+  } finally {
+    await service.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("keeps imported materials in the Host-level Studio library and protects referenced assets", async () => {
   const dir = mkdtempSync(join(tmpdir(), "studio-asset-test-"));
   const root = join(dir, "workspace");
@@ -307,6 +443,15 @@ it("keeps imported materials in the Host-level Studio library and protects refer
     await expect(service.deleteAsset("w", root, asset.id)).rejects.toMatchObject({ code: "studio_asset_in_use" });
 
     await store.save(project);
+    // After a timeline upgrade the rollback copy can be the last reference.
+    const backup = join(store.directory, project.id, "legacy-v0.json");
+    writeFileSync(backup, JSON.stringify({ ...project, outputs: { master: asset.path } }));
+    expect((await service.listAssets("w", root))[0]?.referencedBy).toBe(1);
+    await expect(service.deleteAsset("w", root, asset.id)).rejects.toMatchObject({ code: "studio_asset_in_use" });
+    writeFileSync(backup, "{");
+    await expect(service.deleteAsset("w", root, asset.id)).rejects.toThrow();
+    expect(await store.asset(asset.path)).toContain(asset.id);
+    rmSync(backup);
     await service.deleteAsset("w", root, asset.id);
     expect(await service.listAssets("w", root)).toEqual([]);
   } finally {

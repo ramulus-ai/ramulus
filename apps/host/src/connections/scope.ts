@@ -21,7 +21,7 @@ import {
   type WorktreeDiscoveryStreamEvent,
   type WorktreeOperation,
 } from "@ramulus/core";
-import { visibleReports } from "../application/agents/access.ts";
+import { hasVisibleLocalAgent, visibleReports } from "../application/agents/access.ts";
 import type { HostInstance } from "../host.ts";
 
 /** True if `workspaceId` is explicitly listed in `ids` OR is a derived Git worktree sharing the same Git repo (`gitCommonDir` / `repoKey`) with an authorized workspace. */
@@ -621,6 +621,7 @@ export function scopeSnapshot(host: HostInstance, grant: DeviceGrant, snapshot: 
   const projectIds = new Set(workspaces.map((ws) => ws.projectId));
   const agents = snapshot.agents.filter((agent) => wsIds.has(agent.workspaceId));
   const agentIds = new Set(agents.map((a) => a.id));
+  const inSnapshot = (id: string) => agentIds.has(id);
   const canAdmin = grant.capabilities.includes("admin");
   const canOperate = grant.capabilities.includes("operate");
   const canComputer = grant.capabilities.includes("computer");
@@ -661,14 +662,11 @@ export function scopeSnapshot(host: HostInstance, grant: DeviceGrant, snapshot: 
     companionPermissions: snapshot.companionPermissions ?? [],
     assignments: (snapshot.assignments ?? []).filter(
       (a) =>
-        wsIds.has(a.targetWorkspaceId) ||
-        agentIds.has(a.fromAgent.agentId) ||
-        (!!a.toAgent && agentIds.has(a.toAgent.agentId)),
+        (a.targetHostId === host.hostId && wsIds.has(a.targetWorkspaceId)) ||
+        hasVisibleLocalAgent(host.hostId, a, inSnapshot),
     ),
     reports: visibleReports(snapshot.reports ?? [], (id) => agentIds.has(id) || visibleAgent(host, grant, id)),
-    crossQuestions: (snapshot.crossQuestions ?? []).filter(
-      (q) => agentIds.has(q.fromAgent.agentId) || agentIds.has(q.toAgent.agentId),
-    ),
+    crossQuestions: (snapshot.crossQuestions ?? []).filter((q) => hasVisibleLocalAgent(host.hostId, q, inSnapshot)),
     worktreeOps: (snapshot.worktreeOps ?? []).filter((op) => visibleWorktreeOperation(host, grant, op)),
     peerHosts: [],
     computerSessions: canComputer
@@ -795,19 +793,17 @@ export function visibleEvent(
     case "host.permissions.updated":
     case "host.worktreeDiscovery.updated":
       return true;
-    case "assignment.upserted":
+    case "assignment.upserted": {
+      const { assignment } = event;
       return (
-        visibleWorkspace(host, grant, event.assignment.targetWorkspaceId) ||
-        visibleAgent(host, grant, event.assignment.fromAgent.agentId) ||
-        (!!event.assignment.toAgent && visibleAgent(host, grant, event.assignment.toAgent.agentId))
+        (assignment.targetHostId === host.hostId && visibleWorkspace(host, grant, assignment.targetWorkspaceId)) ||
+        hasVisibleLocalAgent(host.hostId, assignment, (id) => visibleAgent(host, grant, id))
       );
+    }
     case "report.created":
       return visibleAgent(host, grant, event.report.agentId);
     case "crossQuestion.upserted":
-      return (
-        visibleAgent(host, grant, event.question.fromAgent.agentId) ||
-        visibleAgent(host, grant, event.question.toAgent.agentId)
-      );
+      return hasVisibleLocalAgent(host.hostId, event.question, (id) => visibleAgent(host, grant, id));
     case "worktreeOp.upserted":
       return visibleWorktreeOperation(host, grant, event.operation);
     case "computer.session.upserted":

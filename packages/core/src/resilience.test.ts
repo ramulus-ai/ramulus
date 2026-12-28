@@ -8,6 +8,7 @@ import {
   defaultPermissionPrefs,
   NotificationRecord,
   normalizeAssignmentBlockerDetail,
+  parseConversationBatches,
   parseConversationResilient,
   parseHostEventResilient,
   parseSnapshotResilient,
@@ -292,6 +293,50 @@ describe("bounded read-model normalization and resilient protocol decoding", () 
     // 3. Corrupt framing without valid integer seq -> fatal
     const badSeq = parseHostEventResilient({ type: "agent.upserted" });
     expect(badSeq.ok).toBe(false);
+  });
+
+  it("keeps replacement identities distinct from removals in an incremental conversation", () => {
+    const result = parseConversationResilient({
+      agentId: "a-1",
+      turns: [],
+      items: [],
+      incremental: true,
+      removedItemIds: ["gone"],
+      recreatedItemIds: ["fresh", null],
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      conversation: { incremental: true, removedItemIds: ["gone"], recreatedItemIds: ["fresh"] },
+    });
+  });
+
+  it("yields after damaged batches and publishes the same diagnostics as a single read", () => {
+    const item = {
+      id: "i",
+      agentId: "a",
+      turnId: "t",
+      order: 1,
+      createdAt: 1,
+      kind: "agent_message",
+      text: "a",
+      streaming: true,
+    };
+    const raw = {
+      agentId: "a",
+      turns: [null],
+      items: [null, item, { ...item, order: 2, kind: "reasoning" }, { ...item, id: "" }, { ...item, id: "last" }],
+      hasNewer: "bad",
+    };
+    const steps = parseConversationBatches(raw, 2, 101);
+    expect(steps.next()).toEqual({ done: false, value: undefined });
+    expect(steps.next()).toEqual({ done: false, value: undefined });
+    expect(steps.next()).toEqual({ done: true, value: parseConversationResilient(raw, 101) });
+    expect(() => parseConversationBatches(raw, 0).next()).toThrow(RangeError);
+    for (const value of [null, { ...raw, agentId: "" }, { ...raw, items: {} }, { ...raw, items: [] }])
+      expect(parseConversationBatches(value, 2, 101).next()).toEqual({
+        done: true,
+        value: parseConversationResilient(value, 101),
+      });
   });
 
   it("quarantines malformed conversation items without rejecting the whole conversation", () => {

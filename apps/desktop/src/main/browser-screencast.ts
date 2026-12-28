@@ -29,13 +29,18 @@ export interface BrowserSurface {
 // Viewers with the same capture options share the encoded bytes.
 export function nativeSurface(image: NativeImage): BrowserSurface {
   const { width, height } = image.getSize();
-  let cached: { options: CaptureOptions; bytes: Buffer } | undefined;
+  // This paint owns its variants. The frame pump retains only the newest
+  // pending paint, so neither the image nor its bytes outlive their users.
+  const variants: { options: CaptureOptions; bytes: Buffer }[] = [];
+  const budget = 8 * 1024 * 1024;
+  let retained = 0;
   return {
     width,
     height,
     jpeg(options) {
       const { maxWidth, maxHeight, quality } = options;
-      if (cached && sameOptions(cached.options, options)) return cached.bytes;
+      const cached = variants.find((entry) => sameOptions(entry.options, options));
+      if (cached) return cached.bytes;
       const scale = Math.min(maxWidth / width, maxHeight / height);
       const frame =
         scale < 1
@@ -46,7 +51,15 @@ export function nativeSurface(image: NativeImage): BrowserSurface {
             })
           : image;
       const bytes = frame.toJPEG(quality);
-      cached = { options, bytes };
+      if (bytes.byteLength <= budget) {
+        while (variants.length >= 4 || retained + bytes.byteLength > budget) {
+          const removed = variants.shift();
+          if (!removed) break;
+          retained -= removed.bytes.byteLength;
+        }
+        variants.push({ options: { maxWidth, maxHeight, quality }, bytes });
+        retained += bytes.byteLength;
+      }
       return bytes;
     },
   };

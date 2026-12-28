@@ -6,7 +6,7 @@ export interface CachedPageBitmap {
 
 type Store = Map<string, CachedPageBitmap>;
 
-/** Offscreen copies only. Mounted pages own their visible canvases. */
+/** Only detached pages consume the cache budget. Mounted pages own their canvases. */
 export class PdfBitmapCache {
   private readonly documents = new WeakMap<object, Store>();
   private readonly ages = new Map<CachedPageBitmap, { store: Store; key: string; bytes: number }>();
@@ -36,14 +36,21 @@ export class PdfBitmapCache {
     return entry;
   }
 
+  /** Transfer ownership to the mounted page without clearing its pixels. */
+  take(doc: object, key: string) {
+    const entry = this.documents.get(doc)?.get(key);
+    if (entry) this.detach(entry);
+    return entry;
+  }
+
   put(doc: object, key: string, entry: CachedPageBitmap) {
     const store = this.documents.get(doc) ?? new Map<string, CachedPageBitmap>();
     this.documents.set(doc, store);
     const existing = store.get(key);
-    if (existing === entry) return;
-    if (existing) this.release(existing);
+    if (existing === entry) return true;
     const bytes = entry.bitmap.width * entry.bitmap.height * 4;
-    if (bytes > this.budget) return;
+    if (!bytes || bytes > this.budget) return false;
+    if (existing) this.release(existing);
     this.bytes += bytes;
     store.set(key, entry);
     this.ages.set(entry, { store, key, bytes });
@@ -57,6 +64,7 @@ export class PdfBitmapCache {
       if (!oldest) break;
       this.release(oldest);
     }
+    return store.get(key) === entry;
   }
 
   clear(doc: object) {
@@ -66,12 +74,16 @@ export class PdfBitmapCache {
     this.documents.delete(doc);
   }
 
-  private release(entry: CachedPageBitmap) {
+  private detach(entry: CachedPageBitmap) {
     const record = this.ages.get(entry);
     if (!record) return;
     record.store.delete(record.key);
     this.ages.delete(entry);
     this.bytes -= record.bytes;
+  }
+
+  private release(entry: CachedPageBitmap) {
+    this.detach(entry);
     entry.bitmap.width = 0;
     entry.bitmap.height = 0;
   }

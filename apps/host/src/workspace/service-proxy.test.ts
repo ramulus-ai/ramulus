@@ -1,6 +1,7 @@
-import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
+import { createServer, get } from "node:http";
 import { type AddressInfo, createConnection } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   buildServiceProxyHostname,
@@ -111,6 +112,98 @@ describe("WorkspaceServiceProxy", () => {
     });
     expect(echoed).toBe("echo:ping-hmr");
     ws.close();
+  });
+
+  it("bounds an unread 8 MiB loopback response, resumes in order and cancels an open SSE upstream", async () => {
+    const payload = randomBytes(8 * 1024 * 1024);
+    const disconnected = vi.fn();
+    const server = createServer((req, res) => {
+      if (req.url === "/events") {
+        res.on("close", disconnected);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write("data: ready\n\n");
+      } else {
+        res.end(payload);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const proxy = new WorkspaceServiceProxy();
+    const route = proxy.register({
+      workspaceId: "ws",
+      service: "web",
+      project: "demo",
+      port: (server.address() as AddressInfo).port,
+      targetHost: "127.0.0.1",
+    });
+    const open = (path: string) => proxy.handleFetch(new Request(`http://${route.hostname}/${path}`), "127.0.0.1");
+    const enqueue = vi.spyOn(ReadableStreamDefaultController.prototype, "enqueue");
+    const queued = () =>
+      enqueue.mock.calls.reduce((bytes, [chunk]) => bytes + (chunk instanceof Uint8Array ? chunk.byteLength : 0), 0);
+    let response: Response | null;
+    try {
+      response = await open("large");
+      await vi.waitFor(() => expect(queued()).toBeGreaterThanOrEqual(256 * 1024));
+      expect(queued()).toBeLessThanOrEqual(320 * 1024);
+    } finally {
+      enqueue.mockRestore();
+    }
+    expect(payload.equals(new Uint8Array(await response!.arrayBuffer()))).toBe(true);
+    const events = await open("events");
+    const reader = events!.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: ready\n\n");
+    await reader.cancel();
+    await vi.waitFor(() => expect(disconnected).toHaveBeenCalledOnce());
+  });
+
+  it("closes unexpected upgrades, streaming 205s and raw responses abandoned after GET", async () => {
+    const closed = new Set<string>();
+    const service = createServer((req, res) => {
+      res.once("close", () => closed.add(req.url!));
+      if (req.url === "/upgrade") {
+        res.writeHead(101, { connection: "upgrade", upgrade: "test" });
+        res.end();
+        return;
+      }
+      res.writeHead(req.url === "/reset" ? 205 : 200);
+      res.write("still sending");
+    });
+    const proxy = new WorkspaceServiceProxy();
+    const front = createServer((req, res) => {
+      if (!proxy.handleNodeRequest(req, res)) res.destroy();
+    });
+    for (const server of [service, front]) {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      cleanups.push(() => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+    }
+    const { hostname } = proxy.register({
+      workspaceId: "ws",
+      service: "web",
+      project: "demo",
+      port: (service.address() as AddressInfo).port,
+      targetHost: "127.0.0.1",
+    });
+    const open = (path: string) => proxy.handleFetch(new Request(`http://${hostname}/${path}`), "127.0.0.1");
+    expect((await open("upgrade"))?.status).toBe(502);
+    const reset = await open("reset");
+    expect(reset?.status).toBe(205);
+    expect(reset?.body).toBeNull();
+    await new Promise<void>((resolve, reject) => {
+      const port = (front.address() as AddressInfo).port;
+      get({ host: "127.0.0.1", port, path: "/raw", headers: { host: hostname } }, (response) => {
+        response.once("data", () => {
+          response.destroy();
+          resolve();
+        });
+      }).on("error", reject);
+    });
+    await vi.waitFor(() => expect(closed).toEqual(new Set(["/upgrade", "/reset", "/raw"])));
   });
 
   it("enforces loopback-only access, reserved-port & cross-workspace guards, alias cleanup, and upgrade validation", async () => {

@@ -22,8 +22,8 @@ export interface LightboxImageItem {
   loadRawFull?: ((signal: AbortSignal, retry?: boolean) => Promise<Blob>) | undefined;
   /** Optional signed `/media-stream/` download URL loader for zero-heap streaming saves. */
   loadStreamUrl?: (() => Promise<string | null>) | undefined;
-  /** Optional low-priority P2 prefetch for adjacent Lightbox slides (returning a Blob also warms pool + pre-decode). */
-  prefetch?: ((signal: AbortSignal) => Promise<Blob | undefined> | Promise<void>) | undefined;
+  /** File readers can await warm to keep their byte reservation through decode. Other sources can return a Blob. */
+  prefetch?: ((signal: AbortSignal, warm: (blob: Blob) => Promise<void>) => Promise<Blob | void>) | undefined;
   /** Direct pre-loaded display Blob (e.g. Mermaid SVG or local preview). */
   blob?: Blob | null | undefined;
   /** Direct pre-loaded unmodified original Blob (e.g. raw SVG source or File). */

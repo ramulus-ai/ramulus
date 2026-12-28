@@ -33,6 +33,37 @@ async function openChangesSidebar(fixture = createFixtureClient({ script: false,
 }
 
 describe("ChangesPanel simplified UX, smart commit, and inline Commits history", () => {
+  it("keeps the active Git watcher across a stream loss and refreshes a warm page once", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    let end!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      end = resolve;
+    });
+    const stream = vi.spyOn(fixture, "observe").mockImplementationOnce(async function* (_since, _signal, onOpen) {
+      onOpen?.();
+      await closed;
+      yield* [];
+    });
+    const read = vi.spyOn(fixture, "workspaceChanges");
+    try {
+      const { store } = await openChangesSidebar(fixture);
+      await waitFor(() => expect(store.getState().changesByWorkspace["w-main"]?.data).toBeTruthy());
+      expect(read).toHaveBeenCalledTimes(1);
+      const cached = store.getState().changesByWorkspace["w-main"]?.data;
+      await act(async () => end());
+      await waitFor(() => expect(stream.mock.calls.length).toBeGreaterThan(1));
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      expect(stream.mock.calls[1]?.[3]?.workspaceId).toBe("w-main");
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(store.getState().changesByWorkspace["w-main"]?.refreshing).toBe(false));
+      expect(store.getState().changesByWorkspace["w-main"]?.data).toEqual(cached);
+      expect(screen.getByRole("group", { name: /变更范围|Change scope/i })).toBeTruthy();
+    } finally {
+      end();
+      fixture.dispose();
+    }
+  });
+
   it("shares an in-flight read with the Files and Changes tabs and reuses the result on a warm switch", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const readChanges = fixture.workspaceChanges.bind(fixture);

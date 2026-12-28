@@ -86,6 +86,14 @@ class ObjectUrlPool {
     return entry ? this.retainEntry(entry) : null;
   }
 
+  /** A shared decode can outlive its first caller, even across a file refresh. */
+  retainUrl(url: string): boolean {
+    const entry = this.leased.get(url);
+    if (!entry) return false;
+    this.retainEntry(entry);
+    return true;
+  }
+
   private retainEntry(entry: PoolEntry): string {
     this.removeIdle(entry);
     entry.refs++;
@@ -105,14 +113,14 @@ class ObjectUrlPool {
   }
 
   /** Release the version this consumer acquired, even if the file has since been refreshed. */
-  release(url: string): void {
+  release(url: string, discard = false): void {
     const entry = this.leased.get(url);
     if (!entry || entry.refs === 0) return;
     entry.refs--;
     if (entry.refs > 0) return;
     const compact = typeof window !== "undefined" && window.innerWidth < 720;
     const maxBytes = (compact ? 16 : 48) * 1024 * 1024;
-    if (this.latest.get(entry.key) !== entry || entry.blob.size > maxBytes) {
+    if (discard || this.latest.get(entry.key) !== entry || entry.blob.size > maxBytes) {
       this.drop(entry);
       return;
     }

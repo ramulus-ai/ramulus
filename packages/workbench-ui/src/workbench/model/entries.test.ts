@@ -1,10 +1,13 @@
+import { applyDelta, applyEvent, conversationItemEdits, conversationLayout, type HostState } from "@ramulus/client";
 import type { Agent, Assignment, Item, ItemOf, Turn } from "@ramulus/core";
 import { describe, expect, it } from "vitest";
 import {
   activePlanOf,
   activityOf,
   buildEntries,
+  buildTurnEntries,
   collapseCompletedWork,
+  createCompletedWorkProjection,
   diffCounts,
   isHiddenSystemNote,
   parseCompactionNote,
@@ -78,6 +81,110 @@ const question = (t: string): ItemOf<"question"> => ({
   answers: null,
 });
 
+describe("running process projection", () => {
+  it("uses the recorded end while a running turn is being reconciled", () => {
+    const turns = [{ ...turn("r", 1, "running"), endedAt: 12_000 }];
+    const old = [think("r"), tool("r")];
+    buildEntries(turns, old);
+    const updated = [...old, think("r", 5_000)];
+    const actual = buildEntries(turns, updated);
+    expect(actual).toEqual(buildTurnEntries(turns[0]!, updated, true));
+    expect(actual[0]).toMatchObject({ k: "process", steps: [{}, {}, { seconds: 7 }] });
+  });
+
+  it("only revisits the new reasoning boundary while the group grows and preserves published snapshots", () => {
+    const turns = [turn("r", 1, "running")];
+    const items: Item[] = [];
+    let reads = 0;
+    const publish = () =>
+      buildEntries(turns, items.slice(), { changeHint: { kind: "append", itemIndex: items.length - 1 } });
+    const first = () => {
+      items.push(user("r"), think("r"));
+      return publish();
+    };
+    const before = first();
+    for (let i = 0; i < 256; i++) {
+      const item: ItemOf<"reasoning"> = {
+        ...base("r", 2000 + i * 2000),
+        kind: "reasoning",
+        streaming: false,
+        get text() {
+          reads++;
+          return "more";
+        },
+      };
+      items.push(item);
+      publish();
+    }
+    expect(reads).toBeLessThan(270);
+    const previous = publish();
+    const group = previous[1];
+    if (group?.k !== "process") throw new Error("missing group");
+    const last = group.steps.at(-1);
+    expect(last).toMatchObject({ seconds: null });
+    const active = tool("r", "running", "execute");
+    items.push({ ...active, createdAt: 520000 });
+    const next = publish();
+    expect(next).toEqual(buildTurnEntries(turns[0]!, items, true));
+    expect(previous[1]).toBe(group);
+    expect(group.steps).toHaveLength(257);
+    expect(last).toMatchObject({ seconds: null });
+    expect(before.map((row) => row.k)).toEqual(["user", "think", "live"]);
+  });
+
+  it("matches full projection across duration changes, diffs, optimistic keys, parallel tools and control rows", () => {
+    const turns = [turn("r", 2, "running")];
+    const override = new Map([["r", 800]]);
+    const commands = new Map([["r", "cmd"]]);
+    const items = [user("r"), tool("r"), prose("r"), think("r"), think("r", 2100)];
+    const compare = () => {
+      const rows = buildEntries(turns, items.slice(), {
+        turnStartOverrides: override,
+        reconciledTurnCommands: commands,
+      });
+      expect(rows).toEqual(buildTurnEntries(turns[0]!, items, true, override, "cmd"));
+      return rows;
+    };
+    compare();
+    const item = tool("r", "running", "write");
+    if (item.kind !== "tool_call") throw new Error("missing tool");
+    const live = { ...item, createdAt: 5400 };
+    items.push(live);
+    const previous = compare();
+    items[items.length - 1] = { ...live, status: "completed", diffs: [{ path: "a", oldText: null, newText: "a\nb" }] };
+    compare();
+    expect(previous.at(-1)).toMatchObject({ stats: { stepCount: 2, diffStats: { add: 0, del: 0 } } });
+    items[items.length - 1] = { ...live, status: "failed", exitCode: 1, toolKind: "edit" };
+    compare();
+    items[items.length - 1] = { ...live, createdAt: 6900 };
+    compare();
+    items.push(tool("r", "running"));
+    compare();
+    items.push(think("r"), question("r"), think("r"), tool("r", "running"));
+    compare();
+    items.push(tool("r"));
+    override.set("r", 300);
+    compare();
+  });
+
+  it("applies an older correction when the last notification only reports the new tail", () => {
+    for (const status of ["running", "completed"] as const) {
+      const turns = [turn("history", 1, "completed"), turn("r", 2, status)];
+      const old = prose("history");
+      const items = [old, think("r"), think("r")];
+      buildEntries(turns, items);
+      const corrected = { ...old, id: "earlier-fix" };
+      const updated = [corrected, ...items.slice(1), think("r")];
+      const added = buildEntries(turns, updated, { changeHint: { kind: "append", itemIndex: 3 } });
+      expect(added[0]?.id).toBe(corrected.id);
+      expect(added).toEqual(buildEntries([...turns], updated));
+      const twice = [old, ...updated.slice(1, -1), tool("r")];
+      const result = buildEntries(turns, twice, { changeHint: { kind: "replace", itemIndex: 3 } });
+      expect(result).toEqual(buildEntries([...turns], twice));
+    }
+  });
+});
+
 describe("final work summaries", () => {
   const done = turn("a", 1, "completed");
   const prompt = user("a");
@@ -85,6 +192,27 @@ describe("final work summaries", () => {
   const call = tool("a");
   const reply = prose("a");
   const trace = [prompt, think("a"), tool("a"), progress, call, reply];
+
+  it("does not revisit 50k history rows for unrelated agent updates and reopens busy work", () => {
+    const raw = buildEntries([done], trace);
+    const history = Array.from({ length: 50_000 }, (_, i) => ({ ...raw[0]!, id: `old-${i}` }));
+    let reads = 0;
+    const timeline = new Proxy(history.concat(raw), {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) reads++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const project = createCompletedWorkProjection(timeline);
+    const folded = project({});
+    expect(folded.at(-2)?.id).toBe("work:a");
+    reads = 0;
+    for (let i = 0; i < 30; i++) expect(project({ agents: [], assignments: [] })).toBe(folded);
+    expect(reads).toBe(0);
+    expect(project({ busyItems: new Map([[call.id, 1]]) }).at(-2)?.id).not.toBe("work:a");
+    expect(project({}).at(-2)?.id).toBe("work:a");
+    expect(project({ busyTurnId: "a" }).at(-2)?.id).not.toBe("work:a");
+  });
 
   it.each(["user", "follow_up", "schedule", "orchestration", "auto_resume"] as const)(
     "folds a completed %s turn once and preserves split final messages",
@@ -193,6 +321,14 @@ describe("final work summaries", () => {
     expect(collapseCompletedWork(raw, { agents, assignments: [{ ...task, parentWake: "pending" }] })).toEqual(raw);
     expect(collapseCompletedWork(raw, { agents, assignments: [task], followUps: [follow] })).toEqual(raw);
     const finished = collapseCompletedWork(raw, { agents, assignments: [task] });
+    const project = createCompletedWorkProjection(raw);
+    const settled = project({ agents, assignments: [task] });
+    expect(settled).toEqual(finished);
+    expect(project({ agents: [...agents], assignments: [{ ...task }] })).toBe(settled);
+    expect(project({ agents, assignments: [task], followUps: [follow] })).toEqual(raw);
+    expect(project({ agents, assignments: [task] })).toEqual(finished);
+    expect(project({ agents, assignments: [{ ...task, parentWake: "pending" }] })).toEqual(raw);
+    expect(project({ agents: [{ ...agents[0]!, state: "waiting" }], assignments: [task] })).toEqual(raw);
     expect(finished.map((e) => e.k)).toEqual(["user", "subagent", "delegation", "process", "prose"]);
     expect(collapseCompletedWork(raw, { agents: [{ ...agents[0]!, state: "waiting" }], assignments: [task] })).toEqual(
       raw,
@@ -275,6 +411,63 @@ describe("item → entry mapping", () => {
     expect(after.slice(0, completedPrefixLength)).toEqual(before.slice(0, completedPrefixLength));
     expect(after.slice(0, completedPrefixLength).every((entry, index) => entry === before[index])).toBe(true);
     expect(after.at(-1)).not.toBe(before.at(-1));
+  });
+
+  it.each([1000, 50_000])("skips %i history positions after a streamed tool starts a parallel tool", (size) => {
+    const turns = [turn("old", 1, "completed"), turn("r", 2, "running")];
+    const running = tool("r", "running");
+    // Hidden rows keep this probe focused on the indexing work, independent of rendering.
+    const history = Array.from({ length: size }, () => approval("old", "answered"));
+    const items = [...history, think("r"), running];
+    const initial: HostState = {
+      connection: "live",
+      connectionError: null,
+      seq: 0,
+      host: null,
+      executors: [],
+      projects: [],
+      workspaces: [],
+      agents: [],
+      library: [],
+      schedules: [],
+      runs: [],
+      companionDefaults: null,
+      companions: [],
+      primaryCompanionId: null,
+      conversations: { a: { status: "ready", turns, items, error: null } },
+      changesByWorkspace: {},
+    };
+    buildEntries(turns, items);
+    let state = initial;
+    for (const [i, delta] of ["X", "Y"].entries()) {
+      state = applyDelta(state, {
+        type: "item.delta",
+        agentId: "a",
+        itemId: running.id,
+        field: "output",
+        offset: "line1\nline2\n".length + i,
+        delta,
+      });
+    }
+    expect(conversationLayout(state.conversations.a!).items).toBe(items);
+    const next = applyEvent(state, { seq: 1, type: "item.upserted", item: tool("r", "running") });
+    const updated = next.conversations.a!.items;
+    expect(updated.at(-2)).toMatchObject({ output: "line1\nline2\nXY" });
+    expect(conversationItemEdits(updated, items)).toEqual([items.length - 1, items.length]);
+    const expected = buildEntries([...turns], updated.slice());
+    let historyReads = 0;
+    for (let i = 0; i < size; i += 10) {
+      const value = updated[i];
+      Object.defineProperty(updated, i, {
+        get: () => {
+          historyReads++;
+          return value;
+        },
+      });
+    }
+    const actual = buildEntries(turns, updated);
+    expect(historyReads).toBe(0);
+    expect(actual).toEqual(expected);
   });
 
   it("uses change hints for append and correction while preserving pagination and replay behavior", () => {
@@ -396,6 +589,22 @@ describe("item → entry mapping", () => {
     expect(entries[1]?.k === "process" && entries[1].steps).toHaveLength(2);
     expect(entries[1]?.k === "process" && entries[1].seconds).toBe(2);
     expect(entries[2]?.k === "note" && entries[2].compaction?.summary).toBe("summary");
+  });
+
+  it("reuses tool steps while updating reasoning duration and live status on group growth", () => {
+    const turns = [turn("t", 1, "running")];
+    const items = [tool("t"), think("t", 3000)];
+    const before = buildEntries(turns, items)[0];
+    const next = { ...tool("t", "running"), createdAt: 7000 };
+    const after = buildEntries(turns, [...items, next])[0];
+    if (before?.k !== "process" || after?.k !== "process") throw new Error("Missing process");
+    expect(after.steps[0]).toBe(before.steps[0]);
+    expect(before.steps[1]).toMatchObject({ k: "think", seconds: null });
+    expect(after.steps[1]).toMatchObject({ k: "think", seconds: 4 });
+    expect(before.live).toBe(false);
+    expect(after.live).toBe(true);
+    expect(after.reasoningCount).toBe(1);
+    expect(after.stats.stepCount).toBe(2);
   });
 
   it("groups contiguous reasoning/tool steps into a unified process during a live turn and marks live activity overlap", () => {

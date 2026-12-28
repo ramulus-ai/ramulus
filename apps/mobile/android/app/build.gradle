@@ -53,6 +53,7 @@ android {
   defaultConfig {
     applicationId "dev.ramulus.mobile"
     buildConfigField "String", "FRONTEND_KEY", groovy.json.JsonOutput.toJson(frontendKey)
+    buildConfigField "boolean", "FRONTEND_VERIFY_WORKER", (providers.gradleProperty("ramulusFrontendVerifyWorker").orNull == "true").toString()
     minSdk = rootProject.ext.minSdkVersion
     versionCode (envOrProp('ANDROID_VERSION_CODE')?.toInteger() ?: 1)
     versionName (envOrProp('ANDROID_VERSION_NAME') ?: "0.1.0")

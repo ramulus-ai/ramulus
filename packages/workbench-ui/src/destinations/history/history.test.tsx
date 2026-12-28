@@ -2,13 +2,13 @@
 // live sidebar facets, multi-word search & safe <mark> highlights, zero-side-effect read-only preview,
 // archived & native CLI filtering, import-free native context copy, .dlg.wiz workspace picker,
 // batch archive/restore via agent.archiveBatch, and HistoryFocusRequest bridging.
-import { createHostStore, HostRequestError } from "@ramulus/client";
+import { createHostStore, HostRequestError, type HostStore } from "@ramulus/client";
 import { createI18n, translate } from "@ramulus/i18n";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../../fixtures/fixture-client.ts";
-import { HostProvider } from "../../host.tsx";
+import { HostContext, HostProvider } from "../../host.tsx";
 import { I18nProvider } from "../../i18n.tsx";
 import type { ShellApi } from "../../shell/api.ts";
 import { ShellContext, TabVisibilityContext } from "../../shell/context.ts";
@@ -17,6 +17,7 @@ import { OverlayLayer, OverlayProvider, useOverlays } from "../../ui/overlays.ts
 import { consumeConversationJump, requestHistoryFocus } from "../../workbench/model/conversation-jump.ts";
 import { historyDestination } from "../history.tsx";
 import { useHistoryUi } from "./store.ts";
+import { useHistoryScope } from "./use-history-pages.ts";
 import { WorkspaceHistoryDialog } from "./WorkspaceHistoryDialog.tsx";
 
 const i18n = createI18n("en");
@@ -257,6 +258,230 @@ describe("History Destination UI & Fixture Client (M5)", () => {
     expect(firstTitle()).toBeUndefined();
     await waitFor(() => expect(firstTitle()).toBe(title));
     expect(sessions).toHaveBeenCalledTimes(3);
+  });
+
+  it("windows 25 pages, preserves batch selection through filters and restores the browse position", async () => {
+    const { fixture } = await mountHistory();
+    const history = fixture.history!;
+    const response = await history.sessions();
+    const sample = response.items.find((row) => row.agentId)!;
+    const sessions = vi.spyOn(history, "sessions").mockImplementation(async (query) => {
+      if (query?.lifecycle) return { ...response, items: [{ ...sample, title: "Filtered only" }], nextCursor: null };
+      const page = Number(query?.cursor ?? 0);
+      return {
+        ...response,
+        items: Array.from({ length: 40 }, (_, i) => {
+          const id = page * 40 + i;
+          return { ...sample, key: `k${id}`, agentId: `a${id}`, title: `Entry ${id}` };
+        }),
+        nextCursor: page === 24 ? null : String(page + 1),
+      };
+    });
+    act(() => useHistoryUi.getState().bumpRefresh());
+    const stage = screen.getByTestId("stage");
+    await within(stage).findByRole("button", { name: /Entry 0/ });
+    for (let i = 1; i < 25; i++) {
+      const more = stage.querySelector<HTMLButtonElement>(".hist-load-more button")!;
+      await act(async () => {
+        fireEvent.click(more);
+      });
+    }
+    expect(sessions).toHaveBeenCalledTimes(25);
+    expect(stage.querySelectorAll(".hist-card").length).toBeLessThan(60);
+    expect(stage.querySelector(".hist-card")?.getAttribute("aria-setsize")).toBe("1000");
+    act(() =>
+      useHistoryUi.setState({ selectMode: true, selectedKeys: Array.from({ length: 1000 }, (_, i) => `k${i}`) }),
+    );
+    expect(stage.querySelector(".hist-card")?.getAttribute("data-checked")).toBe("true");
+    const pane = stage.querySelector<HTMLElement>(".hist-scroll")!;
+    pane.scrollTop = 2400;
+    fireEvent.scroll(pane);
+    act(() => useHistoryUi.getState().setLifecycle("archived"));
+    await within(stage).findByText("Filtered only");
+    pane.scrollTop = 0;
+    fireEvent.click(within(stage).getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => expect(stage.querySelector(".hist-card")?.getAttribute("aria-setsize")).toBe("1000"));
+    expect(pane.scrollTop).toBe(2400);
+    expect(sessions).toHaveBeenCalledTimes(26);
+    expect(useHistoryUi.getState().selectedKeys).toHaveLength(1000);
+    act(() => useHistoryUi.getState().setSelectMode(false));
+    expect(useHistoryUi.getState().selectedKeys).toEqual([]);
+    expect(stage.querySelector(".hist-card[data-checked]")).toBeNull();
+  });
+
+  it("discards the expanded browse cursor after a same-count rename outside the filter", async () => {
+    const { fixture, host } = await mountHistory();
+    const history = fixture.history!;
+    const read = history.sessions;
+    const second = (await read({ limit: 2 })).items[1]!;
+    const sessions = vi.spyOn(history, "sessions").mockImplementation((query) => read({ ...query, limit: 1 }));
+    const stage = within(screen.getByTestId("stage"));
+    const more = () => stage.findByRole("button", { name: "Load more history" });
+    act(() => useHistoryUi.getState().bumpRefresh());
+    fireEvent.click(await more());
+    await stage.findByText(second.title);
+    act(() => {
+      useHistoryUi.setState({ selectMode: true, selectedKeys: [second.key] });
+      useHistoryUi.getState().setLifecycle(second.archived ? "active" : "archived");
+    });
+    await stage.findByText("1 selected");
+    const title = "Renamed in another window";
+    await act(async () => {
+      await fixture.command("agent.rename", { agentId: second.agentId!, title });
+    });
+    await waitFor(() => expect(host.getState().agents.find((a) => a.id === second.agentId)?.title).toBe(title));
+    act(() => useHistoryUi.getState().clearFilters());
+    fireEvent.click(await more());
+    await stage.findByText(title);
+    expect(stage.queryByText(second.title)).toBeNull();
+    expect(sessions.mock.calls.filter(([q]) => !q?.lifecycle).map(([q]) => q?.cursor)).toEqual([
+      undefined,
+      "fx:1",
+      undefined,
+      "fx:1",
+    ]);
+  });
+
+  it("keeps the selection scope across primary failover and detects a peer grant rotation", () => {
+    let primary = "a";
+    let peerGrant = "one";
+    const source = (key: string) => ({ key, reference: key, enabled: true });
+    const host = {
+      client: {},
+      getState: () => ({ hostSources: [source("a"), source("b")], workspaces: [] }),
+      scopeForResource: (id?: string) => {
+        const hostId = id ? id.split("~")[0] : primary;
+        return { hostId, dataEpoch: "1", grantId: hostId === "a" ? "fixed" : peerGrant };
+      },
+      subscribeTree: () => () => {},
+    } as unknown as HostStore;
+    const { result, rerender } = renderHook(useHistoryScope, {
+      wrapper: ({ children }) => <HostContext.Provider value={host}>{children}</HostContext.Provider>,
+    });
+    const original = result.current;
+    primary = "b";
+    rerender();
+    expect(result.current).toBe(original);
+    peerGrant = "two";
+    rerender();
+    expect(result.current).not.toBe(original);
+  });
+
+  it("retains the history scope when another peer approves a route without changing its reader", () => {
+    const readers = new Map([
+      ["a", {}],
+      ["b", {}],
+    ]);
+    let generation = "old";
+    const host = {
+      client: {},
+      directory: { clientForHost: (key: string) => readers.get(key) },
+      getState: () => ({
+        hostSources: ["a", "b"].map((key) => ({ key, reference: key, enabled: true, local: false })),
+        workspaces: [],
+      }),
+      scopeForResource: (id?: string) => ({
+        hostId: id?.slice(0, 1) ?? "a",
+        dataEpoch: "1",
+        grantId: "same",
+        generation: id === "b~" ? generation : "local",
+      }),
+      subscribeTree: () => () => {},
+    } as unknown as HostStore;
+    const { result, rerender } = renderHook(useHistoryScope, {
+      wrapper: ({ children }) => <HostContext.Provider value={host}>{children}</HostContext.Provider>,
+    });
+    const original = result.current;
+    generation = "approved";
+    rerender();
+    expect(result.current).toBe(original);
+    readers.set("b", {});
+    rerender();
+    expect(result.current).not.toBe(original);
+  });
+
+  it("detects a replacement peer client before the new workspace tree arrives", () => {
+    let peer = {};
+    const source = {
+      key: "peer",
+      reference: "same-reference",
+      enabled: true,
+      authorization: { scope: "selected_workspaces", workspaces: 1 },
+    };
+    const host = {
+      client: {},
+      directory: { clientForHost: () => peer },
+      getState: () => ({ hostSources: [source], workspaces: [] }),
+      subscribeTree: () => () => {},
+    } as unknown as HostStore;
+    const { result, rerender } = renderHook(useHistoryScope, {
+      wrapper: ({ children }) => <HostContext.Provider value={host}>{children}</HostContext.Provider>,
+    });
+    const first = result.current;
+    rerender();
+    expect(result.current).toBe(first);
+    peer = {};
+    rerender();
+    expect(result.current).not.toBe(first);
+  });
+
+  it("retires rows, preview, late pages and batch selection on equal-size workspace reauthorization", async () => {
+    const { fixture, host, hide } = await mountHistory();
+    const state = host.getState();
+    const history = fixture.history!;
+    const response = await history.sessions();
+    const session = response.items.find((row) => row.agentId === "a-arch-sqlite")!;
+    const a = state.workspaces.find((w) => w.id === session.workspaceId)!;
+    const b = state.workspaces.find((w) => w.id !== a.id)!;
+    const stage = screen.getByTestId("stage");
+    const tree = vi.spyOn(host, "getState").mockReturnValue({ ...state, workspaces: [a] });
+    vi.spyOn(host, "scopeForResource").mockReturnValue({ hostId: session.hostId, dataEpoch: "one", grantId: "same" });
+    let finish!: () => void;
+    const sessions = vi
+      .spyOn(history, "sessions")
+      .mockResolvedValueOnce({ ...response, items: [session], nextCursor: "old" })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ ...response, items: [{ ...session, key: "late", title: "Late A page" }] });
+          }),
+      )
+      .mockResolvedValueOnce({
+        ...response,
+        items: [{ ...session, workspaceId: b.id, title: "Workspace B" }],
+        nextCursor: null,
+      });
+    act(() => useHistoryUi.getState().bumpRefresh());
+    const more = await within(stage).findByRole("button", { name: "Load more history" });
+    const conversations = vi.spyOn(fixture, "conversation");
+    act(() => {
+      useHistoryUi.getState().selectPreview(session);
+      useHistoryUi.setState({ selectMode: true, selectedKeys: [session.key] });
+    });
+    await waitFor(() => expect(stage.querySelector(".hist-preview .hist-turn")).toBeTruthy());
+    const calls = conversations.mock.calls.length;
+    fireEvent.click(more);
+    const signal = sessions.mock.calls[1]?.[0]?.signal;
+    expect(signal?.aborted).toBe(false);
+    tree.mockReturnValue({ ...state, workspaces: [b] });
+    hide(true);
+    expect(signal?.aborted).toBe(true);
+    expect(stage.querySelector(".hist-preview, .hist-card, .hist-batch-bar")).toBeNull();
+    expect(useHistoryUi.getState()).toMatchObject({
+      selectedSession: null,
+      selectedKeys: [],
+      selectMode: false,
+      facets: null,
+    });
+    expect(useHistoryUi.getState().knownSessions).toEqual({});
+    hide(false);
+    await within(stage).findByText("Workspace B");
+    await act(async () => finish());
+    expect(stage.textContent).not.toContain("Late A page");
+    expect(stage.textContent).not.toContain(session.title);
+    expect(sessions.mock.calls.map(([query]) => query?.cursor)).toEqual([undefined, "old", undefined]);
+    fireEvent.click(within(stage).getByRole("button", { name: "Workspace B" }));
+    await waitFor(() => expect(conversations.mock.calls.length).toBeGreaterThan(calls));
   });
 
   it("resumes the committed cursor across hide, including a cancelled page, without rereading page one", async () => {
@@ -562,6 +787,66 @@ describe("History Destination UI & Fixture Client (M5)", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Copy context" }));
     await waitFor(() => expect(writeText).toHaveBeenCalled());
     expect(commandSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "batches 401 selected sessions in order with independent command IDs (archive=%s)",
+    async (archived) => {
+      const { host } = await mountHistory();
+      const ids = Array.from({ length: 401 }, (_, i) => `a-${i}`);
+      const send = vi.spyOn(host, "command").mockImplementation(async (_, input, commandId) => {
+        const { agentIds } = input as { agentIds: string[] };
+        return {
+          commandId: commandId!,
+          status: "accepted",
+          result: { succeededIds: JSON.stringify(agentIds) },
+          error: null,
+          at: Date.now(),
+        };
+      });
+      act(() => useHistoryUi.setState({ selectMode: true, selectedKeys: ids.map((id) => `ramulus:${id}`) }));
+      fireEvent.click(await screen.findByRole("button", { name: archived ? "Archive selected" : "Restore selected" }));
+      await waitFor(() => expect(useHistoryUi.getState().selectedKeys).toEqual([]));
+      expect(send.mock.calls.map(([, input]) => input)).toEqual([
+        { archived, agentIds: ids.slice(0, 200) },
+        { archived, agentIds: ids.slice(200, 400) },
+        { archived, agentIds: ids.slice(400) },
+      ]);
+      expect(new Set(send.mock.calls.map(([, , id]) => id)).size).toBe(3);
+      expect(await screen.findByText("Updated 401 sessions")).toBeTruthy();
+    },
+  );
+
+  it("keeps blocked and failed selections when a later chunk fails and another Host succeeds", async () => {
+    const { host } = await mountHistory();
+    const first = Array.from({ length: 201 }, (_, i) => `one~a-${i}`);
+    const send = vi
+      .spyOn(host, "command")
+      .mockResolvedValueOnce({
+        commandId: "one",
+        status: "accepted",
+        error: null,
+        at: Date.now(),
+        result: {
+          succeededIds: JSON.stringify(first.slice(1, 200)),
+          blocked: JSON.stringify([{ agentId: first[0], code: "busy" }]),
+        },
+      })
+      .mockRejectedValueOnce(new Error("connection lost"))
+      .mockResolvedValueOnce({
+        commandId: "two",
+        status: "accepted",
+        error: null,
+        at: Date.now(),
+        result: { succeeded: JSON.stringify(["two~b"]) },
+      });
+    const selectedKeys = [...first, "two~b"].map((id) => `ramulus:${id}`);
+    act(() => useHistoryUi.setState({ selectMode: true, selectedKeys }));
+    fireEvent.click(await screen.findByRole("button", { name: "Archive selected" }));
+    await waitFor(() => expect(useHistoryUi.getState().selectedKeys).toEqual([selectedKeys[0], selectedKeys[200]]));
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2]?.[1]).toEqual({ archived: true, agentIds: ["two~b"] });
+    expect(await screen.findByText(/Updated 200 sessions.*1 skipped/)).toBeTruthy();
   });
 
   it("supports batch selection mode and triggers agent.archiveBatch with honest succeeded/blocked reporting", async () => {

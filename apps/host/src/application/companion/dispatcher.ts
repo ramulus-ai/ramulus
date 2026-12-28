@@ -8,17 +8,8 @@
 // - Dual-plane publicDelivery ("published" | "silenced" | "missing") with zero raw stdout leak
 // - Stage 1 Workers (scratch/<taskId>/<workerId>/ isolation) + P2 private_wake coalescing
 import { createHash } from "node:crypto";
-import {
-  appendFileSync,
-  copyFileSync,
-  createWriteStream,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  type WriteStream,
-} from "node:fs";
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, renameSync, rmSync, type WriteStream } from "node:fs";
+import { appendFile, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { classifyCompanionFailure, isCompanionProgressUpdate } from "@ramulus/companion";
 import {
@@ -38,6 +29,7 @@ import {
   type CompanionStreamPhase,
   type CompanionTokenPrincipal,
   type CompanionTraceEntry,
+  type CompanionTriggerRun,
   type CompanionTurn,
   type CompanionTurnSourceKind,
   type CompanionWorkerSession,
@@ -58,6 +50,7 @@ import {
 } from "@ramulus/core";
 import { type ProfileCatalog, resolveCompanionAdoption } from "@ramulus/profile";
 import type { AttachmentStore } from "../../storage/attachments.ts";
+import { CompanionTraceReader } from "../../storage/companion-traces.ts";
 import { INLINE_TOOL_OUTPUT_MAX_BYTES, ToolOutputSpill } from "../../storage/tool-outputs.ts";
 import { newId } from "../../util/ids.ts";
 import type { AgentAccessService } from "../agents/access.ts";
@@ -77,6 +70,41 @@ import {
   companionTurnOutputDir,
 } from "./workspace-sync.ts";
 
+function matchesTrace(value: unknown, f: string): boolean {
+  const e = (value ?? {}) as Record<string, unknown>;
+  const type = String(e.type ?? e.kind ?? e.event ?? "").toLowerCase();
+  if (f === "thinking" || f === "reasoning") {
+    return type.includes("reason") || type.includes("think");
+  }
+  if (f === "tools" || f === "tool") {
+    return type.includes("tool") || type.includes("cli") || type.includes("exec");
+  }
+  if (f === "errors" || f === "error") {
+    const status = String(e.status ?? "").toLowerCase();
+    return type.includes("err") || Boolean(e.error) || status === "failed" || status === "error";
+  }
+  if (f === "replies" || f === "reply" || f === "text") {
+    return type.includes("text") || type.includes("publish");
+  }
+  const haystack = [
+    type,
+    e.title,
+    e.tool,
+    e.toolKind,
+    e.text,
+    e.delta,
+    e.output,
+    e.message,
+    e.code,
+    e.skill,
+    typeof e.input === "string" ? e.input : e.input !== undefined ? JSON.stringify(e.input) : "",
+  ]
+    .filter((v) => v !== undefined && v !== null)
+    .join(" ")
+    .toLowerCase();
+  return haystack.includes(f);
+}
+
 const PRIORITY_RANK: Record<CompanionPriority, number> = {
   P0: 0,
   P1: 1,
@@ -95,7 +123,12 @@ function isMemoryReview(turn: Pick<CompanionTurn, "sourceKind" | "priority">): b
 }
 
 const DELTA_COALESCE_MS = 16;
+// Give interactive reads and already queued deltas one turn before the
+// background trigger batch begins synchronous filesystem work.
+const TRIGGER_BATCH_MS = 2 * DELTA_COALESCE_MS;
 const DEFAULT_PRIVATE_WAKE_COALESCE_MS = 250;
+// Bound the native adapter's share of Host shutdown, never the local commit.
+const SESSION_SHUTDOWN_GRACE_MS = 2_000;
 
 const SHELL_READ_MEMORY_RE =
   /\b(?:cat|head|tail|sed|awk|rg|grep|egrep|fgrep|ag|bat|nl|wc|less|more|find|fd|ls|stat)\b|\bcompanion\s+memory\s+(?:read|search|list)\b/i;
@@ -233,6 +266,23 @@ interface ActiveTurnRuntime {
   triggerPayload: Record<string, unknown> | null;
 }
 
+type DelegateTurnFinished = (
+  delegationId: string,
+  status: CompanionTurn["status"],
+  error: string | null,
+  version?: number,
+) => void;
+
+interface DelegateTurnInput {
+  delegationVersion?: number;
+  companionId: string;
+  delegationId: string;
+  promptText: string;
+  delegationDir: string;
+  attachments?: Array<{ name: string; mime: string; sizeBytes: number; sha256: string; path: string }>;
+  onTurnDone?: (status: CompanionTurn["status"], error: string | null) => void;
+}
+
 interface WorkerUpdate {
   workerId: string;
   title: string;
@@ -292,6 +342,7 @@ export class CompanionDispatcher {
   private readonly resolveWritableRoots: ((dir: string) => string[] | undefined) | undefined;
 
   private readonly queue: QueuedTask[] = [];
+  private pendingTriggerPump: ReturnType<typeof setTimeout> | undefined;
   private enqueueSeq = 0;
   private activeTotal = 0;
   private activeBackground = 0;
@@ -304,11 +355,13 @@ export class CompanionDispatcher {
   private readonly warmDelegateSessions = new Map<string, WarmSessionEntry>();
   private readonly pendingWakes = new Map<string, PendingWakeState>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
+  private readonly traceReader = new CompanionTraceReader();
   private readonly turnContextCache = new Map<string, Record<string, unknown>>();
   private closed = false;
-  private onDelegateTurnFinished:
-    | ((delegationId: string, status: CompanionTurn["status"], error: string | null) => void)
-    | null = null;
+  private closing: Promise<void> | undefined;
+  private readonly sessionCloseDeadline = new AbortController();
+  private resolveDrain: (() => void) | undefined;
+  private onDelegateTurnFinished: DelegateTurnFinished | null = null;
   private onMemoryIdle: ((companionId: string) => void) | null = null;
 
   constructor(options: {
@@ -940,18 +993,23 @@ export class CompanionDispatcher {
     promptText: string;
     review?: "manual" | "automatic";
     workerReports?: WorkerUpdate[];
-    triggerId?: string | null;
-    triggerRunId?: string | null;
+    triggerRun?: Omit<CompanionTriggerRun, "turnId" | "companionId">;
     untrustedSource?: boolean;
     grantCap?: "readonly_triage" | "standard";
     triggerPayload?: Record<string, unknown> | null;
   }): { turnId: string } {
+    // Wake producers advance their durable version only after a successful
+    // enqueue. Reject before creating a turn that a closing queue cannot run.
+    if (this.closed) throw new CommandError("invalid_state", "Companion dispatcher is closing");
     const companion = this.registry.checkAvailability(input.companionId, { throwIfUnavailable: true });
     if (companion.status === "archived" || companion.status === "paused") {
       throw new CommandError("invalid_state", `Companion is ${companion.status}`);
     }
     const defaults = this.registry.getDefaults();
-    const synced = this.sync.syncWorkspace(companion, defaults);
+    // A trigger receipt confirms queue admission. Inspect the workspace once,
+    // when the queued turn actually starts, so a delayed task sees external
+    // edits. Reviews still need the revision they were admitted against.
+    const synced = input.triggerRun && !input.review ? null : this.sync.syncWorkspace(companion, defaults);
     const resolved = resolveCompanionExecution({
       preferences: readComposerMemory(this.repo),
       defaults,
@@ -969,8 +1027,8 @@ export class CompanionDispatcher {
       companionId: companion.companionId,
       priority: input.priority,
       sourceKind: input.sourceKind,
-      triggerId: input.triggerId ?? null,
-      triggerRunId: input.triggerRunId ?? null,
+      triggerId: input.triggerRun?.triggerId ?? null,
+      triggerRunId: input.triggerRun?.runId ?? null,
       untrustedSource,
       grantCap,
       status: "queued",
@@ -980,8 +1038,8 @@ export class CompanionDispatcher {
       model: resolved.model,
       nativeSessionId: null,
       sessionResetReason: null,
-      runtimeRevision: synced.runtimeRevision,
-      memoryRevision: synced.memoryRevision,
+      runtimeRevision: synced?.runtimeRevision ?? null,
+      memoryRevision: synced?.memoryRevision ?? null,
       inputPreview: input.review ? "Private memory review" : input.promptText.slice(0, 400),
       traceRelPath: `traces/${turnId}.jsonl`,
       toolCount: 0,
@@ -993,31 +1051,35 @@ export class CompanionDispatcher {
 
     this.repo.write(() => {
       this.repo.saveCompanionTurn(turn);
-    });
-    this.emitPhase(companion.companionId, turnId, "queued");
-
-    this.enqueueTurn({
-      companionId: companion.companionId,
-      role: "main",
-      turnId,
-      priority: input.priority,
-      sourceKind: input.sourceKind,
-      promptText: input.promptText,
-      ...(input.review ? { review: { automatic: input.review === "automatic", revision: synced.memoryRevision } } : {}),
-      ...(input.workerReports ? { workerReports: input.workerReports } : {}),
-      attachments: [],
-      untrustedSource,
-      grantCap,
-      triggerId: input.triggerId ?? null,
-      triggerPayload: input.triggerPayload ?? null,
+      if (input.triggerRun) {
+        this.repo.saveCompanionTriggerRun({ ...input.triggerRun, companionId: companion.companionId, turnId });
+      }
+      this.repo.afterCommit(() => {
+        this.emitPhase(companion.companionId, turnId, "queued");
+        this.enqueueTurn({
+          companionId: companion.companionId,
+          role: "main",
+          turnId,
+          priority: input.priority,
+          sourceKind: input.sourceKind,
+          promptText: input.promptText,
+          ...(input.review && synced
+            ? { review: { automatic: input.review === "automatic", revision: synced.memoryRevision } }
+            : {}),
+          ...(input.workerReports ? { workerReports: input.workerReports } : {}),
+          attachments: [],
+          untrustedSource,
+          grantCap,
+          triggerId: turn.triggerId,
+          triggerPayload: input.triggerPayload ?? null,
+        });
+      });
     });
 
     return { turnId };
   }
 
-  attachDelegateCallback(
-    cb: ((delegationId: string, status: CompanionTurn["status"], error: string | null) => void) | null,
-  ): void {
+  attachDelegateCallback(cb: DelegateTurnFinished | null): void {
     this.onDelegateTurnFinished = cb;
   }
 
@@ -1085,14 +1147,7 @@ export class CompanionDispatcher {
     return false;
   }
 
-  enqueueDelegateTurn(input: {
-    companionId: string;
-    delegationId: string;
-    promptText: string;
-    delegationDir: string;
-    attachments?: Array<{ name: string; mime: string; sizeBytes: number; sha256: string; path: string }>;
-    onTurnDone?: (status: CompanionTurn["status"], error: string | null) => void;
-  }): { turnId: string } {
+  enqueueDelegateTurn(input: DelegateTurnInput, inbound?: { turnId: string; accept: () => void }): { turnId: string } {
     const companion = this.registry.checkAvailability(input.companionId, { throwIfUnavailable: true });
     if (companion.status === "archived" || companion.status === "paused") {
       throw new CommandError("invalid_state", `Target Companion is ${companion.status}`);
@@ -1107,7 +1162,7 @@ export class CompanionDispatcher {
       executors: this.executors,
     });
     const ts = this.now();
-    const turnId = newId("cturn");
+    const turnId = inbound?.turnId ?? newId("cturn");
 
     const turn: CompanionTurn = {
       turnId,
@@ -1137,11 +1192,16 @@ export class CompanionDispatcher {
     };
 
     this.repo.write(() => {
+      inbound?.accept();
       this.repo.saveCompanionTurn(turn, { emit: false });
+      this.repo.afterCommit(() => this.queueDelegateTurn(input, turnId));
     });
+    return { turnId };
+  }
 
+  private queueDelegateTurn(input: DelegateTurnInput, turnId: string): void {
     this.enqueueTurn({
-      companionId: companion.companionId,
+      companionId: input.companionId,
       role: "delegate",
       delegationId: input.delegationId,
       delegationDir: input.delegationDir,
@@ -1153,10 +1213,11 @@ export class CompanionDispatcher {
       delegationAttachments: input.attachments ?? [],
       untrustedSource: false,
       grantCap: "standard",
-      ...(input.onTurnDone ? { onTurnDone: input.onTurnDone } : {}),
+      onTurnDone: (status, error) => {
+        this.onDelegateTurnFinished?.(input.delegationId, status, error, input.delegationVersion);
+        input.onTurnDone?.(status, error);
+      },
     });
-
-    return { turnId };
   }
 
   async cancelDelegateTurns(delegationId: string): Promise<void> {
@@ -1760,6 +1821,7 @@ export class CompanionDispatcher {
     workerOverride?: { executor?: ExecutorId | null; model?: string | null; effort?: string | null };
     onTurnDone?: (status: CompanionTurn["status"], error: string | null) => void;
   }): void {
+    if (this.closed) return;
     // A queued or running review must yield even when it occupies this Companion's only Main slot.
     if (input.role === "main" && (input.sourceKind === "chat" || input.sourceKind === "cli")) {
       this.cancelMemoryReview(input.companionId);
@@ -1794,7 +1856,16 @@ export class CompanionDispatcher {
       if (a.enqueuedAt !== b.enqueuedAt) return a.enqueuedAt - b.enqueuedAt;
       return a.seq - b.seq;
     });
-    this.pumpQueue();
+    // Publish committed trigger receipts before running synchronous workspace
+    // checks. A burst shares one pump and foreground turns can still run first.
+    if (input.role === "main" && input.triggerId && input.priority === "P3") {
+      this.pendingTriggerPump ??= setTimeout(() => {
+        this.pendingTriggerPump = undefined;
+        this.pumpQueue();
+      }, TRIGGER_BATCH_MS);
+    } else {
+      this.pumpQueue();
+    }
   }
 
   private pumpQueue(): void {
@@ -1851,6 +1922,7 @@ export class CompanionDispatcher {
           if (task.role === "main") this.activeMainByCompanion.delete(task.companionId);
           if (task.role === "worker" && task.workerId) this.activeWorkersById.delete(task.workerId);
           if (task.role === "delegate" && task.delegationId) this.activeDelegatesById.delete(task.delegationId);
+          if (this.activeTotal === 0) this.resolveDrain?.();
           this.pumpQueue();
         });
     }
@@ -1945,7 +2017,6 @@ export class CompanionDispatcher {
       triggerPayload: input.triggerPayload ?? null,
     });
 
-    let traceStream: WriteStream | null = null;
     if (
       companion.status === "workspace_unavailable" ||
       companion.status === "archived" ||
@@ -1965,9 +2036,6 @@ export class CompanionDispatcher {
       signal.removeEventListener("abort", onExternalAbort);
       if (role === "worker" && workerId) this.finalizeWorkerTurn(workerId, "failed", errMsg, ts, input.workerFollowUp);
       input.onTurnDone?.("failed", errMsg);
-      if (role === "delegate" && delegationId) {
-        this.onDelegateTurnFinished?.(delegationId, "failed", errMsg);
-      }
       return;
     }
 
@@ -1999,6 +2067,8 @@ export class CompanionDispatcher {
     let thoughtStartedAt: number | null = null;
     let thoughtDurationMs = 0;
     let lastEventAt = this.now();
+    let drainTrace: (() => Promise<void>) | undefined;
+    let traceError: string | undefined;
     // Buffers ONLY final post-tool assistant text (NEVER reasoning or tool stdout) for chat/cli dual-plane fallback.
     const fallbackTextByKey = new Map<string, string>();
     const fallbackTextOrder: string[] = [];
@@ -2397,16 +2467,30 @@ export class CompanionDispatcher {
       let pendingDeltaKey = "";
       let pendingDeltaText = "";
       let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      let traceStream: WriteStream | null = null;
+      let spillSeq = 0;
+      const createSpill = (name = `spill-${turnId}-${++spillSeq}.log`) => ({
+        name,
+        writer: new ToolOutputSpill({ dir: tracesDir, filePath: join(tracesDir, name) }),
+      });
+      const toolKey = (ev: { callId: string; subagentId?: string | null | undefined }) =>
+        JSON.stringify([ev.subagentId, ev.callId]);
       const activeToolSpills = new Map<
         string,
-        { spill: ToolOutputSpill | null; total: number; buffer: string; toolKind?: string; title?: string }
+        {
+          spill: ReturnType<typeof createSpill> | null;
+          total: number;
+          buffer: string;
+          toolKind?: string;
+          title?: string;
+        }
       >();
-      let spillSeq = 0;
       let traceSeq = 0;
 
       const openTraceStream = () => {
         if (!traceStream) {
           traceStream = createWriteStream(traceFile, { flags: "a", encoding: "utf8" });
+          this.traceReader.trackWriter(traceFile, traceStream);
           traceStream.on("error", () => {
             // ignore trace write error
           });
@@ -2491,6 +2575,17 @@ export class CompanionDispatcher {
         deltaFlushTimer ??= setTimeout(flushCoalescedDelta, DELTA_COALESCE_MS);
       };
 
+      // An interrupted native answer or a rejected iterator can bypass the end of the loop.
+      // Cancel the timer synchronously before waiting on any writer or releasing the turn.
+      drainTrace = async () => {
+        flushCoalescedDelta();
+        finishReasoningSpan();
+        await closeTraceStream();
+        for (const { spill } of activeToolSpills.values()) {
+          if (spill) await spill.writer.finish().catch(() => {});
+        }
+      };
+
       while (true) {
         if (turnSignal.aborted) {
           turnStatus = "cancelled";
@@ -2551,10 +2646,14 @@ export class CompanionDispatcher {
           finishReasoningSpan();
           flushCoalescedDelta();
           await closeTraceStream();
+          turnSignal.throwIfAborted();
           const autoAllow = resolved.permissionMode === "full" || resolved.permissionMode === "auto";
           const allowOpt = autoAllow && automaticApprovalOption(ev.options);
           if (allowOpt) {
-            await warm.session.answer(ev.requestId, { kind: "permission", optionId: allowOpt.id });
+            await untilCancelled(
+              warm.session.answer(ev.requestId, { kind: "permission", optionId: allowOpt.id }),
+              turnSignal,
+            );
             appendTraceLine({
               type: "permission.auto_allowed",
               requestId: ev.requestId,
@@ -2642,7 +2741,12 @@ export class CompanionDispatcher {
               "Do not block on native interactive questions in Companion Mode. Publish your question to the user via `ramulus companion publish --intent question` with `--choice` options instead.",
             ];
           }
-          await warm.session.answer(ev.requestId, { kind: "question", answers }).catch(() => {});
+          turnSignal.throwIfAborted();
+          await untilCancelled(warm.session.answer(ev.requestId, { kind: "question", answers }), turnSignal).catch(
+            () => {},
+          );
+          turnSignal.throwIfAborted();
+          flushCoalescedDelta();
           appendTraceLine({
             type: "question.redirected",
             requestId: ev.requestId,
@@ -2716,10 +2820,9 @@ export class CompanionDispatcher {
               inputPreview = String(ev.input).slice(0, 4096);
             }
           }
-          activeToolSpills.set(ev.callId, {
-            spill: null,
-            total: 0,
-            buffer: "",
+          const key = toolKey(ev);
+          activeToolSpills.set(key, {
+            ...(activeToolSpills.get(key) ?? { spill: null, total: 0, buffer: "" }),
             ...(ev.toolKind ? { toolKind: ev.toolKind } : {}),
             ...(ev.title ? { title: ev.title } : {}),
           });
@@ -2744,50 +2847,49 @@ export class CompanionDispatcher {
             });
           }
           if (ev.outputDelta) {
-            const st = activeToolSpills.get(ev.callId) ?? { spill: null, total: 0, buffer: "" };
-            const deltaBytes = Buffer.byteLength(ev.outputDelta, "utf8");
-            st.total += deltaBytes;
+            const key = toolKey(ev);
+            let st = activeToolSpills.get(key);
+            if (!st) {
+              st = { spill: null, total: 0, buffer: "" };
+              activeToolSpills.set(key, st);
+            }
+            if (!st.spill) {
+              st.total += Buffer.byteLength(ev.outputDelta);
+              if (st.total > INLINE_TOOL_OUTPUT_MAX_BYTES) {
+                st.spill = createSpill();
+                if (st.buffer) await st.spill.writer.append(st.buffer);
+                st.buffer = "";
+              }
+            }
             if (st.spill) {
-              await st.spill.append(ev.outputDelta);
-            } else if (st.total > INLINE_TOOL_OUTPUT_MAX_BYTES) {
-              spillSeq += 1;
-              const spillFile = join(tracesDir, `spill-${turnId}-${spillSeq}.log`);
-              st.spill = new ToolOutputSpill({ dir: tracesDir, filePath: spillFile });
-              await st.spill.append(st.buffer);
-              await st.spill.append(ev.outputDelta);
-              st.buffer = "";
+              await st.spill.writer.append(ev.outputDelta);
             } else {
               st.buffer += ev.outputDelta;
             }
-            activeToolSpills.set(ev.callId, st);
           }
           continue;
         }
 
         if (ev.type === "tool.done") {
-          const st = activeToolSpills.get(ev.callId);
-          activeToolSpills.delete(ev.callId);
+          const key = toolKey(ev);
+          const st = activeToolSpills.get(key);
+          activeToolSpills.delete(key);
           activeToolTitle = null;
-          let loggedOutput = ev.output ?? "";
-          let spilledPath: string | null = null;
-          if (st?.spill) {
-            if (ev.output && Buffer.byteLength(ev.output, "utf8") > st.spill.totalBytes) {
-              await st.spill.append(Buffer.from(ev.output).subarray(st.spill.totalBytes));
+          // Null keeps the streamed body. Every string, including "", replaces it.
+          let spill = st?.spill;
+          if (spill) await spill.writer.finish();
+          if (ev.output !== null) {
+            if (Buffer.byteLength(ev.output) > INLINE_TOOL_OUTPUT_MAX_BYTES) {
+              spill = createSpill(spill?.name);
+              try {
+                await spill.writer.append(ev.output);
+              } finally {
+                await spill.writer.finish();
+              }
+            } else if (spill) {
+              await rm(join(tracesDir, spill.name), { force: true });
+              spill = null;
             }
-            await st.spill.finish();
-            loggedOutput = st.spill.preview();
-            spilledPath = `traces/spill-${turnId}-${spillSeq}.log`;
-          } else if (Buffer.byteLength(loggedOutput, "utf8") > INLINE_TOOL_OUTPUT_MAX_BYTES) {
-            spillSeq += 1;
-            const spillFile = join(tracesDir, `spill-${turnId}-${spillSeq}.log`);
-            const spill = new ToolOutputSpill({
-              dir: tracesDir,
-              filePath: spillFile,
-            });
-            await spill.append(loggedOutput);
-            await spill.finish();
-            loggedOutput = spill.preview();
-            spilledPath = `traces/spill-${turnId}-${spillSeq}.log`;
           }
           appendTraceLine({
             type: "tool.done",
@@ -2796,8 +2898,8 @@ export class CompanionDispatcher {
             ...(st?.title ? { title: st.title } : {}),
             status: ev.status,
             exitCode: ev.exitCode,
-            output: loggedOutput,
-            ...(spilledPath ? { spillRelPath: spilledPath } : {}),
+            output: spill ? spill.writer.preview() : (ev.output ?? st?.buffer ?? ""),
+            ...(spill ? { spillRelPath: `traces/${spill.name}` } : {}),
           });
           this.emitPhase(companionId, turnId, "thinking", {
             toolTitle: null,
@@ -2886,9 +2988,6 @@ export class CompanionDispatcher {
       }
 
       activeRuntime.acceptingSteer = false;
-      finishReasoningSpan();
-      flushCoalescedDelta();
-      await closeTraceStream();
 
       // Persist latest nativeRef and post-turn memory snapshot so self-edits inside this turn don't emit a redundant delta hint next turn
       if (allowCompanionMcp && warm.nativeRef) {
@@ -2953,19 +3052,15 @@ export class CompanionDispatcher {
       }
       turnStatus = "failed";
       turnError = err instanceof Error ? err.message : String(err);
-      try {
-        appendFileSync(traceFile, `${JSON.stringify({ ts: this.now(), type: "error", message: turnError })}\n`, "utf8");
-      } catch {
-        // ignore
-      }
+      traceError = turnError;
     } finally {
       activeRuntime.acceptingSteer = false;
-      this.resolvePermissionsForTurn(turnId, "cancelled");
-      const remainingStream = traceStream as WriteStream | null;
-      if (remainingStream && !remainingStream.destroyed) {
-        remainingStream.end();
-        traceStream = null;
+      if (drainTrace) await drainTrace();
+      if (traceError !== undefined) {
+        const line = JSON.stringify({ ts: this.now(), type: "error", message: traceError });
+        await appendFile(traceFile, `${line}\n`, "utf8").catch(() => {});
       }
+      this.resolvePermissionsForTurn(turnId, "cancelled");
       signal.removeEventListener("abort", onExternalAbort);
       this.activeTurns.delete(turnId);
       this.turnContextCache.delete(turnId);
@@ -3043,9 +3138,6 @@ export class CompanionDispatcher {
 
       if (role === "worker" && workerId) {
         this.finalizeWorkerTurn(workerId, turnStatus, turnError, endTs, input.workerFollowUp);
-      }
-      if (role === "delegate" && delegationId) {
-        this.onDelegateTurnFinished?.(delegationId, turnStatus, turnError);
       }
       input.onTurnDone?.(turnStatus, turnError);
     }
@@ -3283,7 +3375,7 @@ export class CompanionDispatcher {
     }
     this.agentAccess.revokeCompanionTurn(warm.tokenTurnId);
     try {
-      await warm.session.close();
+      await untilCancelled(warm.session.close(), this.sessionCloseDeadline.signal);
     } catch {
       // ignore session close errors during teardown
     }
@@ -3321,7 +3413,7 @@ export class CompanionDispatcher {
    * `nativeRef` for cross-restart resume) and transitions orphaned queued/running turns
    * and workers left behind by a previous Host process.
    */
-  recover(): void {
+  recover(recoverDelegate?: (turn: CompanionTurn) => DelegateTurnInput | null): void {
     const ts = this.now();
     this.repo.write(() => {
       for (const companion of this.repo.companions()) {
@@ -3342,6 +3434,14 @@ export class CompanionDispatcher {
       }
 
       for (const turn of this.repo.runningCompanionTurns()) {
+        if (recoverDelegate && turn.silenceReason === "delegate_private_execution") {
+          if (this.activeTurns.has(turn.turnId) || this.queue.some((task) => task.turnId === turn.turnId)) continue;
+          const input = recoverDelegate(turn);
+          if (input) {
+            this.repo.afterCommit(() => this.queueDelegateTurn(input, turn.turnId));
+            continue;
+          }
+        }
         this.repo.saveCompanionTurn(
           {
             ...turn,
@@ -3445,83 +3545,39 @@ export class CompanionDispatcher {
     };
   }
 
-  readTurnTrace(
+  async readTurnTrace(
     companionId: string,
     turnId: string,
-    opts: { offset?: number; limit?: number; filter?: string } = {},
-  ): { turnId: string; entries: unknown[]; total: number; hasMore: boolean } {
-    this.registry.requireCompanion(companionId);
-    const turn = this.repo.companionTurn(turnId);
-    if (!turn || turn.companionId !== companionId) {
-      throw new CommandError("not_found", `Companion turn not found: ${turnId}`);
-    }
-    const traceFile = join(companionTracesDir(this.dataDir, companionId), `${turnId}.jsonl`);
-    if (!existsSync(traceFile)) {
-      return { turnId, entries: [], total: 0, hasMore: false };
-    }
-    const lines = readFileSync(traceFile, "utf8")
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    let parsed: Array<Record<string, unknown>> = [];
-    for (const line of lines) {
-      try {
-        parsed.push(JSON.parse(line) as Record<string, unknown>);
-      } catch {
-        // skip malformed line
+    opts: { offset?: number; limit?: number; filter?: string; signal?: AbortSignal } = {},
+  ): Promise<{ turnId: string; entries: unknown[]; total: number; hasMore: boolean; generation?: string }> {
+    const checkTurn = () => {
+      this.registry.requireCompanion(companionId);
+      const turn = this.repo.companionTurn(turnId);
+      if (!turn || turn.companionId !== companionId) {
+        throw new CommandError("not_found", `Companion turn not found: ${turnId}`);
       }
-    }
-    if (opts.filter) {
-      const f = opts.filter.trim().toLowerCase();
-      if (f) {
-        parsed = parsed.filter((e) => {
-          const type = String(e.type ?? e.kind ?? e.event ?? "").toLowerCase();
-          if (f === "thinking" || f === "reasoning") {
-            return type.includes("reason") || type.includes("think");
-          }
-          if (f === "tools" || f === "tool") {
-            return type.includes("tool") || type.includes("cli") || type.includes("exec");
-          }
-          if (f === "errors" || f === "error") {
-            const status = String(e.status ?? "").toLowerCase();
-            return type.includes("err") || Boolean(e.error) || status === "failed" || status === "error";
-          }
-          if (f === "replies" || f === "reply" || f === "text") {
-            return type.includes("text") || type.includes("publish");
-          }
-          const haystack = [
-            type,
-            e.title,
-            e.tool,
-            e.toolKind,
-            e.text,
-            e.delta,
-            e.output,
-            e.message,
-            e.code,
-            e.skill,
-            typeof e.input === "string" ? e.input : e.input !== undefined ? JSON.stringify(e.input) : "",
-          ]
-            .filter((v) => v !== undefined && v !== null)
-            .join(" ")
-            .toLowerCase();
-          return haystack.includes(f);
-        });
-      }
-    }
-    const offset = Math.max(0, Math.trunc(opts.offset ?? 0));
-    const limit = Math.min(500, Math.max(1, Math.trunc(opts.limit ?? 100)));
-    const slice = parsed.slice(offset, offset + limit);
-    return {
-      turnId,
-      entries: slice,
-      total: parsed.length,
-      hasMore: offset + slice.length < parsed.length,
     };
+    checkTurn();
+    const traceFile = join(companionTracesDir(this.dataDir, companionId), `${turnId}.jsonl`);
+    const filter = opts.filter?.trim().toLowerCase();
+    const page = await this.traceReader.read(traceFile, {
+      ...opts,
+      ...(filter ? { matches: (value: unknown) => matchesTrace(value, filter) } : {}),
+    });
+    checkTurn();
+    return { turnId, ...page };
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    this.closing ??= this.shutdown();
+    return this.closing;
+  }
+
+  private async shutdown(): Promise<void> {
     this.closed = true;
+    if (this.pendingTriggerPump) clearTimeout(this.pendingTriggerPump);
+    this.pendingTriggerPump = undefined;
+    this.traceReader.close();
     for (const wake of this.pendingWakes.values()) {
       if (wake.timer) clearTimeout(wake.timer);
     }
@@ -3536,6 +3592,15 @@ export class CompanionDispatcher {
     }
 
     const closes: Promise<void>[] = [];
+    // A turn leaves activeTurns before closing its session and committing its
+    // final record. The queue slot spans that entire tail, including callbacks.
+    if (this.activeTotal > 0) {
+      closes.push(
+        new Promise<void>((resolve) => {
+          this.resolveDrain = resolve;
+        }),
+      );
+    }
     for (const warm of this.warmMainSessions.values()) {
       closes.push(this.closeWarmSession(warm, "host_close"));
     }
@@ -3548,6 +3613,13 @@ export class CompanionDispatcher {
       closes.push(this.closeWarmSession(warm, "host_close"));
     }
     this.warmDelegateSessions.clear();
-    await Promise.allSettled(closes);
+    if (!closes.length) return;
+    const deadline = setTimeout(() => this.sessionCloseDeadline.abort(), SESSION_SHUTDOWN_GRACE_MS);
+    try {
+      await Promise.allSettled(closes);
+    } finally {
+      clearTimeout(deadline);
+      this.resolveDrain = undefined;
+    }
   }
 }

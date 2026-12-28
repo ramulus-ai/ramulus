@@ -24,7 +24,7 @@ import { personMatte } from "./cutout.ts";
 import { type StudioRenderCurve, studioRenderEffects } from "./frame-effects.ts";
 import { type Box, cameraSurround, even, fitBox, frame, matte, paintCaptions, type Subtitle } from "./layers.ts";
 import { encode, fileInput, type MediaJob } from "./media.ts";
-import { type ClipPointer, cursorAtlas, cursorImage, pointerLayers, type readPointer } from "./pointer.ts";
+import { type ClipPointer, cursorAtlas, cursorImage, type readPointer, writePointerLayers } from "./pointer.ts";
 import { handTexture } from "./pointing-hand.ts";
 
 export interface Segment {
@@ -145,7 +145,8 @@ async function redraw(
   const { take, clip, frames } = segment;
   if (clip.cursorHidden || take.cursorEmbedded !== false || !track.events.length) return src;
   const size = studioCursorSize(take.width, take.height, box.w, plan.timeline.cursorScale);
-  const { positions, transforms, tile, slots, rotating, blurring } = pointerLayers(
+  const { positions, transforms, tile, slots, rotating, blurring } = await writePointerLayers(
+    plan,
     track,
     clip,
     plan.timeline.fps,
@@ -179,13 +180,11 @@ async function redraw(
     );
     plan.layers.add(file);
   }
-  await writeFile(join(plan.cwd, "cursor.cmd"), positions, { mode: 0o600 });
   const move = g.add(src, "sendcmd=f=cursor.cmd");
   let arrow = `${g.input(file)}:v`;
   const fps = plan.timeline.fps;
   const clock = `loop=loop=${frames - 1}:size=1,settb=1/${fps},setpts=N`;
   if (transforms) {
-    await writeFile(join(plan.cwd, "motion.cmd"), transforms, { mode: 0o600 });
     const filters = [clock, "sendcmd=f=motion.cmd", `crop@glyph=w=${tile}:h=${tile}:x=0:y=0:exact=1`];
     if (rotating || blurring) {
       filters.push("format=gbrap", "premultiply=inplace=1");

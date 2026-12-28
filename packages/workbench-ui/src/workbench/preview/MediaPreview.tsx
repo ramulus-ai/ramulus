@@ -69,6 +69,7 @@ const MEDIA_RELEASE_DELAY_MS = 30_000;
 export interface MediaSiblingImage {
   path: string;
   name: string;
+  size?: number | null;
 }
 
 const PREVIEW_POOL_SCOPE = "file-preview";

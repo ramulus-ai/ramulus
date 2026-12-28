@@ -72,6 +72,8 @@ Host 在处理跳过操作前检查 `skipPolicy`。跳过消息问题只关闭�
 
 离线语音模型通过 Host 托管的 Sherpa-ONNX 运行时，为输入框本地听写（`POST /api/voice/transcribe`）与已上传音频附件提供离线转写。
 
+Host 最多接收 8 个本地转写请求，其中最多 2 个同时执行。任务开始执行后才会启动转换。Host 检查可用空间，转换后的音频最长为 2 小时。较长的转换结果优先在安静处切分，每段不超过 30 秒，依次送入识别器。外部转换器不可用时，WAV 读取器根据原始帧数检查同一时长上限。对于支持的多声道 PCM 和浮点录音，读取器分批混合为单声道 PCM16，保留原采样率。
+
 升级后，Host 读取语音设置时将已下架的 Whisper 和 Fun-ASR Nano 选项映射到 SenseVoice Small INT8。下次保存设置时写入新选项。其他偏好与已下载文件保留。若未安装 SenseVoice，听写会使用其他已安装的受支持模型。若没有可用模型，请在「设置 › 语音与朗读」下载一个。
 
 X-ASR 通过需鉴权的 `/api/voice/preview` 接口按顺序接收 16 kHz 单声道 PCM16 增量音频。每条流按设备授权与录音隔离，限制存活时间、队列和音频长度。另一个进程可用 Qwen3-ASR 分句定稿。托管桥接模块仅向 Qwen3-ASR 传入前 64 个标准词条。Host 对预览和定稿使用完整词表，单次替换时优先匹配较长文本，长度相同时优先使用标准写法。若词表超出旧客户端的容量或包含别名，Host 对该客户端省略词表，以 HTTP 409 拒绝覆盖词表，其他设置仍可编辑。命令行回退在识别后统一拼写。离线合成支持指定读音。请求压缩播放时，主机可用支持 MP3 的本地 FFmpeg 在内存中压缩音频，缺少编码器时仍返回 WAV。
@@ -95,6 +97,12 @@ Kilo、Factory Droid 和 MiniMax Code 显式绑定 Magpie 后，Host 通过回�
 ## 视频工作室
 
 视频工作室通过工作区接口 `POST /api/workspaces/:id/studio` 接收请求。Host 验证工作区、身份、轨道、源路径和剪辑版本。工程元数据按工程保存于 Host 私有数据目录，不再增加工作树这一层。自动生成的录制、摄像头轨道、壁纸、导出文件和导入素材也都保存在 Host 私有 Studio 存储中，Workbench 通过受限的 `.ramulus-studio/...` 媒体路径访问它们。请避免将私人录制放入共享仓库。用户仍可选择保留工作区原文件并使用工作区相对路径导入。正常停录后可启动本地处理或将剪辑请求发送至选定的可写 Codex 对话。中断的任务须复核。收件箱扫描不会启动采集设备。
+
+工作室将上传内容流式写入素材库暂存区。对已配对的浏览器会话，素材导入接口在同源检查后接受 SDK 分段表单中的 `file` 字段。Host 仍要求本地操作权限和可写的工作区。512 MiB 的请求上限包含分段表单的封装开销。Host 边接收边计算摘要，在探测媒体前复用匹配的素材，并将新文件与元数据一起发布。重启后，Host 清理遗留的暂存文件，并根据已保存的元数据和工程版本重建素材库索引。导入视频时可以识别先前按普通文件上传的相同素材。探测结束后，Host 复核原件和元数据是否变化，保留素材 ID 与旧路径。预览需要视频扩展名时，素材库会为原件增加一个硬链接。
+
+已验证的文件与存储的视频流元数据、预览格式一致时，即使再次上传声明了不同的 MIME 类型，Host 也会复用探测结果。元数据缺失或不一致时仍会重新探测。
+
+删除素材前，工作室也会检查名为 `legacy-vN.json` 的原始时间线备份。只有回滚副本引用的素材仍受保护。若无法可靠读取某个版本，工作室会阻止删除。
 
 Agent 读取已存快照，不触发恢复写入。Agent 只能取消自己在同一工作区发起且仍在运行的任务。转交 Codex 时必须匹配可写会话资格和当前工程版本。录制、摄像头上传和再次转交均由操作者控制。
 
@@ -250,6 +258,8 @@ Desktop 与操作者 CLI 共用本机 Host 加密保存的连接注册表。更�
 
 本机资源清单仅在可能重名时比较技能目录。Host 保留文件正文，提供相对文件名供核对，另存的副本独立于原目录且默认不分配。无法读取时保留待核对状态。
 
+原生同步会合并共用同一 Git 目录的工作树所需的排除规则。单独刷新某个工作区会保留其他工作区的规则。文件已锁定或更新期间被其他进程修改时，请在对方写入结束后重试。
+
 指令、Skill、Profile、Suite、MCP 服务器与 Hook 均作为能力库目录条目管理，支持两级生效目标（`Global default` 全局默认 + 按工作区启停覆盖）、单条暂停/恢复（`library.setDisabled`）、批量目标配置（`library.targetBatch`）及命名指令集（`library.settings.update`）。目录变更与命令回执随序号事件及历史修订记录（`library_entry_revisions`）在同一事务中提交。`LibraryCatalogService`（`src/application/library/catalog.ts`）按能力库条目优先于内置包的顺序合并 Skill、Profile 与 Suite，并提供 `GET /api/library/effective`。每个新建、分叉或切换执行器的 Agent 都会在提交 Agent 的同一事务中解析并固化不可变的采用快照（`libraryAdoption`，携带 `guidanceScenario`、`systemRouter`、经 `src/application/agents/env-context.ts` 中 `collectWorkspaceEnvContext` 生成的零 I/O `RamulusEnvContext` L0 引导、Profile/Suite 以及多文件 Skill 的 `references/*.md`），在 Host 私有会话目录中暂存原生通用 Skill 与 `ramulus-env` 备用索引，不污染用户主目录或代码仓库；`buildLibrarySkillCommands` / `mergeSlashCommands`（`src/application/agents/slash-commands.ts`）过滤掉 `source === "builtin"` 的 Skill 以保持 `/` 命令选择器整洁，会话恢复时直接复用已持久化的采用快照。
 
 启用 Hook 必须由操作者对当前目录修订版本显式批准（`Ramulus-Agent` 令牌被严格禁止启用 Hook、修改 `library.settings.update`、运行 Hook 演练或管理原生同步）。一旦命令、事件、匹配器或超时发生变更，Host 会清空全部批准记录。打开会话或发送轮次前，Host 会逐一校验已采用的 Hook 仍具备匹配的定义与生效目标。仅限操作者的 `POST /api/library/hooks/:id/test` 可使用样例 stdin JSON 负载执行有界演练。
@@ -274,7 +284,7 @@ Host 对 MCP 凭据仅保存环境变量引用或 Host `SecretVault` 凭据 ID�
 
 移动端 APNs/FCM 载荷会为 Agent、Companion 与 Plan 通知携带严格校验、与渠道无关的目标，并为旧客户端保留规范 `ramulus://` 链接。Mobile 会将支持的内部目标解析为接收版本的 Scheme；云端 Web Push / Email 桥接仍走独立的跨渠道路径。
 
-Host SQLite 数据库（`host.db`，见 `src/storage/db.ts` 与 `src/storage/migrations.ts`）当前处于 schema 版本 `34`（`v34` `worktree_agent_link` 为工作区添加可空的 `linked_agent_id`，从 `v33` 升级时保留已有创建者。`v33` `consolidate_spec_model` 将 9 张旧知识库/Spec/`doc_fts` 表收敛为单一 `specs` 表、将 `scopeFence` 简化为 `{ kind: "spec", specId, allowCodeWrite }` 并通过 `specfs_<specId>` 统一托管 Spec 文件读写，`v32` `add_account_pools` 新增 `account_pools` 与 `account_pool_member_health` 表以支持多账号池与跨重启成员冷却，`v31` `rename_pet_to_companion`，`v30` 移除跨设备草稿，`v29` 统一角色原型，`v28` 新增云端绑定表，`v27` 记录创建工作区的 Agent，`v26` `slim_contentless_fts_and_event_budget`：删除遗留外部原生历史表 `native_sessions_cache`/`native_fts_docs`/`native_fts`/`native_fts_aux`，将对话检索升级为轻量 `conv_fts_docs` + 双层无内容 `conv_fts`/`conv_fts_aux`，新增提权列 `agents.modified_files`，并对历史 `events` 表执行 32 MiB 字节预算裁剪；此前依次经历了 `v25` `retire_design_studio`、`v24` 退服 `mcp_bundles`、`v23` 退服 Wiki、`v22` 授权收敛、`v21` `remove_agent_grants` 与 `v20` `remove_goals`；同时包含 `schema_migrations`、内容寻址 HTML 存于 `<dataDir>/genui/<prefix>/<sha256>.html` 且带幂等 `op_id` 与 FTS5 标题/摘要索引的 Host 托管 `genui_surfaces`、`notifications`、`device_push_tokens`、Worktree/编排/Peer 表、内容寻址 `attachments`、Computer V2 会话/审计/配置表、`vault_credentials`、`agent_profiles`、`executor_bindings`、`account_pools`、`account_pool_member_health`、`turn_usage`、`library_entry_revisions`、`library_settings`、`library_native_applied`、`user_preferences`、`specs`，以及 `agents` 历史提权列与复合索引）。全新数据库会直接原子初始化至 `SCHEMA_VERSION`；`v17` 及以上的已有数据库在迁移前会自动通过 `VACUUM INTO` 生成单文件 WAL 一致性备份（检查两个位置的容量后，在 `<dataDir>` 或 `RAMULUS_DB_BACKUP_DIR` 以权限 `0600` 保存 `host.db.pre-v<N>.<owner>.<operation>.bak`。库外 `host.db.upgrades.json` 记录会跨重试保护验证通过的原始备份，直到核验和启动完成），随后在独占 `BEGIN IMMEDIATE` 事务中按 `v -> v+1` 顺序执行迁移：出错即完整回滚，涉及关闭外键重建表时强制执行 `PRAGMA foreign_key_check`，并严格拒绝降级打开（`user_version > SCHEMA_VERSION`）或早于 `v17` 的旧库。存在升级记录时，原库缺失或变空会阻止新建 Host。v17 必须具备旧版必要表。从 v18 起，预检和启动均要求从直接初始化或 v17 升级第一步开始的完整账本。[备份清理](src/storage/upgrade-backup.ts) 分块计算摘要，在删除已结算的快照前复核文件身份、升级记录、当前数据时间线和每个已提交步骤的备份路径。Host 关闭会取消清理。归属不明的文件保留供检查，显式离线清理也遵守这一限制。受管 Host 进程会通过 IPC 上报迁移进度（`{ type: "migrating", ... }`），使本机监督进程在大型数据库备份与迁移期间自动延长启动就绪超时。
+Host SQLite 数据库（`host.db`，见 `src/storage/db.ts` 与 `src/storage/migrations.ts`）当前处于 schema 版本 `35`（`v35` `index_native_subagents_and_pending_runs` 新增三个派生索引。原生子代理查询只接受文本标识，容忍损坏的 JSON，遇到重复标识对时保留首行。`v34` `worktree_agent_link` 为工作区添加可空的 `linked_agent_id`，从 `v33` 升级时保留已有创建者。`v33` `consolidate_spec_model` 将 9 张旧知识库/Spec/`doc_fts` 表收敛为单一 `specs` 表、将 `scopeFence` 简化为 `{ kind: "spec", specId, allowCodeWrite }` 并通过 `specfs_<specId>` 统一托管 Spec 文件读写，`v32` `add_account_pools` 新增 `account_pools` 与 `account_pool_member_health` 表以支持多账号池与跨重启成员冷却，`v31` `rename_pet_to_companion`，`v30` 移除跨设备草稿，`v29` 统一角色原型，`v28` 新增云端绑定表，`v27` 记录创建工作区的 Agent，`v26` `slim_contentless_fts_and_event_budget`：删除遗留外部原生历史表 `native_sessions_cache`/`native_fts_docs`/`native_fts`/`native_fts_aux`，将对话检索升级为轻量 `conv_fts_docs` + 双层无内容 `conv_fts`/`conv_fts_aux`，新增提权列 `agents.modified_files`，并对历史 `events` 表执行 32 MiB 字节预算裁剪；此前依次经历了 `v25` `retire_design_studio`、`v24` 退服 `mcp_bundles`、`v23` 退服 Wiki、`v22` 授权收敛、`v21` `remove_agent_grants` 与 `v20` `remove_goals`；同时包含 `schema_migrations`、内容寻址 HTML 存于 `<dataDir>/genui/<prefix>/<sha256>.html` 且带幂等 `op_id` 与 FTS5 标题/摘要索引的 Host 托管 `genui_surfaces`、`notifications`、`device_push_tokens`、Worktree/编排/Peer 表、内容寻址 `attachments`、Computer V2 会话/审计/配置表、`vault_credentials`、`agent_profiles`、`executor_bindings`、`account_pools`、`account_pool_member_health`、`turn_usage`、`library_entry_revisions`、`library_settings`、`library_native_applied`、`user_preferences`、`specs`，以及 `agents` 历史提权列与复合索引）。全新数据库会直接原子初始化至 `SCHEMA_VERSION`；`v17` 及以上的已有数据库在迁移前会自动通过 `VACUUM INTO` 生成单文件 WAL 一致性备份（检查两个位置的容量后，在 `<dataDir>` 或 `RAMULUS_DB_BACKUP_DIR` 以权限 `0600` 保存 `host.db.pre-v<N>.<owner>.<operation>.bak`。库外 `host.db.upgrades.json` 记录会跨重试保护验证通过的原始备份，直到核验和启动完成），随后在独占 `BEGIN IMMEDIATE` 事务中按 `v -> v+1` 顺序执行迁移：出错即完整回滚，涉及关闭外键重建表时强制执行 `PRAGMA foreign_key_check`，并严格拒绝降级打开（`user_version > SCHEMA_VERSION`）或早于 `v17` 的旧库。存在升级记录时，原库缺失或变空会阻止新建 Host。v17 必须具备旧版必要表。从 v18 起，预检和启动均要求从直接初始化或 v17 升级第一步开始的完整账本。[备份清理](src/storage/upgrade-backup.ts) 分块计算摘要，在删除已结算的快照前复核文件身份、升级记录、当前数据时间线和每个已提交步骤的备份路径。Host 关闭会取消清理。归属不明的文件保留供检查，显式离线清理也遵守这一限制。受管 Host 进程会通过 IPC 上报迁移进度（`{ type: "migrating", ... }`），使本机监督进程在大型数据库备份与迁移期间自动延长启动就绪超时。
 
 升级预检从已提交的页数中扣除可复用页。这个数字包含 WAL 中已提交的变更，同一页的多次修改只计一次。数据库所在卷为 WAL 预留一份有效数据的空间，再加上待写回主文件的扩容量、可能重建的表及索引大小的两倍和 32 MiB。默认按全库重建估算。空间紧张且迁移步骤都在 v30–33 范围内时，使用 SQLite 的 `dbstat` 统计其他表和索引，保持不变的会话记录和搜索索引只计入 WAL 和备份预算。新备份按有效数据的 115% 再加 32 MiB 预留。同卷时合并计算。重试时可以复用已验证的快照。
 
@@ -298,9 +308,17 @@ Host 只接受当前原生会话的 `tasks.updated` 事件。任务 ID 可以跨
 
 WAL 检查点线程打开独立连接后，Host 会关闭写入连接的自动检查点。后台线程每三秒检查新提交，在不等待活跃读取事务的情况下将可用的 WAL 帧写回数据库，并在写入暂停后尝试回收过大的 WAL。如果读取事务阻止截断，线程会在后续空闲检查时重试，即便期间没有新提交。如果线程意外退出，Host 会恢复 SQLite 自动检查点并报告维护故障。关停时会先关闭写入连接，再关闭后台线程的连接。
 
+关停时的最后一次检查点可能短暂持有排他锁。后台线程仅在初始化连接遇到 SQLite 忙错误时重试，六次等待合计 315 毫秒。其他错误仍会报告。初始化成功前，写入连接继续执行自动检查点。周期检查点的锁等待时间仍为零。
+
+工作区服务代理按每个 HTTP 响应的 Web 流队列剩余空间读取，队列上限为 256 KiB，单块最多 64 KiB。队列降至 128 KiB 后继续读取。消费一个很短的 SSE 事件也会重置 30 秒的停读计时。被拆分的数据块末尾保留在 Node 响应缓冲中，恢复时优先读取。Node 与套接字缓冲应与 Web 流队列分开计算。
+
 Host 在启动时扫描溢出落盘的工具日志。其每 10 分钟执行一次的保留期检查在目录空闲时会跳过扫描，直至最早已知过期时间到达或触发每小时一次的文件系统对账；新增写入与复制会立即令跳过缓存失效。显式维护命令会立即扫描，清理全程保护正在进行的活跃流。
 
 对话分页接口支持可选的 `maxBytes` 存储 JSON 字节预算，从请求边界或中心轮次出发保持连续的完整轮次区间；单个超大锚点轮次、实时更新与待发后续消息允许超出该预算，响应游标完整覆盖实际返回区间。
+
+增量页以 `recreatedItemIds` 标记先删除后复用同一 ID 的项。该列表取决于请求游标，同时覆盖已存行与实时替换项，为空时省略。忽略这个可选字段的旧客户端可能会保留过时的终态或完整详情，需要丢弃旧投影后重新读取。无需迁移数据库。
+
+`GET /api/agents/:id/conversation?incremental=1&sinceSeq=N` 使用 Host 内存中最近 1,500 个已提交事件的键。冷回放和实体读取各有 512 KiB 预算，后者包含实时替换项。序号缺失、预算超限或结果超过 20 轮或 200 项时，接口回退到常规对话分页。重启后仍可使用原有分页游标。
 
 - `GET /api/agents/:id/checkpoints` 接受闭区间参数 `fromTurn` 与 `toTurn`，按该窗口内已索引的轮次读取文件检查点；两项均省略时返回完整列表。
 - **静默检查点、非本地 SSE 裁剪与 RTT 自适应增量合并**：轮次进行中的条目刷新通过 `checkpointItem()` 持久化，不写入 `events` 表也不广播整条对象；`saveItem()` 则在语义里程碑上持久化发出事件。实时文本增量按 `16ms`（`local`/`lan`）、`60ms`（`constrained`）或客户端按实测 RTT 上报的 `deltaWindowMs`（`?deltaMs=` / `POST /api/events/focus`）节流合并，并在任意 `saveItem()` 前严格刷出；`POST /api/events/focus` 配合 `15s` 心跳注释，将流式增量收敛至当前活跃浏览的会话。对于非本地流（`profile !== "local"`），`GET /api/events` 还会抑制非聚焦会话的持久化 `turn.upserted`/`item.upserted`/`item.removed` 帧（折叠为 `host.cursor` 推进游标，同时始终保留 `agent.upserted` 以及 `permission_request`/`question` 类 `item.upserted` 帧，使手机端 Hub 待处理预览零额外 HTTP 实时更新）、压缩已终结 `tool_call` 的 `item.upserted` 与 `executors.updated` 帧，并将回放上限限制为 400 条事件（超出返回 `410` 触发重同步）。凡经由 Relay、非回环套接字或反向代理转发头（`Forwarded`、`X-Forwarded-*`、`CF-Visitor`，如 Tailscale Serve）到达的请求，均会全局优先启用 Brotli（`br`，文本模式 4 级）与 gzip 压缩；`/api/snapshot`、`/api/snapshot/deferred`、`/api/executors/models` 与静态 Web/H5 资产（`webDist`）进一步维护有界内存压缩缓冲缓存。
@@ -317,9 +335,17 @@ Agent 权限偏好保存在 Host SQLite 中，通过快照和 `host.permissions.
 
 ## 伙伴对话
 
-[私有记忆](../../docs/zh-CN/product/companion-memory.md)由主会话当轮更新。`autoMemoryExtract` 控制自动记忆和空闲整理。过期归档在本地完成。只有记忆内容发生变化且文件快满时，才会自动调用模型整理。最近一次私有 `P4` 整理记录中保存了入队时间和记忆版本，Host 重启后仍会遵守 24 小时间隔并跳过已整理的版本。为兼容旧版，Host 仍读写 `autoMemoryEveryNTurns`，调度不再使用它。旧的 `needs_confirmation` 提案没有基准版本，查询只展示已生效的修改。Host 拒绝对这些提案执行 `accept_proposed`，仍允许关闭提示。记忆文件与恢复快照原样保留。
+[私有记忆](../../docs/zh-CN/product/companion-memory.md)由主会话当轮更新。`autoMemoryExtract` 控制自动记忆和空闲整理。过期归档在本地完成。只有记忆内容发生变化且文件快满时，才会自动调用模型整理。最近一次私有 `P4` 整理记录中保存了入队时间和记忆版本，Host 重启后仍会遵守 24 小时间隔并跳过已整理的版本。为兼容旧版，Host 仍读写 `autoMemoryEveryNTurns`，调度不再使用它。旧的 `needs_confirmation` 提案没有基准版本，查询只展示已生效的修改。Host 拒绝对这些提案执行 `accept_proposed`，仍允许关闭提示。记忆文件与恢复快照原样保留。空闲检查跳过超过 2 MiB 快照上限的文件。这些文件的变化仍计入记忆版本。文件恢复到上限以内后才能继续自动归档。
+
+`GET /api/companions/:companionId/turns/:turnId/trace` 按有效 JSON 对象计算 `offset` 和 `total`。`limit` 默认为 100，上限为 500。带 `filter` 的读取和首次建索引均可取消。调度器按文件版本共享建索引任务，最多保留 24 份索引，每份最多 8,192 个偏移量，淘汰或关停时释放。追加时重新检查未结束的行，改写或轮转会使索引失效。返回前再次核验权限。若建立索引时文件发生追加，下一页可复用对同一已验证文件版本的前缀校验。文件再次变化时重新验证。
+
+轮次轨迹页包含不透明的版本标识 `generation`。无过滤读取复用稀疏检查点。向完整记录追加内容并通过校验后，版本标识保持不变。文件轮转、截短、前缀改写或已计入总数的残行变化时，版本标识更新。过滤查询使用文件的精确版本。文件不存在时返回空页。每次请求都要检查读取权限。
+
+校验追加内容时，每次校验会复用一块不超过 512 KiB 的缓冲区，重读已索引的完整前缀。仅凭写入器的字节计数无法发现前面的内容被改写。如果跟踪中的写入器在校验时继续追加，读取器最多执行四轮校验，用稳定版本核对已读取的前缀。翻页期间版本不稳定时重新读取，防止同一页混入不同版本的内容。文件持续变化仍可能导致读取失败，待写入稳定后可重试。
 
 声明 `companion-model-pins-v1` 的 Host 在分派任务时，如果伙伴尚未指定模型，会使用 `user_preferences` 中相应执行器的固定配置。单个伙伴、角色设置和显式的工作任务请求优先。取消固定后恢复执行器默认值，伙伴记录保持不变。`companion.defaults.update` 新增可选字段 `mainFast` 和 `workerFast`，传入布尔值可设置加速选项，传入 `null` 可清除该选项。
+
+选择伙伴委派对象时，同一已配对主机、同一数据代的并发请求共用一次目录读取。主机最多同时读取四个对端，每次读取限时两秒，等待首批结果最多 350 毫秒。打开列表时，即使可以复用新鲜的成员列表，也会重新核实对端策略。策略检查不会延长成员列表的缓存时限。响应较慢的对端可能在下次打开列表时出现。过期的直连目标仍会显示，但暂不可选。手动重试使用 `waitForPeers=1` 复用进行中的读取，最多等待两秒。离线客户端中继仍独立核实授权。主机会标记超过五秒的旧快照，五分钟后或配对范围变化时丢弃快照。投递时会重新核实当前权限。
 
 聊天或 CLI 中的主会话启动 Worker 时，Host 根据当前令牌绑定的轮次记录该轮最近一条公开消息的 ID。后续指令和状态变更沿用这个关联。私下唤醒主会话时，每条追问都会与对应 Worker 轮次的回报一起传递，方便主会话核对追问的答案，避免重复之前的结果。若轮次结束时只收到阶段性回报，`latestProgress` 保留进度，`reportSummary` 留空。
 
@@ -334,6 +360,14 @@ Agent 权限偏好保存在 Host SQLite 中，通过快照和 `host.permissions.
 启动期间取消会释放队列名额，晚到的原生会话会自动关闭。普通进度保留消息 ID，供回合历史查询。聊天或 CLI 回合仍等待最终答复，因此可以继续沿用工具执行完毕后的正文兜底投递。
 
 ## 历史与全链路搜索
+
+Spec 搜索按可取消的分块读取 Markdown。最后一次刷新权限后，Host 会核对提供命中的文件元数据，最多核对 100 个结果对应的文件。文件变化时按原搜索顺序重试一次，再次变化则返回冲突。撤权与取消优先处理。
+
+`GET /api/history/search` 为短词和结构化条件复用一份汇总，最长 60 秒，最多缓存 20,000 个会话和 1,500 条近期候选文档的元数据。权限、工作区信息或数据库版本变化后重新读取。每次请求单独生成结果页和片段。
+
+`GET /api/agents/:id/search` 支持取消，每批最多扫描 256 行，累计读取达到 512 KiB 或读完单个超大项时让出执行权。接口统计整段对话的命中数，仅为返回项生成片段，默认返回 200 项，最多 500 项。并发变更时重试一次，若再次变更则返回 `409`。
+
+指定 `page=first` 或 `page=last` 可从首尾开始查找。`before` 和 `after` 不含匹配的锚点 `anchorItemId`，`at` 从该项开始。每次请求都会复核权限，按会话顺序返回命中项、从零开始的偏移量 `offset`、全部命中项数 `totalItems` 和出现总次数 `totalOccurrences`。锚点已删除或不再匹配时返回 `409`，错误码为 `search_anchor_gone`。省略 `page` 时保持原有首页响应，不含 `offset`。
 
 会话列表在 SQLite 中筛选已授权键并聚合分面计数，随后仅针对当前页加载预览、差异与用量详情。任意数据库写入、作用域或筛选条件变化，以及滚动时间窗口边界切换都会使可复用分面计数缓存失效。
 
@@ -378,6 +412,8 @@ PTY 或 Agent Holder 可以在 Host 在线时空闲退出。只要仍有保留�
 
 MCP 路由器只检查连接池中的服务，连接池清空后停止清理计时器。原生同步启用时，每 30 秒异步检查一次关联的指令文件，相同路径只检查一次。没有生效的关联文件时，等资源库发生变化再检查。伙伴有待发送的摘要时，按所选时区在每分钟整点复查定时免打扰状态。手动静音时则等待设置变更。
 
+路由器最多并发启动 4 个后端，发现流程最多占 3 个名额。目标明确的调用可以直接启动连接或提升已排队连接的优先级。stdio 工具目录只在内存中复用，复用条件包含继承的账号配置等实际启动环境。
+
 做 24 小时空闲验证时，在专用验证机上运行 `pnpm accept:env up --name idle24 --mode host-only --seed workspace --ttl 25h --json`。预热后，用系统工具记录 Host 的 PID、累计 CPU 时间、常驻内存、文件描述符数量和空闲唤醒次数。每小时记录一次，另记系统睡眠和唤醒时间。用已认证的 `GET /api/health` 检查可用性，避免轮询遥测接口唤醒采样。结束时确认同一个 Host 仍有响应，调用一次 `GET /api/runtime/telemetry` 检查新样本，打开并关闭一个终端，确认空闲的 Holder 在五分钟后退出，最后运行 `pnpm accept:env down --name idle24`。
 
 `agent.goal` 和 `agent.create.startAsGoal` 要求由用户操作。Host 按当前原生会话校验目标更新，随 Agent 持久化最近确认的目标并通过 `agent.upserted` 同步。重置或切换原生会话时会移除旧目标。原生自动继续时，Host 会记录新回合，不会添加用户消息。继续时机由原生运行时决定。Host 将用户的目标操作记为对话事件。暂停需经原生运行时确认。从空闲状态启动或继续时，需等原生回合开始。自动续跑和用量更新不会新增操作记录。
@@ -401,6 +437,10 @@ Host 在运行时接受初始目标后最多等待 30 秒确认回合启动。�
 
 ## 任务调度
 
+运行快照按计划、工作区和伙伴分组，保留每组最近 50 条记录及全部待运行项。计时器和重启监测共用下一次有效调度时间。每次认领都在事务内复核冲突和授权。结果未知且尚未释放的运行继续占用原有位置。明确撤权后，即使仍保留授权标识，也会阻止派发。启动和唤醒时批量读取末轮与挂起任务，派发前再次核验恢复资格。
+
+调度器分别按计划和 Agent 为待处理的运行建立部分索引，同时记录该运行是否阻塞已排队的任务。状态缺失或损坏时仍阻止重叠执行。下一次调度时间只在事务外缓存，本连接写入计划会使缓存失效，其他连接的提交由 SQLite 数据版本识别。
+
 Agent 可在有权查看的工作区预览未来三次运行，只读模式也可使用。限定在 Spec 范围内的会话仍不能预览。保存或启用计划时，Host 会校验执行器是否支持新建 Agent 的权限模式，并在派发时再次检查。已有计划即使权限不兼容，仍可暂停、编辑或删除。
 
 Host 不施加 Host 级、执行器级或工作区级的并发上限：交互式任务与不重叠的定时运行均立即派发，仅通过单 Agent 单飞与未决运行守卫避免同一 Agent 发生冲突。若排队中的轮次后自动追问在派发前被 Host 重启打断，则需要显式续发。
@@ -414,6 +454,8 @@ Host 不施加 Host 级、执行器级或工作区级的并发上限：交互式
 Windows 上，Host 在应用账号隔离前确定安装目录。版本检查、PTY 登录、协议登录、额度查询、会话与恢复共用 [Agent 启动规则](../../packages/agents/README.zh-CN.md)。账号操作只从执行器默认绑定读取自定义程序路径。隔离主目录同时重定向 HOME、USERPROFILE、APPDATA 和 LOCALAPPDATA。发现目录初始化失败时等待并发写入结束再清理，并把失败阶段显示在就绪消息中。Windows CI 运行启动、隔离和 ConPTY 登录回归。
 
 在 macOS 上，Host 会记录每次探测使用的登录会话。登录会话变更后，Host 会立即安排复查失败、要求登录或目录为空的结果，无需等待上次的冷却期。已验证的模型目录仅在原账号范围内保留。Host 会取消过时的探测并关闭空闲原生会话，正在执行的回合继续运行。
+
+`GET /api/usage/summary` 默认使用 `source=ramulus`。`source=native` 跳过 Ramulus 用量联表查询。`source=all` 先对原生会话去重，再按调用方可见的工作区汇总用量。对受限调用方，Host 在统计用量和重复数之前核对当前与历史原生会话绑定。即使目录可见，也无法借此读取其他工作区已绑定的会话。
 
 `GET /api/usage/quotas` 在与用量汇总相同的读权限下返回各账号的独立配额。两项读取均聚合原生账号、隔离配置档、网关订阅、Vault 元数据与近期原生配额快照，但纯配额接口跳过轮次、费用与预算聚合以降低开销。
 
@@ -535,6 +577,8 @@ WebRTC 视频要求守护进程声明支持 H.264；仅支持无损帧的守护�
 
 查看器打开或重连时，共享采集沿用会话保存的画质预设。`Smooth` 请求 120 FPS，`Saver` 请求 15 FPS。`Auto` 与 `Sharp` 使用 Host 配置的目标帧率。在 macOS 上，`Auto` 与 `Smooth` 采用实际像素，最高 2880×1800，`Sharp` 最高 3840×2400。输入坐标采用目标的逻辑边界。
 
+原生 WebSocket 直连成功后，对应的 Host 回退票据随即失效。媒体代理核对票据摘要、会话、主体和设备授权，再将采集引用交给查看器。若 Host 回退先接入，媒体代理会撤销对应的原生票据。对不报告票据摘要的旧版守护进程，同一会话、主体与设备授权同时只能有一张待接入的直连票据。重叠请求仍可使用 Host 的 WebSocket 路径。
+
 媒体代理为每个查看器限制排队数据上限：直连 WebSocket 接收窗口随客户端确认推进，Relay 则使用按字节限额的响应队列。丢失依赖帧的查看器会在下一个视频关键帧恢复。当某个查看器独占流时，Relay 背压或直连查看器的显示上限可降低捕获帧率；新查看器加入后会恢复保存的目标帧率。
 
 媒体代理在现有流统计数据包中透传守护进程的捕获与编码指标。脏区通知独立于视频帧率合并，并在画面静止后保留最后一次待处理变化。
@@ -578,9 +622,13 @@ Host 为每个执行器保存最近一次确认的非空模型目录，以原子
 
 已认证的工作区变更读取接口返回当前已暂存与未暂存文件列表（支持 `?fresh=1` 绕过短期 TTL 缓存）及所选文件的按需补丁。Host 在已注册检出目录内执行有界只读 Git 命令，未跟踪文件仅做标记而在被选中前不读取其内容。有界且带引用计数的 `WorkspaceChangesWatcher` 监听处于活跃观察中的检出目录及其 Git 元数据/引用，发出防抖的临时 SSE `workspace.changes.dirty` 通知（严格遵守设备工作区授权）。已知具体路径的文件操作与具名文件系统事件会附带工作区相对路径；无名事件或超大批量事件会触发工作区级全量复核；后续文件系统通知还可携带观测到的文件尺寸或删除信息，使目录列表保持最新的客户端跳过重复读取。已认证的本机操作者及拥有 `run` 或 `terminal` 能力的远程设备可在仓库锁保护下执行 Git `stage`、`unstage`、`discard` 与 `commit` 操作（`POST /api/workspaces/:id/changes/{stage,unstage,discard,commit}`），立即失效缓存并广播最新状态。
 
+强制刷新变更列表时，可以复用尚未派发的扫描。Git 启动后，只有检出目录和监听版本一致，且文件、目录和外部 Git 配置通过有预算限制的异步核验，才会共享扫描。自定义忽略路径、超时或元数据不确定都会触发独立读取。核验期间到达的普通请求会跟随本次刷新，单个读取方取消不会中断其他读取方。
+
 文件预览端点以不透明附件形式流式传输已注册工作区内白名单格式的文件，权限与路径解析规则与文本读取保持一致。大小上限分别为：Office 文档 24 MiB、图片 32 MiB、PDF 48 MiB、音频 64 MiB、视频 128 MiB。携带匹配文件修订 ETag 的已授权条件请求会直接返回 `304` 而不打开文件流；具体解码在 Workbench 侧完成。工作区文本文件（上限 2 MiB）返回确定性内容版本以支持乐观并发控制；已认证本机操作者及拥有 `run` 或 `terminal` 能力的远程设备可在已注册工作区内原子保存、创建、重命名/移动与删除文件或目录，同时严格拦截 `.git` 与路径/符号链接逃逸。
 
 Host 执行层与运行面加固模块（`src/workspace/pty-holder-daemon.ts`、`src/agents/agent-holder-daemon.ts`、`src/workspace/watcher.ts`、`src/workspace/git-limiter.ts`、`src/workspace/service-proxy.ts`、`src/agents/command-output-hub.ts`、`src/runtime/event-loop.ts`、`src/runtime/resource-telemetry.ts`）负责隔离交互式 PTY（含多端尺寸主权仲裁、DEC/Kitty VT 模式重水化、重放期设备查询剥离与 `POST /api/terminals/:id/activity` 可选终端活跃状态钩子）及常驻 stdio Agent 中继（含 `RelayedAgentAckCursor` / `keepFrom` 完整重放），在 Linux 下采用忽略剪枝目录监听、`.git` 金丝雀探针与退避轮询，限制并发 `git` 子进程，提供仅限回环的 `.localhost` Worktree 服务反代（`/api/service-proxy/routes`）与按需节流命令输出旁路流（`GET /api/agents/:id/commands/:toolUseId/output`），并提供 `GET /api/health` 与零空转按需遥测 `GET /api/runtime/telemetry`。详见[Host 执行层架构](../../docs/zh-CN/architecture/host-execution-layer.md)。
+
+终端回放仅在 Host 启动时配置 `RAMULUS_TERMINAL_REPLAY_GAPS=1` 且读取方请求 `replayGaps=1` 时报告缺口。若保留的输出已无法覆盖请求的游标，Host 会先发送 SSE `gap` 事件，或在双工流及 WebSocket 上发送 `0x05` 控制包，再发送剩余输出。标记不写入 PTY 数据，不占流控额度，也不推进游标。
 
 - 入口：`src/main.ts`
 - 工作区依赖：`@ramulus/core`、`@ramulus/client`、`@ramulus/agents`、`@ramulus/profile`、`@ramulus/spec`、`@ramulus/extensions`、`@ramulus/host-service`、`@ramulus/i18n`、`@ramulus/mcp-client`、`@ramulus/companion`、`@ramulus/relay-transport`
@@ -608,3 +656,21 @@ Host 向兼容客户端声明 `settings-v1`。每个窗口注册临时认证通�
 连接器授权在发布前复核工作区、锁定版本和伙伴。数据库写入失败时恢复原加密凭据。服务商明确拒绝授权时清除应用可用性缓存，恢复后需重新检查。原生身份探测可能返回未知状态。外部切换后应刷新探测。启动指定原生账号时必须匹配探测结果，Host 不会自动切换共享账号。
 
 本机操作者通过 `POST /api/library/skills/:id/file/review` 预览变更或核对当前文件哈希后执行。哈希冲突返回 HTTP 409。内容相同时修订号保持不变。保存资源库修订失败时，Host 恢复原文件。该接口拒绝符号链接和删除 `SKILL.md` 的请求。
+
+## 工作区文件树兼容性
+
+默认按原有文件数和深度限制返回一次结果。宽目录按批扫描，首批空目录之后的文件仍可到达。启动 Host 时设置 `RAMULUS_WORKSPACE_TREE_PAGES=1`，可让支持分页的客户端申请续读游标。旧客户端仍接收一次结果。关闭分页后未使用的游标会失效，客户端需从新快照重新开始。
+
+## 可恢复的委派上传
+
+启用传输入站时，Host 声明 `scopedCancellation` 能力。操作员可在入站委派到达前取消。旧版和新版中继取消命令均使用已认证的回执所有者和本地伙伴身份。Host 持久化取消记录，重启后仍有效。入站委派已存在时，Host 会再次核对归属。
+
+Host 回收无引用的附件时，在同一个 SQLite 事务里把原件与缩略图的文件名写入 `host_kv`。回收器在分批删除文件前重新检查引用。并发写入、进程重启或删除失败时，未完成的任务留待下次处理。旧版本遗留且已丢失全部记录的文件无法通过该队列定位。
+
+Host 在 `state/relay-uploads` 下的私有目录暂存经操作员授权的上传。最多预留 32 个会话，总量不超过 256 MiB，初始有效期为 15 分钟。剩余时间不超过一半时，新分片持久写入后续期。重复分片和状态查询不能延长有效期。发布暂存文件前，Host 会重新核对设备授权或浏览器会话。复用时核实清单、操作员、Companion 与数据代，最终校验每件文件的摘要，并在委派写入时将文件发布到数据卷。通过暂存文件接收委派或结果时，最终数据库事务会一并确认原命令回执。响应中断后，同一命令标识和载荷可读回原回执。对端会话变更会使在途响应失效。重连后可读取原委派以核实未知结果。Host 在创建文件链接前记录发布意图，恢复时核对文件身份与已提交引用后再回收遗留链接。取消或过期会清理暂存，保留已提交的文件。Host 接收入站委派或追问回复时，将对应待执行轮次一并提交。重启后可按原标识恢复尚未开始的轮次，已开始且被中断的轮次保留为结果未知。Host 接受报告前会核对追问轮次标识。等待对端回复期间若收到更新的取消或完成结果，保留该结果。提前到达的取消请求按操作者和数据代隔离。可续传上传默认不接受新协商。双方 Host 启动时都设置 `RAMULUS_RELAY_UPLOADS=1` 方可协商新上传。任一端取消设置或改为 `0` 后，同一操作者仍可凭原有清单续传两个方向上已存在的会话，也能继续处理内联命令、完成或取消传输及查询回执。
+
+如果此前的回执引用了文件，后续结果使用独立的版本目录。读取时按本地已提交的引用定位文件，兼容原有目录和版本目录。后续提交失败不会改写早先的结果。恢复时会区分委派不存在和记录无法读取两种情况，无法确定状态时会保留发布日志。取消操作在事务提交后生效。正在写入上传数据时，Host 会在确认显式取消传输前持久化过期状态。清理失败后，预留配额保留到可见的暂存文件清除为止。Linux 上每个传输存储实例会检查一次硬链接是否占用源目录，必要时从稳定的私有目录创建空分片，再接收文件内容。
+
+## Companion 触发器入队
+
+触发器轮次和对应的接收记录共用运行标识，在同一事务中提交。静默时段的摘要写入失败后保留原批次以便重试。低优先级触发器轮次在提交后共用一个短暂的调度窗口。调度器在实际执行时检查一次工作区，覆盖排队期间的外部编辑。审阅任务仍记录入队时的版本。私有技能清单未变化时，Host 跳过重复写入，并在修改托管文件前检查路径边界。重连对端时，如果仅发现设备支持管理功能但尚未开启，就保留原回执的授权范围。变更实际授权或重新配对仍会使先前的结果失效。

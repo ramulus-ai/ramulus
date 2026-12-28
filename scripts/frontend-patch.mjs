@@ -107,13 +107,24 @@ export async function uploadFrontend(receipt, key, identity, data, cfg) {
     throw Error("Cannot establish previous frontend revision");
   if (data) {
     const asset = `frontend/v1/assets/${pointer.digest}.gz`;
-    await putKvValue({ ...cfg, key: asset, value: data, contentType: "application/octet-stream" });
+    await putKvValue({
+      ...cfg,
+      key: asset,
+      value: data,
+      contentType: "application/octet-stream",
+      metadata: { size: data.length, sha256: pointer.digest },
+    });
     const back = await get(asset);
     if (!back.ok || digest(Buffer.from(await back.arrayBuffer())) !== pointer.digest)
       throw Error("Frontend readback failed");
   }
   const signed = JSON.stringify(receipt);
-  await putKvValue({ ...cfg, key: path, value: signed });
+  await putKvValue({
+    ...cfg,
+    key: path,
+    value: signed,
+    metadata: { size: Buffer.byteLength(signed), sha256: digest(Buffer.from(signed)) },
+  });
   const check = await get(path);
   if (!check.ok || (await check.text()) !== signed) throw Error("Check publication before retrying");
 }

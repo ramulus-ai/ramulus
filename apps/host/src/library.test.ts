@@ -2,11 +2,133 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Command, LibraryAdoption, type LibraryHook } from "@ramulus/core";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost } from "./host.ts";
 import { createControlledAdapter } from "./testing/controlled-adapter.ts";
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+it("reads one Library body per warm dispatch stage and rechecks changes during extraction", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ramulus-adoption-"));
+  const adapter = createControlledAdapter("codex");
+  const host = createHost(
+    {
+      home: root,
+      dataDir: join(root, "host"),
+      personalDir: join(root, "workspace"),
+      host: "127.0.0.1",
+      port: 0,
+      webDist: null,
+      hostName: "Adoption fixture",
+    },
+    { adapters: [adapter], probeOnStart: false, nativeSyncHome: root },
+  );
+  const release = gate();
+  try {
+    await host.executors.refresh();
+    const workspaceId = host.snapshot().workspaces[0]?.id ?? "";
+    const created = await executeCommand(host, {
+      type: "agent.create",
+      commandId: "adoption-agent",
+      workspaceId,
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "ask",
+      parentId: null,
+      text: "Start",
+      mentions: [],
+    });
+    const id = created.result?.agentId ?? "";
+    const first = await adapter.waitForSend(1);
+    const finish = async () => {
+      first.emit({ type: "turn.done", status: "completed", message: null });
+      await expect.poll(() => host.runtime.isActive(id)).toBe(false);
+    };
+    await finish();
+    const adoption = host.repo.libraryAdoption(id);
+    if (!adoption) throw new Error("Missing adoption");
+    const bytes = Buffer.byteLength(JSON.stringify(adoption));
+    const read = vi.spyOn(host.repo, "libraryAdoption");
+    host.runtime.startTurn(id, { text: "Warm", mentions: [] });
+    await adapter.waitForSend(1, 2);
+    expect(read).toHaveBeenCalledTimes(2);
+    const parsed = read.mock.results.reduce(
+      (total, result) => total + Buffer.byteLength(JSON.stringify(result.value)),
+      0,
+    );
+    expect(parsed).toBe(2 * bytes);
+    read.mockRestore();
+    await finish();
+
+    const attachment = await host.attachments.createAsync(workspaceId, {
+      kind: "file",
+      name: "test.txt",
+      mime: "text/plain",
+      bytes: Buffer.from("test"),
+    });
+    const waiting = gate();
+    vi.spyOn(host.attachments, "resolveWithExtractionForWorkspace").mockImplementationOnce(async (ws, refs) => {
+      waiting.resolve();
+      await release.promise;
+      return host.attachments.resolveForWorkspace(ws, refs);
+    });
+    host.runtime.startTurn(id, { text: "After refresh", mentions: [], attachments: [attachment] });
+    await waiting.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const agent = host.repo.agent(id);
+    if (!agent) throw new Error("Missing agent");
+    host.repo.write(() => {
+      host.repo.saveAgent({ ...agent, permissionMode: "read-only" });
+      host.repo.saveLibraryAdoption(id, {
+        ...adoption,
+        entryRevisions: { ...adoption.entryRevisions, changed: 2 },
+        instructions: "Refreshed instructions",
+        accountAdditions: [
+          { profileId: "intermediate", instructions: "Previous profile", skills: [], hooks: [], servers: [] },
+          { profileId: "new-profile", instructions: "New profile", skills: [], hooks: [], servers: [] },
+        ],
+      });
+    });
+    const resolve = host.authResolver.resolveForAgent.bind(host.authResolver);
+    let profile = "intermediate";
+    vi.spyOn(host.authResolver, "resolveForAgent").mockImplementation((...args) => ({
+      ...resolve(...args),
+      resolvedProfileId: profile,
+    }));
+    const resume = adapter.resume.bind(adapter);
+    vi.spyOn(adapter, "resume").mockImplementationOnce(async (...args) => {
+      const opened = await resume(...args);
+      profile = "new-profile";
+      return opened;
+    });
+    release.resolve();
+    const refreshed = await adapter.waitForSend(3);
+    expect(first.closed).toBe(true);
+    expect(first.sent).toHaveLength(2);
+    expect(adapter.sessions[1]?.options.library?.instructions).toContain("Previous profile");
+    expect(adapter.sessions[1]?.sent).toHaveLength(0);
+    expect(adapter.sessions[1]?.closed).toBe(true);
+    expect(refreshed.options.permissionMode).toBe("read-only");
+    expect(refreshed.options.library?.instructions).toContain("Refreshed instructions");
+    expect(refreshed.options.library?.instructions).toContain("New profile");
+    expect(refreshed.options.library?.instructions).not.toContain("Previous profile");
+    expect(refreshed.sent).toHaveLength(1);
+  } finally {
+    release.resolve();
+    vi.restoreAllMocks();
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it("commits Library receipts and keeps the exact Workspace adoption when resuming after a restart", async () => {
   const root = mkdtempSync(join(tmpdir(), "ramulus-library-"));

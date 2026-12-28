@@ -44,7 +44,7 @@ import {
   EXIT_NOT_FOUND,
   EXIT_USAGE,
 } from "../framework/envelope.ts";
-import { listing, preview } from "../framework/output.ts";
+import { listing, outputMode, preview } from "../framework/output.ts";
 import type { CommandRegistry } from "../framework/registry.ts";
 import { selectWorkspace } from "../framework/workspace-selector.ts";
 import { cliName, cliText } from "../i18n.ts";
@@ -976,12 +976,19 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
       const wsFilter = flagStr(parsed, "workspace");
       const stateFilter = flagStr(parsed, "state");
       const includeArchived = flagBool(parsed, "archived");
+      // Compact snapshots omit usage and native session details on archived
+      // Agents. Keep those fields for full rows, even with a small --limit.
+      const compact = !includeArchived || outputMode(parsed, env).summary;
       const targets = await resolveTargets(parsed, env);
       try {
         const rows = (
           await Promise.all(
             targets.map(async (t) => {
-              const snap = await t.client.snapshot();
+              const snap = await t.client.snapshot(undefined, {
+                compact,
+                deferHeavy: true,
+                archivedLimit: includeArchived ? 200 : 0,
+              });
               const workspace = wsFilter ? await selectWorkspace(wsFilter, t, env, snap.workspaces) : null;
               return snap.agents
                 .filter(

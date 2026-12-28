@@ -57,20 +57,24 @@ final class FrontendArchive {
       require(length > 0 && length <= INDEX_LIMIT);
       byte[] index = new byte[length];
       stream.readFully(index);
-      verify(slot, indexDigest, index, stream, assets);
+      verify(slot, indexDigest, index, stream, assets, null);
       require(stream.read() == -1);
       Files.write(new File(slot, "index.json").toPath(), index);
     }
   }
 
   static File check(File slot, String indexDigest) throws Exception {
+    return check(slot, indexDigest, null);
+  }
+
+  static File check(File slot, String indexDigest, FrontendStartupProbe probe) throws Exception {
     File index = new File(slot, "index.json");
     require(index.isFile() && index.length() <= INDEX_LIMIT);
-    return verify(slot, indexDigest, Files.readAllBytes(index.toPath()), null, null);
+    return verify(slot, indexDigest, Files.readAllBytes(index.toPath()), null, null, probe);
   }
 
   private static File verify(File slot, String indexDigest, byte[] index, DataInputStream stream,
-      AssetManager assets) throws Exception {
+      AssetManager assets, FrontendStartupProbe probe) throws Exception {
     require(indexDigest.equals(hex(MessageDigest.getInstance("SHA-256").digest(index))));
     JSONArray rows = new JSONArray(new String(index, StandardCharsets.UTF_8));
     require(rows.length() > 0 && rows.length() <= 2048);
@@ -113,6 +117,10 @@ final class FrontendArchive {
       try (var paths = Files.walk(site.toPath())) {
         require(paths.filter(path -> !Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)).count() == rows.length());
       }
+    }
+    if (probe != null) {
+      probe.verifiedBytes = total;
+      probe.verifiedFiles = rows.length();
     }
     return site;
   }

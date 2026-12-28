@@ -8,9 +8,31 @@ Cross-platform native desktop observation and background input daemon for Ramulu
 
 `ramulus-computer-nightly` uses a separate `ramulus-computer-nightly` socket and PID file namespace. Stable and Beta keep `ramulus-computer`. Older standalone Nightly daemons used the shared default. To reconnect to one, pass its verified path with `--socket`. Check the owning process before stopping it. Desktop and Host continue to pass explicit per-profile endpoints.
 
+## Media delivery
+
+Repeated closes for the same stream share its pending stop and replay the confirmed result if the IPC response is lost. The registry keeps at most 256 results and prefers evicting completed ones. Unknown IDs, expired results, timeouts and failed stops cannot confirm shutdown. A caller disconnect does not cancel the pending stop.
+
+The daemon advertises `reportsTicketHash` in `media.direct.configure`. After a direct WebSocket subscribes, its `media.direct.state` connection notification carries the registered `ticketHash`. The bearer token stays out of notifications. Older Hosts can ignore both fields.
+
+Closing a media pipe or WebRTC viewer releases that subscription even when the image is still. Direct WebSocket viewers using flow-v1 or flow-v2 must acknowledge pictures, including PNG frames. The sender limits outstanding pictures and closes a connection if the oldest picture goes unacknowledged for 10 seconds. Legacy viewers without flow control keep their existing behavior.
+
+For flow-controlled WebSocket viewers, the picture budget covers the queue, the active write and pictures awaiting acknowledgment. A sequence number can occur in both audio and video. Each acknowledgment retires the earliest matching occurrence in wire order. Revoking a ticket also closes the associated active subscription. To support clients that combine acknowledgments, the sender waits for an outstanding Opus packet with the same sequence number before sending the picture. The picture keeps its reserved capacity and original deadline. Cursor and control messages can still pass.
+
+Debug logs distinguish the negotiated WebRTC codec, first source image and first queued video frame. Verify decoding at the receiver. On Windows, debug logs report capture queue pressure at stop. On macOS, the `recording` debug target reports lock wait and callback duration by track.
+
+For isolated measurements, enable one experiment at a time and restart the driver to reset it. All three are off by default.
+
+- `RAMULUS_COMPUTER_EXPERIMENTAL_WGC_ADMISSION=1` reserves a Windows output slot before GPU work or PNG readback, independently for the main and observer streams. Compare skipped work, forced keyframes, recovery decoding and clarity at the same resolution and bitrate.
+- `RAMULUS_COMPUTER_EXPERIMENTAL_INPUT_WINDOW=1` lets debug builds on Windows and native X11 check a focused window directly for pointer or Live requests with an expected PID. Each request checks fresh ownership and geometry. Ambiguous or contradictory identities fail. Other candidates still use enumeration. Compare trace counts and verify focus changes, movement and window replacement.
+- `RAMULUS_COMPUTER_EXPERIMENTAL_SCKIT_WRITER=1` gives each targeted macOS recording a single writer. Its FIFO counts in-flight work toward 32 samples, two video buffers and 192 MiB of sample data. Stop drains accepted samples before finalization. Overflow, a failed write or a drain exceeding five seconds reports an error. On timeout the queue releases pending samples. The active system write can still hold its sample and file handles until it returns. Check the recoverable files and the `recording` debug counters, then compare both audio tracks and frame timing under load.
+
+On macOS, run `pnpm computer:test --runner cargo -p ramulus-computer-macos -- video_sckit::targeted::queue::replay --show-output` for an offline Studio check. The ten-minute virtual replay charges the FIFO for 4K NV12 frames at 120 fps and feeds synthetic 44.1 kHz and 48 kHz PCM. Its p95/p99 wait and callback times model scheduled writes. A separate worker test injects a short write on each track and checks the readable WAV prefixes and a fresh take. Neither test captures a screen or audio. For device measurements, the `recording` debug target reports lock and callback time bounds, queue join wait, clipped and padded PCM frames and each track's first and end offsets from video. Clipping includes pre-roll and overlapping packets.
+
 ## Browser input and snapshots
 
 The native CDP adapter compares `semantic_v2` layout bounds with the viewport in CSS pixels. It derives the scale from the document and CSS content widths when both are available. Snapshot selection counts include nodes without actionable references.
+
+To compare occlusion work for a native `semantic_v2` capture, inspect the debug counters for targets, topmost nodes, repeated clear bounds, candidate comparisons and ancestor visits. The default scan skips targets at the maximum paint order. Set `RAMULUS_COMPUTER_EXPERIMENTAL_SEMANTIC_INDEX=1` to compare a snapshot-local spatial index. Include its construction time and entry count. Unset the variable to return to the default scan.
 
 `browser_type` uses the field's native selection to replace email and number values. For readable text controls it checks whether the requested text was absent before delivery and present afterward. The action record includes the result without the field value. Submission, pre-existing text, sanitized values and unavailable readback leave the effect unverifiable. Inspect the field before retrying a suspected no-op.
 
@@ -96,7 +118,9 @@ Each media subscriber has a bounded queue. If its queue drops a video frame, tha
 
 PCM audio has its own queue and frame sequence. Delayed or dropped audio does not interrupt the video decoder's prediction chain. Optional region refreshes include an 8-byte little-endian header with the crop origin and the full source dimensions, followed by the cropped PNG.
 
-The Linux video source dynamically probes system `libva.so.2`, `libnvidia-encode.so.1`, and `libopenh264.so.7` via `libloading` (advertising `"h264"` only after a runtime encoder self-test succeeds), uses `XDamage` dirty-rect ROI cropping on X11, encodes PipeWire audio to 48 kHz Opus, and falls back cleanly to lossless frames. On Windows, `ramulus-computer-windows` provides D3D11 single-texture dual-rendition GPU scaling, original-pixel BGRA ROI crops, WASAPI Loopback → Opus, and `StreamPipelineStats`.
+Linux X11 and Wayland screen streams publish PNG frames. `daemon.hello` advertises `lossless` and `stream.open` reports `png_lossless`. In Auto mode the Host can reject an unsupported offer before allocating a WebRTC peer, allowing the client to fall back to binary delivery. The VA-API, NVENC and OpenH264 probes are diagnostic only. Creating an OpenH264 handle does not encode a frame. The Linux backend also supports XDamage dirty regions on X11 and a 48 kHz Opus bridge for PipeWire audio.
+
+On Windows, `ramulus-computer-windows` provides D3D11 single-texture dual-rendition GPU scaling, original-pixel BGRA ROI crops, WASAPI Loopback → Opus, and `StreamPipelineStats`.
 
 ### Live Co-Presence Safety, Blackout & Vision Pipeline
 

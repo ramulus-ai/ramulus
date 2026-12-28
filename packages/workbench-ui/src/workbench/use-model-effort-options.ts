@@ -33,7 +33,7 @@ export function useModelEffortOptions(
   const retry = useCallback(() => {
     void refresh(true);
   }, [refresh]);
-  const load = async (force = false) => {
+  const load = async (force = false, reader?: AbortSignal) => {
     // The manual catalog response may already have moved the selection to a new revision.
     const current = resourceKey(host.getState());
     if (!read || !current || !executor || !model) return;
@@ -41,11 +41,12 @@ export function useModelEffortOptions(
       ...effortCache,
       tags,
       force,
+      ...(reader ? { signal: reader } : {}),
     });
   };
   return {
     load,
-    refreshNative: () => load(true),
+    refreshNative: (signal: AbortSignal) => load(true, signal),
     key,
     data: data ?? undefined,
     error,

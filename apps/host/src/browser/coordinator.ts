@@ -69,6 +69,7 @@ import {
 } from "./driver.ts";
 import { browserLiveFrames } from "./live-frames.ts";
 import { BrowserProfileCache, type ProfileCacheLimits } from "./profile-cache.ts";
+import { SessionOpenings } from "./session-openings.ts";
 import { buildBrowserSettleScript } from "./snapshot-script.ts";
 import { BrowserSocketFrames } from "./socket-frames.ts";
 import { BrowserVideo, browserVideoRoute } from "./video.ts";
@@ -257,7 +258,10 @@ export class BrowserCoordinator {
 
   private readonly leases = new Map<string, ActiveBrowserLease>();
   private readonly profileCache = new BrowserProfileCache();
-  private readonly activeBackends = new Map<string, BrowserDriver>();
+  // A driver instance can reattach the same ID. The entry identifies the
+  // particular attachment that may be invalidated by a late operation.
+  private readonly activeBackends = new Map<string, { driver: BrowserDriver }>();
+  private readonly openings = new SessionOpenings<{ driver: BrowserDriver; nav: BrowserDriverNavResult }>();
   private readonly snapshotRevisions = new Map<string, { revision: number; nodes: BrowserSnapshotNode[] }>();
   private readonly agentActionTimestamps = new Map<string, number[]>();
   private readonly streamTickets = new Map<
@@ -420,7 +424,7 @@ export class BrowserCoordinator {
     let hibernated = 0;
     let closed = 0;
     for (const s of this.repo.browserSessions()) {
-      if (this.closingSessions.has(s.id)) continue;
+      if (this.closingSessions.has(s.id) || this.openings.has(s.id)) continue;
       if (this.leases.has(s.id)) continue;
       if ((this.streamCleanupsBySession.get(s.id)?.size ?? 0) > 0) continue;
       if (s.state === "handoff_waiting") continue;
@@ -437,7 +441,7 @@ export class BrowserCoordinator {
           continue;
         }
       }
-      const activeDriver = this.activeBackends.get(s.id);
+      const activeDriver = this.activeBackends.get(s.id)?.driver;
       if (
         activeDriver &&
         idleMs >= hibernateAfterMs &&
@@ -489,7 +493,6 @@ export class BrowserCoordinator {
     if (effectivePreferred === "desktop_bridge") {
       if (await this.desktopBridge.isAvailable(signal).catch(() => false)) {
         this.lastDesktopReady = true;
-        this.activeBackends.set(session.id, this.desktopBridge);
         return this.desktopBridge;
       }
       this.lastDesktopReady = false;
@@ -498,7 +501,6 @@ export class BrowserCoordinator {
     if (effectivePreferred === "headless_cdp") {
       if (await this.headlessDriver.isAvailable(signal).catch(() => false)) {
         this.lastHeadlessReady = true;
-        this.activeBackends.set(session.id, this.headlessDriver);
         return this.headlessDriver;
       }
       this.lastHeadlessReady = false;
@@ -510,7 +512,7 @@ export class BrowserCoordinator {
         );
       }
     }
-    const existing = this.activeBackends.get(session.id);
+    const existing = this.activeBackends.get(session.id)?.driver;
     let desktopProbed = false;
     if (existing) {
       if (existing === this.desktopBridge) desktopProbed = true;
@@ -521,13 +523,11 @@ export class BrowserCoordinator {
     }
     if (!desktopProbed && (await this.desktopBridge.isAvailable(signal).catch(() => false))) {
       this.lastDesktopReady = true;
-      this.activeBackends.set(session.id, this.desktopBridge);
       return this.desktopBridge;
     }
     this.lastDesktopReady = false;
     if (await this.headlessDriver.isAvailable(signal).catch(() => false)) {
       this.lastHeadlessReady = true;
-      this.activeBackends.set(session.id, this.headlessDriver);
       return this.headlessDriver;
     }
     this.lastHeadlessReady = false;
@@ -540,12 +540,16 @@ export class BrowserCoordinator {
 
   private async ensureLiveDriverWithNav(
     session: BrowserSession,
-    signal?: AbortSignal,
+    signal: AbortSignal,
     preferred?: BrowserBackendKind | "auto",
   ): Promise<{ driver: BrowserDriver; nav: BrowserDriverNavResult }> {
+    if (this.closingSessions.has(session.id)) throw new BrowserError(404, "not_found", "Browser session closed");
     const driver = await this.selectDriver(session, signal, preferred);
+    this.activeBackends.set(session.id, { driver });
+    signal.throwIfAborted();
     const pending = this.profileCache.beforeOpen(browserProfileDirectoryName(session.profileId));
     if (pending) await pending;
+    signal.throwIfAborted();
     const nav = await driver.ensureSession(
       session.id,
       {
@@ -561,18 +565,19 @@ export class BrowserCoordinator {
       },
       signal,
     );
+    signal.throwIfAborted();
     return { driver, nav };
   }
 
   private async ensureLiveDriverWithFallback(
     session: BrowserSession,
-    signal?: AbortSignal,
+    signal: AbortSignal,
     explicitBackend?: BrowserBackendKind,
   ): Promise<{ driver: BrowserDriver; nav: BrowserDriverNavResult }> {
     try {
       return await this.ensureLiveDriverWithNav(session, signal, explicitBackend ?? "auto");
     } catch (primaryErr) {
-      const failedDriver = this.activeBackends.get(session.id);
+      const failedDriver = this.activeBackends.get(session.id)?.driver;
       await this.releaseActiveDriver(session.id);
       if (failedDriver?.kind === "desktop_bridge") {
         this.lastDesktopReady = false;
@@ -581,20 +586,22 @@ export class BrowserCoordinator {
       // transparently fall back to Headless CDP instead of stranding the session.
       if (
         !explicitBackend &&
-        !signal?.aborted &&
+        !signal.aborted &&
         failedDriver?.kind === "desktop_bridge" &&
         (await this.headlessDriver.isAvailable(signal).catch(() => false))
       ) {
         try {
+          signal.throwIfAborted();
           return await this.ensureLiveDriverWithNav(session, signal, "headless_cdp");
         } catch (fallbackErr) {
-          if (!signal?.aborted && !(fallbackErr instanceof BrowserError) && isBackendUnavailableError(fallbackErr)) {
+          await this.releaseActiveDriver(session.id);
+          if (!signal.aborted && !(fallbackErr instanceof BrowserError) && isBackendUnavailableError(fallbackErr)) {
             throw new BrowserError(503, "browser_unavailable", (fallbackErr as Error).message);
           }
           throw fallbackErr;
         }
       }
-      if (!signal?.aborted && !(primaryErr instanceof BrowserError) && isBackendUnavailableError(primaryErr)) {
+      if (!signal.aborted && !(primaryErr instanceof BrowserError) && isBackendUnavailableError(primaryErr)) {
         throw new BrowserError(503, "browser_unavailable", (primaryErr as Error).message);
       }
       throw primaryErr;
@@ -602,19 +609,29 @@ export class BrowserCoordinator {
   }
 
   private async releaseActiveDriver(sessionId: string): Promise<void> {
-    const driver = this.activeBackends.get(sessionId);
+    const driver = this.activeBackends.get(sessionId)?.driver;
     this.activeBackends.delete(sessionId);
     if (driver) {
       await driver.closeSession(sessionId).catch(() => {});
     }
   }
 
-  private async ensureLiveDriver(session: BrowserSession, signal?: AbortSignal): Promise<BrowserDriver> {
+  private liveDriver(session: BrowserSession) {
+    if (this.closingSessions.has(session.id)) throw new BrowserError(404, "not_found", "Browser session closed");
+    // CDP registers a page before applying its viewport and initial URL.
+    if (session.state === "hibernated" || this.openings.has(session.id)) return;
     const existing = this.activeBackends.get(session.id);
-    if (existing && session.state !== "hibernated" && existing.hasLiveSession?.(session.id)) {
-      return existing;
-    }
-    const { driver } = await this.ensureLiveDriverWithFallback(session, signal);
+    if (existing?.driver.hasLiveSession?.(session.id)) return existing;
+  }
+
+  private async ensureLiveDriver(session: BrowserSession, signal?: AbortSignal): Promise<BrowserDriver> {
+    const existing = this.liveDriver(session);
+    if (existing) return existing.driver;
+    // A cancelled autonomous open may have removed its provisional row
+    // while this retry waited for the previous backend to finish closing.
+    const { driver } = await this.openings.run(session.id, signal, (stop, afterRollback) =>
+      this.ensureLiveDriverWithFallback(afterRollback ? this.getSession(session.id) : session, stop),
+    );
     if (driver.kind !== session.backend) {
       this.applyNavPatch(session.id, { backend: driver.kind });
     }
@@ -626,24 +643,21 @@ export class BrowserCoordinator {
     signal: AbortSignal | undefined,
     fn: (driver: BrowserDriver) => Promise<T>,
   ): Promise<{ driver: BrowserDriver; result: T }> {
-    const existing = this.activeBackends.get(session.id);
-    if (existing && session.state !== "hibernated" && existing.hasLiveSession?.(session.id)) {
+    const existing = this.liveDriver(session);
+    if (existing) {
       try {
-        const result = await fn(existing);
-        return { driver: existing, result };
+        const result = await fn(existing.driver);
+        return { driver: existing.driver, result };
       } catch (err) {
         if (signal?.aborted || !isDetachedSessionError(err)) throw err;
         // Backend session disappeared (e.g. Desktop offscreen LRU eviction, Desktop exit, or CDP drop) — re-attach once.
-        this.activeBackends.delete(session.id);
-        if (existing === this.desktopBridge) {
-          this.lastDesktopReady = false;
+        if (!this.openings.has(session.id) && this.activeBackends.get(session.id) === existing) {
+          this.activeBackends.delete(session.id);
+          if (existing.driver === this.desktopBridge) this.lastDesktopReady = false;
         }
       }
     }
-    const { driver } = await this.ensureLiveDriverWithFallback(session, signal);
-    if (driver.kind !== session.backend) {
-      this.applyNavPatch(session.id, { backend: driver.kind });
-    }
+    const driver = await this.ensureLiveDriver(existing ? this.getSession(session.id) : session, signal);
     const result = await fn(driver);
     return { driver, result };
   }
@@ -791,26 +805,38 @@ export class BrowserCoordinator {
     if (!input.lazy && (isAutonomousBrowserActor(actor) || url || hasExplicitBackend)) {
       const explicitBackend: BrowserBackendKind | undefined =
         input.backend === "desktop_bridge" || input.backend === "headless_cdp" ? input.backend : undefined;
+      // Commit or roll back the persisted row with the shared attempt. The
+      // initiating request can leave while another authorized caller waits.
+      const initialize = async (stop: AbortSignal) => {
+        try {
+          stop.throwIfAborted();
+          const live = await this.ensureLiveDriverWithFallback(session, stop, explicitBackend);
+          stop.throwIfAborted();
+          session = this.applyNavPatch(session.id, {
+            ...live.nav,
+            backend: live.driver.kind,
+            state: live.nav.url ? "ready" : "idle",
+          });
+          return live;
+        } catch (err) {
+          await this.releaseActiveDriver(session.id);
+          if (isAutonomousBrowserActor(actor)) {
+            this.repo.write(() => this.repo.deleteBrowserSession(session.id));
+          } else if (!this.closingSessions.has(session.id)) {
+            // A human UI tab may still mount its own webview.
+            session = this.applyNavPatch(session.id, { loading: false, state: url ? "ready" : "idle" });
+          }
+          throw err;
+        }
+      };
       try {
-        const live = await this.ensureLiveDriverWithFallback(session, signal, explicitBackend);
-        session = this.applyNavPatch(session.id, {
-          ...live.nav,
-          backend: live.driver.kind,
-          state: live.nav.url ? "ready" : "idle",
-        });
+        if (signal?.aborted) await initialize(signal);
+        else await this.openings.run(session.id, signal, initialize);
       } catch (err) {
-        await this.releaseActiveDriver(session.id);
         if (isAutonomousBrowserActor(actor)) {
-          // If an agent explicitly asked to open a browser and no backend exists, clean up & surface error clearly.
-          this.repo.write(() => this.repo.deleteBrowserSession(session.id));
           if (err instanceof BrowserError) throw err;
           throw new BrowserError(503, "browser_unavailable", err instanceof Error ? err.message : String(err));
         }
-        // For human UI tabs (e.g. Desktop renderer will mount its own <webview>), keep the persisted session cleanly.
-        session = this.applyNavPatch(session.id, {
-          loading: false,
-          state: url ? "ready" : "idle",
-        });
       }
     }
 
@@ -1151,13 +1177,31 @@ export class BrowserCoordinator {
     // Hoist auth, lease, and live driver acquisition once for the entire batch rather than per step.
     let driver = await this.ensureLiveDriver(session, signal);
     const runStepWithRetry = async <T>(fn: (d: BrowserDriver) => Promise<T>): Promise<T> => {
+      const attachment = this.activeBackends.get(sid);
       try {
         return await fn(driver);
       } catch (err) {
         if (signal?.aborted || !isDetachedSessionError(err)) throw err;
-        this.activeBackends.delete(sid);
-        const latestSession = this.repo.browserSession(sid) ?? session;
-        driver = (await this.ensureLiveDriverWithNav(latestSession, signal)).driver;
+        if (!this.openings.has(sid) && this.activeBackends.get(sid) === attachment && attachment?.driver === driver)
+          this.activeBackends.delete(sid);
+        const latestSession = this.getSession(sid, actor);
+        const current = this.liveDriver(latestSession);
+        if (current) {
+          driver = current.driver;
+          return fn(driver);
+        }
+        const live = await this.openings.run(sid, signal, async (stop, afterRollback) => {
+          try {
+            return await this.ensureLiveDriverWithNav(
+              afterRollback ? this.getSession(sid, actor) : latestSession,
+              stop,
+            );
+          } catch (error) {
+            await this.releaseActiveDriver(sid);
+            throw error;
+          }
+        });
+        driver = live.driver;
         return await fn(driver);
       }
     };
@@ -1980,7 +2024,7 @@ export class BrowserCoordinator {
     this.assertCanObserve(actor);
     // Read-only log inspection must never wake a hibernated session or cold-launch a browser.
     if (session.state === "hibernated") return [];
-    const existing = this.activeBackends.get(sid);
+    const existing = this.activeBackends.get(sid)?.driver;
     if (existing) {
       return existing.consoleLogs(sid, options, signal).catch(() => []);
     }
@@ -2003,7 +2047,7 @@ export class BrowserCoordinator {
     this.assertCanObserve(actor);
     // Read-only log inspection must never wake a hibernated session or cold-launch a browser.
     if (session.state === "hibernated") return [];
-    const existing = this.activeBackends.get(sid);
+    const existing = this.activeBackends.get(sid)?.driver;
     if (existing) {
       return existing.networkLogs(sid, options, signal).catch(() => []);
     }
@@ -2340,11 +2384,13 @@ export class BrowserCoordinator {
       this.leases.delete(sid);
     }
     this.closeSessionStreams(sid, "Browser session closed");
-    const driver = this.activeBackends.get(sid);
+    const opening = this.openings.cancel(sid);
+    if (opening) await opening;
+    const driver = this.activeBackends.get(sid)?.driver;
     this.activeBackends.delete(sid);
     this.snapshotRevisions.delete(sid);
     this.lastActivityBySession.delete(sid);
-    await (driver ?? this.desktopBridge).closeSession(sid).catch(() => {});
+    if (driver || !opening) await (driver ?? this.desktopBridge).closeSession(sid).catch(() => {});
   }
 
   async closeSession(sessionId: string, actor: BrowserActor): Promise<void> {
@@ -2449,6 +2495,7 @@ export class BrowserCoordinator {
       clearTimeout(active.timer);
       this.leases.delete(sid);
     }
+    await this.openings.cancelAll();
     this.activeBackends.clear();
     this.snapshotRevisions.clear();
     this.agentActionTimestamps.clear();

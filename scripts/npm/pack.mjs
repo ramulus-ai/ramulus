@@ -172,17 +172,25 @@ function pack(dir, out, version, target) {
   console.log(meta.filename, meta.size, digest);
 }
 
+export const launcherFiles = [
+  "desktop/app.mjs",
+  "host/start.mjs",
+  "launcher/main.mjs",
+  "launcher/pwa.mjs",
+  "launcher/status.mjs",
+  "launcher/update.mjs",
+  "launcher/assets.mjs",
+];
+
+export const launcherCliEntries = {
+  main: "apps/cli/src/main.ts",
+  "host-service": "apps/cli/src/host-service.ts",
+};
+
 async function buildLauncher(stage, version, assets) {
   const dir = join(stage, "launcher");
   mkdirSync(dir);
-  for (const file of [
-    "desktop/app.mjs",
-    "host/start.mjs",
-    "launcher/main.mjs",
-    "launcher/pwa.mjs",
-    "launcher/update.mjs",
-    "launcher/assets.mjs",
-  ]) {
+  for (const file of launcherFiles) {
     mkdirSync(join(dir, file.split("/")[0]), { recursive: true });
     copyFileSync(join(base, file), join(dir, file));
   }
@@ -201,7 +209,7 @@ async function buildLauncher(stage, version, assets) {
   };
   await esbuild.build({
     ...shared,
-    entryPoints: ["apps/cli/src/main.ts"],
+    entryPoints: launcherCliEntries,
     outdir: join(dir, "cli"),
     splitting: true,
     outExtension: { ".js": ".mjs" },

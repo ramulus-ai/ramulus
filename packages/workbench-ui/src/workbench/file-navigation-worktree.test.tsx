@@ -1073,6 +1073,67 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
     }
   });
 
+  it("retries an unavailable worktree patch and distinguishes metadata, binary and empty comparisons", async () => {
+    let failed = true;
+    const ctx = makeTestShell({
+      worktreeDiff: async (base, target, opts) => {
+        const path = opts?.path ?? "";
+        const count = path === "image.bin" ? null : 0;
+        return {
+          repoKey: "repo1234567890ab",
+          baseWorkspaceId: base,
+          targetWorkspaceId: target,
+          baseBranch: "main",
+          targetBranch: "topic",
+          mergeBase: null,
+          targetHead: null,
+          stat: "",
+          files: path ? [{ path, status: "M", additions: count, deletions: count }] : [],
+          patch:
+            failed || opts?.stat
+              ? null
+              : path === "image.bin"
+                ? "Binary files a/image.bin and b/image.bin differ\n"
+                : "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n",
+          targetDirtyFiles: [],
+        };
+      },
+    });
+    ctx.store.start();
+    try {
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const [base, target] = ctx.store.getState().workspaces;
+      const view = (path: string | null) => (
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <WorktreeDiffView baseWs={base!.id} targetWs={target!.id} path={path} />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>
+      );
+      const empty = ctx.i18n.t("wt.diffEmpty", { base: "main", target: "topic" });
+      const { rerender } = render(view("new"));
+      expect(await screen.findByText(ctx.i18n.t("genui.kit.unableReadDiff"))).toBeTruthy();
+      expect(screen.queryByText(empty)).toBeNull();
+      failed = false;
+      fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("common.retry") }));
+      expect(await screen.findByText(/rename from old\s+rename to new/)).toBeTruthy();
+      expect(screen.queryByText(empty)).toBeNull();
+      rerender(view("image.bin"));
+      expect(await screen.findByText(ctx.i18n.t("changes.diffUnavailable"))).toBeTruthy();
+      expect(screen.getByText("Binary files a/image.bin and b/image.bin differ")).toBeTruthy();
+      expect(screen.queryByText(empty)).toBeNull();
+      rerender(view(null));
+      expect(await screen.findByText(empty)).toBeTruthy();
+    } finally {
+      ctx.store.stop();
+      ctx.client.dispose();
+    }
+  });
+
   it("keeps the Worktree overview and patch on disconnect and only revalidates when visible and authorized", async () => {
     const path = "src/app.ts";
     const worktreeDiff = vi.fn(

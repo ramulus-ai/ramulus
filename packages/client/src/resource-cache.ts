@@ -2,7 +2,7 @@
 // stale-while-revalidate (SWR), LRU eviction, tag/prefix invalidation, and granular subscriptions.
 
 export interface ResourcePolicy<T = unknown> {
-  /** Retained payload bytes for records that wrap large text or binary content. Raw Blobs are measured automatically. */
+  /** Override the bounded default payload estimate when the producer knows the byte size. */
   sizeOf?: (data: T) => number;
   /** Duration in ms before a cached entry becomes stale (default: 30_000). */
   staleTimeMs?: number;
@@ -29,6 +29,8 @@ export interface ResourceInvalidationOptions {
 }
 
 export interface ResourceCache {
+  /** Estimates retained values only. Active subscriptions may temporarily exceed the limit. */
+  usage?(): { entries: number; bytes: number; pinnedEntries: number; pinnedBytes: number };
   peek<T>(key: string): ResourceEntry<T> | null;
   read<T>(key: string, fetcher: (signal: AbortSignal) => Promise<T>, options?: ResourcePolicy<T>): Promise<T>;
   prime<T>(
@@ -85,6 +87,95 @@ interface InFlight {
 const DEFAULT_MAX_ENTRIES = 256;
 const DEFAULT_STALE_TIME_MS = 30_000;
 const DEFAULT_GC_TIME_MS = 5 * 60_000;
+
+// Bound inspection as well as retention. Count strings by UTF-16 storage, do not serialize
+// large history pages or invoke accessors, and avoid retaining unmeasurable idle payloads.
+function estimateResourceBytes<T>(data: T, budget: number, sizeOf?: (data: T) => number): number {
+  if (sizeOf) {
+    try {
+      const measured = sizeOf(data);
+      if (measured != null) return measured;
+    } catch {
+      // An optional sizing hint must not strand readers. Use the same bounded estimate as an omitted hint.
+    }
+  }
+  const seen = new Set<object>();
+  let remaining = 32_768;
+  let bytes = 0;
+  // Read the built-in slots, even when a payload shadows size, buffer or byteLength.
+  const byteSize = (prototype: object, value: object, property: string) => {
+    const n: unknown = Reflect.get(prototype, property, value);
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : Infinity;
+  };
+  function add(value: unknown, depth: number): void {
+    if (--remaining < 0 || depth > 32) {
+      bytes = Infinity;
+    } else if (typeof value === "string") {
+      bytes += value.length * 2;
+    } else if (!value || typeof value !== "object") {
+      bytes += 8;
+    } else if (!seen.has(value)) {
+      seen.add(value);
+      if (typeof Blob !== "undefined" && value instanceof Blob) bytes += byteSize(Blob.prototype, value, "size");
+      else if (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)
+        bytes += byteSize(SharedArrayBuffer.prototype, value, "byteLength");
+      else if (value instanceof ArrayBuffer) bytes += byteSize(ArrayBuffer.prototype, value, "byteLength");
+      else if (ArrayBuffer.isView(value)) {
+        const proto = value instanceof DataView ? DataView.prototype : Uint8Array.prototype;
+        add(Reflect.get(proto, "buffer", value), depth + 1);
+      } else if (Array.isArray(value)) {
+        if (value.length > remaining) {
+          bytes = Infinity;
+          return;
+        }
+        for (let i = 0; i < value.length; i++) {
+          const prop = Object.getOwnPropertyDescriptor(value, i);
+          if (prop && !("value" in prop)) {
+            bytes = Infinity;
+            break;
+          }
+          add(prop?.value, depth + 1);
+          if (bytes > budget) break;
+        }
+      } else if (value instanceof Set || value instanceof Map) {
+        if (byteSize(value instanceof Set ? Set.prototype : Map.prototype, value, "size") > remaining) {
+          bytes = Infinity;
+          return;
+        }
+        if (value instanceof Map) {
+          for (const [key, entry] of Map.prototype.entries.call(value)) {
+            add(key, depth + 1);
+            add(entry, depth + 1);
+            if (bytes > budget) break;
+          }
+        } else {
+          for (const entry of Set.prototype.values.call(value)) {
+            add(entry, depth + 1);
+            if (bytes > budget) break;
+          }
+        }
+      } else {
+        for (const key in value) {
+          if (!Object.hasOwn(value, key)) continue;
+          const desc = Object.getOwnPropertyDescriptor(value, key);
+          if (!desc || !("value" in desc)) {
+            bytes = Infinity;
+            break;
+          }
+          bytes += key.length * 2;
+          add(desc.value, depth + 1);
+          if (bytes > budget) break;
+        }
+      }
+    }
+  }
+  try {
+    add(data, 0);
+  } catch {
+    return Infinity;
+  }
+  return bytes;
+}
 
 function abortError(signal?: AbortSignal): unknown {
   return signal?.reason ?? new DOMException("Aborted", "AbortError");
@@ -255,20 +346,14 @@ export function createResourceCache(options?: ResourceCacheOptions): ResourceCac
 
     void resultPromise.then(
       (data) => {
-        // The current request owns the cache write. Older requests retain their original waiters.
+        // Sizing can re-enter the cache. Keep the flight cancellable and check ownership again before publishing.
+        const bytes =
+          inFlight.get(key) === flight && !flight.controller.signal.aborted
+            ? estimateResourceBytes(data, maxBytes, sizeOf)
+            : undefined;
         if (releaseFlight(key, flight)) {
-          if (!flight.controller.signal.aborted) {
-            writeEntry(
-              key,
-              data,
-              flight.staleTimeMs,
-              flight.gcTimeMs,
-              flight.tags,
-              sizeOf?.(data) ?? (data instanceof Blob ? data.size : 0),
-            );
-          } else {
-            evictOverflow();
-          }
+          if (bytes === undefined) evictOverflow();
+          else writeEntry(key, data, flight.staleTimeMs, flight.gcTimeMs, flight.tags, bytes);
         }
         for (const waiter of flight.waiters) {
           if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
@@ -449,19 +534,14 @@ export function createResourceCache(options?: ResourceCacheOptions): ResourceCac
       primeOptions?: Pick<ResourcePolicy<T>, "staleTimeMs" | "gcTimeMs" | "tags" | "sizeOf">,
     ): void {
       // Primed data takes precedence over a response already in flight.
+      const generation = ++seq;
       const flight = inFlight.get(key);
       if (flight) retireFlight(key, flight, false);
       const staleTimeMs = primeOptions?.staleTimeMs ?? defaultStaleTimeMs;
       const gcTimeMs = primeOptions?.gcTimeMs ?? defaultGcTimeMs;
       const tags = primeOptions?.tags ?? [];
-      writeEntry(
-        key,
-        data,
-        staleTimeMs,
-        gcTimeMs,
-        tags,
-        primeOptions?.sizeOf?.(data) ?? (data instanceof Blob ? data.size : 0),
-      );
+      const bytes = estimateResourceBytes(data, maxBytes, primeOptions?.sizeOf);
+      if (generation > clearedGeneration) writeEntry(key, data, staleTimeMs, gcTimeMs, tags, bytes);
     },
 
     subscribe(key: string, listener: () => void): () => void {
@@ -491,6 +571,18 @@ export function createResourceCache(options?: ResourceCacheOptions): ResourceCac
       invOptions?: { hard?: boolean },
     ): void {
       invalidateMatching(predicate, invOptions);
+    },
+
+    usage() {
+      let pinnedEntries = 0,
+        pinnedBytes = 0;
+      for (const [key, entry] of entries) {
+        if (listeners.has(key) || inFlight.has(key)) {
+          pinnedEntries++;
+          pinnedBytes += entry.bytes;
+        }
+      }
+      return { entries: entries.size, bytes: retainedBytes, pinnedEntries, pinnedBytes };
     },
 
     setStaleMultiplier(multiplier: number): void {

@@ -29,14 +29,14 @@ import {
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { saveClientFile } from "../../platform-io.ts";
-import { ShellContext, useFormTier, useTabHidden } from "../../shell/context.ts";
+import { ShellContext, useFormTier } from "../../shell/context.ts";
 import { triggerHaptic } from "../../shell/environment.ts";
 import { isShellResizing, subscribeShellResizing } from "../../shell/resize-phase.ts";
 import { foldSubmenu, type MenuItem } from "../../ui/overlays.tsx";
 import { useViewportZoomPan } from "../../ui/use-viewport-zoom-pan.ts";
 import { useWheelSwipe } from "../../ui/use-wheel-swipe.ts";
 import { getFileViewState, setFileViewState } from "../model/file-sessions.ts";
-import { usePageHidden } from "../use-now.ts";
+import { useStreamHidden } from "../use-now.ts";
 import {
   observeNonZeroElementRect,
   PreviewPager,
@@ -79,6 +79,9 @@ const PAGE_INSET_PX = 20;
 const READING_LINE = 0.42;
 const TEXT_LAYER_DELAY_MS = 110;
 const MAX_CONCURRENT_RENDERS = 2;
+const HIDDEN_CANVAS_GRACE_MS = 1_000;
+type PageClip = { left: number; top: number; width: number; height: number };
+type PagePaintMode = "active" | "retained" | "released" | PageClip;
 const MAX_CONCURRENT_THUMBS = 1;
 const MIN_CONTINUOUS_SCALE = 0.35;
 const MAX_CONTINUOUS_SCALE = 3.5;
@@ -87,27 +90,32 @@ const docBitmapCache = new PdfBitmapCache(96 * 1024 * 1024, PAGE_CACHE_LIMIT);
 const docThumbCache = new WeakMap<PDFDocumentProxy, Map<string, string>>();
 const docTextCache = new WeakMap<PDFDocumentProxy, Map<number, string>>();
 
-/** Returns the closest cached bitmap for `(pageNumber, rotation)` at any scale so zooming never flashes blank/spinners. */
-function findNearestCachedBitmap(
+/** Pick a closer scale only when it improves on the mounted page. */
+function findNearestCachedKey(
   doc: PDFDocumentProxy,
   pageNumber: number,
   rotation: number,
   targetScaleBucket: number,
-): CachedPageBitmap | undefined {
+  displayedKey?: string | null,
+): string | undefined {
   const store = docBitmapCache.entries(doc);
   if (!store) return undefined;
   const prefix = `${pageNumber}:`;
   const suffix = `:${rotation}`;
-  let best: CachedPageBitmap | undefined;
-  let bestDist = Number.POSITIVE_INFINITY;
+  // The mounted image is no longer duplicated in the LRU. Keep it for a
+  // zoom unless another cached scale is closer at the requested rotation.
+  const distance = (key: string) => {
+    if (!key.startsWith(prefix) || !key.endsWith(suffix)) return Number.POSITIVE_INFINITY;
+    return Math.abs(Number.parseInt(key.slice(prefix.length), 10) - targetScaleBucket);
+  };
+  let best: string | undefined;
+  let bestDist = displayedKey ? distance(displayedKey) : Number.POSITIVE_INFINITY;
   for (const [k, entry] of store) {
-    if (!k.startsWith(prefix) || !k.endsWith(suffix)) continue;
     if (entry.bitmap.width <= 0 || entry.bitmap.height <= 0) continue;
-    const mid = Number(k.slice(prefix.length, k.length - suffix.length));
-    const dist = Number.isFinite(mid) ? Math.abs(mid - targetScaleBucket) : Number.POSITIVE_INFINITY;
+    const dist = distance(k);
     if (dist < bestDist) {
       bestDist = dist;
-      best = entry;
+      best = k;
     }
   }
   return best;
@@ -206,12 +214,39 @@ function getTextStore(doc: PDFDocumentProxy): Map<number, string> {
 
 interface RenderJob {
   pageNumber: number;
+  clipped?: boolean;
   run: () => Promise<void>;
   cancelled: boolean;
 }
 
 class PdfRenderScheduler {
   private paused = false;
+  private cacheOwner: PDFDocumentProxy | null = null;
+
+  attach(doc: PDFDocumentProxy) {
+    this.cacheOwner = doc;
+    return () => {
+      this.cacheOwner = null;
+      docBitmapCache.clear(doc);
+    };
+  }
+
+  take(doc: PDFDocumentProxy, key: string): PdfDisplay | undefined {
+    const entry = docBitmapCache.take(doc, key);
+    if (!entry) return;
+    const { bitmap } = entry;
+    if (validPdfBitmap(bitmap, key)) return { ...entry, key };
+    releasePdfCanvas(bitmap);
+    return undefined;
+  }
+
+  retire(doc: PDFDocumentProxy, display: PdfDisplay) {
+    const { bitmap, key } = display;
+    if (this.cacheOwner === doc && !this.paused && key && validPdfBitmap(bitmap, key)) {
+      if (docBitmapCache.put(doc, key, display)) return;
+    }
+    releasePdfCanvas(bitmap);
+  }
 
   get isPaused() {
     return this.paused;
@@ -222,7 +257,7 @@ class PdfRenderScheduler {
     if (!paused) this.drain();
   }
 
-  private active = 0;
+  private readonly active = new Set<RenderJob>();
   private thumbActive = 0;
   private queue: RenderJob[] = [];
   private thumbQueue: RenderJob[] = [];
@@ -232,14 +267,20 @@ class PdfRenderScheduler {
     this.priorityPage = page;
   }
 
-  enqueue(pageNumber: number, run: () => Promise<void>): () => void {
-    const job: RenderJob = { pageNumber, run, cancelled: false };
+  enqueue(pageNumber: number, clipped: boolean, run: () => Promise<void>): () => void {
+    const job: RenderJob = { pageNumber, clipped, run, cancelled: false };
     this.queue.push(job);
     this.drain();
     return () => {
       job.cancelled = true;
       const idx = this.queue.indexOf(job);
       if (idx >= 0) this.queue.splice(idx, 1);
+      // PDF.js stops drawing on cancel. A delayed settlement must neither
+      // block a returning reader nor free a newer job's slot. Finish the
+      // current batch of cancellations before starting any queued work.
+      if (this.active.delete(job) && (this.queue.length || this.thumbQueue.length)) {
+        queueMicrotask(() => this.drain());
+      }
     };
   }
 
@@ -255,15 +296,22 @@ class PdfRenderScheduler {
     };
   }
 
+  private priority(job: RenderJob) {
+    // An exposed crop must beat overscan on either side, even when a
+    // density change also needs the anchor in the first pair of renders.
+    if (job.pageNumber === this.priorityPage) return -1;
+    return job.clipped ? 0 : Math.abs(job.pageNumber - this.priorityPage);
+  }
+
   private pickClosest(list: RenderJob[]): RenderJob | undefined {
     const first = list[0];
     if (!first) return undefined;
     let bestIdx = 0;
-    let bestDist = Math.abs(first.pageNumber - this.priorityPage);
+    let bestDist = this.priority(first);
     for (let i = 1; i < list.length; i++) {
       const job = list[i];
       if (!job) continue;
-      const dist = Math.abs(job.pageNumber - this.priorityPage);
+      const dist = this.priority(job);
       if (dist < bestDist) {
         bestDist = dist;
         bestIdx = i;
@@ -274,20 +322,19 @@ class PdfRenderScheduler {
 
   private drain() {
     if (this.paused) return;
-    while (this.active < MAX_CONCURRENT_RENDERS && this.queue.length > 0) {
+    while (this.active.size < MAX_CONCURRENT_RENDERS && this.queue.length > 0) {
       const job = this.pickClosest(this.queue);
       if (!job || job.cancelled) continue;
-      this.active++;
+      this.active.add(job);
       void job
         .run()
         .catch(() => {})
         .finally(() => {
-          this.active--;
-          this.drain();
+          if (this.active.delete(job)) this.drain();
         });
     }
     while (
-      this.active === 0 &&
+      this.active.size === 0 &&
       this.queue.length === 0 &&
       this.thumbActive < MAX_CONCURRENT_THUMBS &&
       this.thumbQueue.length > 0
@@ -394,6 +441,7 @@ export default function PdfPreview({
           disableStream: false,
           BinaryDataFactory: PdfAssets,
           maxImageSize: 24_000_000,
+          enableHWA: true,
           enableXfa: false,
         });
       } else if (readRange && streamSize && streamSize > 0) {
@@ -410,6 +458,7 @@ export default function PdfPreview({
           useWorkerFetch: false,
           BinaryDataFactory: PdfAssets,
           maxImageSize: 24_000_000,
+          enableHWA: true,
           enableXfa: false,
         });
       } else if (file) {
@@ -420,6 +469,7 @@ export default function PdfPreview({
           useWorkerFetch: false,
           BinaryDataFactory: PdfAssets,
           maxImageSize: 24_000_000,
+          enableHWA: true,
           enableXfa: false,
         });
       } else {
@@ -444,7 +494,6 @@ export default function PdfPreview({
     return () => {
       current = false;
       if (loadedDoc) {
-        docBitmapCache.clear(loadedDoc);
         releaseDocThumbs(loadedDoc);
       }
       void loading?.destroy().catch(() => {});
@@ -509,9 +558,7 @@ function PdfReader({
 }) {
   const t = useT();
   const tier = useFormTier();
-  const tabHidden = useTabHidden();
-  const pageHidden = usePageHidden();
-  const paused = tabHidden || pageHidden;
+  const paused = useStreamHidden();
   const shell = useContext(ShellContext);
   // The keep-alive pool is intentionally small. Recover only the reading
   // coordinates, and only if the PDF at this workspace path still matches.
@@ -543,16 +590,37 @@ function PdfReader({
   const stackRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [scheduler] = useState(() => new PdfRenderScheduler());
+  // Reader layout cleanup runs before its sheets on unmount. Stop accepting
+  // pages before they detach, or closing one reader can evict another's pages.
+  // Reattach on every setup, including StrictMode's cleanup/setup replay.
+  useLayoutEffect(() => scheduler.attach(doc), [doc, scheduler]);
   const pageDimsRef = useRef<Map<number, { width: number; height: number }>>(new Map());
   const scaleRef = useRef(1);
   const pinchFactorRef = useRef(1);
   const pinchCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastKeyRepeatAtRef = useRef(0);
 
+  // Each hide owns its grace period. Returning needs no synchronous state
+  // reset (or second commit), and a late timer cannot retire a newer spread.
+  const hiddenPeriod = useMemo(() => (paused ? Symbol() : null), [paused]);
+  const [releasedPeriod, setReleasedPeriod] = useState<symbol | null>(null);
+  const releaseNeighbors = hiddenPeriod !== null && releasedPeriod === hiddenPeriod;
   useLayoutEffect(() => {
-    scheduler.setPaused(paused);
-    if (paused) docBitmapCache.clear(doc);
-  }, [doc, paused, scheduler]);
+    if (hiddenPeriod === null) return;
+    scheduler.setPaused(true);
+    docBitmapCache.clear(doc);
+    // Preserve the full spread through transitions and quick reversals.
+    const timer = setTimeout(() => setReleasedPeriod(hiddenPeriod), HIDDEN_CANVAS_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [doc, hiddenPeriod, scheduler]);
+
+  // Let the mounted sheets enqueue before resuming. Otherwise the first
+  // two overscan rows can take both slots ahead of the exposed neighbor.
+  useEffect(() => {
+    if (paused || !scheduler.isPaused) return;
+    scheduler.setPriorityPage(pageNumber);
+    scheduler.setPaused(false);
+  }, [pageNumber, paused, scheduler]);
 
   const hasSidebar = doc.numPages > 1 || outline.length > 0;
 
@@ -735,7 +803,6 @@ function PdfReader({
   });
 
   const virtualItems = virtualizer.getVirtualItems();
-  const visibleRange = virtualizer.range;
   const prepareText = !paused && (!virtualizer.isScrolling || searchOpen);
   // Absolutely positioned rows cannot widen their parent. Give the stack
   // a real scroll range so centering a zoomed page never hides its left edge.
@@ -745,7 +812,7 @@ function PdfReader({
       : virtualItems.reduce((max, item) => Math.max(max, getEstimatedPageBox(item.index + 1).width), 0);
   const availableWidth = Math.max(0, viewport.width - PAGE_INSET_PX * 2);
   const canPan = stackWidth > availableWidth + 2;
-  const touchOrigin = useRef("0 0");
+  const touchOrigin = useRef({ x: 0, y: 0 });
   useLayoutEffect(() => {
     const node = scrollRef.current;
     if (node && stackWidth && availableWidth) {
@@ -941,7 +1008,7 @@ function PdfReader({
   });
 
   usePreviewKeyboard({
-    enabled: keyboardActive ?? !tabHidden,
+    enabled: !paused && keyboardActive !== false,
     rootRef,
     onKeyDown: (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
@@ -1148,6 +1215,15 @@ function PdfReader({
 
   const scaleBucket = Math.round(scale * 100);
   const singleBox = getEstimatedPageBox(pageNumber);
+  // The virtualizer includes the gap after each page and starts before the
+  // stack's inset. Intersect the actual sheet with the last reading viewport
+  // in stack coordinates, without forcing layout in a hidden tab.
+  const { scale: touchScale, x: touchX, y: touchY } = gesture.transform;
+  const { x: originX, y: originY } = touchOrigin.current;
+  const scrollLeft = canPan ? Math.max(0, stackWidth * horizontalCenter.current - availableWidth / 2) : 0;
+  const viewportLeft = originX + (scrollLeft - PAGE_INSET_PX - touchX - originX) / touchScale;
+  const viewportStart = originY + ((virtualizer.scrollOffset ?? 0) - PAGE_INSET_PX - touchY - originY) / touchScale;
+  const viewportEnd = viewportStart + viewport.height / touchScale;
 
   return (
     <div ref={rootRef} className="preview-body" tabIndex={-1}>
@@ -1328,7 +1404,7 @@ function PdfReader({
           onPointerDown={(event) => {
             const node = event.currentTarget;
             if (event.pointerType !== "mouse" && gesture.transform.scale === 1) {
-              touchOrigin.current = `${node.scrollLeft - PAGE_INSET_PX}px ${node.scrollTop - PAGE_INSET_PX}px`;
+              touchOrigin.current = { x: node.scrollLeft - PAGE_INSET_PX, y: node.scrollTop - PAGE_INSET_PX };
             }
             gesture.onPointerDown(event);
           }}
@@ -1339,12 +1415,13 @@ function PdfReader({
           <div
             ref={stackRef}
             className="preview-pdf-stack"
+            data-pdf-role={layout === "single" ? "anchor" : undefined}
             style={{
               minWidth: stackWidth,
               ...(gesture.transform.scale !== 1 || gesture.transform.x !== 0 || gesture.transform.y !== 0
                 ? {
                     transform: `translate3d(${gesture.transform.x}px, ${gesture.transform.y}px, 0) scale(${gesture.transform.scale})`,
-                    transformOrigin: touchOrigin.current,
+                    transformOrigin: `${touchOrigin.current.x}px ${touchOrigin.current.y}px`,
                     willChange: "transform",
                   }
                 : undefined),
@@ -1356,10 +1433,24 @@ function PdfReader({
                   {virtualItems.map((item) => {
                     const num = item.index + 1;
                     const box = getEstimatedPageBox(num);
+                    const inViewport = item.start < viewportEnd && item.start + box.height > viewportStart;
+                    const role = num === pageNumber ? "anchor" : inViewport ? "visible" : "buffer";
+                    let paintMode: PagePaintMode = paused ? "retained" : "active";
+                    if (paused && releaseNeighbors && role !== "anchor") {
+                      paintMode = inViewport
+                        ? {
+                            left: viewportLeft - (Math.max(stackWidth, availableWidth) - box.width) / 2,
+                            top: viewportStart - item.start,
+                            width: viewport.width / touchScale,
+                            height: viewport.height / touchScale,
+                          }
+                        : "released";
+                    }
                     return (
                       <div
                         key={item.key}
                         className="preview-pdf-virt-row"
+                        data-pdf-role={role}
                         style={{ transform: `translateY(${item.start}px)` }}
                       >
                         <PdfPageSlot
@@ -1372,12 +1463,8 @@ function PdfReader({
                           estimatedHeight={box.height}
                           highlight={searchMatchesSet.has(num)}
                           scheduler={scheduler}
-                          prepareText={
-                            prepareText &&
-                            !!visibleRange &&
-                            item.index >= visibleRange.startIndex &&
-                            item.index <= visibleRange.endIndex
-                          }
+                          paintMode={paintMode}
+                          prepareText={prepareText && inViewport}
                           onMeasure={handlePageDims}
                           onTextLayerReady={handleTextLayerReady}
                         />
@@ -1397,6 +1484,7 @@ function PdfReader({
                   estimatedHeight={singleBox.height}
                   highlight={searchMatchesSet.has(pageNumber)}
                   scheduler={scheduler}
+                  paintMode={paused ? "retained" : "active"}
                   prepareText={!paused}
                   onMeasure={handlePageDims}
                   onTextLayerReady={handleTextLayerReady}
@@ -1563,6 +1651,7 @@ const PdfPageSlot = memo(function PdfPageSlot({
   estimatedHeight,
   highlight,
   scheduler,
+  paintMode,
   prepareText,
   onMeasure,
   onTextLayerReady,
@@ -1576,6 +1665,7 @@ const PdfPageSlot = memo(function PdfPageSlot({
   estimatedHeight: number;
   highlight: boolean;
   scheduler: PdfRenderScheduler;
+  paintMode: PagePaintMode;
   prepareText: boolean;
   onMeasure: (pageNumber: number, widthAt1: number, heightAt1: number) => void;
   onTextLayerReady: () => void;
@@ -1619,6 +1709,7 @@ const PdfPageSlot = memo(function PdfPageSlot({
           scaleBucket={scaleBucket}
           rotation={rotation}
           scheduler={scheduler}
+          paintMode={paintMode}
           prepareText={prepareText}
           onTextLayerReady={onTextLayerReady}
         />
@@ -1633,6 +1724,69 @@ const PdfPageSlot = memo(function PdfPageSlot({
   );
 });
 
+function releasePdfCanvas(canvas: HTMLCanvasElement) {
+  if (canvas.width) canvas.width = 0;
+  if (canvas.height) canvas.height = 0;
+}
+
+function hasPdfPixels(canvas: HTMLCanvasElement) {
+  if (!canvas.width || !canvas.height) return false;
+  try {
+    const context = canvas.getContext("2d");
+    return !!context && !context.isContextLost?.();
+  } catch {
+    return false;
+  }
+}
+
+function validPdfBitmap(bitmap: HTMLCanvasElement, key: string) {
+  return key.includes(`:${bitmap.width}x${bitmap.height}:`) && hasPdfPixels(bitmap);
+}
+
+// Keep the exposed part of a neighboring sheet at its original sampling
+// density. A separate, short-lived canvas lets us free the full backing
+// without a CPU readback or a second copy into the display canvas.
+function cropPdfCanvas(node: HTMLCanvasElement, clip: PageClip, width: number, height: number) {
+  const sx = node.width / width;
+  const sy = node.height / height;
+  const x = Math.max(0, Math.floor(clip.left * sx));
+  const y = Math.max(0, Math.floor(clip.top * sy));
+  const w = Math.min(node.width, Math.ceil((clip.left + clip.width) * sx)) - x;
+  const h = Math.min(node.height, Math.ceil((clip.top + clip.height) * sy)) - y;
+  if (w <= 0 || h <= 0) return null;
+  // A small page may already fit entirely inside the viewport.
+  if (w === node.width && h === node.height) return node;
+  const crop = node.ownerDocument.createElement("canvas");
+  crop.width = w;
+  crop.height = h;
+  try {
+    const context = crop.getContext("2d");
+    if (context && !context.isContextLost?.() && hasPdfPixels(node)) {
+      context.drawImage(node, x, y, w, h, 0, 0, w, h);
+    } else {
+      releasePdfCanvas(crop);
+      return node;
+    }
+  } catch {
+    releasePdfCanvas(crop);
+    return node;
+  }
+  crop.setAttribute("aria-hidden", "true");
+  // Preserve the original page coordinates, including during a resize.
+  Object.assign(crop.style, {
+    position: "absolute",
+    pointerEvents: "none",
+    left: `${(x / node.width) * 100}%`,
+    top: `${(y / node.height) * 100}%`,
+    width: `${(w / node.width) * 100}%`,
+    height: `${(h / node.height) * 100}%`,
+  });
+  node.after(crop);
+  return crop;
+}
+
+type PdfDisplay = CachedPageBitmap & { key: string | null };
+
 const PdfPage = memo(function PdfPage({
   doc,
   page,
@@ -1640,6 +1794,7 @@ const PdfPage = memo(function PdfPage({
   scaleBucket,
   rotation,
   scheduler,
+  paintMode,
   prepareText,
   onTextLayerReady,
 }: {
@@ -1649,137 +1804,186 @@ const PdfPage = memo(function PdfPage({
   scaleBucket: number;
   rotation: number;
   scheduler: PdfRenderScheduler;
+  paintMode: PagePaintMode;
   prepareText: boolean;
   onTextLayerReady: () => void;
 }) {
   const t = useT();
   const viewport = page.getViewport({ scale, rotation });
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const displayRef = useRef<PdfDisplay | null>(null);
+  const pageLabel = t("preview.pdfPage", { n: page.pageNumber });
+  const cropRef = useRef<HTMLCanvasElement | null>(null);
+  const clearCrop = useCallback(() => {
+    const crop = cropRef.current;
+    if (!crop) return;
+    crop.remove();
+    releasePdfCanvas(crop);
+    cropRef.current = null;
+  }, []);
   const textRef = useRef<HTMLDivElement>(null);
-  const hasPaintedRef = useRef(false);
-  const paintedPageRef = useRef<{ doc: PDFDocumentProxy; pageNumber: number }>({
-    doc,
-    pageNumber: page.pageNumber,
-  });
-  if (paintedPageRef.current.doc !== doc || paintedPageRef.current.pageNumber !== page.pageNumber) {
-    paintedPageRef.current = { doc, pageNumber: page.pageNumber };
-    hasPaintedRef.current = false;
-  }
-  const cacheKey = `${page.pageNumber}:${scaleBucket}:${rotation}`;
-  const [status, setStatus] = useState<"loading" | "upgrading" | "ready" | "error">(() => {
-    if (docBitmapCache.get(doc, cacheKey)) return "ready";
-    return findNearestCachedBitmap(doc, page.pageNumber, rotation, scaleBucket) ? "upgrading" : "loading";
-  });
+  const cancelPaint = useRef<(() => void) | null>(null);
+  const pixelRatio = Math.min(
+    devicePixelRatio || 1,
+    2,
+    Math.sqrt(12_000_000 / Math.max(1, viewport.width * viewport.height)),
+  );
+  const pixelWidth = Math.max(1, Math.floor(viewport.width * pixelRatio));
+  const pixelHeight = Math.max(1, Math.floor(viewport.height * pixelRatio));
+  // A zoom bucket can span distinct backing sizes, especially after a
+  // hidden window moves between displays. Keep the old image until upgraded.
+  const cacheKey = `${page.pageNumber}:${scaleBucket}:${pixelWidth}x${pixelHeight}:${rotation}`;
+  const [status, setStatus] = useState<"loading" | "upgrading" | "ready" | "error">("loading");
 
-  // 1a. Synchronous pre-paint canvas blit from LRU bitmap cache (zero white flash when virtualizer remounts a page!)
+  // React owns the sheet, text and badge. Manage the leading canvas here
+  // so a completed render can replace it without copying millions of pixels
+  // or touching the reader's text selection.
   useLayoutEffect(() => {
-    const node = canvasRef.current;
-    if (!node) return;
-    const cached = docBitmapCache.get(doc, cacheKey);
-    if (cached && cached.bitmap.width > 0 && cached.bitmap.height > 0) {
-      node.width = cached.bitmap.width;
-      node.height = cached.bitmap.height;
-      const ctx = node.getContext("2d");
-      if (ctx) {
-        ctx.clearRect(0, 0, node.width, node.height);
-        ctx.drawImage(cached.bitmap, 0, 0);
-        hasPaintedRef.current = true;
-        setStatus("ready");
-        return;
+    const sheet = sheetRef.current;
+    if (!sheet) return;
+    const bitmap = sheet.ownerDocument.createElement("canvas");
+    releasePdfCanvas(bitmap);
+    sheet.prepend(bitmap);
+    displayRef.current = { bitmap, key: null, cssWidth: 0, cssHeight: 0 };
+    return () => {
+      const display = displayRef.current;
+      if (display) {
+        display.bitmap.remove();
+        scheduler.retire(doc, display);
+        displayRef.current = null;
       }
-    }
-    const fallback = findNearestCachedBitmap(doc, page.pageNumber, rotation, scaleBucket);
-    if (fallback && fallback.bitmap.width > 0 && fallback.bitmap.height > 0) {
-      if (node.width !== fallback.bitmap.width || node.height !== fallback.bitmap.height) {
-        node.width = fallback.bitmap.width;
-        node.height = fallback.bitmap.height;
-      }
-      const ctx = node.getContext("2d");
-      if (ctx) {
-        ctx.clearRect(0, 0, node.width, node.height);
-        ctx.drawImage(fallback.bitmap, 0, 0);
-        hasPaintedRef.current = true;
-      }
-      setStatus("upgrading");
-    }
-  }, [cacheKey, doc, page.pageNumber, rotation, scaleBucket]);
+      clearCrop();
+    };
+  }, [clearCrop, doc, scheduler]);
+  useLayoutEffect(() => {
+    const node = displayRef.current?.bitmap;
+    if (node && node.getAttribute("aria-label") !== pageLabel) node.setAttribute("aria-label", pageLabel);
+  });
 
-  // 1b. Async high-DPI render when exact cache entry is not yet present.
-  useEffect(() => {
-    const node = canvasRef.current;
-    if (!node) return;
-    let cancelled = false;
+  const present = useCallback(
+    (previous: PdfDisplay, next: PdfDisplay) => {
+      next.bitmap.setAttribute("aria-label", previous.bitmap.getAttribute("aria-label") ?? "");
+      previous.bitmap.replaceWith(next.bitmap);
+      displayRef.current = next;
+      clearCrop();
+      scheduler.retire(doc, previous);
+    },
+    [clearCrop, doc, scheduler],
+  );
 
-    const cached = docBitmapCache.get(doc, cacheKey);
-    if (cached && cached.bitmap.width > 0 && cached.bitmap.height > 0) {
+  // 1a. Synchronous pre-paint canvas blit from LRU bitmap cache is now
+  // a node transfer. Only take ownership once React commits the sheet.
+  useLayoutEffect(() => {
+    const display = displayRef.current;
+    if (!display) return;
+    const node = display.bitmap;
+    if (typeof paintMode === "object" || paintMode === "released") {
+      if (paintMode === "released") clearCrop();
+      else if (node.width && node.height) {
+        const crop = cropPdfCanvas(node, paintMode, viewport.width, viewport.height);
+        if (crop === node) return;
+        cropRef.current = crop;
+      }
+      // Keep the slot, text layer and selected nodes. Reset only the bitmap.
+      releasePdfCanvas(node);
+      display.key = null;
+      setStatus(cropRef.current ? "upgrading" : "loading");
+      return;
+    }
+    if (paintMode !== "active") return;
+    if (display.key && !validPdfBitmap(node, display.key)) {
+      releasePdfCanvas(node);
+      display.key = null;
+    }
+    if (display.key === cacheKey) {
       setStatus("ready");
       return;
     }
-
-    const fallback = findNearestCachedBitmap(doc, page.pageNumber, rotation, scaleBucket);
-    if (fallback && fallback.bitmap.width > 0 && fallback.bitmap.height > 0) {
-      setStatus("upgrading");
-    } else if (hasPaintedRef.current) {
-      setStatus("upgrading");
-    } else {
-      setStatus("loading");
+    const cached = scheduler.take(doc, cacheKey);
+    if (cached) {
+      present(display, cached);
+      setStatus("ready");
+      return;
     }
+    if (!cropRef.current) {
+      const key = findNearestCachedKey(doc, page.pageNumber, rotation, scaleBucket, display.key);
+      const fallback = key && scheduler.take(doc, key);
+      if (fallback) present(display, fallback);
+    }
+    setStatus(displayRef.current?.bitmap.width || cropRef.current ? "upgrading" : "loading");
+    // Invalidate the outgoing work during the commit, before a late promise
+    // can paint over a released sheet or a new zoom's cached image.
+    return () => cancelPaint.current?.();
+  }, [
+    cacheKey,
+    doc,
+    page.pageNumber,
+    paintMode,
+    rotation,
+    scaleBucket,
+    viewport.width,
+    viewport.height,
+    clearCrop,
+    present,
+    scheduler,
+  ]);
 
-    let activeRender: { cancel: () => void; promise: Promise<void> } | null = null;
-
-    const cancelQueued = scheduler.enqueue(page.pageNumber, async () => {
+  // 1b. Async high-DPI render when exact cache entry is not yet present.
+  useEffect(() => {
+    const display = displayRef.current;
+    if (!display || paintMode !== "active" || display.key === cacheKey) return;
+    let cancelled = false;
+    let pending: { canvas: HTMLCanvasElement; task: ReturnType<PDFPageProxy["render"]> } | undefined;
+    const cancelQueued = scheduler.enqueue(page.pageNumber, cropRef.current !== null, async () => {
       if (cancelled) return;
       const view = page.getViewport({ scale, rotation });
-      const pixelRatio = Math.min(
-        devicePixelRatio || 1,
-        2,
-        Math.sqrt(12_000_000 / Math.max(1, view.width * view.height)),
-      );
-      const offscreen = document.createElement("canvas");
-      offscreen.width = Math.max(1, Math.floor(view.width * pixelRatio));
-      offscreen.height = Math.max(1, Math.floor(view.height * pixelRatio));
-      activeRender = page.render({
-        canvas: offscreen,
-        viewport: view,
-        transform: [pixelRatio, 0, 0, pixelRatio, 0, 0],
-      });
+      const offscreen = display.bitmap.ownerDocument.createElement("canvas");
+      offscreen.width = pixelWidth;
+      offscreen.height = pixelHeight;
       try {
-        await activeRender.promise;
-      } catch {
-        offscreen.width = 0;
-        offscreen.height = 0;
-        if (!cancelled) setStatus("error");
-        return;
-      }
-      if (cancelled) {
-        offscreen.width = 0;
-        offscreen.height = 0;
-        return;
-      }
-      node.width = offscreen.width;
-      node.height = offscreen.height;
-      const ctx = node.getContext("2d");
-      if (ctx) ctx.drawImage(offscreen, 0, 0);
-      if (scheduler.isPaused) {
-        offscreen.width = 0;
-        offscreen.height = 0;
-      } else {
-        docBitmapCache.put(doc, cacheKey, {
+        const task = page.render({
+          canvas: offscreen,
+          viewport: view,
+          transform: [pixelRatio, 0, 0, pixelRatio, 0, 0],
+        });
+        pending = { canvas: offscreen, task };
+        await task.promise;
+        if (cancelled || scheduler.isPaused || displayRef.current !== display) return;
+        if (offscreen.width !== pixelWidth || offscreen.height !== pixelHeight || !hasPdfPixels(offscreen)) {
+          setStatus("error");
+          return;
+        }
+        present(display, {
+          key: cacheKey,
           bitmap: offscreen,
           cssWidth: view.width,
           cssHeight: view.height,
         });
+        setStatus("ready");
+      } catch {
+        if (!cancelled && !scheduler.isPaused) setStatus("error");
+      } finally {
+        pending = undefined;
+        if (displayRef.current?.bitmap !== offscreen) releasePdfCanvas(offscreen);
       }
-      hasPaintedRef.current = true;
-      setStatus("ready");
     });
 
-    return () => {
+    const cancel = () => {
+      if (cancelled) return;
       cancelled = true;
       cancelQueued();
-      activeRender?.cancel();
+      if (pending) {
+        pending.task.cancel();
+        releasePdfCanvas(pending.canvas);
+        pending = undefined;
+      }
     };
-  }, [doc, page, scale, scaleBucket, rotation, cacheKey, scheduler]);
+    cancelPaint.current = cancel;
+    return () => {
+      cancel();
+      cancelPaint.current = null;
+    };
+  }, [page, paintMode, scale, pixelRatio, pixelWidth, pixelHeight, rotation, cacheKey, scheduler, present]);
 
   // Prefetch canvases, but only build selectable text on pages the reader
   // stops on. Preserve a finished layer (and its selection) across scrolling.
@@ -1820,8 +2024,10 @@ const PdfPage = memo(function PdfPage({
 
   return (
     <div
+      ref={sheetRef}
       className="preview-pdf-sheet"
       data-page={page.pageNumber}
+      data-paint={typeof paintMode === "object" ? "clipped" : paintMode}
       data-status={status}
       style={
         {
@@ -1833,12 +2039,11 @@ const PdfPage = memo(function PdfPage({
         } as CSSProperties
       }
     >
-      <canvas ref={canvasRef} aria-label={t("preview.pdfPage", { n: page.pageNumber })} />
       <div key={`${page.pageNumber}:${scale}:${rotation}`} className="preview-pdf-text" ref={textRef} />
       <span className="preview-pdf-badge num" aria-hidden="true">
         {page.pageNumber}
       </span>
-      {status === "loading" ? (
+      {status === "loading" && paintMode !== "released" ? (
         <PreviewStatus />
       ) : status === "error" ? (
         <PreviewStatus error={t("preview.pdfPageError")} />

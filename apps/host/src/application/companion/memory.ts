@@ -15,7 +15,6 @@ import {
   COMPANION_HOT_MEMORY_MAX_BYTES,
   COMPANION_HOT_MEMORY_WARN_BYTES,
   COMPANION_WARM_MEMORY_MAX_BYTES,
-  COMPANION_WARM_MEMORY_WARN_BYTES,
   detectMemoryChangeRisk,
   extractMemorySummary,
   inferMemoryTier,
@@ -885,16 +884,7 @@ export class CompanionMemoryService {
       return;
 
     // A new UTC day can expire a note even if no one has edited the files.
-    let expired = false;
-    let largeTopic = false;
-    for (const file of this.listMemoryFilesOnDisk(companion.workspacePath, "warm")) {
-      const { frontmatter } = parseMemoryFrontmatter(file.rawText);
-      if (frontmatter.pinned) continue;
-      if (isMemoryFileExpired(frontmatter, day)) expired = true;
-      else if (utf8ByteLength(file.rawText) >= COMPANION_WARM_MEMORY_WARN_BYTES && scanMemorySecrets(file.rawText).ok) {
-        largeTopic = true;
-      }
-    }
+    const { hasExpired: expired, nearCap: largeTopic } = this.sync.inspectWarmMemory(companion.workspacePath, day);
 
     let revision = companion.memoryRevision;
     if (expired) {

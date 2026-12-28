@@ -158,6 +158,19 @@ function attachPreservingState(parent: HTMLElement, child: HTMLElement): void {
   parent.appendChild(child);
 }
 
+// Only the outgoing pane needs a style pass to pause active keyframes. Keep
+// those counts off the live DOM. A streamed span can start and finish in
+// a single frame and virtual rows can disappear without an animationcancel.
+const tabMotions = new WeakMap<HTMLElement, () => boolean>();
+
+export function scopeHasKeyframes(host: HTMLDivElement): boolean {
+  if (tabMotions.get(host)?.()) return true;
+  for (const tab of host.querySelectorAll<HTMLElement>("[data-tab-panel]")) {
+    if (tabMotions.get(tab)?.()) return true;
+  }
+  return false;
+}
+
 function createTabHost(): HTMLDivElement {
   const host = document.createElement("div");
   trackPanelKeyframes(host);
@@ -169,13 +182,37 @@ export function trackPanelKeyframes(host: HTMLDivElement) {
   // Track keyframes on their owning nodes. A virtual row can unmount without
   // bubbling animationcancel. Querying getAnimations() on switch forces style
   // resolution for the entire outgoing pane.
+  const active = new Set<WeakRef<Element>>();
+  const owners = new WeakMap<Element, { ref: WeakRef<Element>; count: number }>();
+  const refresh = () => {
+    for (const ref of active) {
+      const owner = ref.deref();
+      if (!owner || !host.contains(owner)) {
+        if (owner) owners.delete(owner);
+        active.delete(ref);
+      }
+    }
+    return active.size > 0;
+  };
+  tabMotions.set(host, refresh);
+  let starts = 0;
   const track = (event: AnimationEvent) => {
     const target = event.target;
     // The tab owns its descendants even when moved between split panes.
     if (!(target instanceof Element) || (scope && target.closest("[data-tab-panel]"))) return;
-    const count = Number(target.getAttribute("data-tab-keyframes")) + (event.type === "animationstart" ? 1 : -1);
-    if (count > 0) target.setAttribute("data-tab-keyframes", String(count));
-    else target.removeAttribute("data-tab-keyframes");
+    const motion = owners.get(target);
+    if (event.type === "animationstart") {
+      if (motion) motion.count++;
+      else {
+        const ref = new WeakRef(target);
+        owners.set(target, { ref, count: 1 });
+        active.add(ref);
+        if (++starts % 64 === 0) refresh();
+      }
+    } else if (motion && --motion.count === 0) {
+      active.delete(motion.ref);
+      owners.delete(target);
+    }
   };
   host.addEventListener("animationstart", track);
   host.addEventListener("animationend", track);
@@ -199,9 +236,7 @@ function applyTabHostAttrs(hostEl: HTMLDivElement, tabKey: string, isActive: boo
     if ("inert" in hostEl && hostEl.inert) hostEl.inert = false;
   } else {
     if (hostEl.dataset.inactive !== "true") {
-      // Check only on deactivation. A live :has([data-tab-keyframes])
-      // invalidates unrelated ancestor styles on every keyframe start/end.
-      hostEl.toggleAttribute("data-pausing", Boolean(hostEl.querySelector("[data-tab-keyframes]")));
+      hostEl.toggleAttribute("data-pausing", tabMotions.get(hostEl)?.() ?? false);
       hostEl.dataset.inactive = "true";
     }
     if (hostEl.getAttribute("aria-hidden") !== "true") hostEl.setAttribute("aria-hidden", "true");
@@ -3441,7 +3476,7 @@ const TabView = memo(function TabView(p: {
                 prefetchTimerRef.current = null;
                 if (agentTabId)
                   void api.host.loadConversation(agentTabId, { silent: true, prefetch: true, intent: "hover" });
-                else p.dest.tabs?.prefetch?.(api.host, p.tabKey, "hover");
+                p.dest.tabs?.prefetch?.(api.host, p.tabKey, "hover");
               }, 70);
             }
           : undefined
@@ -3452,7 +3487,7 @@ const TabView = memo(function TabView(p: {
           cancelTabPrefetch();
           if (agentTabId)
             void api.host.loadConversation(agentTabId, { silent: true, prefetch: true, intent: "commit" });
-          else p.dest.tabs?.prefetch?.(api.host, p.tabKey, "commit");
+          p.dest.tabs?.prefetch?.(api.host, p.tabKey, "commit");
         }
         p.startDrag(e, p.tabKey, p.paneId, info.title);
         if (!(e.target as Element | null)?.closest(".x")) longPress.onPointerDown(e);

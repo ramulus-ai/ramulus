@@ -18,6 +18,7 @@ import { FileView } from "./FileView.tsx";
 import { GraphView } from "./GraphView.tsx";
 import { HostChip } from "./HostChip.tsx";
 import { workbenchDest } from "./index.tsx";
+import { consumeConversationJump, requestConversationJump } from "./model/conversation-jump.ts";
 import { buildEntries } from "./model/entries.ts";
 import { notifyWorkspaceFilesChanged } from "./model/file-sessions.ts";
 import { FilesPanel } from "./Right.tsx";
@@ -25,6 +26,7 @@ import { ImageLightboxProvider, type LightboxImageItem, useImageLightbox } from 
 import { ImageGallery, InlineImage } from "./rich/InlineImage.tsx";
 import { adjacentImagePrefetch } from "./rich/image-policy.ts";
 import { type ThreadActions, type ThreadMeta, ThreadView } from "./Thread.tsx";
+import { ConversationTabPending } from "./ThreadLoading.tsx";
 import { useAuthorizedSubmission, useDraftSubmission } from "./use-draft-submission.ts";
 import { LIVE_MIN_DWELL_MS } from "./use-settled-activity.ts";
 import {
@@ -146,6 +148,47 @@ function Harness({
     </I18nProvider>
   );
 }
+
+it("starts a missing visible tail during chunk load and leaves hidden tabs and turn jumps alone", async () => {
+  const client = createFixtureClient({ latencyMs: 0, script: false });
+  const store = createHostStore(client);
+  const load = vi.spyOn(store, "loadConversation");
+  const view = (agentId: string, hidden = false) => (
+    <I18nProvider i18n={testI18n}>
+      <HostProvider store={store}>
+        <TabVisibilityContext.Provider value={hidden}>
+          <ConversationTabPending agentId={agentId} />
+        </TabVisibilityContext.Provider>
+      </HostProvider>
+    </I18nProvider>
+  );
+  store.start();
+  try {
+    await waitFor(() => expect(store.getState().agents.length).toBeGreaterThan(0));
+    const id = store.getState().agents[0]!.id;
+    const { rerender, unmount } = render(view("missing"));
+    rerender(view(id, true));
+    expect(load).not.toHaveBeenCalled();
+    requestConversationJump({ agentId: id, turnIndex: 0 });
+    try {
+      rerender(view(id));
+      expect(load).not.toHaveBeenCalled();
+    } finally {
+      consumeConversationJump(id);
+    }
+    rerender(view(id, true));
+    rerender(view(id));
+    expect(load).toHaveBeenCalledExactlyOnceWith(id, { silent: true });
+    await waitFor(() => expect(store.getState().conversations[id]?.status).toBe("ready"));
+    rerender(view(id, true));
+    rerender(view(id));
+    expect(load).toHaveBeenCalledOnce();
+    unmount();
+  } finally {
+    store.dispose?.();
+    client.dispose();
+  }
+});
 
 describe("Pillar 1 — HostChip & optimistic steer entries", () => {
   it("HostChip displays remote Host name, route, RTT, and offline Retry button; hides local unless showLocal", () => {
@@ -899,6 +942,17 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
     });
     expect(capturedUi.getState().drafts["agent:a-1"]).toBe("Ship remote polish");
 
+    // The final account check can fail synchronously after async workspace preparation.
+    await act(async () => {
+      await capturedSubmit(() => {
+        throw new Error("Account changed");
+      });
+    });
+    expect(screen.getByTestId("err").textContent).toBe("Account changed");
+    expect(capturedUi.getState().drafts["agent:a-1"]).toBe("Ship remote polish");
+    expect(capturedUi.getState().submissions["agent:a-1"]).toBeUndefined();
+    expect(client.command).not.toHaveBeenCalled();
+
     let submitPromise!: Promise<void>;
     act(() => {
       submitPromise = capturedSubmit(
@@ -1182,7 +1236,7 @@ describe("Pillar 4 — Smooth streaming pacer & InlineImage / ImageLightbox", ()
             sources={[
               { kind: "attachment", ref: attachment("focus.png") },
               { kind: "workspace", workspaceId: "w", path: "next.png" },
-              { kind: "workspace", workspaceId: "w", path: "later.png" },
+              { kind: "attachment", ref: attachment("later.png") },
               { kind: "attachment", ref: attachment("previous.png") },
             ]}
           />
@@ -1193,8 +1247,9 @@ describe("Pillar 4 — Smooth streaming pacer & InlineImage / ImageLightbox", ()
       expect(originals).toEqual(["focus.png"]);
       route = "lan";
       fireEvent.keyDown(window, { key: "ArrowRight" });
-      await waitFor(() => expect(originals).toContain("later.png:preview"));
+      await waitFor(() => expect(originals).toContain("later.png"));
       expect(originals).toContain("next.png:explicit");
+      expect(originals).not.toContain("next.png:preview");
       route = "relay";
       fireEvent.keyDown(window, { key: "ArrowRight" });
       await waitFor(() => expect(document.querySelector(".img-lb-count")?.textContent).toContain("3 / 4"));
@@ -1480,6 +1535,46 @@ describe("Pillar 2 — GraphView, DiffView & FileView weak-network resilience", 
 
     await waitFor(() => expect(container.textContent).toContain("Keep editing offline"));
     client.dispose();
+  });
+
+  it("continues a limited Files search through empty pages and keeps later hits out of the next query", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const cursors: Array<string | undefined> = [];
+    client.workspaceTree = async (_ws, _signal, cursor) => {
+      cursors.push(cursor);
+      if (cursor === "end") return { files: ["src/unseen.ts"], truncated: false, scannedAt: 1 };
+      if (cursor) return { files: [], truncated: true, scannedAt: 1, nextCursor: "end" };
+      return { files: ["first.ts"], truncated: true, scannedAt: 1, nextCursor: "more" };
+    };
+    const { container } = render(
+      <Harness client={client}>
+        <FilesPanel
+          wsId="w-renderer"
+          wsPath="/work"
+          archived={false}
+          unavailable={null}
+          activeFilePath={null}
+          overlay={false}
+          visible
+        />
+      </Harness>,
+    );
+    try {
+      const input = container.querySelector<HTMLInputElement>(".fbar input")!;
+      fireEvent.change(input, { target: { value: "unseen" } });
+      const more = await screen.findByRole("button", { name: "Show more" });
+      await waitFor(() => expect(more.hasAttribute("disabled")).toBe(false));
+      expect(cursors).toEqual([undefined]);
+      fireEvent.click(more);
+      await waitFor(() => expect(container.querySelector(".ftree-inner")?.textContent).toContain("unseen.ts"));
+      expect(cursors).toEqual([undefined, "more", "end"]);
+      expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+      fireEvent.change(input, { target: { value: "first" } });
+      await waitFor(() => expect(container.querySelector(".ftree-inner")?.textContent).toContain("first.ts"));
+      expect(container.querySelector(".ftree-inner")?.textContent).not.toContain("unseen.ts");
+    } finally {
+      client.dispose();
+    }
   });
 
   it("refreshes just the affected directory once after a local file mutation", async () => {

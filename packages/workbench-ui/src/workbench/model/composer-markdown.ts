@@ -11,7 +11,7 @@ export { formatSnippetForPrompt, type LongPasteClassification, safeCodeFence };
 
 import { fileMentionToken, unscopeHostId } from "./mentions.ts";
 
-const MAX_DECORATED_DOC_CHARS = 48_000;
+export const MAX_DECORATED_DOC_CHARS = 48_000;
 const LONG_CODE_PASTE_LINES = 25;
 const LONG_CODE_PASTE_CHARS = 1800;
 const HUGE_PASTE_LINES = 80;
@@ -392,6 +392,7 @@ export function analyzeComposerDoc(
   selTo: number,
   composing: boolean,
   emitDecorations = true,
+  paragraph?: { index: number; pos: number },
 ): ComposerDocAnalysis {
   const decorations: Decoration[] = [];
   const codeFenceBlocks = new Set<number>();
@@ -420,7 +421,7 @@ export function analyzeComposerDoc(
     );
   };
 
-  doc.forEach((block, blockPos, blockIndex) => {
+  const analyze = (block: PMNode, blockPos: number, blockIndex: number) => {
     if (block.type.name !== "paragraph") return;
     const textStart = blockPos + 1;
     const blockEnd = blockPos + block.nodeSize;
@@ -526,7 +527,9 @@ export function analyzeComposerDoc(
         );
       }
     }
-  });
+  };
+  if (paragraph) analyze(doc.child(paragraph.index), paragraph.pos, paragraph.index);
+  else doc.forEach(analyze);
 
   // If a fence is currently unclosed while typing, round the last body/open line nicely.
   if (emitDecorations && fence.char) {

@@ -25,6 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { reuseDevelopmentWeb, webBuild } from "./ci/dev-web.mjs";
 
 type AcceptMode = "dev-h5" | "prod-h5" | "host-only" | "desktop" | "multi-host";
 type SeedMode = "empty" | "workspace" | "git-worktree";
@@ -131,6 +132,10 @@ const thisScript = fileURLToPath(import.meta.url);
 
 /** Outer Ramulus session / Host-internal variables that must never leak into the isolated SUT. */
 const OUTER_RAMULUS_ENV_KEYS = new Set([
+  "CI_WEB_PROOF",
+  "CI_WEB_COMPILE_MS",
+  "CI_WEB_PROOF_MS",
+  "CI_SOURCE_SHA",
   "RAMULUS_AGENT_TOKEN",
   "RAMULUS_AGENT_ID",
   "RAMULUS_HOST_SOCKET",
@@ -436,11 +441,20 @@ async function stopProcessGroup(pid: number | null | undefined, graceMs = 4_000)
 }
 
 function readGitSourceInfo(): { repoRoot: string; gitHead: string | null; gitDirty: boolean } {
-  const head = spawnSync("git", ["rev-parse", "--short", "HEAD"], { cwd: repoRoot, encoding: "utf8" });
+  const planned = process.env.CI_SOURCE_SHA;
+  const head = spawnSync("git", ["rev-parse", ...(planned ? [] : ["--short"]), "HEAD"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
   const status = spawnSync("git", ["status", "--porcelain"], { cwd: repoRoot, encoding: "utf8" });
   return {
     repoRoot,
-    gitHead: head.status === 0 ? head.stdout.trim() || null : null,
+    gitHead:
+      head.status === 0
+        ? planned && /^[0-9a-f]{4,40}$/.test(planned) && head.stdout.startsWith(planned)
+          ? planned
+          : head.stdout.trim() || null
+        : null,
     gitDirty: status.status === 0 ? status.stdout.trim().length > 0 : false,
   };
 }
@@ -1009,14 +1023,15 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
   }
 
   if (mode === "prod-h5") {
-    if (autoBuild || !existsSync(join(webDistDir, "index.html"))) {
+    const reuse = autoBuild && reuseDevelopmentWeb(repoRoot, process.env);
+    if ((autoBuild && !reuse) || !existsSync(join(webDistDir, "index.html"))) {
       if (!autoBuild) {
         throw new Error(
           `apps/web/dist/index.html is missing for --mode prod-h5. Run \`pnpm --filter @ramulus/web build\` or pass --build.`,
         );
       }
       const pnpmCmd = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-      const buildRes = spawnSync(pnpmCmd, ["--filter", "@ramulus/web", "build"], {
+      const buildRes = spawnSync(pnpmCmd, webBuild.slice(1), {
         cwd: repoRoot,
         stdio: json ? "pipe" : "inherit",
         encoding: "utf8",

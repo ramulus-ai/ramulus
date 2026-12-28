@@ -1,5 +1,26 @@
-import type { ReactNode } from "react";
+import type { HostStore } from "@ramulus/client";
+import { type ReactNode, useEffect } from "react";
+import { useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
+import { useTabHidden } from "../shell/context.ts";
+import { peekConversationJump } from "./model/conversation-jump.ts";
+
+export function loadMissingConversation(host: HostStore, agentId: string) {
+  if (peekConversationJump(agentId)?.turnIndex != null || host.getState().conversations[agentId]) return;
+  void host.loadConversation(agentId, { silent: true });
+}
+
+// Seeded tabs can reach the loading pane without a saved-tab or pointer
+// preload. Only subscribe while waiting for the conversation module.
+export function ConversationTabPending({ agentId }: { agentId: string }) {
+  const host = useHostStore();
+  const hidden = useTabHidden();
+  const exists = useVisibleHostTree((s) => s.agents.some((agent) => agent.id === agentId));
+  useEffect(() => {
+    if (!hidden && exists) loadMissingConversation(host, agentId);
+  }, [agentId, exists, hidden, host]);
+  return <ThreadPanePending />;
+}
 
 export function ThreadPanePending({ recovery }: { recovery?: ReactNode }) {
   return (

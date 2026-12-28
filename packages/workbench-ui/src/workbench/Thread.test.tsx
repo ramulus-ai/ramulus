@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { createHostStore } from "@ramulus/client";
 import type { Agent, Item, Turn } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
+import { Virtualizer } from "@tanstack/react-virtual";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import DOMPurify from "dompurify";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -31,6 +32,8 @@ import {
   type ThreadFootState,
   type ThreadMeta,
   ThreadView,
+  threadItemKeyGetter,
+  threadScrollAnchor,
   updateThreadFootState,
 } from "./Thread.tsx";
 import { ThreadIcon } from "./ThreadIcons.tsx";
@@ -543,6 +546,154 @@ describe("entries helpers and Collapsible", () => {
     }
   });
 
+  it("anchors page changes but estimates the remaining history only once for a batch of find results", () => {
+    const item = (key: string) => ({ kind: "stack" as const, key, entries: [], live: false });
+    const previous = Array.from({ length: 5000 }, (_, index) => item(String(index)));
+    const same = previous.slice();
+    expect(threadScrollAnchor(false, [item("older"), ...same], previous)).toBe("end");
+    expect(threadScrollAnchor(false, same.slice(1), previous)).toBe("end");
+    expect(threadScrollAnchor(false, [...same.slice(1), item("newer")], previous)).toBe("end");
+    expect(threadScrollAnchor(true, [...same, item("reply")], previous)).toBe("start");
+
+    let estimates = 0;
+    const list = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: same.length,
+      anchorTo: threadScrollAnchor(false, same, previous),
+      scrollEndThreshold: -1,
+      getScrollElement: () => null,
+      estimateSize: () => {
+        estimates++;
+        return 64;
+      },
+      scrollToFn: () => {},
+      observeElementRect: () => {},
+      observeElementOffset: () => {},
+    });
+    list.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+    expect(list.getTotalSize()).toBe(same.length * 64);
+    estimates = 0;
+    for (let index = 500; index < 520; index++) list.resizeItem(index, 42);
+    expect(list.getTotalSize()).toBe(same.length * 64 - 20 * 22);
+    expect(estimates).toBeLessThanOrEqual(same.length);
+  });
+
+  it("retains nested focus and a cross-group selection across an outer window gap, then releases them", () => {
+    const ui = createUiStore(null);
+    const scroller = document.createElement("div");
+    document.body.append(scroller);
+    scroller.style.overflowY = "auto";
+    scroller.scrollTo = vi.fn();
+    for (const [key, value] of Object.entries({
+      clientHeight: 400,
+      offsetHeight: 400,
+      clientWidth: 780,
+      offsetWidth: 780,
+      scrollHeight: 12000,
+    }))
+      Object.defineProperty(scroller, key, { value });
+    const turn: Turn = {
+      id: "t",
+      agentId: "retain",
+      index: 1,
+      status: "completed",
+      startedAt: 0,
+      endedAt: 5000,
+      message: null,
+    };
+    const common = (i: number) => ({ id: `item-${i}`, agentId: turn.agentId, turnId: turn.id, order: i, createdAt: i });
+    const items = Array.from(
+      { length: 401 },
+      (_, i): Item =>
+        i === 100 || i > 200
+          ? { ...common(i), kind: "note", text: "History" }
+          : {
+              ...common(i),
+              kind: "tool_call",
+              callId: String(i),
+              toolKind: "read",
+              title: `File ${i}`,
+              input: {},
+              output: "done",
+              status: "completed",
+              exitCode: 0,
+              locations: [],
+              diffs: [],
+            },
+    );
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <UiContext.Provider value={ui}>
+          <ShellContext.Provider value={{ ui } as ShellApi}>
+            <ThreadView
+              entries={buildEntries([turn], items)}
+              scrollRef={{ current: scroller }}
+              actions={{ agent: { id: turn.agentId } } as ThreadActions}
+              meta={{
+                unresolvedTurnId: null,
+                checkingTurn: null,
+                restorableTurnId: null,
+                requestErrors: {},
+                pendingRequests: new Set(),
+                findAutoExpandEntryIds: new Set(["item-0", "item-101"]),
+              }}
+              freshIds={new Set()}
+            />
+          </ShellContext.Provider>
+        </UiContext.Provider>
+      </I18nProvider>,
+      { container: scroller },
+    );
+    const controls = scroller.querySelectorAll<HTMLButtonElement>(".proc-body button.tool");
+    const first = controls[0]!;
+    const second = controls[controls.length - 1]!;
+    expect(first.closest(".thread-vrow")).not.toBe(second.closest(".thread-vrow"));
+    const selection = document.getSelection()!;
+    try {
+      act(() => first.focus());
+      const range = document.createRange();
+      range.setStartBefore(first);
+      range.setEndAfter(second);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      fireEvent(document, new Event("selectionchange"));
+      const selected = selection.toString();
+      scroller.scrollTop = 8000;
+      fireEvent.scroll(scroller);
+      expect(document.activeElement).toBe(first);
+      expect(second.isConnected).toBe(true);
+      expect(selection.toString()).toBe(selected);
+      expect(scroller.querySelectorAll(".thread-vrow").length).toBeLessThan(40);
+      expect(scroller.querySelector(".thread-vrow[style*='margin-top']")).toBeTruthy();
+      selection.removeAllRanges();
+      fireEvent(document, new Event("selectionchange"));
+      expect(second.isConnected).toBe(false);
+      expect(document.activeElement).toBe(first);
+      act(() => first.blur());
+      expect(first.isConnected).toBe(false);
+    } finally {
+      selection.removeAllRanges();
+    }
+  });
+
+  it("retains virtual measurements for a measured reply but invalidates other geometry changes", () => {
+    const row = (key: string) => ({ kind: "stack" as const, key, entries: [], live: true });
+    const units = [row("first"), row("tail")];
+    const getItemKey = threadItemKeyGetter("a", units, null);
+    const previous = { agentId: "a", units, getItemKey, measured: new Set(["tail"]) };
+    const settled = [units[0]!, { ...units[1]!, live: false }];
+    expect(threadItemKeyGetter("a", settled, previous)).toBe(getItemKey);
+    expect(threadItemKeyGetter("b", settled, previous)).not.toBe(getItemKey);
+    expect(threadItemKeyGetter("a", [row("first"), units[1]!], previous)).not.toBe(getItemKey);
+    const moved = threadItemKeyGetter("a", [...units].reverse(), previous);
+    expect(moved(0)).toBe("tail");
+    expect(moved(1)).toBe("first");
+    expect(moved(2)).toBe(2);
+    expect(threadItemKeyGetter("a", [row("added"), ...units], previous)(1)).toBe("first");
+    expect(threadItemKeyGetter("a", units.slice(0, 1), previous)(1)).toBe(1);
+    previous.measured.clear();
+    expect(threadItemKeyGetter("a", settled, previous)).not.toBe(getItemKey);
+  });
+
   it("updates prose foot metadata incrementally across stream, prepend and delete changes", () => {
     const empty: ThreadFootState = {
       entries: [],
@@ -573,6 +724,21 @@ describe("entries helpers and Collapsible", () => {
     const first = updateThreadFootState(firstEntries, empty);
     expect(first.proseCount).toBe(1);
     expect(first.footTurns.has(turn.id)).toBe(true);
+
+    const tail = [
+      ...firstEntries,
+      { k: "prose" as const, id: "tail", item: { ...firstItem, id: "tail", streaming: true }, foot: null },
+    ];
+    const prefix = { entries: firstEntries, length: firstEntries.length };
+    const inspect = vi.fn(() => firstEntries[0]);
+    Object.defineProperty(tail, 0, { get: inspect });
+    const appended = updateThreadFootState(tail, first, prefix);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(appended.proseCount).toBe(2);
+    expect(appended.footTurns).toBe(first.footTurns);
+    expect(appended.footTurnCounts).toBe(first.footTurnCounts);
+    // A skipped render must compare its actual predecessor.
+    expect(updateThreadFootState([], appended, prefix).proseCount).toBe(0);
 
     const streamedEntries = buildEntries([turn], [{ ...firstItem, text: "streamed" }]);
     const streamed = updateThreadFootState(streamedEntries, first);
@@ -3133,11 +3299,13 @@ describe("Conversation stream surface", () => {
       curItems,
       fold,
       find,
+      visit,
     }: {
       curTurn: Turn;
       curItems: Item[];
       fold?: boolean;
       find?: string | undefined;
+      visit?: string | undefined;
     }) {
       const raw = buildEntries([curTurn], curItems);
       const overlays = useOverlays();
@@ -3155,7 +3323,7 @@ describe("Conversation stream surface", () => {
           <ThreadView
             entries={fold ? collapseCompletedWork(raw) : raw}
             actions={actions}
-            meta={find ? { ...meta, activeFindEntryId: find } : meta}
+            meta={find ? { ...meta, activeFindEntryId: find, findVisitKey: visit ?? null } : meta}
             freshIds={new Set()}
           />
         </ShellContext.Provider>
@@ -3223,20 +3391,26 @@ describe("Conversation stream surface", () => {
     };
     const completed = [
       ...items.slice(0, 2),
-      { ...answer, id: "progress", order: 2, text: "Checking another file." },
+      {
+        ...answer,
+        id: "progress",
+        order: 2,
+        text: ["Checking another file.", "", "```", "line\n".repeat(36), "```"].join("\n"),
+      },
       { ...failedDiffTool, order: 3 },
       answer,
     ];
-    const show = (find?: string) =>
+    const show = (find?: string, visit?: string, curItems: Item[] = completed) =>
       rerender(
         <I18nProvider i18n={i18n}>
           <UiContext.Provider value={ui}>
             <OverlayProvider>
               <Harness
                 curTurn={{ ...runningTurn, status: "completed", endedAt: 3000 }}
-                curItems={completed}
+                curItems={curItems}
                 fold
                 find={find}
+                visit={visit}
               />
             </OverlayProvider>
           </UiContext.Provider>
@@ -3247,10 +3421,23 @@ describe("Conversation stream surface", () => {
     expect(finalHead.getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector('[data-msg-entry-id="answer"]')).toBeTruthy();
     expect(container.querySelector('[data-msg-entry-id="progress"]')).toBeNull();
-    show("progress");
+    show("progress", "first");
     expect(container.querySelector('.proc-body [data-msg-entry-id="progress"]')?.getAttribute("data-find-hit")).toBe(
       "active",
     );
+    fireEvent.click(finalHead);
+    show("progress", "first");
+    expect(finalHead.getAttribute("aria-expanded")).toBe("false");
+    show("progress", "repeat");
+    expect(finalHead.getAttribute("aria-expanded")).toBe("true");
+    const codeToggle = () => container.querySelector<HTMLButtonElement>(".proc-body .rich-fold-btn")!;
+    expect(codeToggle()?.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(codeToggle());
+    expect(codeToggle().getAttribute("aria-expanded")).toBe("true");
+    show(undefined, undefined, [...items, answer]);
+    expect(codeToggle()).toBeNull();
+    show("progress", "return");
+    expect(codeToggle()?.getAttribute("aria-expanded")).toBe("true");
     show();
     expect(finalHead.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(finalHead);

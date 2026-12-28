@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { KOKORO_EN_TTS_MODEL_ID, KOKORO_TTS_MODEL_ID, LOCAL_STT_MODELS } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Repo } from "../storage/repo.ts";
@@ -331,7 +331,9 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
       fileName: "speech.wav",
       signal: controller.signal,
     });
-    expect(observedSignal).toBe(controller.signal);
+    expect(observedSignal?.aborted).toBe(false);
+    controller.abort();
+    expect(observedSignal?.aborted).toBe(true);
     expect(res.text).toBe("你好远程语音");
     expect(res.language).toBe("zh");
     expect(res.engine).toBe("sherpa_onnx");
@@ -366,6 +368,442 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
       expect(args.filter((arg) => arg.startsWith("--num-threads="))).toEqual([
         `--num-threads=${resolveSherpaAsrThreads("qwen_asr")}`,
       ]);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  function conversionManager(execFileFn?: VoiceExecFileFn, modelsDir = makeModelsDir(), withFfmpeg = true) {
+    const model = LOCAL_STT_MODELS.find((m) => m.id === "sensevoice-small-int8")!;
+    const dir = join(modelsDir, model.dirName!);
+    mkdirSync(dir, { recursive: true });
+    for (const name of ["model.int8.onnx", "tokens.txt"]) writeFileSync(join(dir, name), "fixture");
+    const recognizer = join(modelsDir, "sherpa");
+    const converter = join(modelsDir, "ffmpeg");
+    writeFileSync(recognizer, "fixture");
+    if (execFileFn && withFfmpeg) writeFileSync(converter, "fixture");
+    return new LocalVoiceManager({
+      modelsDir,
+      platform: withFfmpeg ? process.platform : "linux", // Exclude system afconvert for no-converter fixtures.
+      repo: createFakeRepo(),
+      autoInstallRuntime: false,
+      getEnv: () => ({
+        RAMULUS_SHERPA_ONNX_BIN: recognizer,
+        RAMULUS_FFMPEG_BIN: converter,
+        NODE_EXE: process.execPath,
+      }),
+      ...(execFileFn ? { execFileFn } : {}),
+    });
+  }
+
+  const compressed = { bytes: Buffer.from("audio"), mime: "audio/webm" };
+
+  it("sends short canonical WAV input straight to recognition even with a converter installed", async () => {
+    const exec = vi.fn<VoiceExecFileFn>().mockResolvedValue({ stdout: '{"text":"ok"}', stderr: "" });
+    const manager = conversionManager(exec);
+    try {
+      const bytes = wrapPcm16kMonoWav(Buffer.alloc(3200));
+      expect((await manager.transcribeAudio({ bytes, mime: "audio/wav" })).text).toBe("ok");
+      expect(exec).toHaveBeenCalledTimes(1);
+      expect(exec.mock.calls[0]?.[1].at(-1)).toMatch(/input\.wav$/);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("bounds conversion before spawning and removes cancelled waiters without touching disk", async () => {
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const paths: string[] = [];
+    let active = 0,
+      peak = 0;
+    const manager = conversionManager(async (file, args) => {
+      if (file.endsWith("ffmpeg")) {
+        const path = args.at(-1)!;
+        paths.push(dirname(path));
+        peak = Math.max(peak, ++active);
+        await gate;
+        active--;
+        writeFileSync(path, wrapPcm16kMonoWav(Buffer.alloc(64)));
+      }
+      return { stdout: '{"text":"ok"}', stderr: "" };
+    });
+    const jobs = Array.from({ length: 7 }, () => manager.transcribeAudio(compressed));
+    try {
+      const controller = new AbortController();
+      const queued = manager.transcribeAudio({ ...compressed, signal: controller.signal });
+      await vi.waitFor(() => expect(paths).toHaveLength(2));
+      await expect(manager.transcribeAudio(compressed)).rejects.toMatchObject({ status: 503, code: "stt_failed" });
+      controller.abort();
+      await expect(queued).rejects.toMatchObject({ name: "AbortError" });
+      jobs.push(manager.transcribeAudio(compressed));
+      resume();
+      expect((await Promise.all(jobs)).map((r) => r.text)).toEqual(Array(8).fill("ok"));
+      expect(peak).toBe(2);
+      expect(paths).toHaveLength(8);
+      expect(paths.some((path) => existsSync(path))).toBe(false);
+    } finally {
+      resume();
+      await manager.close();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "aborts a converter that ignores SIGTERM before releasing its files",
+    async () => {
+      const modelsDir = makeModelsDir();
+      const ready = join(modelsDir, "ffmpeg.ready");
+      writeFileSync(
+        join(modelsDir, "ffmpeg"),
+        `#!/bin/sh
+exec "$NODE_EXE" -e '
+process.on("SIGTERM", () => {});
+require("node:fs").writeFileSync(process.argv[1], process.argv.at(-1));
+setTimeout(() => process.exit(2), 7000);
+' "$0.ready" "$@"
+`,
+        { mode: 0o700 },
+      );
+      const manager = conversionManager(undefined, modelsDir);
+      const controller = new AbortController();
+      const job = manager.transcribeAudio({ ...compressed, signal: controller.signal });
+      const cancelled = expect(job).rejects.toMatchObject({ name: "AbortError" });
+      try {
+        await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 3000 });
+        const folder = dirname(readFileSync(ready, "utf8"));
+        expect(existsSync(folder)).toBe(true);
+        controller.abort();
+        await vi.waitFor(() => expect(existsSync(folder)).toBe(false), { timeout: 2000 });
+        await cancelled;
+      } finally {
+        await manager.close();
+      }
+    },
+    12_000,
+  );
+
+  it("aborts active recognition and drains its temporary files on shutdown", async () => {
+    let active = "";
+    const manager = conversionManager(async (_file, args, options) => {
+      active = dirname(args.at(-1)!);
+      await new Promise<void>((resolve) => options.signal?.addEventListener("abort", () => resolve(), { once: true }));
+      return { stdout: '{"text":"late"}', stderr: "" };
+    });
+    const job = manager.transcribeAudio({ bytes: wrapPcm16kMonoWav(Buffer.alloc(128)), mime: "audio/wav" });
+    const cancelled = expect(job).rejects.toMatchObject({ name: "AbortError" });
+    await vi.waitFor(() => expect(active).not.toBe(""));
+    await manager.close();
+    await cancelled;
+    expect(existsSync(active)).toBe(false);
+  });
+
+  it.each([16, 24])("checks the converter format and reuses short canonical output (%i bits)", async (bits) => {
+    let converted = "";
+    let recognized = "";
+    const manager = conversionManager(async (file, args) => {
+      if (file.endsWith("ffmpeg")) {
+        const wav = wrapPcm16kMonoWav(Buffer.alloc(128));
+        wav.writeUInt16LE(bits, 34);
+        converted = args.at(-1)!;
+        writeFileSync(converted, wav);
+      } else recognized = args.at(-1)!;
+      return { stdout: '{"text":"short"}', stderr: "" };
+    });
+    try {
+      const result = manager.transcribeAudio(compressed);
+      if (bits === 16) {
+        await expect(result).resolves.toMatchObject({ text: "short" });
+        expect(recognized).toBe(converted);
+      } else {
+        await expect(result).rejects.toMatchObject({ code: "audio_convert_failed" });
+        expect(recognized).toBe("");
+      }
+      expect(existsSync(dirname(converted))).toBe(false);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("recognizes a long converted WAV in bounded clips, retaining every sample and repeated word", async () => {
+    const pcm = Buffer.alloc(32_000 * 65);
+    for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(i % 32767, i);
+    pcm.fill(0, 28 * 32_000, 29 * 32_000);
+    const segments: Buffer[] = [];
+    const manager = conversionManager(async (file, args) => {
+      const path = args.at(-1)!;
+      if (file.endsWith("ffmpeg")) {
+        writeFileSync(path, wrapPcm16kMonoWav(pcm));
+      } else {
+        segments.push(readFileSync(path).subarray(44));
+      }
+      return { stdout: JSON.stringify({ text: ["", "one two", "two", "three"][segments.length] }), stderr: "" };
+    });
+    try {
+      expect((await manager.transcribeAudio(compressed)).text).toBe("one two two three");
+      expect(segments.every((s) => s.length <= 30 * 32_000)).toBe(true);
+      expect(Buffer.concat(segments).equals(pcm)).toBe(true);
+      // Both clips keep half a second of the one-second pause around the cut.
+      expect(segments[0]!.length).toBe(28.5 * 32_000);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  function wavWithMetadata(pcm: Buffer, rate = 16_000, channels = 1, bits = 16) {
+    const wav = wrapPcm16kMonoWav(pcm);
+    const frameBytes = (channels * bits) / 8;
+    wav.writeUInt16LE(channels, 22);
+    wav.writeUInt32LE(rate, 24);
+    wav.writeUInt32LE(rate * frameBytes, 28);
+    wav.writeUInt16LE(frameBytes, 32);
+    wav.writeUInt16LE(bits, 34);
+    const chunks = Buffer.alloc(24);
+    chunks.write("JUNK");
+    chunks.writeUInt32LE(3, 4); // Odd payload followed by a pad byte.
+    chunks.write("LIST", 12);
+    chunks.writeUInt32LE(4, 16);
+    chunks.write("INFO", 20);
+    const bytes = Buffer.concat([wav.subarray(0, 36), chunks, wav.subarray(36)]);
+    bytes.writeUInt32LE(bytes.length - 8, 4);
+    return bytes;
+  }
+
+  it.each(["missing", "failed"])("segments a WAV with padded metadata when conversion is %s", async (mode) => {
+    const pcm = Buffer.alloc(65 * 32_000);
+    for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(i % 32767, i);
+    const clips: Buffer[] = [];
+    let attempts = 0;
+    let directory = "";
+    const exec: VoiceExecFileFn = async (file, args) => {
+      if (file.endsWith("ffmpeg")) {
+        attempts++;
+        throw new Error("conversion failed");
+      }
+      const path = args.at(-1)!;
+      directory = dirname(path);
+      clips.push(readFileSync(path));
+      return { stdout: '{"text":"word"}', stderr: "" };
+    };
+    const manager = conversionManager(exec, makeModelsDir(), mode === "failed");
+    try {
+      const result = await manager.transcribeAudio({ bytes: wavWithMetadata(pcm), mime: "audio/wav" });
+      expect(attempts).toBe(mode === "failed" ? 1 : 0);
+      expect(result.text).toBe("word word word");
+      expect(clips).toHaveLength(3);
+      for (const clip of clips) {
+        expect(clip.toString("ascii", 36, 40)).toBe("data");
+        expect(clip.readUInt32LE(40)).toBe(clip.length - 44);
+        expect(clip.length - 44).toBeLessThanOrEqual(30 * 32_000);
+      }
+      expect(Buffer.concat(clips.map((clip) => clip.subarray(44))).equals(pcm)).toBe(true);
+      expect(existsSync(directory)).toBe(false);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("rejects truncated PCM but preserves other WAV sample rates for native fallback", async () => {
+    const bytes = wavWithMetadata(Buffer.alloc(128));
+    const recognized: Buffer[] = [];
+    const exec: VoiceExecFileFn = async (_file, args) => {
+      recognized.push(readFileSync(args.at(-1)!));
+      return { stdout: '{"text":"ok"}', stderr: "" };
+    };
+    const manager = conversionManager(exec, makeModelsDir(), false);
+    try {
+      await expect(manager.transcribeAudio({ bytes: bytes.subarray(0, -2), mime: "audio/wav" })).rejects.toMatchObject({
+        code: "audio_convert_failed",
+      });
+      expect(recognized).toHaveLength(0);
+      bytes.writeUInt32LE(8_000, 24);
+      bytes.writeUInt32LE(16_000, 28);
+      await manager.transcribeAudio({ bytes, mime: "audio/wav" });
+      expect(recognized).toEqual([bytes]);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it.each([8_000, 11_025, 44_100])(
+    "bounds native %i Hz PCM fallback without changing its clock or samples",
+    async (rate) => {
+      const perSecond = rate * 2;
+      const pcm = Buffer.alloc(35 * perSecond, 10);
+      pcm.fill(0, 27 * perSecond, 29 * perSecond);
+      pcm.fill(0, 30 * perSecond - Math.round(rate / 10) * 2, 30 * perSecond);
+      const bytes = wavWithMetadata(pcm, rate);
+      const segments: Buffer[] = [];
+      const exec: VoiceExecFileFn = async (file, args) => {
+        if (file.endsWith("ffmpeg")) throw new Error("conversion failed");
+        const clip = readFileSync(args.at(-1)!);
+        expect(clip.readUInt32LE(24)).toBe(rate);
+        expect(clip.readUInt32LE(28)).toBe(perSecond);
+        expect(clip.readUInt32LE(40)).toBe(clip.length - 44);
+        segments.push(clip.subarray(44));
+        return { stdout: '{"text":"again"}', stderr: "" };
+      };
+      const manager = conversionManager(exec, makeModelsDir(), rate === 44_100);
+      try {
+        const result = await manager.transcribeAudio({ bytes, mime: "audio/wav" });
+        expect(result.text).toBe("again again");
+        expect(segments).toHaveLength(2);
+        expect(segments.every((part) => part.length <= 30 * perSecond && part.length % 2 === 0)).toBe(true);
+        // Prefer the longer pause over a single quiet window at the deadline.
+        expect(Math.abs(segments[0]!.length / perSecond - 28)).toBeLessThan(0.1);
+        expect(Buffer.concat(segments).equals(pcm)).toBe(true);
+      } finally {
+        await manager.close();
+      }
+    },
+  );
+
+  it.each(["missing", "failed"])("bounds stereo WAV fallback when conversion is %s", async (mode) => {
+    const rate = 8_000;
+    const stereo = Buffer.alloc(60 * rate * 4);
+    const mono = Buffer.alloc(60 * rate * 2);
+    // Alternate the signal between channels with a two-second pause at each boundary.
+    for (let i = 0; i < rate * 60; i++) {
+      const second = Math.floor(i / rate);
+      if (second === 27 || second === 28 || second === 55 || second === 56) continue;
+      const sample = (i % 12_000) + 1000;
+      const right = second >= 29 && second < 55;
+      stereo.writeInt16LE(right ? -sample * 2 : sample * 2, i * 4 + (right ? 2 : 0));
+      mono.writeInt16LE(right ? -sample : sample, i * 2);
+    }
+    const clips: Buffer[] = [];
+    let directory = "";
+    let attempts = 0;
+    const exec: VoiceExecFileFn = async (file, args) => {
+      const path = args.at(-1)!;
+      directory = dirname(path);
+      if (file.endsWith("ffmpeg")) {
+        attempts++;
+        writeFileSync(path, "partial");
+        throw new Error("conversion failed");
+      }
+      const clip = readFileSync(path);
+      expect(clip.readUInt16LE(22)).toBe(1);
+      expect(clip.readUInt32LE(24)).toBe(rate);
+      expect(clip.readUInt32LE(28)).toBe(rate * 2);
+      expect(clip.readUInt16LE(32)).toBe(2);
+      expect(clip.readUInt32LE(40)).toBe(clip.length - 44);
+      clips.push(clip.subarray(44));
+      const text = clip.readInt16LE(44 + 2 * rate * 2) > 0 ? "left" : "right";
+      return { stdout: JSON.stringify({ text }), stderr: "" };
+    };
+    const manager = conversionManager(exec, makeModelsDir(), mode === "failed");
+    try {
+      const bytes = wavWithMetadata(stereo, rate, 2);
+      expect((await manager.transcribeAudio({ bytes, mime: "audio/wav" })).text).toBe("left right left");
+      expect(attempts).toBe(mode === "failed" ? 1 : 0);
+      expect(clips.map((clip) => clip.length / (rate * 2))).toEqual([28, 28, 4]);
+      expect(Buffer.concat(clips).equals(mono)).toBe(true);
+      expect(existsSync(directory)).toBe(false);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it.each([
+    { channels: 1, ffmpeg: false },
+    { channels: 2, ffmpeg: false },
+    { channels: 2, ffmpeg: true },
+  ])("rejects excessive decoded duration ($channels channels, ffmpeg $ffmpeg)", async ({ channels, ffmpeg }) => {
+    const rate = 100;
+    const bytes = wavWithMetadata(Buffer.alloc((2 * 3600 * rate + 1) * 2 * channels), rate, channels);
+    let directory = "";
+    const recognize = vi.fn();
+    const exec: VoiceExecFileFn = async (file, args) => {
+      if (file.endsWith("ffmpeg")) {
+        directory = dirname(args.at(-1)!);
+        throw new Error("conversion failed");
+      }
+      recognize();
+      return { stdout: "", stderr: "" };
+    };
+    const manager = conversionManager(exec, makeModelsDir(), ffmpeg);
+    try {
+      await expect(manager.transcribeAudio({ bytes, mime: "audio/wav" })).rejects.toMatchObject({
+        code: "audio_too_large",
+        status: 413,
+      });
+      expect(recognize).not.toHaveBeenCalled();
+      if (ffmpeg) {
+        expect(directory).not.toBe("");
+        expect(existsSync(directory)).toBe(false);
+      }
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("normalizes fixed-width WAV fallback samples without dropping channels or wrapping peaks", async () => {
+    const samples: number[] = [];
+    const exec: VoiceExecFileFn = async (_file, args) => {
+      const clip = readFileSync(args.at(-1)!);
+      for (let i = 44; i < clip.length; i += 2) samples.push(clip.readInt16LE(i));
+      return { stdout: "", stderr: "" };
+    };
+    const manager = conversionManager(exec, makeModelsDir(), false);
+    try {
+      const pcm8 = wavWithMetadata(Buffer.from([0, 128, 128, 255]), 16_000, 2, 8);
+      const pcm24 = wavWithMetadata(Buffer.from([0, 0, 128, 0, 0, 64]), 16_000, 2, 24);
+      const float = wavWithMetadata(Buffer.alloc(8), 16_000, 1, 32);
+      float.writeUInt16LE(3, 20);
+      float.writeFloatLE(1, float.length - 8);
+      float.writeFloatLE(-0.5, float.length - 4);
+      for (const bytes of [pcm8, pcm24, float]) await manager.transcribeAudio({ bytes, mime: "audio/wav" });
+      expect(samples).toEqual([-16384, 16256, -8192, 32767, -16384]);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("rejects ambiguous WAV fallback formats and partial frames before recognition", async () => {
+    const recognize = vi.fn<VoiceExecFileFn>();
+    const manager = conversionManager(recognize, makeModelsDir(), false);
+    try {
+      const stereo = wavWithMetadata(Buffer.alloc(8), 8_000, 2);
+      const incomplete = wavWithMetadata(Buffer.alloc(6), 8_000, 2);
+      const compressed = Buffer.from(stereo);
+      compressed.writeUInt16LE(0x11, 20);
+      const misaligned = Buffer.from(stereo);
+      misaligned.writeUInt16LE(2, 32);
+      const badFastPath = wrapPcm16kMonoWav(Buffer.alloc(8));
+      badFastPath.writeUInt16LE(4, 32);
+      for (const bytes of [incomplete, compressed, misaligned, badFastPath]) {
+        await expect(manager.transcribeAudio({ bytes, mime: "audio/wav" })).rejects.toMatchObject({
+          status: 400,
+          code: "audio_convert_failed",
+        });
+      }
+      expect(recognize).not.toHaveBeenCalled();
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it.each(["expansion", "abort", "timeout"])("cleans the conversion directory on %s", async (mode) => {
+    const controller = new AbortController();
+    let directory = "";
+    const manager = conversionManager(async (_file, args, options) => {
+      const path = args.at(-1)!;
+      directory = dirname(path);
+      writeFileSync(path, "partial");
+      expect(options.timeout).toBe(30_000);
+      if (mode === "timeout") throw new Error("timeout");
+      if (mode === "abort") controller.abort();
+      else truncateSync(path, Number(args[args.indexOf("-fs") + 1]));
+      return { stdout: "", stderr: "" };
+    });
+    try {
+      const job = manager.transcribeAudio({ ...compressed, signal: controller.signal });
+      if (mode === "expansion") await expect(job).rejects.toMatchObject({ code: "audio_too_large" });
+      else await expect(job).rejects.toThrow();
+      expect(directory).not.toBe("");
+      expect(existsSync(directory)).toBe(false);
     } finally {
       await manager.close();
     }
@@ -406,6 +844,11 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
           extensibleWav.writeUInt16LE(0xfffe, off + 8);
           extensibleWav.writeUInt16LE(1, off + 10);
           extensibleWav.writeUInt32LE(16_000, off + 12);
+          extensibleWav.writeUInt32LE(32_000, off + 16);
+          extensibleWav.writeUInt16LE(2, off + 20);
+          extensibleWav.writeUInt16LE(16, off + 22);
+          extensibleWav.writeUInt16LE(22, off + 24);
+          Buffer.from("0100000000001000800000aa00389b71", "hex").copy(extensibleWav, off + 32);
           off += 8 + 40;
           extensibleWav.write("FLLR", off, "ascii");
           extensibleWav.writeUInt32LE(4, off + 4);

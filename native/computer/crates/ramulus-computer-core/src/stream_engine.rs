@@ -7,7 +7,7 @@
 //! Binary media frame wire format (`RMC2`, 32-byte little-endian header) matches
 //! `packages/core/src/computer.ts` byte-for-byte.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +21,7 @@ use ramulus_media_core::{
     COMPUTER_FRAME_EXT_FLAG_CLEAR_DETAIL,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify, RwLock};
 
 // ── Binary Media Frame Header (Exact 32-byte Little-Endian Contract) ──────────
 
@@ -368,6 +368,12 @@ pub trait NativeVideoSource: Send + Sync {
 /// Factory that creates a platform [`NativeVideoSource`] for a `target_id`.
 #[async_trait]
 pub trait VideoSourceFactory: Send + Sync {
+    /// Resolve the primary stream format before reporting it to the caller.
+    /// Fixed-format sources can override a preference they cannot encode.
+    fn resolve_codec(&self, requested: EncodedCodec) -> EncodedCodec {
+        requested
+    }
+
     async fn open_source(&self, target_id: &str) -> Result<Box<dyn NativeVideoSource>>;
 }
 
@@ -527,6 +533,9 @@ struct StreamShared {
     dropped_frames: AtomicU64,
     idle_paused: AtomicBool,
     closed: AtomicBool,
+    // A blocked IPC writer holds its own frame senders through this Arc.
+    // It needs an explicit wake when the source stops.
+    stopped: tokio::sync::watch::Sender<()>,
     keyframe_requested: AtomicBool,
     pending_reconfigure: AtomicBool,
     pending_roi: Mutex<Option<[f32; 4]>>,
@@ -544,6 +553,15 @@ struct StreamShared {
 }
 
 impl StreamShared {
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.stopped.send_replace(());
+            self.media_hub.revoke_all();
+            // Preserve a wake if the idle encoder has not parked yet.
+            self.wake.notify_one();
+        }
+    }
+
     fn total_subscriber_count(&self) -> usize {
         self.subscriber_count.load(Ordering::Acquire)
             + self.media_hub.subscriber_count()
@@ -671,6 +689,7 @@ impl StreamShared {
 pub struct StreamSubscription {
     pub stream_id: String,
     sub_id: u64,
+    pub(crate) stopped: tokio::sync::watch::Receiver<()>,
     shared: Arc<StreamShared>,
     video_rx: mpsc::Receiver<StreamFramePacket>,
     audio_rx: mpsc::Receiver<StreamFramePacket>,
@@ -678,7 +697,11 @@ pub struct StreamSubscription {
 
 impl StreamSubscription {
     pub async fn recv(&mut self) -> Option<StreamFramePacket> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return None;
+        }
         tokio::select! {
+            _ = self.stopped.changed() => None,
             pkt = self.video_rx.recv() => pkt,
             pkt = self.audio_rx.recv() => match pkt {
                 Some(p) => Some(p),
@@ -709,23 +732,52 @@ struct ManagedStream {
     task: tokio::task::JoinHandle<bool>,
 }
 
-impl ManagedStream {
-    fn close(&self) {
-        self.shared.closed.store(true, Ordering::Release);
-        // There is one run loop. Preserve a wake even if it has not yet
-        // parked after dropping an idle encoder.
-        self.shared.wake.notify_one();
-    }
+// A cancelled IPC request must not drop the only waiter on the source task.
+// None means shutdown is still running. Only the loop can confirm its stop.
+type CloseResult = watch::Receiver<Option<bool>>;
+const MAX_CLOSE_RESULTS: usize = 256;
 
-    async fn finish(mut self, timeout: Duration) -> bool {
-        match tokio::time::timeout(timeout, &mut self.task).await {
-            Ok(result) => result.unwrap_or(false),
-            Err(_) => {
-                self.task.abort();
-                false
-            }
+#[derive(Default)]
+struct StreamRegistry {
+    active: HashMap<String, ManagedStream>,
+    closes: VecDeque<(String, CloseResult)>,
+}
+
+impl StreamRegistry {
+    fn begin_close(&mut self, id: String, mut stream: ManagedStream, timeout: Duration) -> CloseResult {
+        stream.shared.close();
+        let (done, result) = watch::channel(None);
+        // Prefer evicting completed results. Even under overload, a missing
+        // receipt can never confirm shutdown or cancel an existing waiter.
+        if self.closes.len() == MAX_CLOSE_RESULTS {
+            let oldest = self
+                .closes
+                .iter()
+                .position(|(_, rx)| rx.borrow().is_some())
+                .unwrap_or(0);
+            self.closes.remove(oldest);
         }
+        self.closes.push_back((id, result.clone()));
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::spawn(async move {
+            let confirmed = match tokio::time::timeout_at(deadline, &mut stream.task).await {
+                Ok(joined) => joined.unwrap_or(false),
+                Err(_) => {
+                    stream.task.abort();
+                    false
+                }
+            };
+            done.send_replace(Some(confirmed));
+        });
+        result
     }
+}
+
+async fn wait_for_close(mut result: CloseResult) -> bool {
+    result
+        .wait_for(Option::is_some)
+        .await
+        .is_ok_and(|state| *state == Some(true))
 }
 
 async fn start_source(
@@ -742,7 +794,7 @@ async fn start_source(
 /// 250ms static lossless refresh, and 30s idle encoder release.
 pub struct StreamEngine {
     factory: Arc<dyn VideoSourceFactory>,
-    streams: Mutex<HashMap<String, ManagedStream>>,
+    streams: Mutex<StreamRegistry>,
     cancel_open: tokio::sync::watch::Sender<()>,
     events_tx: broadcast::Sender<StreamEngineEvent>,
     default_idle_release_s: AtomicU64,
@@ -755,7 +807,7 @@ impl StreamEngine {
         let (events_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             factory,
-            streams: Mutex::new(HashMap::new()),
+            streams: Mutex::default(),
             cancel_open: tokio::sync::watch::Sender::new(()),
             events_tx,
             default_idle_release_s: AtomicU64::new(DEFAULT_IDLE_ENCODER_RELEASE_S),
@@ -781,7 +833,7 @@ impl StreamEngine {
     pub async fn sync_geometry_epoch(&self, epoch: u32) {
         self.base_geometry_epoch.fetch_max(epoch, Ordering::AcqRel);
         let guard = self.streams.lock().await;
-        for managed in guard.values() {
+        for managed in guard.active.values() {
             managed.shared.geometry_epoch.fetch_max(epoch, Ordering::AcqRel);
             managed.shared.ai_vision_hub.advance_geometry_epoch(epoch);
         }
@@ -806,7 +858,7 @@ impl StreamEngine {
                 .clamp(64, u32::from(COMPUTER_FRAME_MAX_DIMENSION)),
             max_fps: params.max_fps.unwrap_or(60).clamp(1, 120),
             max_bitrate_bps: params.max_bitrate_bps.unwrap_or(8_000_000).clamp(100_000, 100_000_000),
-            preferred_codec,
+            preferred_codec: self.factory.resolve_codec(preferred_codec),
             exclude_overlay: self.default_capture_exclusion.load(Ordering::Relaxed),
             hide_system_cursor: true,
             sharp_text: params.chroma_mode.as_deref() == Some("444"),
@@ -853,13 +905,14 @@ impl StreamEngine {
             dropped_frames: AtomicU64::new(0),
             idle_paused: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            stopped: tokio::sync::watch::Sender::new(()),
             keyframe_requested: AtomicBool::new(true),
             pending_reconfigure: AtomicBool::new(false),
             pending_roi: Mutex::new(None),
             subscribers: std::sync::Mutex::new(Vec::new()),
             subscriber_count: AtomicUsize::new(0),
             next_subscriber_id: AtomicU64::new(1),
-            media_hub: Arc::new(SubscriberHub::new()),
+            media_hub: Arc::new(SubscriberHub::with_idle_wake(Arc::clone(&wake))),
             ai_vision_hub,
             vision_pull_until_us: AtomicU64::new(0),
             window_reader: std::sync::Mutex::new(source.window_frame_reader()),
@@ -874,7 +927,7 @@ impl StreamEngine {
             self.events_tx.clone(),
         ));
 
-        streams.insert(
+        streams.active.insert(
             stream_id.clone(),
             ManagedStream {
                 shared: Arc::clone(&shared),
@@ -903,6 +956,7 @@ impl StreamEngine {
         let shared = {
             let guard = self.streams.lock().await;
             guard
+                .active
                 .get(stream_id)
                 .map(|m| Arc::clone(&m.shared))
                 .ok_or_else(|| anyhow!("unknown stream_id: {stream_id}"))?
@@ -952,6 +1006,10 @@ impl StreamEngine {
             assigned_rendition
         };
         let sub = shared.media_hub.subscribe(caps, device_grant_id, assigned);
+        // Close may have revoked the hub while rendition setup awaited.
+        if shared.closed.load(Ordering::Acquire) {
+            bail!("stream {stream_id} is closed");
+        }
         shared.keyframe_requested.store(true, Ordering::Release);
         shared.wake.notify_one();
         Ok(sub)
@@ -961,7 +1019,7 @@ impl StreamEngine {
     pub async fn revoke_device_media(&self, device_grant_id: &str) -> usize {
         let guard = self.streams.lock().await;
         let mut total = 0;
-        for managed in guard.values() {
+        for managed in guard.active.values() {
             let removed = managed.shared.media_hub.revoke_device(device_grant_id);
             if removed > 0 {
                 total += removed;
@@ -972,11 +1030,12 @@ impl StreamEngine {
     }
 
     pub async fn subscribe(&self, stream_id: &str) -> Result<StreamSubscription> {
-        let shared = {
+        let (shared, stopped) = {
             let guard = self.streams.lock().await;
             guard
+                .active
                 .get(stream_id)
-                .map(|m| Arc::clone(&m.shared))
+                .map(|m| (Arc::clone(&m.shared), m.shared.stopped.subscribe()))
                 .ok_or_else(|| anyhow!("unknown stream_id: {stream_id}"))?
         };
         // Keep generous burst headroom while isolating audio onto its own queue.
@@ -1008,6 +1067,7 @@ impl StreamEngine {
         Ok(StreamSubscription {
             stream_id: stream_id.to_owned(),
             sub_id,
+            stopped,
             shared,
             video_rx,
             audio_rx,
@@ -1018,6 +1078,7 @@ impl StreamEngine {
         let shared = {
             let guard = self.streams.lock().await;
             guard
+                .active
                 .get(stream_id)
                 .map(|m| Arc::clone(&m.shared))
                 .ok_or_else(|| anyhow!("unknown stream_id: {stream_id}"))?
@@ -1039,7 +1100,7 @@ impl StreamEngine {
                 cfg.max_bitrate_bps = bps.clamp(100_000, 100_000_000);
             }
             if let Some(codec) = update.codec.as_deref() {
-                cfg.preferred_codec = EncodedCodec::from_preference(codec);
+                cfg.preferred_codec = self.factory.resolve_codec(EncodedCodec::from_preference(codec));
             }
             if let Some(chroma) = update.chroma_mode.as_deref() {
                 cfg.sharp_text = chroma == "444";
@@ -1073,6 +1134,7 @@ impl StreamEngine {
         let shared = {
             let guard = self.streams.lock().await;
             guard
+                .active
                 .get(stream_id)
                 .map(|m| Arc::clone(&m.shared))
                 .ok_or_else(|| anyhow!("unknown stream_id: {stream_id}"))?
@@ -1083,39 +1145,64 @@ impl StreamEngine {
     }
 
     pub async fn close_stream(&self, stream_id: &str) -> Result<bool> {
-        let managed = self.streams.lock().await.remove(stream_id);
-        let Some(managed) = managed else {
-            return Ok(false);
+        // Publish the waiter in the same critical section as removal. The
+        // Host can cancel at 1.5 s and retry before our 2 s deadline.
+        let result = {
+            let mut streams = self.streams.lock().await;
+            if let Some((id, stream)) = streams.active.remove_entry(stream_id) {
+                streams.begin_close(id, stream, Duration::from_secs(2))
+            } else if let Some((_, result)) = streams.closes.iter().rev().find(|(id, _)| id == stream_id) {
+                result.clone()
+            } else {
+                return Ok(false);
+            }
         };
-        managed.close();
-        Ok(managed.finish(Duration::from_secs(2)).await)
+        Ok(wait_for_close(result).await)
     }
 
     pub async fn close_all(&self) {
-        let entries = {
+        let pending = {
             let mut streams = self.streams.lock().await;
             self.cancel_open.send_replace(());
-            std::mem::take(&mut *streams)
+            let mut pending: Vec<_> = streams
+                .closes
+                .iter()
+                .filter(|(_, result)| result.borrow().is_none())
+                .map(|(_, result)| result.clone())
+                .collect();
+            // Fence every stream and arm every deadline before yielding.
+            for (id, stream) in std::mem::take(&mut streams.active) {
+                pending.push(streams.begin_close(id, stream, Duration::from_secs(1)));
+            }
+            pending
         };
-        // Fence every stream before waiting for the first shutdown.
-        for stream in entries.values() {
-            stream.close();
-        }
-        for stream in entries.into_values() {
-            stream.finish(Duration::from_secs(1)).await;
+        for result in pending {
+            wait_for_close(result).await;
         }
     }
 
     pub async fn current_geometry_epoch(&self, stream_id: &str) -> Option<u32> {
         let guard = self.streams.lock().await;
         guard
+            .active
             .get(stream_id)
             .map(|m| m.shared.geometry_epoch.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn subscriber_count(&self, stream_id: &str) -> usize {
+        self.streams
+            .lock()
+            .await
+            .active
+            .get(stream_id)
+            .map_or(0, |stream| stream.shared.total_subscriber_count())
     }
 
     pub async fn is_idle_paused(&self, stream_id: &str) -> Option<bool> {
         let guard = self.streams.lock().await;
         guard
+            .active
             .get(stream_id)
             .map(|m| m.shared.idle_paused.load(Ordering::Acquire))
     }
@@ -1123,7 +1210,7 @@ impl StreamEngine {
     /// Access the [`crate::ai_vision::AiVisionHub`] bound to an open stream.
     pub async fn ai_vision_hub(&self, stream_id: &str) -> Option<Arc<crate::ai_vision::AiVisionHub>> {
         let guard = self.streams.lock().await;
-        guard.get(stream_id).map(|m| Arc::clone(&m.shared.ai_vision_hub))
+        guard.active.get(stream_id).map(|m| Arc::clone(&m.shared.ai_vision_hub))
     }
 
     /// Copy on demand, outside the stream registry and off the media runtime.
@@ -1136,7 +1223,7 @@ impl StreamEngine {
         epoch: u32,
         policy_since_us: u64,
     ) -> Option<WindowFrame> {
-        let shared = Arc::clone(&self.streams.lock().await.get(stream_id)?.shared);
+        let shared = Arc::clone(&self.streams.lock().await.active.get(stream_id)?.shared);
         let valid = || {
             !shared.closed.load(Ordering::Acquire)
                 && !shared.idle_paused.load(Ordering::Acquire)
@@ -1175,7 +1262,7 @@ impl StreamEngine {
         policy_since_us: u64,
     ) -> Option<crate::ai_vision::AiVisionFrame> {
         let streams = self.streams.lock().await;
-        let shared = &streams.get(stream_id)?.shared;
+        let shared = &streams.active.get(stream_id)?.shared;
         if shared.closed.load(Ordering::Acquire)
             || shared.target_id != target_id
             || shared.geometry_epoch.load(Ordering::Acquire) != epoch
@@ -1217,6 +1304,7 @@ impl StreamEngine {
         let shared = {
             let guard = self.streams.lock().await;
             guard
+                .active
                 .get(stream_id)
                 .map(|m| Arc::clone(&m.shared))
                 .ok_or_else(|| anyhow!("unknown stream_id: {stream_id}"))?
@@ -1257,6 +1345,14 @@ async fn run_stream_loop(
         task: tokio::task::JoinHandle<Result<EncodedUnit>>,
     }
 
+    // A stop deadline can abort this loop during reconfiguration, before
+    // normal teardown has a chance to cancel the outstanding refresh.
+    impl Drop for LosslessRefresh {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
     let mut source: Option<Box<dyn NativeVideoSource>> = Some(initial_source);
     let mut zero_viewers_since: Option<Instant> = None;
     let mut last_dirty_at = Instant::now();
@@ -1294,14 +1390,12 @@ async fn run_stream_loop(
             let since = *zero_viewers_since.get_or_insert_with(Instant::now);
             let release_after = Duration::from_secs(shared.idle_encoder_release_s.load(Ordering::Relaxed));
             if source.is_some() && since.elapsed() >= release_after {
-                if let Some(refresh) = lossless_refresh.take() {
-                    refresh.task.abort();
-                }
+                lossless_refresh = None;
                 if let Some(mut active) = source.take() {
                     *shared.window_reader.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     if let Err(err) = active.stop().await {
                         tracing::warn!(stream_id = %shared.stream_id, %err, "idle source stop not confirmed");
-                        shared.closed.store(true, Ordering::Release);
+                        shared.close();
                         return false;
                     }
                 }
@@ -1350,6 +1444,11 @@ async fn run_stream_loop(
                     // can still be unwinding outside the runtime.
                     return false;
                 }
+                // A viewer can disconnect before the idle source has restarted.
+                // Drop the pending start and park until there is demand again.
+                if shared.total_subscriber_count() == 0 {
+                    continue 'stream;
+                }
                 tokio::select! {
                     biased;
                     _ = shared.wake.notified() => continue,
@@ -1358,8 +1457,14 @@ async fn run_stream_loop(
             };
             match result {
                 Ok(mut reopened) => {
-                    if shared.closed.load(Ordering::Acquire) {
-                        return reopened.stop().await.is_ok();
+                    // The last viewer may have left during the final poll of start.
+                    if shared.closed.load(Ordering::Acquire) || shared.total_subscriber_count() == 0 {
+                        if let Err(err) = reopened.stop().await {
+                            tracing::warn!(stream_id = %shared.stream_id, %err, "reopened source stop not confirmed");
+                            shared.close();
+                            return false;
+                        }
+                        continue 'stream;
                     }
                     *shared.window_reader.lock().unwrap_or_else(|p| p.into_inner()) = reopened.window_frame_reader();
                     shared.idle_paused.store(false, Ordering::Release);
@@ -1424,9 +1529,7 @@ async fn run_stream_loop(
         let recovering = active.recovery_due();
         if shared.pending_reconfigure.swap(false, Ordering::AcqRel) || recovering {
             if recovering {
-                if let Some(refresh) = lossless_refresh.take() {
-                    refresh.task.abort();
-                }
+                lossless_refresh = None;
                 last_keyframe_request = None;
                 shared.keyframe_requested.store(true, Ordering::Release);
             }
@@ -1675,9 +1778,7 @@ async fn run_stream_loop(
         }
     }
 
-    if let Some(refresh) = lossless_refresh {
-        refresh.task.abort();
-    }
+    drop(lossless_refresh);
     if let Some(mut active) = source.take() {
         return active.stop().await.is_ok();
     }
@@ -1773,7 +1874,6 @@ fn build_stream_packets_for_rendition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
 
     #[test]
     fn a_slow_media_subscriber_resumes_at_a_keyframe_without_interrupting_the_fast_one() {
@@ -1869,7 +1969,9 @@ mod tests {
         assert_eq!(decoded, meta);
     }
 
+    #[derive(Default)]
     struct FakeSource {
+        stop_gate: Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<bool>>>,
         units: Arc<std::sync::Mutex<VecDeque<EncodedUnit>>>,
         starts: Arc<AtomicUsize>,
         stops: Arc<AtomicUsize>,
@@ -1926,10 +2028,18 @@ mod tests {
         }
         async fn stop(&mut self) -> Result<()> {
             self.stops.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.stop_gate {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                gate.send(release).unwrap();
+                if !wait.await? {
+                    bail!("native stop failed");
+                }
+            }
             Ok(())
         }
     }
 
+    #[derive(Default)]
     struct FakeFactory {
         units: Arc<std::sync::Mutex<VecDeque<EncodedUnit>>>,
         starts: Arc<AtomicUsize>,
@@ -1944,6 +2054,7 @@ mod tests {
     impl VideoSourceFactory for FakeFactory {
         async fn open_source(&self, _target_id: &str) -> Result<Box<dyn NativeVideoSource>> {
             Ok(Box::new(FakeSource {
+                stop_gate: None,
                 units: Arc::clone(&self.units),
                 starts: Arc::clone(&self.starts),
                 stops: Arc::clone(&self.stops),
@@ -1953,6 +2064,129 @@ mod tests {
                 recovery: self.recovery.clone(),
             }))
         }
+    }
+
+    mod close_tests {
+        use super::*;
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        struct GatedStop(mpsc::UnboundedSender<oneshot::Sender<bool>>);
+
+        #[async_trait]
+        impl VideoSourceFactory for GatedStop {
+            async fn open_source(&self, _: &str) -> Result<Box<dyn NativeVideoSource>> {
+                Ok(Box::new(FakeSource {
+                    stop_gate: Some(self.0.clone()),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        async fn open(engine: &StreamEngine) -> String {
+            let params = serde_json::from_value(serde_json::json!({"targetId":"window:1"})).unwrap();
+            engine.open_stream(params).await.unwrap().stream_id
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn cancelled_close_joins_one_stop_and_replays_its_result() {
+            for confirmed in [true, false] {
+                let (tx, mut stops) = mpsc::unbounded_channel();
+                let engine = StreamEngine::new(Arc::new(GatedStop(tx)));
+                let id = open(&engine).await;
+                let shared = Arc::downgrade(&engine.streams.lock().await.active[&id].shared);
+
+                // The Host drops the RPC before the native stop completes.
+                assert!(timeout(Duration::from_millis(1_500), engine.close_stream(&id))
+                    .await
+                    .is_err());
+                let release = stops.try_recv().unwrap();
+                assert!(engine.subscribe(&id).await.is_err());
+                let retry = engine.close_stream(&id);
+                tokio::pin!(retry);
+                assert!(futures_util::poll!(&mut retry).is_pending());
+                release.send(confirmed).unwrap();
+                assert_eq!(retry.await.unwrap(), confirmed);
+                // Simulate losing the reply after the join, too.
+                assert_eq!(engine.close_stream(&id).await.unwrap(), confirmed);
+                assert!(stops.try_recv().is_err());
+                assert!(shared.upgrade().is_none());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn abandoned_close_aborts_stalled_stop_at_original_deadline() {
+            let (tx, mut stops) = mpsc::unbounded_channel();
+            let engine = StreamEngine::new(Arc::new(GatedStop(tx)));
+            let id = open(&engine).await;
+            assert!(timeout(Duration::from_millis(1_500), engine.close_stream(&id))
+                .await
+                .is_err());
+            let mut release = stops.try_recv().unwrap();
+            // No RPC is left to drive the timeout or abort the source task.
+            timeout(Duration::from_millis(600), release.closed()).await.unwrap();
+            assert!(!engine.close_stream(&id).await.unwrap());
+            assert!(release.send(true).is_err());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn cancelled_close_all_keeps_each_stop_observable() {
+            let (tx, mut stops) = mpsc::unbounded_channel();
+            let engine = StreamEngine::new(Arc::new(GatedStop(tx)));
+            let id = open(&engine).await;
+            assert!(timeout(Duration::from_millis(100), engine.close_all()).await.is_err());
+            let release = stops.try_recv().unwrap();
+            let retry = engine.close_stream(&id);
+            tokio::pin!(retry);
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            release.send(true).unwrap();
+            assert!(retry.await.unwrap());
+            assert!(stops.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn close_history_is_bounded_and_unknown_ids_never_confirm() {
+            let engine = StreamEngine::new(Arc::new(FakeFactory::default()));
+            let first = open(&engine).await;
+            assert!(engine.close_stream(&first).await.unwrap());
+            let mut last = String::new();
+            for _ in 0..MAX_CLOSE_RESULTS {
+                last = open(&engine).await;
+                assert!(engine.close_stream(&last).await.unwrap());
+            }
+            assert!(!engine.close_stream(&first).await.unwrap());
+            assert!(!engine.close_stream("unknown").await.unwrap());
+            assert!(engine.close_stream(&last).await.unwrap());
+            assert_eq!(engine.streams.lock().await.closes.len(), MAX_CLOSE_RESULTS);
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_format_source_resolves_both_open_and_reconfigure() {
+        struct PngFactory;
+        #[async_trait]
+        impl VideoSourceFactory for PngFactory {
+            fn resolve_codec(&self, _requested: EncodedCodec) -> EncodedCodec {
+                EncodedCodec::PngLossless
+            }
+
+            async fn open_source(&self, target_id: &str) -> Result<Box<dyn NativeVideoSource>> {
+                FakeFactory::default().open_source(target_id).await
+            }
+        }
+
+        let engine = StreamEngine::new(Arc::new(PngFactory));
+        let params = serde_json::from_value(serde_json::json!({"targetId":"primary","codec":"h264"})).unwrap();
+        let info = engine.open_stream(params).await.unwrap();
+        assert_eq!(info.codec, "png_lossless");
+        let update = StreamConfigUpdate {
+            codec: Some("hevc".into()),
+            ..Default::default()
+        };
+        engine.reconfigure(&info.stream_id, update).await.unwrap();
+        let shared = Arc::clone(&engine.streams.lock().await.active[&info.stream_id].shared);
+        assert_eq!(shared.config.read().await.preferred_codec, EncodedCodec::PngLossless);
+        assert!(engine.close_stream(&info.stream_id).await.unwrap());
     }
 
     fn fake_lossless(geometry_epoch: u32) -> EncodedUnit {
@@ -1967,6 +2201,207 @@ mod tests {
             encode_us: 500,
             geometry_epoch,
             data: vec![0x89, b'P', b'N', b'G'],
+        }
+    }
+
+    #[cfg(unix)]
+    mod media_pipe_unix {
+        use super::*;
+        use crate::ipc_v2::serve_media_connection;
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::process::Stdio;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+        use tokio::task::JoinHandle;
+        use tokio::time::timeout;
+
+        async fn open(engine: &StreamEngine) -> Arc<StreamShared> {
+            let params = serde_json::from_value(serde_json::json!({
+                "targetId":"window:1", "codec":"png", "losslessDelayMs":0
+            }))
+            .unwrap();
+            let id = engine.open_stream(params).await.unwrap().stream_id;
+            Arc::clone(&engine.streams.lock().await.active[&id].shared)
+        }
+
+        async fn handshake(viewer: &mut UnixStream, id: &str) {
+            viewer.write_u32_le(id.len() as u32).await.unwrap();
+            viewer.write_all(id.as_bytes()).await.unwrap();
+        }
+
+        async fn connect(engine: &Arc<StreamEngine>, shared: &StreamShared) -> (UnixStream, JoinHandle<Result<()>>) {
+            let expected = shared.total_subscriber_count() + 1;
+            let (mut viewer, server) = UnixStream::pair().unwrap();
+            let writer = tokio::spawn(serve_media_connection(Arc::clone(engine), server));
+            handshake(&mut viewer, &shared.stream_id).await;
+            while shared.total_subscriber_count() != expected {
+                tokio::task::yield_now().await;
+            }
+            (viewer, writer)
+        }
+
+        async fn joined(writer: JoinHandle<Result<()>>) {
+            timeout(Duration::from_secs(1), writer)
+                .await
+                .expect("media writer remained alive without another frame")
+                .unwrap()
+                .unwrap();
+        }
+
+        fn frame(seq: u32) -> EncodedUnit {
+            let mut unit = fake_lossless(1);
+            unit.data.resize(64 * 1024, seq as u8);
+            unit
+        }
+
+        fn emit(factory: &FakeFactory, shared: &StreamShared, seq: u32) {
+            factory.units.lock().unwrap().push_back(frame(seq));
+            shared.wake.notify_one();
+        }
+
+        async fn read_frame(viewer: &mut UnixStream, seq: u32) {
+            let mut header = [0; COMPUTER_FRAME_HEADER_BYTES];
+            viewer.read_exact(&mut header).await.unwrap();
+            let meta = decode_frame_header(&header).unwrap();
+            let expected = frame(seq);
+            assert_eq!(meta.frame_seq, seq);
+            assert_eq!(meta.codec, expected.codec);
+            assert_eq!(meta.payload_len as usize, expected.data.len());
+            let mut payload = vec![0; expected.data.len()];
+            viewer.read_exact(&mut payload).await.unwrap();
+            assert!(payload == expected.data, "corrupt frame {seq}");
+        }
+
+        #[tokio::test]
+        async fn quiet_child_exit_and_reconnect() {
+            const CHILD_STREAM: &str = "RAMULUS_TEST_MEDIA_PIPE_CHILD_STREAM";
+            if let Ok(id) = std::env::var(CHILD_STREAM) {
+                // The inherited descriptor stays open until process exit.
+                let fd = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+                let mut viewer = UnixStream::from_std(fd.into()).unwrap();
+                handshake(&mut viewer, &id).await;
+                read_frame(&mut viewer, 0).await;
+                return;
+            }
+            timeout(Duration::from_secs(10), async {
+                let factory = Arc::new(FakeFactory::default());
+                let engine = StreamEngine::new(factory.clone());
+                engine.set_default_idle_encoder_release_s(1);
+                let shared = open(&engine).await;
+                let id = &shared.stream_id;
+                let mut events = engine.subscribe_events();
+                let (first, first_writer) = connect(&engine, &shared).await;
+                let (viewer, server) = UnixStream::pair().unwrap();
+                let writer = tokio::spawn(serve_media_connection(Arc::clone(&engine), server));
+                let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("--exact")
+                    .arg("stream_engine::tests::media_pipe_unix::quiet_child_exit_and_reconnect")
+                    .env(CHILD_STREAM, id)
+                    .stdin(Stdio::from(OwnedFd::from(viewer.into_std().unwrap())))
+                    .stdout(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                while shared.total_subscriber_count() != 2 {
+                    assert!(child.try_wait().unwrap().is_none(), "child exited before the handshake");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                drop(first);
+                joined(first_writer).await;
+                assert_eq!(shared.total_subscriber_count(), 1);
+                emit(&factory, &shared, 0);
+                assert!(child.wait().await.unwrap().success());
+                joined(writer).await;
+                assert_eq!(shared.total_subscriber_count(), 0);
+
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if matches!(event, StreamEngineEvent::Stats(stats) if stats.idle_paused) {
+                        break;
+                    }
+                }
+                assert_eq!(factory.starts.load(Ordering::SeqCst), 1);
+                assert_eq!(factory.stops.load(Ordering::SeqCst), 1);
+                let (mut again, writer) = connect(&engine, &shared).await;
+                emit(&factory, &shared, 1);
+                read_frame(&mut again, 1).await;
+                assert_eq!(factory.starts.load(Ordering::SeqCst), 2);
+                assert_eq!(engine.is_idle_paused(id).await, Some(false));
+                assert!(engine.close_stream(id).await.unwrap());
+                joined(writer).await;
+                assert_eq!(again.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(shared.total_subscriber_count(), 0);
+                assert_eq!(factory.stops.load(Ordering::SeqCst), 2);
+            })
+            .await
+            .expect("child disconnect, idle release or reconnect stalled");
+        }
+
+        #[tokio::test]
+        async fn slow_viewer_does_not_block_delivery_or_shutdown() {
+            timeout(Duration::from_secs(10), async {
+                let factory = Arc::new(FakeFactory::default());
+                let engine = StreamEngine::new(factory.clone());
+                for cycle in 1..=6 {
+                    let shared = open(&engine).await;
+                    let id = &shared.stream_id;
+                    let (mut fast, fast_writer) = connect(&engine, &shared).await;
+                    let (mut slow, slow_writer) = connect(&engine, &shared).await;
+                    // Observe a real write, then stop draining that socket. Drive one
+                    // frame at a time until the slow queue overflows, independent of
+                    // kernel buffer sizes. The fast queue never holds a second frame.
+                    emit(&factory, &shared, 0);
+                    assert_eq!(slow.read_u8().await.unwrap(), COMPUTER_FRAME_MAGIC as u8);
+                    read_frame(&mut fast, 0).await;
+                    let mut seq = 1;
+                    while shared.dropped_frames.load(Ordering::Relaxed) == 0 {
+                        assert!(seq < 256, "slow socket never applied backpressure");
+                        emit(&factory, &shared, seq);
+                        read_frame(&mut fast, seq).await;
+                        seq += 1;
+                    }
+                    assert_eq!(shared.total_subscriber_count(), 2);
+                    let full_queues = shared
+                        .subscribers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| s.video_tx.capacity() == 0)
+                        .count();
+                    assert_eq!(full_queues, 1);
+                    if cycle % 3 == 1 {
+                        drop(slow);
+                        joined(slow_writer).await;
+                        assert_eq!(shared.total_subscriber_count(), 1);
+                        emit(&factory, &shared, seq);
+                        read_frame(&mut fast, seq).await;
+                        assert_eq!(factory.stops.load(Ordering::SeqCst), cycle - 1);
+                        drop(fast);
+                        joined(fast_writer).await;
+                        assert_eq!(shared.total_subscriber_count(), 0);
+                        assert!(engine.close_stream(id).await.unwrap());
+                    } else {
+                        if cycle % 3 == 2 {
+                            assert!(engine.close_stream(id).await.unwrap());
+                        } else {
+                            engine.close_all().await;
+                        }
+                        joined(slow_writer).await;
+                        joined(fast_writer).await;
+                    }
+                    assert!(engine.close_stream(id).await.unwrap());
+                    engine.close_all().await;
+                    assert_eq!(shared.total_subscriber_count(), 0);
+                    assert!(shared.subscribers.lock().unwrap().is_empty());
+                    assert_eq!(factory.starts.load(Ordering::SeqCst), cycle);
+                    assert_eq!(factory.stops.load(Ordering::SeqCst), cycle);
+                    let weak = Arc::downgrade(&shared);
+                    drop(shared);
+                    assert!(weak.upgrade().is_none(), "closed stream retained after cycle {cycle}");
+                }
+            })
+            .await
+            .expect("a slow socket stalled its sibling or held a writer after close");
         }
     }
 
@@ -2019,6 +2454,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.geometry_epoch, 3);
+        assert_eq!(info.codec, "h264_annexb");
 
         let mut sub1 = engine.subscribe(&info.stream_id).await.unwrap();
         let mut sub2 = engine.subscribe(&info.stream_id).await.unwrap();
@@ -2218,7 +2654,7 @@ mod tests {
         let id = engine.open_stream(params).await.unwrap().stream_id;
         let cap = serde_json::from_value(serde_json::json!({"maxFps":60,"dynamicSmooth120":true})).unwrap();
         engine.reconfigure(&id, cap).await.unwrap();
-        let shared = Arc::clone(&engine.streams.lock().await.get(&id).unwrap().shared);
+        let shared = Arc::clone(&engine.streams.lock().await.active.get(&id).unwrap().shared);
         assert!(shared.config.read().await.dynamic_smooth_120);
         tokio::time::timeout(Duration::from_secs(2), async {
             let viewer = engine.subscribe(&id).await.unwrap();
@@ -2232,6 +2668,93 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn last_native_media_viewer_cancels_idle_reopen_and_can_retry() {
+        struct GatedFactory {
+            source: FakeFactory,
+            attempts: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+        }
+        #[async_trait]
+        impl VideoSourceFactory for GatedFactory {
+            async fn open_source(&self, target: &str) -> Result<Box<dyn NativeVideoSource>> {
+                if self.source.starts.load(Ordering::SeqCst) > 0 {
+                    let (resume, gate) = tokio::sync::oneshot::channel();
+                    self.attempts.send(resume).unwrap();
+                    gate.await?;
+                }
+                self.source.open_source(target).await
+            }
+        }
+        let (tx, mut attempts) = mpsc::unbounded_channel();
+        let factory = Arc::new(GatedFactory {
+            source: FakeFactory::default(),
+            attempts: tx,
+        });
+        let engine = StreamEngine::new(factory.clone());
+        // Enter the existing idle branch without waiting for a wall clock.
+        engine.default_idle_release_s.store(0, Ordering::Relaxed);
+        let mut events = engine.subscribe_events();
+        let params = serde_json::from_value(serde_json::json!({"targetId":"window:1"})).unwrap();
+        let id = engine.open_stream(params).await.unwrap().stream_id;
+        let subscribe = || engine.subscribe_media(&id, SubscriberCapabilities::default(), None, RenditionId::Primary);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(matches!(events.recv().await.unwrap(), StreamEngineEvent::Stats(s) if s.idle_paused));
+            let viewer = subscribe().await.unwrap();
+            let mut attempt = attempts.recv().await.unwrap();
+            drop(viewer);
+            attempt.closed().await;
+            assert_eq!(engine.subscriber_count(&id).await, 0);
+            assert_eq!(engine.is_idle_paused(&id).await, Some(true));
+
+            let retry = subscribe().await.unwrap();
+            let start = attempts.recv().await.unwrap();
+            let transient = subscribe().await.unwrap();
+            drop(transient);
+            start.send(()).unwrap();
+            while engine.is_idle_paused(&id).await == Some(true) {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(engine.subscriber_count(&id).await, 1);
+            assert!(engine.close_stream(&id).await.unwrap());
+            drop(retry);
+            assert_eq!(factory.source.starts.load(Ordering::SeqCst), 2);
+            assert_eq!(factory.source.stops.load(Ordering::SeqCst), 2);
+        })
+        .await
+        .expect("idle start remained pending after native disconnect");
+    }
+
+    #[tokio::test]
+    async fn last_native_media_viewer_cancels_blocked_recovery_without_a_frame() {
+        let (tx, mut attempts) = mpsc::unbounded_channel();
+        let engine = StreamEngine::new(Arc::new(FakeFactory {
+            recovery: Some(tx),
+            ..Default::default()
+        }));
+        let params = serde_json::from_value(serde_json::json!({"targetId":"window:1"})).unwrap();
+        let id = engine.open_stream(params).await.unwrap().stream_id;
+        let subscribe = || engine.subscribe_media(&id, SubscriberCapabilities::default(), None, RenditionId::Primary);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let first = subscribe().await.unwrap();
+            let mut opening = attempts.recv().await.unwrap();
+            let survivor = subscribe().await.unwrap();
+            drop(first);
+            assert_eq!(engine.subscriber_count(&id).await, 1);
+            tokio::task::yield_now().await;
+            assert!(!opening.is_closed());
+            drop(survivor);
+            opening.closed().await;
+            assert_eq!(engine.subscriber_count(&id).await, 0);
+
+            let retry = subscribe().await.unwrap();
+            attempts.recv().await.unwrap().send(()).unwrap();
+            drop(retry);
+            assert!(engine.close_stream(&id).await.unwrap());
+        })
+        .await
+        .expect("native subscription drop must wake the blocked encoder");
     }
 
     #[tokio::test]
@@ -2270,7 +2793,7 @@ mod tests {
         }
         let shared = {
             let guard = engine.streams.lock().await;
-            Arc::clone(&guard.get(&info.stream_id).unwrap().shared)
+            Arc::clone(&guard.active.get(&info.stream_id).unwrap().shared)
         };
         assert_eq!(shared.subscriber_count.load(Ordering::Acquire), 8);
 
@@ -2357,7 +2880,7 @@ mod tests {
         let params = serde_json::from_value(serde_json::json!({"targetId":"window:12","losslessDelayMs":0})).unwrap();
         let info = engine.open_stream(params).await.unwrap();
         let id = &info.stream_id;
-        let shared = Arc::clone(&engine.streams.lock().await.get(id).unwrap().shared);
+        let shared = Arc::clone(&engine.streams.lock().await.active.get(id).unwrap().shared);
         let pull = || engine.recent_window_frame(id, "window:12", 78, 4, 0);
         assert!(pull().await.is_none());
         let sample = |ts| WindowFrame {
@@ -2404,7 +2927,7 @@ mod tests {
         let params = serde_json::from_value(serde_json::json!({"targetId":"display:2","losslessDelayMs":0})).unwrap();
         let info = engine.open_stream(params).await.unwrap();
         let id = &info.stream_id;
-        let shared = Arc::clone(&engine.streams.lock().await.get(id).unwrap().shared);
+        let shared = Arc::clone(&engine.streams.lock().await.active.get(id).unwrap().shared);
         let read = || engine.recent_vision_still(id, "display:2", 4, Some(2), 0);
         assert!(read().await.is_none());
         let push = |ts, flags| {

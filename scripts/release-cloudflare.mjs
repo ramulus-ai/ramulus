@@ -53,17 +53,26 @@ export async function putKvValue({
   token,
   key,
   value,
+  metadata,
   contentType = "application/json; charset=utf-8",
 }) {
   const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/storage/kv/namespaces/${encodeURIComponent(namespaceId)}/values/${encodeURIComponent(key)}`;
+  // KV stores the value and its metadata in one write. Leave the boundary
+  // to fetch and keep the previous raw upload for keys without metadata.
+  let body = value;
+  if (metadata) {
+    body = new FormData();
+    body.set("value", new Blob([value], { type: contentType }));
+    body.set("metadata", JSON.stringify(metadata));
+  }
   const res = await fetch(url, {
     method: "PUT",
     redirect: "error",
     headers: {
       Authorization: `Bearer ${token}`,
-      "Content-Type": contentType,
+      ...(metadata ? {} : { "Content-Type": contentType }),
     },
-    body: value,
+    body,
     signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) {

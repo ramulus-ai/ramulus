@@ -783,6 +783,92 @@ describe("Executors discovery and warm cache", () => {
     expect(await snapshot()).toHaveLength(adapters.length);
   });
 
+  it("cancels effort discovery only after the last reader and admits the fifth lookup after cleanup", async () => {
+    const adapter = makeAdapter("opencode", async () => ready());
+    const active = new Map<string, () => void>();
+    const result = { efforts: ["high"], defaultEffort: "high" };
+    let peak = 0;
+    const lookup = vi.fn(
+      async (_cwd: string, model: string, options?: { env?: NodeJS.ProcessEnv; signal?: AbortSignal }) => {
+        const signal = options?.signal;
+        if (!signal) throw new Error("missing cancellation");
+        try {
+          await new Promise<void>((resolve, reject) => {
+            active.set(model, resolve);
+            peak = Math.max(peak, active.size);
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          });
+          return result;
+        } finally {
+          active.delete(model);
+        }
+      },
+    );
+    adapter.modelEffortOptions = lookup;
+    const host = new Executors([adapter], makeStore().repo);
+    await host.refresh();
+    const read = (model: string, signal?: AbortSignal) =>
+      host.modelEffortOptions(adapter.id, "/repo", model, undefined, true, signal);
+    try {
+      const first = new AbortController();
+      const cancelled = expect(read("shared", first.signal)).rejects.toThrow();
+      const retained = read("shared");
+      await vi.waitFor(() => expect(active.has("shared")).toBe(true));
+      first.abort();
+      await cancelled;
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(active.has("shared")).toBe(true);
+      active.get("shared")?.();
+      await expect(retained).resolves.toEqual(result);
+
+      const controllers = Array.from({ length: 4 }, () => new AbortController());
+      const calls = Promise.allSettled(controllers.map((ctrl, i) => read(String(i), ctrl.signal)));
+      await vi.waitFor(() => expect(active.size).toBe(4));
+      await expect(read("busy")).rejects.toThrow(/busy/);
+      const start = performance.now();
+      for (const controller of controllers) controller.abort();
+      const fifth = read("fifth");
+      await vi.waitFor(() => expect(active.has("fifth")).toBe(true), { timeout: 1000, interval: 5 });
+      expect(performance.now() - start).toBeLessThan(1000);
+      active.get("fifth")?.();
+      await expect(fifth).resolves.toEqual(result);
+      expect((await calls).every((call) => call.status === "rejected")).toBe(true);
+      expect(peak).toBe(4);
+      expect(active.size).toBe(0);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("reclaims effort discovery on timeout and shutdown without caching the retired result", async () => {
+    const adapter = makeAdapter("opencode", async () => ready());
+    const lookup = vi.fn(
+      async (_cwd: string, _model: string, options?: { env?: NodeJS.ProcessEnv; signal?: AbortSignal }) => {
+        await new Promise<void>((resolve) =>
+          options?.signal?.addEventListener("abort", () => resolve(), { once: true }),
+        );
+        return { efforts: ["retired"], defaultEffort: "retired" };
+      },
+    );
+    adapter.modelEffortOptions = lookup;
+    const host = new Executors([adapter], makeStore().repo);
+    await host.refresh();
+    vi.useFakeTimers();
+    try {
+      const read = () => host.modelEffortOptions(adapter.id, "/repo", "unknown");
+      const timed = expect(read()).rejects.toThrow(/cancelled/);
+      await vi.advanceTimersByTimeAsync(45000);
+      await timed;
+      const stopped = expect(read()).rejects.toThrow(/cancelled/);
+      await Promise.resolve();
+      await host.close();
+      await stopped;
+      expect(lookup).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reuses effort results for 24 hours per workspace and binding and bypasses learned tiers on refresh", async () => {
     let clock = 100;
     const adapter = makeAdapter("opencode", async () => ready());
@@ -1605,6 +1691,7 @@ describe("Executors discovery and warm cache", () => {
         cwd: "/repo",
         model: "claude-4",
         options: {
+          signal: expect.any(AbortSignal),
           env: { CLINE_DIR: "/profiles/cline-work" },
           extraArgs: ["--config", "/profiles/cline-work"],
           binaryOverride: "/custom/bin/cline",
@@ -1620,6 +1707,7 @@ describe("Executors discovery and warm cache", () => {
     });
     expect(effortCalls).toHaveLength(2);
     expect(effortCalls[1]?.options).toEqual({
+      signal: expect.any(AbortSignal),
       env: { CLINE_DIR: "/profiles/cline-ws" },
       extraArgs: ["--config", "/profiles/cline-ws"],
       binaryOverride: "/ws/bin/cline",

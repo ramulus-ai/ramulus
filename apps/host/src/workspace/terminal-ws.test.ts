@@ -23,7 +23,7 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-async function startHostServer() {
+async function startHostServer(gaps = false) {
   const home = mkdtempSync(join(tmpdir(), "term-ws-"));
   const work = join(home, "work");
   mkdirSync(work, { recursive: true });
@@ -37,7 +37,11 @@ async function startHostServer() {
       hostName: "term-ws-test",
       webDist: null,
     },
-    { adapters: [], probeOnStart: false, env: { RAMULUS_VAULT_FILE_ONLY: "1" } },
+    {
+      adapters: [],
+      probeOnStart: false,
+      env: { RAMULUS_VAULT_FILE_ONLY: "1", RAMULUS_TERMINAL_REPLAY_GAPS: gaps ? "1" : "0" },
+    },
   );
   const app = createApp(host);
   const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }) as Server;
@@ -65,6 +69,63 @@ async function startHostServer() {
 }
 
 describe("Terminal full-duplex binary WebSocket", () => {
+  it.each([true, false])(
+    "reports a replay gap out of band without consuming output or cursor (enabled %s)",
+    async (enabled) => {
+      const { host, client, wsId } = await startHostServer(enabled);
+      const term = await client.createTerminal(wsId, { cols: 80, rows: 24 });
+      const attach = vi.spyOn(host.terminals, "attach").mockImplementation((_id, send, options) => {
+        expect(options?.since).toBe(10);
+        send({ type: "data", data: "tail", cursor: 104, truncated: true });
+        send({ type: "data", data: "!", cursor: 105 });
+        send({ type: "exit", cursor: 105, exitCode: 8 });
+        return () => {};
+      });
+      try {
+        const events: unknown[] = [];
+        for await (const event of client.streamTerminal(term.id, AbortSignal.timeout(5000), { since: 10 }))
+          events.push(event);
+        expect(events).toEqual([
+          { type: "data", data: "tail", cursor: 104, ...(enabled ? { truncated: true } : {}) },
+          { type: "data", data: "!", cursor: 105 },
+          { type: "exit", exitCode: 8 },
+        ]);
+        for (const notify of [true, false]) {
+          const received: unknown[] = [];
+          const connection = client.connectTerminal!(
+            term.id,
+            {
+              onOpen: (mode) => {
+                received.push(mode);
+              },
+              ...(notify
+                ? {
+                    onTruncated: () => {
+                      received.push("gap");
+                    },
+                  }
+                : {}),
+              onData: (data, cursor) => {
+                received.push([data, cursor]);
+              },
+              onExit: (exit) => {
+                received.push(exit);
+              },
+            },
+            { since: 10, WebSocketImpl: WebSocket as unknown as typeof globalThis.WebSocket },
+          );
+          try {
+            await vi.waitFor(() => expect(received.at(-1)).toBe(8), { timeout: 5000 });
+            expect(received).toEqual(["ws", ...(notify && enabled ? ["gap"] : []), ["tail", 104], ["!", 105], 8]);
+          } finally {
+            connection.close();
+          }
+        }
+      } finally {
+        attach.mockRestore();
+      }
+    },
+  );
   it("streams real PTY output, input, idempotent resize, since-cursor resume, and exit over binary WS", async () => {
     const { host, client, wsId } = await startHostServer();
     const term = await client.createTerminal(wsId, { cols: 80, rows: 24 });

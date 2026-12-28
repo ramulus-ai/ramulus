@@ -1,4 +1,12 @@
-import { createHostStore, type HostClient, type HostStore } from "@ramulus/client";
+import {
+  type ConversationSearchOptions,
+  type ConversationSearchPage,
+  type ConversationState,
+  createHostStore,
+  type HostClient,
+  HostRequestError,
+  type HostStore,
+} from "@ramulus/client";
 import type {
   Agent,
   ConversationSearchResponse,
@@ -42,8 +50,10 @@ import {
   requestConversationJump,
   subscribeHistoryFocus,
 } from "./model/conversation-jump.ts";
-import { buildEntries } from "./model/entries.ts";
+import * as entryModel from "./model/entries.ts";
 import { type ThreadActions, type ThreadMeta, ThreadView, type ThreadViewHandle } from "./Thread.tsx";
+import { createScrollFrame } from "./thread-scroll.test-support.ts";
+import * as draftSubmission from "./use-draft-submission.ts";
 import { clearScrollMemoryForTests } from "./use-thread-scroll.ts";
 
 const ORIGINAL_CSS_DESC = Object.getOwnPropertyDescriptor(globalThis, "CSS");
@@ -270,7 +280,7 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
       },
     );
 
-    const entries = buildEntries(turns, items);
+    const entries = entryModel.buildEntries(turns, items);
     const i18n = createI18n("en");
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
@@ -279,6 +289,7 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
     const scrollIntoViewSpy = vi.fn();
 
     const scrollElBox: { current: HTMLDivElement | null } = { current: null };
+    const scrollFrame = createScrollFrame();
     function Harness() {
       const overlays = useOverlays();
       const scrollRef = useRef<HTMLDivElement>(null);
@@ -327,11 +338,7 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
                     y: 0,
                     toJSON: () => {},
                   }) as DOMRect;
-                node.scrollTo = ((arg: ScrollToOptions | number, y?: number) => {
-                  const top = typeof arg === "number" ? (y ?? 0) : (arg?.top ?? 0);
-                  node.scrollTop = top;
-                  node.dispatchEvent(new Event("scroll"));
-                }) as typeof node.scrollTo;
+                node.scrollTo = scrollFrame.scrollTo;
               }
             }}
             style={{ height: 400, overflow: "auto" }}
@@ -388,6 +395,7 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
         expect(threadRef.current?.scrollToEntry("p-40", { instant: true })).toBe(true);
       });
       expect(scrollElBox.current?.scrollTop).toBeGreaterThan(500);
+      act(scrollFrame.deliver);
       act(() => {
         while (rafQueue.length) rafQueue.shift()?.(performance.now());
       });
@@ -399,6 +407,7 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
       act(() => {
         expect(threadRef.current?.scrollToEntry("tc-stack", { instant: true })).toBe(true);
       });
+      act(scrollFrame.deliver);
       act(() => {
         while (rafQueue.length) rafQueue.shift()?.(performance.now());
       });
@@ -600,7 +609,7 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
       },
     ];
 
-    const entries = buildEntries(turns, items);
+    const entries = entryModel.buildEntries(turns, items);
     const i18n = createI18n("en");
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
@@ -787,6 +796,100 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
     };
   }
 
+  function treeNotifier(store: HostStore) {
+    const listeners = new Set<() => void>();
+    const subscribe = store.subscribeTree ?? store.subscribe;
+    store.subscribeTree = (listener) => {
+      listeners.add(listener);
+      const unsubscribe = subscribe(listener);
+      return () => {
+        listeners.delete(listener);
+        unsubscribe();
+      };
+    };
+    return () =>
+      act(() => {
+        for (const notify of listeners) notify();
+      });
+  }
+
+  it("keeps the composer idle while streaming text changes beneath an account notice", async () => {
+    const agentId = "a-scroll";
+    const harness = mountConversationWithClient(
+      (base) => ({
+        ...base,
+        snapshot: async (signal) => {
+          const snapshot = await base.snapshot(signal);
+          const agent = snapshot.agents.find((item) => item.id === agentId)!;
+          agent.authBindingOverride = { kind: "isolated_profile", profileId: "missing" };
+          return snapshot;
+        },
+      }),
+      { agentId },
+    );
+    const listeners = new Set<() => void>();
+    const reply = needleTurns(agentId, [1], 1);
+    const message = reply.items[0]!;
+    if (message.kind !== "agent_message") throw new Error("Expected a reply");
+    let current: ConversationState = {
+      status: "ready",
+      error: null,
+      turns: [{ ...reply.turns[0]!, status: "running", endedAt: null }],
+      items: [{ ...message, streaming: true, text: "o" }],
+    };
+    harness.store.getConversation = () => current;
+    harness.store.subscribeConversation = (_, notify) => {
+      listeners.add(notify);
+      return () => listeners.delete(notify);
+    };
+    const renderComposer = vi.spyOn(draftSubmission, "useDraftSubmission");
+    const build = vi.spyOn(entryModel, "buildEntrySections");
+    try {
+      const { container } = await harness.mount();
+      expect(container.querySelector(".dock .conv-account-notice")).toBeTruthy();
+      expect(renderComposer).toHaveBeenCalled();
+      renderComposer.mockClear();
+      build.mockClear();
+      // Publish full snapshots so Conversation itself renders even with the SDK's layout cache.
+      for (const text of ["one", "one two"]) {
+        act(() => {
+          current = { ...current, items: [{ ...message, streaming: true, text }] };
+          for (const notify of listeners) notify();
+        });
+      }
+      expect(build).toHaveBeenCalled();
+      expect(renderComposer).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("keeps the transcript index stable through a transport retry with unchanged conversation data", async () => {
+    const harness = mountConversationWithClient((base) => base);
+    const build = vi.spyOn(entryModel, "buildEntrySections");
+    const connection = vi.spyOn(harness.store, "connectionForWorkspace");
+    const notifyTree = treeNotifier(harness.store);
+    try {
+      const { container } = await harness.mount();
+      const entry = await waitFor(() => {
+        const node = container.querySelector(".scroll [data-find-entry]");
+        expect(node?.textContent).toBeTruthy();
+        return node;
+      });
+      expect(build).toHaveBeenCalled();
+      build.mockClear();
+      for (const status of ["reconnecting", "live"] as const) {
+        connection.mockClear().mockReturnValue(status);
+        notifyTree();
+        expect(connection).toHaveBeenCalled();
+        expect(build).not.toHaveBeenCalled();
+        expect(container.querySelector(".scroll [data-find-entry]")).toBe(entry);
+      }
+    } finally {
+      harness.dispose();
+    }
+  });
+
   it("pins a native transcript selection exactly once until cleared or unmounted", async () => {
     const harness = mountConversationWithClient((base) => base);
     const pin = vi.spyOn(harness.store, "setConversationSelection");
@@ -816,6 +919,484 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       ]);
     } finally {
       selection.removeAllRanges();
+      harness.dispose();
+    }
+  });
+
+  function needleTurns(agentId: string, indices: number[], total: number, text = "needle needle"): CoreConversation {
+    const first = indices[0]!;
+    const last = indices.at(-1)!;
+    return {
+      agentId,
+      turns: indices.map((index) => ({
+        id: `t${index}`,
+        agentId,
+        index,
+        status: "completed",
+        startedAt: index,
+        endedAt: index,
+        message: null,
+      })),
+      items: indices.map((index) => ({
+        id: `i${index}`,
+        agentId,
+        turnId: `t${index}`,
+        order: 1,
+        createdAt: index,
+        kind: "agent_message",
+        text,
+        streaming: false,
+      })),
+      hasMore: first > 1,
+      oldestTurnIndex: first,
+      hasNewer: last < total,
+      newestTurnIndex: last,
+      seq: 1,
+    };
+  }
+
+  function needleHit(turnIndex: number): ConversationSearchPage["hits"][number] {
+    return {
+      turnId: `t${turnIndex}`,
+      turnIndex,
+      itemId: `i${turnIndex}`,
+      kind: "agent_message",
+      field: "assistant",
+      matchCountInItem: 2,
+      snippet: "needle needle",
+      highlights: [
+        [0, 6],
+        [7, 13],
+      ],
+      timestamp: 1,
+    };
+  }
+
+  it.each(["local", "remote"])("navigates exact %s subagent hits past the five-row fold", async (mode) => {
+    const remote = mode === "remote";
+    const turn = remote ? 2 : 1;
+    const search = vi.fn(
+      async (agentId: string, query: string): Promise<ConversationSearchPage> => ({
+        agentId,
+        query,
+        offset: 0,
+        totalItems: 2,
+        totalOccurrences: 2,
+        truncated: false,
+        hits: [6, 7].map((n): ConversationSearchPage["hits"][number] => ({
+          ...needleHit(turn),
+          itemId: `sub-${n}`,
+          kind: "subagent",
+          field: "tool",
+          matchCountInItem: 1,
+          snippet: "needle",
+          highlights: [[0, 6]],
+        })),
+      }),
+    );
+    const harness = mountConversationWithClient((base) => ({
+      ...base,
+      searchConversation: search,
+      async conversation(agentId): Promise<CoreConversation> {
+        return {
+          ...needleTurns(agentId, [turn], turn),
+          items: Array.from(
+            { length: 7 },
+            (_, i): Item => ({
+              kind: "subagent",
+              id: `sub-${i + 1}`,
+              subagentId: `native-${i + 1}`,
+              agentId,
+              turnId: `t${turn}`,
+              order: i,
+              createdAt: turn,
+              parentToolCallId: null,
+              status: "completed",
+              title: `Task ${i + 1}`,
+              summary: i >= 5 ? `needle ${i + 1}` : null,
+            }),
+          ),
+        };
+      },
+    }));
+    try {
+      const { container } = await harness.mount();
+      const rows = () => container.querySelectorAll(".orch-subagent.is-batch .orch-deleg-row");
+      await waitFor(() => expect(rows()).toHaveLength(5));
+      const first = rows()[0];
+      expect(container.querySelectorAll('[data-find-entry="sub-1"]')).toHaveLength(1);
+      const toggle = () => fireEvent.click(container.querySelector(".orch-subagent .orch-more-btn")!);
+      const scroll = vi.spyOn(await import("./thread-find.ts"), "scrollToFindMatch").mockReturnValue(true);
+      const open = async () => {
+        fireEvent.keyDown(container.querySelector(".conv")!, { key: "f", code: "KeyF", ...primaryModifier() });
+        const input = await screen.findByPlaceholderText("Find in conversation…");
+        fireEvent.change(input, { target: { value: "needle" } });
+        return input;
+      };
+      const selected = (n: number) =>
+        waitFor(() => {
+          expect(container.querySelector(".conv-findbar-count")?.textContent).toBe(`${n - 5} / 2`);
+          const row = container.querySelector(`.orch-deleg-row[data-find-entry="sub-${n}"]`);
+          expect(row?.textContent).toContain(`needle ${n}`);
+          expect(row?.getAttribute("data-find-hit")).toBe("active");
+          expect(container.querySelectorAll('[data-find-hit="active"]')).toHaveLength(1);
+          expect(scroll.mock.calls.at(-1)?.[1]).toBe(row);
+        });
+      const input = await open();
+      await selected(6);
+      expect(rows()[6]?.getAttribute("data-find-hit")).toBe("match");
+      toggle();
+      expect(rows()).toHaveLength(5);
+      for (const [shiftKey, target] of [
+        [false, 7],
+        [true, 6],
+        [true, 7],
+        [false, 6],
+      ] as const) {
+        fireEvent.keyDown(input, { key: "Enter", shiftKey });
+        await selected(target);
+      }
+      expect(search).toHaveBeenCalledTimes(remote ? 1 : 0);
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(rows()).toHaveLength(5);
+      expect(rows()[0]).toBe(first);
+      expect(container.querySelector("[data-find-hit]")).toBeNull();
+
+      toggle();
+      expect(rows()).toHaveLength(7);
+      scroll.mockClear();
+      const reopened = await open();
+      await selected(6);
+      toggle();
+      expect(rows()).toHaveLength(5);
+      fireEvent.keyDown(reopened, { key: "Escape" });
+      expect(rows()).toHaveLength(7);
+      expect(container.querySelector("[data-find-hit]")).toBeNull();
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  function pagedConversation(
+    intercept?: (options: ConversationSearchOptions, result: ConversationSearchPage) => Promise<ConversationSearchPage>,
+  ) {
+    const requests: ConversationSearchOptions[] = [];
+    const turns: number[] = [];
+    const harness = mountConversationWithClient((base) => ({
+      ...base,
+      async conversation(agentId, options): Promise<CoreConversation> {
+        const opts = options && !(options instanceof AbortSignal) ? options : {};
+        const index = opts.aroundTurn ?? 1;
+        if (opts.aroundTurn) turns.push(index);
+        if (opts.beforeTurn === 405) {
+          return needleTurns(
+            agentId,
+            Array.from({ length: 404 }, (_, i) => i + 1),
+            405,
+          );
+        }
+        return needleTurns(agentId, [index], 405);
+      },
+      async searchConversation(agentId, query, options: ConversationSearchOptions = {}) {
+        requests.push(options);
+        const { page, anchorItemId, limit = 200 } = options;
+        const anchor = Number(anchorItemId?.slice(1));
+        const end = page === "before" ? anchor - 1 : 405;
+        const offset =
+          page === "before" || page === "last"
+            ? Math.max(0, end - limit)
+            : page === "at"
+              ? anchor - 1
+              : page === "after"
+                ? anchor
+                : 0;
+        const result: ConversationSearchPage = {
+          agentId,
+          query,
+          offset,
+          totalItems: 405,
+          totalOccurrences: 810,
+          truncated: true,
+          hits: Array.from({ length: Math.min(limit, end - offset) }, (_, i) => needleHit(offset + i + 1)),
+        };
+        return intercept ? intercept(options, result) : result;
+      },
+    }));
+    return {
+      ...harness,
+      requests,
+      turns,
+      async open() {
+        const { container, agentId } = await harness.mount();
+        await waitFor(() => expect(container.querySelector('[data-find-entry="i1"]')).toBeTruthy());
+        fireEvent.keyDown(container.querySelector(".conv")!, { key: "f", code: "KeyF", ...primaryModifier() });
+        const input = await screen.findByPlaceholderText("Find in conversation…");
+        const change = (value: string) => fireEvent.change(input, { target: { value } });
+        const step = (shiftKey = false) => fireEvent.keyDown(input, { key: "Enter", shiftKey });
+        const count = () => container.querySelector(".conv-findbar-count");
+        const selected = (n: number, rank: string | number = n) =>
+          waitFor(() => {
+            expect(count()?.textContent).toBe(`${rank} / 405`);
+            expect(container.querySelector(`[data-find-entry="i${n}"]`)?.getAttribute("data-find-hit")).toBe("active");
+          });
+        const jump = (n: number) =>
+          act(() => {
+            requestConversationJump({ agentId, query: "needle", itemId: `i${n}`, turnIndex: n });
+          });
+        change("needle");
+        await selected(1);
+        return { agentId, container, input, count, change, step, selected, jump };
+      },
+    };
+  }
+
+  it.each([false, true])("keeps the selected message when earlier history loads (extra hit: %s)", async (extraHit) => {
+    const search = vi.fn(
+      async (agentId: string, query: string): Promise<ConversationSearchPage> => ({
+        agentId,
+        query,
+        totalItems: 2,
+        totalOccurrences: 4,
+        truncated: false,
+        hits: [needleHit(2), needleHit(3)],
+      }),
+    );
+    const harness = mountConversationWithClient((base) => ({
+      ...base,
+      searchConversation: search,
+      async conversation(agentId, options) {
+        const opts = options && !(options instanceof AbortSignal) ? options : {};
+        if (!opts.beforeTurn) return needleTurns(agentId, [2, 3], 3);
+        return needleTurns(agentId, [1], 3, extraHit ? "needle" : "other");
+      },
+    }));
+    try {
+      const { agentId, container } = await harness.mount();
+      await waitFor(() => expect(container.querySelector('[data-find-entry="i2"]')).toBeTruthy());
+      fireEvent.keyDown(container.querySelector(".conv")!, { key: "f", code: "KeyF", ...primaryModifier() });
+      const input = await screen.findByPlaceholderText("Find in conversation…");
+      fireEvent.change(input, { target: { value: "needle" } });
+      const selected = (id: string, rank: string) =>
+        waitFor(() => {
+          expect(container.querySelector(".conv-findbar-count")?.textContent).toBe(rank);
+          expect(container.querySelector(`[data-find-entry="${id}"]`)?.getAttribute("data-find-hit")).toBe("active");
+        });
+      await selected("i2", "1 / 2");
+      fireEvent.keyDown(input, { key: "Enter" });
+      await selected("i3", "2 / 2");
+      const target = container.querySelector('[data-find-entry="i3"]');
+      await act(async () => harness.store.loadOlderTurns!(agentId));
+      expect(harness.store.getConversation!(agentId)?.hasMore).toBe(false);
+      await selected("i3", extraHit ? "3 / 3" : "2 / 2");
+      expect(container.querySelector('[data-find-entry="i3"]')).toBe(target);
+      fireEvent.keyDown(input, { key: "Enter" });
+      await selected(extraHit ? "i1" : "i2", extraHit ? "1 / 3" : "1 / 2");
+      expect(search).toHaveBeenCalledOnce();
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("resumes the offline selection by ID and resets it when the grant changes", async () => {
+    const harness = pagedConversation();
+    const notifyTree = treeNotifier(harness.store);
+    const connection = vi.spyOn(harness.store, "connectionForWorkspace");
+    try {
+      const { container, count, step, selected, jump } = await harness.open();
+      step();
+      await selected(2);
+      connection.mockReturnValue("reconnecting");
+      notifyTree();
+      expect(count()?.textContent).toBe("1 / 1");
+      expect(container.textContent).toContain("Searching loaded messages only.");
+      connection.mockReturnValue("live");
+      notifyTree();
+      await selected(2);
+      expect(harness.requests.at(-1)).toMatchObject({ page: "at", anchorItemId: "i2" });
+      jump(3);
+      await selected(3);
+      vi.spyOn(harness.store, "scopeForResource").mockReturnValue({
+        hostId: "test",
+        dataEpoch: "epoch",
+        grantId: "another-grant",
+      });
+      notifyTree();
+      await selected(1);
+      expect(harness.requests.at(-1)?.page).toBe("first");
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("keeps the last page's global position when switching to local find", async () => {
+    const harness = pagedConversation();
+    try {
+      const { agentId, input, count, step, selected } = await harness.open();
+      step(true);
+      await selected(405);
+      await act(async () => harness.store.loadOlderTurns!(agentId));
+      expect(harness.store.getConversation!(agentId)?.hasMore).toBe(false);
+      expect(count()?.textContent).toBe("405 / 405");
+      step(true);
+      expect(count()?.textContent).toBe("404 / 405");
+      expect(harness.requests.map((r) => r.page)).toEqual(["first", "last"]);
+      expect(document.activeElement).toBe(input);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("pages full-history find over 405 identical messages, wraps to the true last hit and keeps keyboard focus", async () => {
+    const harness = pagedConversation();
+    try {
+      const { input, count, step, selected, jump } = await harness.open();
+      expect(count()?.getAttribute("aria-label")).toBe("Matching item 1 of 405 · Occurrences 810");
+      expect(document.activeElement).toBe(input);
+      step(true);
+      await selected(405);
+      step();
+      await selected(1);
+      jump(201);
+      await selected(201);
+      step(true);
+      await selected(200);
+      step();
+      await selected(201);
+      step();
+      await selected(202);
+      expect(document.activeElement).toBe(input);
+      expect(harness.requests.map((r) => [r.page, r.anchorItemId])).toEqual([
+        ["first", undefined],
+        ["last", undefined],
+        ["first", undefined],
+        ["at", "i201"],
+        ["before", "i201"],
+        ["after", "i200"],
+      ]);
+      expect(harness.requests.every((r) => r.limit === 200)).toBe(true);
+      expect(harness.turns).toEqual([405, 1, 201, 200, 201, 202]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("pages full-history find without publishing stale reads on reversal, rapid typing or close", async () => {
+    const stale: (() => void)[] = [];
+    const harness = pagedConversation(async (options, result) => {
+      if (options.page === "last") await new Promise<void>((resolve) => stale.push(resolve));
+      return result;
+    });
+    try {
+      const { input, change, step, selected, count } = await harness.open();
+      step(true);
+      step();
+      await selected(1);
+      expect(harness.requests[1]?.signal?.aborted).toBe(true);
+      step(true);
+      for (let i = 0; i < 9; i++) change(`need${i}`);
+      change("needle");
+      await selected(1);
+      expect(harness.requests[2]?.signal?.aborted).toBe(true);
+      step(true);
+      step(true);
+      expect(stale).toHaveLength(3);
+      await act(async () => {
+        stale[2]!();
+      });
+      await selected(404);
+      await act(async () => {
+        stale[1]!();
+        stale[0]!();
+      });
+      await selected(404);
+      expect(harness.turns).toEqual([404]);
+      expect(harness.requests.map((r) => r.page)).toEqual(["first", "last", "last", "first", "last"]);
+      change("new");
+      await selected(1);
+      expect(harness.requests).toHaveLength(6);
+      step(true);
+      expect(stale).toHaveLength(4);
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(harness.requests.at(-1)?.signal?.aborted).toBe(true);
+      await act(async () => {
+        stale.at(-1)!();
+      });
+      expect(count()).toBeNull();
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("pages full-history find with a visible limit on legacy Hosts and preserves an out-of-page jump", async () => {
+    let first: ConversationSearchResponse | undefined;
+    const harness = pagedConversation(async (_options, { offset: _offset, ...response }) => {
+      first ??= response;
+      return first;
+    });
+    try {
+      const { container, step, selected, jump } = await harness.open();
+      expect(container.textContent).toContain("This Host limits navigation to the first 200 results.");
+      step(true);
+      await selected(200);
+      step();
+      await selected(1);
+      expect(harness.requests).toHaveLength(1);
+      jump(405);
+      await selected(405, "–");
+      step();
+      await selected(1);
+      expect(harness.requests).toHaveLength(2);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("pages full-history find after a retry or deleted anchor and drops hits on loss of access", async () => {
+    let failed = false;
+    let denied = false;
+    const harness = pagedConversation(async (options, result) => {
+      if (options.page === "last" && !failed) {
+        failed = true;
+        throw new HostRequestError(409, "conflict", "Conversation changed during search");
+      }
+      if (options.page === "before") throw new HostRequestError(409, "search_anchor_gone", "Anchor deleted");
+      if (options.page === "first" && failed && !denied) {
+        denied = true;
+        throw new HostRequestError(403, "forbidden", "Access revoked");
+      }
+      return result;
+    });
+    try {
+      const { container, input, step, selected, jump, count } = await harness.open();
+      step(true);
+      const retry = await screen.findByRole("button", { name: "Retry" });
+      fireEvent.click(retry);
+      await selected(405);
+      expect(document.activeElement).toBe(input);
+      jump(250);
+      await selected(250);
+      step(true);
+      await selected(405);
+      step();
+      await waitFor(() => expect(container.textContent).toContain("Couldn’t load search results."));
+      expect(count()?.textContent).toBe("");
+      expect(container.querySelector('[data-find-hit="active"]')).toBeNull();
+      expect(harness.requests.map((r) => r.page)).toEqual([
+        "first",
+        "last",
+        "last",
+        "at",
+        "before",
+        "before",
+        "last",
+        "first",
+      ]);
+      expect(harness.requests.slice(4, 6).map((r) => r.anchorItemId)).toEqual(["i250", "i251"]);
+      fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+      await selected(1);
+      expect(harness.requests.at(-1)?.page).toBe("first");
+      expect(harness.requests.at(-1)?.anchorItemId).toBeUndefined();
+    } finally {
       harness.dispose();
     }
   });
@@ -1005,9 +1586,11 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       const loadNewer = screen.getByRole("button", { name: "Load newer turns" });
       fireEvent.click(loadNewer);
       expect(loadNewer.getAttribute("aria-busy")).toBe("true");
+      expect(loadNewer.hasAttribute("data-loading")).toBe(false);
       expect(loadNewer.querySelector(".loading-dots")).toBeNull();
       await waitFor(() => expect(convCalls.some((c) => c.afterTurn === 20)).toBe(true));
       await waitFor(() => expect(loadNewer.querySelector(".loading-dots")).toBeTruthy());
+      expect(loadNewer.hasAttribute("data-loading")).toBe(true);
       expect(screen.getByRole("button", { name: "Load newer turns" })).toBe(loadNewer);
       expect(loadNewer.querySelector(".spin")).toBeNull();
       finishNewer();
@@ -1542,7 +2125,7 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
               createdAt: 1600,
               kind: "error",
               code: "internal",
-              message: "quartz panic error",
+              message: "panic error\n    at quartz (file:1:2)",
               retryable: false,
             },
             {
@@ -1593,15 +2176,43 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       await waitFor(() => expect(container.querySelector(".conv-findbar-count")?.textContent).toBe("1 / 1"));
       expect(container.querySelector('[data-find-entry="tc-sc"]')?.getAttribute("data-find-hit")).toBe("active");
 
-      // Errors scope: only error card (1 / 1)
+      const details = container.querySelector<HTMLDetailsElement>('[data-find-entry="err-sc"] .err-details')!;
+      expect(details.open).toBe(false);
+
+      // The hit only exists in the stack, not in the one-line summary.
       fireEvent.click(screen.getByRole("button", { name: "Errors" }));
       await waitFor(() => expect(container.querySelector(".conv-findbar-count")?.textContent).toBe("1 / 1"));
       expect(container.querySelector('[data-find-entry="err-sc"]')?.getAttribute("data-find-hit")).toBe("active");
+
+      expect(details.open).toBe(true);
+      expect(details.querySelector("pre")?.textContent).toContain("at quartz");
+      // A native toggle notification for the automatic change is not a user preference.
+      fireEvent(details, new Event("toggle"));
+      expect(details.open).toBe(true);
 
       // Thinking scope: only reasoning card (1 / 1), auto-expanded
       fireEvent.click(screen.getByRole("button", { name: "Thinking" }));
       await waitFor(() => expect(container.querySelector(".conv-findbar-count")?.textContent).toBe("1 / 1"));
       expect(container.querySelector('[data-find-entry="r-sc"]')?.getAttribute("data-find-hit")).toBe("active");
+      expect(details.open).toBe(false);
+
+      const setDetails = (open: boolean) => {
+        details.open = open;
+        fireEvent(details, new Event("toggle"));
+      };
+      // A pre-existing manual preference survives a temporary collapse on a hit.
+      setDetails(true);
+      fireEvent.click(screen.getByRole("button", { name: "Errors" }));
+      await waitFor(() => expect(details.closest(".fail")?.getAttribute("data-find-hit")).toBe("active"));
+      setDetails(false);
+      expect(details.open).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "Thinking" }));
+      await waitFor(() => expect(details.open).toBe(true));
+      setDetails(false);
+      fireEvent.click(screen.getByRole("button", { name: "Errors" }));
+      await waitFor(() => expect(details.open).toBe(true));
+      fireEvent.keyDown(findInput, { key: "Escape" });
+      await waitFor(() => expect(details.open).toBe(false));
     } finally {
       harness.dispose();
     }

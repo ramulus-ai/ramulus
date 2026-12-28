@@ -88,3 +88,12 @@ it("preloads the Relay entry for a remote build even at the root URL", () => {
   expect(result.modules).toContain("relay.js");
   expect(result.fetch).not.toHaveBeenCalled();
 });
+
+it.each(["/s/public1#k=fragment", "/s/", "/s/short", "/S/invalid/path"])("skips all Workbench hints on %s", (url) => {
+  for (const remote of [false, true]) {
+    const result = boot(url, { remote, blocked: true });
+    expect(result.modules).toEqual([]);
+    expect(result.fetch).not.toHaveBeenCalled();
+    expect(result.snapshot).toBeUndefined();
+  }
+});

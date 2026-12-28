@@ -6,6 +6,7 @@ import { ChangesPanel, Conversation, DiffView, FileView, NewAgentDraft } from ".
 import { DocumentPreview, SourcePreview } from "../preview/lazy-previews.ts";
 import {
   FILE_RESOURCE_STALE_MS,
+  prefetchWorkbenchTab,
   prefetchWorkspaceDiff,
   prefetchWorkspaceFile,
   resetFilePreloadForTest,
@@ -28,6 +29,27 @@ describe("file-preload engine & frame-0 hydration", () => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
     resetFileSessionsForTest();
+  });
+
+  it("warms conversation code on tab intent without a second read or a speculative slow-link download", () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    const load = vi.spyOn(store, "loadConversation");
+    const preload = vi.spyOn(Conversation, "preload").mockResolvedValue();
+    try {
+      vi.stubGlobal("navigator", { connection: { saveData: true } });
+      prefetchWorkbenchTab(store, "agent:a-1", "hover");
+      expect(preload).not.toHaveBeenCalled();
+      prefetchWorkbenchTab(store, "agent:a-1", "commit");
+      expect(preload).toHaveBeenCalledOnce();
+      vi.stubGlobal("navigator", { connection: { effectiveType: "4g" } });
+      prefetchWorkbenchTab(store, "agent:a-1", "hover");
+      expect(preload).toHaveBeenCalledTimes(2);
+      expect(load).not.toHaveBeenCalled();
+    } finally {
+      store.dispose?.();
+      client.dispose();
+    }
   });
 
   it("stages visible work separately and waits for foreground before warming file views", async () => {

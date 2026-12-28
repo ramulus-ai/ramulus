@@ -224,6 +224,8 @@ export const Conversation = z.object({
   incremental: z.boolean().optional(),
   /** Item IDs removed since `sinceSeq` when `incremental` is true. */
   removedItemIds: z.array(Id).optional(),
+  /** Upserts that follow a deletion of the same ID. Discard any previous hydration and terminal status. */
+  recreatedItemIds: z.array(Id).optional(),
 });
 export type Conversation = z.infer<typeof Conversation>;
 

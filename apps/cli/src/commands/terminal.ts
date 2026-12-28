@@ -1,4 +1,5 @@
 // Host-managed Terminal CLI commands (named/reusable PTYs, signals, keys, cursor reads, SSE wait).
+import { setTimeout as delay } from "node:timers/promises";
 import {
   inspectTerminalActivityHooks,
   installTerminalActivityHooks,
@@ -30,12 +31,45 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
 
 const VALID_SIGNALS = new Set(["SIGINT", "SIGTERM", "SIGKILL"]);
 const WAIT_WINDOW_MAX_CHARS = 64 * 1024;
+const WAIT_RETRY_MS = 50;
 const ANSI_STRIP_RE =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences for terminal wait matching
   /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
 
 function stripAnsiForMatch(text: string): string {
   return text.replace(ANSI_STRIP_RE, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+// Preserve the existing 64 Ki character window and line context. A plain
+// literal can only become a match in the new chunk or across its left edge.
+// Accumulate small blocks so a miss never flattens the entire recent output.
+function waitMatcher(pattern: string, regex: RegExp) {
+  let window = "";
+  if (pattern.length > 1024 || /[.*+?^${}()|[\]\\]/.test(pattern)) {
+    return (chunk: string) => {
+      window = (window + chunk).slice(-WAIT_WINDOW_MAX_CHARS);
+      return regex.test(window) ? window : null;
+    };
+  }
+  const blocks: string[] = [];
+  let length = 0;
+  let overlap = "";
+  return (chunk: string) => {
+    if (!chunk) return null;
+    const next = chunk.slice(-WAIT_WINDOW_MAX_CHARS);
+    const last = blocks.at(-1);
+    if (last && last.length + next.length <= 1024) blocks[blocks.length - 1] = last + next;
+    else blocks.push(next);
+    length += next.length;
+    while (blocks[0] && length - blocks[0].length >= WAIT_WINDOW_MAX_CHARS) {
+      length -= blocks[0].length;
+      blocks.shift();
+    }
+    const edge = (overlap + next).slice(-WAIT_WINDOW_MAX_CHARS);
+    if (edge.includes(pattern)) return blocks.join("").slice(-WAIT_WINDOW_MAX_CHARS);
+    if (pattern.length > 1) overlap = edge.slice(1 - pattern.length);
+    return null;
+  };
 }
 
 function formatTerminalRow(t: {
@@ -366,76 +400,88 @@ export function registerTerminalCommands(registry: CommandRegistry): void {
       const stripAnsi = parsed.flags.has("strip-ansi") ? flagBool(parsed, "strip-ansi") : true;
       const target = await resolveSingleTarget(parsed, env);
       const controller = new AbortController();
+      const { signal } = controller;
+      const deadline = Date.now() + timeoutMs;
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         let since = explicitSince;
-        if (fromEnd && since === undefined && target.client.terminalBuffer) {
-          const snapBuf = await target.client.terminalBuffer(id, { tailLines: 1, signal: controller.signal });
-          since = snapBuf.cursor ?? snapBuf.info.cursor ?? 0;
-        }
-        let acc = "";
-        let lastCursor = since ?? 0;
-        for await (const msg of target.client.streamTerminal(
-          id,
-          controller.signal,
-          since !== undefined ? { since } : undefined,
-        )) {
-          if (msg.type === "data") {
-            if (msg.cursor !== undefined) lastCursor = msg.cursor;
-            const chunk = stripAnsi ? stripAnsiForMatch(msg.data) : msg.data;
-            acc += chunk;
-            if (acc.length > WAIT_WINDOW_MAX_CHARS) {
-              acc = acc.slice(-WAIT_WINDOW_MAX_CHARS);
-            }
-            if (regex && regex.test(acc)) {
-              controller.abort();
-              const lines = acc.split("\n");
-              const matchedLine = [...lines].reverse().find((l) => regex.test(l)) ?? "";
-              const tail = lines.slice(-12).join("\n");
-              return {
-                data: {
-                  matched: true,
-                  terminalId: id,
-                  pattern: patternRaw,
-                  matchedLine,
-                  tail,
-                  cursor: lastCursor,
-                },
-                renderText: () => `Matched /${patternRaw}/ on ${id}: ${matchedLine}`,
-              };
-            }
-          } else if (msg.type === "exit") {
-            if (waitExit) {
-              return {
-                data: { exited: true, terminalId: id, exitCode: msg.exitCode, cursor: lastCursor },
-                renderText: () => `Terminal ${id} exited (${msg.exitCode})`,
-              };
-            }
-            throw new CliError({
-              exitCode: EXIT_CONFLICT,
-              code: "terminal_exited",
-              message: `Terminal ${id} exited (${msg.exitCode}) before matching pattern`,
-            });
+        if (fromEnd && since === undefined) {
+          if (regex && target.client.terminalBuffer) {
+            const snapBuf = await target.client.terminalBuffer(id, { tailLines: 1, signal });
+            since = snapBuf.cursor ?? snapBuf.info.cursor ?? 0;
+          } else {
+            since = (await target.client.getTerminal?.(id, signal))?.cursor;
           }
         }
-        throw new CliError({
-          exitCode: EXIT_CONFLICT,
-          code: "wait_timeout",
-          message: `Timed out waiting for terminal ${id}`,
-        });
-      } catch (err) {
-        if (controller.signal.aborted && !(err instanceof CliError)) {
-          throw new CliError({
-            exitCode: EXIT_CONFLICT,
-            code: "wait_timeout",
-            message: `Timed out waiting for terminal ${id}`,
-          });
+        let match = regex && patternRaw ? waitMatcher(patternRaw, regex) : null;
+        let retryMs = WAIT_RETRY_MS;
+        while (!signal.aborted && Date.now() < deadline) {
+          const startCursor = since;
+          let canResumeMatch = true;
+          const stream = target.client.streamTerminal(id, signal, since !== undefined ? { since } : undefined);
+          for await (const msg of stream) {
+            if (signal.aborted) break;
+            if (msg.type === "data") {
+              if (msg.cursor !== undefined) {
+                if (since !== undefined && msg.cursor <= since) continue;
+                since = msg.cursor;
+              }
+              if (!match || !regex) continue;
+              canResumeMatch = msg.cursor !== undefined;
+              // Never join two parts of a pattern across lost PTY output.
+              if (msg.truncated && patternRaw) match = waitMatcher(patternRaw, regex);
+              const acc = match(stripAnsi ? stripAnsiForMatch(msg.data) : msg.data);
+              if (acc !== null) {
+                const lines = acc.split("\n");
+                const matchedLine = [...lines].reverse().find((l) => regex.test(l)) ?? "";
+                const tail = lines.slice(-12).join("\n");
+                return {
+                  data: {
+                    matched: true,
+                    terminalId: id,
+                    pattern: patternRaw,
+                    matchedLine,
+                    tail,
+                    cursor: since ?? 0,
+                  },
+                  renderText: () => `Matched /${patternRaw}/ on ${id}: ${matchedLine}`,
+                };
+              }
+            } else if (msg.type === "exit") {
+              if (waitExit) {
+                return {
+                  data: { exited: true, terminalId: id, exitCode: msg.exitCode, cursor: since ?? 0 },
+                  renderText: () => `Terminal ${id} exited (${msg.exitCode})`,
+                };
+              }
+              throw new CliError({
+                exitCode: EXIT_CONFLICT,
+                code: "terminal_exited",
+                message: `Terminal ${id} exited (${msg.exitCode}) before matching pattern`,
+              });
+            }
+          }
+          // A clean EOF can precede the PTY exit. Resume without extending the original timeout.
+          const remaining = deadline - Date.now();
+          if (signal.aborted || remaining <= 0) break;
+          // A cursorless Host may replay the whole buffer on the next attachment.
+          if (!canResumeMatch && patternRaw && regex) match = waitMatcher(patternRaw, regex);
+          if (since !== startCursor) retryMs = WAIT_RETRY_MS;
+          await delay(Math.min(retryMs, remaining), undefined, { signal });
+          retryMs = Math.min(1_000, retryMs * 2);
         }
-        throw err;
+      } catch (err) {
+        if (!signal.aborted || err instanceof CliError) throw err;
       } finally {
         clearTimeout(timer);
+        controller.abort();
         target.close();
       }
+      throw new CliError({
+        exitCode: EXIT_CONFLICT,
+        code: "wait_timeout",
+        message: `Timed out waiting for terminal ${id}`,
+      });
     },
   });
 

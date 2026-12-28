@@ -3,8 +3,9 @@
 // Metadata and workspace/agent ownership live in SQLite `attachments` table.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { access, mkdir, rename, writeFile } from "node:fs/promises";
+import { access, mkdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import type { AttachmentKind, AttachmentRef, ResolvedAttachment } from "@ramulus/core";
 import { newId } from "../util/ids.ts";
 import type { Db } from "./db.ts";
@@ -184,6 +185,13 @@ export interface CreateAttachmentInput {
   lineCount?: number | null;
 }
 
+interface UploadFile {
+  dir: string;
+  path: string;
+  bytes: Buffer;
+  staged?: string;
+}
+
 export interface StoredAttachment {
   ref: AttachmentRef;
   workspaceId: string;
@@ -305,17 +313,64 @@ function sanitizeLqip(raw: string | null | undefined): string | null {
   return trimmed;
 }
 
-function parseMeta(raw: string | null): AttachmentMeta {
-  if (!raw) return {};
+// SQL NULL is a valid legacy row. Keep a failed decode distinct so GC can
+// retain files when a live row's references cannot be determined.
+function parseMeta(raw: string | null): AttachmentMeta | null {
+  if (raw === null) return {};
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as AttachmentMeta) : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as AttachmentMeta) : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
+const GC_BATCH_SIZE = 128;
+const GC_MAX_AGE_MS = 24 * 60 * 60_000;
+const GC_PAGE_SIZE = 64;
+const GC_RETIRE_GROUP = 2;
+const GC_SLICE_MS = 3;
+const GC_STEPS_PER_SLICE = 4;
+const GC_KEY = "storage.attachments.gc.";
+const GC_FILENAME = /^([a-f0-9]{64})(\.thumb)?\.([a-z0-9]{1,10})$/;
+// An upload's bounded metadata fits even with JSON escaping. Treat oversized
+// legacy values as unreadable without materializing them on the event loop.
+const GC_META = "CASE WHEN octet_length(meta_json) > 32768 THEN '' ELSE meta_json END AS meta_json";
+const BLOB_HASH = /^[a-f0-9]{64}$/;
+
+type GcRow = Pick<AttachmentRow, "id" | "sha256" | "kind" | "name" | "mime" | "meta_json"> & { rowid: bigint };
+interface Orphan {
+  id: string;
+  names: string[];
+}
+type GcFiles = Map<string, Set<string>>;
+// An absent name has a live owner. A null path needs another check after
+// unreadable metadata is repaired. Only a verified path may be unlinked.
+type UnlinkPlan = Map<string, string | null>;
+
+// Like the Host snapshot revision, observe direct writes on this connection
+// without invalidating a scan on unrelated conversation traffic. A deletion
+// cannot add a reference. The temporary triggers die with the connection.
+const attachmentRevisions = new WeakMap<Db, { value: number }>();
+function attachmentRevision(db: Db): { value: number } {
+  const existing = attachmentRevisions.get(db);
+  if (existing) return existing;
+  const revision = { value: 0 };
+  db.function("ramulus_attachment_changed", () => ++revision.value);
+  for (const action of ["INSERT", "UPDATE"]) {
+    db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS attachment_gc_${action} AFTER ${action} ON main.attachments
+      BEGIN SELECT ramulus_attachment_changed(); END`);
+  }
+  attachmentRevisions.set(db, revision);
+  return revision;
+}
+
 export class AttachmentStore {
+  // Avoid restaging files in use by this store. Other connections coordinate
+  // through the writer lock at publication and unlink.
+  private readonly writing = new Map<string, number>();
+  private collecting?: Promise<void> | undefined;
+  private retryAfter = "";
   private readonly db: Db;
   private readonly root: string;
   private readonly now: () => number;
@@ -337,16 +392,15 @@ export class AttachmentStore {
     return join(this.root, sha256.slice(0, 2), `${sha256}.thumb.${ext}`);
   }
 
-  private storedExt(row: Pick<AttachmentRow, "kind" | "name" | "mime" | "meta_json">): string {
-    const meta = parseMeta(row.meta_json);
+  private storedExt(row: Pick<AttachmentRow, "kind" | "name" | "mime">, meta: AttachmentMeta): string {
     if (meta.ext && ALLOWED_STORED_EXTENSIONS.has(meta.ext)) return meta.ext;
     return resolveAttachmentExtension(row.kind as AttachmentKind, normalizeMime(row.mime), row.name, false);
   }
 
   private toStored(row: AttachmentRow): StoredAttachment {
-    const meta = parseMeta(row.meta_json);
+    const meta: AttachmentMeta = parseMeta(row.meta_json) ?? {};
     const kind = row.kind as AttachmentKind;
-    const ext = this.storedExt(row);
+    const ext = this.storedExt(row, meta);
     const filePath = this.blobPath(row.sha256, ext);
     let tPath: string | null = null;
     let thumbMime: string | null = null;
@@ -400,7 +454,10 @@ export class AttachmentStore {
     if (!existsSync(stored.filePath)) return null;
     // Refresh timestamp on unbound rows so dedupe-reused attachments aren't prematurely swept by orphan GC.
     if (row.bound_at === null) {
-      this.db.stmt<[number, string]>("UPDATE attachments SET created_at = ? WHERE id = ?").run(this.now(), row.id);
+      const refreshed = this.db
+        .stmt<[number, string]>("UPDATE attachments SET created_at = ? WHERE id = ?")
+        .run(this.now(), row.id);
+      if (!refreshed.changes) return null; // Another connection already retired this row.
     }
     return stored.ref;
   }
@@ -485,7 +542,7 @@ export class AttachmentStore {
       )
       .get(workspaceId, sha256, input.kind, input.name);
     if (existing) {
-      const existingMeta = parseMeta(existing.meta_json);
+      const existingMeta: AttachmentMeta = parseMeta(existing.meta_json) ?? {};
       let metaUpdated = false;
       if (thumbSha && thumbMime && !existingMeta.thumbSha) {
         existingMeta.thumbSha = thumbSha;
@@ -568,45 +625,100 @@ export class AttachmentStore {
     return this.toStored(row).ref;
   }
 
-  create(workspaceId: string, input: CreateAttachmentInput): AttachmentRef {
+  private prepareUpload(workspaceId: string, input: CreateAttachmentInput) {
     const prepared = this.prepareAttachment(input);
-    mkdirSync(prepared.targetDir, { recursive: true, mode: 0o700 });
-    if (!existsSync(prepared.targetPath)) {
-      const tmp = `${prepared.targetPath}.${newId("tmp")}`;
-      writeFileSync(tmp, input.bytes, { mode: 0o600 });
-      renameSync(tmp, prepared.targetPath);
-    }
-    if (prepared.thumb) {
-      mkdirSync(prepared.thumb.dir, { recursive: true, mode: 0o700 });
-      if (!existsSync(prepared.thumb.path)) {
-        const tmp = `${prepared.thumb.path}.${newId("tmp")}`;
-        writeFileSync(tmp, prepared.thumb.bytes, { mode: 0o600 });
-        renameSync(tmp, prepared.thumb.path);
+    const files: UploadFile[] = [{ dir: prepared.targetDir, path: prepared.targetPath, bytes: input.bytes }];
+    if (prepared.thumb) files.push(prepared.thumb);
+    // GC uses the same SQLite writer lock. Only check paths and promote staged
+    // files here. Each missing file needs at most one write outside the lock.
+    const publish = this.db.transaction(() => {
+      const missing = files.filter((file) => !file.staged && !existsSync(file.path));
+      if (missing.length) return missing;
+      for (const file of files) {
+        if (file.staged) {
+          renameSync(file.staged, file.path);
+          delete file.staged;
+        }
       }
-    }
-    return this.commitAttachmentRow(workspaceId, input, prepared);
+      return this.commitAttachmentRow(workspaceId, input, prepared);
+    });
+    return {
+      files,
+      publish: () => {
+        // Nested immediate transactions are savepoints. Upgrade a deferred
+        // outer transaction to a writer without visiting or changing any row.
+        if (this.db.inTransaction) this.db.stmt("UPDATE attachments SET created_at = created_at WHERE 0").run();
+        return publish.immediate();
+      },
+    };
   }
 
-  /** Non-blocking file-I/O attachment creation for HTTP upload handlers so multi-MB writes never stall the Host event loop. */
-  async createAsync(workspaceId: string, input: CreateAttachmentInput): Promise<AttachmentRef> {
-    const prepared = this.prepareAttachment(input);
-    const writeBlobIfMissing = async (dir: string, targetPath: string, bytes: Buffer): Promise<void> => {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      const present = await access(targetPath).then(
-        () => true,
-        () => false,
-      );
-      if (present) return;
-      const tmp = `${targetPath}.${newId("tmp")}`;
-      await writeFile(tmp, bytes, { mode: 0o600 });
-      await rename(tmp, targetPath);
-    };
-    const writes: Promise<void>[] = [writeBlobIfMissing(prepared.targetDir, prepared.targetPath, input.bytes)];
-    if (prepared.thumb) {
-      writes.push(writeBlobIfMissing(prepared.thumb.dir, prepared.thumb.path, prepared.thumb.bytes));
+  create(workspaceId: string, input: CreateAttachmentInput): AttachmentRef {
+    const { files, publish } = this.prepareUpload(workspaceId, input);
+    try {
+      let result = publish();
+      while (Array.isArray(result)) {
+        for (const file of result) {
+          mkdirSync(file.dir, { recursive: true, mode: 0o700 });
+          file.staged = `${file.path}.${newId("tmp")}`;
+          writeFileSync(file.staged, file.bytes, { mode: 0o600 });
+        }
+        result = publish();
+      }
+      return result;
+    } finally {
+      this.discardStaged(files);
     }
-    await Promise.all(writes);
-    return this.commitAttachmentRow(workspaceId, input, prepared);
+  }
+
+  /** Keep multi-MB writes off the HTTP event loop and outside SQLite transactions. */
+  async createAsync(workspaceId: string, input: CreateAttachmentInput): Promise<AttachmentRef> {
+    const { files, publish } = this.prepareUpload(workspaceId, input);
+    const stage = async (missing: UploadFile[], probe: boolean) => {
+      const writes = await Promise.allSettled(
+        missing.map(async (file) => {
+          if (probe) {
+            await mkdir(file.dir, { recursive: true, mode: 0o700 });
+            const present = await access(file.path).then(
+              () => true,
+              () => false,
+            );
+            if (present) return;
+          }
+          file.staged = `${file.path}.${newId("tmp")}`;
+          await writeFile(file.staged, file.bytes, { mode: 0o600 });
+        }),
+      );
+      for (const write of writes) if (write.status === "rejected") throw write.reason;
+    };
+    for (const { path } of files) this.writing.set(path, (this.writing.get(path) ?? 0) + 1);
+    try {
+      await stage(files, true);
+      let result = publish();
+      while (Array.isArray(result)) {
+        await stage(result, false);
+        result = publish();
+      }
+      return result;
+    } finally {
+      this.discardStaged(files);
+      for (const { path } of files) {
+        const count = this.writing.get(path) ?? 0;
+        if (count <= 1) this.writing.delete(path);
+        else this.writing.set(path, count - 1);
+      }
+    }
+  }
+
+  private discardStaged(files: UploadFile[]): void {
+    for (const file of files) {
+      if (!file.staged) continue;
+      try {
+        unlinkSync(file.staged);
+      } catch {
+        /* Keep the original upload failure. */
+      }
+    }
   }
 
   /** Verify every attachment belongs to `workspaceId` and resolve on-disk path / inline text / cached extraction. */
@@ -710,76 +822,292 @@ export class AttachmentStore {
     for (const ref of refs) stmt.run(agentId, now, ref.id, workspaceId);
   }
 
-  /** Delete unbound attachments older than `maxAgeMs`; unlink physical blobs only when DB refcount hits zero. */
-  gcOrphans(maxAgeMs = 24 * 60 * 60_000): number {
-    const cutoff = this.now() - maxAgeMs;
-    const orphans = this.db
-      .stmt<[number], AttachmentRow>("SELECT * FROM attachments WHERE bound_at IS NULL AND created_at < ?")
-      .all(cutoff);
-    if (orphans.length === 0) return 0;
+  /** Startup and periodic maintenance share one cancellable pass. */
+  collectOrphans(signal: AbortSignal): Promise<void> {
+    this.collecting ??= this.collectBatches(signal).finally(() => {
+      this.collecting = undefined;
+    });
+    return this.collecting;
+  }
 
-    const del = this.db.stmt<[string]>("DELETE FROM attachments WHERE id = ?");
-    const checkBlobs = new Map<string, { sha256: string; ext: string }>();
-    const checkThumbs = new Map<string, { thumbSha: string; ext: string; legacySha: string | null }>();
-    const deletedShas = new Set<string>();
-
-    this.db.transaction(() => {
-      for (const row of orphans) {
-        del.run(row.id);
-        deletedShas.add(row.sha256);
-        const ext = this.storedExt(row);
-        checkBlobs.set(`${row.sha256}:${ext}`, { sha256: row.sha256, ext });
-        const meta = parseMeta(row.meta_json);
-        if (meta.thumbSha && meta.thumbMime) {
-          const tExt = ALLOWED_IMAGE_MIMES[meta.thumbMime] ?? "webp";
-          checkThumbs.set(`${meta.thumbSha}:${tExt}`, { thumbSha: meta.thumbSha, ext: tExt, legacySha: null });
-        } else if (meta.hasThumb) {
-          checkThumbs.set(`${row.sha256}:webp`, { thumbSha: row.sha256, ext: "webp", legacySha: row.sha256 });
+  private async collectBatches(signal: AbortSignal): Promise<void> {
+    if (signal.aborted || !this.db.open) return;
+    let deadline = performance.now() + GC_SLICE_MS;
+    const cutoff = this.now() - GC_MAX_AGE_MS;
+    const revision = attachmentRevision(this.db);
+    const start = revision.value;
+    let batch = this.orphanBatch(cutoff, GC_RETIRE_GROUP);
+    while (!signal.aborted && this.db.open && revision.value === start) {
+      for (let step = 0; step < GC_STEPS_PER_SLICE; step++) {
+        const result = batch.next();
+        if (result.done) {
+          if (result.value < GC_BATCH_SIZE) return;
+          batch = this.orphanBatch(cutoff, GC_RETIRE_GROUP);
+          break;
         }
+        if (signal.aborted || performance.now() >= deadline) break;
       }
-    })();
+      // Leave the remaining rows discoverable on cancellation or concurrent
+      // publication. The next maintenance pass starts from current references.
+      try {
+        await yieldTurn(undefined, { signal });
+      } catch (error) {
+        if (signal.aborted) return;
+        throw error;
+      }
+      deadline = performance.now() + GC_SLICE_MS;
+    }
+  }
 
-    // Only inspect remaining rows for the deleted sha256 hashes via the `attachments_sha256` index.
-    const bySha = this.db.stmt<[string], Pick<AttachmentRow, "kind" | "name" | "mime" | "meta_json">>(
-      "SELECT kind, name, mime, meta_json FROM attachments WHERE sha256 = ?",
+  /** Return the number of retired rows. Retrying prior file work adds no rows. */
+  gcOrphans(maxAgeMs = GC_MAX_AGE_MS): number {
+    const batch = this.orphanBatch(this.now() - maxAgeMs, GC_BATCH_SIZE);
+    let result = batch.next();
+    while (!result.done) result = batch.next();
+    return result.value;
+  }
+
+  private gcGuard() {
+    const revision = attachmentRevision(this.db);
+    const local = revision.value;
+    const version = this.db.stmt<[], { value: number }>("SELECT data_version AS value FROM pragma_data_version");
+    const start = version.get()?.value;
+    return () => start !== undefined && revision.value === local && version.get()?.value === start;
+  }
+
+  // Maintenance must not wait out the Host's busy timeout on the event loop.
+  // Restore the connection setting before returning control to other work.
+  private gcWrite<T>(write: () => T): T {
+    const timeout = this.db.pragma("busy_timeout", { simple: true }) as number;
+    try {
+      if (timeout) this.db.pragma("busy_timeout = 0");
+      return this.db.transaction(write).immediate();
+    } finally {
+      if (timeout && this.db.open) this.db.pragma(`busy_timeout = ${timeout}`);
+    }
+  }
+
+  /** One step handles a bounded page or retires a small group. No SQLite
+   * iterator or write transaction is held across a yield. */
+  private *orphanBatch(cutoff: number, deleteLimit: number): Generator<void, number> {
+    if (this.db.inTransaction) return 0;
+    // Snapshot old work first, but let fresh rows make progress even if an
+    // earlier unlink still fails. Page past deferred names on the next pass.
+    const queued = this.db
+      .stmt<[string, string, number], { key: string }>(
+        "SELECT key FROM host_kv WHERE key GLOB ? AND key > ? ORDER BY key LIMIT ?",
+      )
+      .all(`${GC_KEY}*`, this.retryAfter, GC_BATCH_SIZE * 2);
+    const deleted = yield* this.retireOrphans(cutoff, deleteLimit);
+    this.retryAfter = queued.length === GC_BATCH_SIZE * 2 ? (queued.at(-1)?.key ?? "") : "";
+    if (queued.length) {
+      const names = queued.map(({ key }) => key.slice(GC_KEY.length));
+      yield* this.retryUnlinks(names, deleteLimit);
+    }
+    return deleted;
+  }
+
+  private *retireOrphans(cutoff: number, deleteLimit: number): Generator<void, number> {
+    const current = this.gcGuard();
+    const rows = this.db
+      .stmt<[number, number], GcRow>(
+        `SELECT rowid, id, sha256, kind, name, mime, ${GC_META} FROM attachments
+         WHERE bound_at IS NULL AND created_at < ? ORDER BY created_at LIMIT ?`,
+      )
+      .safeIntegers()
+      .all(cutoff, GC_BATCH_SIZE);
+    if (!rows.length) return 0;
+
+    const pending = new Set<bigint>();
+    const batch: Orphan[] = [];
+    const owners = new Map<string, Orphan>();
+    const candidate = (hash: string, path: string, owner: Orphan) => {
+      if (!BLOB_HASH.test(hash)) return;
+      // Only the last retiring owner may unlink a shared path. If interrupted
+      // earlier, that owner's row still protects it and can resume cleanup.
+      owners.set(basename(path), owner);
+    };
+    for (const row of rows) {
+      const owner: Orphan = { id: row.id, names: [] };
+      batch.push(owner);
+      pending.add(row.rowid);
+      const meta: AttachmentMeta = parseMeta(row.meta_json) ?? {};
+      candidate(row.sha256, this.blobPath(row.sha256, this.storedExt(row, meta)), owner);
+      if (
+        typeof meta.thumbSha === "string" &&
+        typeof meta.thumbMime === "string" &&
+        Object.hasOwn(ALLOWED_IMAGE_MIMES, meta.thumbMime)
+      ) {
+        candidate(meta.thumbSha, this.thumbPath(meta.thumbSha, ALLOWED_IMAGE_MIMES[meta.thumbMime]), owner);
+      } else if (meta.hasThumb) {
+        candidate(row.sha256, this.thumbPath(row.sha256), owner);
+      }
+      if (batch.length % GC_PAGE_SIZE === 0) yield;
+    }
+    if (batch.length % GC_PAGE_SIZE !== 0) yield;
+
+    const plan = yield* this.planUnlinks(owners.keys(), pending);
+    for (const name of plan.keys()) owners.get(name)?.names.push(name);
+    const del = this.db.stmt<[string, number]>(
+      "DELETE FROM attachments WHERE id = ? AND bound_at IS NULL AND created_at < ?",
     );
-    const liveBlobs = new Set<string>();
-    const liveThumbs = new Set<string>();
-    for (const sha256 of deletedShas) {
-      for (const r of bySha.all(sha256)) {
-        const ext = this.storedExt(r);
-        liveBlobs.add(`${sha256}:${ext}`);
-        if (r.meta_json) {
-          const meta = parseMeta(r.meta_json);
-          if (meta.thumbSha && meta.thumbMime) {
-            liveThumbs.add(`${meta.thumbSha}:${ALLOWED_IMAGE_MIMES[meta.thumbMime] ?? "webp"}`);
-          } else if (meta.hasThumb) {
-            liveThumbs.add(`${sha256}:webp`);
+    // Persist only content-addressed names, never absolute paths. The last
+    // owner and its cleanup record change hands in the same commit.
+    const enqueue = this.db.stmt<[string]>(
+      "INSERT INTO host_kv(key, value, updated_at) VALUES (?, '1', unixepoch() * 1000) ON CONFLICT(key) DO NOTHING",
+    );
+    let deleted = 0;
+    for (let offset = 0; offset < batch.length; offset += deleteLimit) {
+      // A nested transaction would release a savepoint before the real commit.
+      if (this.db.inTransaction) break;
+      const group = batch.slice(offset, offset + deleteLimit);
+      const removed = this.gcWrite(() => {
+        if (!current()) return [];
+        const retired = group.filter(({ id }) => del.run(id, cutoff).changes === 1);
+        for (const { names } of retired) for (const name of names) enqueue.run(GC_KEY + name);
+        return retired;
+      });
+      const names = removed.flatMap((owner) => owner.names);
+      if (names.length && !this.unlinkFiles(names, plan, current)) {
+        // A different connection committed in the gap. Recheck just this
+        // group once, leaving the durable records for startup on further churn.
+        if (yield* this.retryUnlinks(names, deleteLimit)) deleted += removed.length;
+        break;
+      }
+      deleted += removed.length;
+      if (removed.length < group.length) break;
+      yield;
+    }
+    return deleted;
+  }
+
+  private *planUnlinks(names: Iterable<string>, pending: Set<bigint>): Generator<void, UnlinkPlan> {
+    const plan: UnlinkPlan = new Map();
+    const blobs: GcFiles = new Map();
+    const thumbs: GcFiles = new Map();
+    for (const name of names) {
+      const match = GC_FILENAME.exec(name);
+      if (!match?.[1] || !match[3] || !ALLOWED_STORED_EXTENSIONS.has(match[3])) {
+        throw new Error("Invalid attachment GC filename");
+      }
+      const hash = match[1];
+      const groups = match[2] ? thumbs : blobs;
+      const files = groups.get(hash) ?? new Set<string>();
+      files.add(name);
+      groups.set(hash, files);
+    }
+    if (thumbs.size) yield* this.checkThumbnails(pending, thumbs, plan);
+    yield* this.checkOriginals(pending, blobs, plan);
+    for (const groups of [blobs, thumbs]) {
+      for (const [hash, files] of groups) {
+        for (const name of files) plan.set(name, join(this.root, hash.slice(0, 2), name));
+      }
+    }
+    return plan;
+  }
+
+  private *retryUnlinks(names: string[], deleteLimit: number): Generator<void, boolean> {
+    const current = this.gcGuard();
+    const plan = yield* this.planUnlinks(names, new Set());
+    for (let offset = 0; offset < names.length; offset += deleteLimit * 2) {
+      const group = names.slice(offset, offset + deleteLimit * 2);
+      try {
+        if (!this.unlinkFiles(group, plan, current)) return false;
+      } catch (error) {
+        // Only a paged replay can have more groups. A persistent failure in
+        // this one must not starve the rest of the ordered queue.
+        if (offset + group.length < names.length) this.retryAfter = GC_KEY + group[group.length - 1];
+        throw error;
+      }
+      yield;
+    }
+    return true;
+  }
+
+  private unlinkFiles(names: string[], plan: UnlinkPlan, current: () => boolean): boolean {
+    if (this.db.inTransaction) return false;
+    const done = this.db.stmt<[string]>("DELETE FROM host_kv WHERE key = ?");
+    const failures: unknown[] = [];
+    const valid = this.gcWrite(() => {
+      if (!current()) return false;
+      for (const name of names) {
+        const path = plan.get(name);
+        if (path === null) continue;
+        if (path) {
+          if (this.writing.has(path)) continue;
+          try {
+            unlinkSync(path);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              failures.push(error);
+              continue;
+            }
           }
         }
+        done.run(GC_KEY + name);
       }
-    }
+      return true;
+    });
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, "Failed to unlink attachment files");
+    return valid;
+  }
 
-    for (const [key, info] of checkBlobs) {
-      if (liveBlobs.has(key)) continue;
-      try {
-        unlinkSync(this.blobPath(info.sha256, info.ext));
-      } catch {
-        /* already removed */
+  private *checkOriginals(pending: Set<bigint>, blobs: GcFiles, plan: UnlinkPlan): Generator<void, void> {
+    const byHash = this.db
+      .stmt<[string, number | bigint, number], Pick<GcRow, "rowid" | "kind" | "name" | "mime" | "meta_json">>(
+        `SELECT rowid, kind, name, mime, ${GC_META} FROM attachments INDEXED BY attachments_sha256
+         WHERE sha256 = ? AND rowid > ? ORDER BY rowid LIMIT ?`,
+      )
+      .safeIntegers();
+    for (const [hash, paths] of blobs) {
+      let cursor: number | bigint = Number.NEGATIVE_INFINITY;
+      while (paths.size) {
+        const rows = byHash.all(hash, cursor, GC_PAGE_SIZE);
+        for (const row of rows) {
+          cursor = row.rowid;
+          if (pending.has(row.rowid)) continue;
+          const meta = parseMeta(row.meta_json);
+          if (!meta) {
+            for (const name of paths) plan.set(name, null);
+            paths.clear();
+            break;
+          }
+          paths.delete(basename(this.blobPath(hash, this.storedExt(row, meta))));
+        }
+        yield;
+        if (rows.length < GC_PAGE_SIZE) break;
       }
     }
-    const thumbRef = this.db.stmt<[string], { one: number }>(
-      "SELECT 1 AS one FROM attachments WHERE meta_json IS NOT NULL AND instr(meta_json, ?) > 0 LIMIT 1",
-    );
-    for (const [key, info] of checkThumbs) {
-      if (liveThumbs.has(key)) continue;
-      if (info.legacySha === null && thumbRef.get(`"thumbSha":"${info.thumbSha}"`)) continue;
-      try {
-        unlinkSync(this.thumbPath(info.thumbSha, info.ext));
-      } catch {
-        /* already removed */
+  }
+
+  private *checkThumbnails(pending: Set<bigint>, thumbs: GcFiles, plan: UnlinkPlan): Generator<void, void> {
+    // Keep the one full scan narrow. Page by rowid (including NULL metadata)
+    // so even a sparse table yields, and release each read before suspending.
+    const live = this.db
+      .stmt<[number | bigint, number], Pick<GcRow, "rowid" | "sha256" | "meta_json">>(
+        `SELECT rowid, sha256, ${GC_META} FROM attachments WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+      )
+      .safeIntegers();
+    let cursor: number | bigint = Number.NEGATIVE_INFINITY;
+    while (thumbs.size) {
+      const rows = live.all(cursor, GC_PAGE_SIZE);
+      for (const row of rows) {
+        cursor = row.rowid;
+        if (pending.has(row.rowid) || row.meta_json === null) continue;
+        const meta = parseMeta(row.meta_json);
+        if (!meta || (meta.thumbSha != null && (typeof meta.thumbSha !== "string" || !BLOB_HASH.test(meta.thumbSha)))) {
+          for (const names of thumbs.values()) for (const name of names) plan.set(name, null);
+          thumbs.clear();
+          break;
+        }
+        if (meta.thumbSha) thumbs.delete(meta.thumbSha);
+        // Legacy WebP thumbnails use the original content hash.
+        if (meta.hasThumb && (!meta.thumbMime || !meta.thumbSha)) thumbs.delete(row.sha256);
+        if (!thumbs.size) break;
       }
+      yield;
+      if (rows.length < GC_PAGE_SIZE) break;
     }
-    return orphans.length;
   }
 }

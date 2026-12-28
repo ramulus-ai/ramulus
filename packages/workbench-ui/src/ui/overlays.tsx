@@ -893,6 +893,11 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
     <div
       ref={bodyRef}
       key={`${trail.length}-${navDir}`}
+      data-wide-icons={
+        visibleItems.some(
+          (it) => !it.sep && !it.group && (it.sub || it.preview || (typeof it.disabled === "string" && it.disabled)),
+        ) || undefined
+      }
       {...(items[0]?.search ? { role: "menu", "aria-label": search?.label ?? activeLevel?.label } : {})}
       className={`m-body${navDir === "forward" && trail.length > 0 ? " is-sub" : navDir === "back" ? " is-back" : ""}`}
     >

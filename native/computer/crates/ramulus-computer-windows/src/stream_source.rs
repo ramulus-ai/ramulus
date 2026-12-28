@@ -88,6 +88,37 @@ impl WindowsPipelineCounters {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+mod output;
+
+// Thread-local measurements only. Keep capture timing, keyframe recovery
+// and the secondary rendition independent of diagnostic collection.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default, Debug)]
+struct OutputPressure {
+    gpu: u64,
+    png: u64,
+    forced: u64,
+    no_capacity: u64,       // submissions begun without a free slot
+    dropped: u64,           // failed late sends
+    skipped_full: u64,      // captures rejected before any submission
+    suppressed_deltas: u64, // encoded deltas withheld during recovery
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl OutputPressure {
+    fn submission(&mut self, capacity: usize, png: bool, force: bool) {
+        self.gpu += u64::from(!png);
+        self.png += u64::from(png);
+        self.forced += u64::from(force);
+        self.no_capacity += u64::from(capacity == 0);
+    }
+
+    fn sent(&mut self, delivered: bool) {
+        self.dropped += u64::from(!delivered);
+    }
+}
+
 /// Pure-Rust WASAPI Loopback -> 48 kHz stereo Opus (64 kbps + DTX) bridge.
 pub struct WasapiOpusBridge {
     encoder: OpusAudioEncoder,
@@ -220,6 +251,7 @@ pub fn bgra_to_png_roi(
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use super::output::Output;
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Condvar, Mutex};
@@ -563,6 +595,34 @@ mod imp {
             }
         }
 
+        fn encode_texture(
+            &self,
+            scaler: &mut VideoScaler,
+            tex: &ID3D11Texture2D,
+            pts_us: u64,
+            capture_ts_us: u64,
+            geometry_epoch: u32,
+            force: bool,
+        ) -> Result<Option<EncodedUnit>> {
+            if force {
+                self.force_keyframe();
+            }
+            let started = Instant::now();
+            let nv12 = scaler.bgra_to_nv12(tex)?;
+            Ok(self.encode_nv12(&nv12, pts_us)?.map(|(data, is_keyframe)| EncodedUnit {
+                codec: self.codec,
+                is_keyframe,
+                is_config_change: false,
+                is_roi: false,
+                width: self.width.min(u16::MAX as u32) as u16,
+                height: self.height.min(u16::MAX as u32) as u16,
+                capture_ts_us,
+                encode_us: started.elapsed().as_micros() as u64,
+                geometry_epoch,
+                data,
+            }))
+        }
+
         fn encode_nv12(&self, nv12_tex: &ID3D11Texture2D, ts_us: u64) -> Result<Option<(Vec<u8>, bool)>> {
             unsafe {
                 let sample = MFCreateSample()?;
@@ -680,8 +740,8 @@ mod imp {
             ))?;
             session.StartCapture()?;
 
-            let (unit_tx, unit_rx) = mpsc::channel(32);
-            let (observer_unit_tx, observer_unit_rx) = mpsc::channel(12);
+            let (unit_tx, unit_rx) = mpsc::channel(output::PRIMARY_CAPACITY);
+            let (observer_unit_tx, observer_unit_rx) = mpsc::channel(output::OBSERVER_CAPACITY);
             let counters = Arc::new(WindowsPipelineCounters::default());
             let cfg_arc = Arc::new(Mutex::new(config.clone()));
             let latest_tex = Arc::new(Mutex::new(None::<ID3D11Texture2D>));
@@ -727,10 +787,16 @@ mod imp {
                             MfHardwareEncoder,
                             Instant,
                         )> = None;
+                        // Keep native admission opt-in until verified on Windows.
+                        let reserve_first =
+                            std::env::var("RAMULUS_COMPUTER_EXPERIMENTAL_WGC_ADMISSION").as_deref() == Ok("1");
+                        let debug = tracing::enabled!(tracing::Level::DEBUG);
+                        let mut primary = Output::new(reserve_first, debug);
+                        let mut observer = Output::new(reserve_first, debug);
                         let mut last_size: Option<SizeInt32> = Some(item_size);
                         let mut last_emit = Instant::now() - Duration::from_secs(1);
 
-                        while !stop_w.load(Ordering::Acquire) {
+                        while !stop_w.load(Ordering::Acquire) && !unit_tx.is_closed() {
                             let Some(frame) = pool_w.TryGetNextFrame().ok() else {
                                 let (lock, cv) = &*gate_w;
                                 if let Ok(mut ready) = lock.lock() {
@@ -760,207 +826,178 @@ mod imp {
                                 last_size = Some(sz);
                             }
 
-                            if let Ok(surface) = frame.Surface() {
-                                if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
-                                    if let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() } {
-                                        counters_w.record_captured();
-                                        *latest_w.lock().unwrap_or_else(|p| p.into_inner()) = Some(tex.clone());
-                                        let cfg_snap = cfg_w.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                                        let min_interval = Duration::from_nanos(
-                                            1_000_000_000 / u64::from(cfg_snap.max_fps.clamp(1, 120)),
-                                        );
-                                        let force_kf = idr_w.swap(false, Ordering::AcqRel);
-                                        if !force_kf && !cfg_changed && last_emit.elapsed() < min_interval {
-                                            continue;
-                                        }
-                                        let pts_us = start.elapsed().as_micros() as u64;
-                                        let ts_us = monotonic_now_us();
-                                        let cur_epoch = epoch_w.load(Ordering::Acquire);
-                                        let in_w = last_size.map(|s| s.Width.max(2) as u32).unwrap_or(cfg_snap.width);
-                                        let in_h = last_size.map(|s| s.Height.max(2) as u32).unwrap_or(cfg_snap.height);
+                            if reserve_first && cfg_changed {
+                                // A size change can precede an unusable or skipped surface.
+                                primary.request(false, true);
+                                observer.request(true, false);
+                            }
+                            let Ok(surface) = frame.Surface() else { continue };
+                            let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
+                                continue;
+                            };
+                            let Ok(tex) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
+                                continue;
+                            };
 
-                                        if let (Some(ref mut sc), Some(ref mut enc)) = (&mut scaler, &mut mf_enc) {
-                                            if sc.in_w != in_w
-                                                || sc.in_h != in_h
-                                                || sc.out_w != cfg_snap.width
-                                                || sc.out_h != cfg_snap.height
-                                            {
-                                                if let Ok(new_sc) = VideoScaler::new(
-                                                    &d3d_w,
-                                                    in_w,
-                                                    in_h,
-                                                    cfg_snap.width,
-                                                    cfg_snap.height,
-                                                ) {
-                                                    *sc = new_sc;
-                                                }
-                                            }
-                                            if enc.width != cfg_snap.width
-                                                || enc.height != cfg_snap.height
-                                                || enc.codec != cfg_snap.preferred_codec
-                                                || enc.bitrate_bps
-                                                    != cfg_snap.max_bitrate_bps.clamp(100_000, 100_000_000)
-                                                || enc.max_fps != cfg_snap.max_fps.clamp(1, 120)
-                                            {
-                                                if let Ok(new_enc) = MfHardwareEncoder::new(
-                                                    &d3d_w,
-                                                    cfg_snap.width,
-                                                    cfg_snap.height,
-                                                    cfg_snap.preferred_codec,
-                                                    cfg_snap.max_bitrate_bps,
-                                                    cfg_snap.max_fps,
-                                                ) {
-                                                    *enc = new_enc;
-                                                    cfg_changed = true;
-                                                }
-                                            }
-                                            if force_kf || cfg_changed {
-                                                enc.force_keyframe();
-                                            }
-                                            let enc_started = Instant::now();
-                                            counters_w.record_submitted();
-                                            if let Ok(nv12) = sc.bgra_to_nv12(&tex) {
-                                                match enc.encode_nv12(&nv12, pts_us) {
-                                                    Ok(Some((bytes, kf))) => {
-                                                        last_emit = Instant::now();
-                                                        let encode_us = enc_started.elapsed().as_micros() as u64;
-                                                        counters_w.record_encoded(encode_us);
-                                                        if unit_tx
-                                                            .try_send(EncodedUnit {
-                                                                codec: enc.codec,
-                                                                is_keyframe: kf,
-                                                                is_config_change: cfg_changed,
-                                                                is_roi: false,
-                                                                width: enc.width.min(u16::MAX as u32) as u16,
-                                                                height: enc.height.min(u16::MAX as u32) as u16,
-                                                                capture_ts_us: ts_us,
-                                                                encode_us,
-                                                                geometry_epoch: cur_epoch,
-                                                                data: bytes,
-                                                            })
-                                                            .is_err()
-                                                        {
-                                                            // Dropped delta breaks prediction chain -> request clean IDR.
-                                                            idr_w.store(true, Ordering::Release);
-                                                        }
-                                                        // Dual-rendition single-texture GPU scaling for slow observers (T14).
-                                                        match (&cfg_snap.secondary_rendition, &mut obs_slot) {
-                                                            (Some(spec), slot) => {
-                                                                let rebuild =
-                                                                    slot.as_ref().is_none_or(|(s, sc2, _, _)| {
-                                                                        s != spec
-                                                                            || sc2.in_w != in_w
-                                                                            || sc2.in_h != in_h
-                                                                    });
-                                                                if rebuild {
-                                                                    *slot = VideoScaler::new(
-                                                                        &d3d_w,
-                                                                        in_w,
-                                                                        in_h,
-                                                                        spec.width,
-                                                                        spec.height,
-                                                                    )
-                                                                    .ok()
-                                                                    .and_then(|sc2| {
-                                                                        MfHardwareEncoder::new(
-                                                                            &d3d_w,
-                                                                            spec.width,
-                                                                            spec.height,
-                                                                            spec.preferred_codec,
-                                                                            spec.max_bitrate_bps,
-                                                                            spec.max_fps,
-                                                                        )
-                                                                        .ok()
-                                                                        .map(|e2| {
-                                                                            (
-                                                                                spec.clone(),
-                                                                                sc2,
-                                                                                e2,
-                                                                                Instant::now() - Duration::from_secs(1),
-                                                                            )
-                                                                        })
-                                                                    });
-                                                                }
-                                                                if let Some((s, sc2, e2, last_obs)) = slot.as_mut() {
-                                                                    let obs_iv = Duration::from_nanos(
-                                                                        1_000_000_000
-                                                                            / u64::from(s.max_fps.clamp(1, 120)),
-                                                                    );
-                                                                    if last_obs.elapsed() >= obs_iv {
-                                                                        if force_kf {
-                                                                            e2.force_keyframe();
-                                                                        }
-                                                                        let o_start = Instant::now();
-                                                                        if let Ok(o_nv12) = sc2.bgra_to_nv12(&tex) {
-                                                                            if let Ok(Some((o_bytes, o_kf))) =
-                                                                                e2.encode_nv12(&o_nv12, pts_us)
-                                                                            {
-                                                                                *last_obs = Instant::now();
-                                                                                let _ = observer_unit_tx.try_send(
-                                                                                    EncodedUnit {
-                                                                                        codec: e2.codec,
-                                                                                        is_keyframe: o_kf,
-                                                                                        is_config_change: false,
-                                                                                        is_roi: false,
-                                                                                        width: e2
-                                                                                            .width
-                                                                                            .min(u16::MAX as u32)
-                                                                                            as u16,
-                                                                                        height: e2
-                                                                                            .height
-                                                                                            .min(u16::MAX as u32)
-                                                                                            as u16,
-                                                                                        capture_ts_us: ts_us,
-                                                                                        encode_us: o_start
-                                                                                            .elapsed()
-                                                                                            .as_micros()
-                                                                                            as u64,
-                                                                                        geometry_epoch: cur_epoch,
-                                                                                        data: o_bytes,
-                                                                                    },
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                            (None, slot) => {
-                                                                *slot = None;
-                                                            }
-                                                        }
-                                                        continue;
-                                                    }
-                                                    Ok(None) => {
-                                                        // Hardware MFT primed (`NEED_MORE_INPUT`); do NOT fall back
-                                                        // to slow CPU PNG while the HW pipeline is warming up.
-                                                        continue;
-                                                    }
-                                                    Err(_) => {}
-                                                }
-                                            }
-                                        }
+                            counters_w.record_captured();
+                            *latest_w.lock().unwrap_or_else(|p| p.into_inner()) = Some(tex.clone());
+                            let (cfg_snap, force_kf) = {
+                                // Don't consume a newer reconfiguration's IDR on an older snapshot.
+                                let cfg = cfg_w.lock().unwrap_or_else(|p| p.into_inner());
+                                (cfg.clone(), idr_w.swap(false, Ordering::AcqRel))
+                            };
+                            let min_interval =
+                                Duration::from_nanos(1_000_000_000 / u64::from(cfg_snap.max_fps.clamp(1, 120)));
+                            primary.request(force_kf, cfg_changed);
+                            observer.request(force_kf, false);
+                            let primary_due = primary.force_pending() || last_emit.elapsed() >= min_interval;
+                            if !primary_due && (!reserve_first || cfg_snap.secondary_rendition.is_none()) {
+                                continue;
+                            }
+                            let pts_us = start.elapsed().as_micros() as u64;
+                            let ts_us = monotonic_now_us();
+                            let cur_epoch = epoch_w.load(Ordering::Acquire);
+                            let in_w = last_size.map(|s| s.Width.max(2) as u32).unwrap_or(cfg_snap.width);
+                            let in_h = last_size.map(|s| s.Height.max(2) as u32).unwrap_or(cfg_snap.height);
 
-                                        let png_started = Instant::now();
-                                        if let Ok((bgra, w, h)) = read_bgra_texture_to_vec(&d3d_w, &tex) {
-                                            if let Ok((png, pw, ph)) = bgra_to_png_roi(&bgra, w, h, None) {
-                                                last_emit = Instant::now();
-                                                let _ = unit_tx.try_send(EncodedUnit {
-                                                    codec: EncodedCodec::PngLossless,
-                                                    is_keyframe: true,
-                                                    is_config_change: cfg_changed,
-                                                    is_roi: false,
-                                                    width: pw.min(u16::MAX as u32) as u16,
-                                                    height: ph.min(u16::MAX as u32) as u16,
-                                                    capture_ts_us: ts_us,
-                                                    encode_us: png_started.elapsed().as_micros() as u64,
-                                                    geometry_epoch: cur_epoch,
-                                                    data: png,
-                                                });
-                                            }
+                            let primary_video = 'primary: {
+                                if !primary_due {
+                                    break 'primary false;
+                                }
+                                let Some(mut slot) = primary.admit(&unit_tx) else {
+                                    break 'primary false;
+                                };
+                                if let (Some(sc), Some(enc)) = (&mut scaler, &mut mf_enc) {
+                                    let mut reconfigured = false;
+                                    if sc.in_w != in_w
+                                        || sc.in_h != in_h
+                                        || sc.out_w != cfg_snap.width
+                                        || sc.out_h != cfg_snap.height
+                                    {
+                                        if let Ok(new_sc) =
+                                            VideoScaler::new(&d3d_w, in_w, in_h, cfg_snap.width, cfg_snap.height)
+                                        {
+                                            *sc = new_sc;
                                         }
                                     }
+                                    if enc.width != cfg_snap.width
+                                        || enc.height != cfg_snap.height
+                                        || enc.codec != cfg_snap.preferred_codec
+                                        || enc.bitrate_bps != cfg_snap.max_bitrate_bps.clamp(100_000, 100_000_000)
+                                        || enc.max_fps != cfg_snap.max_fps.clamp(1, 120)
+                                    {
+                                        if let Ok(new_enc) = MfHardwareEncoder::new(
+                                            &d3d_w,
+                                            cfg_snap.width,
+                                            cfg_snap.height,
+                                            cfg_snap.preferred_codec,
+                                            cfg_snap.max_bitrate_bps,
+                                            cfg_snap.max_fps,
+                                        ) {
+                                            *enc = new_enc;
+                                            reconfigured = true;
+                                        }
+                                    }
+                                    let force = slot.begin_video(reconfigured, pts_us);
+                                    counters_w.record_submitted();
+                                    match enc.encode_texture(sc, &tex, pts_us, ts_us, cur_epoch, force) {
+                                        Ok(Some(unit)) => {
+                                            last_emit = Instant::now();
+                                            counters_w.record_encoded(unit.encode_us);
+                                            slot.send_primary_video(unit, &idr_w);
+                                            break 'primary true;
+                                        }
+                                        // NEED_MORE_INPUT primes the MFT without a CPU readback.
+                                        Ok(None) => break 'primary false,
+                                        Err(_) => slot.video_failed(),
+                                    }
+                                }
+
+                                // A failed transform and its PNG fallback share one slot.
+                                slot.begin_png();
+                                let png_started = Instant::now();
+                                if let Ok((bgra, w, h)) = read_bgra_texture_to_vec(&d3d_w, &tex) {
+                                    if let Ok((png, pw, ph)) = bgra_to_png_roi(&bgra, w, h, None) {
+                                        last_emit = Instant::now();
+                                        slot.send(EncodedUnit {
+                                            codec: EncodedCodec::PngLossless,
+                                            is_keyframe: true,
+                                            is_config_change: false,
+                                            is_roi: false,
+                                            width: pw.min(u16::MAX as u32) as u16,
+                                            height: ph.min(u16::MAX as u32) as u16,
+                                            capture_ts_us: ts_us,
+                                            encode_us: png_started.elapsed().as_micros() as u64,
+                                            geometry_epoch: cur_epoch,
+                                            data: png,
+                                        });
+                                    }
+                                }
+                                false
+                            };
+
+                            // The original observer ran only on primary video output. With
+                            // independent admission, a full primary must never starve it.
+                            // Keep PNG-only sources out of the hardware observer setup loop.
+                            if !primary_video && (!reserve_first || scaler.is_none() || mf_enc.is_none()) {
+                                continue;
+                            }
+                            let Some(spec) = &cfg_snap.secondary_rendition else {
+                                obs_slot = None;
+                                continue;
+                            };
+                            if observer_unit_tx.is_closed() {
+                                obs_slot = None;
+                                continue;
+                            }
+                            let rebuild = obs_slot
+                                .as_ref()
+                                .is_none_or(|(s, sc2, _, _)| s != spec || sc2.in_w != in_w || sc2.in_h != in_h);
+                            let obs_iv = Duration::from_nanos(1_000_000_000 / u64::from(spec.max_fps.clamp(1, 120)));
+                            if !rebuild && obs_slot.as_ref().is_some_and(|(_, _, _, last)| last.elapsed() < obs_iv) {
+                                continue;
+                            }
+                            if reserve_first && rebuild {
+                                observer.request(true, false);
+                            }
+                            let Some(mut slot) = observer.admit(&observer_unit_tx) else {
+                                continue;
+                            };
+                            if rebuild {
+                                obs_slot = VideoScaler::new(&d3d_w, in_w, in_h, spec.width, spec.height)
+                                    .ok()
+                                    .and_then(|sc2| {
+                                        MfHardwareEncoder::new(
+                                            &d3d_w,
+                                            spec.width,
+                                            spec.height,
+                                            spec.preferred_codec,
+                                            spec.max_bitrate_bps,
+                                            spec.max_fps,
+                                        )
+                                        .ok()
+                                        .map(|e2| (spec.clone(), sc2, e2, Instant::now() - Duration::from_secs(1)))
+                                    });
+                            }
+                            if let Some((_, sc2, e2, last_obs)) = obs_slot.as_mut() {
+                                let force = slot.begin_video(false, pts_us);
+                                match e2.encode_texture(sc2, &tex, pts_us, ts_us, cur_epoch, force) {
+                                    Ok(Some(unit)) => {
+                                        *last_obs = Instant::now();
+                                        slot.send(unit);
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => slot.video_failed(),
                                 }
                             }
+                        }
+                        if let (Some(primary), Some(observer)) = (primary.pressure, observer.pressure) {
+                            tracing::debug!(
+                                reserve_first,
+                                ?primary,
+                                ?observer,
+                                "WGC output pressure at capture stop"
+                            );
                         }
                         let _ = pool_w.RemoveFrameArrived(token);
                     })?
@@ -1184,6 +1221,23 @@ mod tests {
         let (roi_png, rw, rh) = bgra_to_png_roi(&bgra, 4, 4, Some([0.5, 0.5, 0.5, 0.5])).unwrap();
         assert_eq!((rw, rh), (2, 2));
         assert!(roi_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn pressure_probe_separates_full_queue_submissions_from_actual_drops() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(0).unwrap();
+        let mut stats = OutputPressure::default();
+        for i in 0..100 {
+            stats.submission(tx.capacity(), i % 2 == 1, i % 2 == 0);
+            if i == 99 {
+                rx.try_recv().unwrap();
+            }
+            stats.sent(tx.try_send(i).is_ok());
+        }
+        assert_eq!((stats.gpu, stats.png, stats.forced), (50, 50, 50));
+        assert_eq!((stats.no_capacity, stats.dropped), (100, 99));
+        assert_eq!(rx.try_recv().unwrap(), 99);
     }
 
     #[test]

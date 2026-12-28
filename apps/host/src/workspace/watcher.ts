@@ -15,14 +15,15 @@ import {
   type Dirent,
   existsSync,
   type FSWatcher,
+  lstatSync,
   readdirSync,
   readFileSync,
   realpathSync,
   statSync,
   watch,
 } from "node:fs";
-import { lstat, readdir, stat, unlink, writeFile } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { lstat, opendir, stat, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve } from "node:path";
 import type { WorkspaceChangesStreamEvent } from "@ramulus/core";
 
 export type WorkspaceDirtyReason = WorkspaceChangesStreamEvent["reason"];
@@ -76,6 +77,7 @@ interface LinuxDirWatcherRecord {
 
 interface WatchedEntry {
   generation: number;
+  readVersion: number;
   workspaceId: string;
   path: string;
   gitDir: string | null;
@@ -253,10 +255,50 @@ function isResourceLimitError(err: unknown): boolean {
   return code === "EMFILE" || code === "ENOSPC" || code === "ENFILE";
 }
 
+// All targets are absolute paths produced by this workspace's directory
+// watchers. Prefix checks must respect component boundaries (src vs src2).
+function hasRepairAncestor(path: string, roots: ReadonlySet<string>, root: string): boolean {
+  for (let parent = dirname(path); parent !== root; parent = dirname(parent)) {
+    if (roots.has(parent)) return true;
+    if (parent === dirname(parent)) break;
+  }
+  return false;
+}
+
+/** Collapse a stable rename batch and detach watched subtrees in one pass.
+ * Returning the roots lets the caller re-probe them after pruning, including
+ * a directory replaced at the same path with a reused inode. */
+export function pruneLinuxWatchBatch<T>(
+  root: string,
+  paths: ReadonlySet<string>,
+  watchers: Map<string, T>,
+  detach: (record: T) => void,
+): { watched: string[]; unknown: string[] } {
+  const watched = new Set<string>();
+  const unknown: string[] = [];
+  for (const path of paths) {
+    if (hasRepairAncestor(path, paths, root)) continue;
+    if (watchers.has(path)) watched.add(path);
+    else unknown.push(path);
+  }
+  if (watched.size) {
+    for (const [dir, record] of watchers) {
+      if (dir === root || !(watched.has(dir) || hasRepairAncestor(dir, watched, root))) continue;
+      watchers.delete(dir);
+      detach(record);
+    }
+  }
+  return { watched: [...watched], unknown };
+}
+
 const POLL_MAX_DEPTH = 4;
 const POLL_MAX_ENTRIES = 256;
 
-async function computePollFingerprint(entry: WatchedEntry, statLimiter: AsyncStatLimiter): Promise<string> {
+async function computePollFingerprint(
+  entry: WatchedEntry,
+  statLimiter: AsyncStatLimiter,
+): Promise<{ fingerprint: string; partial: boolean }> {
+  let partial = false;
   const parts: string[] = [];
   const sampleStat = async (target: string) =>
     statLimiter.run(async () => {
@@ -276,34 +318,30 @@ async function computePollFingerprint(entry: WatchedEntry, statLimiter: AsyncSta
   if (entry.commonDir) {
     parts.push(await sampleStat(join(entry.commonDir, "packed-refs")));
   }
-  // Bounded shallow BFS walk (depth <= 4, <= 256 entries, skipping ignored dirs) so degraded polling
-  // detects nested source edits without walking `node_modules` or huge build artifacts.
-  const queue: Array<{ dir: string; depth: number }> = [{ dir: entry.path, depth: 0 }];
+  // Stream directory entries so even a single huge directory stays within
+  // the sample budget. An incomplete sample cannot prove the tree is clean.
+  const queue = [{ dir: entry.path, depth: 0 }];
   let scanned = 0;
-  while (queue.length > 0 && scanned < POLL_MAX_ENTRIES) {
+  while (queue.length && scanned < POLL_MAX_ENTRIES) {
     const cur = queue.shift();
     if (!cur) break;
-    let dirents: Dirent[];
     try {
-      dirents = await readdir(cur.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    dirents.sort((a, b) => a.name.localeCompare(b.name));
-    for (const dirent of dirents) {
-      if (scanned >= POLL_MAX_ENTRIES) break;
-      if (IGNORED_PATH_SEGMENTS.has(dirent.name) || dirent.isSymbolicLink()) continue;
-      const full = join(cur.dir, dirent.name);
-      const rel = relative(entry.path, full).replaceAll("\\", "/");
-      scanned += 1;
-      parts.push(`${rel}=${await sampleStat(full)}`);
-      if (dirent.isDirectory() && cur.depth + 1 < POLL_MAX_DEPTH) {
-        queue.push({ dir: full, depth: cur.depth + 1 });
+      for await (const dirent of await opendir(cur.dir)) {
+        scanned += 1;
+        if (scanned > POLL_MAX_ENTRIES) break;
+        if (IGNORED_PATH_SEGMENTS.has(dirent.name) || dirent.isSymbolicLink()) continue;
+        const full = join(cur.dir, dirent.name);
+        const rel = relative(entry.path, full).replaceAll("\\", "/");
+        parts.push(`${rel}=${await sampleStat(full)}`);
+        if (!dirent.isDirectory()) continue;
+        if (cur.depth + 1 < POLL_MAX_DEPTH) queue.push({ dir: full, depth: cur.depth + 1 });
+        else partial = true;
       }
+    } catch {
+      partial = true;
     }
   }
-  parts.push(`n=${scanned}`);
-  return parts.join("|");
+  return { fingerprint: parts.join("|"), partial: partial || scanned > POLL_MAX_ENTRIES || queue.length > 0 };
 }
 
 export class WorkspaceChangesWatcher {
@@ -391,6 +429,13 @@ export class WorkspaceChangesWatcher {
     if (!entry) return;
     entry.lastTouchedAt = Date.now();
     if (entry.streams.size === 0) this.armIdleTimer(entry);
+  }
+
+  /** Advances immediately on native notifications, before the debounced SSE flush.
+   * A missing or degraded watch cannot vouch for intervening nested edits. */
+  readVersion(workspaceId: string): number | null {
+    const entry = this.entries.get(workspaceId);
+    return entry && !entry.degraded ? entry.readVersion : null;
   }
 
   /** Drops any active watcher for a workspace (e.g., when archived or removed). */
@@ -509,15 +554,16 @@ export class WorkspaceChangesWatcher {
     entry: WatchedEntry,
     dirPath: string,
     recursive: boolean,
-    onEvent: (filename: string | Buffer | null) => void,
+    onEvent: (filename: string | Buffer | null, event: "change" | "rename") => void,
     onError?: (err: unknown) => void,
   ): FSWatcher | null {
     try {
-      const watcher = watch(dirPath, { recursive, persistent: false }, (_event, filename) => {
-        if (!this.isEntryLive(entry)) return;
-        onEvent(filename ?? null);
+      const watcher = watch(dirPath, { recursive, persistent: false }, (event, filename) => {
+        if (!this.isEntryLive(entry) || !entry.watchers.has(watcher)) return;
+        onEvent(filename ?? null, event);
       });
       watcher.on("error", (err) => {
+        if (!entry.watchers.has(watcher)) return;
         try {
           watcher.close();
         } catch {
@@ -542,9 +588,11 @@ export class WorkspaceChangesWatcher {
     while (stack.length > 0) {
       const dir = stack.pop();
       if (!dir) continue;
-      let dirStat: ReturnType<typeof statSync>;
+      let dirStat: ReturnType<typeof lstatSync>;
       try {
-        dirStat = statSync(dir);
+        // The explicitly registered root may be an alias. Never follow a
+        // replacement symlink below it when repairing a removed subtree.
+        dirStat = dir === entry.path ? statSync(dir) : lstatSync(dir);
       } catch {
         continue;
       }
@@ -578,7 +626,7 @@ export class WorkspaceChangesWatcher {
         entry,
         dir,
         false,
-        (filename) => {
+        (filename, event) => {
           const base = normalizeWatchName(filename);
           const relPath = relDir ? (base ? `${relDir}/${base}` : relDir) : base;
           if (isIgnoredWorkspaceRelPath(relPath)) return;
@@ -588,7 +636,7 @@ export class WorkspaceChangesWatcher {
           } else {
             entry.pendingPaths = null;
           }
-          if (base) {
+          if (base && event === "rename") {
             this.scheduleLinuxSubtreeRepair(entry, join(dir, base));
           }
           this.scheduleDirty(entry, "fs");
@@ -598,6 +646,8 @@ export class WorkspaceChangesWatcher {
           if (isResourceLimitError(err)) {
             hitFatalLimit = true;
             this.enterDegradedPolling(entry, "linux_watcher_limit");
+          } else if (dir === entry.path) {
+            this.enterDegradedPolling(entry, "root_watcher_error");
           }
         },
       );
@@ -630,36 +680,43 @@ export class WorkspaceChangesWatcher {
     entry.repairTimer = setTimeout(() => {
       entry.repairTimer = null;
       if (!this.isEntryLive(entry) || entry.degraded) return;
-      const targets = [...entry.pendingRepairDirs];
+      const { watched, unknown } = pruneLinuxWatchBatch(
+        entry.path,
+        entry.pendingRepairDirs,
+        entry.linuxDirWatchers,
+        ({ watcher }) => {
+          entry.watchers.delete(watcher);
+          try {
+            watcher.close();
+          } catch {
+            // A removed directory can already have closed its watch.
+          }
+        },
+      );
       entry.pendingRepairDirs.clear();
+
+      // Probe replacements before new paths, after releasing stale handles.
+      const candidates = watched.concat(unknown);
+      if (!candidates.length) return;
       void this.trackOp(
         entry,
         (async () => {
-          for (const target of targets) {
+          // Ordinary deleted files never trigger a table scan. Only probe for
+          // newly created directories, without queuing the entire batch at once.
+          for (let i = 0; i < candidates.length; i += DEFAULT_MAX_CONCURRENT_STATS) {
             if (!this.isEntryLive(entry) || entry.degraded) return;
-            const st = await this.statLimiter.run(() => lstat(target).catch(() => null));
+            const dirs = await Promise.all(
+              candidates.slice(i, i + DEFAULT_MAX_CONCURRENT_STATS).map((path) =>
+                this.statLimiter.run(async () => {
+                  if (!this.isEntryLive(entry) || entry.degraded) return null;
+                  const st = await lstat(path).catch(() => null);
+                  return st?.isDirectory() ? path : null;
+                }),
+              ),
+            );
             if (!this.isEntryLive(entry) || entry.degraded) return;
-            if (!st) {
-              // Prune watchers for removed directory subtrees.
-              for (const [watchedDir, rec] of [...entry.linuxDirWatchers.entries()]) {
-                if (
-                  watchedDir === target ||
-                  watchedDir.startsWith(`${target}/`) ||
-                  watchedDir.startsWith(`${target}\\`)
-                ) {
-                  try {
-                    rec.watcher.close();
-                  } catch {
-                    // Ignore close error.
-                  }
-                  entry.watchers.delete(rec.watcher);
-                  entry.linuxDirWatchers.delete(watchedDir);
-                }
-              }
-              continue;
-            }
-            if (st.isDirectory() && !st.isSymbolicLink()) {
-              this.attachLinuxPrunedTree(entry, target);
+            for (const dir of dirs) {
+              if (dir && !this.attachLinuxPrunedTree(entry, dir)) return;
             }
           }
         })(),
@@ -719,6 +776,9 @@ export class WorkspaceChangesWatcher {
       clearTimeout(entry.repairTimer);
       entry.repairTimer = null;
     }
+    entry.pendingRepairDirs.clear();
+    entry.pendingPaths = null;
+    this.scheduleDirty(entry, "fs");
     // Release partial/broken handles so we don't leak descriptors while polling.
     for (const watcher of [...entry.watchers]) {
       try {
@@ -732,35 +792,39 @@ export class WorkspaceChangesWatcher {
     this.scheduleNextDegradedPoll(entry, true);
   }
 
-  private scheduleNextDegradedPoll(entry: WatchedEntry, immediateBaseline = false): void {
+  private scheduleNextDegradedPoll(
+    entry: WatchedEntry,
+    immediateBaseline = false,
+    deadline = Date.now() + this.degradedPollMaxMs,
+  ): void {
     if (!this.isEntryLive(entry) || !entry.degraded) return;
     if (entry.pollTimer !== null) {
       clearTimeout(entry.pollTimer);
       entry.pollTimer = null;
     }
-    const delay = immediateBaseline ? 0 : entry.pollIntervalMs;
+    const delay = immediateBaseline ? 0 : Math.min(entry.pollIntervalMs, Math.max(0, deadline - Date.now()));
     entry.pollTimer = setTimeout(() => {
       entry.pollTimer = null;
       if (!this.isEntryLive(entry) || !entry.degraded) return;
       void this.trackOp(
         entry,
         (async () => {
-          const nextFp = await computePollFingerprint(entry, this.statLimiter);
+          const { fingerprint, partial } = await computePollFingerprint(entry, this.statLimiter);
           if (!this.isEntryLive(entry) || !entry.degraded) return;
-          if (entry.lastPollFingerprint === null) {
-            entry.lastPollFingerprint = nextFp;
-            this.scheduleNextDegradedPoll(entry, false);
-            return;
-          }
-          if (nextFp !== entry.lastPollFingerprint) {
-            entry.lastPollFingerprint = nextFp;
-            entry.pollIntervalMs = this.degradedPollBaseMs;
+          const previous = entry.lastPollFingerprint;
+          entry.lastPollFingerprint = fingerprint;
+          const changed = previous !== null && previous !== fingerprint;
+          const due = Date.now() >= deadline;
+          if (changed) entry.pollIntervalMs = this.degradedPollBaseMs;
+          else if (previous !== null) entry.pollIntervalMs = Math.min(this.degradedPollMaxMs, entry.pollIntervalMs * 2);
+
+          // In-place edits outside the sample do not touch parent mtimes.
+          // Revalidate the whole workspace periodically without resetting backoff.
+          if (changed || (partial && due)) {
             entry.pendingPaths = null;
             this.scheduleDirty(entry, "fs");
-          } else {
-            entry.pollIntervalMs = Math.min(this.degradedPollMaxMs, entry.pollIntervalMs * 2);
           }
-          this.scheduleNextDegradedPoll(entry, false);
+          this.scheduleNextDegradedPoll(entry, false, changed || due || !partial ? undefined : deadline);
         })(),
       );
     }, delay);
@@ -786,6 +850,7 @@ export class WorkspaceChangesWatcher {
     const gitDirs = resolveGitDirs(normalizedPath);
     const entry: WatchedEntry = {
       generation: ++this.generationSeq,
+      readVersion: this.generationSeq,
       workspaceId,
       path: normalizedPath,
       gitDir: gitDirs?.gitDir ?? null,
@@ -817,6 +882,9 @@ export class WorkspaceChangesWatcher {
 
     if (this.platform === "linux") {
       this.attachLinuxPrunedTree(entry, normalizedPath);
+      if (!entry.degraded && !entry.linuxDirWatchers.has(normalizedPath)) {
+        this.enterDegradedPolling(entry, "root_watcher_unavailable");
+      }
     } else {
       const rootWatcher = this.attachWatcher(
         entry,
@@ -920,6 +988,7 @@ export class WorkspaceChangesWatcher {
 
   private scheduleDirty(entry: WatchedEntry, reason: WorkspaceDirtyReason): void {
     if (!this.isEntryLive(entry)) return;
+    entry.readVersion = ++this.generationSeq;
     entry.pendingReason = entry.pendingReason === "fs" || reason === "fs" ? "fs" : reason;
 
     const flush = () => {

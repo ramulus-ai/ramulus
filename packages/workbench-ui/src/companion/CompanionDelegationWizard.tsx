@@ -2,8 +2,9 @@
 // for local & Peer Host Companions.
 import type { CompanionSummary } from "@ramulus/core";
 import { DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
+import { formatTime } from "@ramulus/i18n/runtime";
 import { useEffect, useMemo, useState } from "react";
-import { useT } from "../i18n.tsx";
+import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { triggerHaptic } from "../shell/environment.ts";
@@ -43,8 +44,16 @@ function CompanionDelegationWizard({
   onStarted,
 }: CompanionDelegationWizardProps) {
   const t = useT();
+  const locale = useLocale();
   const { allCompanions, hostGroups } = useCompanionsDirectory();
-  const { targets, refreshTargets, startDelegation } = useCompanionDelegations(companionId);
+  const {
+    targets,
+    targetState,
+    originHostId: currentHostId,
+    loadingTargets,
+    refreshTargets,
+    startDelegation,
+  } = useCompanionDelegations(companionId);
 
   const [title, setTitle] = useState(initialTitle ?? "");
   const [brief, setBrief] = useState("");
@@ -56,36 +65,50 @@ function CompanionDelegationWizard({
   }, [refreshTargets]);
 
   const rawSelfId = rawCompanionId(companionId);
-  const currentSummary = useMemo(
-    () =>
-      allCompanions.find((c) => c.companionId === companionId || rawCompanionId(c.companionId) === rawSelfId) ?? null,
-    [allCompanions, companionId, rawSelfId],
-  );
-  const currentHostId = currentSummary?.hostId ?? null;
-
   const options = useMemo<DelegationOption[]>(() => {
     const isSelf = (tgt: Pick<DelegationOption, "hostId" | "companionId">) =>
       rawCompanionId(tgt.companionId) === rawSelfId && (!currentHostId || tgt.hostId === currentHostId);
-    const filteredTargets = targets.filter((tgt) => !isSelf(tgt));
-    if (filteredTargets.length > 0) return filteredTargets;
-    return allCompanions.filter((c) => !isSelf(c) && c.status !== "archived");
-  }, [allCompanions, currentHostId, rawSelfId, targets]);
+    if (targetState === "failed") {
+      // A local summary cannot establish eligibility on a remote Host.
+      return allCompanions.filter((c) => c.hostId === currentHostId && c.status === "active" && !isSelf(c));
+    }
+    return targets.filter((tgt) => !isSelf(tgt));
+  }, [allCompanions, currentHostId, rawSelfId, targets, targetState]);
 
+  // Companions from one directory share a timestamp. Format it once per snapshot.
+  const catalogTimes = useMemo(() => {
+    const times = new Map<number, string>();
+    for (const { local, catalogUpdatedAt } of targets) {
+      if (!local && catalogUpdatedAt !== undefined && !times.has(catalogUpdatedAt)) {
+        times.set(catalogUpdatedAt, formatTime(catalogUpdatedAt, locale));
+      }
+    }
+    return times;
+  }, [locale, targets]);
+
+  const members = useMemo(() => new Map(allCompanions.map((c) => [targetSelectionKey(c), c])), [allCompanions]);
+  const hostNames = useMemo(() => new Map(hostGroups.map((group) => [group.hostId, group.hostName])), [hostGroups]);
+  const retryable =
+    targetState === "failed" ||
+    targets.some((target) => !target.local && target.catalogStale && target.transportMode === "peer_direct");
   const [selectedTargetKey, setSelectedTargetKey] = useState<string>("");
   const firstEligible = useMemo(() => options.find(isTargetEligible) ?? null, [options]);
   const activeTarget = useMemo(() => {
     if (selectedTargetKey) {
       const hit = options.find((o) => targetSelectionKey(o) === selectedTargetKey && isTargetEligible(o));
-      if (hit) return hit;
+      // A refresh must never redirect an explicit selection to a different peer.
+      return hit ?? null;
     }
     return firstEligible;
   }, [firstEligible, options, selectedTargetKey]);
   const activeTargetKey = activeTarget ? targetSelectionKey(activeTarget) : "";
 
-  const canSubmit = Boolean(activeTarget && isTargetEligible(activeTarget) && title.trim() && brief.trim() && !busy);
+  const canSubmit = Boolean(
+    !loadingTargets && activeTarget && isTargetEligible(activeTarget) && title.trim() && brief.trim() && !busy,
+  );
 
   const handleSubmit = async () => {
-    if (!activeTarget || !isTargetEligible(activeTarget) || !title.trim() || !brief.trim() || busy) return;
+    if (!canSubmit || !activeTarget) return;
     setBusy(true);
     setError(null);
     try {
@@ -125,21 +148,37 @@ function CompanionDelegationWizard({
           </div>
         ) : null}
 
-        <WizardSection title={t("companion.delegate.title")}>
+        <WizardSection
+          title={t("companion.delegate.title")}
+          aside={
+            <button
+              type="button"
+              className="btn xs ghost"
+              disabled={loadingTargets || busy}
+              onClick={() => void refreshTargets(true)}
+            >
+              <Icon name="reload" cls="xs" />
+              {retryable ? t("common.retry") : t("companion.action.refresh")}
+            </button>
+          }
+        >
+          {targetState === "failed" ? (
+            <div className="notice err" role="alert">
+              {t("state.failed")}
+            </div>
+          ) : null}
           {options.length === 0 ? (
-            <EmptyState surface="rail" scene="companion" title={t("companion.delegate.noTargets")} />
+            loadingTargets || targetState === "idle" ? (
+              <div role="status">{t("common.loading")}</div>
+            ) : targetState === "failed" ? null : (
+              <EmptyState surface="rail" scene="companion" title={t("companion.delegate.noTargets")} />
+            )
           ) : (
             <WizardOptionGroup mode="radio" label={t("companion.delegate.title")}>
               {options.map((tgt) => {
                 const key = targetSelectionKey(tgt);
-                const rawTgtId = rawCompanionId(tgt.companionId);
-                const full = allCompanions.find(
-                  (c) => c.hostId === tgt.hostId && rawCompanionId(c.companionId) === rawTgtId,
-                );
-                const hostName =
-                  ("hostName" in tgt && tgt.hostName) ||
-                  hostGroups.find((g) => g.hostId === tgt.hostId)?.hostName ||
-                  tgt.hostId;
+                const full = members.get(key);
+                const hostName = ("hostName" in tgt && tgt.hostName) || hostNames.get(tgt.hostId) || tgt.hostId;
                 const transport = "transportMode" in tgt ? tgt.transportMode : "local";
                 const eligible = isTargetEligible(tgt);
                 const ineligibleReason = "ineligibleReason" in tgt ? tgt.ineligibleReason : null;
@@ -147,7 +186,18 @@ function CompanionDelegationWizard({
                   transport === "local"
                     ? t("companion.delegate.localBadge")
                     : `${hostName} · ${t(`companion.delegate.mode.${transport}`)}`;
-                const description = !eligible && ineligibleReason ? `${badge} · ${ineligibleReason}` : badge;
+                const remote = "local" in tgt && !tgt.local ? tgt : null;
+                const time =
+                  remote?.catalogUpdatedAt === undefined ? undefined : catalogTimes.get(remote.catalogUpdatedAt);
+                const freshness = time
+                  ? t(
+                      remote?.catalogStale ? "companion.delegate.catalogStaleAt" : "companion.delegate.catalogUpdated",
+                      { time },
+                    )
+                  : remote?.catalogStale
+                    ? t("companion.delegate.catalogStale")
+                    : null;
+                const description = [badge, freshness, !eligible && ineligibleReason].filter(Boolean).join(" · ");
                 return (
                   <WizardOptionCard
                     key={key}

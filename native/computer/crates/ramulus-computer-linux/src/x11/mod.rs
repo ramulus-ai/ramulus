@@ -83,6 +83,99 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     list_windows_inner(filter_pid).unwrap_or_default()
 }
 
+/// Read only the last EWMH stacking entry. A zero-length property request
+/// gives its byte offset without downloading every XID. A changed length,
+/// missing WM or unordered list sends the caller back to normal discovery.
+fn top_stacking_client(conn: &RustConnection, root: Window) -> Option<Window> {
+    let atom = conn
+        .intern_atom(true, b"_NET_CLIENT_LIST_STACKING")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if atom == 0 {
+        return None;
+    }
+    let read = |offset, count| {
+        conn.get_property(false, root, atom, AtomEnum::WINDOW, offset, count)
+            .ok()?
+            .reply()
+            .ok()
+    };
+    let size = read(0, 0)?;
+    let offset = last_client_offset(size.type_, size.format, size.bytes_after)?;
+    let last = read(offset, 1)?;
+    if last.type_ != u32::from(AtomEnum::WINDOW) || last.bytes_after != 0 {
+        return None;
+    }
+    let xid = last.value32()?.next()?;
+    Some(xid)
+}
+
+fn last_client_offset(property_type: Atom, format: u8, bytes: u32) -> Option<u32> {
+    if property_type != u32::from(AtomEnum::WINDOW) || format != 32 || !bytes.is_multiple_of(4) {
+        return None;
+    }
+    (bytes / 4).checked_sub(1)
+}
+
+fn focused_stacking_client(top: Window, active: &[Window], focus: Window) -> bool {
+    top > 1 && active == [top] && focus == top
+}
+
+/// Only accelerate a focused, managed client on native X11. An arbitrary
+/// mapped XID (including a menu or child) is insufficient evidence.
+pub(crate) fn focused_input_window(pid: u32) -> Option<WindowInfo> {
+    if crate::desktop::desktop() != crate::desktop::Desktop::X11 || pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let (conn, screen) = RustConnection::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let xid = top_stacking_client(&conn, root)?;
+    let focused = || {
+        let active = root_windows(&conn, root, b"_NET_ACTIVE_WINDOW", 2)?;
+        let focus = conn.get_input_focus().ok()?.reply().ok()?.focus;
+        focused_stacking_client(xid, &active, focus).then_some(())
+    };
+    focused()?;
+    let owners = OwnerResolver::new(&conn);
+    let instance = crate::proc_fs::process_instance_id(pid)?;
+    if owners.owner_pid(xid) != Some(pid) {
+        return None;
+    }
+    let attrs = conn.get_window_attributes(xid).ok()?;
+    let geom = conn.get_geometry(xid).ok()?;
+    let trans = conn.translate_coordinates(xid, root, 0, 0).ok()?;
+    let attrs = attrs.reply().ok()?;
+    let geom = geom.reply().ok()?;
+    let trans = trans.reply().ok()?;
+    if attrs.map_state != MapState::VIEWABLE
+        || attrs.override_redirect
+        || geom.root != root
+        || !trans.same_screen
+        || geom.width <= 1
+        || geom.height <= 1
+        || !crate::proc_fs::is_process_live(pid)
+        || crate::proc_fs::process_instance_id(pid) != Some(instance)
+        || owners.owner_pid(xid) != Some(pid)
+    {
+        return None;
+    }
+    focused()?;
+    Some(WindowInfo {
+        xid: u64::from(xid),
+        pid: Some(pid),
+        app_name: String::new(),
+        title: String::new(),
+        is_on_screen: true,
+        z_index: None,
+        x: i32::from(trans.dst_x),
+        y: i32::from(trans.dst_y),
+        width: u32::from(geom.width),
+        height: u32::from(geom.height),
+    })
+}
+
 /// Whether the X server still knows a window by this id.
 pub fn window_exists(xid: u64) -> bool {
     let Ok(xid) = u32::try_from(xid) else {
@@ -833,6 +926,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn focused_probe_addresses_only_the_final_stacking_entry() {
+        let kind = u32::from(AtomEnum::WINDOW);
+        for count in [1, 20, 100] {
+            assert_eq!(last_client_offset(kind, 32, count * 4), Some(count - 1));
+        }
+        assert_eq!(last_client_offset(kind, 32, 0), None);
+        assert_eq!(last_client_offset(kind, 32, 7), None);
+        assert_eq!(last_client_offset(kind, 16, 4), None);
+        assert_eq!(last_client_offset(x11rb::NONE, 32, 4), None);
+        assert!(focused_stacking_client(38, &[38], 38));
+        assert!(!focused_stacking_client(38, &[38], 39));
+        assert!(!focused_stacking_client(38, &[39], 38));
+        assert!(!focused_stacking_client(38, &[38, 38], 38));
+        assert!(!focused_stacking_client(1, &[1], 1));
+    }
 
     #[test]
     fn empty_present_client_list_allows_tree_fallback() {

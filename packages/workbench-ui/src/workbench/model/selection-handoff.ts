@@ -22,6 +22,7 @@ import { newId } from "../../state/ui-store.ts";
 import { focusComposerForTarget, openAgentDraftWithContext } from "../actions.tsx";
 import { agentKey, fileKey, wsAndRest } from "../keys.ts";
 import type { DiffHunk, DiffLine } from "../preview/diff.ts";
+import { jsonNodeText } from "../preview/json-model.ts";
 import { formatSnippetForPrompt } from "./composer-snippet.ts";
 import { findWorktreeFamily, hostFsDraftWorkspace } from "./file-navigation.ts";
 import { fileMentions } from "./mentions.ts";
@@ -52,8 +53,9 @@ export interface FileSelectionPayload {
   locationLabel?: string | undefined;
   /** Selected text (may be truncated to MAX_STORED_SNIPPET_CHARS for huge selections). */
   text: string;
-  /** Original selected character count before storage cap. */
+  /** Original character count, or a lower bound for a truncated JSON node. */
   charCount: number;
+  charCountIsLowerBound?: boolean;
   /** Explicit language hint for code fence / syntax highlighting. */
   lang?: string | null | undefined;
   /** True when content exceeds LARGE_SELECTION_INLINE_CHARS and should default to reference-only emission. */
@@ -374,15 +376,16 @@ export function buildJsonNodeSelection(opts: {
 }): FileSelectionPayload {
   const { sourceWorkspaceId, path, jsonPath, value, sourceBranch } = opts;
   const name = path.split("/").at(-1) ?? path;
-  const raw = typeof value === "string" ? JSON.stringify(value) : JSON.stringify(value, null, 2);
-  const charCount = raw.length;
+  const { text, truncated } = jsonNodeText(value, MAX_STORED_SNIPPET_CHARS);
+  const charCount = truncated ? MAX_STORED_SNIPPET_CHARS + 1 : text.length;
   return {
     sourceWorkspaceId,
     path,
     name,
     locationLabel: jsonPath,
-    text: raw.slice(0, MAX_STORED_SNIPPET_CHARS),
+    text,
     charCount,
+    ...(truncated ? { charCountIsLowerBound: true } : {}),
     lang: "json",
     referenceOnly: charCount > LARGE_SELECTION_INLINE_CHARS,
     sourceBranch: sourceBranch ?? null,
@@ -779,6 +782,7 @@ export function deliverSelectionToTarget(
   const material = buildSnippetMaterialFromSelection(selection, targetWsId, trimmedNote);
   const locLabel = formatSelectionRangeLabel(selection) || selection.name;
   const targetDisplay = shortTargetLabel(target, t);
+  const chars = selection.charCountIsLowerBound ? `≥${selection.charCount}` : selection.charCount;
 
   if (target.kind === "companion") {
     const companionTargetKey = `companion-main:${target.companionId}`;
@@ -873,7 +877,7 @@ export function deliverSelectionToTarget(
     pulseDraftMaterial(createdKey, material.id);
     triggerHaptic(api.platform, api.ui, "light");
     if (selection.referenceOnly) {
-      api.overlays.toast(t("sel.largeRefNotice", { chars: selection.charCount }), { kind: "info", ms: 4200 });
+      api.overlays.toast(t("sel.largeRefNotice", { chars }), { kind: "info", ms: 4200 });
     } else if (stayInFile) {
       api.overlays.toast(
         trimmedNote
@@ -938,7 +942,7 @@ export function deliverSelectionToTarget(
   } else if (dup) {
     api.overlays.toast(t("sel.duplicateToast", { loc: locLabel, target: targetDisplay }), { kind: "info", ms: 2600 });
   } else if (selection.referenceOnly) {
-    api.overlays.toast(t("sel.largeRefNotice", { chars: selection.charCount }), {
+    api.overlays.toast(t("sel.largeRefNotice", { chars }), {
       kind: "info",
       ms: 4200,
       ...(stayInFile ? { action: { label: t("sel.viewTarget"), run: openAndFocus } } : {}),

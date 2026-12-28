@@ -6,8 +6,8 @@ import { join } from "node:path";
 import type { StudioProject } from "@ramulus/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { HostInstance } from "../host.ts";
-import { focusClicks } from "./analysis.ts";
-import { remuxCamera } from "./media.ts";
+import * as analysis from "./analysis.ts";
+import * as media from "./media.ts";
 import * as handSource from "./pointing-hand.ts";
 import { StudioService, studioResponse } from "./service.ts";
 import { StudioStore } from "./store.ts";
@@ -40,8 +40,103 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await service.shutdown();
+  vi.restoreAllMocks();
   await rm(root, { force: true, recursive: true });
 });
+
+// Use a separate runtime for capture so the reader has only the durable
+// checkpoint. Stub native recording and codecs at the file boundary.
+function recorder() {
+  let path: string;
+  vi.spyOn(media, "decodeScreen").mockResolvedValue(undefined);
+  vi.spyOn(media, "probe").mockImplementation(async (_, file) => ({
+    durationMs: 2000,
+    width: 160,
+    height: 90,
+    video: file.endsWith(".mp4") ? { codec_type: "video", codec_name: "h264" } : undefined,
+    audio: file.endsWith(".wav") ? { codec_type: "audio", codec_name: "pcm_s16le" } : undefined,
+    streamCount: 1,
+    format: {},
+  }));
+  return new StudioService({
+    config: { dataDir: store.data },
+    computerIpc: { helloInfo: () => ({ capabilities: { targetedRecording: true, studioRecording: true } }) },
+    repo: { computerSession: () => undefined },
+    computer: {
+      canRecordStudioSystemAudio: () => false,
+      openSession: async () => ({ id: randomUUID(), target: { kind: "window" } }),
+      record: async (_session: string, input: { action: string; outputPath: string }) => {
+        if (input.action === "start") {
+          path = join(input.outputPath, "recording.mp4");
+          await writeFile(path, "screen");
+        }
+        return { path };
+      },
+      closeSession: async () => {},
+    },
+  } as unknown as HostInstance);
+}
+
+const capture = { targetId: "window:5", fps: 30 as const, microphone: false, systemAudio: false, camera: false };
+
+it("keeps an unverified microphone clock gated across recovery and a draft save", async () => {
+  const writer = recorder();
+  const start = { action: "start" as const, capture: { ...capture, microphone: true, spokenMarkers: true } };
+  const { id, pendingRecording } = (await writer.request("w", root, start, human)).projects[0]!;
+  await writer.shutdown();
+  await writeFile((await store.asset(pendingRecording!)).replace(/recording\.mp4$/, "mic.wav"), "microphone");
+  const request = service.request.bind(service, "w", root);
+  const recovered = (await request({ action: "get", id }, human)).projects[0]!;
+  expect(recovered.takes[0]).toMatchObject({ mic: expect.stringMatching(/mic\.wav$/), screenStartedAtMs: 0 });
+  const { version, timeline } = recovered;
+  const saved = (await request({ action: "save", id, version, timeline }, human)).projects[0]!;
+  expect(saved.warnings).toContain("audio_duration_mismatch");
+  const scan = vi.spyOn(analysis, "transcribeTake").mockResolvedValue([]);
+  const review = { action: "reviewMarkers" as const, id, version: saved.version };
+  await expect(request(review, human)).rejects.toMatchObject({ code: "studio_track_missing" });
+  // Earlier saves could strip the warning while retaining the zero clock.
+  await store.save({ ...saved, warnings: ["studio_marker_review"] });
+  await expect(request(review, human)).rejects.toMatchObject({ code: "studio_track_missing" });
+  await expect(request({ action: "analyze", id, version: saved.version }, human)).rejects.toMatchObject({
+    code: "studio_track_missing",
+  });
+  expect(scan).not.toHaveBeenCalled();
+  await request({ ...review, acknowledgeMissingAudio: true }, human);
+  await vi.waitFor(async () => expect((await store.get(id)).status).toBe("review"));
+  expect(scan).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("keeps an unreadable resumed screen retryable with camera=%s", async (camera) => {
+  const writer = recorder();
+  const { id } = (await writer.request("w", root, { action: "start", capture }, human)).projects[0]!;
+  await writer.request("w", root, { action: "pause", id }, human);
+  const resume = { action: "resume" as const, id, capture: { ...capture, camera } };
+  const resumed = (await writer.request("w", root, resume, human)).projects[0]!;
+  await writer.shutdown();
+  const screen = await store.asset(resumed.pendingRecording!);
+  await rm(screen);
+  const request = service.request.bind(service, "w", root);
+  const get = async () => (await request({ action: "get", id }, human)).projects[0]!;
+  const failed = await get();
+  expect(failed.error).toBe("studio_recording_interrupted");
+  expect(failed.takes).toHaveLength(1);
+  const { version, timeline } = failed;
+  await expect(request({ action: "save", id, version, timeline }, human)).rejects.toMatchObject({
+    code: "studio_not_ready",
+  });
+  expect(await store.get(id)).toEqual(failed);
+  await writeFile(screen, "screen");
+  const recovered = await get();
+  expect(recovered.takes.map((t) => t.screen)).toEqual([failed.takes[0]!.screen, resumed.pendingRecording]);
+  expect(recovered.pendingRecording).toBeUndefined();
+  expect(await get()).toEqual(recovered);
+  if (camera) {
+    const discard = { action: "discard" as const, id, version: recovered.version, takeId: "take-2" };
+    await service.cameraChunks("w", root, discard, human);
+    expect((await get()).status).toBe("ready");
+  }
+});
+
 it("recovers orphaned jobs once without restarting external actions", async () => {
   await store.save({ ...p, status: "processing", progress: "render" });
   const result = await service.request("w", root, { action: "get", id: p.id }, human);
@@ -75,7 +170,7 @@ it("retains a locked clip, groups related taps and anchors on the first click", 
     { ...clip, locked: true },
     { ...clip, id: "b" },
   ];
-  focusClicks(clips, "t", [
+  analysis.focusClicks(clips, "t", [
     { ms: 1100, x: 0.25, y: 0.38 },
     { ms: 2010, x: 0.3, y: 0.4 },
   ]);
@@ -230,7 +325,7 @@ it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
             ]),
         input,
       ]);
-      await remuxCamera({ cwd: root, signal: undefined }, input, final, 30);
+      await media.remuxCamera({ cwd: root, signal: undefined }, input, final, 30);
       const before = packets(input);
       const after = packets(final);
       if (reordered) {
@@ -316,7 +411,7 @@ it("uses the busiest visible click group in this clip and maps timing to output 
       masks: [{ kind: "cover", x: 0.45, y: 0.45, width: 0.1, height: 0.1 }],
     },
   ];
-  focusClicks(clips, "t", [
+  analysis.focusClicks(clips, "t", [
     { ms: 980, x: 0.15, y: 0.5 },
     { ms: 1500, x: 0.2, y: 0.5 },
     ...[2000, 2300, 2500].map((ms) => ({ ms, x: 0.5, y: 0.5 })),

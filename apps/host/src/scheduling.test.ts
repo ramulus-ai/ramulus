@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandOf, DeviceGrant, Receipt, ScheduleSpec } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
+import type { AutoResumeOverrides } from "./application/agents/auto-resume.ts";
 import { executeCommand } from "./application/commands.ts";
 import type { SchedulerOptions } from "./application/scheduling/scheduler.ts";
 import type { HostConfig } from "./config.ts";
@@ -29,9 +30,9 @@ function config(): HostConfig {
   };
 }
 
-async function open(cfg: HostConfig, scheduling: SchedulerOptions = {}) {
+async function open(cfg: HostConfig, scheduling: SchedulerOptions = {}, autoResume: AutoResumeOverrides = {}) {
   const adapter = createControlledAdapter();
-  const host = createHost(cfg, { adapters: [adapter], scheduling });
+  const host = createHost(cfg, { adapters: [adapter], scheduling, autoResume });
   const close = async () => {
     if (host.repo.db.open) await host.close();
   };
@@ -362,6 +363,146 @@ it("stops scheduling new work when the originating agent is archived", async () 
   ).toThrowError(expect.objectContaining({ code: "forbidden" }));
   expect(host.repo.agents().map((agent) => agent.id)).toEqual(agents);
   expect(adapter.sessions).toHaveLength(1);
+});
+
+it.each(["archived", "read-only"])("holds queued work when the sending Agent becomes %s", async (change) => {
+  const { host, adapter, create } = await open(config());
+  const sender = resultId(await executeCommand(host, create), "agentId");
+  const source = await adapter.waitForSend(1);
+  source.emit({ type: "turn.done", status: "completed", message: null });
+  await expect.poll(() => host.repo.agent(sender)?.state).toBe("idle");
+  const agentId = resultId(await executeCommand(host, { ...create, commandId: "busy" }), "agentId");
+  const target = await adapter.waitForSend(2);
+  const authority = { id: `agent:${sender}`, agentPrincipal: recorded(host.agentAccess.principalForAgent(sender)) };
+  const queued = await executeCommand(
+    { ...host, authority },
+    {
+      type: "agent.send",
+      agentId,
+      commandId: "from-agent",
+      mode: "queue",
+      text: "Deferred",
+      mentions: [],
+    },
+  );
+  const itemId = resultId(queued, "followUpId");
+  expect(host.scheduler.canContinueFollowUp(itemId, create.workspaceId)).toBe(true);
+  const original = recorded(host.repo.agent(sender));
+  host.repo.write(() =>
+    host.repo.saveAgent(
+      change === "archived"
+        ? { ...original, archived: true, archivedAt: Date.now() }
+        : { ...original, permissionMode: "read-only" },
+    ),
+  );
+  expect(host.scheduler.canContinueFollowUp(itemId, create.workspaceId)).toBe(false);
+  target.emit({ type: "turn.done", status: "completed", message: null });
+  await expect.poll(() => host.repo.agent(agentId)?.state).toBe("idle");
+  expect(host.repo.item(itemId)).toMatchObject({ status: "pending", afterTurnId: null });
+  expect(host.scheduler.liveRuns()).toEqual([]);
+  const proceed = { type: "agent.followUp.continue", agentId, itemId, commandId: "continue-held" } as const;
+  expect((await executeCommand(host, proceed)).error?.code).toBe("forbidden");
+  expect(target.sent).toHaveLength(1);
+  host.repo.write(() => host.repo.saveAgent(original));
+  const resumed = await executeCommand(host, { ...proceed, commandId: "continue-restored" });
+  expect(resumed.status).toBe("accepted");
+  await expect.poll(() => adapter.sessions.flatMap((session) => session.sent).at(-1)?.text).toBe("Deferred");
+  recorded(adapter.sessions.at(-1)).emit({ type: "turn.done", status: "completed", message: null });
+});
+
+it("rejects a stale schedule revision or grant independently at auto-resume admission", async () => {
+  const { host, adapter, createSchedule } = await open(config());
+  const scheduleId = resultId(await executeCommand(host, createSchedule), "scheduleId");
+  const receipt = await executeCommand(host, { type: "schedule.run", scheduleId, revision: 1, commandId: "run" });
+  const turnId = resultId(receipt, "turnId");
+  const agentId = resultId(receipt, "agentId");
+  const session = await adapter.waitForSend(1);
+  session.emit({ type: "turn.done", status: "completed", message: null });
+  await expect.poll(() => host.repo.agent(agentId)?.state).toBe("idle");
+  const original = recorded(host.scheduler.runRecordForTurn(turnId));
+  const command: CommandOf<"agent.send"> = {
+    type: "agent.send",
+    agentId,
+    commandId: "retry",
+    mode: "queue",
+    text: "Resume",
+    mentions: [],
+  };
+  for (const stale of [
+    { ...original, run: { ...original.run, scheduleRevision: 2 } },
+    { ...original, inheritedSchedule: { scheduleId, scheduleRevision: 2 } },
+    { ...original, executionGrantId: "previous-grant" },
+  ]) {
+    expect(() => host.scheduler.admitAutoResume(command, stale)).toThrowError(
+      expect.objectContaining({ code: "schedule_disabled" }),
+    );
+    expect(host.repo.receipt(command.commandId)).toBeNull();
+  }
+  expect(host.repo.turns(agentId)).toHaveLength(1);
+  expect(session.sent).toHaveLength(1);
+});
+
+it("keeps the original schedule grant across disconnects and blocks revocation during resume", async () => {
+  let time = Date.UTC(2026, 10, 30, 8, 59);
+  const { host, adapter, createSchedule } = await open(
+    config(),
+    { now: () => time },
+    {
+      liveBackoffMs: [60_000],
+      crashLoopWindowMs: 0,
+      staggerMs: 0,
+    },
+  );
+  const scheduleId = resultId(await executeCommand(host, createSchedule), "scheduleId");
+  time += 60_000;
+  host.scheduler.tick();
+  const first = await adapter.waitForSend(1);
+  const root = recorded(host.scheduler.recentRuns().find((run) => run.scheduleId === scheduleId));
+  const agentId = recorded(root.agentId);
+  const rootTurn = recorded(root.turnId);
+  const grant = recorded(host.scheduler.runRecordForTurn(rootTurn)?.executionGrantId);
+  const disconnect = async (session: typeof first) => {
+    session.emit({ type: "error", code: "transport_lost", message: "Disconnected", retryable: true });
+    await expect.poll(() => host.repo.agent(agentId)?.autoResumeState?.status).toBe("scheduled");
+    expect(host.autoResume.triggerNow(agentId)).toEqual({ triggered: 1 });
+  };
+  first.emit({ type: "session.ref", ref: { executor: "fake", nativeId: "scheduled" } });
+  await disconnect(first);
+  const second = await adapter.waitForSend(2);
+  const resumed = recorded(host.repo.latestTurn(agentId));
+  expect(resumed).toMatchObject({ origin: "auto_resume", autoResumeOfTurnId: rootTurn, autoResumeAttempt: 1 });
+  expect(host.scheduler.runRecordForTurn(resumed.id)).toMatchObject({
+    executionGrantId: grant,
+    inheritedSchedule: { scheduleId, scheduleRevision: 1 },
+    run: { scheduleId: null, scheduleRevision: null, scheduledAt: null, trigger: "interactive" },
+  });
+
+  const resume = adapter.resume;
+  adapter.resume = async (ref, options) => {
+    const session = await resume(ref, options);
+    await executeCommand(host, {
+      type: "schedule.setExecution",
+      scheduleId,
+      revision: 1,
+      commandId: "revoke-on-resume",
+      allowed: false,
+    });
+    return session;
+  };
+  await disconnect(second);
+  await expect.poll(() => host.repo.latestTurn(agentId)?.status).toBe("failed");
+  expect(host.scheduler.schedule(scheduleId)?.executionAuthorized).toBe(false);
+  const retry = recorded(host.repo.latestTurn(agentId));
+  expect(retry).toMatchObject({ origin: "auto_resume", autoResumeOfTurnId: rootTurn, autoResumeAttempt: 2 });
+  expect(host.scheduler.runRecordForTurn(retry.id)).toMatchObject({
+    executionGrantId: grant,
+    inheritedSchedule: { scheduleId, scheduleRevision: 1 },
+    run: { scheduleId: null, scheduleRevision: null, status: "failed" },
+  });
+  expect(adapter.sessions[2]?.sent).toEqual([]);
+  expect(host.scheduler.recentRuns().filter((run) => run.scheduledAt === time)).toEqual([
+    expect.objectContaining({ id: root.id }),
+  ]);
 });
 
 it("revokes a schedule while the native session is opening and fences the original send", async () => {

@@ -1,11 +1,13 @@
 import {
   type InviteRequest,
+  parseConversationResilient,
   type Receipt,
   VOICE_CATALOG_ACCEPT,
   VOICE_KOKORO_ACCEPT,
   VOICE_VOCABULARY_ACCEPT,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { decodeConversationPage } from "./conversation-page.ts";
 import { CommandOutcomeUnknownError, createHostClient, HostRequestError } from "./host-client.ts";
 import { createHostStore } from "./store.ts";
 
@@ -284,6 +286,164 @@ describe("command receipts", () => {
 });
 
 describe("typed reads", () => {
+  const largePage = () => ({
+    agentId: "a1",
+    seq: 7,
+    turns: [],
+    items: Array.from({ length: 5000 }, (_, order) => ({
+      id: String(order),
+      agentId: "a1",
+      turnId: "turn",
+      order,
+      createdAt: 1,
+      kind: "agent_message",
+      text: String(order),
+      streaming: false,
+    })),
+  });
+
+  it.each([undefined, 6])("decodes large pages in order and quarantines invalid rows (cursor %s)", async (sinceSeq) => {
+    const page = largePage();
+    const client = clientFor(async () => Response.json(page));
+    const pause = vi.fn(async () => {});
+    vi.stubGlobal("scheduler", { postTask: pause });
+    const issues = vi.fn();
+    const options = { ...(sinceSeq === undefined ? {} : { sinceSeq }), onDecodeIssues: issues };
+    const first = await client.conversation("a1", options);
+    expect(pause).toHaveBeenCalled();
+    expect(first.items.map((row) => row.id)).toEqual(page.items.map((row) => row.id));
+    expect(first.seq).toBe(7);
+    expect(issues).not.toHaveBeenCalled();
+    page.items[4098]!.kind = "unknown";
+    const next = await client.conversation("a1", options);
+    expect(next.items).toHaveLength(4999);
+    expect(next.items[4098]?.id).toBe("4099");
+    expect(issues).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({
+          slice: "items",
+          recordId: "4098",
+          action: "quarantined_record",
+        }),
+      ]),
+    );
+  });
+
+  it.each([4095, 4096, 5000])("normalizes text and mixed batches like the Core decoder (%i rows)", async (size) => {
+    const page = largePage();
+    page.items.length = size;
+    Object.assign(page.items[0]!, { computerLiveInputId: "input", subagentId: null, extra: true });
+    Object.assign(page.items[1]!, { kind: "reasoning", subagentId: "child", computerLiveInputId: "ignore" });
+    Object.assign(page.items[2050]!, {
+      kind: "worktree_op",
+      operationId: "operation",
+      opKind: "create",
+      branch: null,
+      sourceWorkspaceId: null,
+      targetWorkspaceId: null,
+      targetPath: "project",
+      status: "completed",
+      message: null,
+    });
+    const result = await decodeConversationPage(page);
+    expect(result).toEqual(parseConversationResilient(page));
+    if (!result.ok) throw new Error("Unexpected decode failure");
+    expect(result.issues).toEqual([]);
+    expect(result.conversation.items[0]).not.toBe(page.items[0]);
+    expect(result.conversation.items[2050]).toMatchObject({ conflictedFiles: [] });
+  });
+
+  it("keeps issue order and the global limit across damaged batches and metadata", async () => {
+    const raw = { ...largePage(), turns: [null], hasNewer: "invalid" };
+    const clock = vi.spyOn(Date, "now").mockReturnValue(400);
+    try {
+      for (const index of [4098, 2048, 2047, 0]) {
+        raw.items[index]!.agentId = "";
+        expect(await decodeConversationPage(raw)).toEqual(parseConversationResilient(raw));
+      }
+      for (let i = 20; i < 60; i++) raw.items[i]!.kind = "invalid";
+      const result = await decodeConversationPage(raw);
+      expect(result).toEqual(parseConversationResilient(raw));
+      expect(result.issues).toHaveLength(24);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("keeps a browser-revalidated conversation cursor across a later explicit 304", async () => {
+    const page = { agentId: "a1", seq: 58, items: [], turns: [] };
+    const client = clientFor(async (_input, init) => {
+      if (new Headers(init?.headers).has("if-none-match")) return new Response(null, { status: 304 });
+      // A browser can combine the 304 headers and the original body into a 200.
+      return Response.json(page, { headers: { etag: '"same"', "x-ramulus-seq": "69" } });
+    });
+    const first = await client.conversation("a1");
+    expect(first).toEqual({ ...page, seq: 69 });
+    expect(await client.conversation("a1")).toBe(first);
+  });
+
+  it.each(["4", "-1", "10x", "1e3", "9007199254740992"])(
+    "ignores a stale or malformed response cursor %s on a complete conversation",
+    async (header) => {
+      const page = { agentId: "a1", seq: 7, items: [], turns: [] };
+      const client = clientFor(async () => Response.json(page, { headers: { "x-ramulus-seq": header } }));
+      expect((await client.conversation("a1")).seq).toBe(7);
+    },
+  );
+
+  it("caches only a clean large response and carries an updated cursor through a 304", async () => {
+    const page = largePage();
+    const seen: (string | null)[] = [];
+    const client = clientFor(async (_input, init) => {
+      seen.push(new Headers(init?.headers).get("if-none-match"));
+      if (seen.length === 3) return new Response(null, { status: 304, headers: { "x-ramulus-seq": "8" } });
+      page.items[4097]!.kind = seen.length === 1 ? "invalid" : "agent_message";
+      return Response.json(page, { headers: { etag: '"valid"' } });
+    });
+    expect((await client.conversation("a1")).items).toHaveLength(4999);
+    const clean = await client.conversation("a1");
+    const reused = await client.conversation("a1");
+    expect(clean.items).toHaveLength(5000);
+    expect(clean.seq).toBe(7);
+    expect(reused.items).toBe(clean.items);
+    expect(reused.seq).toBe(8);
+    expect(seen).toEqual([null, null, '"valid"']);
+  });
+
+  it("does not publish or seed the validator cache after cancelling a large conversation decode", async () => {
+    const controller = new AbortController();
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      Response.json(largePage(), { headers: { etag: '"page"' } }),
+    );
+    const client = clientFor(fetch);
+    vi.stubGlobal("scheduler", { postTask: async () => controller.abort() });
+    await expect(client.conversation("a1", controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect((await client.conversation("a1")).items).toHaveLength(5000);
+    expect(new Headers(fetch.mock.calls[1]?.[1]?.headers).has("if-none-match")).toBe(false);
+  });
+
+  it("can still cancel between batches after the first row failed validation", async () => {
+    const page = largePage();
+    page.items[0]!.id = "";
+    const controller = new AbortController();
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => {
+      elapsed += 5;
+      return elapsed;
+    });
+    const postTask = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(async () => controller.abort());
+    vi.stubGlobal("scheduler", { postTask });
+    try {
+      await expect(decodeConversationPage(page, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+      expect(postTask).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("rejects a conversation for a different Agent", async () => {
     const client = clientFor(async () => Response.json({ agentId: "other", turns: [], items: [] }));
     await expect(client.conversation("a1")).rejects.toThrow("agentId does not match");
@@ -682,6 +842,23 @@ describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
     expect(String(fetch.mock.calls[0]?.[0])).toContain("file-preview?path=a%26b.zip&download=1&allowLarge=1");
     await expect(download()).rejects.toMatchObject({ code: "invalid_preview" });
     await expect(download()).rejects.toMatchObject({ code: "invalid_preview" });
+  });
+
+  it("cancels a withdrawn file preview at headers before consuming the binary body", async () => {
+    const cancel = vi.fn();
+    const readBinaryBlob = vi.fn(async () => new Blob(["skip"]));
+    const response = new Response(new ReadableStream({ cancel }), {
+      headers: { "content-type": "application/octet-stream", "content-length": "4" },
+    });
+    const client = createHostClient({ baseUrl: "http://host", fetch: async () => response, readBinaryBlob });
+    const reader = new AbortController();
+    const onContentLength = vi.fn(() => reader.abort());
+    await expect(
+      client.readFilePreview("w", "grown.png", reader.signal, undefined, { onContentLength }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(onContentLength).toHaveBeenCalledExactlyOnceWith(4);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(readBinaryBlob).not.toHaveBeenCalled();
   });
 
   it("reuses a validated file preview on 304 and replaces it when the file changes", async () => {

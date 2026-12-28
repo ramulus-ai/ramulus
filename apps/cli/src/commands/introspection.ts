@@ -308,9 +308,12 @@ export function registerIntrospectionCommands(registry: CommandRegistry): void {
       const { resolveTargets } = await import("../framework/client.ts");
       const targets = await resolveTargets(parsed, env);
       try {
+        const summary = outputMode(parsed, env).summary;
         const snapshots = await Promise.all(
           targets.map(async (t) => {
-            const snap = await t.client.snapshot();
+            const snap = summary
+              ? await t.client.snapshot(undefined, { compact: true, deferHeavy: true, archivedLimit: 0 })
+              : await t.client.snapshot();
             return { label: t.label, local: t.local, snapshot: snap };
           }),
         );

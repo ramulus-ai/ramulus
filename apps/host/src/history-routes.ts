@@ -23,6 +23,7 @@ import type { HostInstance } from "./host.ts";
 type HistoryErrorStatus = 400 | 401 | 403 | 404 | 409 | 500;
 
 export interface HistoryRouteHelpers {
+  canDeliverConversation: (c: Context, id: string) => Promise<boolean>;
   grantOf: (c: Context) => DeviceGrant | null | undefined;
   agentPrincipalOf: (c: Context) => AgentPrincipal | null;
   companionPrincipalOf?: (c: Context) => CompanionTokenPrincipal | null;
@@ -64,7 +65,13 @@ function actorFrom(c: Context, helpers: HistoryRouteHelpers): HistoryActor {
 function handleHistoryError(c: Context, err: unknown, fail: HistoryRouteHelpers["fail"]): Response {
   if (err instanceof CommandError) {
     const status: HistoryErrorStatus =
-      err.code === "not_found" ? 404 : err.code === "forbidden" ? 403 : err.code === "conflict" ? 409 : 400;
+      err.code === "not_found"
+        ? 404
+        : err.code === "forbidden"
+          ? 403
+          : err.code === "conflict" || err.code === "search_anchor_gone"
+            ? 409
+            : 400;
     return fail(c, status, err.code, err.message);
   }
   return fail(c, 500, "internal_error", err instanceof Error ? err.message : String(err));
@@ -280,7 +287,7 @@ export function registerHistoryRoutes<E extends { Variables: Record<string, unkn
     }
   });
 
-  app.get("/api/agents/:id/search", (c) => {
+  app.get("/api/agents/:id/search", async (c) => {
     try {
       c.header("cache-control", "no-store");
       const id = c.req.param("id");
@@ -293,18 +300,33 @@ export function registerHistoryRoutes<E extends { Variables: Record<string, unkn
         scope = p.data;
       }
       const limit = parseIntParam(c.req.query("limit"));
+      const page = c.req.query("page");
+      if (
+        page !== undefined &&
+        page !== "first" &&
+        page !== "last" &&
+        page !== "before" &&
+        page !== "after" &&
+        page !== "at"
+      ) {
+        return fail(c, 400, "invalid", "Invalid conversation search page");
+      }
+      const anchorItemId = c.req.query("anchorItemId");
       const actor = actorFrom(c, helpers);
-      return c.json(
-        host.history.searchConversation(
-          id,
-          {
-            q,
-            scope,
-            ...(limit !== undefined ? { limit } : {}),
-          },
-          actor,
-        ),
+      const result = await host.history.searchConversation(
+        id,
+        {
+          q,
+          scope,
+          ...(page !== undefined ? { page } : {}),
+          ...(anchorItemId !== undefined ? { anchorItemId } : {}),
+          signal: c.req.raw.signal,
+          ...(limit !== undefined ? { limit } : {}),
+        },
+        actor,
       );
+      if (!(await helpers.canDeliverConversation(c, id))) return fail(c, 403, "forbidden", "Read access has changed");
+      return c.json(result);
     } catch (err) {
       return handleHistoryError(c, err, fail);
     }

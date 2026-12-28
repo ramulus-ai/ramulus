@@ -66,8 +66,10 @@ unsafe impl Encode for PixelRef {
     const ENCODING: Encoding = Encoding::Pointer(&Encoding::Struct("__CVBuffer", &[]));
 }
 
+// Studio's 30, 60 and 120 fps presentation slots all span whole MP4 ticks.
+pub(super) const TIMESCALE: i32 = 60_000;
+
 fn media_time(seconds: f64) -> MediaTime {
-    const TIMESCALE: i32 = 60_000;
     MediaTime(CMTime::new((seconds * f64::from(TIMESCALE)).round() as i64, TIMESCALE))
 }
 
@@ -104,8 +106,8 @@ impl Drop for RecordingActivity {
     }
 }
 
-/// All access is serialized by the stream callback mutex until stop takes
-/// exclusive ownership. AVAssetWriter does not require main-thread affinity.
+/// The capture mutex or a single writer thread serializes access until stop
+/// takes exclusive ownership. AVAssetWriter has no main-thread affinity.
 pub(super) struct Writer {
     writer: Retained<AnyObject>,
     input: Retained<AnyObject>,
@@ -113,6 +115,7 @@ pub(super) struct Writer {
     stats: VideoStats,
     // Keep one frame until its real duration is known, including idle time.
     pending: Option<(CVPixelBuffer, f64)>,
+    pending_generation: Option<u64>,
     _activity: Option<RecordingActivity>,
 }
 
@@ -188,7 +191,7 @@ impl Writer {
             let input: Retained<AnyObject> = msg_send![class!(AVAssetWriterInput),
                 assetWriterInputWithMediaType: AVMediaTypeVideo, outputSettings: &*settings];
             let _: () = msg_send![&*input, setExpectsMediaDataInRealTime: true];
-            let _: () = msg_send![&*input, setMediaTimeScale: 60_000i32];
+            let _: () = msg_send![&*input, setMediaTimeScale: TIMESCALE];
             // Let AVFoundation configure the encoder during startWriting.
             // Inferring the format on the first append can hold all of
             // ScreenCaptureKit's surfaces for several refresh intervals.
@@ -235,18 +238,45 @@ impl Writer {
                     dropped_frames: 0,
                 },
                 pending: None,
+                pending_generation: None,
                 _activity: activity,
             })
         }
     }
 
     pub(super) fn push(&mut self, buffer: CVPixelBuffer, seconds: f64) -> Result<()> {
+        self.append(buffer, seconds, None)
+    }
+
+    pub(super) fn push_queued(&mut self, buffer: CVPixelBuffer, seconds: f64, generation: u64) -> Result<()> {
+        self.append(buffer, seconds, Some(generation))
+    }
+
+    fn check_generation(&self, generation: Option<u64>) -> Result<()> {
+        if let Some(expected) = generation.or(self.pending_generation) {
+            ensure!(
+                self.pending_generation.is_none_or(|previous| previous == expected)
+                    && expected == crate::stream_source::blackout_generation(),
+                "recording protection policy changed before write"
+            );
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, buffer: CVPixelBuffer, seconds: f64, generation: Option<u64>) -> Result<()> {
         ensure!(seconds.is_finite() && seconds >= 0.0, "invalid sample timestamp");
+        self.check_generation(generation)?;
         if let Some((_, last)) = &self.pending {
             if seconds <= *last {
+                ensure!(generation.is_none(), "non-monotonic recording sample");
                 return Ok(());
             }
-            if !self.ready()? {
+            if generation.is_some() {
+                // Only the dedicated worker waits. Never acknowledge a queued
+                // frame as written when the encoder is still backpressured.
+                self.wait_ready("MP4 encoder stalled on queued frame")?;
+                self.check_generation(generation)?;
+            } else if !self.ready()? {
                 self.stats.dropped_frames += 1;
                 return Ok(());
             }
@@ -263,6 +293,7 @@ impl Writer {
             self.stats.frames += 1;
         }
         self.pending = Some((buffer, seconds));
+        self.pending_generation = generation;
         Ok(())
     }
 
@@ -294,6 +325,15 @@ impl Writer {
         Ok(unsafe { msg_send![&*self.input, isReadyForMoreMediaData] })
     }
 
+    fn wait_ready(&self, timeout: &'static str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !self.ready()? {
+            ensure!(Instant::now() < deadline, timeout);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
     fn write_final_frame(&mut self, end: f64) -> Result<()> {
         let (buffer, pts) = self.pending.take().ok_or_else(|| anyhow!("missing recording frame"))?;
         // AVAssetWriter would otherwise infer the last sample's duration from
@@ -309,19 +349,35 @@ impl Writer {
         Ok(())
     }
 
+    fn preserve_prefix(&self) {
+        if self.stats.frames > 0 && self.ensure_writing().is_ok() {
+            if let Err(err) = self.complete() {
+                tracing::warn!(target: "recording", %err, "could not preserve recording prefix");
+            }
+        }
+    }
+
     pub(super) fn finish(mut self, elapsed: Duration, source_frames: u64) -> Result<(VideoStats, Duration)> {
         let Some((_, last_pts)) = &self.pending else {
-            bail!("no frames received from the recording target");
+            if self.stats.frames == 0 {
+                bail!("no frames received from the recording target");
+            }
+            // A failed append may already have consumed the last buffer.
+            // Avoid replaying it or cancelling earlier successful appends.
+            self.preserve_prefix();
+            bail!("no pending frame to finalize");
         };
         let end = elapsed
             .as_secs_f64()
             .max(last_pts + 1.0 / f64::from(self.stats.target_fps));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !self.ready()? {
-            ensure!(Instant::now() < deadline, "MP4 encoder stalled on final frame");
-            std::thread::sleep(Duration::from_millis(2));
+        let last = self
+            .wait_ready("MP4 encoder stalled on final frame")
+            .and_then(|()| self.check_generation(None))
+            .and_then(|()| self.write_final_frame(end));
+        if let Err(err) = last {
+            self.preserve_prefix();
+            return Err(err);
         }
-        self.write_final_frame(end)?;
         unsafe {
             let _: () = msg_send![&*self.writer, endSessionAtSourceTime: media_time(end)];
         }
@@ -331,7 +387,19 @@ impl Writer {
         Ok((self.stats, Duration::from_secs_f64(end)))
     }
 
-    pub(super) fn finish_interrupted(self) -> Result<()> {
+    pub(super) fn finish_interrupted(mut self) -> Result<()> {
+        // On admission failure, preserve even the last accepted image when
+        // the encoder and protection policy still allow it. Never replay a
+        // failed append (it has already consumed the pending buffer).
+        if self.pending_generation.is_some() && self.check_generation(None).is_ok() {
+            if let Some((_, pts)) = &self.pending {
+                let end = *pts + 1.0 / f64::from(self.stats.target_fps);
+                if self.wait_ready("MP4 encoder stalled during recovery").is_ok() && self.check_generation(None).is_ok()
+                {
+                    self.write_final_frame(end).inspect_err(|_| self.preserve_prefix())?;
+                }
+            }
+        }
         if self.stats.frames > 0 {
             self.ensure_writing()?;
             self.complete()?;
@@ -399,6 +467,29 @@ mod tests {
             assert_eq!(target_bitrate(3840, 2160, &high), 4 * rate);
             assert_eq!(target_bitrate(7680, 4320, &options(120, codec)), 160_000_000);
         }
+    }
+
+    #[test]
+    #[ignore = "requires macOS video encoding hardware"]
+    fn consumed_tail_buffer_does_not_cancel_the_written_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("prefix.mp4");
+        let mut writer = Writer::new(&path, 512, 512, options(30, VideoCodec::H264))?;
+        let pool = screencapturekit::CVPixelBufferPool::create(512, 512, u32::from_be_bytes(*b"420f"), 6).unwrap();
+        let generation = crate::stream_source::blackout_generation();
+        for index in 0..5 {
+            writer.push_queued(
+                super::super::tests::test_frame(&pool, index),
+                index as f64 / 30.0,
+                generation,
+            )?;
+        }
+        // Simulate the state after the native append consumed a buffer and
+        // failed. The four earlier frames do not yet form a whole fragment.
+        drop(writer.pending.take().unwrap());
+        assert!(writer.finish(Duration::from_millis(200), 5).is_err());
+        assert!(asset_duration(&path) > 0.0);
+        Ok(())
     }
 
     #[test]

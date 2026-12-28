@@ -373,12 +373,4 @@ const bootLocale = resolveSavedLocale(bootStorageKey);
 const catalogReady = loadCatalog(bootLocale).catch(() => {});
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing #root mount element");
-const shareMatch = typeof location !== "undefined" ? /^\/s\/([A-Za-z0-9_-]{6,64})\/?$/.exec(location.pathname) : null;
-const shareId = shareMatch?.[1];
-if (shareId) {
-  void import("./ShareViewer.tsx").then(({ mountShareViewer }) => {
-    mountShareViewer(root, shareId);
-  });
-} else {
-  startWebWorkbench(root, catalogReady, devBoot.skipOnboarding, bootLocale);
-}
+startWebWorkbench(root, catalogReady, devBoot.skipOnboarding, bootLocale);

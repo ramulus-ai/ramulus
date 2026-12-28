@@ -42,6 +42,7 @@ import type { AgentRuntime } from "../agents/runtime.ts";
 import { CommandError } from "../command-error.ts";
 import type { CommandStore } from "../ports.ts";
 import type { WorktreeService } from "../worktree.ts";
+import { MAX_SCAN_DEPTH, MAX_SCAN_FILES, MD_EXT_RE, type SearchAccess, SKIP_DIRS, SpecTextSearch } from "./search.ts";
 
 export type SpecCommand = CommandOf<
   "spec.create" | "spec.update" | "spec.delete" | "spec.task.toggle" | "spec.dispatch" | "spec.verify.record"
@@ -68,11 +69,6 @@ export interface SpecServiceOptions {
 
 type CommandResult = Record<string, string> | null;
 export type SpecCommandOutcome = CommandResult | (() => Promise<CommandResult>);
-
-const MAX_SCAN_DEPTH = 5;
-const MAX_SCAN_FILES = 200;
-const SKIP_DIRS = new Set([".git", "node_modules", ".next", "dist", "build", "target"]);
-const MD_EXT_RE = /\.(?:md|markdown|mdx)$/i;
 
 function isInsideRoot(root: string, target: string): boolean {
   const rel = relative(resolve(root), resolve(target));
@@ -440,42 +436,37 @@ export class SpecService {
     });
   }
 
-  searchSpecs(input: {
+  private readonly textSearch = new SpecTextSearch();
+
+  async searchSpecs(input: {
     query: string;
     scope?: SpecScope | undefined;
     limit?: number | undefined;
     principal?: AgentPrincipal | null | undefined;
-  }): SpecSearchHit[] {
+    access?: SearchAccess;
+    signal?: AbortSignal;
+  }): Promise<SpecSearchHit[]> {
+    input.signal?.throwIfAborted();
     const needle = input.query.trim().toLowerCase();
     if (!needle) return [];
     const limit = Math.max(1, Math.min(100, input.limit ?? 30));
-    const hits: SpecSearchHit[] = [];
     const specs = this.listSpecs(input.principal).filter((s) => !input.scope || s.scope === input.scope);
-
-    for (const spec of specs) {
-      if (hits.length >= limit) break;
-      const { diskPath, singleFile } = this.resolveDiskPath(spec);
-      const files = this.readSpecDiskFiles(diskPath, singleFile);
-      for (const file of files) {
-        if (hits.length >= limit) break;
-        const lines = file.content.split(/\r?\n/);
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i] ?? "";
-          if (line.toLowerCase().includes(needle)) {
-            hits.push({
-              specId: spec.id,
-              specTitle: spec.title,
-              scope: spec.scope,
-              relPath: file.relPath,
-              line: i + 1,
-              snippet: line.trim().slice(0, 200),
-            });
-            if (hits.length >= limit) break;
-          }
-        }
-      }
-    }
-    return hits;
+    const visible = (spec: Spec) => {
+      const current = this.repo.spec(spec.id);
+      if (
+        !current ||
+        current.rootPath !== spec.rootPath ||
+        current.scope !== spec.scope ||
+        current.workspaceId !== spec.workspaceId ||
+        current.projectId !== spec.projectId ||
+        current.repoKey !== spec.repoKey ||
+        current.title !== spec.title
+      )
+        return false;
+      if (input.access) return input.access.visible(current);
+      return !input.principal || this.specVisibleToAgent(input.principal, current);
+    };
+    return this.textSearch.search(specs, needle, limit, visible, input.signal, input.access);
   }
 
   // ── Commands ────────────────────────────────────────────────────────────────

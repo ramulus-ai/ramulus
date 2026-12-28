@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   type Command,
@@ -69,7 +69,7 @@ import { pointingHand } from "./pointing-hand.ts";
 import { inspectStudio, renderStudio } from "./render.ts";
 import { studioRuntime } from "./runtime.ts";
 import { interruptionReason, recoverScreen, screenStart } from "./screen-recovery.ts";
-import { checkStudioStorageError, issue, STUDIO_MEDIA_PREFIX, StudioStore } from "./store.ts";
+import { checkStudioStorageError, issue, mapStudioProjects, STUDIO_MEDIA_PREFIX, StudioStore } from "./store.ts";
 import { parseStudioSubtitles } from "./subtitles.ts";
 
 // Inbox imports can intentionally have the same deterministic ID in two workspaces.
@@ -85,7 +85,6 @@ const deliveryWarnings = new Set([
   "camera_overlap",
   "camera_unavailable",
   "camera_cutout_fallback",
-  "audio_duration_mismatch",
   "black_intervals",
   "silent_audio",
   "muted_audio",
@@ -108,6 +107,18 @@ function recordingSpace(p: StudioProject, freeBytes: number) {
   return p.status === "recording" && freeBytes < 512 * 1024 * 1024
     ? { ...p, warnings: [...p.warnings, "studio_storage_low"] }
     : p;
+}
+
+// Keep an unreadable take eligible for recovery even when earlier takes are editable.
+function retryScreen(project: StudioProject) {
+  return (
+    project.status === "failed" &&
+    ["studio_recording_interrupted", "studio_input_interrupted"].includes(project.error ?? "") &&
+    !!project.pendingRecording &&
+    (project.cameraUpload
+      ? project.takes.length < project.cameraUpload.segment
+      : project.takes.at(-1)?.screen !== project.pendingRecording)
+  );
 }
 
 function checkMarkerAccess(p: StudioProject) {
@@ -165,6 +176,61 @@ function importProbeError(error: unknown): never {
     issue("studio_invalid_media", 400);
   }
   throw error;
+}
+// FFprobe reports a family of demuxers for Matroska/WebM and QuickTime/MP4.
+// Use the declaration only to disambiguate members of the detected family.
+function videoPreviewMime(format: Awaited<ReturnType<typeof probe>>["format"], mime: string) {
+  const formats = format?.format_name?.split(",");
+  if (!formats) return mime;
+  if (formats.includes("webm") || formats.includes("matroska")) {
+    return formats.includes("webm") && (mime === "video/webm" || !formats.includes("matroska"))
+      ? "video/webm"
+      : "video/x-matroska";
+  }
+  if (formats.includes("mp4") || formats.includes("mov")) {
+    const brand = format.tags?.major_brand?.trim();
+    return brand === "qt" || (!brand && (mime === "video/quicktime" || !formats.includes("mp4")))
+      ? "video/quicktime"
+      : "video/mp4";
+  }
+  return formats.includes("ogg") ? "video/ogg" : null;
+}
+
+async function imageDimensions(file: string, mime: string, signal?: AbortSignal) {
+  const handle = await open(file, "r");
+  try {
+    const header = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    const dimensions = probeImageDimensionsFromBytes(header.subarray(0, bytesRead), mime);
+    if (dimensions || mime !== "image/jpeg" || bytesRead < header.length || header.readUInt16BE() !== 0xffd8)
+      return dimensions;
+    // JPEG APP segments can precede SOF by megabytes. Seek over their
+    // payloads instead of loading the entire photo.
+    let offset = 2;
+    const marker = Buffer.alloc(9);
+    for (;;) {
+      signal?.throwIfAborted();
+      const read = await handle.read(marker, 0, marker.length, offset);
+      if (read.bytesRead < 4 || marker[0] !== 0xff) return null;
+      const code = marker.readUInt8(1);
+      if (code === 0xda || code === 0xd9) return null;
+      if (code === 0xff || code === 1 || (code >= 0xd0 && code <= 0xd7)) {
+        offset += code === 0xff ? 1 : 2;
+        continue;
+      }
+      const size = marker.readUInt16BE(2);
+      if (size < 2) return null;
+      if (code >= 0xc0 && code <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(code) && size >= 7) {
+        if (read.bytesRead < 9 || offset + 2 + size > (await handle.stat()).size) return null;
+        const width = marker.readUInt16BE(7),
+          height = marker.readUInt16BE(5);
+        return width && height ? { width, height } : null;
+      }
+      offset += 2 + size;
+    }
+  } finally {
+    await handle.close();
+  }
 }
 function fresh(workspaceId: string, title?: string): StudioProject {
   const id = `vs-${randomUUID()}`;
@@ -334,13 +400,6 @@ export class StudioService {
         return latest;
       });
     }
-    const retryScreen = (project: StudioProject) =>
-      project.status === "failed" &&
-      ["studio_recording_interrupted", "studio_input_interrupted"].includes(project.error ?? "") &&
-      !!project.pendingRecording &&
-      (project.cameraUpload
-        ? project.takes.length < project.cameraUpload.segment
-        : project.takes.at(-1)?.screen !== project.pendingRecording);
     if (p.status === "recording" || retryScreen(p)) {
       const live = this.runtime.recordings.get(key);
       const ownsPath = () =>
@@ -493,7 +552,7 @@ export class StudioService {
     timelineV2 = true,
     shortcuts = true,
   ): Promise<StudioResult> {
-    const store = new StudioStore(this.host.config.dataDir, workspace, root);
+    const store = new StudioStore(this.host.config.dataDir, workspace, root, this.runtime.assets);
     const input = normalizedEdit(request);
     const agent = actor.agentPrincipal;
     const human = isOperator(actor);
@@ -551,7 +610,7 @@ export class StudioService {
           return item.id;
         });
         return {
-          projects: await Promise.all(result.projects.map((id) => store.get(id))),
+          projects: await mapStudioProjects(result.projects, (id) => store.get(id)),
           capabilities,
           scan: { failed: result.failed, skipped: result.skipped },
         };
@@ -568,29 +627,27 @@ export class StudioService {
           projects: entries.filter((p) => p.progress !== "codex" && !markerBlock(p)),
           capabilities,
         });
-      const projects = await Promise.all(
-        entries.map(async (p): Promise<StudioProject> => {
-          if (p.status !== "recording" && p.status !== "processing") return p;
-          try {
-            return await this.current(store, p.id);
-          } catch (error) {
-            if (!(error instanceof FileAccessError && error.code === "studio_disk_space")) throw error;
-            // Only project a failed recovery. A direct open will retry from the
-            // original revision with its screen source and camera reservation.
-            const key = jobKey(store, p.id);
-            const latest = await store.get(p.id);
-            const recording = this.runtime.recordings.get(key);
-            if (
-              latest.version !== p.version ||
-              latest.status !== p.status ||
-              (recording && !recording.recovering) ||
-              this.runtime.jobs.has(key)
-            )
-              return latest;
-            return { ...latest, status: "failed", sessionId: undefined, progress: undefined, error: error.code };
-          }
-        }),
-      );
+      const projects = await mapStudioProjects(entries, async (p): Promise<StudioProject> => {
+        if (p.status !== "recording" && p.status !== "processing") return p;
+        try {
+          return await this.current(store, p.id);
+        } catch (error) {
+          if (!(error instanceof FileAccessError && error.code === "studio_disk_space")) throw error;
+          // Only project a failed recovery. A direct open will retry from the
+          // original revision with its screen source and camera reservation.
+          const key = jobKey(store, p.id);
+          const latest = await store.get(p.id);
+          const recording = this.runtime.recordings.get(key);
+          if (
+            latest.version !== p.version ||
+            latest.status !== p.status ||
+            (recording && !recording.recovering) ||
+            this.runtime.jobs.has(key)
+          )
+            return latest;
+          return { ...latest, status: "failed", sessionId: undefined, progress: undefined, error: error.code };
+        }
+      });
       return {
         projects,
         capabilities,
@@ -692,6 +749,7 @@ export class StudioService {
     const lookup = "capture" in input ? studioCaptureLookup(input) : undefined;
     const id = "id" in input ? input.id : input.action === "start" ? (lookup?.id ?? "start") : randomUUID();
     let edit: StudioResult["edit"];
+    const release = store.holdAssets(input);
     const result = await this.transaction(id, async () => {
       const existing = "id" in input || (!!lookup && (await store.has(id)));
       const p = existing ? await store.get(id) : fresh(workspace, "title" in input ? input.title : undefined);
@@ -830,7 +888,8 @@ export class StudioService {
         case "analyze":
         case "save":
         case "render": {
-          if (p.status === "recording" || p.status === "paused" || !p.takes.length) issue("studio_not_ready");
+          if (p.status === "recording" || p.status === "paused" || !p.takes.length || retryScreen(p))
+            issue("studio_not_ready");
           if ((!human || !shortcuts) && p.timeline.clips.some((c) => c.showShortcuts)) issue("studio_version_conflict");
           if (input.action === "analyze") {
             if ((agent || input.version !== undefined || input.editScope) && input.version !== p.version)
@@ -904,7 +963,7 @@ export class StudioService {
           return input.action === "save" ? edited : this.enqueue(store, edited, actor, "render");
         }
       }
-    });
+    }).finally(release);
     if (!result) {
       // Reconcile outside the write lock through the normal operator lookup.
       if (!lookup) issue("studio_version_conflict");
@@ -1228,7 +1287,7 @@ export class StudioService {
     p.timeline.clips = roughCut(p.takes, []);
   }
   async wallpaper(workspace: string, root: string, id: string, blob: ArrayBuffer) {
-    const store = new StudioStore(this.host.config.dataDir, workspace, root);
+    const store = new StudioStore(this.host.config.dataDir, workspace, root, this.runtime.assets);
     await store.get(id);
     if (!blob.byteLength || blob.byteLength > 32 * 1024 * 1024) issue("studio_invalid_wallpaper", 400);
     const data = new Uint8Array(blob);
@@ -1253,20 +1312,18 @@ export class StudioService {
     return { path: asset.path };
   }
   async listAssets(workspace: string, root: string) {
-    return new StudioStore(this.host.config.dataDir, workspace, root).listAssets();
+    return new StudioStore(this.host.config.dataDir, workspace, root, this.runtime.assets).listAssets();
   }
   async importAsset(
     workspace: string,
     root: string,
     name: string,
     mime: string,
-    blob: ArrayBuffer,
+    blob: ArrayBuffer | AsyncIterable<Uint8Array>,
+    signal?: AbortSignal,
   ): Promise<StudioAsset> {
-    const store = new StudioStore(this.host.config.dataDir, workspace, root);
-    const bytes = new Uint8Array(blob);
-    if (!bytes.byteLength || bytes.byteLength > 512 * 1024 * 1024) issue("studio_asset_too_large", 413);
-    const normalizedMime =
-      (mime || "application/octet-stream").split(";")[0]?.trim().toLowerCase() || "application/octet-stream";
+    const store = new StudioStore(this.host.config.dataDir, workspace, root, this.runtime.assets);
+    const normalizedMime = mime.split(";")[0]?.trim().toLowerCase() || "application/octet-stream";
     const kind: StudioAsset["kind"] = normalizedMime.startsWith("image/")
       ? "image"
       : normalizedMime.startsWith("video/")
@@ -1274,44 +1331,35 @@ export class StudioService {
         : normalizedMime.startsWith("audio/")
           ? "audio"
           : "other";
-    let width: number | undefined;
-    let height: number | undefined;
-    let durationMs: number | undefined;
-    let hasAudio: boolean | undefined;
-    if (kind === "image") {
-      const dimensions = probeImageDimensionsFromBytes(bytes, normalizedMime);
-      if (!dimensions || dimensions.width * dimensions.height > 80_000_000) issue("studio_invalid_media", 400);
-      width = dimensions.width;
-      height = dimensions.height;
-    } else if (kind === "video" || kind === "audio") {
-      const temp = await mkdtemp(join(this.host.config.dataDir, "studio-probe-"));
-      const probePath = join(temp, "probe");
-      try {
-        await writeFile(probePath, bytes, { flag: "wx", mode: 0o600 });
-        const result = await probe({ cwd: temp, signal: undefined }, probePath).catch(importProbeError);
-        durationMs = result.durationMs;
-        width = result.width || undefined;
-        height = result.height || undefined;
-        hasAudio = !!result.audio;
-        if (kind === "video" ? !result.video : !result.audio) issue("studio_invalid_media", 400);
-      } finally {
-        await rm(temp, { recursive: true, force: true }).catch(() => {});
-      }
-    }
     return store.createAsset({
       name,
       mime: normalizedMime,
-      size: bytes.byteLength,
       kind,
-      ...(width !== undefined ? { width } : {}),
-      ...(height !== undefined ? { height } : {}),
-      ...(durationMs !== undefined ? { durationMs } : {}),
-      ...(hasAudio !== undefined ? { hasAudio } : {}),
-      bytes,
+      bytes: blob instanceof ArrayBuffer ? new Uint8Array(blob) : blob,
+      signal,
+      async inspect(file) {
+        if (kind === "image") {
+          const dimensions = await imageDimensions(file, normalizedMime, signal);
+          if (!dimensions || dimensions.width * dimensions.height > 80_000_000) issue("studio_invalid_media", 400);
+          return dimensions;
+        }
+        if (kind === "video" || kind === "audio") {
+          const result = await probe({ cwd: store.libraryRoot, signal }, file).catch(importProbeError);
+          if (kind === "video" ? !result.video : !result.audio) issue("studio_invalid_media", 400);
+          return {
+            ...(kind === "video" ? { previewMime: videoPreviewMime(result.format, normalizedMime) } : {}),
+            durationMs: result.durationMs,
+            ...(result.width ? { width: result.width } : {}),
+            ...(result.height ? { height: result.height } : {}),
+            hasAudio: !!result.audio,
+          };
+        }
+        return {};
+      },
     });
   }
   async deleteAsset(workspace: string, root: string, id: string) {
-    return new StudioStore(this.host.config.dataDir, workspace, root).removeAsset(id);
+    return new StudioStore(this.host.config.dataDir, workspace, root, this.runtime.assets).removeAsset(id);
   }
   async cameraChunks(
     workspace: string,
@@ -1323,7 +1371,7 @@ export class StudioService {
     if (!isOperator(actor)) issue("studio_forbidden", 403);
     const parsed = StudioCameraCommand.safeParse(input);
     if (!parsed.success || (input.action === "append") !== !!bytes) issue("studio_camera_invalid", 400);
-    const store = new StudioStore(this.host.config.dataDir, workspace, root);
+    const store = new StudioStore(this.host.config.dataDir, workspace, root, this.runtime.assets);
     const key = jobKey(store, input.id);
     const writes = this.runtime.cameraWrites;
     const previous = writes.get(key);
@@ -1387,7 +1435,7 @@ export class StudioService {
   ) {
     if (!Number.isInteger(offsetMs) || Math.abs(offsetMs) > 120000 || !blob.byteLength)
       issue("studio_camera_invalid", 400);
-    const store = new StudioStore(this.host.config.dataDir, workspace, root);
+    const store = new StudioStore(this.host.config.dataDir, workspace, root, this.runtime.assets);
     const project = await this.transaction(id, async () => {
       const p = await store.get(id);
       if (!timelineV2 && requiresStudioUpgrade(p.timeline)) issue("studio_upgrade_required");
@@ -1670,11 +1718,13 @@ export class StudioService {
         });
       }
     };
+    const release = store.holdAssets(running);
     const done = work()
       .catch(() => {
         /* Disk failure leaves a recoverable interrupted state. */
       })
       .finally(() => {
+        release();
         this.runtime.jobs.delete(jobKey(store, p.id));
       });
     this.runtime.jobs.set(jobKey(store, p.id), {

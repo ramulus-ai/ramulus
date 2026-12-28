@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createHostStore } from "@ramulus/client";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -10,6 +12,7 @@ import { I18nProvider } from "../../i18n.tsx";
 import type { WorkbenchPlatform } from "../../platform.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import { ShellContext, TabVisibilityContext, useTabHidden } from "../../shell/context.ts";
+import { buildDeviceEnvironment, DeviceEnvironmentContext } from "../../shell/environment.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { Workbench } from "../../Workbench.tsx";
 import { fileKey } from "../keys.ts";
@@ -38,7 +41,8 @@ import { PreviewSplit } from "./Controls.tsx";
 import DocumentPreview from "./DocumentPreview.tsx";
 import { buildSplitRows, parseUnifiedDiff } from "./diff.ts";
 import JsonPreview from "./JsonPreview.tsx";
-import { formatParsedJson, validateJson } from "./json-model.ts";
+import { formatParsedJson, jsonNodeClipboardText, validateJson } from "./json-model.ts";
+import * as jsonTree from "./json-tree.ts";
 import MediaPreview from "./MediaPreview.tsx";
 import { parseMarkdownDocument, toggleMarkdownTask } from "./markdown-doc.ts";
 import { PreviewFileContext } from "./preview-position.ts";
@@ -146,6 +150,19 @@ describe("diff parser and inline highlights", () => {
 });
 
 describe("json helpers", () => {
+  it("keeps ordinary clipboard text and copies a whole deeply nested node without recursive serialization", () => {
+    const ordinary = { items: [1, null, true, "x\ny", {}, []] };
+    expect(jsonNodeClipboardText(ordinary)).toBe(JSON.stringify(ordinary, null, 2));
+    expect(jsonNodeClipboardText("x\ny")).toBe("x\ny");
+    const depth = 12_000;
+    const compact = `${"[".repeat(depth)}[0,1,"last"]${"]".repeat(depth)}`;
+    const parsed = validateJson(compact);
+    if (!parsed.valid) throw new Error(parsed.error);
+    expect(jsonNodeClipboardText(parsed.value)).toBe(compact);
+    expect(formatParsedJson(parsed, true)).toBe(`${compact}\n`);
+    expect(formatParsedJson(parsed)).toBeNull();
+  });
+
   it("validates, locates syntax errors, formats and minifies JSON", () => {
     expect(validateJson('{"a": 1}').valid).toBe(true);
     const invalid = validateJson('{\n  "a": 1,\n}');
@@ -481,39 +498,205 @@ function createMinimalShellApi(): ShellApi {
 }
 
 describe("performance & virtualization regressions", () => {
-  it.each(["json", "csv"])("restores a virtual %s preview independently of the editor and file revisions", (kind) => {
+  function renderPreview(preview: React.ReactNode) {
+    const css = readFileSync(resolve(import.meta.dirname, "preview.css"), "utf8");
+    const i18n = createI18n("en");
     const shell = createMinimalShellApi();
-    const file = { ws: "w-main", path: `data.${kind}`, version: "one" };
-    const source = { scrollTop: 321, cursorOffset: 17 };
-    setFileViewState(file.ws, file.path, source);
-    const rows = Array.from({ length: 200 }, (_, i) => [String(i), "example"]);
-    const open = (version: string) => {
+    const view = (primaryPointer: "fine" | "coarse") => {
+      const env = buildDeviceEnvironment("mobile", "web", {
+        primaryPointer,
+        canHover: primaryPointer === "fine",
+        lastInput: primaryPointer === "fine" ? "mouse" : "touch",
+        keyboardMode: "hardware",
+      });
+      return (
+        <I18nProvider i18n={i18n}>
+          <ShellContext.Provider value={shell}>
+            <DeviceEnvironmentContext.Provider value={env}>
+              <style>{css}</style>
+              {preview}
+            </DeviceEnvironmentContext.Provider>
+          </ShellContext.Provider>
+        </I18nProvider>
+      );
+    };
+    const { container, rerender } = render(view("fine"));
+    return { container, setPointer: (pointer: "fine" | "coarse") => rerender(view(pointer)) };
+  }
+
+  it("keeps the sticky header, cell editor and virtual row spacers aligned on touch", () => {
+    const rows = Array.from({ length: 10_000 }, (_, i) => [i]);
+    const sheet = <TablePreview sheets={[{ name: "A", rows, columns: 1, limited: false }]} onEditRows={vi.fn()} />;
+    const { container, setPointer } = renderPreview(sheet);
+    const grid = container.querySelector<HTMLElement>(".preview-grid")!;
+    const height = (selector: string) => getComputedStyle(grid.querySelector(selector)!).height;
+    expect(height(".preview-cell-btn")).toBe("31px");
+    setPointer("coarse");
+    expect(height(".preview-col-sort")).toBe("44px");
+    expect(height(".preview-cell-btn")).toBe("44px");
+    expect(grid.style.scrollPaddingTop).toBe("44px");
+    fireEvent.doubleClick(grid.querySelector(".preview-cell-btn")!);
+    expect(height(".preview-grid-edit")).toBe("44px");
+    fireEvent.keyDown(grid.querySelector(".preview-grid-edit")!, { key: "Escape" });
+
+    const checkWindow = (stride: number) => {
+      grid.scrollTop = 8000 * stride;
+      fireEvent.scroll(grid);
+      const cells = grid.querySelectorAll(".preview-cell-btn");
+      expect(cells.length).toBeLessThan(100);
+      expect(Array.from(cells, (cell) => cell.textContent)).toContain("8000");
+      const spacers = grid.querySelectorAll<HTMLElement>(".preview-grid-spacer td");
+      const last = Number(cells[cells.length - 1]!.textContent);
+      expect(spacers[0]!.style.height).toBe(`${Number(cells[0]!.textContent) * stride}px`);
+      expect(spacers[1]!.style.height).toBe(`${(rows.length - last - 1) * stride}px`);
+    };
+    checkWindow(44);
+    setPointer("fine");
+    expect(grid.scrollTop).toBe(8000 * 32);
+    expect(grid.textContent).toContain("8000");
+    checkWindow(32);
+    setPointer("coarse");
+    expect(grid.scrollTop).toBe(8000 * 44);
+  });
+
+  it("keeps JSON disclosures, actions and partial virtual blocks on the same row grid after pointer changes", async () => {
+    const items = Array.from({ length: 256 }, (_, i) => String(i));
+    items[0] = "x".repeat(1000);
+    const json = <JsonPreview text={JSON.stringify(items)} onSendNode={vi.fn()} />;
+    const { setPointer } = renderPreview(json);
+    const tree = screen.getByRole("tree");
+    await waitFor(() => expect(tree.hasAttribute("aria-busy")).toBe(false));
+    expect(getComputedStyle(tree.querySelector(".json-row")!).height).toBe("28px");
+    setPointer("coarse");
+    for (const selector of [".json-row", ".json-toggle-btn"]) {
+      expect(getComputedStyle(tree.querySelector(selector)!).height).toBe("44px");
+    }
+    for (const selector of [".json-acts button", ".json-row > .ibtn"]) {
+      const button = tree.querySelector(selector)!;
+      expect(getComputedStyle(button).minWidth).toBe("44px");
+      expect(getComputedStyle(button).minHeight).toBe("44px");
+    }
+    const checkTail = (stride: number) => {
+      const canvas = tree.querySelector<HTMLElement>(".json-virt-canvas")!;
+      expect(canvas.style.height).toBe(`${257 * stride}px`);
+      tree.scrollTop = 257 * stride - 720;
+      fireEvent.scroll(tree);
+      const tail = canvas.querySelectorAll<HTMLElement>(".json-virt-item");
+      expect(tail.length).toBeLessThan(100);
+      expect(tail[tail.length - 1]!.querySelector(".json-idx")?.textContent).toBe("[255]");
+      expect(tail[tail.length - 1]!.style.transform).toBe(`translateY(${256 * stride}px)`);
+    };
+    checkTail(44);
+    setPointer("fine");
+    checkTail(28);
+    tree.scrollTop = 8 + 125.5 * 28;
+    fireEvent.scroll(tree);
+    setPointer("coarse");
+    expect(tree.scrollTop).toBe(8 + 125.5 * 44);
+    expect(tree.textContent).toContain("[124]");
+    checkTail(44);
+  });
+
+  it.each(["json", "csv"])(
+    "restores a virtual %s preview independently of the editor and file revisions",
+    async (kind) => {
+      const shell = createMinimalShellApi();
+      const file = { ws: "w-main", path: `data.${kind}`, version: "one" };
+      const source = { scrollTop: 321, cursorOffset: 17 };
+      setFileViewState(file.ws, file.path, source);
+      const rows = Array.from({ length: 200 }, (_, i) => [String(i), "example"]);
+      const open = async (version: string) => {
+        const view = render(
+          <I18nProvider i18n={createI18n("en")}>
+            <ShellContext.Provider value={shell}>
+              <PreviewFileContext.Provider value={{ ...file, version }}>
+                {kind === "json" ? (
+                  <JsonPreview text={JSON.stringify(rows)} />
+                ) : (
+                  <TablePreview sheets={[{ name: "Data", rows, columns: 2, limited: false }]} />
+                )}
+              </PreviewFileContext.Provider>
+            </ShellContext.Provider>
+          </I18nProvider>,
+        );
+        const scroller = view.container.querySelector<HTMLElement>(".preview-scroll")!;
+        await waitFor(() => expect(scroller.hasAttribute("aria-busy")).toBe(false));
+        return { ...view, scroller };
+      };
+      const first = await open("one");
+      first.scroller.scrollTop = 2350;
+      first.scroller.scrollLeft = 48;
+      fireEvent.scroll(first.scroller);
+      first.unmount();
+      expect(getFileViewState(file.ws, file.path)).toMatchObject(source);
+      const restored = await open("one");
+      expect(restored.scroller.scrollTop).toBe(2350);
+      expect(restored.scroller.scrollLeft).toBe(48);
+      restored.unmount();
+      expect((await open("two")).scroller.scrollTop).toBe(0);
+    },
+  );
+
+  it("keeps an early scroll when a JSON preview closes or finishes during incremental browsing", async () => {
+    const file = { ws: "w-main", path: "progress.json", version: "one" };
+    const shell = createMinimalShellApi();
+    const rows = Array.from({ length: 600 }, (_, i) => i);
+    let finishBrowse!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      finishBrowse = resolve;
+    });
+    const browse = jsonTree.browseJson;
+    const spy = vi.spyOn(jsonTree, "browseJson").mockImplementation((...args) => {
+      const full = browse(...args);
+      return {
+        ...browse(rows.slice(0, 180), 2, new Map()),
+        async finish(signal) {
+          await ready;
+          if (signal.aborted) return;
+          return full.finish ? full.finish(signal) : full;
+        },
+      };
+    });
+    const open = () => {
       const view = render(
         <I18nProvider i18n={createI18n("en")}>
           <ShellContext.Provider value={shell}>
-            <PreviewFileContext.Provider value={{ ...file, version }}>
-              {kind === "json" ? (
-                <JsonPreview text={JSON.stringify(rows)} />
-              ) : (
-                <TablePreview sheets={[{ name: "Data", rows, columns: 2, limited: false }]} />
-              )}
+            <PreviewFileContext.Provider value={file}>
+              <JsonPreview text={JSON.stringify(rows)} />
             </PreviewFileContext.Provider>
           </ShellContext.Provider>
         </I18nProvider>,
       );
-      return { ...view, scroller: view.container.querySelector<HTMLElement>(".preview-scroll")! };
+      const tree = view.getByRole("tree");
+      expect(tree.getAttribute("aria-busy")).toBe("true");
+      return { ...view, tree };
     };
-    const first = open("one");
-    first.scroller.scrollTop = 2350;
-    first.scroller.scrollLeft = 48;
-    fireEvent.scroll(first.scroller);
-    first.unmount();
-    expect(getFileViewState(file.ws, file.path)).toMatchObject(source);
-    const restored = open("one");
-    expect(restored.scroller.scrollTop).toBe(2350);
-    expect(restored.scroller.scrollLeft).toBe(48);
-    restored.unmount();
-    expect(open("two").scroller.scrollTop).toBe(0);
+    try {
+      const first = open();
+      first.tree.scrollTop = 2350;
+      first.tree.scrollLeft = 48;
+      fireEvent.scroll(first.tree);
+      first.unmount();
+      const position = () => getFileViewState(file.ws, file.path)?.preview;
+      expect(position()).toMatchObject({ top: 2350, left: 48 });
+      const untouched = open();
+      fireEvent.scroll(untouched.tree);
+      untouched.unmount();
+      expect(position()).toMatchObject({ top: 2350, left: 48 });
+      const current = open();
+      current.tree.scrollTop = 952;
+      current.tree.scrollLeft = 28;
+      fireEvent.scroll(current.tree);
+      await act(async () => finishBrowse());
+      await waitFor(() => expect(current.tree.hasAttribute("aria-busy")).toBe(false));
+      expect(current.tree.scrollTop).toBe(952);
+      expect(current.tree.scrollLeft).toBe(28);
+      current.unmount();
+      expect(position()).toMatchObject({ top: 952, left: 28 });
+    } finally {
+      finishBrowse();
+      spy.mockRestore();
+    }
   });
 
   it("locates a late Markdown section without reading every heading on scroll", async () => {
@@ -694,6 +877,305 @@ describe("performance & virtualization regressions", () => {
     expect(list.scrollTop).toBe(640);
   });
 
+  it("cancels a long JSON value scan on hide and resumes only the current query", async () => {
+    const search = vi.spyOn(jsonTree, "searchJson");
+    const text = JSON.stringify([[["x".repeat(300_000)]], "replacement"]);
+    const shell = createMinimalShellApi();
+    const i18n = createI18n("en");
+    const view = (hidden: boolean) => (
+      <I18nProvider i18n={i18n}>
+        <ShellContext.Provider value={shell}>
+          <TabVisibilityContext.Provider value={hidden}>
+            <JsonPreview text={text} />
+          </TabVisibilityContext.Provider>
+        </ShellContext.Provider>
+      </I18nProvider>
+    );
+    try {
+      const { rerender } = render(view(false));
+      const tree = screen.getByRole("tree");
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: "absent" } });
+      expect(tree.getAttribute("aria-busy")).toBe("true");
+      rerender(view(true));
+      expect(search.mock.calls[0]?.[2].aborted).toBe(true);
+      fireEvent.change(input, { target: { value: "replacement" } });
+      expect(await search.mock.results[0]?.value).toBeUndefined();
+      expect(search).toHaveBeenCalledOnce();
+      expect(tree.getAttribute("aria-busy")).toBe("true");
+      rerender(view(false));
+      await waitFor(() => expect(tree.querySelector('[data-match="active"]')?.textContent).toContain("replacement"));
+      expect(search.mock.calls.map((call) => call[1])).toEqual(["absent", "replacement"]);
+      expect(tree.hasAttribute("aria-busy")).toBe(false);
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it("folds JSON search results without rebuilding or mutating the browsing tree", async () => {
+    const browser = vi.spyOn(jsonTree, "browseJson");
+    try {
+      render(
+        <I18nProvider i18n={createI18n("en")}>
+          <ShellContext.Provider value={createMinimalShellApi()}>
+            <JsonPreview text='{"a":{"leaf":"hit"},"b":{"other":"hit"},"tail":[0,0]}' />
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+      const tree = screen.getByRole("tree");
+      const input = screen.getByRole("textbox");
+      const branch = () => screen.getByRole("button", { name: /a:/ });
+      const active = () => tree.querySelector('[data-match="active"]');
+      const select = (value: string) => fireEvent.change(input, { target: { value } });
+      const key = (key: string) => fireEvent.keyDown(tree, { key });
+      const next = () => fireEvent.keyDown(input, { key: "Enter" });
+      const a = branch();
+      fireEvent.click(a);
+      expect(a.getAttribute("aria-expanded")).toBe("false");
+      tree.scrollTop = 35;
+      select("hit");
+      await waitFor(() => expect(active()?.textContent).toContain("leaf"));
+      browser.mockClear();
+      fireEvent.click(branch());
+      expect(branch().getAttribute("aria-expanded")).toBe("false");
+      expect(active()).toBeNull();
+      expect(tree.querySelectorAll(".json-row")).toHaveLength(4);
+      expect(document.querySelector(".preview-inline-pager")?.textContent).toContain("1 / 2");
+      next();
+      expect(active()?.textContent).toContain("other");
+      expect(branch().getAttribute("aria-expanded")).toBe("false");
+      next();
+      expect(active()?.textContent).toContain("leaf");
+      key("ArrowLeft");
+      key("ArrowLeft");
+      expect(branch().getAttribute("aria-expanded")).toBe("false");
+      key("ArrowRight");
+      expect(branch().getAttribute("aria-expanded")).toBe("true");
+      expect(tree.querySelector('[aria-selected="true"]')?.contains(branch())).toBe(true);
+      tree.scrollTop = 0;
+      select("");
+      expect(branch().getAttribute("aria-expanded")).toBe("false");
+      expect(tree.scrollTop).toBe(35);
+      expect(browser).not.toHaveBeenCalled();
+    } finally {
+      browser.mockRestore();
+    }
+  });
+
+  it("copies the entire deep wide node from both the row and the overflow menu", async () => {
+    const shell = createMinimalShellApi();
+    const menu = vi.spyOn(shell.overlays, "menu");
+    const writeText = vi.fn(async () => {});
+    const original = navigator.clipboard;
+    const compact = `${"[".repeat(1000)}[${"0,".repeat(512)}"last"]${"]".repeat(1000)}`;
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      render(
+        <I18nProvider i18n={createI18n("en")}>
+          <ShellContext.Provider value={shell}>
+            <JsonPreview text={compact} />
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+      const row = screen.getAllByRole("treeitem")[0]!;
+      fireEvent.click(row.querySelector(".json-acts button:last-child")!);
+      await waitFor(() => expect(writeText).toHaveBeenNthCalledWith(1, compact));
+      fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+      const items = menu.mock.calls.at(-1)?.[1];
+      items?.find((item) => item.label === "Copy")?.run?.();
+      await waitFor(() => expect(writeText).toHaveBeenNthCalledWith(2, compact));
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { value: original, configurable: true });
+    }
+  });
+
+  it("shares wide draft keys with search, preserves disclosure focus and hands off the exact late value", async () => {
+    const file = { ws: "w-main", path: "wide.json", version: "one" };
+    const fields = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`item_${i}`, i]));
+    const text = JSON.stringify({ start: 0, branch: { ...fields, "a.b": "latest" }, other: "latest" });
+    hydrateFileSession(file.ws, { ...file, text: "{}", size: 2, truncated: false });
+    setFileDraft(file.ws, file.path, text);
+    const value = JSON.parse(text);
+    const ownKeys = vi.fn((object: object) => Reflect.ownKeys(object));
+    value.branch = new Proxy(value.branch, { ownKeys });
+    const send = vi.fn();
+    const writeText = vi.fn(async () => {});
+    const original = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      render(
+        <I18nProvider i18n={createI18n("en")}>
+          <ShellContext.Provider value={createMinimalShellApi()}>
+            <PreviewFileContext.Provider value={file}>
+              <JsonPreview validation={{ valid: true, value }} onSendNode={send} />
+            </PreviewFileContext.Provider>
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+      const tree = screen.getByRole("tree");
+      const input = screen.getByRole("textbox");
+      const ready = () => waitFor(() => expect(tree.hasAttribute("aria-busy")).toBe(false));
+      const change = (value: string) => fireEvent.change(input, { target: { value } });
+      const selected = () => document.getElementById(tree.getAttribute("aria-activedescendant")!);
+      await ready();
+      const branch = screen.getByRole("button", { name: /branch:/ });
+      act(() => branch.focus());
+      fireEvent.click(branch);
+      expect(document.activeElement).toBe(branch);
+      expect(branch.getAttribute("aria-expanded")).toBe("false");
+      expect(branch.textContent).toContain("item_0: 0, item_1: 1, item_2: 2, …");
+      expect(branch.textContent).toContain("{20001}");
+      tree.scrollTop = 28;
+      change("item_");
+      change("latest");
+      await ready();
+      expect(document.querySelector(".preview-inline-pager")?.textContent).toContain("1 / 2");
+      const hit = selected()!;
+      expect(hit.getAttribute("aria-level")).toBe("3");
+      expect(hit.getAttribute("data-match")).toBe("active");
+      const buttons = hit.querySelectorAll<HTMLButtonElement>(".json-acts button");
+      fireEvent.click(buttons[0]!);
+      expect(send).toHaveBeenCalledWith('$.branch["a.b"]', "latest", buttons[0]);
+      fireEvent.click(buttons[1]!);
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('$.branch["a.b"]'));
+      fireEvent.click(buttons[2]!);
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("latest"));
+      fireEvent.keyDown(tree, { key: "ArrowLeft" });
+      fireEvent.keyDown(tree, { key: "ArrowLeft" });
+      expect(selected()?.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(selected()?.textContent).toContain("other");
+      fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+      expect(selected()?.textContent).toContain("a.b");
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(tree.scrollTop).toBe(28);
+      expect(selected()?.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.keyDown(tree, { key: "ArrowRight" });
+      await ready();
+      expect(selected()?.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.keyDown(tree, { key: "ArrowRight" });
+      expect(selected()?.textContent).toContain("item_0");
+      expect(ownKeys).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { value: original, configurable: true });
+    }
+  });
+
+  it("links tree focus to the selected JSON row and leaves nested button activation to the browser", () => {
+    const send = vi.fn();
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <ShellContext.Provider value={createMinimalShellApi()}>
+          <JsonPreview text='{"branch":{"leaf":1}}' onSendNode={send} />
+        </ShellContext.Provider>
+      </I18nProvider>,
+    );
+    const tree = screen.getByRole("tree");
+    const active = () => document.getElementById(tree.getAttribute("aria-activedescendant")!);
+    const toggle = screen.getByRole("button", { name: /branch:/ });
+    const branch = toggle.closest('[role="treeitem"]')!;
+    const action = branch.querySelector<HTMLButtonElement>(".json-acts button")!;
+    act(() => action.focus());
+    expect(active()).toBe(branch);
+    expect(fireEvent.keyDown(action, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(action, { key: " " })).toBe(true);
+    expect(branch.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(action);
+    expect(send).toHaveBeenCalledExactlyOnceWith("$.branch", { leaf: 1 }, action);
+    act(() => toggle.focus());
+    expect(fireEvent.keyDown(toggle, { key: "Enter" })).toBe(true);
+    expect(branch.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(toggle);
+    expect(branch.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.keyDown(toggle, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(tree);
+    expect(active()?.getAttribute("aria-level")).toBe("1");
+    expect(fireEvent.keyDown(tree, { key: "Enter" })).toBe(false);
+    expect(active()?.getAttribute("aria-expanded")).toBe("false");
+    expect(fireEvent.keyDown(tree, { key: " " })).toBe(false);
+    expect(active()?.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("keeps a visible JSON hit on resize, respects manual scrolling and lets Enter revisit a single match", async () => {
+    let notify: (() => void) | undefined;
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        readonly callback: () => void;
+        constructor(callback: () => void) {
+          this.callback = callback;
+        }
+        observe(el: Element) {
+          if (el.matches(".preview-json")) notify = this.callback;
+        }
+        disconnect = disconnect;
+      },
+    );
+    try {
+      const view = render(
+        <I18nProvider i18n={createI18n("en")}>
+          <ShellContext.Provider value={createMinimalShellApi()}>
+            <JsonPreview text={'{"caption":"pear"}'} />
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+      const tree = screen.getByRole("tree");
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: "pear" } });
+      await waitFor(() => expect(tree.querySelector('[data-match="active"]')?.textContent).toContain('"pear"'));
+      const hit = tree.querySelector<HTMLElement>('[data-match="active"]')!;
+      const revisit = vi.fn();
+      hit.scrollIntoView = revisit;
+      let height = 540;
+      Object.defineProperty(tree, "clientHeight", { get: () => height });
+      hit.getBoundingClientRect = () => new DOMRect(0, 472, 100, 28);
+      expect(notify).toBeDefined();
+      notify!();
+      height = 360;
+      notify!();
+      expect(tree.scrollTop).toBe(140);
+      tree.scrollTop = 0;
+      height = 250;
+      notify!();
+      expect(tree.scrollTop).toBe(0);
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(revisit).toHaveBeenCalledWith({ block: "nearest" });
+      view.unmount();
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("bounds indentation for an 80-level JSON hit while preserving its actual path and tree level", async () => {
+    const send = vi.fn();
+    const text = `${'{"a":'.repeat(80)}"needle"${"}".repeat(80)}`;
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <ShellContext.Provider value={createMinimalShellApi()}>
+          <JsonPreview text={text} onSendNode={send} />
+        </ShellContext.Provider>
+      </I18nProvider>,
+    );
+    const tree = screen.getByRole("tree");
+    Object.defineProperties(tree, { clientHeight: { value: 720 }, scrollHeight: { value: 81 * 28 } });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "needle" } });
+    await waitFor(() => expect(tree.querySelector(".json-virt-canvas")).toBeTruthy());
+    // The mock DOM has no layout engine to deliver the scroll event for the jump.
+    tree.scrollTop = tree.scrollHeight - tree.clientHeight;
+    fireEvent.scroll(tree);
+    const hit = (await screen.findByText('"needle"')).closest<HTMLElement>('[role="treeitem"]')!;
+    expect(hit.getAttribute("aria-level")).toBe("81");
+    expect(hit.getAttribute("data-match")).toBe("active");
+    expect(hit.id).toBe(tree.getAttribute("aria-activedescendant"));
+    expect(hit.style.paddingLeft).toContain("10 * min(18px, var(--json-indent, 2%))");
+    expect(hit.querySelectorAll(".json-guide")).toHaveLength(10);
+    const action = hit.querySelector<HTMLButtonElement>(".json-acts button")!;
+    fireEvent.click(action);
+    expect(send).toHaveBeenCalledExactlyOnceWith(`$${".a".repeat(80)}`, "needle", action);
+  });
+
   it("keeps both grid offsets when a sheet grows beyond the row and column thresholds", () => {
     const shell = createMinimalShellApi();
     const grid = (size: number) => (
@@ -719,6 +1201,46 @@ describe("performance & virtualization regressions", () => {
     rerender(grid(65));
     expect(list.scrollTop).toBe(175);
     expect(list.scrollLeft).toBe(375);
+    const first = list.querySelector<HTMLButtonElement>(".preview-cell-btn")!;
+    const below = first.closest("tr")!.nextElementSibling!.querySelector(".preview-cell-btn")!;
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(below);
+    expect(fireEvent.keyDown(below, { key: "Tab", ctrlKey: true })).toBe(true);
+  });
+
+  it("keeps flat JSON array keyboard navigation and filter recovery across collapse and a zero-hit search", async () => {
+    const shell = createMinimalShellApi();
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <ShellContext.Provider value={shell}>
+          <JsonPreview text={JSON.stringify(Array(12000).fill(0))} />
+        </ShellContext.Provider>
+      </I18nProvider>,
+    );
+    const tree = screen.getByRole("tree");
+    const root = tree.querySelector(".json-toggle-btn");
+    const selected = () => tree.querySelector('[aria-selected="true"]');
+    const key = (key: string) => fireEvent.keyDown(tree, { key });
+    key("ArrowRight");
+    expect(selected()?.querySelector(".json-idx")?.textContent).toBe("[0]");
+    key("ArrowDown");
+    expect(selected()?.querySelector(".json-idx")?.textContent).toBe("[1]");
+    key("ArrowLeft");
+    expect(selected()?.querySelector(".json-toggle-btn")).toBe(root);
+    key("ArrowLeft");
+    expect(root?.getAttribute("aria-expanded")).toBe("false");
+    expect(tree.querySelectorAll(".json-row")).toHaveLength(1);
+    key("ArrowRight");
+    expect(root?.getAttribute("aria-expanded")).toBe("true");
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "missing" } });
+    await screen.findByText("No matching keys or values.");
+    expect(tree.hasAttribute("aria-activedescendant")).toBe(false);
+    expect(document.querySelector(".preview-inline-pager")?.textContent).toContain("0 / 0");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(tree.querySelector(".json-idx")?.textContent).toBe("[0]");
+    expect(document.querySelector(".preview-inline-pager")).toBeNull();
   });
 
   it("virtualizes large JSON trees (>100 nodes), updates match counts, and populates JSONPath inspector", async () => {
@@ -758,6 +1280,58 @@ describe("performance & virtualization regressions", () => {
       expect(rows.length).toBeLessThanOrEqual(4);
       expect(document.body.textContent).toContain("metric_175");
     });
+  });
+
+  it("moves keyboard focus with the sorted cell and edits the original row without trapping Tab", () => {
+    const onEditRows = vi.fn();
+    const rows = [
+      ["name", "count"],
+      ["beta", 20],
+      ["alpha", 10],
+    ];
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <ShellContext.Provider value={createMinimalShellApi()}>
+          <TablePreview sheets={[{ name: "Data", rows, columns: 2, limited: false }]} onEditRows={onEditRows} />
+        </ShellContext.Provider>
+      </I18nProvider>,
+    );
+    const sort = document.querySelector<HTMLButtonElement>(".preview-col-sort")!;
+    fireEvent.click(sort);
+    const [first, second, third, last] = document.querySelectorAll<HTMLButtonElement>(".preview-cell-btn");
+    const key = (key: string, shiftKey = false) => fireEvent.keyDown(document.activeElement!, { key, shiftKey });
+    act(() => first!.focus());
+    expect(first!.textContent).toBe("alpha");
+    expect(key("Tab", true)).toBe(true);
+    expect(key("Tab")).toBe(false);
+    expect(document.activeElement).toBe(second);
+    expect(key("Tab")).toBe(false);
+    expect(document.activeElement).toBe(third);
+    expect(document.querySelector(".preview-cell-coord")?.textContent).toBe("A2");
+    expect(key("Tab", true)).toBe(false);
+    expect(document.activeElement).toBe(second);
+    expect(key("ArrowDown")).toBe(false);
+    expect(document.activeElement).toBe(last);
+    expect(document.querySelector(".preview-cell-coord")?.textContent).toBe("B2");
+    expect(key("Tab")).toBe(true);
+    expect(key("F2")).toBe(false);
+    const edit = document.querySelector<HTMLInputElement>(".preview-grid-edit")!;
+    expect(document.activeElement).toBe(edit);
+    expect(edit.value).toBe("20");
+    fireEvent.change(edit, { target: { value: "21" } });
+    key("Enter");
+    expect(onEditRows).toHaveBeenCalledExactlyOnceWith([rows[0], ["beta", "21"], rows[2]]);
+    expect(document.activeElement).toBe(document.querySelector("td[data-selected] .preview-cell-btn"));
+    key("ArrowUp");
+    expect(document.activeElement).toBe(second);
+    key("Enter");
+    expect(document.querySelector<HTMLInputElement>(".preview-grid-edit")?.value).toBe("10");
+    key("Escape");
+    expect(onEditRows).toHaveBeenCalledTimes(1);
+    expect(document.activeElement?.textContent).toBe("10");
+    act(() => sort.focus());
+    expect(key("Enter")).toBe(true);
+    expect(document.querySelector(".preview-grid-edit")).toBeNull();
   });
 
   it("virtualizes large spreadsheets (>100 rows), computes numeric column stats, and shows empty filter state", async () => {

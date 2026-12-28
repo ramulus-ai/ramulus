@@ -59,6 +59,7 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(import.meta.dirname, "src/main/index.ts"),
+          "frontend-verifier": resolve(import.meta.dirname, "src/main/frontend-verifier.ts"),
           supervisor: resolve(import.meta.dirname, "../../packages/host-service/src/supervisor.ts"),
         },
         onwarn: ignoreZodPureWarning,

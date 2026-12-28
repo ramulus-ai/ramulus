@@ -2,7 +2,13 @@
 // optimistic send + immediate 0s timing, critically-damped auto-follow scroll with floating
 // jump-to-latest pill, and composer dock. Reads through the store; writes only through commands.
 
-import { cacheScopeKey, conversationChangeHint, newCommandId } from "@ramulus/client";
+import {
+  cacheScopeKey,
+  conversationChangeHint,
+  conversationItemEdits,
+  conversationLayout,
+  newCommandId,
+} from "@ramulus/client";
 import type {
   Agent,
   AttachmentRef,
@@ -29,7 +35,7 @@ import {
   permissionModeAvailable,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { formatUserError } from "../errors.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
@@ -96,21 +102,18 @@ import {
   resolveAgentAuth,
 } from "./model/agent-auth.ts";
 import { formatSnippetForPrompt } from "./model/composer-snippet.ts";
+import { createLocalFindIndex, type FindHit } from "./model/conversation-find.ts";
 import {
   type ConversationJumpRequest,
   consumeConversationJump,
-  peekConversationJump,
   subscribeConversationJump,
 } from "./model/conversation-jump.ts";
 import { createConversationRelationsSelector } from "./model/conversation-relations.ts";
 import {
   activePlanOf,
-  buildEntries,
+  buildEntrySections,
   clearFirstPrompt,
-  collapseCompletedWork,
   type Entry,
-  entryKey,
-  formatToolInput,
   type OptimisticSend,
   pendingFirstPrompt,
   pendingQuestions,
@@ -120,6 +123,7 @@ import { openWorkspaceFile, openWorkspaceFileLink, toWorkspaceCandidates } from 
 import { fileMentions } from "./model/mentions.ts";
 import { sameThreadTasks, threadTasks } from "./model/native-tasks.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
+import { createThreadTimeline, createVisibleEntryIndex } from "./model/thread-timeline.ts";
 import { deriveTurnBranches, getTurn1Siblings, recordTurn1Sibling } from "./model/turn-branches.ts";
 import { PlanDock } from "./PlanDock.tsx";
 import { copyRichMarkdown } from "./rich-copy.ts";
@@ -132,7 +136,7 @@ import {
   type ThreadViewHandle,
   type TurnBranchInfo,
 } from "./Thread.tsx";
-import { ThreadLoading, ThreadPanePending } from "./ThreadLoading.tsx";
+import { loadMissingConversation, ThreadLoading, ThreadPanePending } from "./ThreadLoading.tsx";
 import {
   attachQuoteToTarget,
   buildQuoteSnippetMaterial,
@@ -151,9 +155,11 @@ import { canNestedScrollConsumeY } from "./thread-touch.ts";
 import { hasRichUserMarkdown } from "./UserMessageContent.tsx";
 import { useAuthorizedSubmission } from "./use-draft-submission.ts";
 import { useObserveAgent } from "./use-observed-agents.ts";
+import { useRemoteFind } from "./use-remote-find.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
 import {
   type ThreadReadingAnchor,
+  threadScrollSample,
   threadScrollScale,
   useThreadArrivals,
   useThreadScroll,
@@ -169,6 +175,7 @@ const EMPTY_ITEMS: Item[] = [];
 const EMPTY_TURNS: Turn[] = [];
 const EMPTY_QUESTIONS: ItemOf<"question">[] = [];
 const quietQuestionsKey = (item: ItemOf<"question">) => `thread:${item.agentId}:quiet-questions:${item.turnId}`;
+const NO_HITS: FindHit[] = [];
 const FIND_SCOPES: readonly ConversationSearchScope[] = ["all", "messages", "tools", "errors", "reasoning"];
 const AUTO_LOAD_EDGE_MIN_PX = 160;
 const AUTO_LOAD_EDGE_MAX_PX = 320;
@@ -179,15 +186,34 @@ const PREFETCH_OLDER_ROOT_MARGIN = "1800px 0px 0px";
 const PREFETCH_PINNED_IDLE_MS = 600;
 const TOUCH_PULL_LOAD_THRESHOLD_PX = 36;
 
+function isControl(it: Item) {
+  return (
+    it.kind === "user_message" ||
+    it.kind === "follow_up" ||
+    it.kind === "question" ||
+    it.kind === "permission_request" ||
+    it.kind === "fork_marker"
+  );
+}
+
+// A replacement can change the kind at a stable position. Check both sides
+// before carrying a derived value across the SDK's exact edit boundary.
+function unchangedSelection(previous: readonly Item[], items: readonly Item[], matches: (item: Item) => boolean) {
+  if (previous === items) return true;
+  const changes = conversationItemEdits(items, previous);
+  return (
+    changes?.every((index) => {
+      const old = previous[index];
+      const current = items[index];
+      return (!old || !matches(old)) && (!current || !matches(current));
+    }) ?? false
+  );
+}
+
 function computeAutoLoadEdgePx(clientHeight: number, maxTop: number): number {
   const viewportEdge = Math.min(AUTO_LOAD_EDGE_MAX_PX, Math.max(AUTO_LOAD_EDGE_MIN_PX, Math.round(clientHeight * 0.3)));
   if (maxTop <= 0) return viewportEdge;
   return Math.min(viewportEdge, Math.max(48, Math.round(maxTop * 0.45)));
-}
-
-interface FindHit {
-  entryId: string;
-  turnIndex: number | null;
 }
 
 function entryHasItemId(entry: Entry, itemId: string): boolean {
@@ -232,223 +258,6 @@ function resolveEntryIdForTurn(entries: readonly Entry[], items: readonly Item[]
   return null;
 }
 
-function matchesNeedle(text: string, lowNeedle: string): boolean {
-  return text.length > 0 && text.toLowerCase().includes(lowNeedle);
-}
-
-// Cache match bits for immutable items during one active query. Never retain tool
-// output copies or turn positions: a new window can move a match without editing it.
-function createLocalMatcher(query: string) {
-  const q = query.trim().toLowerCase();
-  const matches = new WeakMap<object, boolean>();
-  function test(item: object, value: () => string) {
-    const previous = matches.get(item);
-    if (previous !== undefined) return previous;
-    const hit = matchesNeedle(value(), q);
-    matches.set(item, hit);
-    return hit;
-  }
-  return { q, test };
-}
-
-function collectLocalFindHits(
-  entries: readonly Entry[],
-  matcher: ReturnType<typeof createLocalMatcher>,
-  scope: ConversationSearchScope,
-  turnIndexById: ReadonlyMap<string, number>,
-  t: ReturnType<typeof useT>,
-  out: FindHit[] = [],
-): FindHit[] {
-  const { q, test } = matcher;
-  if (!q) return out;
-  const allowMsg = scope === "all" || scope === "messages";
-  const allowTools = scope === "all" || scope === "tools";
-  const allowErr = scope === "all" || scope === "errors";
-  const allowThink = scope === "all" || scope === "reasoning";
-
-  const matchToolItem = (it: ItemOf<"tool_call">) => {
-    if (!allowTools && !(allowErr && it.status === "failed")) return;
-    if (
-      test(it, () => {
-        const parts: string[] = [it.title, it.output];
-        const formattedIn = formatToolInput(it.input);
-        if (formattedIn) parts.push(formattedIn);
-        for (const loc of it.locations) parts.push(loc.path);
-        for (const nested of it.nestedCalls ?? []) {
-          parts.push(nested.name);
-          if (nested.summary) parts.push(nested.summary);
-          if (nested.error) parts.push(nested.error);
-        }
-        for (const d of it.diffs) {
-          parts.push(d.path);
-          if (d.patch) parts.push(d.patch);
-          if (d.oldText) parts.push(d.oldText);
-          if (d.newText) parts.push(d.newText);
-        }
-        return parts.join("\n");
-      })
-    ) {
-      out.push({ entryId: it.id, turnIndex: turnIndexById.get(it.turnId) ?? null });
-    }
-  };
-
-  for (const e of entries) {
-    switch (e.k) {
-      case "user": {
-        if (!allowMsg) break;
-        if (
-          test(e.item, () =>
-            [
-              e.item.text,
-              ...e.item.mentions.map((m) => `${m.label} ${m.ref}`),
-              ...(e.item.attachments ?? []).map((a) => `${a.name} ${a.sourcePath ?? ""}`),
-            ].join("\n"),
-          )
-        ) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "prose": {
-        if (allowMsg && test(e.item, () => e.item.text)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "carriedContext": {
-        if (!allowMsg) break;
-        const b = e.item.bundle;
-        if (
-          test(
-            e.item,
-            () => `${b.sourceTitle}\n${b.modifiedFiles.join(" ")}\n${b.referencedFiles.join(" ")}\n${b.markdown}`,
-          )
-        ) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "think": {
-        if (allowThink && test(e.item, () => e.item.text)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "tool": {
-        matchToolItem(e.item);
-        break;
-      }
-      case "process": {
-        for (const step of e.steps) {
-          if (step.k === "prose") {
-            if (allowMsg && test(step.item, () => step.item.text)) {
-              out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
-            }
-          } else if (step.k === "think") {
-            if (allowThink && test(step.item, () => step.item.text)) {
-              out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
-            }
-          } else if (step.k === "plan") {
-            if (allowMsg && matchesNeedle(step.item.entries.map((row) => row.text).join("\n"), q)) {
-              out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
-            }
-          } else {
-            matchToolItem(step.item);
-          }
-        }
-        break;
-      }
-      case "fail": {
-        if (allowErr && matchesNeedle(`${e.item.code}\n${e.item.message}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "note": {
-        if (allowMsg && matchesNeedle(noteLabel(t, e.item), q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "plan": {
-        if (allowMsg && matchesNeedle(e.item.entries.map((row) => row.text).join("\n"), q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "approval": {
-        if (allowTools && matchesNeedle(`${e.item.title}\n${e.item.detail ?? ""}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "question": {
-        if (!allowMsg) break;
-        const answers = e.item.answers ? Object.values(e.item.answers).flat().join("\n") : "";
-        const prompts = e.item.questions.map((row) => row.prompt).join("\n");
-        if (matchesNeedle(`${prompts}\n${answers}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "agentReport": {
-        const isErr = e.item.status === "failed" || e.item.status === "blocked";
-        if (!allowMsg && !(allowErr && isErr)) break;
-        const hay = [
-          e.item.summary,
-          e.item.nextAction ?? "",
-          ...e.item.findings.map((f) => `${f.title}\n${f.detail}`),
-          ...e.item.artifacts.map((a) => `${a.label} ${a.ref}`),
-        ].join("\n");
-        if (matchesNeedle(hay, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "delegation": {
-        for (const it of e.items) {
-          if (!allowMsg && !(allowErr && it.status === "failed")) continue;
-          const hay = [it.title, it.executor, it.profile ?? "", it.branch ?? "", it.hostName ?? ""].join("\n");
-          if (matchesNeedle(hay, q)) {
-            out.push({ entryId: it.id, turnIndex: turnIndexById.get(it.turnId) ?? null });
-          }
-        }
-        break;
-      }
-      case "crossQuestion": {
-        if (allowMsg && matchesNeedle(`${e.item.question}\n${e.item.reply ?? ""}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "worktreeOp": {
-        if (!allowTools && !(allowErr && e.item.status === "failed")) break;
-        const hay = [e.item.branch ?? "", e.item.targetPath, e.item.message ?? "", ...e.item.conflictedFiles].join(
-          "\n",
-        );
-        if (matchesNeedle(hay, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "computerActivity": {
-        if (allowTools && matchesNeedle(`${e.item.targetLabel}\n${e.item.appName ?? ""}\n${e.item.lastAction}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "subagent": {
-        const hay = e.items.map((it) => `${it.title}\n${it.role ?? ""}\n${it.summary ?? ""}`).join("\n");
-        if (allowMsg && matchesNeedle(hay, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.items[0]?.turnId ?? "") ?? null });
-        }
-        break;
-      }
-    }
-  }
-  return out;
-}
-
 function linkedDestination(api: ReturnType<typeof useShell>) {
   return api.ui.getState().dest === "companion" ? ("companion" as const) : ("workbench" as const);
 }
@@ -477,7 +286,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     if (!allPanes.some((p) => p.id === paneId)) return true;
     return group.focus === paneId;
   });
-  const conv = useConversation(agentId, hidden || !findOpen || !trimmedFindQuery);
+  // Local find owns a separate projection. Stream deltas must not re-run
+  // optimistic reconciliation or rebuild thread entries while a query is open.
+  const conv = useConversation(agentId, true);
   const presented = useRef({ agentId, conv });
   if (!hidden || presented.current.agentId !== agentId || conv?.status !== "ready") {
     presented.current = { agentId, conv };
@@ -613,15 +424,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const [retryingConv, setRetryingConv] = useState(false);
   const [recoveredAuthTurns, setRecoveredAuthTurns] = useState<Set<string>>(() => new Set());
   const [findScope, setFindScope] = useState<ConversationSearchScope>("all");
-  const [findIdx, setFindIdx] = useState(0);
   const [findStepNonce, setFindStepNonce] = useState(0);
-  const [remoteFind, setRemoteFind] = useState<{
-    query: string;
-    scope: ConversationSearchScope;
-    hits: FindHit[];
-  } | null>(null);
-  const [findSearching, setFindSearching] = useState(false);
-  const [remoteFindFailed, setRemoteFindFailed] = useState(false);
+  const [findJump, setFindJump] = useState<(ConversationJumpRequest & { access?: string }) | null>(null);
   const [pendingJump, setPendingJump] = useState<ConversationJumpRequest | null>(null);
   const [transientJumpEntryId, setTransientJumpEntryId] = useState<string | null>(null);
   const [loadingNewer, setLoadingNewer] = useState(false);
@@ -638,6 +442,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const autoNewerCursorRef = useRef<number | null>(null);
   const lastAutoOlderAtRef = useRef(0);
   const lastAutoNewerAtRef = useRef(0);
+  const jumpFrame = useRef<number | null>(null);
   const aroundReqRef = useRef<{ turn: number; controller: AbortController } | null>(null);
   const [jumpRead, setJumpRead] = useState<{ turn: number; error: string | null } | null>(null);
   const lastFindTargetRef = useRef<string | null>(null);
@@ -673,11 +478,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setFindOpen(false);
     setFindQuery("");
     setFindScope("all");
-    setFindIdx(0);
     setFindStepNonce(0);
-    setRemoteFind(null);
-    setFindSearching(false);
-    setRemoteFindFailed(false);
+    setFindJump(null);
     setPendingJump(null);
     setTransientJumpEntryId(null);
     setLoadingNewer(false);
@@ -695,7 +497,11 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     lastFindTargetRef.current = null;
     findNavCompletedRef.current = false;
     lastInFlightRef.current = null;
-    return () => aroundReqRef.current?.controller.abort();
+    return () => {
+      aroundReqRef.current?.controller.abort();
+      if (jumpFrame.current !== null) cancelAnimationFrame(jumpFrame.current);
+      jumpFrame.current = null;
+    };
   }, [agentId]);
 
   // Remember whether this conversation had older pages so reaching Turn 1 morphs `.thread-older-bar`
@@ -713,10 +519,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: retry missing conversation load when Host connection transitions to live
   useEffect(() => {
-    if (peekConversationJump(agentId)?.turnIndex != null) return;
-    if (!hidden && agentExists && !api.host.getState().conversations[agentId]) {
-      void api.host.loadConversation(agentId, { silent: true });
-    }
+    if (!hidden && agentExists) loadMissingConversation(api.host, agentId);
   }, [agentId, agentExists, api.host, hidden, live]);
 
   // Speculatively pre-warm an idle resumable Agent's native CLI:
@@ -1053,24 +856,21 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   // or tool-output delta can reuse their projection, including corrected Host rows.
   const items = conv?.items ?? EMPTY_ITEMS;
   const conversationHint = conversationChangeHint(threadConv);
-  const previousControls = useRef<Item[] | null>(null);
+  const previousControls = useRef<{ items: readonly Item[]; selected: Item[] } | null>(null);
   const controls = useMemo(() => {
-    if (conversationHint?.kind === "stream" && previousControls.current !== null) {
-      return previousControls.current;
-    }
-    const selected = items.filter(
-      (it) =>
-        it.kind === "user_message" ||
-        it.kind === "follow_up" ||
-        it.kind === "question" ||
-        it.kind === "permission_request" ||
-        it.kind === "fork_marker",
-    );
-    const prev = previousControls.current;
-    if (prev && prev.length === selected.length && selected.every((it, i) => it === prev[i])) return prev;
-    previousControls.current = selected;
+    const prior = previousControls.current;
+    let selected =
+      prior && unchangedSelection(prior.items, items, isControl) ? prior.selected : items.filter(isControl);
+    if (
+      prior &&
+      selected !== prior.selected &&
+      prior.selected.length === selected.length &&
+      selected.every((it, i) => it === prior.selected[i])
+    )
+      selected = prior.selected;
+    previousControls.current = { items, selected };
     return selected;
-  }, [conversationHint, items]);
+  }, [items]);
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
   const composerQuestions = useMemo(
     () => (canQueueAnswer ? pendingQuestions(controls, selectedMessageId) : EMPTY_QUESTIONS),
@@ -1100,8 +900,13 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const dockedQuestions =
     isNativeSubagentEarly || findOpen || pendingJump || transientJumpEntryId ? EMPTY_QUESTIONS : queuedQuestions;
 
+  // A transport retry can keep the same running turn. Invalidate the transcript
+  // for the actual optimistic status row, while connection controls update separately.
+  const showOptimisticLive = sendingOptimistically && live;
+  const prepareTimeline = useMemo(createThreadTimeline, []);
+  const visibleEntries = useMemo(createVisibleEntryIndex, []);
   const entryBuildCacheRef = useRef<{
-    entries: Entry[];
+    entries: ReturnType<typeof prepareTimeline>;
     turns: readonly Turn[];
     items: readonly Item[];
     activeOptimistic: OptimisticSend | null;
@@ -1112,7 +917,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     effectiveTurnStartOverrides: typeof effectiveTurnStartOverrides;
     dockedQuestions: typeof dockedQuestions;
     hasNewTurnOptimistic: boolean;
-    live: boolean;
+    showOptimisticLive: boolean;
     liveTurnId: string | null;
     sendingOptimistically: boolean;
   } | null>(null);
@@ -1132,7 +937,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       previous.effectiveTurnStartOverrides === effectiveTurnStartOverrides &&
       previous.dockedQuestions === dockedQuestions &&
       previous.hasNewTurnOptimistic === hasNewTurnOptimistic &&
-      previous.live === live &&
+      previous.showOptimisticLive === showOptimisticLive &&
       previous.liveTurnId === liveTurnId &&
       previous.sendingOptimistically === sendingOptimistically;
 
@@ -1140,21 +945,17 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     // Keep the stable thread structure and avoid rebuilding every Entry on each token.
     if (entryChangeHint?.kind === "stream" && sameBuildInputs) return previous.entries;
 
-    const next = buildEntries(turns, items, {
+    const sections = buildEntrySections(turns, items, {
       ...(entryChangeHint ? { changeHint: entryChangeHint } : {}),
       turnStartOverrides: effectiveTurnStartOverrides,
       optimisticSend: activeOptimistic,
       extraOptimisticSends,
-      showOptimisticLive: sendingOptimistically && live,
+      showOptimisticLive,
       awaitingInputTurnId: sendingOptimistically ? awaitingInputTurnId : null,
       reconciledTurnCommands,
       reconciledItemCommands,
-    }).filter((entry) => {
-      if (entry.k === "question" && entry.item.status === "pending") {
-        return !dockedQuestions.some((q) => q.id === entry.item.id);
-      }
-      return entry.k !== "live" || entry.optimistic || (!hasNewTurnOptimistic && entry.turn.id === liveTurnId);
     });
+    const next = prepareTimeline(sections, dockedQuestions, hasNewTurnOptimistic ? null : liveTurnId);
     entryBuildCacheRef.current = {
       entries: next,
       turns,
@@ -1167,7 +968,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       effectiveTurnStartOverrides,
       dockedQuestions,
       hasNewTurnOptimistic,
-      live,
+      showOptimisticLive,
       liveTurnId,
       sendingOptimistically,
     };
@@ -1180,16 +981,17 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     effectiveTurnStartOverrides,
     extraOptimisticSends,
     hasNewTurnOptimistic,
-    live,
+    showOptimisticLive,
     liveTurnId,
     reconciledItemCommands,
     reconciledTurnCommands,
     sendingOptimistically,
     threadConv,
+    prepareTimeline,
   ]);
   const stableNativeTasksRef = useRef<ThreadMeta["nativeTasks"]>(undefined);
   const nativeTasks = useMemo(() => {
-    const next = agent && !threadConv?.hasNewer ? threadTasks(agent, timeline, live) : undefined;
+    const next = agent && !threadConv?.hasNewer ? threadTasks(agent, timeline.entries, live) : undefined;
     if (sameThreadTasks(stableNativeTasksRef.current, next)) return stableNativeTasksRef.current;
     stableNativeTasksRef.current = next;
     return next;
@@ -1198,18 +1000,18 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const collapseWork = useUi((s) => s.prefs.collapseCompletedWork);
   const busyTurnId =
     !threadConv?.hasNewer && (hostRunning || nativeTasks?.unlinked.length) ? latestTurn?.id : undefined;
-  const entries = useMemo(
+  const { entries, entryIds, entryPrefix } = useMemo(
     () =>
-      collapseWork
-        ? collapseCompletedWork(timeline, {
-            busyItems: nativeTasks?.byItem,
-            busyTurnId,
-            agents: allAgents,
-            assignments,
-            followUps,
-          })
-        : timeline,
-    [collapseWork, timeline, nativeTasks, busyTurnId, allAgents, assignments, followUps],
+      visibleEntries(
+        timeline.project(collapseWork, {
+          busyItems: nativeTasks?.byItem,
+          busyTurnId,
+          agents: allAgents,
+          assignments,
+          followUps,
+        }),
+      ),
+    [visibleEntries, collapseWork, timeline, nativeTasks, busyTurnId, allAgents, assignments, followUps],
   );
   const activePlanCacheRef = useRef<{
     turns: readonly Turn[];
@@ -1223,25 +1025,18 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     const hasNewer = threadConv?.hasNewer ?? false;
     const previous = activePlanCacheRef.current;
     if (
-      conversationHint?.kind === "stream" &&
       previous &&
       previous.turns === turns &&
       previous.hasNewer === hasNewer &&
-      (!previous.value || conversationHint.itemId !== previous.value.id)
+      unchangedSelection(previous.items, items, (it) => it.kind === "plan")
     ) {
+      activePlanCacheRef.current = { ...previous, items };
       return previous.value;
     }
     const value = hasNewer ? null : (activePlanOf(turns, items)?.item ?? null);
     activePlanCacheRef.current = { turns, items, hasNewer, value };
     return value;
-  }, [conversationHint, threadConv?.hasNewer, threadConv?.items, threadConv?.turns]);
-  const lastEntryIds = useRef<string[]>([]);
-  const entryIds = useMemo(() => {
-    const ids = lastEntryIds.current;
-    if (ids.length === entries.length && entries.every((e, i) => entryKey(e) === ids[i])) return ids;
-    lastEntryIds.current = entries.map(entryKey);
-    return lastEntryIds.current;
-  }, [entries]);
+  }, [threadConv?.hasNewer, threadConv?.items, threadConv?.turns]);
 
   const optimisticFollowUp = useMemo(() => {
     if (hostRunning && submission && submission.command.type === "agent.send" && submission.command.mode === "queue") {
@@ -1718,6 +1513,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, []);
 
   const cancelWindowJump = useCallback(() => {
+    if (jumpFrame.current !== null) cancelAnimationFrame(jumpFrame.current);
+    jumpFrame.current = null;
     aroundReqRef.current?.controller.abort();
     aroundReqRef.current = null;
     setJumpRead(null);
@@ -1755,11 +1552,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setFindOpen(false);
     setFindQuery("");
     setFindScope("all");
-    setFindIdx(0);
     setFindStepNonce(0);
-    setRemoteFind(null);
-    setFindSearching(false);
-    setRemoteFindFailed(false);
+    setFindJump(null);
+    setTransientJumpEntryId(null);
+    setPendingJump(null);
     lastFindTargetRef.current = null;
     findNavCompletedRef.current = false;
   }, [cancelWindowJump]);
@@ -1769,93 +1565,107 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     const ingest = () => {
       const req = consumeConversationJump(agentId);
       if (!req) return;
+      cancelWindowJump();
+      setTransientJumpEntryId(null);
       detachForNavigation();
       setPendingJump(req);
       const q = req.query?.trim() ?? "";
       if (q) {
+        const grant = api.host.scopeForResource?.(agentId);
+        setFindJump(grant ? { ...req, access: cacheScopeKey(grant) } : req);
         setFindOpen(true);
         setFindQuery(q);
         setFindScope("all");
-        setFindIdx(0);
       }
     };
     ingest();
     return subscribeConversationJump(agentId, ingest);
-  }, [agentId, detachForNavigation]);
-
-  const turnIndexById = useMemo(() => {
-    const map = new Map<string, number>();
-    if (conv?.turns) {
-      for (const turn of conv.turns) map.set(turn.id, turn.index);
-    }
-    return map;
-  }, [conv?.turns]);
+  }, [agentId, api.host, cancelWindowJump, detachForNavigation]);
 
   const hasConversationWindow = Boolean(conv?.hasMore || conv?.hasNewer);
-  const canRemoteSearch = typeof api.host.client.searchConversation === "function";
-  const useRemoteFind = Boolean(findOpen && trimmedFindQuery && hasConversationWindow && canRemoteSearch);
-
-  useEffect(() => {
-    if (!useRemoteFind) {
-      setFindSearching(false);
-      setRemoteFind(null);
-      setRemoteFindFailed(false);
-      return;
-    }
-    const searchFn = api.host.client.searchConversation;
-    if (!searchFn) return;
-    const ac = new AbortController();
-    setFindSearching(true);
-    setRemoteFindFailed(false);
-    const timer = setTimeout(() => {
-      void searchFn(agentId, trimmedFindQuery, { scope: findScope, limit: 200, signal: ac.signal })
-        .then((res) => {
-          if (ac.signal.aborted) return;
-          setRemoteFind({
-            query: trimmedFindQuery,
-            scope: findScope,
-            hits: res.hits.map((hit) => ({ entryId: hit.itemId, turnIndex: hit.turnIndex })),
-          });
-          setFindSearching(false);
-        })
-        .catch(() => {
-          if (ac.signal.aborted) return;
-          setRemoteFind(null);
-          setRemoteFindFailed(true);
-          setFindSearching(false);
-        });
-    }, 150);
-    return () => {
-      clearTimeout(timer);
-      ac.abort();
-    };
-  }, [agentId, api.host.client.searchConversation, findScope, trimmedFindQuery, useRemoteFind]);
-
-  const matcher = useMemo(() => createLocalMatcher(trimmedFindQuery), [trimmedFindQuery]);
-  const findHits = useMemo<FindHit[]>(() => {
-    if (!findOpen || !trimmedFindQuery) return [];
-    if (useRemoteFind && !remoteFindFailed) {
-      if (remoteFind && remoteFind.query === trimmedFindQuery && remoteFind.scope === findScope) {
-        return remoteFind.hits;
-      }
-      return [];
-    }
-    return collectLocalFindHits(entries, matcher, findScope, turnIndexById, t);
-  }, [
-    entries,
-    findOpen,
+  const activeQuery = findOpen && connection !== "unauthorized" ? trimmedFindQuery : "";
+  const wantsFullSearch = Boolean(activeQuery && hasConversationWindow);
+  const canSearch = wantsFullSearch && live && !!api.host.client.searchConversation;
+  const findAccess = useVisibleHostTree(() => {
+    const grant = activeQuery && api.host.scopeForResource?.(agentId);
+    return grant ? cacheScopeKey(grant) : "";
+  });
+  const expiredJump =
+    !!findJump && (findJump.agentId !== agentId || (findJump.access ?? "") !== findAccess || !activeQuery);
+  const currentJump = expiredJump ? null : findJump;
+  const jumpEntryId = expiredJump ? null : transientJumpEntryId;
+  // Page availability and connectivity can change without starting a new find.
+  const findOwner = useMemo(
+    () => ({ host: api.host, agentId, query: activeQuery, scope: findScope, access: findAccess, jump: currentJump }),
+    [api.host, agentId, activeQuery, findScope, findAccess, currentJump],
+  );
+  const lastHit = useRef<{ owner: typeof findOwner; entryId: string; index: number } | null>(null);
+  const selected = lastHit.current?.owner === findOwner ? lastHit.current : null;
+  const remote = useRemoteFind(
+    api.host,
+    agentId,
+    canSearch ? trimmedFindQuery : "",
     findScope,
-    matcher,
-    remoteFind,
-    remoteFindFailed,
-    t,
-    trimmedFindQuery,
-    turnIndexById,
-    useRemoteFind,
-  ]);
+    findAccess,
+    currentJump,
+    agent?.updatedAt,
+    selected?.entryId,
+  );
+  const remoteActive = canSearch && remote?.status !== "local";
+  const findSearching = remoteActive && (!remote || remote.status === "pending");
+  const remotePage = remoteActive ? remote?.page : null;
+  const localQuery = !hidden && !remoteActive ? activeQuery : "";
+  const index = useMemo(
+    () => (localQuery ? createLocalFindIndex(localQuery, findScope, (item) => noteLabel(t, item)) : null),
+    [localQuery, findScope, t],
+  );
+  const localTurns = index ? threadConv?.turns : undefined;
+  const turnIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    if (localTurns) for (const turn of localTurns) map.set(turn.id, turn.index);
+    return map;
+  }, [localTurns]);
+  const selectHits = useMemo(
+    () => index?.(entries, threadConv, turnIndexById, entryPrefix),
+    [entries, entryPrefix, index, threadConv, turnIndexById],
+  );
+  const subscribeHits = useCallback(
+    (notify: () => void) => {
+      if (!selectHits) return () => {};
+      return api.host.subscribeConversation?.(agentId, notify) ?? api.host.subscribe(notify);
+    },
+    [agentId, api.host, selectHits],
+  );
+  const readHits = useCallback(() => {
+    if (!selectHits) return null;
+    const current = api.host.getConversation?.(agentId) ?? api.host.getState().conversations[agentId];
+    // The layout subscription supplies a fresh index for structural changes.
+    return selectHits(
+      current && conversationLayout(current) === threadConv ? current.items : (threadConv?.items ?? EMPTY_ITEMS),
+    );
+  }, [agentId, api.host, selectHits, threadConv]);
+  const localHits = useSyncExternalStore(subscribeHits, readHits, readHits);
+  const findHits = (remoteActive ? remotePage?.hits : localHits) ?? NO_HITS;
+
+  // Share one index with the thread's match highlighting and jump resolution.
+  const findPositions = useMemo(() => {
+    if (!remoteActive) return localHits?.length ? localHits : null;
+    if (!remotePage?.hits.length) return null;
+    const positions = new Map<string, number>();
+    for (const [i, hit] of remotePage.hits.entries()) positions.set(hit.entryId, i);
+    return positions;
+  }, [localHits, remoteActive, remotePage]);
 
   // Execute pending cross-destination jump: load aroundTurn window if needed, then highlight and scroll precisely.
   useEffect(() => {
+    if (expiredJump) {
+      if (findJump?.agentId !== agentId) return;
+      cancelWindowJump();
+      setFindJump(null);
+      setPendingJump(null);
+      setTransientJumpEntryId(null);
+      return;
+    }
     if (!pendingJump || !hasSnapshot) return;
     const targetTurnIndex = pendingJump.turnIndex ?? null;
     if (targetTurnIndex != null) {
@@ -1882,16 +1692,13 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
     if (targetEntryId) {
       setTransientJumpEntryId(targetEntryId);
-      if (pendingJump.query?.trim()) {
-        const hitIdx = findHits.findIndex((h) => h.entryId === targetEntryId);
-        if (hitIdx >= 0) setFindIdx(hitIdx);
-      }
       detachForNavigation();
       const idToScroll = targetEntryId;
       const runScroll = () => {
+        jumpFrame.current = null;
         threadRef.current?.scrollToEntry(idToScroll, { instant: true });
       };
-      if (typeof requestAnimationFrame === "function") requestAnimationFrame(runScroll);
+      if (typeof requestAnimationFrame === "function") jumpFrame.current = requestAnimationFrame(runScroll);
       else runScroll();
     }
     setPendingJump(null);
@@ -1899,24 +1706,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     agentExists,
     agentId,
     api.host,
+    cancelWindowJump,
     conv,
     detachForNavigation,
     entries,
-    findHits,
+    expiredJump,
+    findJump?.agentId,
     hasSnapshot,
     pendingJump,
     readAround,
   ]);
-
-  // Sync find index to a jump target if remote find hits settle right after the cross-destination jump.
-  useEffect(() => {
-    if (!findOpen || !transientJumpEntryId || findHits.length === 0) return;
-    const hitIdx = findHits.findIndex((h) => h.entryId === transientJumpEntryId);
-    if (hitIdx >= 0) {
-      setFindIdx(hitIdx);
-      setTransientJumpEntryId(null);
-    }
-  }, [findHits, findOpen, transientJumpEntryId]);
 
   // Gently clear transient jump focus ring when find bar is closed.
   useEffect(() => {
@@ -1925,43 +1724,79 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     return () => clearTimeout(timer);
   }, [findOpen, transientJumpEntryId]);
 
-  const safeFindIdx = findHits.length > 0 ? ((findIdx % findHits.length) + findHits.length) % findHits.length : 0;
-  const activeFindHit = findOpen && findHits.length > 0 ? (findHits[safeFindIdx] ?? null) : null;
-  const activeFindEntryId = activeFindHit?.entryId ?? transientJumpEntryId ?? null;
-  const findMatchEntryIds = useMemo(
-    () => (findOpen && findHits.length > 0 ? new Set(findHits.map((h) => h.entryId)) : null),
-    [findHits, findOpen],
-  );
+  // A missing item leaves its successor at the same rank, or the preceding
+  // item if the last hit disappeared. Only an explicit step wraps around.
+  const safeFindIdx =
+    remotePage?.index ??
+    (jumpEntryId ? findPositions?.get(jumpEntryId) : undefined) ??
+    (selected && findPositions
+      ? (findPositions.get(selected.entryId) ?? Math.min(selected.index, findHits.length - 1))
+      : 0);
+  const findRank = (remotePage?.offset ?? 0) + safeFindIdx + 1;
+  const findTotal = remotePage?.total ?? findHits.length;
+  const findTotals =
+    remotePage && findHits.length && safeFindIdx >= 0
+      ? t("chat.findTotals", { current: findRank, total: findTotal, occurrences: remotePage.occurrences })
+      : undefined;
+  // A remote jump can explicitly have no matching rank on this page (-1).
+  const activeFindHit = findOpen && safeFindIdx >= 0 ? (findHits.at(safeFindIdx) ?? null) : null;
+  const activeFindEntryId = activeFindHit?.entryId ?? jumpEntryId;
+  // A repeated Enter can visit the same item again. Scrolling and disclosure
+  // suppression must agree on the visit even when a page changes underneath.
+  const findVisitKey = activeFindHit
+    ? `${trimmedFindQuery}\0${findScope}\0${findStepNonce}\0${activeFindHit.entryId}`
+    : null;
+  // Keep a single coordinate through pending reads and empty offline windows.
+  // A complete empty result or a loss of access retires it.
+  const settledFind = !hidden && !findSearching && (remoteActive || !wantsFullSearch);
+  useEffect(() => {
+    if (activeFindHit) {
+      lastHit.current = { owner: findOwner, entryId: activeFindHit.entryId, index: findRank - 1 };
+      if (activeFindHit.entryId === transientJumpEntryId) setTransientJumpEntryId(null);
+    } else if (lastHit.current?.owner !== findOwner || settledFind) {
+      lastHit.current = null;
+    }
+  }, [activeFindHit, findOwner, findRank, settledFind, transientJumpEntryId]);
+  const findMatchEntryIds = findOpen ? findPositions : null;
   const highlightNeedles = useMemo(() => {
     if (!findOpen || !trimmedFindQuery) return [] as string[];
-    if (useRemoteFind && !remoteFindFailed) {
+    if (remoteActive) {
       const parsed = parseHistoryQuery(trimmedFindQuery);
       return parsed.terms.length > 0 ? parsed.terms : [trimmedFindQuery];
     }
     return [trimmedFindQuery];
-  }, [findOpen, remoteFindFailed, trimmedFindQuery, useRemoteFind]);
+  }, [findOpen, remoteActive, trimmedFindQuery]);
 
   const stepFind = useCallback(
     (delta: number) => {
       if (findHits.length === 0) return;
+      cancelWindowJump();
+      setPendingJump(null);
       setTransientJumpEntryId(null);
-      setFindIdx((cur) => (((cur + delta) % findHits.length) + findHits.length) % findHits.length);
+      if (remoteActive) remote?.step(delta);
+      else {
+        const current = lastHit.current;
+        const from = current?.owner === findOwner ? (findPositions?.get(current.entryId) ?? safeFindIdx) : safeFindIdx;
+        const index = (from + delta + findHits.length) % findHits.length;
+        const hit = findHits.at(index);
+        if (hit) lastHit.current = { owner: findOwner, entryId: hit.entryId, index };
+      }
       setFindStepNonce((n) => n + 1);
     },
-    [findHits.length],
+    [cancelWindowJump, findHits, findOwner, findPositions, remote, remoteActive, safeFindIdx],
   );
 
   // Navigate to active find hit: load aroundTurn window if target turn is unloaded, then scroll via ThreadViewHandle.
   useEffect(() => {
-    if (hidden) return;
+    if (hidden || findSearching || pendingJump || remote?.status === "error") return;
     if (!findOpen || !activeFindHit) {
       lastFindTargetRef.current = null;
       findNavCompletedRef.current = false;
       return;
     }
-    const targetKey = `${trimmedFindQuery}\0${findScope}\0${safeFindIdx}\0${findStepNonce}\0${activeFindHit.entryId}`;
-    if (lastFindTargetRef.current !== targetKey) {
-      lastFindTargetRef.current = targetKey;
+    // Refreshing around the same item can change its page index without a navigation.
+    if (lastFindTargetRef.current !== findVisitKey) {
+      lastFindTargetRef.current = findVisitKey;
       findNavCompletedRef.current = false;
     } else if (findNavCompletedRef.current) {
       // Already navigated to this hit — never yank the user back when they return to latest or stream new tokens.
@@ -1969,7 +1804,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     }
 
     const curConv = convRef.current;
-    const alreadyInEntries = entries.some((e) => entryHasItemId(e, activeFindHit.entryId));
+    // Local matches come directly from this layout, including nested steps.
+    const alreadyInEntries = !remoteActive || entries.some((e) => entryHasItemId(e, activeFindHit.entryId));
     const turnLoaded =
       alreadyInEntries ||
       activeFindHit.turnIndex == null ||
@@ -1991,14 +1827,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     detachForNavigation,
     entries,
     findOpen,
-    findScope,
-    findStepNonce,
+    findSearching,
+    findVisitKey,
     hidden,
+    pendingJump,
+    remote?.status,
+    remoteActive,
     highlightNeedles,
-    safeFindIdx,
     readAround,
     scrollRef,
-    trimmedFindQuery,
   ]);
 
   useEffect(() => {
@@ -2216,16 +2053,18 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       void st.handleLoadNewer();
     };
 
-    const onScroll = () => {
-      const top = el.scrollTop;
+    const onScroll = (event: Event) => {
+      const st = autoPagingRef.current;
+      const sample = threadScrollSample(event);
+      const top = sample?.top ?? el.scrollTop;
       const delta = top - prevTop;
       prevTop = top;
-      const ch = el.clientHeight;
-      const maxTop = Math.max(0, el.scrollHeight - ch);
+      if (!st.canLoadNewer && (!st.canLoadOlder || st.pinned || delta >= -0.5)) return;
+      const ch = sample?.height ?? el.clientHeight;
+      const maxTop = sample?.maxTop ?? Math.max(0, el.scrollHeight - ch);
       if (ch <= 0 || maxTop <= 4 || el.dataset.restoringAnchor === "true" || el.dataset.prependSettling === "true")
         return;
       const edgePx = computeAutoLoadEdgePx(ch, maxTop);
-      const st = autoPagingRef.current;
       if (!st.pinned && delta < -0.5 && top <= edgePx) {
         triggerOlder();
       } else if ((delta > 0.5 || maxTop - top <= 4) && maxTop - top <= edgePx) {
@@ -2426,13 +2265,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       }),
     [agent, canRun, exec, hostBindings, hostCredentials, hostKey, hostPools, hostProfiles, t, ws],
   );
-  const {
-    isolatedProfileName,
-    billingNotice,
-    effectivePool,
-    canSwitch: canSwitchConvAuth,
-    billingUrl: authBillingUrl,
-  } = convAuth;
+  const { isolatedProfileName, canSwitch: canSwitchConvAuth, billingUrl: authBillingUrl } = convAuth;
 
   const resendTurn = useCallback(
     async (turnId: string) => {
@@ -3491,6 +3324,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       hasPendingNativeFork,
       forkingTurnId,
       activeFindEntryId,
+      findVisitKey,
       findMatchEntryIds,
       checkpointsByTurn,
       turnBranches,
@@ -3499,6 +3333,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     }),
     [
       activeFindEntryId,
+      findVisitKey,
       busyReq,
       checkingTurn,
       checkpointsByTurn,
@@ -4736,6 +4571,28 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentId, api, paneId, t],
   );
 
+  const transferPending = Boolean(agent?.accountTransfer);
+  const nearComposer =
+    !isNativeSubagent && Boolean(convAuth.billingNotice || transferPending || convAuth.reviewRequired);
+  // The notice is a Composer prop. Keep its identity stable across transcript updates.
+  const accountButton = useMemo(() => {
+    const { billingNotice, effectivePool, canSwitch } = convAuth;
+    if (!nearComposer && !convAuth.hasExplicitOverride && !effectivePool) return null;
+    return (
+      <button
+        type="button"
+        className={`profile-warn-pill conv-auth-pill${nearComposer ? " conv-account-notice" : ""}`}
+        data-testid={effectivePool ? "conv-pool-pill" : undefined}
+        aria-label={[t("conv.authSwitcherAria"), convAuth.activeLabel, billingNotice].filter(Boolean).join(" · ")}
+        title={[convAuth.activeLabel, billingNotice, t("conv.authSwitchTitle")].filter(Boolean).join(" · ")}
+        onClick={(ev) => (canSwitch ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
+      >
+        <AccountLabel auth={convAuth} pending={transferPending} />
+        {canSwitch ? <Icon name="down" cls="xs" /> : null}
+      </button>
+    );
+  }, [convAuth, nearComposer, openAccountsSettings, openConvAuthMenu, t, transferPending]);
+
   if (!hasSnapshot) return <ThreadPanePending recovery={historyRecovery} />;
 
   if (!agent && firstPrompt)
@@ -4762,21 +4619,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const executing = !hidden && live && agent.state === "running" && !needsAttentionJump;
   const jumpVisible = showJump && convReady && entries.length > 0 && !conv?.hasNewer;
   const showThreadHost = !mobile && isSplitMultiHost && Boolean(wsSource);
-  const nearComposer = !isNativeSubagent && Boolean(billingNotice || agent.accountTransfer || convAuth.reviewRequired);
-  const accountButton =
-    nearComposer || convAuth.hasExplicitOverride || effectivePool ? (
-      <button
-        type="button"
-        className={`profile-warn-pill conv-auth-pill${nearComposer ? " conv-account-notice" : ""}`}
-        data-testid={effectivePool ? "conv-pool-pill" : undefined}
-        aria-label={[t("conv.authSwitcherAria"), convAuth.activeLabel, billingNotice].filter(Boolean).join(" · ")}
-        title={[convAuth.activeLabel, billingNotice, t("conv.authSwitchTitle")].filter(Boolean).join(" · ")}
-        onClick={(ev) => (canSwitchConvAuth ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
-      >
-        <AccountLabel auth={convAuth} pending={Boolean(agent.accountTransfer)} />
-        {canSwitchConvAuth ? <Icon name="down" cls="xs" /> : null}
-      </button>
-    ) : null;
   const readNoticeClass = findOpen ? "conv-findbar-status" : "thread-cache-banner";
   const readNotice = jumpRead ? (
     <div className={readNoticeClass} role="status" aria-label={jumpRead.error ? undefined : t("conv.loading")}>
@@ -4835,7 +4677,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                   const value = ev.currentTarget.value;
                   if (value.trim() !== trimmedFindQuery) {
                     cancelWindowJump();
-                    setFindIdx(0);
+                    setFindJump(null);
+                    setPendingJump(null);
+                    setTransientJumpEntryId(null);
                   }
                   setFindQuery(value);
                 }}
@@ -4852,12 +4696,18 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 }}
               />
               {trimmedFindQuery ? (
-                <span className="conv-findbar-count num" aria-live="polite">
+                <span
+                  className="conv-findbar-count num"
+                  role="status"
+                  aria-live="polite"
+                  aria-label={findSearching ? undefined : findTotals}
+                  title={findSearching ? undefined : findTotals}
+                >
                   {findSearching ? (
                     <SurfacePending variant="inline" labelKey="chat.findSearching" />
                   ) : findHits.length > 0 ? (
-                    t("chat.findMatches", { current: safeFindIdx + 1, total: findHits.length })
-                  ) : (
+                    t("chat.findMatches", { current: safeFindIdx < 0 ? "–" : findRank, total: findTotal })
+                  ) : remote?.status === "error" ? null : (
                     t("chat.findNoMatches")
                   )}
                 </span>
@@ -4903,14 +4753,37 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                   onClick={() => {
                     if (scope === findScope) return;
                     cancelWindowJump();
+                    setFindJump(null);
+                    setPendingJump(null);
+                    setTransientJumpEntryId(null);
                     setFindScope(scope);
-                    setFindIdx(0);
                   }}
                 >
                   {t(`chat.findScope.${scope}` as "chat.findScope.all")}
                 </button>
               ))}
             </fieldset>
+            {remote?.status === "error" ? (
+              <div className="conv-findbar-status" role="status">
+                <span className="grow">{t("chat.findFailed")}</span>
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  onClick={() => {
+                    findInputRef.current?.focus();
+                    remote.retry();
+                  }}
+                >
+                  {t("common.retry")}
+                </button>
+              </div>
+            ) : remotePage?.limited || (wantsFullSearch && !remoteActive) ? (
+              <div className="conv-findbar-status" role="status">
+                <span className="grow">
+                  {remotePage?.limited ? t("chat.findLimited", { count: findHits.length }) : t("chat.findLocal")}
+                </span>
+              </div>
+            ) : null}
             {readNotice}
           </search>
         ) : (
@@ -5237,6 +5110,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 <ThreadView
                   ref={threadRef}
                   entries={entries}
+                  entryPrefix={entryPrefix}
                   actions={actions}
                   meta={meta}
                   freshIds={freshIds}

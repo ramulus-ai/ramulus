@@ -686,9 +686,15 @@ export function postRamulusThemeToFrame(
   }
 }
 
-export function postGenuiMotion(iframe: HTMLIFrameElement | null, nonce: string, hidden: boolean): void {
+export function postGenuiMotion(
+  iframe: HTMLIFrameElement | null,
+  nonce: string,
+  hidden: boolean,
+  coveredBySource = false,
+): void {
   try {
-    iframe?.contentWindow?.postMessage({ __ramulusGenuiMotion: true, nonce, hidden }, "*");
+    const visibility = coveredBySource && !hidden ? { hidden: true, sourceOnly: true } : { hidden };
+    iframe?.contentWindow?.postMessage({ __ramulusGenuiMotion: true, nonce, ...visibility }, "*");
   } catch {
     // A staging frame can disappear during a stream cutover.
   }
@@ -4915,12 +4921,18 @@ function buildGenuiBridgeScript(
     if (expanded || trigger) scheduleMeasure();
   }
 
-  global.addEventListener("ramulus:motionchange", function() {
-    if (!document.documentElement.hasAttribute("data-rm-motion-hidden")) return;
-    document.querySelectorAll(".rm-media-stage video").forEach(function(video) {
-      if (!video.paused) video.pause();
+  // Source covers animation without changing the user's media choice. A later
+  // tab hide or fullscreen handoff still suspends playback even if motion is
+  // already paused. Returning to preview never issues a play command.
+  var playbackHidden = false;
+  function syncPlaybackVisibility(hidden) {
+    if (playbackHidden === hidden) return;
+    playbackHidden = hidden;
+    if (!hidden) return;
+    document.querySelectorAll(".rm-media-stage video, .rm-audio-inline audio").forEach(function(media) {
+      if (!media.paused) media.pause();
     });
-  });
+  }
 
   function mediaDownloadButton(rawPath, title) {
     var button = document.createElement("button");
@@ -5480,7 +5492,7 @@ function buildGenuiBridgeScript(
       }
       if (!playWhenReady) return;
       playWhenReady = false;
-      if (!document.hidden && !document.documentElement.hasAttribute("data-rm-motion-hidden")) startPlayback();
+      if (!document.hidden && !playbackHidden) startPlayback();
       else { ready(); syncPlay(); }
     };
   }
@@ -5594,11 +5606,6 @@ function buildGenuiBridgeScript(
     audio.addEventListener("play", syncPlay);
     audio.addEventListener("pause", syncPlay);
     audio.addEventListener("ended", syncPlay);
-    global.addEventListener("ramulus:motionchange", function() {
-      if (document.documentElement.hasAttribute("data-rm-motion-hidden") && !audio.paused) {
-        audio.pause();
-      }
-    });
   }
 
   function hydrateMediaPlayers(rootEl) {
@@ -5829,7 +5836,7 @@ function buildGenuiBridgeScript(
                 recovery = null;
                 media.playbackRate = saved.rate;
                 media.currentTime = Math.min(saved.time, media.duration || Infinity);
-                if (saved.play && !document.hidden && !document.documentElement.hasAttribute("data-rm-motion-hidden")) {
+                if (saved.play && !document.hidden && !playbackHidden) {
                   media.play().catch(function() {});
                 }
               }, {once:true});
@@ -7139,6 +7146,7 @@ function buildGenuiBridgeScript(
       return;
     }
     if (data.__ramulusGenuiMotion && typeof data.hidden === "boolean") {
+      syncPlaybackVisibility(data.hidden && data.sourceOnly !== true);
       var root = document.documentElement;
       if (root.hasAttribute("data-rm-motion-hidden") !== data.hidden) {
         root.toggleAttribute("data-rm-motion-hidden", data.hidden);

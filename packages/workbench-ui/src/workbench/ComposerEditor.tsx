@@ -13,7 +13,7 @@ import { Editor, Extension, mergeAttributes, Node as TiptapNode } from "@tiptap/
 import { history, redo, undo } from "@tiptap/pm/history";
 import { keymap } from "@tiptap/pm/keymap";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
+import { Plugin, PluginKey, TextSelection, type Transaction } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef } from "react";
 import { useOptionalHostStore } from "../host.tsx";
@@ -23,6 +23,15 @@ import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.t
 import { composerSelection, rememberSelection } from "../state/composer-selection.ts";
 import { isSystemShortcut } from "../state/shortcuts.ts";
 import { createInlineTokenSvgElement, tokenIconKind } from "./inline-token-icons.tsx";
+import {
+  type ComposerDocument,
+  copyMentions,
+  type ParagraphEdit,
+  paragraphEdit,
+  serializeEditorDoc,
+  triggerTextBefore,
+  updateEditorDoc,
+} from "./model/composer-document.ts";
 import {
   analyzeComposerDoc,
   buildDocContentFromTextAndTokens,
@@ -34,6 +43,7 @@ import {
   isTriggerSuppressedAtSelection,
   type LongPasteClassification,
   looksLikeSingleUrl,
+  MAX_DECORATED_DOC_CHARS,
   safeCodeFence,
 } from "./model/composer-markdown.ts";
 
@@ -319,7 +329,7 @@ const InlineTokenNode = TiptapNode.create({
 });
 
 /** Extracts the leading armed `/command` pill if it occupies the very start of the document. */
-function extractLeadingCommand(doc: PMNode): LeadingCommandState | null {
+function extractLeadingCommand(doc: PMNode, text: string): LeadingCommandState | null {
   const firstBlock = doc.firstChild;
   if (!firstBlock || firstBlock.childCount === 0) return null;
   const firstInline = firstBlock.firstChild;
@@ -333,83 +343,9 @@ function extractLeadingCommand(doc: PMNode): LeadingCommandState | null {
   const commandId = String(firstInline.attrs.commandId || "") || null;
   const argumentHint = String(firstInline.attrs.argumentHint || "") || null;
 
-  // Serialize everything after the leading command token as `args`.
-  const lines: string[] = [];
-  doc.forEach((block, _offset, blockIndex) => {
-    let line = "";
-    block.forEach((child, _childOffset, childIndex) => {
-      if (blockIndex === 0 && childIndex === 0) return;
-      if (child.isText) line += child.text ?? "";
-      else if (child.type.name === "hardBreak") line += "\n";
-      else if (child.type.name === "inlineToken") {
-        const k = String(child.attrs.kind || "file");
-        const r = String(child.attrs.ref || "");
-        line += String(child.attrs.token || (k === "skill" || k === "command" ? `/${r}` : `@${r}`));
-      }
-    });
-    lines.push(line);
-  });
-  return { ref, label, token, commandId, argumentHint, args: lines.join("\n").trim() };
+  const prefix = String(firstInline.attrs.token || firstInline.attrs.invokeText || `/${ref}`);
+  return { ref, label, token, commandId, argumentHint, args: text.slice(prefix.length).trim() };
 }
-
-// ProseMirror replaces edited blocks and shares the rest, including undo/redo.
-// Clone mentions at the public editor boundary so callers cannot mutate this cache.
-const serializedBlocks = new WeakMap<PMNode, { text: string; tokens: Mention[] | null }>();
-
-function serializeBlock(block: PMNode) {
-  const cached = serializedBlocks.get(block);
-  if (cached) return cached;
-  let line = "";
-  const row: { text: string; tokens: Mention[] | null } = { text: "", tokens: null };
-  block.forEach((child) => {
-    if (child.isText) {
-      line += child.text ?? "";
-    } else if (child.type.name === "hardBreak") {
-      line += "\n";
-    } else if (child.type.name === "inlineToken") {
-      const kind = (child.attrs.kind as Mention["kind"]) || "file";
-      const ref = String(child.attrs.ref || "");
-      const label = String(child.attrs.label || ref);
-      const invokeText = String(child.attrs.invokeText || "");
-      const gitStatus = String(child.attrs.gitStatus || "") as Mention["gitStatus"] | "";
-      const token = String(
-        child.attrs.token || invokeText || (kind === "skill" || kind === "command" ? `/${ref}` : `@${ref}`),
-      );
-      line += token;
-      if (ref) {
-        row.tokens ??= [];
-        row.tokens.push({
-          kind,
-          ref,
-          label,
-          ...(invokeText ? { invokeText } : {}),
-          ...(gitStatus ? { gitStatus } : {}),
-        });
-      }
-    }
-  });
-  row.text = line;
-  serializedBlocks.set(block, row);
-  return row;
-}
-
-/** Losslessly serializes a Tiptap document to plain text + structured inline mentions. */
-function serializeEditorDoc(doc: PMNode): { text: string; tokens: Mention[] } {
-  const lines: string[] = [];
-  const tokenMap = new Map<string, Mention>();
-  doc.forEach((block) => {
-    const row = serializeBlock(block);
-    lines.push(row.text);
-    if (row.tokens) {
-      for (const token of row.tokens) tokenMap.set(`${token.kind}:${token.ref}`, token);
-    }
-  });
-  return { text: lines.join("\n"), tokens: Array.from(tokenMap.values(), (token) => ({ ...token })) };
-}
-
-const TRIGGER_AT = /(^|\s)@([^\s@]*)$/;
-const TRIGGER_SLASH = /(^|\s)\/([^\s/]*)$/;
-const TRIGGER_HASH = /(^|\s)#([^\s#]*)$/;
 
 function detectTriggerFromState(
   state: Editor["state"],
@@ -418,33 +354,21 @@ function detectTriggerFromState(
   const { selection } = state;
   if (!selection.empty) return null;
   const { $from } = selection;
-  const parentStart = $from.start();
-  const offset = $from.parentOffset;
-  const textBefore = $from.parent.textBetween(0, offset, "\0", "\0");
-  // Ignore triggers inside atomic token text boundaries, fenced code blocks, inline code, or ## headings.
-  const checks: [TriggerKind, RegExp][] = [
-    ["@", TRIGGER_AT],
-    ["/", TRIGGER_SLASH],
-    ["#", TRIGGER_HASH],
-  ];
+  const textBefore = triggerTextBefore($from.parent, $from.parentOffset);
+  const kind = textBefore[0];
+  if (kind !== "@" && kind !== "/" && kind !== "#") return null;
   const cachedAnalysis = precomputed !== undefined ? precomputed : (DECORATIONS_KEY.getState(state)?.analysis ?? null);
-  for (const [kind, re] of checks) {
-    const match = re.exec(textBefore);
-    if (!match) continue;
-    if (isTriggerSuppressedAtSelection(state.doc, $from.pos, kind, textBefore, cachedAnalysis)) continue;
-    const query = match[2] ?? "";
-    const tokenLen = 1 + query.length;
-    const from = parentStart + offset - tokenLen;
-    const to = parentStart + offset;
-    const atStart = from === 1;
-    return { kind, query, from, to, atStart };
-  }
-  return null;
+  if (isTriggerSuppressedAtSelection(state.doc, $from.pos, kind, textBefore, cachedAnalysis)) return null;
+  const from = $from.pos - textBefore.length;
+  return { kind, query: textBefore.slice(1), from, to: $from.pos, atStart: from === 1 };
 }
 
 const DECORATIONS_KEY = new PluginKey<DecorationsPluginState>("composerDecorations");
 
 interface DecorationsPluginState {
+  document: ComposerDocument;
+  markdown: boolean;
+  structural: DecorationSet;
   decoSet: DecorationSet;
   activeSyntaxKey: string;
   triggerKey: string;
@@ -457,21 +381,96 @@ function buildDecorationsPluginState(
   isComposing: boolean,
   triggerOpen: boolean,
   markdownDecorations: boolean,
+  change?: {
+    previous: DecorationsPluginState;
+    tr: Transaction;
+    edit: ParagraphEdit | undefined;
+    oldState: Editor["state"];
+  },
 ): DecorationsPluginState {
   const decos: Decoration[] = [];
   let activeSyntaxKey = "";
   let cachedAnalysis: Pick<ComposerDocAnalysis, "codeFenceBlocks" | "inlineCodeRanges"> | null = null;
 
-  // 1. Live structural Markdown decorations (reusing per-paragraph WeakMap caches).
+  const { doc, selection } = state;
+  const previous = change?.previous;
+  const edit = change?.edit;
+  const documentValue =
+    previous && !change?.tr.docChanged
+      ? previous.document
+      : previous && edit
+        ? updateEditorDoc(previous.document, edit)
+        : serializeEditorDoc(doc);
+  const markdown = markdownDecorations && doc.content.size <= MAX_DECORATED_DOC_CHARS;
+
+  // Map untouched decorations through a local edit. Structure, fence boundaries,
+  // a change in the large-document policy or a selection spanning other blocks
+  // can affect multiple paragraphs, so validate those with the full parser.
+  let local =
+    edit &&
+    previous &&
+    previous.markdown === markdown &&
+    (!markdown ||
+      (!previous.analysis?.codeFenceBlocks.has(edit.index) &&
+        selection.from > edit.pos &&
+        selection.to < edit.pos + edit.after.nodeSize &&
+        change &&
+        change.oldState.selection.from > edit.pos &&
+        change.oldState.selection.to < edit.pos + edit.before.nodeSize))
+      ? edit
+      : undefined;
+  let structural = DecorationSet.empty;
   if (markdownDecorations) {
-    const { selection } = state;
-    const analysis = analyzeComposerDoc(state.doc, selection.from, selection.to, isComposing, true);
+    let analysis = analyzeComposerDoc(doc, selection.from, selection.to, isComposing, true, local);
+    if (local && analysis.codeFenceBlocks.size) {
+      local = undefined;
+      analysis = analyzeComposerDoc(doc, selection.from, selection.to, isComposing, true);
+    }
     activeSyntaxKey = analysis.activeSyntaxKey;
     cachedAnalysis = { codeFenceBlocks: analysis.codeFenceBlocks, inlineCodeRanges: analysis.inlineCodeRanges };
-    if (analysis.decorations.length > 0) {
-      decos.push(...analysis.decorations);
+    if (local && previous?.analysis) {
+      const { pos, before, after } = local;
+      const delta = after.nodeSize - before.nodeSize;
+      const ranges = previous.analysis.inlineCodeRanges;
+      const inlineCodeRanges = ranges.filter((r) => r.to <= pos);
+      inlineCodeRanges.push(...analysis.inlineCodeRanges);
+      for (const r of ranges) {
+        if (r.from >= pos + before.nodeSize) {
+          inlineCodeRanges.push(delta ? { from: r.from + delta, to: r.to + delta } : r);
+        }
+      }
+      cachedAnalysis = { codeFenceBlocks: previous.analysis.codeFenceBlocks, inlineCodeRanges };
     }
+    decos.push(...analysis.decorations);
   }
+  // With Markdown decorations off, only leading atomic tokens are
+  // structural. Appending plain text at the end cannot move any of them.
+  const keepLeading =
+    !markdown && previous && !previous.markdown && (local?.appendedText || !change?.tr.docChanged)
+      ? previous.structural
+      : null;
+  if (keepLeading) {
+    structural = keepLeading;
+  } else if (local && previous && change) {
+    const { pos, before } = local;
+    const obsolete = previous.structural.find(pos + 1, pos + before.nodeSize - 1);
+    structural = previous.structural.remove(obsolete).map(change.tr.mapping, doc);
+  }
+  const markLeading = (block: PMNode, blockOffset: number) => {
+    let atLineStart = true;
+    block.forEach((child, childOffset) => {
+      if (atLineStart && child.type.name === "inlineToken") {
+        const from = blockOffset + 1 + childOffset;
+        decos.push(Decoration.node(from, from + child.nodeSize, { class: "is-leading" }));
+      }
+      atLineStart = child.type.name === "hardBreak";
+    });
+  };
+  if (!keepLeading) {
+    if (local) markLeading(local.after, local.pos);
+    else doc.forEach(markLeading);
+  }
+  structural = structural.add(doc, decos.splice(0));
 
   // 2. Highlight active `@`/`/`/`#` trigger text while popover is open.
   let triggerKey = "";
@@ -491,7 +490,7 @@ function buildDecorationsPluginState(
   // 3. Render inline ghost argument hint after a leading `/command` pill when args are empty.
   let ghostKey = "";
   if (!isComposing) {
-    const leading = extractLeadingCommand(state.doc);
+    const leading = extractLeadingCommand(state.doc, documentValue.text);
     if (leading?.argumentHint && leading.args.length === 0) {
       const firstPara = state.doc.firstChild;
       if (firstPara) {
@@ -516,27 +515,48 @@ function buildDecorationsPluginState(
     }
   }
 
-  // 4. Mark inline token pills flush at the start of a line (paragraph start or after hardBreak)
-  //    so CSS removes their leading inline margin and keeps them aligned with text on subsequent lines.
-  state.doc.forEach((block, blockOffset) => {
-    if (!block.isTextblock || block.childCount === 0) return;
-    let atLineStart = true;
-    block.forEach((child, childOffset) => {
-      if (atLineStart && child.type.name === "inlineToken") {
-        const from = blockOffset + 1 + childOffset;
-        decos.push(Decoration.node(from, from + child.nodeSize, { class: "is-leading" }));
-      }
-      atLineStart = child.type.name === "hardBreak";
-    });
-  });
-
   return {
-    decoSet: decos.length > 0 ? DecorationSet.create(state.doc, decos) : DecorationSet.empty,
+    document: documentValue,
+    markdown,
+    structural,
+    decoSet: structural.add(doc, decos),
     activeSyntaxKey,
     triggerKey,
     ghostKey,
     analysis: cachedAnalysis,
   };
+}
+
+function editorDocument(state: Editor["state"]) {
+  return DECORATIONS_KEY.getState(state)?.document ?? serializeEditorDoc(state.doc);
+}
+
+function sameSelectionSyntax(
+  previous: DecorationsPluginState,
+  oldState: Editor["state"],
+  state: Editor["state"],
+  paragraph: ParagraphEdit | undefined,
+  composing: boolean,
+): boolean {
+  if (!previous.markdown || composing || previous.structural === DecorationSet.empty) return !previous.activeSyntaxKey;
+  const { doc, selection } = state;
+  if (!paragraph) {
+    return computeActiveSyntaxKey(doc, selection.from, selection.to, false) === previous.activeSyntaxKey;
+  }
+
+  // Both selections are inside this unchanged block. Reuse its cached parse in
+  // a one-block document and compare keys in the same paragraph-relative coordinates.
+  const { index, pos, after } = paragraph;
+  const localDoc = doc.type.create(null, after);
+  const key = ({ from, to }: typeof selection) => computeActiveSyntaxKey(localDoc, from - pos, to - pos, false);
+  const next = key(selection);
+  if (previous.activeSyntaxKey) return next === key(oldState.selection);
+  if (!next) return true;
+  // In a fence, only the opening and closing lines have inline decorations.
+  // Ignore apparent Markdown inside its body.
+  return (
+    !!previous.analysis?.codeFenceBlocks.has(index) && previous.structural.forChild(pos, after) === DecorationSet.empty
+  );
 }
 
 function createDecorationsExtension(
@@ -559,28 +579,41 @@ function createDecorationsExtension(
                 markdownDecorationsRef.current,
               );
             },
-            apply(tr, prev, _oldState, newState) {
+            apply(tr, prev, oldState, newState) {
               const meta = tr.getMeta(DECORATIONS_KEY);
               // O(1) zero-allocation fast path when neither doc, selection, nor plugin meta changed.
               if (!tr.docChanged && !tr.selectionSet && meta === undefined) {
                 return prev;
               }
-              // Pure selection move fast path: only rebuild DecorationSet if cursor entered/left a syntax span or trigger.
-              if (!tr.docChanged && meta === undefined) {
-                const nextSyntaxKey = markdownDecorationsRef.current
-                  ? computeActiveSyntaxKey(
-                      newState.doc,
-                      newState.selection.from,
-                      newState.selection.to,
-                      isComposingRef.current,
-                    )
-                  : "";
+              // Selection and IME metadata within one paragraph also have
+              // local dependencies, including a trigger opening after typing.
+              let edit: ParagraphEdit | undefined;
+              if (tr.docChanged) {
+                edit = paragraphEdit(tr, oldState.selection.$from);
+              } else {
+                const from = newState.selection.$from;
+                if (
+                  from.depth === 1 &&
+                  from.parent.isTextblock &&
+                  newState.selection.to <= from.end() &&
+                  oldState.selection.from >= from.start() &&
+                  oldState.selection.to <= from.end()
+                ) {
+                  edit = { index: from.index(0), pos: from.before(), before: from.parent, after: from.parent };
+                }
+              }
+              // Selection alone only affects active syntax and the open trigger.
+              if (
+                !tr.docChanged &&
+                meta === undefined &&
+                sameSelectionSyntax(prev, oldState, newState, edit, isComposingRef.current)
+              ) {
                 let nextTriggerKey = "";
                 if (triggerOpenRef.current) {
                   const trig = detectTriggerFromState(newState, prev.analysis);
                   if (trig && trig.to > trig.from) nextTriggerKey = `${trig.kind}:${trig.from}:${trig.to}`;
                 }
-                if (nextSyntaxKey === prev.activeSyntaxKey && nextTriggerKey === prev.triggerKey) {
+                if (nextTriggerKey === prev.triggerKey) {
                   return prev;
                 }
               }
@@ -589,6 +622,7 @@ function createDecorationsExtension(
                 isComposingRef.current,
                 triggerOpenRef.current,
                 markdownDecorationsRef.current,
+                { previous: prev, tr, edit, oldState },
               );
             },
           },
@@ -930,8 +964,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     onBlur,
   };
 
-  const emitLeading = useCallback((doc: PMNode) => {
-    const next = extractLeadingCommand(doc);
+  const emitLeading = useCallback((state: Editor["state"]) => {
+    const next = extractLeadingCommand(state.doc, editorDocument(state).text);
     if (!sameLeadingCommand(lastLeadingRef.current, next)) {
       lastLeadingRef.current = next;
       cbRef.current.onLeadingCommandChange?.(next);
@@ -974,7 +1008,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
             return false;
           },
         },
-        handleKeyDown: (_view, event) => {
+        handleKeyDown: (_view, event): boolean => {
           // 50ms Safari/iOS WebKit IME compositionend guard: never interpret IME commit Enter/Escape/Arrow as send or splitBlock.
           const inCompositionWindow = event.isComposing || event.keyCode === 229 || isComposingRef.current;
           const postCompositionGuard = performance.now() - compositionEndedAtRef.current < IME_GUARD_MS;
@@ -1127,13 +1161,15 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       },
       onUpdate({ editor }) {
         lastTriggerDocStateRef.current = editor.state;
-        const { text, tokens: nextTokens } = serializeEditorDoc(editor.state.doc);
+        const value = editorDocument(editor.state);
+        const { text } = value;
+        const nextTokens = copyMentions(value);
         lastSerializedRef.current = text;
         const dom = editor.view.dom as HTMLElement;
         dom.setAttribute("data-empty", text.length === 0 ? "true" : "false");
         cbRef.current.onChange(text, nextTokens);
         cbRef.current.onTriggerChange?.(detectTriggerFromState(editor.state));
-        emitLeading(editor.state.doc);
+        emitLeading(editor.state);
       },
       onSelectionUpdate({ editor }) {
         // Tiptap fires onSelectionUpdate immediately after onUpdate for the exact same transaction; skip duplicate trigger parse.
@@ -1250,7 +1286,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     const ed = editorRef.current;
     if (!ed) return;
     if (value === lastSerializedRef.current) return;
-    const current = serializeEditorDoc(ed.state.doc).text;
+    const current = editorDocument(ed.state).text;
     if (current === value) {
       lastSerializedRef.current = value;
       return;
@@ -1259,7 +1295,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     ed.commands.setContent(buildContent(value, tokensRef.current), { emitUpdate: false });
     const dom = ed.view.dom as HTMLElement;
     dom.setAttribute("data-empty", value.length === 0 ? "true" : "false");
-    emitLeading(ed.state.doc);
+    emitLeading(ed.state);
   }, [buildContent, emitLeading, value]);
 
   useEffect(() => {
@@ -1424,17 +1460,17 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       isEmpty() {
         const ed = editorRef.current;
         if (!ed) return true;
-        return serializeEditorDoc(ed.state.doc).text.trim().length === 0;
+        return editorDocument(ed.state).text.trim().length === 0;
       },
       getTokens() {
         const ed = editorRef.current;
         if (!ed) return [];
-        return serializeEditorDoc(ed.state.doc).tokens;
+        return copyMentions(editorDocument(ed.state));
       },
       getLeadingCommand() {
         const ed = editorRef.current;
         if (!ed) return null;
-        return extractLeadingCommand(ed.state.doc);
+        return extractLeadingCommand(ed.state.doc, editorDocument(ed.state).text);
       },
     }),
     [buildContent],

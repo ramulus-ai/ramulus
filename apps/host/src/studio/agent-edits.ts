@@ -14,6 +14,7 @@ import {
   studioTimelineV2,
 } from "@ramulus/core";
 import type { ComputerActor } from "../computer/coordinator.ts";
+import { FileAccessError } from "../workspace/files.ts";
 import { studioOperation } from "./edit-policy.ts";
 import { issue, type StudioStore } from "./store.ts";
 
@@ -186,7 +187,19 @@ export async function originalStudioEdit(
   const { id } = current;
   const version = operation.version + 1;
   if (version > current.version) issue("studio_version_conflict");
-  const saved = current.version === version ? current : await store.get(id, version);
+  // Analysis can clear the receipt in current.json without advancing the
+  // revision. A conflicting live receipt must still fail the checks below.
+  let saved = current;
+  if (current.version !== version || !current.lastOperation) {
+    try {
+      saved = await store.get(id, version);
+    } catch (error) {
+      // A current-only legacy project still reports an unmatched operation.
+      if (current.version === version && error instanceof FileAccessError && error.code === "studio_not_found")
+        issue("studio_version_conflict");
+      throw error;
+    }
+  }
   const input = { ...operation, id, timeline: saved.timeline };
   if (
     saved.lastOperation?.id !== operation.operationId ||

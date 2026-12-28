@@ -1,14 +1,17 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentEvent, CommandOf } from "@ramulus/core";
+import { setImmediate } from "node:timers/promises";
+import type { AgentEvent, CommandOf, Turn } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AutoResumeOverrides } from "./application/agents/auto-resume.ts";
+import { AutoResumeCoordinator, type AutoResumeOverrides } from "./application/agents/auto-resume.ts";
 import type { RuntimeOptions } from "./application/agents/runtime.ts";
 import { executeCommand } from "./application/commands.ts";
+import { NotificationService } from "./application/notifications.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost } from "./host.ts";
 import { createApp } from "./server.ts";
+import { now, openSchedulingFixture } from "./storage/scheduling-fixture.ts";
 import { createControlledAdapter } from "./testing/controlled-adapter.ts";
 
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -59,6 +62,383 @@ async function openHost(cfg: HostConfig, opts: { runtime?: RuntimeOptions; autoR
   });
   return { host, adapter, ws, close, createCmd };
 }
+
+describe("multi-level auto-resume", () => {
+  function tree(...edges: [string, string][]) {
+    const clock = vi.isFakeTimers() ? Date.now : () => now;
+    const { db, repo, runtime, scheduler, executors, launches, close } = openSchedulingFixture(":memory:", clock);
+    cleanup.push(close);
+    const saveTurn = (agentId: string, extra: Partial<Turn> = {}) => {
+      const turn: Turn = {
+        id: `original-${agentId}`,
+        agentId,
+        index: 1,
+        status: "interrupted",
+        interruptionKind: "host_restart",
+        startedAt: now - 60_000,
+        endedAt: now,
+        message: null,
+        ...extra,
+      };
+      repo.write(() => repo.saveTurn(turn));
+      return turn;
+    };
+    for (const id of new Set(edges.flat())) {
+      const agent = { id, workspaceId: "ws", executor: "fake", nativeRef: { executor: "fake", nativeId: id } };
+      db.prepare("INSERT INTO agents(id,workspace_id,executor,data) VALUES (?,'ws','fake',?)").run(
+        id,
+        JSON.stringify({ ...agent, title: id, state: "interrupted", createdAt: now, updatedAt: now }),
+      );
+      saveTurn(id);
+    }
+    const ref = (agentId: string) => ({ agentId, hostId: "host" });
+    for (const [parent, child] of edges) {
+      const assignment = { fromAgent: ref(parent), toAgent: ref(child), status: "running" };
+      db.prepare("INSERT INTO assignments(id,coordination_id,created_at,data) VALUES (?,'coord',0,?)").run(
+        `${parent}-${child}`,
+        JSON.stringify(assignment),
+      );
+    }
+    runtime.setAutoResumeState = (id, state) => {
+      db.prepare("UPDATE agents SET data=json_set(data,'$.autoResumeState',json(?)) WHERE id=?").run(
+        JSON.stringify(state),
+        id,
+      );
+      return repo.agent(id);
+    };
+    const coordinator = new AutoResumeCoordinator({
+      repo,
+      runtime,
+      scheduler,
+      executors,
+      hostId: "host",
+      now: clock,
+      notifications: new NotificationService({ repo, hostId: "host" }),
+      overrides: { clockDriftCheckMs: 0, graceDelayMs: 60_000, staggerMs: 0, maxConcurrent: 2 },
+    });
+    cleanup.push(() => coordinator.close());
+    const state = (id: string) => repo.agent(id)?.autoResumeState;
+    const trigger = async (id?: string) => {
+      expect(coordinator.triggerNow(id)).toEqual({ triggered: 1 });
+      await setImmediate();
+    };
+    return { db, repo, coordinator, runtime, executors, state, saveTurn, trigger, launches };
+  }
+
+  const waiting = { status: "scheduled", runAt: null, reason: "waiting_for_child_workers" };
+
+  function startWithChildProbing(edges: [string, string][] = [], unknownParent = false) {
+    vi.useFakeTimers({ now, toFake: ["Date", "setTimeout", "clearTimeout"] });
+    cleanup.push(() => {
+      vi.useRealTimers();
+    });
+    const fixture = tree(["parent", "child"], ...edges);
+    const { db, executors, coordinator, state } = fixture;
+    db.exec(`UPDATE agents SET executor='worker',
+      data=json_set(data,'$.executor','worker','$.nativeRef.executor','worker') WHERE id='child'`);
+    const info = executors.info.bind(executors);
+    const worker = info("fake");
+    if (!worker) throw new Error("Missing test executor");
+    worker.id = "worker";
+    worker.readiness.status = "probing";
+    executors.info = (id) => (id === worker.id ? worker : info(id));
+    if (unknownParent) {
+      fixture.saveTurn("parent", { status: "unknown", interruptionKind: "host_crash" });
+      db.exec("UPDATE agents SET data=json_set(data,'$.state','unknown') WHERE id='parent'");
+    }
+    coordinator.onHostStarted();
+    expect(state("child")).toMatchObject({ status: "skipped", reason: "executor_unavailable" });
+    expect(state("parent")).toMatchObject({ status: "scheduled", runAt: now + 60_000, reason: null });
+    return { ...fixture, worker };
+  }
+
+  it("pauses the parent countdown when a child executor becomes ready", async () => {
+    const { repo, coordinator, worker, state, launches } = startWithChildProbing();
+    await vi.advanceTimersByTimeAsync(10_000);
+    const timers = vi.getTimerCount();
+    worker.readiness.status = "ready";
+    coordinator.onExecutorsUpdated();
+    expect(vi.getTimerCount()).toBe(timers);
+    expect(state("child")).toMatchObject({ status: "scheduled", runAt: now + 70_000 });
+    expect(state("parent")).toMatchObject({ ...waiting, rootTurnId: "original-parent", attempt: 0 });
+    expect(coordinator.triggerNow("parent")).toEqual({ triggered: 0 });
+
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(launches).toEqual([]);
+    expect(repo.receipt("auto-resume:original-parent:1")).toBeNull();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(launches).toEqual(["child"]);
+    expect(repo.receipt("auto-resume:original-child:1")?.status).toBe("accepted");
+    expect(state("parent")).toMatchObject({ status: "scheduled", runAt: now + 130_000, reason: null });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(launches).toEqual(["child", "parent"]);
+    expect(repo.receipt("auto-resume:original-parent:1")?.status).toBe("accepted");
+    expect(coordinator.triggerNow()).toEqual({ triggered: 0 });
+  });
+
+  it("removes a queued parent before rearming it on child cancellation", async () => {
+    const { coordinator, worker, state, launches } = startWithChildProbing([
+      ["a", "child"],
+      ["b", "child"],
+    ]);
+    // Both slots stay occupied until the dispatch promises settle on the next microtask.
+    for (const id of ["a", "b", "parent"]) expect(coordinator.triggerNow(id)).toEqual({ triggered: 1 });
+    expect(launches).toEqual(["a", "b"]);
+    worker.readiness.status = "ready";
+    expect(coordinator.onPowerResume().scheduled).toBe(1);
+    expect(state("parent")).toMatchObject(waiting);
+    expect(coordinator.cancel("child")).toEqual({ cancelled: 1 });
+    expect(state("parent")).toMatchObject({ status: "scheduled", runAt: now + 60_000, reason: null });
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(launches).toEqual(["a", "b"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(launches).toEqual(["a", "b", "parent"]);
+    expect(state("child")?.status).toBe("cancelled");
+  });
+
+  async function suspendParent(phase: "check" | "settle" = "check") {
+    const fixture = startWithChildProbing([["root", "parent"]], true);
+    const { runtime, coordinator, db, saveTurn, worker, state } = fixture;
+    let resume!: () => void;
+    let fail!: (error: Error) => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      resume = resolve;
+      fail = reject;
+    });
+    const reconcile = vi.fn<typeof runtime.reconcileUnknown>(async (id, mode) => {
+      if (mode !== phase) return { settledAs: "unknown" };
+      await gate;
+      // Native reconciliation commits the interruption before returning to the coordinator.
+      saveTurn(id, { interruptionKind: "host_crash" });
+      db.exec("UPDATE agents SET data=json_set(data,'$.state','interrupted') WHERE id='parent'");
+      return { settledAs: "interrupted" };
+    });
+    runtime.reconcileUnknown = reconcile;
+    expect(coordinator.triggerNow("parent")).toEqual({ triggered: 1 });
+    await setImmediate();
+    expect(reconcile.mock.calls.at(-1)?.[1]).toBe(phase);
+    expect(state("parent")?.status).toBe("reconciling");
+    worker.readiness.status = "ready";
+    coordinator.onExecutorsUpdated();
+    expect(state("child")?.status).toBe("scheduled");
+    const finish = async (error?: Error) => {
+      if (error) fail(error);
+      else resume();
+      await setImmediate();
+    };
+    return { ...fixture, finish, reconcile };
+  }
+
+  it.each(["check", "settle"] as const)("rechecks children after a suspended %s", async (phase) => {
+    const { coordinator, repo, state, finish, trigger, launches, reconcile } = await suspendParent(phase);
+    await finish();
+    expect(state("parent")).toMatchObject({ ...waiting, attempt: 0 });
+    expect(state("root")).toMatchObject(waiting);
+    expect(repo.receipt("auto-resume:original-parent:1")).toBeNull();
+    expect(coordinator.triggerNow("parent")).toEqual({ triggered: 0 });
+    await trigger("child");
+    expect(state("root")).toMatchObject(waiting);
+    await trigger("parent");
+    await trigger("root");
+    expect(launches).toEqual(["child", "parent", "root"]);
+    expect(state("parent")?.tier).toBe(phase === "check" ? "clean_interrupted" : "unknown_aggressive");
+    expect(repo.receipt("auto-resume:original-parent:1")?.status).toBe("accepted");
+    expect(reconcile).toHaveBeenCalledTimes(phase === "check" ? 1 : 2);
+    expect(coordinator.cancel()).toEqual({ cancelled: 0 });
+  });
+
+  it("frees the last slot on cancellation before a hung check rejects", async () => {
+    const { coordinator, state, finish, launches, trigger } = await suspendParent();
+    const settings = vi.spyOn(coordinator, "settings").mockReturnValue({ ...coordinator.settings(), maxConcurrent: 1 });
+    try {
+      expect(coordinator.triggerNow("child")).toEqual({ triggered: 1 });
+      expect(launches).toEqual([]);
+      expect(coordinator.cancel("parent")).toEqual({ cancelled: 1 });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(launches).toEqual(["child"]);
+      await finish(new Error("Native history unavailable"));
+      expect(state("parent")?.status).toBe("cancelled");
+      await trigger("root");
+      expect(launches).toEqual(["child", "root"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      settings.mockRestore();
+    }
+  });
+
+  it("ignores children already admitted during reconciliation", async () => {
+    const { coordinator, finish, trigger, launches } = await suspendParent();
+    expect(coordinator.triggerNow("child")).toEqual({ triggered: 1 });
+    expect(launches).toEqual(["child"]);
+    expect(coordinator.cancel("child")).toEqual({ cancelled: 0 });
+    await setImmediate();
+    await finish();
+    expect(launches).toEqual(["child", "parent"]);
+    expect(coordinator.cancel("parent")).toEqual({ cancelled: 0 });
+    await trigger("root");
+    expect(launches).toEqual(["child", "parent", "root"]);
+  });
+
+  it.each(["cancel", "cancel all", "manual", "close"])("discards late reconciliation after %s", async (action) => {
+    const { coordinator, repo, finish, launches, state } = await suspendParent();
+    if (action === "cancel") expect(coordinator.cancel("parent")).toEqual({ cancelled: 1 });
+    else if (action === "cancel all") expect(coordinator.cancel()).toEqual({ cancelled: 3 });
+    else if (action === "manual") coordinator.onManualActivity("parent");
+    else coordinator.close();
+    const before = state("parent");
+    await finish();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(state("parent")).toEqual(before);
+    expect(repo.receipt("auto-resume:original-parent:1")).toBeNull();
+    if (action === "manual") expect(before).toBeNull();
+    else if (action !== "close") expect(before?.status).toBe("cancelled");
+    expect(launches).toEqual(action === "cancel" || action === "manual" ? ["child", "root"] : []);
+    expect(coordinator.triggerNow()).toEqual({ triggered: 0 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("orders pending retries on wake without new candidates", async () => {
+    const { repo, coordinator, worker, saveTurn, state, launches } = startWithChildProbing();
+    worker.readiness.status = "ready";
+    const lost = saveTurn("child", { id: "lost-child", index: 2, interruptionKind: "transport_lost" });
+    coordinator.onTurnFinished("child", lost);
+    expect(state("child")).toMatchObject({ status: "scheduled", trigger: "transport_lost" });
+    const read = vi.spyOn(repo, "latestTurnsForResume");
+    try {
+      expect(coordinator.onPowerResume().scheduled).toBe(0);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+    expect(state("parent")).toMatchObject(waiting);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(launches).toEqual(["child"]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(launches).toEqual(["child", "parent"]);
+  });
+
+  it("waits for a shared leaf and a sibling that becomes eligible on wake", async () => {
+    const { coordinator, runtime, state, trigger, launches } = tree(
+      ["root", "middle"],
+      ["middle", "leaf"],
+      ["root", "leaf"],
+      ["root", "sibling"],
+    );
+    runtime.isStarting = (id) => id === "sibling";
+    coordinator.onHostStarted();
+    expect(state("sibling")).toBeUndefined();
+    expect(state("root")).toMatchObject(waiting);
+    expect(state("middle")).toMatchObject(waiting);
+    runtime.isStarting = () => false;
+    coordinator.onPowerResume();
+    expect(state("sibling")?.status).toBe("scheduled");
+    expect(coordinator.triggerNow("root")).toEqual({ triggered: 0 });
+    expect(coordinator.triggerNow("middle")).toEqual({ triggered: 0 });
+    await trigger("leaf");
+    await trigger("middle");
+    expect(state("root")).toMatchObject(waiting);
+    await trigger("sibling");
+    await trigger("root");
+    expect(launches).toEqual(["leaf", "middle", "sibling", "root"]);
+  });
+
+  it("waits through a live child retry and denies a deferred retry after original authority revocation", async () => {
+    const { db, repo, coordinator, runtime, saveTurn, state, trigger, launches } = tree(
+      ["root", "mid"],
+      ["mid", "leaf"],
+    );
+    const fail = (id: string) =>
+      saveTurn(id, {
+        id: `failed-${id}`,
+        index: 2,
+        status: "failed",
+        interruptionKind: null,
+        origin: "auto_resume",
+        autoResumeOfTurnId: `original-${id}`,
+        autoResumeAttempt: 1,
+      });
+    fail("mid");
+    db.exec(`INSERT INTO work_runs(id,workspace_id,agent_id,turn_id,pending,created_at,data)
+      VALUES ('run','ws','mid','original-mid',0,0,'{"authorityId":"allowed","run":{"id":"run","agentId":"mid"}}')`);
+    runtime.isActive = (id) => id === "leaf";
+    coordinator.onPowerResume();
+    expect(state("mid")).toMatchObject({ ...waiting, attempt: 1 });
+    expect(state("root")).toMatchObject(waiting);
+    runtime.isActive = () => false;
+    coordinator.onTurnFinished("leaf", fail("leaf"));
+    expect(state("mid")).toMatchObject(waiting);
+    db.exec("UPDATE work_runs SET data=json_set(data,'$.authorityId','revoked') WHERE id='run'");
+    await trigger("leaf");
+    expect(repo.receipt("auto-resume:original-leaf:2")?.status).toBe("accepted");
+    await trigger("mid");
+    expect(state("mid")).toMatchObject({ status: "skipped", reason: expect.stringContaining("revoked") });
+    expect(repo.receipt("auto-resume:original-mid:2")).toBeNull();
+    await trigger("root");
+    expect(launches).toEqual(["leaf", "root"]);
+  });
+
+  it.each(["cancelled", "awaiting approval", "expired"])("unblocks ancestors when a waiter is %s", async (mode) => {
+    const { coordinator, saveTurn, state, trigger, launches } = tree(["root", "mid"], ["mid", "leaf"]);
+    coordinator.onHostStarted();
+    expect(state("root")).toMatchObject(waiting);
+    expect(state("mid")).toMatchObject(waiting);
+    if (mode === "cancelled") expect(coordinator.cancel("mid")).toEqual({ cancelled: 1 });
+    else if (mode === "awaiting approval") saveTurn("mid", { interruptedWaitingForHuman: true });
+    else saveTurn("mid", { startedAt: now - 10_000_000, endedAt: now - 9_000_000 });
+    await trigger("leaf");
+    if (mode === "expired") expect(state("mid")).toBeNull();
+    else expect(state("mid")?.reason).toBe(mode === "cancelled" ? "cancelled_by_user" : "awaiting_human");
+    await trigger("root");
+    expect(launches).toEqual(["leaf", "root"]);
+    expect(coordinator.triggerNow()).toEqual({ triggered: 0 });
+  });
+
+  it("does not rearm a cancelled held run on wake", async () => {
+    const { db, coordinator, saveTurn, state, trigger, launches } = tree(["root", "mid"], ["mid", "leaf"]);
+    saveTurn("mid", { status: "completed", interruptionKind: null });
+    db.exec(`INSERT INTO work_runs(id,workspace_id,agent_id,pending,created_at,data)
+      VALUES ('held','ws','mid',1,0,'{"run":{"id":"held","agentId":"mid","status":"held","trigger":"interactive","createdAt":0}}')`);
+    coordinator.onHostStarted();
+    expect(state("mid")).toMatchObject({ ...waiting, rootTurnId: "held" });
+    expect(coordinator.cancel("mid")).toEqual({ cancelled: 1 });
+    coordinator.onPowerResume();
+    await trigger("leaf");
+    expect(state("mid")?.status).toBe("cancelled");
+    expect(coordinator.triggerNow("mid")).toEqual({ triggered: 0 });
+    await trigger("root");
+    expect(launches).toEqual(["leaf", "root"]);
+  });
+
+  it.each(["leaf", "mid"])("releases ancestors after a read failure at %s", async (failed) => {
+    const { repo, coordinator, state, trigger, launches } = tree(["root", "mid"], ["mid", "leaf"]);
+    coordinator.onHostStarted();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const latest = repo.latestTurnsForResume.bind(repo);
+    const read = vi.spyOn(repo, "latestTurnsForResume").mockImplementation((ids) => {
+      if (ids.includes(failed)) throw new Error("Cannot read the latest turn");
+      return latest(ids);
+    });
+    try {
+      await trigger("leaf");
+      expect(state(failed)).toMatchObject({ status: "skipped", runAt: null, reason: "recovery_failed" });
+      expect(error).toHaveBeenCalledOnce();
+      if (failed === "leaf") await trigger("mid");
+      await trigger("root");
+      expect(launches).toEqual([failed === "leaf" ? "mid" : "leaf", "root"]);
+    } finally {
+      read.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it("breaks cyclic assignment history without duplicate admissions or stranded waiters", async () => {
+    const { coordinator, trigger, launches } = tree(["a", "b"], ["b", "c"], ["c", "a"]);
+    coordinator.onHostStarted();
+    for (let i = 0; i < 3; i++) await trigger();
+    expect(launches.toSorted()).toEqual(["a", "b", "c"]);
+    expect(coordinator.cancel()).toEqual({ cancelled: 0 });
+  });
+});
 
 describe("Host automatic disconnect & restart resume", () => {
   it("auto-resumes cleanly interrupted turns after graceful Host restart using nativeRef and idempotent commandId", async () => {

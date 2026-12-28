@@ -1902,11 +1902,27 @@ where
     let stream_id = String::from_utf8(id_buf).map_err(|_| anyhow!("media handshake streamId is not valid UTF-8"))?;
 
     let mut sub = stream_engine.subscribe(&stream_id).await?;
-    while let Some(pkt) = sub.recv().await {
-        if let Err(err) = stream.write_all(&pkt.packet_bytes).await {
-            tracing::debug!(stream_id = %stream_id, %err, "media pipe write ended");
-            break;
+    let mut stopped = sub.stopped.clone();
+    let (mut peer, mut output) = tokio::io::split(stream);
+    // The only inbound message is the handshake. Observe EOF even when no
+    // more frames arrive, and let stream.close interrupt a blocked write.
+    let mut byte = [0u8; 1];
+    tokio::select! {
+        biased;
+        _ = stopped.changed() => {}
+        result = peer.read(&mut byte) => {
+            if let Err(err) = result {
+                tracing::debug!(stream_id = %stream_id, %err, "media pipe read ended");
+            }
         }
+        _ = async {
+            while let Some(pkt) = sub.recv().await {
+                if let Err(err) = output.write_all(&pkt.packet_bytes).await {
+                    tracing::debug!(stream_id = %stream_id, %err, "media pipe write ended");
+                    break;
+                }
+            }
+        } => {}
     }
     Ok(())
 }
@@ -2024,6 +2040,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockVideoSource {
+        silent: bool,
         fail_stop: bool,
         gate: Option<mpsc::UnboundedSender<PendingStart>>,
         dropped: Option<oneshot::Sender<()>>,
@@ -2054,6 +2071,9 @@ mod tests {
         }
         async fn next_unit(&mut self, timeout: Duration) -> Result<Option<EncodedUnit>> {
             tokio::time::sleep(timeout.min(Duration::from_millis(5))).await;
+            if self.silent {
+                return Ok(None);
+            }
             Ok(Some(EncodedUnit {
                 codec: EncodedCodec::H264AnnexB,
                 is_keyframe: true,
@@ -2113,6 +2133,7 @@ mod tests {
     impl VideoSourceFactory for GatedFactory {
         async fn open_source(&self, _target_id: &str) -> Result<Box<dyn NativeVideoSource>> {
             Ok(Box::new(MockVideoSource {
+                silent: false,
                 gate: Some(self.0.clone()),
                 dropped: None,
                 fail_stop: false,
@@ -2235,6 +2256,7 @@ mod tests {
         impl VideoSourceFactory for FailedStopFactory {
             async fn open_source(&self, _target_id: &str) -> Result<Box<dyn NativeVideoSource>> {
                 Ok(Box::new(MockVideoSource {
+                    silent: false,
                     fail_stop: true,
                     gate: None,
                     dropped: None,
@@ -2271,6 +2293,149 @@ mod tests {
         })
         .await
         .expect("close must cancel idle restart without waiting for a frame");
+    }
+
+    #[tokio::test]
+    async fn media_pipe_last_disconnect_cancels_idle_reopen_and_allows_retry() {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let (engine, mut starts) = gated_engine();
+            engine.set_default_idle_encoder_release_s(1);
+            let params = serde_json::from_value(json!({"targetId":"window:1","losslessDelayMs":0})).unwrap();
+            let (opened, retired) = tokio::join!(engine.open_stream(params), async {
+                let first = starts.recv().await.unwrap();
+                first.release.send(()).unwrap();
+                first.dropped
+            });
+            let id = opened.unwrap().stream_id;
+            retired.await.unwrap();
+            assert_eq!(engine.is_idle_paused(&id).await, Some(true));
+
+            #[cfg(unix)]
+            let (mut viewer, server) = tokio::net::UnixStream::pair().unwrap();
+            #[cfg(not(unix))]
+            let (mut viewer, server) = tokio::io::duplex(256);
+            let writer = tokio::spawn(serve_media_connection(Arc::clone(&engine), server));
+            viewer.write_u32_le(id.len() as u32).await.unwrap();
+            viewer.write_all(id.as_bytes()).await.unwrap();
+            let pending = starts.recv().await.unwrap();
+            assert_eq!(engine.subscriber_count(&id).await, 1);
+            drop(viewer);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                writer.await.unwrap().unwrap();
+                assert_eq!(engine.subscriber_count(&id).await, 0);
+                pending.dropped.await.unwrap();
+            })
+            .await
+            .expect("a disconnected viewer must not keep an idle restart alive");
+            assert!(pending.release.send(()).is_err());
+            assert_eq!(engine.is_idle_paused(&id).await, Some(true));
+
+            let mut retry = engine.subscribe(&id).await.unwrap();
+            let reopened = starts.recv().await.unwrap();
+            // A second viewer leaving must not cancel the surviving viewer's start.
+            let transient = engine.subscribe(&id).await.unwrap();
+            drop(transient);
+            reopened.release.send(()).unwrap();
+            assert!(retry.recv().await.is_some());
+            drop(retry);
+            assert_eq!(engine.subscriber_count(&id).await, 0);
+            assert!(engine.close_stream(&id).await.unwrap());
+            reopened.dropped.await.unwrap();
+        })
+        .await
+        .expect("idle reopen must remain available after a cancelled start");
+    }
+
+    #[tokio::test]
+    async fn media_pipe_quiet_disconnect_drops_only_the_departing_viewer() {
+        struct QuietFactory;
+        #[async_trait]
+        impl VideoSourceFactory for QuietFactory {
+            async fn open_source(&self, _: &str) -> Result<Box<dyn NativeVideoSource>> {
+                Ok(Box::new(MockVideoSource {
+                    silent: true,
+                    gate: None,
+                    dropped: None,
+                    fail_stop: false,
+                }))
+            }
+        }
+        let engine = StreamEngine::new(Arc::new(QuietFactory));
+        engine.set_default_idle_encoder_release_s(1);
+        let params = serde_json::from_value(json!({"targetId":"window:1", "losslessDelayMs":0})).unwrap();
+        let id = engine.open_stream(params).await.unwrap().stream_id;
+        let mut survivor = Some(engine.subscribe(&id).await.unwrap());
+        for expected in [1, 0] {
+            if expected == 0 {
+                drop(survivor.take());
+            }
+            let (mut client, server) = tokio::io::duplex(256);
+            let writer = tokio::spawn(serve_media_connection(Arc::clone(&engine), server));
+            client.write_u32_le(id.len() as u32).await.unwrap();
+            client.write_all(id.as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while engine.subscriber_count(&id).await != expected + 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("handshake must register before disconnect");
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(1), writer)
+                .await
+                .expect("quiet pipe leaked its writer")
+                .unwrap()
+                .unwrap();
+            assert_eq!(engine.subscriber_count(&id).await, expected);
+            if expected == 1 {
+                assert_eq!(engine.is_idle_paused(&id).await, Some(false));
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine.is_idle_paused(&id).await != Some(true) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the encoder must idle after the final subscription leaves");
+        let mut local = engine
+            .subscribe_media(
+                &id,
+                ramulus_media_core::SubscriberCapabilities::default(),
+                None,
+                ramulus_media_core::RenditionId::Primary,
+            )
+            .await
+            .unwrap();
+        assert_eq!(engine.subscriber_count(&id).await, 1);
+        assert!(engine.close_stream(&id).await.unwrap());
+        assert!(tokio::time::timeout(Duration::from_secs(1), local.recv())
+            .await
+            .unwrap()
+            .is_none());
+        // Retrying an acknowledged close after a lost IPC response is safe.
+        assert!(engine.close_stream(&id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn media_pipe_stream_close_wakes_a_backpressured_writer() {
+        let engine = StreamEngine::new(Arc::new(MockVideoFactory));
+        let params = serde_json::from_value(json!({"targetId":"window:1"})).unwrap();
+        let id = engine.open_stream(params).await.unwrap().stream_id;
+        let (mut client, server) = tokio::io::duplex(1);
+        let writer = tokio::spawn(serve_media_connection(Arc::clone(&engine), server));
+        client.write_u32_le(id.len() as u32).await.unwrap();
+        client.write_all(id.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), client.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(engine.close_stream(&id).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("stream close must interrupt write_all")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

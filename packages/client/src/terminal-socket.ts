@@ -13,6 +13,7 @@ import {
   TERMINAL_INPUT_MAX_LENGTH,
   TERMINAL_WS_CLIENT_PING_PACKET,
   TERMINAL_WS_CLIENT_PONG_PACKET,
+  TERMINAL_WS_PKT_REPLAY_GAP,
   TERMINAL_WS_PROTOCOL,
   TERMINAL_WS_TICKET_PREFIX,
   type TerminalStreamTicket,
@@ -30,6 +31,8 @@ export interface TerminalStreamMessageLike {
 }
 
 export interface TerminalConnectionCallbacks {
+  /** The retained output starts after the requested cursor. Does not consume ACK credit. */
+  onTruncated?: () => void;
   onOpen?: (mode: TerminalTransportMode) => void;
   /** May return a promise when applying SSE backpressure before pulling the next chunk. */
   onData: (data: string, cursor?: number) => Promise<void> | void;
@@ -73,7 +76,9 @@ export interface ConnectTerminalDeps {
     terminalId: string,
     signal: AbortSignal,
     opts?: { since?: number; onOpen?: () => void },
-  ) => AsyncIterable<{ type: "data"; data: string; cursor?: number } | { type: "exit"; exitCode: number | null }>;
+  ) => AsyncIterable<
+    { type: "data"; data: string; cursor?: number; truncated?: true } | { type: "exit"; exitCode: number | null }
+  >;
   httpInput: (terminalId: string, data: string) => Promise<void>;
   httpResize: (
     terminalId: string,
@@ -232,6 +237,10 @@ export function connectTerminalSession(
   const handleBinaryPayload = (raw: Uint8Array, expectedGen: number) => {
     if (closed || exited || generation !== expectedGen) return;
     lastActivityAt = Date.now();
+    if (raw.length === 1 && raw[0] === TERMINAL_WS_PKT_REPLAY_GAP) {
+      callbacks.onTruncated?.();
+      return;
+    }
     const packet = decodeTerminalServerPacket(raw);
     if (!packet) return;
     if (packet.type === "data") {
@@ -273,6 +282,7 @@ export function connectTerminalSession(
           if (closed || generation !== gen || attemptSignal.aborted) return;
           if (msg.type === "data") {
             onOpen();
+            if (msg.truncated) callbacks.onTruncated?.();
             if (msg.cursor !== undefined) lastCursor = msg.cursor;
             const wait = callbacks.onData(msg.data, msg.cursor);
             if (wait) await wait;
@@ -375,6 +385,7 @@ export function connectTerminalSession(
     let wsUrl: URL;
     try {
       wsUrl = viewerSocketUrl(streamBase, ticket.wsPath);
+      if (callbacks.onTruncated) wsUrl.searchParams.set("replayGaps", "1");
       if (lastCursor !== undefined && Number.isFinite(lastCursor)) {
         wsUrl.searchParams.set("since", String(lastCursor));
       }

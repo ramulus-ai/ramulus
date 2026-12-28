@@ -1,12 +1,14 @@
 // Companion Turn Detail Inspector: reuses Workbench's shared `<ThreadView>` message stream
 // (UserBubble, Think, ToolRow/activity-stack, Plan, Prose, Live, Fail) for familiar,
 // high-craft turn inspection paired with a compact summary header & opt-in Raw JSON view.
+
 import { LoadMoreButton } from "../ui/LoadMoreButton.tsx";
+import { MeasuredRows, viewportFor } from "../ui/MeasuredRows.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import "./companion-dest-styles.ts";
 import { type CompanionArtifact, type CompanionTurn, companionFsWorkspaceId } from "@ramulus/core";
-import { useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
@@ -27,15 +29,17 @@ import {
 import { buildCompanionFailureView } from "./companion-failure.ts";
 import {
   buildCompanionTurnThreadEntries,
-  normalizeCompanionTraceEntries,
+  createTraceIndex,
+  matchesRawTrace,
   type TraceFilterKind,
+  type TraceRow,
+  traceDisclosureKey,
 } from "./companion-trace.ts";
 import { formatShortDuration, turnStatusKey } from "./display-status.ts";
 import { openCompanionViewTab } from "./keys.ts";
 import {
   useCompanionActions,
   useCompanionArtifacts,
-  useCompanionLiveTrace,
   useCompanionStream,
   useCompanionsDirectory,
   useCompanionTurns,
@@ -66,14 +70,25 @@ function formatTokenCount(n: number): string {
   return String(n);
 }
 
-function RawTraceEntryCard({ entry, label, ts }: { entry: Record<string, unknown>; label: string; ts: string | null }) {
-  const [open, setOpen] = useState(false);
+const rawKey = (row: TraceRow) => row.key;
+
+const RawTraceEntryCard = memo(function RawTraceEntryCard({ row, expanded }: { row: TraceRow; expanded: Set<string> }) {
+  const { entry, label, at } = row;
+  const locale = useLocale();
+  const ts = useMemo(() => (at !== null ? formatTimestamp(at, locale) : null), [at, locale]);
+  const [, redraw] = useState(0);
+  const key = traceDisclosureKey(row);
+  const open = expanded.has(key);
   return (
     <div className="companion-trace-entry">
       <Disclosure
         variant="section"
         open={open}
-        onToggle={setOpen}
+        onToggle={(next) => {
+          if (next) expanded.add(key);
+          else expanded.delete(key);
+          redraw((n) => n + 1);
+        }}
         summary={
           <span className="companion-trace-raw-head">
             <span className="tag mono">{label}</span>
@@ -85,7 +100,7 @@ function RawTraceEntryCard({ entry, label, ts }: { entry: Record<string, unknown
       </Disclosure>
     </div>
   );
-}
+});
 
 /** Leaf elapsed duration badge so live Companion turns never re-render the entire trace tree every second. */
 function CompanionTurnDurationChip({
@@ -135,7 +150,6 @@ export function CompanionTurnDetailView({
 }) {
   const api = useShell();
   const t = useT();
-  const locale = useLocale();
   const [filterKind, setFilterKind] = useState<TraceFilterKind>("all");
   const [searchText, setSearchText] = useState("");
   const query = useDeferredValue(searchText.trim().toLowerCase());
@@ -154,46 +168,46 @@ export function CompanionTurnDetailView({
   const { cancelTurn } = useCompanionTurns(companionId, 20);
   const { artifacts } = useCompanionArtifacts(companionId);
   const { messages } = useCompanionStream(companionId);
-  const liveEntries = useCompanionLiveTrace(companionId, turn.turnId);
 
   const isLive = turn.status === "running" || turn.status === "queued";
 
   // Fetch a generous page of raw events so delta coalescing & tool start/done pairing stay coherent.
-  const { entries, total, hasMore, loading, loadingMore, error, loadMore, refresh } = useCompanionTurnTrace(
-    companionId,
-    turn.turnId,
-    {
+  const { loaded, owner, pages, liveEntries, total, hasMore, loading, loadingMore, error, loadMore, refresh } =
+    useCompanionTurnTrace(companionId, turn.turnId, {
       pageSize: 200,
-    },
+    });
+
+  const detail = useRef<HTMLDivElement>(null);
+  const rawList = useRef<HTMLElement>(null);
+  const threadList = useRef<HTMLDivElement>(null);
+  const trace = useMemo(() => ({ owner, read: createTraceIndex(), expanded: new Set<string>() }), [owner]);
+  // A short search result can clamp the inspector's scrollTop. Keep each
+  // unfiltered reading position while switching modes or narrowing a query.
+  const positions = useMemo(
+    () => ({ owner, raw: undefined as number | undefined, thread: undefined as number | undefined }),
+    [owner],
   );
+  const filtered = Boolean(query) || (!showRaw && filterKind !== "all");
+  useLayoutEffect(() => {
+    const pane = detail.current && viewportFor(detail.current);
+    if (!pane || filtered) return;
+    const key = showRaw ? "raw" : "thread";
+    if (positions[key] !== undefined) pane.scrollTop = positions[key];
+    else positions[key] = pane.scrollTop;
+    const remember = () => {
+      positions[key] = pane.scrollTop;
+    };
+    pane.addEventListener("scroll", remember, { passive: true });
+    return () => pane.removeEventListener("scroll", remember);
+  }, [positions, filtered, showRaw]);
 
-  // Merge fetched historical JSONL entries with live SSE trace deltas (deduped by seq).
-  const mergedEntries = useMemo(() => {
-    if (liveEntries.length === 0) return entries;
-    const baseLen = entries.length;
-    const appended: Record<string, unknown>[] = [];
-    for (const item of liveEntries) {
-      if (item.seq < baseLen) continue;
-      appended.push(
-        item.data
-          ? { ts: item.at, ...item.data }
-          : {
-              ts: item.at,
-              type: item.kind,
-              ...(item.summary ? { text: item.summary } : {}),
-            },
-      );
-    }
-    return appended.length > 0 ? [...entries, ...appended] : entries;
-  }, [entries, liveEntries]);
-
-  const initialLoad = loading && !loadingMore && mergedEntries.length === 0;
+  const { rows, normalized } = useMemo(
+    () => trace.read(pages, liveEntries, turn, messages),
+    [trace, pages, liveEntries, turn, messages],
+  );
+  const initialLoad = loading && !loadingMore && rows.length === 0;
   const refreshing = loading && !loadingMore && !initialLoad;
   const showRefresh = useDelayedPending(refreshing);
-  const normalized = useMemo(
-    () => normalizeCompanionTraceEntries(mergedEntries, turn, messages),
-    [mergedEntries, turn, messages],
-  );
   const turnArtifacts = useMemo(() => artifacts.filter((a) => a.turnId === turn.turnId), [artifacts, turn.turnId]);
   const effectiveCounts = normalized.counts;
   const threadEntries = useMemo(
@@ -223,33 +237,10 @@ export function CompanionTurnDetailView({
     [query, threadEntries],
   );
 
-  const keyedRawEntries = useMemo(() => {
-    if (!showRaw) return [];
-    const seen = new Map<string, number>();
-    return mergedEntries.map((entry) => {
-      const label = String(entry.type ?? entry.kind ?? entry.tool ?? "event");
-      const rawTs = typeof entry.ts === "number" ? entry.ts : typeof entry.at === "number" ? entry.at : null;
-      const ts = rawTs !== null ? formatTimestamp(rawTs, locale) : null;
-      const idPart =
-        typeof entry.id === "string" || typeof entry.id === "number"
-          ? String(entry.id)
-          : typeof entry.seq === "number"
-            ? String(entry.seq)
-            : typeof entry.callId === "string"
-              ? entry.callId
-              : "";
-      const base = `${label}:${rawTs ?? ""}:${idPart}`;
-      const occ = (seen.get(base) ?? 0) + 1;
-      seen.set(base, occ);
-      return { key: `${base}#${occ}`, entry, label, ts };
-    });
-  }, [locale, mergedEntries, showRaw]);
-
-  const visibleRawEntries = useMemo(() => {
-    const q = query;
-    if (!q) return keyedRawEntries;
-    return keyedRawEntries.filter((item) => JSON.stringify(item.entry).toLowerCase().includes(q));
-  }, [keyedRawEntries, query]);
+  const visibleRawEntries = useMemo(
+    () => (showRaw && query ? rows.filter((row) => matchesRawTrace(row, query)) : rows),
+    [showRaw, query, rows],
+  );
 
   const latestLiveTs = liveEntries.length > 0 ? (liveEntries[liveEntries.length - 1]?.at ?? 0) : 0;
   const lastBeatAt = Math.max(turn.lastEventAt ?? 0, latestLiveTs, turn.startedAt ?? turn.queuedAt);
@@ -363,7 +354,7 @@ export function CompanionTurnDetailView({
     : t("model.unknown");
 
   return (
-    <div className="companion-turn-detail">
+    <div ref={detail} className="companion-turn-detail">
       <header className="companion-turn-bar">
         <div className="companion-turn-bar-main">
           <span className={`companion-turn-status-pill is-${statusTone}`}>
@@ -542,7 +533,7 @@ export function CompanionTurnDetailView({
           </fieldset>
         ) : (
           <span className="companion-raw-badge num">
-            {t("companion.turn.rawEvents")} · {mergedEntries.length}
+            {t("companion.turn.rawEvents")} · {rows.length}
           </span>
         )}
 
@@ -607,7 +598,7 @@ export function CompanionTurnDetailView({
 
       {initialLoad ? <SurfacePending variant="lines" labelKey="conv.loading" /> : null}
       {showRaw ? (
-        <section className="companion-trace-entries" aria-label={t("companion.turn.rawEvents")}>
+        <section ref={rawList} className="companion-trace-entries" aria-label={t("companion.turn.rawEvents")}>
           {visibleRawEntries.length === 0 && !initialLoad ? (
             <div className="companion-insp-empty">
               {t(
@@ -617,9 +608,14 @@ export function CompanionTurnDetailView({
               )}
             </div>
           ) : (
-            visibleRawEntries.map((item) => (
-              <RawTraceEntryCard key={item.key} entry={item.entry} label={item.label} ts={item.ts} />
-            ))
+            <MeasuredRows
+              key={owner.revision}
+              parent={rawList}
+              items={visibleRawEntries}
+              rowKey={rawKey}
+              estimate={48}
+              render={(row) => <RawTraceEntryCard row={row} expanded={trace.expanded} />}
+            />
           )}
         </section>
       ) : (
@@ -633,8 +629,10 @@ export function CompanionTurnDetailView({
               )}
             </div>
           ) : (
-            <div className="col companion-turn-col">
+            <div ref={threadList} className="col companion-turn-col">
               <ThreadView
+                key={owner.revision}
+                flowParent={threadList}
                 entries={threadEntries}
                 actions={threadActions}
                 meta={threadMeta}
@@ -648,7 +646,7 @@ export function CompanionTurnDetailView({
       {hasMore ? (
         <div className="companion-trace-footer">
           <span className="dim num">
-            {entries.length} / {total}
+            {loaded} / {total}
           </span>
           <LoadMoreButton
             className="sm"

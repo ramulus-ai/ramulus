@@ -330,12 +330,18 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       content.dispatchEvent(new Event("animationstart", { bubbles: true }));
       content.dispatchEvent(new Event("animationcancel", { bubbles: true }));
       select("agent:a");
-      expect(content.getAttribute("data-tab-keyframes")).toBe("1");
+      expect(content.hasAttribute("data-tab-keyframes")).toBe(false);
       expect(file.hasAttribute("data-pausing")).toBe(true);
       select("file:book.pdf");
       expect(file.hasAttribute("data-pausing")).toBe(false);
       content.dispatchEvent(new Event("animationend", { bubbles: true }));
-      expect(file.querySelector("[data-tab-keyframes]")).toBeNull();
+      const removed = file.ownerDocument.createElement("span");
+      content.append(removed);
+      removed.dispatchEvent(new Event("animationstart", { bubbles: true }));
+      expect(removed.hasAttribute("data-tab-keyframes")).toBe(false);
+      removed.remove();
+      select("agent:a");
+      expect(file.hasAttribute("data-pausing")).toBe(false);
     } finally {
       host.stop();
       client.dispose();

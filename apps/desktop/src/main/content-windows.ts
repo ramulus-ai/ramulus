@@ -21,6 +21,7 @@ interface Entry {
   record: WindowRecord;
   summary: WindowSummary;
   ready: boolean;
+  order: number;
   generation: number;
   closing: boolean;
   pending: WindowEvent[];
@@ -91,7 +92,10 @@ export function contentWindows(options: {
   }
   let hover: Entry | undefined;
   const reservations = new Map<string, BrowserReservation>();
-  const ordered = () => [...entries.values()].reverse().filter((entry) => !entry.win.isDestroyed());
+  let newest = 0;
+  let oldest = 0;
+  const ordered = () =>
+    [...entries.values()].filter((entry) => !entry.win.isDestroyed()).sort((a, b) => b.order - a.order);
   const lookup = (id?: string) => ordered().find((entry) => entry.record.id === id);
   const primary = () => ordered().find((entry) => entry.record.kind === "workbench");
   function send(entry: Entry, event: WindowEvent) {
@@ -138,13 +142,14 @@ export function contentWindows(options: {
     }
     if (quitting) endQuit(false);
   }
-  function attach(win: BrowserWindow, record: WindowRecord) {
+  function attach(win: BrowserWindow, record: WindowRecord, background = false) {
     if (quitting) endQuit(false);
     const contents = win.webContents;
     const entry: Entry = {
       win,
       record,
       ready: false,
+      order: background ? --oldest : ++newest,
       generation: 0,
       closing: false,
       pending: [],
@@ -153,12 +158,13 @@ export function contentWindows(options: {
     };
     entries.set(contents, entry);
     const session = options.session();
-    session.activate(record);
+    // A deferred restoration is already in session.open. Only actual focus
+    // changes should alter persisted recency or the default routing target.
+    if (!background) session.activate(record);
     if (record.pinned) win.setAlwaysOnTop?.(true);
     win.on?.("focus", () => {
       if (!entries.has(contents) || ordered()[0] === entry) return;
-      entries.delete(contents);
-      entries.set(contents, entry);
+      entry.order = ++newest;
       session.activate(record);
       options.changed();
     });
@@ -508,6 +514,7 @@ export function contentWindows(options: {
     routeFile,
     lookup,
     primary,
+    confirmingQuit: () => !!quitting,
     requestQuit(
       resolve = (allow: boolean) => {
         if (allow) options.quit();

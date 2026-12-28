@@ -1,8 +1,10 @@
 import { statSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
 
 const WAL_TRUNCATE_THRESHOLD_BYTES = 64 * 1024 * 1024;
+const WAL_STARTUP_RETRY_MS = [5, 10, 20, 40, 80, 160];
 
 export function runMaintenanceCheckpoint(
   db: Database.Database,
@@ -26,6 +28,28 @@ export function runMaintenanceCheckpoint(
     checkpointed: result?.checkpointed ?? 0,
     walBytesBefore,
   };
+}
+
+/**
+ * A fast shutdown can leave the writer checkpointing under an exclusive lock at the worker's first read.
+ * Retry setup on the same connection for up to 315 ms of backoff. Checkpoint ticks still never wait on locks.
+ */
+export async function openWalCheckpointConnection(filePath: string): Promise<Database.Database> {
+  const db = new Database(filePath, { fileMustExist: true, timeout: 0 });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (db.pragma("journal_mode", { simple: true }) !== "wal") throw new Error("Host database is not in WAL mode");
+      db.pragma("synchronous = NORMAL");
+      return db;
+    } catch (error) {
+      const wait = WAL_STARTUP_RETRY_MS[attempt];
+      if (wait === undefined || !(error instanceof Database.SqliteError) || !error.code.startsWith("SQLITE_BUSY")) {
+        db.close();
+        throw error;
+      }
+      await delay(wait);
+    }
+  }
 }
 
 /** Worker-only polling. A reader can pin the latest snapshot even after all frames were copied. */

@@ -22,9 +22,12 @@ import {
   RELAY_PATH_HINT,
   type RedeemInvite,
   Routes,
+  UsageExecutorQuota,
+  UsageRoutes,
 } from "@ramulus/core";
 import { connectMaintenance } from "@ramulus/host-service/runtime";
 import { generateRelayKey, RelayHttpChannel, SocketStream, verifyPeerRelayDescriptor } from "@ramulus/relay-transport";
+import { SSEStreamingApi } from "hono/streaming";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
@@ -43,7 +46,7 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-async function setupHost(opts?: { relayRoute?: boolean }) {
+async function setupHost(opts?: { relayRoute?: boolean; git?: boolean }) {
   const dir = mkdtempSync(join(tmpdir(), "ramulus-srv-wn-"));
   const adapter = createControlledAdapter("codex", fullCaps);
   const config: HostConfig = {
@@ -70,6 +73,7 @@ async function setupHost(opts?: { relayRoute?: boolean }) {
   const host = createHost(config, {
     adapters: [adapter],
     probeOnStart: false,
+    nativeUsage: { roots: [{ source: "codex", rootPath: join(dir, "codex") }] },
     routes,
     runtime: { flushMs: 5, deltaCoalesceMs: 5, stopTimeoutMs: 50 },
   });
@@ -85,6 +89,7 @@ async function setupHost(opts?: { relayRoute?: boolean }) {
   const project = await cmd("project.create", { name: "WeakNet" });
   const repoDir = join(dir, "repo");
   mkdirSync(repoDir);
+  if (opts?.git) execFileSync("git", ["init", "-q"], { cwd: repoDir });
   const wsId = (await cmd("workspace.add", { projectId: project.result!.projectId!, path: repoDir, name: "Repo" }))
     .result!.workspaceId!;
 
@@ -97,7 +102,7 @@ async function setupHost(opts?: { relayRoute?: boolean }) {
 async function redeemDevice(
   host: ReturnType<typeof createHost>,
   workspaceIds: string[],
-  options?: { relay?: boolean; admin?: boolean; capabilities?: ("read" | "operate")[] },
+  options?: { relay?: boolean; admin?: boolean; capabilities?: ("read" | "operate" | "dispatch")[] },
 ) {
   const invite = host.devices.issue({
     scope: options?.admin ? "full" : "selected_workspaces",
@@ -143,6 +148,184 @@ function verifyProofSignature(proof: HostProof): boolean {
 }
 
 describe("Host weak-network HTTP & SSE optimizations", () => {
+  it("rechecks device read access after an outstanding quota probe resolves", async () => {
+    const { host, app, wsId, authHeaders } = await setupHost();
+    const device = await redeemDevice(host, [wsId]);
+    const quotas = [UsageExecutorQuota.parse({ id: "private-account", executor: "codex", executorLabel: "Codex" })];
+    let release!: (value: typeof quotas) => void;
+    const delayed = new Promise<typeof quotas>((resolve) => {
+      release = resolve;
+    });
+    const probe = vi.spyOn(host.usage, "getQuotas").mockReturnValue(delayed);
+    try {
+      const pending = app.request(UsageRoutes.quotas, { headers: device.headers });
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+      expect(host.devices.revoke(device.grant.id)).toBe(true);
+      release(quotas);
+      const denied = await pending;
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toEqual({ error: { code: "forbidden", message: "Read access has changed" } });
+      const allowed = await app.request(UsageRoutes.quotas, { headers: authHeaders });
+      expect(await allowed.json()).toEqual(quotas);
+    } finally {
+      release(quotas);
+      probe.mockRestore();
+    }
+  });
+
+  it("rejects an outstanding usage summary when a device loses repository family access", async () => {
+    const { host, app, wsId, cmd, dir, repoDir } = await setupHost({ git: true });
+    const path = join(repoDir, "sub");
+    mkdirSync(path);
+    const sub = await cmd("workspace.add", { projectId: host.repo.workspace(wsId)!.projectId, name: "Sub", path });
+    const workspaceId = sub.result!.workspaceId!;
+    const nativeRef = { executor: "codex", nativeId: "private" };
+    const imported = await cmd("agent.importNativeSession", { workspaceId, nativeRef, permissionMode: "ask" });
+    expect(host.repo.agent(imported.result!.agentId!)).toMatchObject({ workspaceId, nativeRef });
+    mkdirSync(join(dir, "codex"));
+    writeFileSync(
+      join(dir, "codex", "private.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: nativeRef.nativeId, cwd: repoDir } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: new Date().toISOString(),
+          payload: { type: "token_count", info: { last_token_usage: { input_tokens: 123 } } },
+        }),
+      ].join("\n"),
+    );
+
+    // Dispatch extends the selected root to its repository family. Drop it while
+    // keeping the device credential, read capability and parent workspace intact.
+    const device = await redeemDevice(host, [wsId], { capabilities: ["read", "dispatch"] });
+    const read = () => app.request(`${UsageRoutes.summary}?source=native&includeQuotas=0`, { headers: device.headers });
+    const summarize = host.usage.getSummary.bind(host.usage);
+    const probe = vi.spyOn(host.usage, "getSummary").mockImplementationOnce(async (...args) => {
+      const report = await summarize(...args);
+      expect(args[1]?.allowedWorkspaceIds?.has(workspaceId)).toBe(true);
+      expect(report.topSessions).toMatchObject([{ nativeId: "private", inputTokens: 123 }]);
+      expect(host.devices.updateGrant(device.grant.id, { capabilities: ["read"] })).not.toBeNull();
+      return report;
+    });
+    try {
+      const denied = await read();
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toEqual({ error: { code: "forbidden", message: "Read access has changed" } });
+      const retry = await read();
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toMatchObject({ topSessions: [], totals: { turns: 0, inputTokens: 0 } });
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
+  async function setupCommandReader() {
+    const { host, app, wsId, cmd } = await setupHost();
+    const created = await cmd("agent.create", {
+      workspaceId: wsId,
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "ask",
+      parentId: null,
+      text: "",
+      mentions: [],
+    });
+    const agentId = created.result!.agentId!;
+    const tool = "slow";
+    const device = await redeemDevice(host, [wsId]);
+    const controller = new AbortController();
+    cleanups.push(() => controller.abort());
+    const open = () =>
+      app.request(`/api/agents/${agentId}/commands/${tool}/output?stream=1`, {
+        headers: device.headers,
+        signal: controller.signal,
+      });
+    return { hub: host.commandOutputs, agentId, tool, open, revoke: () => host.devices.revoke(device.grant.id) };
+  }
+
+  it("bounds stalled command SSE writes through the initial snapshot, live updates and exit", async () => {
+    const { hub, agentId, tool, open } = await setupCommandReader();
+    hub.append(agentId, tool, "start");
+    const send = SSEStreamingApi.prototype.writeSSE;
+    const resume: (() => void)[] = [];
+    const writes = vi.spyOn(SSEStreamingApi.prototype, "writeSSE").mockImplementation(async function (
+      this: SSEStreamingApi,
+      message,
+    ) {
+      if (resume.length < 2) await new Promise<void>((resolve) => resume.push(resolve));
+      await send.call(this, message);
+    });
+    vi.useFakeTimers();
+    try {
+      const response = await open();
+      expect(response.status).toBe(200);
+      const body = response.text();
+      const burst = () => {
+        for (let i = 0; i < 64; i++) {
+          hub.append(agentId, tool, "界".repeat(400));
+          vi.advanceTimersByTime(50);
+        }
+        vi.advanceTimersByTime(30_000);
+      };
+      burst();
+      expect(writes).toHaveBeenCalledTimes(1);
+      const progress = hub.snapshot(agentId, tool);
+      expect(progress).toMatchObject({ seq: 65, truncated: true, completed: false });
+      resume[0]!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writes).toHaveBeenCalledTimes(2);
+
+      burst();
+      hub.reconcile(agentId, tool, "修正");
+      const corrected = hub.snapshot(agentId, tool);
+      hub.append(agentId, tool, "!");
+      const final = hub.complete(agentId, tool, 17);
+      // A completed command may leave the cache before the client catches up.
+      hub.clear();
+      expect(writes).toHaveBeenCalledTimes(2);
+      resume[1]!();
+      const frames = (await body)
+        .trim()
+        .split("\n\n")
+        .map((frame) => {
+          const [event, data] = frame.split("\n");
+          return { event, data: JSON.parse(data!.slice("data: ".length)) };
+        });
+      expect(frames).toMatchObject([
+        { event: "event: snapshot", data: { text: "start", seq: 1 } },
+        { event: "event: snapshot", data: progress },
+        { event: "event: snapshot", data: corrected },
+        {
+          event: "event: complete",
+          data: { delta: "!", seq: final?.seq, completed: true, exitCode: 17, totalBytes: 7 },
+        },
+      ]);
+    } finally {
+      for (const release of resume) release();
+      writes.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("detaches a stalled command SSE reader immediately when its grant is revoked", async () => {
+    const { hub, agentId, tool, open, revoke } = await setupCommandReader();
+    hub.append(agentId, tool, "start");
+    const response = await open();
+    expect(response.status).toBe(200);
+    expect(hub.subscriberCount(agentId, tool)).toBe(1);
+    // Leave the response unread so the transport cannot drain the next write.
+    hub.reconcile(agentId, tool, "replacement");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    hub.reconcile(agentId, tool, "queued");
+    hub.complete(agentId, tool, 9);
+    expect(revoke()).toBe(true);
+    expect(hub.subscriberCount(agentId, tool)).toBe(0);
+    const body = await response.text();
+    expect(body).not.toContain("queued");
+    expect(body).not.toContain("event: complete");
+  });
+
   it("sends only opted-in Relay subscribers an address-free path hint and releases it on revocation", async () => {
     const { host, relayApp, app, wsId } = await setupHost({ relayRoute: true });
     const device = await redeemDevice(host, [wsId], { relay: true });

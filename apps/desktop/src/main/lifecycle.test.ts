@@ -40,6 +40,44 @@ describe("Desktop renderer lifecycle", () => {
     vi.useRealTimers();
   });
 
+  it("gates every initial navigation and the reveal timer on a single verified selection", async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const selection = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const windows = [createFakeWindow(), createFakeWindow(), createFakeWindow()];
+    for (const { win } of windows) {
+      const renderer = attachRendererLifecycle(win as never, {
+        devUrl: null,
+        rendererFile: "/bundled/index.html",
+        selection,
+        isQuitting: () => false,
+        revealFallbackMs: 100,
+      });
+      renderer.load();
+      renderer.load();
+    }
+    windows[2]!.emitWindow("closed");
+    await vi.advanceTimersByTimeAsync(500);
+    for (const { win } of windows) {
+      expect(win.show).not.toHaveBeenCalled();
+      expect(win.loadFile).not.toHaveBeenCalled();
+    }
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    for (const { win } of windows.slice(0, 2)) {
+      expect(win.loadFile).toHaveBeenCalledExactlyOnceWith("/bundled/index.html");
+      expect(win.show).not.toHaveBeenCalled();
+    }
+    windows[0]!.emitWindow("ready-to-show");
+    expect(windows[0]!.win.show).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(windows[1]!.win.show).toHaveBeenCalledOnce();
+    expect(windows[2]!.win.loadFile).not.toHaveBeenCalled();
+    expect(windows[2]!.win.show).not.toHaveBeenCalled();
+  });
+
   it("retries transient main-frame dev load failures and resets retries after finish", async () => {
     vi.useFakeTimers();
     const { win, emitWebContents } = createFakeWindow();
@@ -157,6 +195,30 @@ describe("Desktop renderer lifecycle", () => {
     expect(win.loadURL).toHaveBeenCalledTimes(2);
     expect(win.show).toHaveBeenCalledTimes(1);
 
+    handle.dispose();
+  });
+
+  it("supersedes a dev-server retry with a single crash recovery", () => {
+    vi.useFakeTimers();
+    const { win, emitWebContents } = createFakeWindow();
+    const devUrl = new URL("http://localhost:5173/");
+    const handle = attachRendererLifecycle(win as never, {
+      devUrl,
+      rendererFile: "renderer.html",
+      isQuitting: () => false,
+      revealFallbackMs: 0,
+      log: { warn: vi.fn(), error: vi.fn() },
+    });
+    const fail = () => emitWebContents("did-fail-load", {}, -102, "ERR_CONNECTION_REFUSED", devUrl.href, true);
+    fail();
+    emitWebContents("render-process-gone", {}, { reason: "crashed", exitCode: 11 });
+    fail();
+    vi.advanceTimersByTime(199);
+    expect(win.loadURL).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(win.loadURL).toHaveBeenCalledExactlyOnceWith(devUrl.href);
+    vi.advanceTimersByTime(1000);
+    expect(win.loadURL).toHaveBeenCalledTimes(1);
     handle.dispose();
   });
 

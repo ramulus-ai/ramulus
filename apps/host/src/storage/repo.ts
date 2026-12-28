@@ -14,7 +14,7 @@ import {
   type BrowserHandoffState,
   type BrowserSession,
   type CompanionArtifact,
-  type CompanionDelegation,
+  CompanionDelegation,
   type CompanionExecutorSpec,
   type CompanionInstanceConfig,
   type CompanionMatter,
@@ -73,7 +73,7 @@ import {
   type StreamDelta,
   sanitizeAutoResumeSettings,
   sanitizeHostWorktreeDiscoverySettings,
-  type Turn,
+  Turn,
   type TurnUsage,
   toCompanionSummary,
   trimAndClampText,
@@ -97,7 +97,8 @@ import type {
   NativeAppliedRecord,
   WorkspaceDetails,
 } from "../application/ports.ts";
-import type { Db } from "./db.ts";
+import { ConversationDeltaIndex, MAX_DELTA_EVENTS, REPLAY_READ_BYTES } from "./conversation-delta.ts";
+import { type Db, NATIVE_SUBAGENT_LOOKUP_SQL } from "./db.ts";
 import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeParseStoredRows } from "./safe-json.ts";
 
 const HOST_AUTO_RESUME_KV_KEY = "host.auto_resume";
@@ -294,6 +295,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   readonly db: Db;
   private readonly readWorkspaceDetails: WorkspaceDetails;
   private readonly invalidateWorkspaceDetails: ((path?: string) => void) | null;
+  private readonly conversationDeltaIndex = new ConversationDeltaIndex();
   private readonly listeners = new Set<Listener>();
   private historyHook: HistoryIndexerHook | null = null;
   private vaultEnricher: ((credentials: HostCredential[]) => HostCredential[]) | null = null;
@@ -405,6 +407,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     // (e.g. notifications.record inside onTurnFinished/onAgentStateChanged) or subscriber writes
     // always queue behind these lower-seq events and can never publish out of seq order.
     if (committed.length > 0) {
+      if (!this.db.inTransaction) this.conversationDeltaIndex.record(committed);
       this.publishQueue.push(...committed);
     }
     this.afterCommitDepth++;
@@ -2273,11 +2276,24 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRows<CompanionDelegation>(rows, "companion_delegations");
   }
 
-  companionDelegation(delegationId: string): CompanionDelegation | null {
+  companionDelegation(delegationId: string, opts?: { requireReadable: boolean }): CompanionDelegation | null {
     const r = this.db
       .stmt<[string], DataRow>("SELECT data FROM companion_delegations WHERE delegation_id = ?")
       .get(delegationId);
-    return this.parseRow<CompanionDelegation>(r, "companion_delegations");
+    const value = this.parseRow<CompanionDelegation>(r, "companion_delegations");
+    // A missing row is evidence during recovery. An unreadable row is not.
+    if (r && opts?.requireReadable) {
+      if (
+        value?.delegationId !== delegationId ||
+        !Array.isArray(value.attachments) ||
+        !Array.isArray(value.resultArtifacts) ||
+        !Number.isInteger(value.version) ||
+        !CompanionDelegation.safeParse(value).success
+      ) {
+        throw new Error("Cannot verify persisted delegation");
+      }
+    }
+    return value;
   }
 
   companionDelegationByOpId(fromHostId: string, fromCompanionId: string, opId: string): CompanionDelegation | null {
@@ -2623,14 +2639,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   nativeSubagentAgent(ownerAgentId: string, nativeId: string): Agent | null {
-    const row = this.db
-      .stmt<[string, string], DataRow>(
-        `SELECT data FROM agents
-         WHERE json_extract(data, '$.nativeSubagent.ownerAgentId') = ?
-           AND json_extract(data, '$.nativeSubagent.nativeId') = ?
-         LIMIT 1`,
-      )
-      .get(ownerAgentId, nativeId);
+    const row = this.db.stmt<[string, string], DataRow>(NATIVE_SUBAGENT_LOOKUP_SQL).get(ownerAgentId, nativeId);
     return this.parseRow<Agent>(row, "agents", (a) => this.normalizeAgent(a));
   }
 
@@ -2917,6 +2926,41 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       .get(agentId);
     return this.parseRow<Turn>(r, "turns");
   }
+  latestTurnsForResume(agentIds: readonly string[]): Map<string, Turn | "unreadable"> {
+    const latest = new Map<string, Turn | "unreadable">();
+    if (!agentIds.length) return latest;
+    // One indexed seek per candidate, independent of conversation length.
+    const rows = this.db
+      .stmt<[string], { agentId: string; id: string; idx: number; status: string; data: string }>(
+        `SELECT a.value AS agentId, t.id, t.idx, t.status, t.data
+         FROM json_each(?) a JOIN turns t ON t.rowid =
+           (SELECT rowid FROM turns WHERE agent_id = a.value ORDER BY idx DESC LIMIT 1)`,
+      )
+      .all(JSON.stringify(agentIds));
+    for (const { agentId, id, idx, status, data } of rows) {
+      // An older interruption cannot tell us whether a later dispatch ran.
+      // Keep an unreadable tail distinct from an agent with no turns at all.
+      const parsed = Turn.safeParse(this.parseJson<unknown>(data, "turns"));
+      const t = parsed.data;
+      latest.set(
+        agentId,
+        t && t.agentId === agentId && t.id === id && t.index === idx && t.status === status ? t : "unreadable",
+      );
+    }
+    return latest;
+  }
+
+  autoResumeAttempts(agentId: string, rootTurnId: string): number {
+    return (
+      this.db
+        .stmt<[string, string], { attempts: number }>(
+          `SELECT count(*) AS attempts FROM turns WHERE agent_id = ?
+         AND CASE WHEN json_valid(data) THEN json_extract(data, '$.autoResumeOfTurnId') END = ?`,
+        )
+        .get(agentId, rootTurnId)?.attempts ?? 0
+    );
+  }
+
   recentTurnsBefore(agentId: string, beforeIndex: number, limit: number): Turn[] {
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
     return this.parseRows<Turn>(
@@ -3102,69 +3146,134 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     };
   }
 
+  // Drain each SQLite iterator before yielding to another Host request.
+  // Rowid is the stable tie breaker of items(agent_id). A bounded set of
+  // winners restores turn/order navigation even for imported out-of-order rows.
+  conversationSearchBatch(agentId: string, after: number, through: number, kinds: readonly string[] | null) {
+    type Row = { position: number; turnIndex: number; data: string | null };
+    const whereKind = kinds
+      ? "CASE WHEN i.kind = '' OR i.kind IN (SELECT value FROM json_each(?)) THEN i.data END"
+      : "i.data";
+    const rows = this.db
+      .stmt<(string | number)[], Row>(
+        `SELECT i.rowid AS position, t.idx AS turnIndex, ${whereKind} AS data
+         FROM items i INDEXED BY items_agent CROSS JOIN turns t
+         WHERE i.agent_id = ? AND i.rowid > ? AND i.rowid <= ?
+           AND t.id = i.turn_id AND t.agent_id = i.agent_id AND json_valid(t.data)
+         ORDER BY i.rowid LIMIT 256`,
+      )
+      .iterate(...(kinds ? [JSON.stringify(kinds)] : []), agentId, after, through);
+    let end = after;
+    let bytes = 0;
+    const items: { item: Item; turnIndex: number; position: number }[] = [];
+    for (const row of rows) {
+      end = row.position;
+      if (!row.data) continue;
+      const item = this.parseJson<Item>(row.data, "items");
+      if (item && item.agentId === agentId) items.push({ item, turnIndex: row.turnIndex, position: end });
+      bytes += Buffer.byteLength(row.data);
+      if (bytes >= REPLAY_READ_BYTES) break;
+    }
+    return { items, end, bytes };
+  }
+
+  conversationSearchEnd(agentId: string) {
+    return (
+      this.db
+        .stmt<[string], { end: number }>("SELECT coalesce(max(rowid), 0) AS end FROM items WHERE agent_id = ?")
+        .get(agentId)?.end ?? 0
+    );
+  }
+
   conversationDeltaSince(
     agentId: string,
     sinceSeq: number,
-    maxEventScan = 1500,
-  ): { turns: Turn[]; items: Item[]; removedItemIds: string[] } | null {
-    const currentSeq = this.lastSeq();
-    if (
-      !Number.isSafeInteger(sinceSeq) ||
-      sinceSeq < 0 ||
-      sinceSeq > currentSeq ||
-      sinceSeq < this.oldestResumableSeq() ||
-      currentSeq - sinceSeq > maxEventScan
-    ) {
-      return null;
+    maxEventScan = MAX_DELTA_EVENTS,
+    live: readonly Item[] = [],
+  ): { turns: Turn[]; items: Item[]; removedItemIds: string[]; recreatedItemIds?: string[] } | null {
+    const through = this.lastSeq();
+    const span = through - sinceSeq;
+    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || span < 0 || span > maxEventScan) return null;
+    if (span > 0) {
+      // Include interior gaps, e.g. when an upgrade removed obsolete events.
+      const row = this.db
+        .stmt<[number, number], { n: number }>("SELECT count(*) AS n FROM events WHERE seq > ? AND seq <= ?")
+        .get(sinceSeq, through);
+      if (row?.n !== span) return null;
     }
-    const rows = sinceSeq === currentSeq ? [] : this.eventsSinceRaw(sinceSeq, maxEventScan + 1);
-    if (rows.length > maxEventScan) return null;
-    const changedTurnIds = new Set<string>();
-    const changedItemIds = new Set<string>();
-    const removedItemIds = new Set<string>();
-    for (const row of rows) {
-      if (!row.data.includes(agentId)) continue;
-      if (
-        !row.data.includes("turn.upserted") &&
-        !row.data.includes("item.upserted") &&
-        !row.data.includes("item.removed")
-      ) {
-        continue;
+    const changes = this.conversationDeltaIndex.read(agentId, sinceSeq, through, live, () => {
+      const bytes = this.db
+        .stmt<[number, number], { n: number }>(
+          "SELECT SUM(octet_length(data)) AS n FROM events WHERE seq > ? AND seq <= ?",
+        )
+        .get(sinceSeq, through);
+      if (!bytes || bytes.n > REPLAY_READ_BYTES) return null;
+      const rows = this.replayBatch(sinceSeq, through, maxEventScan, REPLAY_READ_BYTES);
+      if (rows.length !== span) return null;
+      const events: NewEvent[] = [];
+      for (const row of rows) {
+        const event = this.parseJson<NewEvent>(row.data, "events");
+        if (!event || typeof event.type !== "string") return null;
+        if (event.type === "item.upserted" && (!event.item?.id || !event.item.agentId || !event.item.turnId))
+          return null;
+        if (event.type === "turn.upserted" && (!event.turn?.id || !event.turn.agentId)) return null;
+        if (event.type === "item.removed" && (!event.itemId || !event.agentId)) return null;
+        events.push(event);
       }
-      const parsed = this.parseJson<Record<string, unknown>>(row.data, "events");
-      if (!parsed) continue;
-      if (parsed.type === "turn.upserted") {
-        const turn = parsed.turn as { agentId?: unknown; id?: unknown } | undefined;
-        if (turn?.agentId === agentId && typeof turn.id === "string") {
-          changedTurnIds.add(turn.id);
-        }
-      } else if (parsed.type === "item.upserted") {
-        const item = parsed.item as { agentId?: unknown; id?: unknown; turnId?: unknown } | undefined;
-        if (item?.agentId === agentId && typeof item.id === "string") {
-          removedItemIds.delete(item.id);
-          changedItemIds.add(item.id);
-          if (typeof item.turnId === "string") changedTurnIds.add(item.turnId);
-        }
-      } else if (parsed.type === "item.removed") {
-        if (parsed.agentId === agentId && typeof parsed.itemId === "string") {
-          changedItemIds.delete(parsed.itemId);
-          removedItemIds.add(parsed.itemId);
-        }
-      }
+      return events;
+    });
+    if (!changes) return null;
+    const turnKeys = JSON.stringify([...changes.turns]);
+    // Charge each live replacement once and skip its stale stored body.
+    let remaining = REPLAY_READ_BYTES;
+    for (const item of changes.overlay.values()) {
+      remaining -= Buffer.byteLength(JSON.stringify(item));
+      if (remaining < 0) return null;
     }
-    const turns: Turn[] = [];
-    for (const turnId of changedTurnIds) {
-      const turn = this.turn(turnId);
-      if (turn && turn.agentId === agentId) turns.push(turn);
-    }
+    const stored = [...changes.items].filter((id) => !changes.overlay.has(id));
+    const itemKeys = JSON.stringify(stored);
+    // Key counts alone do not bound a large output or legacy embedded diff.
+    // octet_length on a stored column checks its byte size without loading it.
+    const size = this.db
+      .stmt<[string, string, string, string], { bytes: number }>(
+        `SELECT coalesce((SELECT sum(octet_length(data)) FROM json_each(?) k CROSS JOIN turns t
+          WHERE t.id = k.value AND t.agent_id = ?),0)
+           + coalesce((SELECT sum(octet_length(data)) FROM json_each(?) k CROSS JOIN items i
+          WHERE i.id = k.value AND i.agent_id = ?),0) AS bytes`,
+      )
+      .get(turnKeys, agentId, itemKeys, agentId);
+    if (!size || size.bytes > remaining) return null;
+    const fetch = <T extends Item | Turn>(table: "items" | "turns", keys: string): T[] | null => {
+      const rows = this.db
+        .stmt<[string, string], DataRow>(
+          `SELECT e.data FROM json_each(?) k CROSS JOIN ${table} e
+         WHERE e.id = k.value AND e.agent_id = ? ORDER BY k.key`,
+        )
+        .all(keys, agentId);
+      const entities = this.parseRows<T>(rows, table);
+      return entities.length === rows.length && entities.every((entity) => entity.agentId === agentId)
+        ? entities
+        : null;
+    };
+    const turns = changes.turns.size ? fetch<Turn>("turns", turnKeys) : [];
+    if (!turns || turns.length !== changes.turns.size || turns.some((turn) => !changes.turns.has(turn.id))) return null;
     turns.sort((a, b) => a.index - b.index);
+    const persisted = stored.length ? fetch<Item>("items", itemKeys) : [];
+    if (!persisted) return null;
+    const byId = new Map(persisted.map((item) => [item.id, item]));
     const items: Item[] = [];
-    for (const itemId of changedItemIds) {
-      const item = this.item(itemId);
-      if (item && item.agentId === agentId) items.push(item);
-      else removedItemIds.add(itemId);
+    for (const id of changes.items) {
+      const item = changes.overlay.get(id) ?? byId.get(id);
+      if (item) items.push(item);
+      else changes.removed.add(id);
     }
-    return { turns, items, removedItemIds: [...removedItemIds] };
+    const recreated = items.filter((item) => changes.recreated.has(item.id)).map((item) => item.id);
+    return {
+      turns,
+      items,
+      removedItemIds: [...changes.removed],
+      ...(recreated.length ? { recreatedItemIds: recreated } : {}),
+    };
   }
 
   turnsPage(

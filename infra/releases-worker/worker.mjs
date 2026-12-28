@@ -130,6 +130,88 @@ function nightlyLanding(request, url) {
   });
 }
 
+function notModified(request, etag) {
+  const condition = request.headers.get("if-none-match");
+  return condition?.split(",").some((value) => {
+    const tag = value.trim();
+    return tag === "*" || (etag && tag.replace(/^W\//, "") === etag.replace(/^W\//, ""));
+  });
+}
+
+function frontendMetadata(key, metadata) {
+  if (!Number.isSafeInteger(metadata?.size) || metadata.size <= 0 || !/^[a-f0-9]{64}$/.test(metadata.sha256))
+    return null;
+  if (key.endsWith(".gz") && !key.endsWith(`/${metadata.sha256}.gz`)) return null;
+  return metadata;
+}
+
+async function frontendResponse(request, kv, key, archive) {
+  const head = request.method === "HEAD";
+  let metadata;
+  let body;
+  // KV list is prefix-based. A longer key must never stand in for the
+  // requested object. Missing or older metadata takes the exact-key path.
+  if ((head || (archive && request.headers.has("if-none-match"))) && kv?.list) {
+    const page = await kv.list({ prefix: key, limit: 1 }).catch(() => null);
+    const entry = page?.keys?.[0];
+    if (entry?.name === key) metadata = frontendMetadata(key, entry.metadata);
+    if (!head && metadata && !notModified(request, `"${metadata.sha256}"`)) metadata = null;
+  }
+  if (!metadata) {
+    if (kv?.getWithMetadata) {
+      const record = await kv.getWithMetadata(key, "stream");
+      metadata = frontendMetadata(key, record.metadata);
+      body = record.value;
+    } else {
+      body = await kv?.get(key, "arrayBuffer");
+    }
+    if (!body) return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    if (!metadata) {
+      // Assets uploaded before the atomic metadata write still need the
+      // correct length and validator on both methods.
+      body = body instanceof ArrayBuffer ? body : await new Response(body).arrayBuffer();
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
+      metadata = {
+        size: body.byteLength,
+        sha256: Array.from(hash, (b) => b.toString(16).padStart(2, "0")).join(""),
+      };
+    }
+  }
+  const etag = `"${metadata.sha256}"`;
+  const headers = {
+    etag,
+    "content-length": String(metadata.size),
+    "content-type": archive ? "application/octet-stream" : "application/json; charset=utf-8",
+    "x-content-type-options": "nosniff",
+    "cache-control": archive ? "public, max-age=31536000, immutable" : "no-store",
+  };
+  const unchanged = notModified(request, etag);
+  if (head || unchanged) await body?.cancel?.();
+  return new Response(head || unchanged ? null : body, { status: unchanged ? 304 : 200, headers });
+}
+
+async function versionedAsset(request, bucket, key) {
+  const head = request.method === "HEAD";
+  const inspect = bucket.head && (head || request.headers.has("if-none-match"));
+  let object = inspect ? await bucket.head(key) : await bucket.get(key);
+  if (!object) return null;
+  if (
+    inspect &&
+    ((!head && !notModified(request, object.httpEtag)) || !Number.isSafeInteger(object.size) || !object.httpEtag)
+  ) {
+    object = await bucket.get(key);
+    if (!object) return null;
+  }
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  if (object.httpEtag) headers.set("etag", object.httpEtag);
+  if (Number.isSafeInteger(object.size)) headers.set("content-length", String(object.size));
+  headers.set("cache-control", "public, max-age=31536000, immutable");
+  const unchanged = notModified(request, object.httpEtag);
+  if (head || unchanged) await object.body?.cancel?.();
+  return new Response(head || unchanged ? null : object.body, { status: unchanged ? 304 : 200, headers });
+}
+
 const downloads = githubDownloads();
 
 export default {
@@ -156,15 +238,7 @@ export default {
 
     const frontend = /^\/frontend\/v1\/(desktop|android)\/(stable|beta|nightly)\/(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-(?:beta|nightly)\.\d{1,9})?)\/index\.json$/.test(path);
     const archive = /^\/frontend\/v1\/assets\/[a-f0-9]{64}\.gz$/.test(path);
-    if (frontend || archive) {
-      const bytes = await env.RELEASES_KV?.get(path.slice(1), "arrayBuffer");
-      if (!bytes) return new Response(null, {status:404,headers:{"cache-control":"no-store"}});
-      return new Response(request.method==="HEAD"?null:bytes, {headers:{
-        "content-type":archive?"application/octet-stream":"application/json; charset=utf-8",
-        "x-content-type-options":"nosniff",
-        "cache-control":archive?"public, max-age=31536000, immutable":"no-store",
-      }});
-    }
+    if (frontend || archive) return frontendResponse(request, env.RELEASES_KV, path.slice(1), archive);
 
     if (path === "/policy-v1.json") {
       const policy = await env.RELEASES_KV?.get("policy-v1.json");
@@ -241,14 +315,8 @@ export default {
     if (assetMatch) {
       const [, tag, filename] = assetMatch;
       if (env.RELEASES_R2) {
-        const obj = await env.RELEASES_R2.get(`${tag}/${filename}`);
-        if (obj) {
-          const headers = new Headers();
-          obj.writeHttpMetadata(headers);
-          headers.set("etag", obj.httpEtag);
-          headers.set("cache-control", "public, max-age=31536000, immutable");
-          return new Response(request.method === "HEAD" ? null : obj.body, { status: 200, headers });
-        }
+        const response = await versionedAsset(request, env.RELEASES_R2, `${tag}/${filename}`);
+        if (response) return response;
       }
       return new Response(null, {
         status: 302,

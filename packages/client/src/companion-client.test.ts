@@ -162,6 +162,7 @@ function createFakeIndexedDb() {
           };
           return {
             get: (key: string) => makeReq(() => st.records.get(key)),
+            count: () => makeReq(() => st.records.size),
             put: (val: Record<string, unknown>) =>
               makeReq(() => {
                 const k = String(val[st.keyPath]);
@@ -393,6 +394,897 @@ function sha256Fake(tag: string): string {
 // ── 1. ramulus-companion-v1 IndexedDB Cache & BroadcastChannel ──────────────────────
 
 describe("ramulus-companion-v1 IndexedDB cache, scoping, BroadcastChannel, and sweeping", () => {
+  it.each(["same", "switch", "legacy", "expired", "revoked"] as const)(
+    "only resumes a matching, usable Companion cursor (%s)",
+    async (mode) => {
+      const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+      const companionId = "companion-h";
+      const cache = createClientCacheStorage({ disableIdb: true });
+      const first = makeCompanionMessage(companionId, "h", 1, { matterId: "a" });
+      await cache.putCompanionMessages?.(scope, {
+        companionId,
+        messages: [first],
+        oldestSeq: 1,
+        newestSeq: 1,
+        hasMore: false,
+        matterId: "a",
+        ...(mode === "legacy" ? {} : { hostSeq: 9 }),
+      });
+      expect((await cache.getCompanionMessages?.(scope, companionId))?.hostSeq).toBe(mode === "legacy" ? undefined : 9);
+      const cursors: (string | null)[] = [];
+      const matterId = mode === "switch" ? "b" : "a";
+      const client = createHostClient({
+        baseUrl: "https://host.local",
+        fetch: async (input) => {
+          const url = new URL(String(input));
+          if (!url.pathname.endsWith("/messages")) return new Response(null, { status: 404 });
+          cursors.push(url.searchParams.get("sinceSeq"));
+          if (mode === "expired" && cursors.length === 1)
+            return Response.json({ error: { code: "cursor_expired", message: "expired" } }, { status: 410 });
+          return Response.json({
+            messages: [makeCompanionMessage(companionId, "h", 2, { matterId })],
+            hasMore: false,
+            oldestSeq: 2,
+            newestSeq: 2,
+            seq: 10,
+            ...(mode === "same" ? { incremental: true } : {}),
+          });
+        },
+      });
+      const store = createHostStore(
+        {
+          ...client,
+          async snapshot() {
+            return makeSnapshot("h");
+          },
+          async *observe(_since, signal, open) {
+            open?.();
+            await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          },
+        },
+        { cache, cachedTree: makeSnapshot("h"), grantId: mode === "revoked" ? "grant-b" : "grant-a" },
+      );
+      try {
+        store.start();
+        await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+        await store.loadCompanionMessages?.(companionId, { matterId });
+        expect(cursors).toEqual(mode === "same" ? ["9"] : mode === "expired" ? ["9", null] : [null]);
+        const conv = store.getState().companionConversations?.[companionId];
+        expect(conv?.messages.every((m) => m.matterId === matterId)).toBe(true);
+        if (mode === "same") expect(conv?.messages.map((m) => m.seq)).toEqual([1, 2]);
+        if (mode !== "same") expect(conv?.messages.map((m) => m.seq)).toEqual([2]);
+      } finally {
+        store.dispose?.();
+      }
+    },
+  );
+
+  it.each(["tail", "anchored", "older", "newer"] as const)(
+    "evicts a revoked read grant even on a silent %s request",
+    async (mode) => {
+      const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+      const other = { ...scope, grantId: "grant-b" };
+      const companionId = "companion-h";
+      const cache = createClientCacheStorage({ disableIdb: true });
+      const messages = [makeCompanionMessage(companionId, "h", 11)];
+      const page = { messages, hasMore: true, hasNewer: mode === "newer", oldestSeq: 11, newestSeq: 11, seq: 9 };
+      for (const owner of [scope, other]) {
+        await cache.putCompanionMessages!(owner, { ...page, companionId, hostSeq: 9 });
+      }
+      const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+      const read = vi.spyOn(client.companion!, "messages");
+      read.mockResolvedValueOnce(page);
+      if (mode === "anchored") read.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      read.mockRejectedValue(new HostRequestError(403, "forbidden", "Read permission revoked"));
+      const store = createHostStore(client, { cache, initialScope: scope, grantId: scope.grantId });
+      try {
+        await store.loadCompanionMessages!(companionId);
+        if (mode === "anchored") {
+          store.setCompanionScrollAnchor!(companionId, 11);
+          await store.loadCompanionMessages!(companionId, { silent: true });
+        }
+        if (mode === "older") await store.loadOlderCompanionMessages!(companionId);
+        else if (mode === "newer") await store.loadNewerCompanionMessages!(companionId);
+        else await store.loadCompanionMessages!(companionId, { silent: true });
+        expect(read.mock.calls.at(-1)?.[1]).toMatchObject(
+          mode === "older"
+            ? { beforeSeq: 11 }
+            : mode === "newer"
+              ? { afterSeq: 11 }
+              : mode === "anchored"
+                ? { afterSeq: 10 }
+                : { sinceSeq: 9 },
+        );
+        expect(store.getState().connection).toBe("unauthorized");
+        expect(store.getCompanionConversation!(companionId)).toBeUndefined();
+        expect(await cache.getCompanionMessages!(scope, companionId)).toBeNull();
+        expect(cache.peekCompanionMessages!(other, companionId)?.hostSeq).toBe(9);
+        const calls = read.mock.calls.length;
+        await store.loadCompanionMessages!(companionId);
+        expect(read).toHaveBeenCalledTimes(calls);
+      } finally {
+        store.dispose?.();
+        cache.close();
+      }
+    },
+  );
+
+  it.each(["fallback", "expired", "interrupted"] as const)(
+    "replaces a warm overlapping Companion window without resurrecting its removed prefix (%s)",
+    async (mode) => {
+      const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+      const companionId = "companion-h";
+      const messages = [1, 2].map((seq) => makeCompanionMessage(companionId, "h", seq, { matterId: "a" }));
+      const prior = { messages, hasMore: false, hasNewer: false, oldestSeq: 1, newestSeq: 2, seq: 9 };
+      const current = { ...prior, messages: messages.slice(1), oldestSeq: 2, seq: 1510 };
+      const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+      const read = vi.spyOn(client.companion!, "messages").mockResolvedValueOnce(prior);
+      if (mode !== "fallback") read.mockRejectedValueOnce(new HostRequestError(410, "cursor_expired", "Expired"));
+      if (mode === "interrupted") read.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      read.mockResolvedValueOnce(current);
+      const cache = createClientCacheStorage({ disableIdb: true });
+      const store = createHostStore(client, { initialScope: scope, grantId: scope.grantId, cache });
+      const refresh = () => store.loadCompanionMessages!(companionId, { matterId: "a", silent: true });
+      try {
+        await refresh();
+        await refresh();
+        if (mode === "interrupted") {
+          expect(store.getCompanionConversation!(companionId)?.seq).toBeUndefined();
+          expect(cache.peekCompanionMessages!(scope, companionId)?.hostSeq).toBeUndefined();
+          await refresh();
+        }
+        expect(read.mock.calls.map(([, query]) => query?.sinceSeq)).toEqual(
+          mode === "fallback"
+            ? [undefined, 9]
+            : mode === "expired"
+              ? [undefined, 9, undefined]
+              : [undefined, 9, undefined, undefined],
+        );
+        expect(store.getCompanionConversation!(companionId)).toMatchObject({ ...current, matterId: "a" });
+        expect(cache.peekCompanionMessages!(scope, companionId)).toMatchObject({
+          messages: current.messages,
+          oldestSeq: 2,
+          hostSeq: 1510,
+          matterId: "a",
+        });
+      } finally {
+        store.dispose?.();
+        cache.close();
+      }
+    },
+  );
+
+  it.each(["fallback", "expired"] as const)(
+    "recovers the anchored range when the tail no longer covers it (%s)",
+    async (mode) => {
+      const companionId = "companion-h";
+      const message = (seq: number) => makeCompanionMessage(companionId, "h", seq, { matterId: "a" });
+      const prior = {
+        messages: [message(11), message(12), message(13)],
+        oldestSeq: 11,
+        newestSeq: 13,
+        hasMore: true,
+        hasNewer: false,
+        seq: 9,
+      };
+      const tail = { ...prior, messages: [message(99)], oldestSeq: 99, newestSeq: 99, seq: 1510 };
+      const replacement = {
+        ...prior,
+        messages: [message(12), message(20)],
+        oldestSeq: 12,
+        newestSeq: 20,
+        hasMore: false,
+        hasNewer: true,
+        seq: 1511,
+      };
+      const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+      const read = vi.spyOn(client.companion!, "messages").mockResolvedValueOnce(prior);
+      if (mode === "expired") read.mockRejectedValueOnce(new HostRequestError(410, "cursor_expired", "Expired"));
+      else read.mockResolvedValueOnce(tail);
+      read.mockResolvedValueOnce(replacement);
+      const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+      const cache = createClientCacheStorage({ disableIdb: true });
+      const store = createHostStore(client, { cache, initialScope: scope, grantId: scope.grantId });
+      const refresh = () => store.loadCompanionMessages!(companionId, { matterId: "a" });
+      try {
+        await refresh();
+        store.setCompanionScrollAnchor!(companionId, 12);
+        await refresh();
+        expect(read.mock.calls.map(([, query]) => query?.sinceSeq)).toEqual([undefined, 9, undefined]);
+        expect(read.mock.calls[2]?.[1]).toMatchObject({ afterSeq: 10, matterId: "a" });
+        expect(store.getCompanionConversation!(companionId)).toMatchObject(replacement);
+        expect(store.getCompanionScrollAnchor!(companionId)).toBe(12);
+        const cached = cache.peekCompanionMessages!(scope, companionId);
+        if (mode === "expired") expect(cached?.hostSeq).toBeUndefined();
+        else expect(cached).toMatchObject({ messages: tail.messages, hostSeq: 1510 });
+      } finally {
+        store.dispose?.();
+        cache.close();
+      }
+    },
+  );
+
+  it("prevents a delayed older page from restoring a removed prefix after a full fallback", async () => {
+    const companionId = "companion-h";
+    const gone = makeCompanionMessage(companionId, "h", 1);
+    const kept = makeCompanionMessage(companionId, "h", 2);
+    const page = { messages: [kept], hasMore: true, hasNewer: false, oldestSeq: 2, newestSeq: 2, seq: 9 };
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    let release = () => {};
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce(page)
+      .mockImplementationOnce(async () => {
+        await delayed;
+        return { ...page, messages: [gone], hasMore: false, oldestSeq: 1, newestSeq: 1 };
+      })
+      .mockResolvedValueOnce({ ...page, seq: 1510, hasMore: false });
+    const store = createHostStore(client);
+    try {
+      await store.loadCompanionMessages!(companionId);
+      const older = store.loadOlderCompanionMessages!(companionId);
+      await store.loadCompanionMessages!(companionId, { silent: true });
+      release();
+      await older;
+      expect(reads.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+      expect(store.getCompanionConversation!(companionId)).toMatchObject({
+        messages: [kept],
+        hasMore: false,
+        oldestSeq: 2,
+        seq: 1510,
+        loadingOlder: false,
+      });
+    } finally {
+      release();
+      store.dispose?.();
+    }
+  });
+
+  it.each(["anchored", "older", "newer"] as const)(
+    "replays newer edits and removals over a delayed %s page without importing a later Host cursor",
+    async (mode) => {
+      vi.useFakeTimers();
+      const companionId = "companion-h";
+      const message = (seq: number) => makeCompanionMessage(companionId, "h", seq, { matterId: "a" });
+      const gone = message(11);
+      const kept = message(12);
+      const moved = message(13);
+      const latest = { ...kept, text: "edited while reading" };
+      const page = {
+        messages: [gone, kept, moved],
+        hasMore: true,
+        hasNewer: true,
+        oldestSeq: 11,
+        newestSeq: 13,
+        seq: 10,
+      };
+      const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+      let release = () => {};
+      const delayed = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let emit = () => {};
+      const live = new Promise<void>((resolve) => {
+        emit = resolve;
+      });
+      const edge = message(mode === "older" ? 14 : 10);
+      const anchor = mode === "anchored" ? kept.seq : edge.seq;
+      const reads = vi
+        .spyOn(client.companion!, "messages")
+        .mockResolvedValueOnce(
+          mode === "anchored" ? page : { ...page, messages: [edge], oldestSeq: edge.seq, newestSeq: edge.seq },
+        );
+      if (mode === "anchored") reads.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      reads.mockImplementationOnce(async () => {
+        emit();
+        await delayed;
+        return { ...page, hasNewer: false, seq: 11 };
+      });
+      const store = createHostStore({
+        ...client,
+        snapshot: async () => makeSnapshot("h"),
+        async *observe(_since, signal, open) {
+          open?.();
+          await live;
+          yield { type: "companion.message.removed", companionId, seq: 12, messageId: gone.messageId };
+          yield { type: "companion.message.upserted", seq: 13, message: latest };
+          yield { type: "companion.message.upserted", seq: 14, message: { ...moved, matterId: "b" } };
+          yield { type: "host.cursor", seq: 15 };
+          if (!signal.aborted)
+            await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+        },
+      });
+      const refresh = () => store.loadCompanionMessages!(companionId, { matterId: "a" });
+      try {
+        store.start();
+        await vi.advanceTimersByTimeAsync(0);
+        await refresh();
+        store.setCompanionScrollAnchor!(companionId, anchor);
+        if (mode === "anchored") await refresh();
+        const recovering =
+          mode === "older"
+            ? store.loadOlderCompanionMessages!(companionId)
+            : mode === "newer"
+              ? store.loadNewerCompanionMessages!(companionId)
+              : refresh();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(reads.mock.calls.at(-1)?.[1]).toMatchObject(
+          mode === "older" ? { beforeSeq: 14, matterId: "a" } : { afterSeq: 10, matterId: "a" },
+        );
+        expect(store.getState().seq).toBe(15);
+        release();
+        await recovering;
+        expect(store.getCompanionConversation!(companionId)).toMatchObject({
+          seq: 14,
+          messages: mode === "older" ? [latest, edge] : mode === "newer" ? [edge, latest] : [latest],
+          hasMore: true,
+          hasNewer: mode === "older",
+          oldestSeq: mode === "newer" ? 10 : 12,
+          newestSeq: mode === "older" ? 14 : 12,
+        });
+        expect(store.getCompanionScrollAnchor!(companionId)).toBe(anchor);
+      } finally {
+        emit();
+        release();
+        store.dispose?.();
+      }
+    },
+  );
+
+  it.each([true, false])("keeps a live append across a delayed newer Companion page (last page = %s)", async (last) => {
+    vi.useFakeTimers();
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+    const companionId = "companion-h";
+    const row = (seq: number) => makeCompanionMessage(companionId, "h", seq, { matterId: "a" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    let emit = () => {};
+    const live = new Promise<void>((resolve) => {
+      emit = resolve;
+    });
+    let release = () => {};
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const page = { messages: [row(1)], oldestSeq: 1, newestSeq: 1, hasMore: false, hasNewer: true, seq: 10 };
+    const latest = { ...row(4), text: "new while paging" };
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce(page)
+      .mockImplementationOnce(async () => {
+        emit();
+        await delayed;
+        return { ...page, messages: [row(2)], oldestSeq: 2, newestSeq: 2, hasNewer: !last, seq: 11 };
+      });
+    const store = createHostStore(
+      {
+        ...client,
+        snapshot: async () => makeSnapshot("h"),
+        async *observe(_since, signal, open) {
+          open?.();
+          await live;
+          yield { type: "companion.message.upserted", seq: 12, message: { ...row(3), matterId: "b" } };
+          yield { type: "companion.message.upserted", seq: 13, message: row(4) };
+          yield { type: "companion.message.upserted", seq: 14, message: latest };
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      { cache, grantId: scope.grantId },
+    );
+    try {
+      store.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await store.loadCompanionMessages!(companionId, { matterId: "a" });
+      const loading = store.loadNewerCompanionMessages!(companionId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.getState().seq).toBe(14);
+      release();
+      await loading;
+      const messages = last ? [row(1), row(2), latest] : [row(1), row(2)];
+      expect(store.getCompanionConversation!(companionId)).toMatchObject({ messages, hasNewer: !last, seq: 14 });
+      expect(reads).toHaveBeenCalledTimes(2);
+      const saved = cache.peekCompanionMessages!(scope, companionId);
+      if (last) expect(saved).toMatchObject({ messages, hostSeq: 14 });
+      else expect(saved).toBeNull();
+    } finally {
+      emit();
+      release();
+      store.dispose?.();
+      cache.close();
+    }
+  });
+
+  it("compares the committed Companion tail before publishing a late window's write", async () => {
+    const fake = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    installFakeBroadcastChannel();
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+    const companionId = "companion-h";
+    const older = makeCompanionMessage(companionId, "h", 1);
+    const newer = { ...older, text: "corrected" };
+    const tail = { companionId, messages: [older], oldestSeq: 1, newestSeq: 1, hasMore: false };
+    const a = createClientCacheStorage();
+    const b = createClientCacheStorage();
+    const cold = createClientCacheStorage();
+    const commits: unknown[] = [];
+    b.onCompanionCacheUpdated!((event) => {
+      if (event.kind !== "messages") return;
+      const rows = fake.dbs.get("ramulus-companion-v1")?.stores.get("messages")?.records;
+      commits.push(rows?.get(`${cacheScopeKey(scope)}|${companionId}`)?.hostSeq);
+    });
+    try {
+      await a.putCompanionMessages!(scope, { ...tail, messages: [newer], hostSeq: 13 });
+      expect(commits).toEqual([13]);
+      // A second window fires an old idle callback after the newer commit.
+      await b.putCompanionMessages!(scope, { ...tail, hostSeq: 9 });
+      await b.putCompanionMessages!(scope, tail);
+      const expected = { messages: [newer], hostSeq: 13 };
+      expect(b.peekCompanionMessages!(scope, companionId)).toMatchObject(expected);
+      expect(a.peekCompanionMessages!(scope, companionId)).toMatchObject(expected);
+      expect(await cold.getCompanionMessages!(scope, companionId)).toMatchObject(expected);
+      expect(commits).toEqual([13]);
+      await b.putCompanionMessages!(scope, { ...tail, messages: [], hostSeq: 14 });
+      expect(await a.getCompanionMessages!(scope, companionId)).toMatchObject({ messages: [], hostSeq: 14 });
+    } finally {
+      a.close();
+      b.close();
+      cold.close();
+    }
+  });
+
+  it("does not delete a fresh committed tail when another window's memory expires", async () => {
+    const fake = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1);
+    const scope = { hostId: "h", dataEpoch: "ep-1" };
+    const companionId = "companion-h";
+    const message = makeCompanionMessage(companionId, "h", 1);
+    const tail = { companionId, messages: [message], oldestSeq: 1, newestSeq: 1, hasMore: false };
+    const stale = createClientCacheStorage();
+    const current = createClientCacheStorage();
+    const cold = createClientCacheStorage();
+    try {
+      await stale.putCompanionMessages!(scope, { ...tail, hostSeq: 99 });
+      clock.mockReturnValue(8 * 86400_000);
+      await current.putCompanionMessages!(scope, { ...tail, hostSeq: 9 });
+      expect(await stale.getCompanionMessages!(scope, companionId)).toMatchObject({ hostSeq: 9 });
+      expect(await cold.getCompanionMessages!(scope, companionId)).toMatchObject({ hostSeq: 9 });
+    } finally {
+      stale.close();
+      current.close();
+      cold.close();
+    }
+  });
+
+  it.each(["superseded", "purged", "current", "legacy"] as const)(
+    "persists only covered deferred events with a %s IndexedDB tail without BroadcastChannel",
+    async (mode) => {
+      vi.useFakeTimers();
+      const fake = createFakeIndexedDb();
+      vi.stubGlobal("indexedDB", fake.indexedDB);
+      vi.stubGlobal("BroadcastChannel", undefined);
+      const scope = { hostId: "h", dataEpoch: "ep-1" };
+      const companionId = "companion-h";
+      const old = makeCompanionMessage(companionId, "h", 1);
+      const replacement = makeCompanionMessage(companionId, "h", 2);
+      const page = {
+        messages: [old],
+        hasMore: false,
+        hasNewer: false,
+        oldestSeq: 1,
+        newestSeq: 1,
+        ...(mode === "legacy" ? {} : { seq: 10 }),
+      };
+      const cache = createClientCacheStorage();
+      const peer = createClientCacheStorage();
+      const cold = createClientCacheStorage();
+      let emit = () => {};
+      const gate = new Promise<void>((resolve) => {
+        emit = resolve;
+      });
+      const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+      const reads = vi.spyOn(client.companion!, "messages").mockResolvedValue(page);
+      const store = createHostStore(
+        {
+          ...client,
+          snapshot: async () => makeSnapshot("h"),
+          async *observe(_since, signal, open) {
+            open?.();
+            await gate;
+            if (mode === "superseded" || mode === "purged")
+              yield { type: "companion.message.upserted", message: replacement, seq: 11 };
+            else yield { type: "companion.message.removed", companionId, messageId: old.messageId, seq: 11 };
+            if (!signal.aborted)
+              await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          },
+        },
+        { cache },
+      );
+      try {
+        store.start();
+        await vi.advanceTimersByTimeAsync(10);
+        const initial = store.loadCompanionMessages!(companionId);
+        await vi.advanceTimersByTimeAsync(50);
+        await initial;
+        emit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(store.getCompanionConversation!(companionId)?.messages).toEqual(
+          mode === "superseded" || mode === "purged" ? [old, replacement] : [],
+        );
+        if (mode === "superseded") {
+          const put = peer.putCompanionMessages!(scope, { ...page, companionId, messages: [replacement], hostSeq: 13 });
+          await vi.advanceTimersByTimeAsync(10);
+          await put;
+        } else if (mode === "purged") {
+          const purge = peer.purgeScope(scope);
+          await vi.advanceTimersByTimeAsync(20);
+          await purge;
+        }
+        await vi.advanceTimersByTimeAsync(250);
+        const saved = await cold.getCompanionMessages!(scope, companionId);
+        if (mode === "purged") expect(saved).toBeNull();
+        else if (mode === "superseded") expect(saved).toMatchObject({ messages: [replacement], hostSeq: 13 });
+        else if (mode === "legacy") {
+          expect(saved?.messages).toEqual([]);
+          expect(saved?.hostSeq).toBeUndefined();
+          expect(store.getCompanionConversation!(companionId)?.seq).toBeUndefined();
+        } else expect(saved).toMatchObject({ messages: [], hostSeq: 11 });
+        expect(reads).toHaveBeenCalledTimes(1);
+      } finally {
+        emit();
+        store.dispose?.();
+        cache.close();
+        peer.close();
+        cold.close();
+      }
+    },
+  );
+
+  it("keeps the proven cursor for an unobserved anchored tail when startup skips events", async () => {
+    vi.useFakeTimers();
+    const scope = { hostId: "h", dataEpoch: "ep-1" };
+    const companionId = "companion-h";
+    const first = makeCompanionMessage(companionId, "h", 1);
+    const live = makeCompanionMessage(companionId, "h", 3);
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    const reads = vi.spyOn(client.companion!, "messages").mockResolvedValue({
+      messages: [first],
+      hasMore: false,
+      hasNewer: false,
+      oldestSeq: 1,
+      newestSeq: 1,
+      seq: 9,
+    });
+    const store = createHostStore(
+      {
+        ...client,
+        snapshot: async () => makeSnapshot("h"),
+        async *observe(_since, signal, open) {
+          open?.();
+          yield { type: "companion.message.upserted", message: live, seq: 11 };
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      { cache, initialScope: scope },
+    );
+    try {
+      await store.loadCompanionMessages!(companionId);
+      store.setCompanionScrollAnchor!(companionId, 1);
+      store.start();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(store.getCompanionConversation!(companionId)).toMatchObject({ messages: [first, live], seq: 9 });
+      expect(cache.peekCompanionMessages!(scope, companionId)).toMatchObject({ messages: [first], hostSeq: 9 });
+      expect(reads).toHaveBeenCalledTimes(1);
+    } finally {
+      store.dispose?.();
+      cache.close();
+    }
+  });
+
+  it("does not carry a boot hint's pending message delta into a different data epoch", async () => {
+    vi.useFakeTimers();
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+    const companionId = "companion-h";
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const old = makeCompanionMessage(companionId, "h", 1);
+    const page = { messages: [old], hasMore: false, hasNewer: false, oldestSeq: 1, newestSeq: 1 };
+    await cache.putCompanionMessages!(scope, { ...page, companionId, hostSeq: 9 });
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockImplementationOnce(async () => {
+        await gate;
+        return { ...page, seq: 12, incremental: true };
+      })
+      .mockResolvedValueOnce({ ...page, messages: [], seq: 10 });
+    const store = createHostStore(
+      {
+        ...client,
+        snapshot: async () => makeSnapshot("h", { dataEpoch: "ep-2" }),
+        async *observe(_since, signal, open) {
+          open?.();
+          yield* [];
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      { cache, initialScope: scope, grantId: scope.grantId },
+    );
+    try {
+      const pending = store.loadCompanionMessages!(companionId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads.mock.calls[0]?.[1]?.sinceSeq).toBe(9);
+      store.start();
+      await vi.advanceTimersByTimeAsync(0);
+      release();
+      await pending;
+      expect(reads.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      expect(store.getCompanionConversation!(companionId)).toBeUndefined();
+      expect(cache.peekCompanionMessages!({ ...scope, dataEpoch: "ep-2" }, companionId)).toBeNull();
+      await store.loadCompanionMessages!(companionId);
+      expect(reads.mock.calls.map(([, query]) => query?.sinceSeq)).toEqual([9, undefined]);
+    } finally {
+      release();
+      store.dispose?.();
+      cache.close();
+    }
+  });
+
+  it.each(["cold", "legacy", "force", "anchor", "older", "newer", "expired", "retry", "denied"] as const)(
+    "drops a late Companion response after re-pairing (%s)",
+    async (mode) => {
+      const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+      const id = "companion-h";
+      const cache = createClientCacheStorage({ disableIdb: true });
+      const old = makeCompanionMessage(id, "h", 2);
+      const incoming = makeCompanionMessage(id, "h", mode === "older" ? 1 : 3, { clientCommandId: "pending-1" });
+      const page = {
+        messages: [old],
+        hasMore: true,
+        hasNewer: mode === "newer" || mode === "anchor",
+        oldestSeq: 2,
+        newestSeq: 2,
+        seq: 9,
+      };
+      if (mode === "legacy") await cache.putCompanionMessages!(scope, { companionId: id, ...page });
+      let current = true;
+      const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+      const read = vi.spyOn(client.companion!, "messages");
+      const store = createHostStore(client, {
+        cache,
+        initialScope: scope,
+        grantId: scope.grantId,
+        isCurrentCacheScope: () => current,
+      });
+      try {
+        if (mode !== "cold" && mode !== "legacy") {
+          read.mockResolvedValueOnce(page);
+          await store.loadCompanionMessages!(id);
+          read.mockClear();
+        }
+        await store.sendCompanionOutbox!(id, { text: "unsent", mode: "queue" }, "pending-1");
+        const write = vi.spyOn(cache, "putCompanionMessages");
+        const remove = vi.spyOn(cache, "deleteCompanionOutboxItem");
+        const expired = new HostRequestError(410, "cursor_expired", "Expired");
+        if (mode === "retry") read.mockRejectedValueOnce(expired);
+        read.mockImplementation(async () => {
+          current = false;
+          if (mode === "expired") throw expired;
+          if (mode === "denied") throw new HostRequestError(403, "forbidden", "Denied");
+          return { ...page, messages: [incoming], hasNewer: false, seq: 12 };
+        });
+        if (mode === "older") await store.loadOlderCompanionMessages!(id);
+        else if (mode === "newer") await store.loadNewerCompanionMessages!(id);
+        else await store.loadCompanionMessages!(id, { forceTail: mode === "force" });
+
+        expect(read.mock.calls.map(([, query]) => query?.sinceSeq)).toEqual(
+          mode === "retry" ? [9, undefined] : [mode === "expired" || mode === "denied" ? 9 : undefined],
+        );
+        if (mode === "anchor") expect(read.mock.calls[0]?.[1]?.afterSeq).toBe(1);
+        const visible = store.getCompanionConversation!(id);
+        if (mode === "cold") expect(visible).toBeUndefined();
+        else {
+          expect(visible).toMatchObject({ messages: [old], loadingOlder: false, loadingNewer: false });
+          expect(visible?.seq).toBe(mode === "retry" || mode === "legacy" ? undefined : 9);
+        }
+        expect(store.getState().connection).not.toBe("unauthorized");
+        expect(store.getState().companionOutbox?.[id]?.[0]?.commandId).toBe("pending-1");
+        expect(cache.peekCompanionOutbox!(scope, id)).toHaveLength(1);
+        expect(remove).not.toHaveBeenCalled();
+        expect(write).toHaveBeenCalledTimes(mode === "retry" ? 1 : 0);
+        await store.loadCompanionMessages!(id, { forceTail: true });
+        await store.loadOlderCompanionMessages!(id);
+        await store.loadNewerCompanionMessages!(id);
+        expect(read).toHaveBeenCalledTimes(mode === "retry" ? 2 : 1);
+      } finally {
+        store.dispose?.();
+        cache.close();
+      }
+    },
+  );
+
+  it.each(["newer", "other matter", "new pairing"] as const)(
+    "leaves the %s tail intact when a delayed catch-up loses its scope or expires",
+    async (mode) => {
+      const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+      const companionId = "companion-h";
+      const cache = createClientCacheStorage({ disableIdb: true });
+      const old = makeCompanionMessage(companionId, "h", 1, { matterId: "a" });
+      const newer = { ...old, text: "updated", matterId: mode === "other matter" ? "b" : "a" };
+      const tail = {
+        companionId,
+        messages: [old],
+        hasMore: false,
+        oldestSeq: 1,
+        newestSeq: 1,
+        matterId: "a",
+        hostSeq: 9,
+      };
+      await cache.putCompanionMessages!(scope, tail);
+      let current = true;
+      const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+      const reads = vi
+        .spyOn(client.companion!, "messages")
+        .mockImplementationOnce(async () => {
+          if (mode === "new pairing") {
+            current = false;
+            return { ...tail, messages: [newer], hasNewer: false, incremental: true, seq: 12 };
+          }
+          await cache.putCompanionMessages!(scope, {
+            ...tail,
+            messages: [newer],
+            matterId: newer.matterId,
+            hostSeq: mode === "newer" ? 13 : 9,
+          });
+          throw new HostRequestError(410, "cursor_expired", "Expired");
+        })
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      const store = createHostStore(client, {
+        cache,
+        initialScope: scope,
+        grantId: scope.grantId,
+        isCurrentCacheScope: () => current,
+      });
+      try {
+        await store.loadCompanionMessages!(companionId, { matterId: "a", silent: true });
+        expect(store.getCompanionConversation!(companionId)?.messages).toEqual([old]);
+        expect(reads.mock.calls.map(([, query]) => query?.sinceSeq)).toEqual(
+          mode === "new pairing" ? [9] : [9, undefined],
+        );
+        expect(cache.peekCompanionMessages!(scope, companionId)).toMatchObject({
+          messages: [mode === "new pairing" ? old : newer],
+          hostSeq: mode === "newer" ? 13 : 9,
+        });
+      } finally {
+        store.dispose?.();
+        cache.close();
+      }
+    },
+  );
+
+  it("does not repopulate a revoked scope from a pending IndexedDB message read", async () => {
+    const fake = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+    const companionId = "companion-h";
+    const writer = createClientCacheStorage();
+    const reader = createClientCacheStorage();
+    try {
+      await writer.putCompanionMessages!(scope, {
+        companionId,
+        messages: [makeCompanionMessage(companionId, "h", 1)],
+        oldestSeq: 1,
+        newestSeq: 1,
+        hasMore: false,
+        hostSeq: 9,
+      });
+      const pending = reader.getCompanionMessages!(scope, companionId);
+      const purge = reader.purgeScope(scope);
+      expect(await pending).toBeNull();
+      await purge;
+      expect(reader.peekCompanionMessages!(scope, companionId)).toBeNull();
+      expect(await reader.getCompanionMessages!(scope, companionId)).toBeNull();
+    } finally {
+      reader.close();
+      writer.close();
+    }
+  });
+
+  it("keeps the proven Companion cursor when a live message overtakes a failed cache catch-up", async () => {
+    const companionId = "companion-h";
+    const scope = { hostId: "h", dataEpoch: "ep-1", grantId: "grant-a" };
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const first = makeCompanionMessage(companionId, "h", 1);
+    const missed = makeCompanionMessage(companionId, "h", 2);
+    const live = makeCompanionMessage(companionId, "h", 3);
+    await cache.putCompanionMessages?.(scope, {
+      companionId,
+      messages: [first],
+      oldestSeq: 1,
+      newestSeq: 1,
+      hasMore: false,
+      hostSeq: 9,
+    });
+    let emit!: () => void;
+    const event = new Promise<void>((resolve) => {
+      emit = resolve;
+    });
+    let fail!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      fail = resolve;
+    });
+    const cursors: (string | null)[] = [];
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:1234",
+      retryDelaysMs: [],
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        if (!url.pathname.endsWith("/messages")) return new Response(null, { status: 404 });
+        cursors.push(url.searchParams.get("sinceSeq"));
+        if (cursors.length === 1) {
+          emit();
+          await delayed;
+          return Response.json({ error: { code: "busy", message: "busy" } }, { status: 503 });
+        }
+        return Response.json({
+          messages: [missed, live],
+          hasMore: false,
+          oldestSeq: 2,
+          newestSeq: 3,
+          seq: 13,
+          incremental: true,
+        });
+      },
+    });
+    const store = createHostStore(
+      {
+        ...client,
+        snapshot: async () => ({ ...makeSnapshot("h"), seq: 12 }),
+        async *observe(_since, signal, open) {
+          open?.();
+          await event;
+          yield { seq: 13, type: "companion.message.upserted", message: live };
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      { cache, grantId: scope.grantId },
+    );
+    const view = () => store.getState().companionConversations?.[companionId];
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+      const read = store.loadCompanionMessages?.(companionId);
+      await vi.waitFor(() => expect(view()?.messages).toEqual([first, live]));
+      expect(view()?.seq).toBe(9);
+      fail();
+      await read;
+      store.suspend?.();
+      expect((await cache.getCompanionMessages?.(scope, companionId))?.hostSeq).toBe(9);
+      store.resume?.();
+      await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+      await store.loadCompanionMessages?.(companionId);
+      expect(cursors.slice(0, 2)).toEqual(["9", "9"]);
+      expect(view()).toMatchObject({ messages: [first, missed, live], seq: 13, cached: false });
+      expect((await cache.getCompanionMessages?.(scope, companionId))?.hostSeq).toBe(13);
+    } finally {
+      emit();
+      fail();
+      store.dispose?.();
+      cache.close();
+    }
+  });
+
   it("persists scoped summaries, 100-message cap, active matters, hot memory, drafts, outbox, and syncs via BroadcastChannel", async () => {
     const fake = createFakeIndexedDb();
     vi.stubGlobal("indexedDB", fake.indexedDB);
@@ -422,7 +1314,10 @@ describe("ramulus-companion-v1 IndexedDB cache, scoping, BroadcastChannel, and s
       hasMore: true,
       oldestSeq: 1,
       newestSeq: 125,
+      hostSeq: 333,
+      matterId: "mat-1",
     });
+    expect(cache1.peekCompanionMessages?.(scopeA, "companion-1")).toMatchObject({ hostSeq: 333, matterId: "mat-1" });
 
     // Write active + resolved + archived matters -> active filter keeps only active & blocked
     const activeMatter = makeCompanionMatter("companion-1", "mat-1", "active");
@@ -514,6 +1409,7 @@ describe("ramulus-companion-v1 IndexedDB cache, scoping, BroadcastChannel, and s
     ).toBeNull();
 
     const cachedMsgs = await coldCache.getCompanionMessages!(scopeA, "companion-1");
+    expect(cachedMsgs).toMatchObject({ hostSeq: 333, matterId: "mat-1" });
     expect(cachedMsgs?.messages).toHaveLength(100);
     expect(cachedMsgs!.messages[0]!.seq).toBe(26);
     expect(cachedMsgs!.messages[99]!.seq).toBe(125);
@@ -1286,25 +2182,44 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     const initialMsgs = Array.from({ length: 10 }, (_, i) =>
       makeCompanionMessage("companion-1", "h-companion", i + 11),
     ); // seq 11..20
-    const resyncedMsgs = Array.from({ length: 10 }, (_, i) =>
-      makeCompanionMessage("companion-1", "h-companion", i + 11),
-    );
+    // Message 11 was removed while offline. The snapshot also no longer
+    // contains the message appended during the first stream.
+    const resyncedMsgs = initialMsgs.slice(1);
     const snap = makeSnapshot("h-companion", { companions: [makeCompanionSummary("h-companion", "companion-1")] });
 
     let sseAttempt = 0;
+    let expired = false;
+    const cursorsBeforeRecovery: (number | undefined)[] = [];
     let blockReconnectUntil = 0;
     let sseCtrl!: ReadableStreamDefaultController<Uint8Array>;
     const messageFetchUrls: string[] = [];
 
     const fetchMock: typeof globalThis.fetch = async (input) => {
       const url = String(input);
-      if (new URL(url).pathname === "/api/snapshot") return Response.json(snap);
+      if (new URL(url).pathname === "/api/snapshot") {
+        if (expired) cursorsBeforeRecovery.push(store.getCompanionConversation!("companion-1")?.seq);
+        return Response.json(snap);
+      }
       if (url.includes("/api/companions/companion-1/messages")) {
         messageFetchUrls.push(url);
         if (messageFetchUrls.length === 1) {
-          return Response.json({ messages: initialMsgs, hasMore: true, hasNewer: false, oldestSeq: 11, newestSeq: 20 });
+          return Response.json({
+            messages: initialMsgs,
+            hasMore: true,
+            hasNewer: false,
+            oldestSeq: 11,
+            newestSeq: 20,
+            seq: 10,
+          });
         }
-        return Response.json({ messages: resyncedMsgs, hasMore: true, hasNewer: true, oldestSeq: 11, newestSeq: 20 });
+        return Response.json({
+          messages: resyncedMsgs,
+          hasMore: true,
+          hasNewer: true,
+          oldestSeq: 12,
+          newestSeq: 20,
+          seq: 24,
+        });
       }
       if (url.includes("/api/events")) {
         sseAttempt++;
@@ -1313,6 +2228,7 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
         }
         if (blockReconnectUntil > 0 && sseAttempt > 2) {
           blockReconnectUntil = 0;
+          expired = true;
           return Response.json({ error: { code: "cursor_expired", message: "Cursor expired" } }, { status: 410 });
         }
         return new Response(
@@ -1537,6 +2453,7 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     expect(st.companionMemoryRuns?.["companion-1"]?.[0]?.runId).toBe("mrun-1");
     expect(st.companionNotifications?.["companion-1"]?.[0]?.deliveryId).toBe("ndel-1");
 
+    expect(store.getCompanionConversation!("companion-1")?.seq).toBeDefined();
     // A sustained outage is visible only after the silent reconnect window.
     blockReconnectUntil = Date.now() + SILENT_RECONNECT_GRACE_MS + 150;
     sseCtrl.error(new Error("disconnect"));
@@ -1559,8 +2476,17 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     await vi.advanceTimersByTimeAsync(50);
     expect(store.getState().connection).toBe("live");
     expect(store.getState().disconnectNoticeVisible).toBe(false);
+    expect(cursorsBeforeRecovery).toEqual([undefined]);
     expect(messageFetchUrls.length).toBeGreaterThanOrEqual(2);
     expect(messageFetchUrls[1]).toContain("afterSeq=10");
+    expect(store.getCompanionConversation!("companion-1")).toMatchObject({
+      messages: resyncedMsgs,
+      oldestSeq: 12,
+      newestSeq: 20,
+      hasNewer: true,
+      seq: 24,
+    });
+    expect(store.getCompanionScrollAnchor!("companion-1")).toBe(14);
 
     store.dispose!();
   });
@@ -1658,6 +2584,72 @@ describe("Companion memory reads", () => {
 });
 
 describe("HostDirectory Companion projections, GET /api/capacity, and Client Secure Relay", () => {
+  it("keeps the latest 500 trace sequences on rollover, replay and late arrival, with optional page generations", async () => {
+    const snap = makeSnapshot("h", { companions: [makeCompanionSummary("h", "c")] });
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let legacy = false;
+    const client = createHostClient({
+      baseUrl: "http://host.invalid",
+      fetch: async (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/api/snapshot") return Response.json(snap);
+        if (path.endsWith("/trace")) {
+          return Response.json({
+            turnId: "t",
+            entries: [],
+            total: 0,
+            hasMore: false,
+            ...(legacy ? {} : { generation: "next" }),
+          });
+        }
+        if (path === "/api/events")
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                stream = controller;
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        return Response.json([]);
+      },
+    });
+    const store = createHostStore(client);
+    const event = (seq: number, turnId = "t") => {
+      const payload = {
+        type: "companion.trace.entry",
+        companionId: "c",
+        turnId,
+        entry: { seq, at: seq, kind: "event" },
+      };
+      return `event: companion\ndata: ${JSON.stringify(payload)}\n\n`;
+    };
+    const send = (body: string) => stream?.enqueue(new TextEncoder().encode(body));
+    const trace = () => store.getState().companionLiveTraces?.t;
+    try {
+      store.start();
+      await vi.waitFor(() => expect(stream).toBeDefined());
+      expect((await client.companion?.turnTrace("c", "t"))?.generation).toBe("next");
+      legacy = true;
+      expect((await client.companion?.turnTrace("c", "t"))?.generation).toBeUndefined();
+      send(Array.from({ length: 501 }, (_, i) => event(i === 499 ? 500 : i === 500 ? 499 : i)).join(""));
+      await vi.waitFor(() => expect(trace()?.[0]?.seq).toBe(1));
+      const full = trace();
+      expect(full?.map((e) => e.seq)).toEqual(Array.from({ length: 500 }, (_, i) => i + 1));
+      send(event(0) + event(499) + event(0, "other"));
+      await vi.waitFor(() => expect(store.getState().companionLiveTraces?.other).toBeDefined());
+      expect(trace()).toBe(full);
+      send(Array.from({ length: 6 }, (_, i) => event(1, `turn-${i}`)).join("") + event(501) + event(0, "last"));
+      await vi.waitFor(() => expect(store.getState().companionLiveTraces?.last).toBeDefined());
+      expect(trace()?.[0]?.seq).toBe(2);
+      expect(trace()?.at(-1)?.seq).toBe(501);
+      expect(Object.keys(store.getState().companionLiveTraces ?? {})).toHaveLength(8);
+      expect(store.getState().seq).toBe(10);
+    } finally {
+      store.dispose?.();
+    }
+  });
+
   it("publishes trigger runs only to the affected Companion and publishes shared defaults to the tree", async () => {
     const snap = makeSnapshot("host-a", { companions: ["a", "b"].map((id) => makeCompanionSummary("host-a", id)) });
     let events: ReadableStreamDefaultController<Uint8Array> | undefined;

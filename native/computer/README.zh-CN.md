@@ -8,9 +8,31 @@
 
 `ramulus-computer-nightly` 的默认套接字和 PID 文件使用独立的 `ramulus-computer-nightly` 命名空间。Stable 和 Beta 沿用 `ramulus-computer`。旧版独立运行的 Nightly 守护进程使用共享的默认端点。如需重新连接，请通过 `--socket` 指定核实过的路径。停止前请确认进程归属。Desktop 和 Host 仍会显式传入各自用户配置对应的端点。
 
+## 媒体传输
+
+重复关闭同一条流时，调用方共享正在执行的停止操作。若 IPC 响应丢失，可再次读取确认结果。登记表最多保留 256 条结果，优先淘汰已完成的记录。未知 ID、已淘汰结果、超时及停止失败均不能确认关流。调用方断开不会取消正在执行的停止操作。
+
+守护进程在 `media.direct.configure` 响应中声明 `reportsTicketHash`。WebSocket 直连订阅成功后，`media.direct.state` 连接通知携带注册时的 `ticketHash`，不传递票据原文。旧版 Host 可忽略这两个字段。
+
+即使画面静止，媒体管道关闭或 WebRTC 观看端断开时也会释放对应订阅。使用 flow-v1 或 flow-v2 的 WebSocket 直连观看端需要确认收到的图像帧，包括 PNG 帧。发送端限制待确认的图像帧，最早一帧超过 10 秒未获确认时关闭连接。未使用流量控制的旧版观看端沿用原有行为。
+
+对启用流控的 WebSocket 观看端，画面预算同时计入排队、正在写入以及等待确认的画面。音频与视频可以使用相同的序号，每次确认按发送顺序处理最早匹配的记录。撤销票据也会关闭对应的活动订阅。为兼容合并确认的客户端，发送方遇到同序号且尚未确认的 Opus 包时，先等到音频确认再发送画面。画面继续占用预留容量，原截止时间不变。光标和控制消息仍可传输。
+
+调试日志分别记录 WebRTC 协商的编码、源端首张图像及首个入队视频帧。解码结果需在接收端验证。Windows 在采集停止时通过调试日志报告队列压力。macOS 的 `recording` 调试日志按轨道报告锁等待时间和回调耗时。
+
+在隔离环境中一次只启用一项实验，取消变量并重启驱动即可恢复。三项均默认关闭。
+
+- `RAMULUS_COMPUTER_EXPERIMENTAL_WGC_ADMISSION=1` 在 Windows 的 GPU 处理或 PNG 读回前预留输出位置，主路和观察者独立计量。在相同分辨率和码率下比较跳过的工作量、强制关键帧、恢复解码与清晰度。
+- `RAMULUS_COMPUTER_EXPERIMENTAL_INPUT_WINDOW=1` 供 Windows 和原生 X11 的调试构建使用。携带预期 PID 的指针和实时控制请求可定向检查前台窗口。每次重新核实归属和几何信息，身份含糊或冲突时拒绝，其他候选继续枚举。对比跟踪计数并检查焦点切换、窗口移动和重建。
+- `RAMULUS_COMPUTER_EXPERIMENTAL_SCKIT_WRITER=1` 为 macOS 每次定向录制使用独立的写入线程。先进先出队列上限为 32 个样本、两个视频缓冲区及 192 MiB 样本数据，含正在写入的部分。停止时先排空已接收样本再封装。满载、写入失败或排空超过五秒都会报错。超时后队列释放尚未写入的样本。已开始的系统写入可能继续持有当前样本和文件句柄，直至该调用返回。检查可恢复文件及 `recording` 调试计数，并在负载下对比两条音轨和帧时序。
+
+在 macOS 上运行 `pnpm computer:test --runner cargo -p ramulus-computer-macos -- video_sckit::targeted::queue::replay --show-output` 可离线检查视频工作室。十分钟虚拟回放按 4K NV12、每秒 120 帧计算队列占用，输入 44.1 kHz 与 48 kHz 两路合成 PCM。锁等待与回调耗时的 p95、p99 由预设写入耗时推算。另一个测试在写入线程中依次对两条音轨注入短写，检查 WAV 可读部分及新一段录制。两项测试均不采集屏幕或声音。实机测量时，`recording` 调试日志会报告锁等待和回调耗时上界、等待写入线程退出的时间、裁剪和补齐的 PCM 帧数，以及各音轨相对画面的首尾偏差。裁剪计数包含首帧前的样本和重叠的音频包。
+
 ## 浏览器输入和快照
 
 原生 CDP 适配器使用 CSS 像素比较 `semantic_v2` 的布局边界和视口。文档宽度和 CSS 内容宽度均可用时，以两者的比例换算坐标。快照选中节点数包含没有可操作引用的节点。
+
+比较原生 `semantic_v2` 快照的遮挡计算量时，可在调试日志中查看目标数、最上层节点数、重复边界复用次数、候选比较次数和祖先访问次数。默认扫描跳过绘制顺序最高的目标。设置 `RAMULUS_COMPUTER_EXPERIMENTAL_SEMANTIC_INDEX=1` 可对比单次快照内的空间索引。评估时应计入索引构建时间和条目数。取消该变量即可恢复默认扫描。
 
 `browser_type` 使用输入框的原生选区替换邮箱和数字。对于可读取的文本控件，驱动检查请求的文字是否在输入前不存在、输入后出现。操作记录只保存判断结果，不包含字段内容。提交表单、原本已有相同文本、字段会自动规范化输入或无法回读时，效果仍标为无法验证。若操作疑似未生效，请先检查字段再重试。
 
@@ -96,7 +118,9 @@ macOS 流在 `stream.stats.pipeline` 中上报采集、编码器提交、编码�
 
 PCM 音频拥有独立的队列与帧序号。音频延迟或丢包时，视频解码的预测链仍可继续。局部刷新使用 8 字节小端序头部记录裁剪原点与完整画面尺寸，其后为裁剪后的 PNG。
 
-Linux 视频源通过 `libloading` 运行时动态探测系统 `libva.so.2`、`libnvidia-encode.so.1` 与 `libopenh264.so.7`（仅在编码器自检通过后才广告 `"h264"`），在 X11 上采用 `XDamage` 脏区 ROI 局部裁剪，并将 PipeWire 音频编码为 48 kHz Opus，硬件不可用时平滑回退无损帧。Windows 侧 `ramulus-computer-windows` 提供 D3D11 单纹理双路 GPU 缩放、原像素 BGRA ROI 裁剪、WASAPI Loopback → Opus 与 `StreamPipelineStats`。
+Linux 的 X11 和 Wayland 屏幕流均发布 PNG 帧。`daemon.hello` 声明 `lossless`，`stream.open` 返回 `png_lossless`。在自动模式下，主机可在分配 WebRTC 对等连接前拒绝不支持的协商请求，客户端随即可以回退到二进制传输。VA-API、NVENC 和 OpenH264 探测仅用于诊断。成功创建 OpenH264 句柄并不表示已编码一帧。Linux 后端还支持 X11 的 XDamage 脏区处理和 PipeWire 音频的 48 kHz Opus 编码。
+
+Windows 侧 `ramulus-computer-windows` 提供 D3D11 单纹理双路 GPU 缩放、原像素 BGRA ROI 裁剪、WASAPI Loopback → Opus 与 `StreamPipelineStats`。
 
 ### 实时共在安全、隐私涂黑与 AI 视觉管线
 

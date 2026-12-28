@@ -357,11 +357,14 @@ describe("@ramulus/mobile native bridges", () => {
 
       expect(bridge.getToken()).toBe("apns_token_1234567890abcdef");
       expect(hostARegister).toHaveBeenCalledTimes(1);
-      expect(hostARegister).toHaveBeenCalledWith({
-        platform: "ios",
-        token: "apns_token_1234567890abcdef",
-        deviceLabel: "Owner iPhone",
-      });
+      expect(hostARegister).toHaveBeenCalledWith(
+        {
+          platform: "ios",
+          token: "apns_token_1234567890abcdef",
+          deviceLabel: "Owner iPhone",
+        },
+        expect.any(AbortSignal),
+      );
 
       // Adding Host B and syncing registers Host B without duplicating Host A.
       connectedHosts = [
@@ -815,6 +818,7 @@ describe("@ramulus/mobile native bridges", () => {
           dndUntil: 1_900_000_000_000,
           quietHours: { enabled: true, start: "22:30", end: "08:00", allowUrgent: true },
         }),
+        expect.any(AbortSignal),
       );
 
       // Re-syncing identical preferences is a no-op.

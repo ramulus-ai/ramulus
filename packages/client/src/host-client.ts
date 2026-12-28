@@ -178,6 +178,7 @@ import {
   HostProof,
   HostWorktreeDiscoverySettings,
   type HostWorktreeDiscoverySettingsUpdate,
+  httpCommandEnvelope,
   type IdentityRequest,
   InstructionSetPreview,
   type InviteRequest,
@@ -259,7 +260,6 @@ import {
   ProjectNativeStatus,
   type ProtocolDecodeIssue,
   type PushTokenRegistration,
-  parseConversationResilient,
   parseHostEventResilient,
   parseSnapshotResilient,
   QWEN_PCM_TYPE,
@@ -270,6 +270,8 @@ import {
   Receipt,
   RecentTabEntry,
   type RelayProvisionInput,
+  type RelayTransferRequest,
+  RelayTransferResponse,
   type RemoteAccessConfigUpdate,
   RemoteAccessStatus,
   type RouteKind,
@@ -372,6 +374,7 @@ import {
 import { z } from "zod";
 import { type BrowserClient, createBrowserClient } from "./browser-client.ts";
 import { type ComputerClient, createComputerClient } from "./computer-client.ts";
+import { decodeConversationPage } from "./conversation-page.ts";
 import {
   CommandOutcomeUnknownError,
   HostEventDecodeError,
@@ -445,6 +448,10 @@ export {
   HostRequestError,
 } from "./errors.ts";
 
+// Opt in to resumable scans while keeping the original WorkspaceTree SDK
+// result. An older Host ignores the query and its own truncated flag wins.
+const WorkspaceTreePage = WorkspaceTree.extend({ nextCursor: z.string().min(1).max(256).optional() });
+
 /** Raised when saving a file whose disk content changed since it was last read or saved. */
 export class FileConflictError extends HostRequestError {
   readonly current: FileContent | null;
@@ -456,7 +463,7 @@ export class FileConflictError extends HostRequestError {
 }
 
 export type TerminalStreamMessage =
-  { type: "data"; data: string; cursor?: number } | { type: "exit"; exitCode: number | null };
+  { type: "data"; data: string; cursor?: number; truncated?: true } | { type: "exit"; exitCode: number | null };
 
 export interface TerminalCreateOptions {
   cols: number;
@@ -509,7 +516,17 @@ export interface ConversationQueryOptions {
   onDecodeIssues?: (issues: readonly ProtocolDecodeIssue[]) => void;
 }
 
+// Only a paged response supplies an absolute, zero-based offset. An older
+// Host ignores the opt-in query and returns its original first page.
+const ConversationSearchPage = ConversationSearchResponse.extend({
+  offset: z.number().int().nonnegative().optional(),
+});
+export type ConversationSearchPage = z.infer<typeof ConversationSearchPage>;
+
 export interface ConversationSearchOptions {
+  page?: "first" | "last" | "before" | "after" | "at";
+  /** Required for before, after and at. Only at includes the anchor itself. */
+  anchorItemId?: string;
   scope?: ConversationSearchScope;
   limit?: number;
   signal?: AbortSignal;
@@ -646,7 +663,7 @@ export interface ObserveOptions {
   onEventId?: (id: string) => void;
   /** Invoked when `/api/events` rejects the cursor with HTTP `410` (e.g. `cursor_expired` / `resync`). */
   onCursorExpired?: (error: HostRequestError) => void;
-  /** Invoked on SSE comment heartbeats (e.g. `: ping`) to keep liveness timestamps fresh while idle. */
+  /** Receives SSE comments such as `: ping`. When supplied, `onOpen` handles the `: connected` handshake. */
   onHeartbeat?: () => void;
   /** Opt into advisory path changes on an authenticated Relay fallback. */
   onPathHint?: () => void;
@@ -747,6 +764,7 @@ export type CompanionMessagesPage = z.infer<typeof CompanionMessagesPage>;
 
 export const CompanionTurnTracePage = z.object({
   turnId: z.string(),
+  generation: z.string().optional(),
   entries: z.array(z.record(z.string(), z.unknown())),
   total: z.number().int().nonnegative(),
   hasMore: z.boolean(),
@@ -801,6 +819,9 @@ export const CompanionDelegationTarget = z.object({
   transportModes: z.array(z.enum(["local", "peer_direct", "client_relay"])).optional(),
   eligible: z.boolean(),
   ineligibleReason: z.string().nullable(),
+  // Peer directory hints are absent on older Hosts and synthesized targets.
+  catalogUpdatedAt: z.number().int().nonnegative().optional(),
+  catalogStale: z.boolean().optional(),
 });
 export type CompanionDelegationTarget = z.infer<typeof CompanionDelegationTarget>;
 
@@ -922,9 +943,13 @@ export interface CompanionClient {
   matters(companionId: string, signal?: AbortSignal): Promise<CompanionMatter[]>;
   delegations(companionId: string, signal?: AbortSignal): Promise<CompanionDelegation[]>;
   delegationTargets(
-    originHostIdOrSignal?: string | AbortSignal | { originHostId?: string | null; signal?: AbortSignal },
+    originHostIdOrSignal?:
+      | string
+      | AbortSignal
+      | { originHostId?: string | null; signal?: AbortSignal; waitForPeers?: boolean },
     signal?: AbortSignal,
   ): Promise<CompanionDelegationTarget[]>;
+  relayTransfer?(frame: RelayTransferRequest, signal?: AbortSignal): Promise<RelayTransferResponse>;
   delegationAttachment(companionId: string, delegationId: string, name: string, signal?: AbortSignal): Promise<Blob>;
   relayDelegationArtifact(delegationId: string, name: string, signal?: AbortSignal): Promise<Blob>;
   memory(
@@ -1529,7 +1554,7 @@ export interface HostClient {
     agentId: string,
     query: string,
     options?: ConversationSearchOptions,
-  ): Promise<ConversationSearchResponse>;
+  ): Promise<ConversationSearchPage>;
   agentById?(agentId: string, signal?: AbortSignal): Promise<Agent>;
   schedulingRecommend?(
     input: {
@@ -1767,7 +1792,12 @@ export interface HostClient {
     deltaWindowMs?: number | null,
   ): Promise<void>;
   listFiles(workspaceId: string, path: string, signal?: AbortSignal): Promise<FileEntry[]>;
-  workspaceTree?(workspaceId: string, signal?: AbortSignal): Promise<WorkspaceTree>;
+  /** Initial reads aggregate bounded pages. An explicit cursor reads one more page. */
+  workspaceTree?(
+    workspaceId: string,
+    signal?: AbortSignal,
+    cursor?: string,
+  ): Promise<WorkspaceTree & { nextCursor?: string | undefined }>;
   studio(workspaceId: string, input: StudioRequest, signal?: AbortSignal): Promise<StudioResult>;
   studioAssets(workspaceId: string, signal?: AbortSignal): Promise<StudioAsset[]>;
   studioImportAsset(workspaceId: string, file: Blob, name: string, signal?: AbortSignal): Promise<StudioAsset>;
@@ -1807,7 +1837,12 @@ export interface HostClient {
     path: string,
     signal?: AbortSignal,
     previous?: Blob,
-    opts?: { allowLarge?: boolean; download?: boolean },
+    opts?: {
+      allowLarge?: boolean;
+      download?: boolean;
+      /** @internal A speculative waiter can withdraw before the shared body is read. */
+      onContentLength?: (bytes: number) => void;
+    },
   ): Promise<Blob>;
   /** Authenticated, bounded reads for original files when a direct download ticket is unavailable. */
   openFileDownload?(workspaceId: string, path: string, signal?: AbortSignal): Promise<OriginalDownload>;
@@ -2793,11 +2828,21 @@ export function createHostClient(options: HostClientOptions): HostClient {
     return parsed;
   }
 
+  type Decoded<T> =
+    { ok: true; value: T; issues: ProtocolDecodeIssue[] } | { ok: false; issues: ProtocolDecodeIssue[] };
+
+  function withConversationCursor(res: Response, page: Conversation): Conversation {
+    const raw = res.headers.get("x-ramulus-seq");
+    if (!raw || !/^\d+$/.test(raw)) return page;
+    const seq = Number(raw);
+    if (!Number.isSafeInteger(seq) || seq === page.seq) return page;
+    if (res.status !== 304 && page.seq !== undefined && seq < page.seq) return page;
+    return { ...page, seq };
+  }
+
   async function jsonConditionalResilient<T>(
     path: string,
-    decode: (
-      raw: unknown,
-    ) => { ok: true; value: T; issues: ProtocolDecodeIssue[] } | { ok: false; issues: ProtocolDecodeIssue[] },
+    decode: (raw: unknown) => Decoded<T> | Promise<Decoded<T>>,
     scope: "snapshot" | "conversation",
     init?: Pick<AccessInit, "signal" | "headers"> & {
       cacheKeyPath?: string;
@@ -2898,7 +2943,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
       rawBytes = text.length * 2;
       raw = JSON.parse(text);
     }
-    const decoded = decode(raw);
+    const result = decode(raw);
+    const decoded = result instanceof Promise ? await result : result;
     if (!decoded.ok) {
       throw new HostProtocolDecodeError(scope, decoded.issues);
     }
@@ -3148,6 +3194,39 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const status = await json(LocalVoiceStatus, VoiceRoutes.status, voiceOperator(signal));
     extendedVocabulary = status.extendedVocabulary === true;
     return status;
+  };
+  const streamTerminal = async function* (
+    termId: string,
+    signal: AbortSignal,
+    opts?: { since?: number; onOpen?: () => void },
+  ): AsyncGenerator<TerminalStreamMessage> {
+    const qs = new URLSearchParams();
+    qs.set("replayGaps", "1");
+    if (opts?.since != null) qs.set("since", String(opts.since));
+    const suffix = qs.size ? `?${qs.toString()}` : "";
+    const response = await openStream(`${Routes.terminalStream(termId)}${suffix}`, signal);
+    let gap = false;
+    if (!signal.aborted) opts?.onOpen?.();
+    for await (const m of readSse(response, signal, {
+      readTimeoutMs: options.getRouteKind?.() === "relay" ? RELAY_SSE_ACTIVITY_TIMEOUT_MS : SSE_ACTIVITY_TIMEOUT_MS,
+    })) {
+      if (m.event === "gap") {
+        gap = true;
+      } else if (m.event === "data") {
+        const parsedCursor = m.id ? Number.parseInt(m.id, 10) : NaN;
+        const parsed = JSON.parse(m.data);
+        if (typeof parsed !== "string") throw new Error("Invalid terminal stream data");
+        yield {
+          type: "data",
+          data: parsed,
+          ...(Number.isFinite(parsedCursor) ? { cursor: parsedCursor } : {}),
+          ...(gap ? { truncated: true as const } : {}),
+        };
+        gap = false;
+      } else if (m.event === "exit") {
+        yield { type: "exit", exitCode: TerminalExit.parse(JSON.parse(m.data)) };
+      }
+    }
   };
   const readConnections = (signal?: AbortSignal) =>
     json(HostConnections, HostAccessRoutes.connections, operator(signal));
@@ -3733,10 +3812,27 @@ export function createHostClient(options: HostClientOptions): HostClient {
             : originHostIdOrSignal && typeof originHostIdOrSignal === "object" && "signal" in originHostIdOrSignal
               ? originHostIdOrSignal.signal
               : maybeSignal;
-        return json(z.array(CompanionDelegationTarget), CompanionRoutes.companionDelegationTargets, {
-          signal: signal ?? null,
-        });
+        const wait =
+          typeof originHostIdOrSignal === "object" &&
+          originHostIdOrSignal &&
+          "waitForPeers" in originHostIdOrSignal &&
+          originHostIdOrSignal.waitForPeers;
+        return json(
+          z.array(CompanionDelegationTarget),
+          CompanionRoutes.companionDelegationTargets + (wait ? "?waitForPeers=1" : ""),
+          {
+            signal: signal ?? null,
+          },
+        );
       },
+      relayTransfer: (frame, signal) =>
+        json(RelayTransferResponse, CompanionRoutes.companionRelayTransfer, {
+          method: "POST",
+          body: JSON.stringify(frame),
+          signal: signal ?? null,
+          redirect: "error",
+          timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
+        }),
       async delegationAttachment(companionId, delegationId, name, signal) {
         const res = await request(CompanionRoutes.companionDelegationAttachment(companionId, delegationId, name), {
           signal: signal ?? null,
@@ -4610,10 +4706,28 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const qs = new URLSearchParams({ q: query });
       if (opts?.scope) qs.set("scope", opts.scope);
       if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
-      const res = await json(ConversationSearchResponse, `${Routes.agentSearch(agentId)}?${qs.toString()}`, {
+      if (opts?.page) qs.set("page", opts.page);
+      if (opts?.anchorItemId !== undefined) qs.set("anchorItemId", opts.anchorItemId);
+      const res = await json(ConversationSearchPage, `${Routes.agentSearch(agentId)}?${qs.toString()}`, {
         signal: opts?.signal ?? null,
       });
       if (res.agentId !== agentId) throw new Error("Host conversation search agentId does not match");
+      if (res.offset !== undefined) {
+        if (
+          res.query !== query ||
+          res.offset + res.hits.length > res.totalItems ||
+          res.totalItems > res.totalOccurrences ||
+          res.hits.length > Math.min(500, Math.max(1, Math.trunc(opts?.limit ?? 200))) ||
+          (res.totalItems > 0 && !res.hits.length && (opts?.page === "first" || opts?.page === "last")) ||
+          new Set(res.hits.map((hit) => hit.itemId)).size !== res.hits.length ||
+          (opts?.page === "first" && res.offset !== 0) ||
+          (opts?.page === "last" && res.offset + res.hits.length !== res.totalItems) ||
+          (opts?.page === "at" && query.trim() && res.hits[0]?.itemId !== opts.anchorItemId) ||
+          ((opts?.page === "before" || opts?.page === "after") &&
+            res.hits.some((hit) => hit.itemId === opts.anchorItemId))
+        )
+          throw new Error("Invalid conversation search page");
+      }
       return res;
     },
     agentById: (agentId, signal) => json(Agent, Routes.agentById(agentId), { signal: signal ?? null }),
@@ -5411,7 +5525,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       return jsonConditional(ExecutorModelsCatalog, path, { signal: signal ?? null });
     },
     async command(type, input, commandId = newCommandId()) {
-      const body = JSON.stringify({ ...input, type, commandId });
+      const body = JSON.stringify(httpCommandEnvelope(type, input, commandId));
       const { timeoutMs, longOp } = commandRequestBudget(type, input);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error("Host command timed out")), timeoutMs);
@@ -5457,8 +5571,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
       if (query?.sinceSeq === undefined) {
         const conv = await jsonConditionalResilient(
           path,
-          (raw) => {
-            const decoded = parseConversationResilient(raw);
+          async (raw) => {
+            const decoded = await decodeConversationPage(raw, signal);
             return decoded.ok
               ? { ok: true, value: decoded.conversation, issues: decoded.issues }
               : { ok: false, issues: decoded.issues };
@@ -5467,16 +5581,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
           {
             signal: signal ?? null,
             ...(requestHeaders ? { headers: requestHeaders } : {}),
-            onNotModified: (res, cachedConv) => {
-              const seqRaw = res.headers.get("x-ramulus-seq");
-              if (seqRaw !== null) {
-                const parsedSeq = Number.parseInt(seqRaw, 10);
-                if (Number.isSafeInteger(parsedSeq) && parsedSeq >= 0 && parsedSeq !== cachedConv.seq) {
-                  return { ...cachedConv, seq: parsedSeq };
-                }
-              }
-              return cachedConv;
-            },
+            // Browser HTTP caches merge a Host 304 into a 200 with the old
+            // body. Read its validated cursor before caching or comparing it
+            // with the startup snapshot, just as for an explicit SDK 304.
+            onResponse: withConversationCursor,
+            onNotModified: withConversationCursor,
             ...(query?.onDecodeIssues ? { onDecodeIssues: query.onDecodeIssues } : {}),
           },
         );
@@ -5488,7 +5597,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         ...(requestHeaders ? { headers: requestHeaders } : {}),
       });
       const raw = await measureBody(res, res.json());
-      const decoded = parseConversationResilient(raw);
+      const decoded = await decodeConversationPage(raw, signal);
       if (!decoded.ok) {
         throw new HostProtocolDecodeError("conversation", decoded.issues);
       }
@@ -5773,7 +5882,69 @@ export function createHostClient(options: HostClientOptions): HostClient {
       void response.body?.cancel().catch(() => {});
     },
     listFiles: (ws, path, signal) => json(z.array(FileEntry), Routes.files(ws) + q(path), { signal: signal ?? null }),
-    workspaceTree: (ws, signal) => jsonConditional(WorkspaceTree, Routes.workspaceTree(ws), { signal: signal ?? null }),
+    async workspaceTree(ws, signal, cursor) {
+      const path = `${Routes.workspaceTree(ws)}?paged=1`;
+      const init = { signal: signal ?? null };
+      const expired = () => new HostRequestError(409, "tree_cursor_expired", "Workspace tree changed during scan");
+      const resume = async (id: string, generation: number) => {
+        signal?.throwIfAborted();
+        if (generation !== conditionalGeneration) throw expired();
+        const url = `${path}&cursor=${encodeURIComponent(id)}`;
+        const response = await request(url, init);
+        // Legacy Hosts ignore cursors and return a revalidatable whole tree.
+        // Even if the instance header is hidden, never append that snapshot
+        // to a partial walk. Continuations are no-store and have no ETag.
+        if (
+          generation !== conditionalGeneration ||
+          response.headers.has("etag") ||
+          /(?:^|,)\s*no-cache\s*(?:,|$)/i.test(response.headers.get("cache-control") ?? "")
+        ) {
+          void response.body?.cancel().catch(() => {});
+          throw expired();
+        }
+        const page = parseResponseSchema(WorkspaceTreePage, url, await measureBody(response, response.json()));
+        signal?.throwIfAborted();
+        if (generation !== conditionalGeneration) throw expired();
+        return page;
+      };
+      // Explicit continuations must fail on expiry, never silently append a
+      // new generation's first page to an existing index.
+      if (cursor) return resume(cursor, conditionalGeneration);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          signal?.throwIfAborted();
+          const generation = conditionalGeneration;
+          const first = await jsonConditional(WorkspaceTreePage, attempt ? `${path}&restart=1` : path, init);
+          signal?.throwIfAborted();
+          if (!first.nextCursor) return first;
+          const files = [...first.files];
+          const seen = new Set<string>();
+          let page = first;
+          while (page.nextCursor) {
+            // Bound work even with an incompatible or looping remote Host.
+            if (seen.has(page.nextCursor)) {
+              return { files: files.sort(), scannedAt: first.scannedAt, truncated: true };
+            }
+            if (seen.size >= 64 || files.length >= 5000) {
+              return { files: files.sort(), scannedAt: first.scannedAt, truncated: true, nextCursor: page.nextCursor };
+            }
+            const id = page.nextCursor;
+            seen.add(id);
+            page = await resume(id, generation);
+            if (page.files.length > 5000 - files.length) {
+              // A Host with different page sizes can straddle our cap. Keep
+              // that page whole for explicit replay instead of losing its tail.
+              return { files: files.sort(), scannedAt: first.scannedAt, truncated: true, nextCursor: id };
+            }
+            files.push(...page.files);
+          }
+          return { files: files.sort(), scannedAt: first.scannedAt, truncated: page.truncated };
+        } catch (error) {
+          // Never combine generations after a change, expiry or Host restart.
+          if (attempt || !(error instanceof HostRequestError) || error.code !== "tree_cursor_expired") throw error;
+        }
+      }
+    },
     async studio(ws, input, signal) {
       const submit = (payload: StudioRequest) =>
         json(StudioResult, `${studioRoute(ws)}?cursorEffects=1&fps120=1&timelineV2=1&shortcutHints=1`, {
@@ -6015,6 +6186,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
       if (Number(length) > format.maxBytes) {
         void res.body?.cancel().catch(() => {});
         throw new HostRequestError(413, "file_access", "File exceeds the preview size limit");
+      }
+      // The callback can remove a single waiter. Only the cache's shared
+      // signal decides whether the transport should actually stop.
+      if (opts?.onContentLength) {
+        try {
+          opts.onContentLength(Number(length));
+          signal?.throwIfAborted();
+        } catch (error) {
+          void res.body?.cancel().catch(() => {});
+          throw error;
+        }
       }
       const blob = await measureBody(res, options.readBinaryBlob?.(res) ?? res.blob());
       if (blob.size !== Number(length)) {
@@ -6445,33 +6627,6 @@ export function createHostClient(options: HostClientOptions): HostClient {
         const res = await request(Routes.terminalResize(termId), { method: "POST", body: JSON.stringify(size) });
         void res.body?.cancel().catch(() => {});
       };
-      const sseStream = async function* (
-        termId: string,
-        signal: AbortSignal,
-        opts?: { since?: number; onOpen?: () => void },
-      ): AsyncGenerator<TerminalStreamMessage> {
-        const qs = new URLSearchParams();
-        if (opts?.since != null) qs.set("since", String(opts.since));
-        const suffix = qs.size ? `?${qs.toString()}` : "";
-        const response = await openStream(`${Routes.terminalStream(termId)}${suffix}`, signal);
-        if (!signal.aborted) opts?.onOpen?.();
-        for await (const m of readSse(response, signal, {
-          readTimeoutMs: options.getRouteKind?.() === "relay" ? RELAY_SSE_ACTIVITY_TIMEOUT_MS : SSE_ACTIVITY_TIMEOUT_MS,
-        })) {
-          if (m.event === "data") {
-            const parsedCursor = m.id ? Number.parseInt(m.id, 10) : NaN;
-            const parsed = JSON.parse(m.data);
-            if (typeof parsed !== "string") throw new Error("Invalid terminal stream data");
-            yield {
-              type: "data",
-              data: parsed,
-              ...(Number.isFinite(parsedCursor) ? { cursor: parsedCursor } : {}),
-            };
-          } else if (m.event === "exit") {
-            yield { type: "exit", exitCode: TerminalExit.parse(JSON.parse(m.data)) };
-          }
-        }
-      };
       const duplexStream = async (
         termId: string,
         signal: AbortSignal,
@@ -6480,6 +6635,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         if (options.supportsTerminalDuplex && !options.supportsTerminalDuplex()) return null;
         if (typeof ReadableStream === "undefined") return null;
         const qs = new URLSearchParams();
+        qs.set("replayGaps", "1");
         if (opts?.since != null) qs.set("since", String(opts.since));
         const suffix = qs.size ? `?${qs.toString()}` : "";
         let inputCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -6583,36 +6739,14 @@ export function createHostClient(options: HostClientOptions): HostClient {
           ...(options.onRouteChange ? { onRouteChange: options.onRouteChange } : {}),
           issueTicket,
           duplexStream,
-          sseStream,
+          sseStream: streamTerminal,
           httpInput: terminalInput,
           httpResize,
         },
         connOpts,
       );
     },
-    async *streamTerminal(id, signal, opts) {
-      const qs = new URLSearchParams();
-      if (opts?.since != null) qs.set("since", String(opts.since));
-      const suffix = qs.size ? `?${qs.toString()}` : "";
-      const response = await openStream(`${Routes.terminalStream(id)}${suffix}`, signal);
-      if (!signal.aborted) opts?.onOpen?.();
-      for await (const m of readSse(response, signal, {
-        readTimeoutMs: options.getRouteKind?.() === "relay" ? RELAY_SSE_ACTIVITY_TIMEOUT_MS : SSE_ACTIVITY_TIMEOUT_MS,
-      })) {
-        if (m.event === "data") {
-          const parsedCursor = m.id ? Number.parseInt(m.id, 10) : NaN;
-          const parsed = JSON.parse(m.data);
-          if (typeof parsed !== "string") throw new Error("Invalid terminal stream data");
-          yield {
-            type: "data",
-            data: parsed,
-            ...(Number.isFinite(parsedCursor) ? { cursor: parsedCursor } : {}),
-          };
-        } else if (m.event === "exit") {
-          yield { type: "exit", exitCode: TerminalExit.parse(JSON.parse(m.data)) };
-        }
-      }
-    },
+    streamTerminal,
     async *observe(since, signal, onOpen, opts) {
       const qs = new URLSearchParams({ since: String(since) });
       if (opts?.streamId) qs.set("streamId", opts.streamId);
@@ -6649,14 +6783,13 @@ export function createHostClient(options: HostClientOptions): HostClient {
         readTimeoutMs:
           opts?.readTimeoutMs ??
           (options.getRouteKind?.() === "relay" ? RELAY_SSE_ACTIVITY_TIMEOUT_MS : SSE_ACTIVITY_TIMEOUT_MS),
-        ...(opts?.onHeartbeat ? { onHeartbeat: opts.onHeartbeat } : {}),
-        ...(opts?.onPathHint
-          ? {
-              onComment: (line: string) => {
-                if (line === RELAY_PATH_HINT) opts.onPathHint?.();
-              },
-            }
-          : {}),
+        onComment(line) {
+          // The Host ends replay with this marker even on immediate EOF. Observers with
+          // onOpen already received the handshake, so it cannot confirm a sustained reconnect.
+          if (onOpen && line === ": connected") return;
+          opts?.onHeartbeat?.();
+          if (line === RELAY_PATH_HINT) opts?.onPathHint?.();
+        },
       })) {
         if (m.id !== null) opts?.onEventId?.(m.id);
         if (m.event === "snapshot" && opts?.onSnapshot) {

@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { totalmem } from "node:os";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   type Agent,
   type AgentAdapter,
@@ -75,6 +76,7 @@ import { type MemoryPressureLevel, resolveWarmIdleSessionPolicy } from "../../ru
 import type { AttachmentStore } from "../../storage/attachments.ts";
 import {
   INLINE_TOOL_OUTPUT_MAX_BYTES,
+  inlineToolOutputPage,
   ToolOutputSpill,
   type ToolOutputStore,
   truncateToolOutput,
@@ -365,6 +367,7 @@ export interface TurnStartMeta {
 
 export interface CommandOutputSink {
   append(agentId: string, toolUseId: string, chunk: string): unknown;
+  reconcile?(agentId: string, toolUseId: string, output: string): void;
   complete(agentId: string, toolUseId: string, exitCode?: number | null): unknown;
   snapshot?(agentId: string, toolUseId: string): unknown;
 }
@@ -681,17 +684,7 @@ export class AgentRuntime {
     if (this.toolOutputs && (item.completedAt == null || item.outputTruncated || activeSpill)) {
       return this.toolOutputs.readPageAsync(agentId, itemId, offset, limit, item.output);
     }
-    const buf = Buffer.from(item.output, "utf8");
-    const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
-    const safeLimit = Math.min(131_072, Math.max(1, Math.trunc(Number.isFinite(limit) ? limit : 65_536)));
-    const slice = safeOffset >= buf.length ? Buffer.alloc(0) : buf.subarray(safeOffset, safeOffset + safeLimit);
-    return {
-      itemId,
-      offset: safeOffset,
-      totalBytes: buf.length,
-      text: slice.toString("utf8"),
-      hasMore: safeOffset + slice.length < buf.length,
-    };
+    return inlineToolOutputPage(itemId, item.output, offset, limit);
   }
 
   isActive(agentId: string): boolean {
@@ -1040,32 +1033,46 @@ export class AgentRuntime {
     return this.globalAuthEpoch + (this.executorAuthEpochs.get(executor) ?? 0);
   }
 
-  private computeAuthFingerprint(agent: Agent, adoption?: LibraryAdoption | null, authEpochOverride?: number): string {
-    const resolvedAdoption = adoption !== undefined ? adoption : this.repo.libraryAdoption(agent.id);
-    const launchAuth = this.agentHooks?.launchAuthForAgent?.(agent, resolvedAdoption) ?? {
-      env: {},
-      extraArgs: [],
-      binaryOverride: null,
-    };
+  private computeAuthFingerprint(
+    agent: Agent,
+    resolvedAdoption: LibraryAdoption | null,
+    authEpochOverride?: number,
+    openedWith?: ResolvedAgentLaunchAuth,
+  ): string {
+    const launchAuth: ResolvedAgentLaunchAuth = openedWith ??
+      this.agentHooks?.launchAuthForAgent?.(agent, resolvedAdoption) ?? {
+        env: {},
+        extraArgs: [],
+        binaryOverride: null,
+      };
     const baseEnv = typeof this.executors.runtimeEnv === "function" ? this.executors.runtimeEnv() : process.env;
-    return computeAuthSessionFingerprint({
+    const fingerprint = computeAuthSessionFingerprint({
       executor: agent.executor,
       authBindingOverride: agent.authBindingOverride,
       launchAuth,
       baseEnv,
       authEpoch: authEpochOverride ?? this.authEpochFor(agent.executor),
     });
+    return JSON.stringify([fingerprint, launchAuth.resolvedProfileId, launchAuth.resolvedTargetKey]);
   }
 
-  private computeAdoptionFingerprint(agent: Agent, adoption?: LibraryAdoption | null): string {
-    const resolved = adoption !== undefined ? adoption : this.repo.libraryAdoption(agent.id);
+  private computeAdoptionFingerprint(agent: Agent, resolved: LibraryAdoption | null): string {
     const suiteKey = resolved?.suite ? `${resolved.suite.name}@${resolved.suite.digest}` : (agent.suite ?? "");
     const profileKey = resolved?.profile
       ? `${resolved.profile.name}@${resolved.profile.digest}`
       : (agent.profile ?? "");
     const scenario = resolved?.guidanceScenario ?? "default";
     const adoptedAt = resolved?.adoptedAt ?? 0;
-    return `${suiteKey}|${profileKey}|${scenario}|${adoptedAt}`;
+    // Same-tick refreshes can share adoptedAt. Compare revision metadata only,
+    // keeping the adopted skill and instruction bodies out of the key.
+    return JSON.stringify([
+      suiteKey,
+      profileKey,
+      scenario,
+      adoptedAt,
+      resolved?.entryRevisions,
+      resolved?.accountAdditions?.map(({ profileId, entryRevisions }) => [profileId, entryRevisions]),
+    ]);
   }
 
   private touchAuthRecoveryMeta(agentId: string): {
@@ -1982,11 +1989,10 @@ export class AgentRuntime {
     return resource.kind === "hook" && sameLibraryHook(hook, resource);
   }
 
-  private startOptions(agent: Agent): StartOptions {
+  private startOptions(agent: Agent, rawAdoption = this.repo.libraryAdoption(agent.id)) {
     const ws = this.repo.workspace(agent.workspaceId);
     if (!ws) throw new RuntimeError("not_found", "Agent workspace not found");
     if (ws.unavailable) throw new RuntimeError("workspace_unavailable", ws.unavailable);
-    const rawAdoption = this.repo.libraryAdoption(agent.id);
     // Select the account once, including a pool lease, before resolving its extra resources.
     const accountAuth = rawAdoption?.accountAdditions
       ? this.agentHooks?.launchAuthForAgent?.(agent, rawAdoption)
@@ -2013,7 +2019,7 @@ export class AgentRuntime {
     this.checkAccountTransfer(agent, authLaunch, active?.accountTransfer);
     const mergedEnv = { ...authLaunch.env, ...agentEnv };
     const turnOrigin = active?.turn.origin;
-    return {
+    const opts: StartOptions = {
       cwd: ws.path,
       ...(turnOrigin ? { turnOrigin } : {}),
       model: agent.model,
@@ -2028,19 +2034,21 @@ export class AgentRuntime {
       ...(authLaunch.extraArgs.length > 0 ? { extraArgs: authLaunch.extraArgs } : {}),
       ...(authLaunch.binaryOverride ? { binaryOverride: authLaunch.binaryOverride } : {}),
     };
+    return { opts, authLaunch };
   }
 
-  private sessionNeedsUpdate(run: Run, agent: Agent): boolean {
+  private sessionNeedsUpdate(run: Run, agent: Agent, adoption = this.repo.libraryAdoption(agent.id)): boolean {
     const canReopenForAdoption =
       !agent.nativeRef ||
       Boolean(this.executorCapabilities(agent.executor, this.executors.adapter(agent.executor))?.resume);
     const adoptionDirty =
       canReopenForAdoption &&
       run.sessionAdoptionFingerprint !== null &&
-      run.sessionAdoptionFingerprint !== this.computeAdoptionFingerprint(agent);
+      run.sessionAdoptionFingerprint !== this.computeAdoptionFingerprint(agent, adoption);
     return (
       (run.sessionExecutor !== null && run.sessionExecutor !== agent.executor) ||
-      (run.sessionAuthFingerprint !== null && run.sessionAuthFingerprint !== this.computeAuthFingerprint(agent)) ||
+      (run.sessionAuthFingerprint !== null &&
+        run.sessionAuthFingerprint !== this.computeAuthFingerprint(agent, adoption)) ||
       adoptionDirty ||
       run.session?.needsResumeForTurn?.(run.turn?.turn.origin ?? "user", agent.permissionMode) ||
       run.permissionModeDirty ||
@@ -2054,7 +2062,7 @@ export class AgentRuntime {
   }
 
   buildStartOptions(agent: Agent): StartOptions {
-    return this.startOptions(agent);
+    return this.startOptions(agent).opts;
   }
 
   flushLiveState(): void {
@@ -2305,7 +2313,8 @@ export class AgentRuntime {
 
     const r = this.run(agentId);
     r.lastTouchedAt = this.now();
-    if (r.session && !this.sessionNeedsUpdate(r, agent)) {
+    const adoption = r.session ? this.repo.libraryAdoption(agentId) : undefined;
+    if (r.session && !this.sessionNeedsUpdate(r, agent, adoption)) {
       this.touchIdle(agentId);
       return { status: "warm" };
     }
@@ -2317,7 +2326,7 @@ export class AgentRuntime {
     this.evictExcessIdleSessions(agentId);
     this.prewarmingCount++;
     r.prewarming = true;
-    void this.ensureSession(agentId)
+    void this.ensureSession(agentId, undefined, adoption)
       .catch(() => {
         // Speculative prewarm failures are silent; real turn delivery handles & surfaces errors authoritatively.
       })
@@ -2419,25 +2428,31 @@ export class AgentRuntime {
   private async ensureSession(
     agentId: string,
     sessionOpts?: { forceFreshSession?: boolean; preserveNativeRefOnOpen?: boolean; forGoal?: boolean },
+    initialAdoption?: LibraryAdoption | null,
   ): Promise<AgentSession> {
     if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     const r = this.run(agentId);
     const forceFresh = Boolean(sessionOpts?.forceFreshSession);
-    while (r.effortUpdate) await r.effortUpdate;
+    while (r.effortUpdate) {
+      await r.effortUpdate;
+      initialAdoption = undefined;
+    }
     if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     if (r.starting) {
       if (!r.prewarming || (!forceFresh && !sessionOpts?.forGoal)) {
         return r.starting;
       }
       await r.starting.catch(() => null);
+      initialAdoption = undefined;
       if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     }
     const agent = this.agent(agentId);
+    const adoption = initialAdoption === undefined ? this.repo.libraryAdoption(agentId) : initialAdoption;
     if (
       !forceFresh &&
       r.session &&
       (r.turn?.dispatched ||
-        (!this.sessionNeedsUpdate(r, agent) && !(sessionOpts?.forGoal && r.session.goalNeedsResume?.())))
+        (!this.sessionNeedsUpdate(r, agent, adoption) && !(sessionOpts?.forGoal && r.session.goalNeedsResume?.())))
     )
       return r.session;
     const adapter = this.executors.adapter(agent.executor);
@@ -2448,13 +2463,14 @@ export class AgentRuntime {
         const selection: ModelSelection = { model: agent.model, effort: agent.effort, fast: agent.fast };
         const hooksCurrent = r.hooks.every((hook) => this.hookEnabled(agent, hook));
         const authCurrent =
-          r.sessionAuthFingerprint === null || r.sessionAuthFingerprint === this.computeAuthFingerprint(agent);
+          r.sessionAuthFingerprint === null ||
+          r.sessionAuthFingerprint === this.computeAuthFingerprint(agent, adoption);
         const canReopenForAdoption =
           !agent.nativeRef || Boolean(this.executorCapabilities(agent.executor, adapter)?.resume);
         const adoptionCurrent =
           !canReopenForAdoption ||
           r.sessionAdoptionFingerprint === null ||
-          r.sessionAdoptionFingerprint === this.computeAdoptionFingerprint(agent);
+          r.sessionAdoptionFingerprint === this.computeAdoptionFingerprint(agent, adoption);
         let configurationError: unknown;
         if (
           !forceFresh &&
@@ -2498,7 +2514,9 @@ export class AgentRuntime {
       }
       if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
 
-      const openFresh = async (): Promise<{
+      const openFresh = async (
+        launchAdoption = this.repo.libraryAdoption(agentId),
+      ): Promise<{
         session: AgentSession;
         opts: StartOptions;
         executor: ExecutorId;
@@ -2508,9 +2526,9 @@ export class AgentRuntime {
         openedSpeculativeFresh: boolean;
       }> => {
         const latest = this.agent(agentId);
-        let opts = this.startOptions(latest);
+        let { opts, authLaunch } = this.startOptions(latest, launchAdoption);
         const authEpochAtOpen = this.authEpochFor(latest.executor);
-        let adoptionFingerprint = this.computeAdoptionFingerprint(latest);
+        let adoptionFingerprint = this.computeAdoptionFingerprint(latest, launchAdoption);
         let opened: AgentSession;
         let usedResume = false;
         let openedSpeculativeFresh = forceFresh;
@@ -2543,8 +2561,9 @@ export class AgentRuntime {
             if (errCode === "session_expired" && latest.pendingExecutorSwitch?.resumeTargetRef) {
               this.fallbackExpiredSwitchResumeToFullContext(agentId, latest, r.turn);
               const refreshed = this.agent(agentId);
-              opts = this.startOptions(refreshed);
-              adoptionFingerprint = this.computeAdoptionFingerprint(refreshed);
+              launchAdoption = this.repo.libraryAdoption(agentId);
+              ({ opts, authLaunch } = this.startOptions(refreshed, launchAdoption));
+              adoptionFingerprint = this.computeAdoptionFingerprint(refreshed, launchAdoption);
               usedResume = false;
               opened = await adapter.start(opts);
             } else if (isUndeliveredEmptyFirstTurnRef) {
@@ -2599,8 +2618,9 @@ export class AgentRuntime {
                 ),
               );
               const refreshed = this.agent(agentId);
-              opts = this.startOptions(refreshed);
-              adoptionFingerprint = this.computeAdoptionFingerprint(refreshed);
+              launchAdoption = this.repo.libraryAdoption(agentId);
+              ({ opts, authLaunch } = this.startOptions(refreshed, launchAdoption));
+              adoptionFingerprint = this.computeAdoptionFingerprint(refreshed, launchAdoption);
               usedResume = false;
               opened = await adapter.start(opts);
             } else if (
@@ -2644,8 +2664,9 @@ export class AgentRuntime {
         // Snapshot native auth/config file mtimes after the adapter finishes opening so
         // startup writes by the CLI itself (e.g. Codex adding a new [projects.<cwd>] entry
         // to config.toml) do not immediately trigger a bogus close + resume before Turn 1.
-        // Keeping `authEpochAtOpen` and `latest` preserves detection of concurrent Host auth switches.
-        const authFingerprint = this.computeAuthFingerprint(latest, undefined, authEpochAtOpen);
+        // Keep the actual launch binding. Resolving it again after the await
+        // could label a session opened with the previous account as current.
+        const authFingerprint = this.computeAuthFingerprint(latest, launchAdoption, authEpochAtOpen, authLaunch);
         return {
           session: opened,
           opts,
@@ -2665,7 +2686,7 @@ export class AgentRuntime {
         adoptionFingerprint: openedAdoptionFp,
         usedResume,
         openedSpeculativeFresh,
-      } = await openFresh();
+      } = await openFresh(previous ? undefined : adoption);
       let effectivePermissionMode: PermissionMode = opts.permissionMode;
 
       // Reconcile any permissionMode change that arrived while the session was still starting.
@@ -3173,10 +3194,12 @@ export class AgentRuntime {
     const r = this.run(agentId);
     if (this.closing || this.draining || r.turn !== active) return;
     try {
+      let initialAdoption: LibraryAdoption | null | undefined;
       if (!options?.forceFreshSession) {
         this.resolvePoolLeaseBeforeTurn(agentId, active);
         const currentAgent = this.agent(agentId);
-        const currentAuthFp = this.computeAuthFingerprint(currentAgent);
+        initialAdoption = this.repo.libraryAdoption(agentId);
+        const currentAuthFp = this.computeAuthFingerprint(currentAgent, initialAdoption);
         const meta = this.authRecoveryMeta.get(agentId);
         const authFpChanged = Boolean(meta?.lastSuccessAuthFp && meta.lastSuccessAuthFp !== currentAuthFp);
         const isAutoResume = active.turn.origin === "auto_resume";
@@ -3205,9 +3228,9 @@ export class AgentRuntime {
           ?.auth?.accounts.filter((account) => account.isActive)
           .map((account) => [account.provider, account.id, account.workspaceAccountId, account.organizationId]);
       const sharedLogin = intended?.route === "native_default" ? JSON.stringify(activeLogin()) : null;
-      const verifyAccount = () => {
+      const verifyAccount = (adoption: LibraryAdoption | null) => {
         const latest = this.agent(agentId);
-        const launch = this.agentHooks?.launchAuthForAgent?.(latest, null);
+        const launch = this.agentHooks?.launchAuthForAgent?.(latest, adoption);
         this.checkAccountTransfer(latest, launch, active.accountTransfer);
         const actual = launch?.accountRoute;
         if (
@@ -3229,7 +3252,8 @@ export class AgentRuntime {
               active.turn.poolRecovery.poolRevision !==
                 (this.agentHooks?.accountPools?.get(actual.poolId)?.configRevision ?? null))) ||
           JSON.stringify(actual) !== JSON.stringify(intended) ||
-          (r.sessionAuthFingerprint && r.sessionAuthFingerprint !== this.computeAuthFingerprint(latest))
+          (r.sessionAuthFingerprint &&
+            r.sessionAuthFingerprint !== this.computeAuthFingerprint(latest, adoption, undefined, launch))
         ) {
           throw new RuntimeError("invalid", "Account changed before dispatch. Review the selection before sending.");
         }
@@ -3271,24 +3295,37 @@ export class AgentRuntime {
         : active.initialGoal
           ? { forGoal: true }
           : undefined;
-      let session = await this.ensureSession(agentId, sessionOpts);
+      let session = await this.ensureSession(agentId, sessionOpts, initialAdoption);
       if (!active.allowArchived && this.repo.agent(agentId)?.archived) {
         this.closeIdle(agentId);
         return;
       }
       if (this.closing || this.draining || r.turn !== active || r.session !== session) return;
-      // Settings may have changed while the native session opened.
-      while (this.sessionNeedsUpdate(r, this.agent(agentId)) || (active.initialGoal && session.goalNeedsResume?.())) {
-        session = await this.ensureSession(agentId, sessionOpts);
-        if (this.closing || this.draining || r.turn !== active || r.session !== session) return;
-      }
       timing?.("sessionReady", performance.now() - preparing);
       const resolvedAttachments = await attachmentsPromise;
-      if (!active.allowArchived && this.repo.agent(agentId)?.archived) {
-        this.closeIdle(agentId);
-        return;
+      // Never carry a parsed Library snapshot across an await into a new
+      // authorization decision. Share it only within this synchronous stage.
+      const dispatchState = () => {
+        const agent = this.agent(agentId);
+        if (!active.allowArchived && agent.archived) {
+          this.closeIdle(agentId);
+          return null;
+        }
+        if (this.closing || this.draining || r.turn !== active || r.session !== session || active.stopTimer)
+          return null;
+        const adoption = this.repo.libraryAdoption(agentId);
+        return {
+          agent,
+          adoption,
+          reopen: this.sessionNeedsUpdate(r, agent, adoption) || (active.initialGoal && session.goalNeedsResume?.()),
+        };
+      };
+      let state = dispatchState();
+      while (state?.reopen) {
+        session = await this.ensureSession(agentId, sessionOpts, state.adoption);
+        state = dispatchState();
       }
-      if (this.closing || this.draining || r.turn !== active || r.session !== session || active.stopTimer) return;
+      if (!state) return;
       if (active.initialGoal) {
         if (!session.updateGoal) throw new RuntimeError("unsupported", "Native goals unavailable");
         // The active goal itself starts work. A second send would double-submit the prompt.
@@ -3296,7 +3333,7 @@ export class AgentRuntime {
         if (nativeId && session.nativeRef()?.nativeId !== nativeId)
           throw new RuntimeError("invalid", "Native session changed");
         this.scheduling?.verifyDispatchAllowed?.(active.turn.id);
-        verifyAccount();
+        verifyAccount(state.adoption);
         active.dispatched = true;
         r.changingGoal = "activate";
         try {
@@ -3331,7 +3368,7 @@ export class AgentRuntime {
         return;
       }
       const pendingCarried = this.repo.pendingCarriedContext(agentId);
-      const latestAgentBeforeSend = this.agent(agentId);
+      let latestAgentBeforeSend = state.agent;
       const shouldSkipCarried = Boolean(
         pendingCarried &&
           (pendingCarried.skipContext ||
@@ -3347,7 +3384,39 @@ export class AgentRuntime {
         !carriedToInject && active.deferredCarriedBundle && active.deferredCarriedBundle.markdown.trim().length > 0
           ? active.deferredCarriedBundle
           : null;
-      const currentAdoption = this.repo.libraryAdoption(agentId);
+      const carriedBoundaryTurnId = carriedToInject?.bundle.upToTurnId ?? speculativeBundle?.upToTurnId ?? null;
+      const priorCarryPlan = selectPriorInterruptedTurns({
+        turnsBefore: (before, limit) => this.repo.recentTurnsBefore(agentId, before, limit),
+        itemsForTurn: (turnId) => this.repo.itemsForTurns(agentId, [turnId], false),
+        currentTurn: active.turn,
+        currentInput: input,
+        executor: latestAgentBeforeSend.executor,
+        carriedBoundaryTurnId,
+      });
+      let resolvedCarried: ResolvedAttachment[] = [];
+      if (priorCarryPlan.attachmentsToCarry.length) {
+        resolvedCarried = (
+          await Promise.all(
+            priorCarryPlan.attachmentsToCarry.map(async (ref) => {
+              try {
+                const [resolved] = (await this.resolveAttachmentsFor(agentId, [ref])) ?? [];
+                return resolved ?? null;
+              } catch {
+                // Skip unresolvable historical attachments rather than failing the current turn.
+                return null;
+              }
+            }),
+          )
+        ).filter((item): item is ResolvedAttachment => item !== null);
+        state = dispatchState();
+        while (state?.reopen) {
+          session = await this.ensureSession(agentId, sessionOpts, state.adoption);
+          state = dispatchState();
+        }
+        if (!state) return;
+        latestAgentBeforeSend = state.agent;
+      }
+      const currentAdoption = state.adoption;
       const currentAdoptionFp = this.computeAdoptionFingerprint(latestAgentBeforeSend, currentAdoption);
       const pendingAdoptionRefreshAt = currentAdoption?.promptContextRefreshPending
         ? (currentAdoption.adoptedAt ?? null)
@@ -3359,33 +3428,6 @@ export class AgentRuntime {
         currentAdoption.instructions.trim().length > 0
           ? `<ramulus-library-context>\n${currentAdoption.instructions.trim()}\n</ramulus-library-context>`
           : "";
-      const carriedBoundaryTurnId = carriedToInject?.bundle.upToTurnId ?? speculativeBundle?.upToTurnId ?? null;
-      const priorCarryPlan = selectPriorInterruptedTurns({
-        turnsBefore: (before, limit) => this.repo.recentTurnsBefore(agentId, before, limit),
-        itemsForTurn: (turnId) => this.repo.itemsForTurns(agentId, [turnId], false),
-        currentTurn: active.turn,
-        currentInput: input,
-        executor: latestAgentBeforeSend.executor,
-        carriedBoundaryTurnId,
-      });
-      const resolvedCarried: ResolvedAttachment[] = (
-        await Promise.all(
-          priorCarryPlan.attachmentsToCarry.map(async (ref) => {
-            try {
-              const [resolved] = (await this.resolveAttachmentsFor(agentId, [ref])) ?? [];
-              return resolved ?? null;
-            } catch {
-              // Skip unresolvable historical attachments rather than failing the current turn.
-              return null;
-            }
-          }),
-        )
-      ).filter((item): item is ResolvedAttachment => item !== null);
-      if (priorCarryPlan.attachmentsToCarry.length > 0 && !active.allowArchived && this.repo.agent(agentId)?.archived) {
-        this.closeIdle(agentId);
-        return;
-      }
-      if (this.closing || this.draining || r.turn !== active || r.session !== session || active.stopTimer) return;
       const combinedAttachments: ResolvedAttachment[] = [...resolvedCarried, ...(resolvedAttachments ?? [])];
       const includedAttIds = new Set(combinedAttachments.map((a) => a.id));
       const includedAttShas = new Set(combinedAttachments.map((a) => a.sha256));
@@ -3439,7 +3481,7 @@ export class AgentRuntime {
           turnInput.attachments = [...combinedAttachments, correction.image];
         }
       }
-      verifyAccount();
+      verifyAccount(currentAdoption);
       if (timing) active.liveSendStarted = performance.now();
       active.dispatched = true;
       await session.send(turnInput);
@@ -3502,7 +3544,8 @@ export class AgentRuntime {
             const latestAdoption = this.repo.libraryAdoption(agentId);
             if (
               latestAdoption?.promptContextRefreshPending &&
-              (latestAdoption.adoptedAt ?? null) === pendingAdoptionRefreshAt
+              (latestAdoption.adoptedAt ?? null) === pendingAdoptionRefreshAt &&
+              this.computeAdoptionFingerprint(this.agent(agentId), latestAdoption) === currentAdoptionFp
             ) {
               const { promptContextRefreshPending: _cleared, ...rest } = latestAdoption;
               this.repo.saveLibraryAdoption?.(agentId, rest);
@@ -6072,6 +6115,27 @@ export class AgentRuntime {
     return { parentAgentId: ownerAgentId, parentTurn: r.turn };
   }
 
+  private persistedSubagent(ownerAgentId: string, nativeId: string): Agent | null {
+    // A supported lookup returning null is conclusive, even on the very
+    // first frame for a child. Only legacy stores need the full inventory.
+    if (this.repo.nativeSubagentAgent) {
+      try {
+        return this.repo.nativeSubagentAgent(ownerAgentId, nativeId);
+      } catch (error) {
+        // Older stores can fail extraction on an unrelated malformed row.
+        // Their inventory reader skips those rows. Propagate other failures.
+        if (!(error instanceof Error && /malformed JSON/i.test(error.message))) throw error;
+      }
+    }
+    return (
+      this.repo
+        .agents()
+        .find(
+          (agent) => agent.nativeSubagent?.ownerAgentId === ownerAgentId && agent.nativeSubagent.nativeId === nativeId,
+        ) ?? null
+    );
+  }
+
   /**
    * Ensures a Host-projected child Agent, active Turn, and parent `subagent` Item exist for a
    * native subagent. Must be called inside `this.repo.write()`.
@@ -6102,12 +6166,7 @@ export class AgentRuntime {
     let childAgent: Agent | null = sub ? this.repo.agent(sub.childAgentId) : null;
 
     if (!sub) {
-      const persisted =
-        this.repo.nativeSubagentAgent?.(ownerAgentId, subagentId) ??
-        this.repo
-          .agents()
-          .find((a) => a.nativeSubagent?.ownerAgentId === ownerAgentId && a.nativeSubagent.nativeId === subagentId) ??
-        null;
+      const persisted = this.persistedSubagent(ownerAgentId, subagentId);
       // An ACP child can emit content under its launch call before the session
       // announcement. Promote only that exact call's card in this parent turn.
       const callId = opts.parentToolCallId;
@@ -6379,6 +6438,7 @@ export class AgentRuntime {
           this.saveItem({ ...i, streaming: false });
         }
         if (i.kind === "tool_call" && i.status === "running") {
+          this.commandOutputs?.complete(i.agentId, i.id, i.exitCode);
           const activeSpill = this.toolSpills.get(i.id);
           if (activeSpill) {
             this.toolSpills.delete(i.id);
@@ -7386,7 +7446,7 @@ export class AgentRuntime {
         const resolved = this.resolveToolTarget(agentId, ev.callId, ev.subagentId);
         if (!resolved) return;
         const cur = this.item(resolved.targetAgentId, resolved.itemId);
-        if (cur?.kind !== "tool_call") return;
+        if (cur?.kind !== "tool_call" || cur.status !== "running") return;
         if (
           ev.toolKind !== undefined ||
           ev.title !== null ||
@@ -7399,17 +7459,20 @@ export class AgentRuntime {
           const nextDiffs = ev.diffs ? compactFileDiffs(ev.diffs) : cur.diffs;
           const boundedInput = ev.input !== undefined ? compactToolInput(ev.input) : cur.input;
           const nextInput = stripRedundantEditToolInput(nextToolKind, boundedInput, nextDiffs);
-          this.repo.write(() =>
-            this.saveItem({
-              ...cur,
-              toolKind: nextToolKind,
-              title: ev.title || cur.title,
-              input: nextInput,
-              diffs: nextDiffs,
-              ...(ev.locations != null ? { locations: ev.locations } : {}),
-              ...(ev.nestedCalls != null ? { nestedCalls: ev.nestedCalls } : {}),
-            }),
-          );
+          const next = {
+            ...cur,
+            toolKind: nextToolKind,
+            title: ev.title || cur.title,
+            input: nextInput,
+            diffs: nextDiffs,
+            ...(ev.locations != null ? { locations: ev.locations } : {}),
+            ...(ev.nestedCalls != null ? { nestedCalls: ev.nestedCalls } : {}),
+          };
+          // Older adapters repeat the entire nested list with each progress
+          // frame. Suppress only an identical projection, never the text below.
+          if (ev.nestedCalls == null || !isDeepStrictEqual(cur, next)) {
+            this.repo.write(() => this.saveItem(next));
+          }
         }
         if (ev.outputDelta) await this.grow(this.item(resolved.targetAgentId, cur.id) ?? cur, "output", ev.outputDelta);
         return;
@@ -7418,8 +7481,8 @@ export class AgentRuntime {
         const resolved = this.resolveToolTarget(agentId, ev.callId, ev.subagentId);
         if (!resolved) return;
         const cur = this.item(resolved.targetAgentId, resolved.itemId);
-        if (cur?.kind !== "tool_call") return;
-        if (resolved.targetAgentId === agentId && cur.status === "running") t?.liveObservation?.pace.progress();
+        if (cur?.kind !== "tool_call" || cur.status !== "running") return;
+        if (resolved.targetAgentId === agentId) t?.liveObservation?.pace.progress();
         const activeSpill = this.toolSpills.get(cur.id);
         this.toolSpills.delete(cur.id);
         let preview: string;
@@ -7429,23 +7492,29 @@ export class AgentRuntime {
           preview = activeSpill.spill.preview();
           truncated = true;
           totalBytes = activeSpill.spill.totalBytes;
-          void activeSpill.spill.finish().catch(() => {});
+          await activeSpill.spill.finish();
         } else {
           const rawFull = ev.output ?? cur.output;
-          if (rawFull && !this.commandOutputs?.snapshot?.(resolved.targetAgentId, cur.id)) {
+          if (ev.output !== null && this.commandOutputs?.reconcile) {
+            this.commandOutputs.reconcile(resolved.targetAgentId, cur.id, rawFull);
+          } else if (rawFull && !this.commandOutputs?.snapshot?.(resolved.targetAgentId, cur.id)) {
             this.commandOutputs?.append(resolved.targetAgentId, cur.id, rawFull);
           }
           const result = truncateToolOutput(rawFull);
           preview = result.preview;
           truncated = result.truncated;
           totalBytes = result.totalBytes;
-          if (truncated) {
+          if (truncated || (activeSpill && this.toolOutputs)) {
             await this.toolOutputs?.writeFullAsync(resolved.targetAgentId, cur.id, rawFull);
           } else if (activeSpill) {
-            void activeSpill.spill.finish().catch(() => {});
+            await activeSpill.spill.finish();
           }
         }
-        this.commandOutputs?.complete(resolved.targetAgentId, cur.id, ev.status === "completed" ? 0 : 1);
+        this.commandOutputs?.complete(
+          resolved.targetAgentId,
+          cur.id,
+          ev.exitCode ?? (ev.status === "completed" ? 0 : 1),
+        );
         const finalNestedCalls =
           ev.nestedCalls != null
             ? ev.nestedCalls
@@ -7897,6 +7966,7 @@ export class AgentRuntime {
         this.saveItem({ ...i, streaming: false });
       if (i.kind === "tool_call" && i.status === "running") {
         if (status !== "completed") openToolNames.push(i.title.trim() || i.toolKind);
+        this.commandOutputs?.complete(i.agentId, i.id, i.exitCode);
         const activeSpill = this.toolSpills.get(i.id);
         if (activeSpill) {
           this.toolSpills.delete(i.id);

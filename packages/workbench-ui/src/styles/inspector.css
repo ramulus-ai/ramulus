@@ -309,7 +309,7 @@
   height: 14px;
 }
 
-.app[data-right-seat="sheet"] .rb-tabs .rtab-track:has(.rtab-btn:nth-of-type(4)) .rtab-btn > .i {
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-many-tabs] .rtab-btn > .i {
   display: none;
 }
 

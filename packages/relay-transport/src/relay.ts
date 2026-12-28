@@ -25,6 +25,7 @@ import {
   RELAY_FRAME_BYTES,
   RELAY_HOST_AUTH_HEADER,
   RELAY_HOST_SESSIONS,
+  RELAY_IDLE_TIMEOUT_MS,
   RELAY_PING,
   RELAY_PING_INTERVAL_MS,
   RELAY_PONG,
@@ -289,6 +290,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
     stop: AbortController;
     pingTimer: ReturnType<typeof setTimeout> | null;
     lastDataAt: number;
+    lastWriteAt: number;
     pongDueAt: number;
     pongTimer: ReturnType<typeof setTimeout> | null;
     pongWaiters: Array<{ resolve: (rttMs: number) => void; reject: (err: Error) => void }>;
@@ -359,8 +361,14 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
       if (session.disposed || session.suspendedUntil) return;
       // Re-evaluate only when due, without allocating a timer per frame.
       // Outgoing writes alone cannot prove the connection is still alive.
-      const silence = Date.now() - Math.max(session.lastDataAt, session.lastPongAt ?? 0);
-      const remaining = pingIntervalMs - Math.max(0, silence);
+      // The passive reaper only sees traffic from this device. Bound the
+      // deferral on a one-way stream, counting real sends (including credit).
+      const now = Date.now();
+      const silence = now - Math.max(session.lastDataAt, session.lastPongAt ?? 0);
+      const remaining = Math.min(
+        pingIntervalMs - Math.max(0, silence),
+        RELAY_IDLE_TIMEOUT_MS / 2 - Math.max(0, now - session.lastWriteAt),
+      );
       if (remaining <= 0) sendKeepalivePing(session);
       startKeepalive(session, remaining > 0 ? remaining : pingIntervalMs);
     }, delay);
@@ -406,6 +414,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
       session.pingSentAt = now;
       try {
         session.socket.send(RELAY_PING);
+        session.lastWriteAt = Date.now();
       } catch {
         disposeSession(session, new Error("Relay ping send failed"));
         return;
@@ -464,6 +473,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
         if (s.socket.readyState === WebSocket.OPEN) {
           try {
             s.socket.send(RELAY_PONG);
+            s.lastWriteAt = Date.now();
           } catch {
             // Ignore close race
           }
@@ -483,7 +493,12 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
         stop.signal,
         opening,
         hostPublicKey,
-        { onTextMessage },
+        {
+          onTextMessage,
+          onWrite: () => {
+            if (sessionRef) sessionRef.lastWriteAt = Date.now();
+          },
+        },
         useNoiseIk && verifiedNoiseIkPub
           ? {
               noiseIk: {
@@ -523,6 +538,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
         pongTimer: null,
         pongDueAt: 0,
         lastDataAt: Date.now(),
+        lastWriteAt: Date.now(),
         pongWaiters: [],
         idleTimer: null,
         suspendedUntil: 0,

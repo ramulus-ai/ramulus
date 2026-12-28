@@ -1,8 +1,11 @@
 import { createHash, createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Command, CompanionRoutes, type HostRoute, Routes } from "@ramulus/core";
+import { serve } from "@hono/node-server";
+import { createHostClient } from "@ramulus/client";
+import { Command, CompanionRoutes, type HostRoute, RelayUploadManifest, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PeerHostManagerOptions } from "../../connections/peers.ts";
 import { createHost } from "../../host.ts";
@@ -27,6 +30,7 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
       routes?: readonly HostRoute[];
       peerRouteFetch?: PeerHostManagerOptions["routeFetch"];
       privateWakeCoalesceMs?: number;
+      relayUploads?: boolean;
     } = {},
   ) {
     const dir = mkdtempSync(join(tmpdir(), `ramulus-companion-stage3-${label}-`));
@@ -48,12 +52,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
         probeOnStart: false,
         ...(opts.routes ? { routes: opts.routes } : {}),
         ...(opts.peerRouteFetch ? { peerRouteFetch: opts.peerRouteFetch } : {}),
-        ...(opts.pushGatewayUrl
-          ? {
-              env: { RAMULUS_PUSH_GATEWAY_URL: opts.pushGatewayUrl },
-              pushFetch: opts.fetchImpl ?? fetch,
-            }
-          : {}),
+        env: {
+          ...(opts.relayUploads ? { RAMULUS_RELAY_UPLOADS: "1" } : {}),
+          ...(opts.pushGatewayUrl ? { RAMULUS_PUSH_GATEWAY_URL: opts.pushGatewayUrl } : {}),
+        },
+        ...(opts.pushGatewayUrl ? { pushFetch: opts.fetchImpl ?? fetch } : {}),
         runtime: {
           ...(opts.now ? { now: opts.now } : {}),
         },
@@ -412,6 +415,64 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     });
     expect(forbiddenRelayHttp.status).toBe(403);
 
+    const attachmentRoute = CompanionRoutes.companionRelayDelegationAttachments(delegationId);
+    const legacy = {
+      name: "relay-input.txt",
+      mime: "text/plain",
+      sizeBytes: downloadedBuf.byteLength,
+      sha256: attSha,
+      contentBase64: downloadedBuf.toString("base64"),
+    };
+    const postAttachment = (data: typeof legacy) =>
+      hostB.http(attachmentRoute, { method: "POST", body: JSON.stringify(data) });
+    expect((await postAttachment(legacy)).status).toBe(200);
+    const agentWrite = await hostB.agentApp.request(attachmentRoute, {
+      method: "POST",
+      headers: { authorization: `Ramulus-Agent ${bTok}`, "content-type": "application/json" },
+      body: JSON.stringify(legacy),
+    });
+    expect(agentWrite.status).toBe(403);
+    const replacement = Buffer.alloc(downloadedBuf.length);
+    const other = {
+      ...legacy,
+      sha256: createHash("sha256").update(replacement).digest("hex"),
+      contentBase64: replacement.toString("base64"),
+    };
+    for (const data of [other, { ...legacy, name: "extra.txt" }, { ...legacy, mime: "application/json" }]) {
+      const rejected = await postAttachment(data);
+      expect(rejected.ok).toBe(false);
+      expect(rejected.status).toBeLessThan(500);
+    }
+    const stage = join(
+      hostB.dir,
+      "host",
+      "state",
+      "companions",
+      companionB,
+      "delegations",
+      delegationId,
+      "attachments",
+    );
+    expect(existsSync(join(stage, "extra.txt"))).toBe(false);
+    expect(readFileSync(join(stage, legacy.name))).toEqual(downloadedBuf);
+    const badRef = await hostA.cmd("companion.delegate.relayDeliverResult", {
+      delegationId,
+      version: 3,
+      status: "completed",
+      resultArtifacts: [
+        {
+          name: legacy.name,
+          mime: legacy.mime,
+          sizeBytes: legacy.sizeBytes,
+          sha256: attSha,
+          immutableRelPath: "attachments/relay-input.txt",
+        },
+      ],
+    });
+    expect(badRef.status).toBe("rejected");
+    expect(badRef.error?.code).toBe("integrity_error");
+    expect(hostA.host.repo.companionDelegation(delegationId)?.resultArtifacts).toEqual([]);
+
     // Host B completes with an artifact -> client downloads & calls companion.delegate.relayDeliverResult on Host A
     const outBytes = Buffer.from("relayed-artifact-ok", "utf8");
     const outSha = createHash("sha256").update(outBytes).digest("hex");
@@ -452,6 +513,13 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
             sha256: outSha,
             contentBase64: artBuf.toString("base64"),
           },
+          {
+            name: "empty.txt",
+            mime: "text/plain",
+            sizeBytes: 0,
+            sha256: createHash("sha256").digest("hex"),
+            contentBase64: "",
+          },
         ],
       },
       undefined,
@@ -463,11 +531,144 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     );
     expect(deliverRes.status).toBe("accepted");
 
+    const published = hostA.host.repo
+      .companionDelegation(delegationId)!
+      .resultArtifacts.find((f) => f.name === "empty.txt")!;
+    expect(readFileSync(join(hostA.dir, "host", published.immutableRelPath))).toHaveLength(0);
+
     const aWake = await hostA.adapter.waitForSend(1);
     expect(aWake.sent[0]!.text).toContain("Relay execution done");
     aWake.emit({ type: "turn.done", status: "completed", message: null });
     expect(hostA.host.repo.companionDelegation(delegationId)?.status).toBe("completed");
   });
+
+  it("keeps new resumable transfer negotiation off by default", async () => {
+    const { app, host } = await setupHost("default");
+    const response = await app.request(CompanionRoutes.companionRelayTransfer, {
+      method: "POST",
+      headers: { authorization: `Bearer ${host.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ op: "capabilities" }),
+    });
+    expect(response.status).toBe(404);
+  });
+
+  it("resumes a large two-way client relay across two HTTP Hosts and recovers the same receipt", async () => {
+    async function connect(label: string) {
+      const node = await setupHost(label, { privateWakeCoalesceMs: 25, relayUploads: true });
+      const server = await new Promise<Server>((resolve) => {
+        const s = serve({ fetch: node.app.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(s as Server));
+      });
+      cleanups.push(async () => {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing loopback address");
+      node.host.setBoundPort(address.port);
+      const client = createHostClient({ baseUrl: `http://127.0.0.1:${address.port}`, token: node.host.token });
+      const transfer = client.companion?.relayTransfer;
+      if (!transfer) throw new Error("Missing transfer method");
+      return { ...node, client, transfer, id: node.host.snapshot().primaryCompanionId! };
+    }
+    const a = await connect("source");
+    const b = await connect("target");
+    const input = Buffer.alloc(768 * 1024 + 3, 91);
+    const output = Buffer.alloc(768 * 1024 + 19, 77);
+    const meta = (path: string, bytes: Buffer) => ({
+      path,
+      name: path,
+      sizeBytes: bytes.length,
+      mime: "application/octet-stream",
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    });
+    writeFileSync(join(a.dir, "companions", "ramulus", "sample.bin"), input);
+    const started = await a.cmd("companion.delegate.start", {
+      fromCompanionId: a.id,
+      toCompanion: { hostId: b.host.hostId, dataEpoch: b.host.identity.identity.dataEpoch, companionId: b.id },
+      title: "Round trip",
+      brief: "Review the fixture",
+      attachments: [meta("sample.bin", input)],
+    });
+    expect(started.status).toBe("accepted");
+    const id = started.result!.delegationId!;
+    const delegation = a.host.repo.companionDelegation(id)!;
+    expect(delegation.transportMode).toBe("client_relay");
+    const path = (node: typeof a, ...children: string[]) =>
+      join(node.dir, "host", "state", "companions", node.id, "delegations", id, ...children);
+    const relay = async (source: typeof a, target: typeof b, direction: "accept" | "result") => {
+      const d = source.host.repo.companionDelegation(id)!;
+      const files = direction === "accept" ? d.attachments : d.resultArtifacts;
+      const manifest = RelayUploadManifest.parse({ ...d, files, direction });
+      expect(await source.transfer({ op: "capabilities" })).toMatchObject({ protocol: 1 });
+      const session = await target.transfer({ op: "begin", manifest });
+      if (session.op !== "begin") throw new Error("Missing session");
+      const uploadId = session.uploadId;
+      let offset = 0;
+      while (offset < files[0]!.sizeBytes) {
+        const chunk = await source.transfer({ op: "read", manifest, index: 0, offset });
+        if (chunk.op !== "read") throw new Error("Missing chunk");
+        const ack = await target.transfer({ ...chunk, op: "append", uploadId });
+        if (ack.op !== "append" || ack.offset <= offset) throw new Error("Missing progress");
+        if (!offset) {
+          // Reconnect after losing the first acknowledgement.
+          expect(await target.transfer({ op: "resume", manifest })).toMatchObject({
+            op: "resume",
+            uploadId,
+            offsets: [ack.offset],
+          });
+          expect(await target.transfer({ ...chunk, op: "append", uploadId })).toEqual(ack);
+        }
+        offset = ack.offset;
+      }
+      return uploadId;
+    };
+    const relayUploadId = await relay(a, b, "accept");
+    const accept = () =>
+      b.client.command("companion.delegate.relayAccept", { delegation, relayUploadId }, "relay-request-test");
+    const receipt = await accept();
+    expect(receipt).toMatchObject({ status: "accepted" });
+    expect(await b.client.getReceipt?.(receipt.commandId)).toEqual(receipt);
+    expect(await accept()).toEqual(receipt);
+    expect(readFileSync(path(b, "attachments", "sample.bin")).equals(input)).toBe(true);
+    const session = await b.adapter.waitForSend(1);
+    const token = (session.options.env as Record<string, string>).RAMULUS_AGENT_TOKEN!;
+    const denied = await b.agentApp.request(CompanionRoutes.companionRelayTransfer, {
+      method: "POST",
+      headers: { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ op: "capabilities" }),
+    });
+    expect(denied.status).toBe(403);
+    writeFileSync(path(b, "output.bin"), output);
+    const report = await b.agentCmd(token, "companion.delegate.report", {
+      companionId: b.id,
+      delegationId: id,
+      status: "completed",
+      summary: "Reviewed",
+      artifacts: [meta("output.bin", output)],
+    });
+    expect(report.status).toBe(200);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    const resultId = await relay(b, a, "result");
+    const result = b.host.repo.companionDelegation(id)!;
+    const reply = await a.client.command(
+      "companion.delegate.relayDeliverResult",
+      {
+        delegationId: id,
+        version: result.version,
+        status: "completed",
+        resultSummary: result.resultSummary,
+        relayUploadId: resultId,
+        resultArtifacts: result.resultArtifacts,
+      },
+      "relay-result-test",
+    );
+    expect(reply).toMatchObject({ status: "accepted" });
+    expect(await a.client.getReceipt?.(reply.commandId)).toEqual(reply);
+    expect(readFileSync(path(a, "artifacts", "output.bin")).equals(output)).toBe(true);
+    expect(a.host.repo.companionDelegation(id)?.status).toBe("completed");
+  }, 30_000);
 
   it("exercises all declarative trigger channels, 5-stage anti-storm pipeline, Relay webhooks, readonly_triage, turn silence, and redacted NotificationDelivery", async () => {
     const pushRequests: Array<Record<string, unknown>> = [];

@@ -42,7 +42,7 @@ import {
   rootOf,
 } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
-import { useWorkspaceFiles } from "../model/workspace-files.ts";
+import { useWorkspaceFileSearch } from "../model/workspace-files.ts";
 import { type Seats, useFormTier, useShell, useStageSplitCapability } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { TAB_DRAG_TYPE, treeKeyDown } from "../shell/TreeRow.tsx";
@@ -171,11 +171,19 @@ export const WorkbenchRight = memo(function WorkbenchRight({
   const workspaceId = ws?.id;
   const unavailable = ws?.unavailable;
   const connection = useHostTree((s) => (workspaceId && store.connectionForWorkspace?.(workspaceId)) || s.connection);
-  const needsChanges = visible && (tab === "files" || tab === "changes");
+  const wsSource = useWorkspaceHostSource(workspaceId);
+  // Keep the visible workspace in the reconnect handshake. The store schedules
+  // one fresh read on open, even when the cached Changes page is still warm.
+  const watchChanges =
+    visible &&
+    (tab === "files" || tab === "changes") &&
+    !unavailable &&
+    connection !== "unauthorized" &&
+    (!store.directory || wsSource?.enabled);
   useEffect(() => {
-    if (!needsChanges || !workspaceId || unavailable || connection !== "live") return;
+    if (!watchChanges || !workspaceId) return;
     return store.watchWorkspaceChanges?.(workspaceId);
-  }, [connection, needsChanges, store, unavailable, workspaceId]);
+  }, [watchChanges, store, workspaceId]);
   useEffect(() => {
     // File marks, the Changes panel, and its badge share a single read and workspace watcher.
     if (!visible || (tab !== "files" && tab !== "changes") || !workspaceId || unavailable || connection !== "live")
@@ -192,7 +200,6 @@ export const WorkbenchRight = memo(function WorkbenchRight({
   }, [connection, store, tab, unavailable, visible, workspaceId]);
 
   const host = useHostTree((s) => s.host);
-  const wsSource = useWorkspaceHostSource(ws?.id ?? null);
   const changesBranch = useHostTree((s) => (workspaceId ? s.changesByWorkspace[workspaceId]?.data?.branch : undefined));
   const showWorkspaceCard = tab === "files" || tab === "changes";
   const panelRef = useRef<HTMLDivElement>(null);
@@ -778,7 +785,7 @@ export const FilesPanel = memo(function FilesPanel({
   const tree = useRef<HTMLDivElement>(null);
   const closing = useRef<{ top: number; rows: Element[] } | null>(null);
   const needle = q ? deferredQ.trim().toLowerCase() : "";
-  const search = useWorkspaceFiles(wsId, visible && !!needle && !unavailable);
+  const search = useWorkspaceFileSearch(wsId, visible && !!needle && !unavailable, needle);
   const dirtyPaths = useDirtyFilePaths(wsId);
   const connection = useHostTree((s) => host.connectionForWorkspace?.(wsId) ?? s.connection);
   const changedFiles = useHostTree((s) => s.changesByWorkspace[wsId]?.data?.files ?? null);
@@ -1373,14 +1380,7 @@ export const FilesPanel = memo(function FilesPanel({
     void reloadFeedback.run(() => (needle ? search.retry() : refreshLoadedDirs(undefined, true)));
   };
 
-  const searchMatches = useMemo(() => {
-    if (!needle || !search.files) return [];
-    const out: FileEntry[] = [];
-    for (const file of search.files) {
-      if (file.path.toLowerCase().includes(needle)) out.push(file);
-    }
-    return out;
-  }, [needle, search.files]);
+  const searchMatches = search.matches;
 
   const { items: flatTreeItems, count } = useMemo(() => {
     const items: FlatFileTreeItem[] = [];
@@ -1729,7 +1729,17 @@ export const FilesPanel = memo(function FilesPanel({
       {needle && search.limited ? (
         <div className="ftree-foot is-warn" role="status">
           <Icon name="info" cls="xs" />
-          <span>{t("right.searchLimited")}</span>
+          <span className="grow">{t("right.searchLimited")}</span>
+          {search.more ? (
+            <button
+              className="btn xs ghost"
+              type="button"
+              disabled={!search.live || search.refreshing}
+              onClick={search.more}
+            >
+              {t("tree.showMore")}
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>

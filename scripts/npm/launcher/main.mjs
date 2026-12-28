@@ -4,7 +4,6 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { setTimeout as wait } from "node:timers/promises";
 import { openDesktop } from "../desktop/app.mjs";
 import {
   connectionHint,
@@ -18,6 +17,7 @@ import {
 } from "../host/start.mjs";
 import { channelsManifestUrl, fetchAsset, installHost, t, validateAsset, zh } from "./assets.mjs";
 import { installUrl, openLinuxBrowser, startForPwa } from "./pwa.mjs";
+import { inspect, running, waitForForeground } from "./status.mjs";
 import { update } from "./update.mjs";
 
 const root = join(import.meta.dirname, "..");
@@ -99,17 +99,6 @@ function profile(port, create) {
   };
 }
 
-function inspect(env) {
-  const state = query(env, "status");
-  if (!state.baseUrl || !["connected", "unreachable"].includes(state.connection))
-    throw new Error(t("Unknown Host state.", "Host 状态未知。"));
-  return state;
-}
-
-function running(state) {
-  return state?.connection === "connected" && state.state === "running";
-}
-
 function verifyIdle(state) {
   if (!["absent", "closed"].includes(state.state) || state.connection !== "unreachable") {
     throw new Error(
@@ -122,14 +111,14 @@ function verifyIdle(state) {
     );
 }
 
-function chooseProfile(port, explicit) {
+async function chooseProfile(port, explicit) {
   // Existing Desktop authorization takes precedence unless the user selected an isolated profile.
   const desktop = process.env.RAMULUS_HOME || join(homedir(), ".ramulus");
   if (
     !explicit &&
     (existsSync(join(desktop, "host", "token")) || process.env.RAMULUS_HOST_URL || process.env.RAMULUS_HOST_PORT)
   ) {
-    const state = inspect(process.env);
+    const state = await inspect(process.env);
     if (running(state)) return { home: desktop, env: process.env, state };
     verifyIdle(state);
     throw new Error(
@@ -140,7 +129,7 @@ function chooseProfile(port, explicit) {
     );
   }
   const selected = profile(port, true);
-  return { ...selected, state: inspect(selected.env) };
+  return { ...selected, state: await inspect(selected.env) };
 }
 
 async function openWeb({ env, state, home, port }, pair, install = false) {
@@ -206,7 +195,7 @@ async function pwa(port, pair) {
   if (headless(process.env)) throw new Error(t("Use serve on a headless machine.", "无图形界面时请使用 serve。"));
   const selected = profile(port, true);
   const prefix = `${invocation} --port ${port} service`;
-  let state = inspect(selected.env);
+  let state = await inspect(selected.env);
   if (!running(state)) {
     verifyIdle(state);
     const dir = await runtime();
@@ -238,7 +227,7 @@ async function pwa(port, pair) {
       },
     });
     if (!started) return console.log(t("Cancelled.", "已取消。"));
-    state = inspect(selected.env);
+    state = await inspect(selected.env);
   }
   if (!running(state) || state.baseUrl !== selected.env.RAMULUS_HOST_URL)
     throw new Error(`${t("Check the local Host with", "请检查本机 Host，运行")} ${prefix} status`);
@@ -272,7 +261,7 @@ async function foreground(selected, port, web, option) {
     [join(dir, "start.mjs"), "serve", "--port", port, ...(virtual ? [option] : [])],
     {
       env: selected.env,
-      stdio: ["inherit", "ignore", "inherit"],
+      stdio: ["inherit", "pipe", "inherit"],
       windowsHide: true,
     },
   );
@@ -284,13 +273,13 @@ async function foreground(selected, port, web, option) {
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   try {
-    for (let i = 0; i < 75; i++) {
-      if (await Promise.race([stopped.then(() => true), wait(260, false)]))
-        throw new Error(t("Host exited before startup.", "Host 在启动完成前退出。"));
-      selected.state = inspect(selected.env);
-      if (running(selected.state)) break;
-    }
-    if (!running(selected.state)) throw new Error(t("Host startup timed out.", "Host 启动超时。"));
+    selected.state = await waitForForeground({
+      env: selected.env,
+      home: selected.home,
+      pid: child.pid,
+      stdout: child.stdout,
+      stopped,
+    });
     console.log(t("Host ready", "Host 已就绪"), selected.state.baseUrl, "· Ctrl+C");
     if (web) await openWeb(selected, pair);
     else console.log(connectionHint(invocation, port, selected.env, t));
@@ -393,7 +382,7 @@ async function main(args) {
   if (cmd === "serve" || cmd === "web") {
     const allowed = cmd === "web" ? "--pair" : "--virtual-desktop";
     if (rest.length && !(rest.length === 1 && rest[0] === allowed)) throw new Error(usage);
-    return foreground(chooseProfile(port, explicit || cmd === "serve"), port, cmd === "web", rest[0]);
+    return foreground(await chooseProfile(port, explicit || cmd === "serve"), port, cmd === "web", rest[0]);
   }
   if (cmd === "pair" && rest.length) throw new Error(usage);
   const doctor = cmd === "doctor" && rest.length === 0;
@@ -420,7 +409,7 @@ async function main(args) {
     ["version", "commands", "schema", "--help", "-h"].includes(command[0]) ||
     (command[0] === "host" && ["status", "doctor", "review", "apply", "original", "restart"].includes(command[1]));
   if (localOnly) return runCli(command, env);
-  const state = inspect(env);
+  const state = await inspect(env);
   if (!running(state)) {
     // The standalone runtime is fetched on demand. Its absence before first use is expected.
     if (

@@ -3,7 +3,7 @@
 // executor / model + reasoning / permission / context ring, send · queue / steer · stop,
 // and question dock. Every control follows the executor's native capabilities.
 
-import { cacheScopeKey, newCommandId } from "@ramulus/client";
+import { cacheScopeKey, type HostStore, newCommandId } from "@ramulus/client";
 import type {
   Agent,
   AgentProfile,
@@ -56,7 +56,7 @@ import {
   rememberHostPermission,
   useHostPermissionPrefs,
 } from "../model/host-permission-settings.ts";
-import { useWorkspaceFiles } from "../model/workspace-files.ts";
+import { useWorkspaceFileContinuation } from "../model/workspace-files.ts";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
@@ -69,7 +69,7 @@ import {
   resolveModelSwitchTier,
   resolvePreferredModelConfig,
 } from "../state/composer-memory.ts";
-import { type DraftMaterial, draftBlobStore, revokeDraftMaterialUrls } from "../state/draft-store.ts";
+import { type DraftMaterial, draftBlobStore, editDraft, revokeDraftMaterialUrls } from "../state/draft-store.ts";
 import { panes } from "../state/layout.ts";
 import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { type PermissionSurface, resolvePermission } from "../state/permissions.ts";
@@ -135,7 +135,7 @@ import {
 import { formatSnippetForPrompt, type LongPasteClassification } from "./model/composer-snippet.ts";
 import { copyDraftAttachments, needsAttachmentCopy } from "./model/draft-attachments.ts";
 import { openWorkspaceFile } from "./model/file-navigation.ts";
-import { fileMentions } from "./model/mentions.ts";
+import { fileMentions, fuzzyScoreLower } from "./model/mentions.ts";
 import { isDraftMaterialPulsed, useDraftMaterialPulseVersion } from "./model/selection-handoff.ts";
 import {
   matchEffortArg,
@@ -550,6 +550,22 @@ function AutoResumeBar({
 }
 
 import { windowStorageKey } from "../windows.ts";
+
+function matchesMentionPath(needle: string, lowerPath: string) {
+  return fuzzyScoreLower(needle, lowerPath) >= 0;
+}
+
+interface ActiveTrigger extends ComposerTrigger {
+  choice?: {
+    key: string;
+    source: "keyboard" | "pointer";
+    host: HostStore;
+    target: string;
+    workspaceId: string;
+    fileScope: string | null;
+  } | null;
+}
+
 export const Composer = memo(function Composer(p: ComposerProps) {
   const api = useShell();
   const windowId = api.platform.desktop?.windows?.identity.id;
@@ -579,7 +595,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const sendKeyPref = useUi((s) => s.prefs.sendKey);
   // Narrow to a primitive string of open file paths for the active workspace only while
   // visible and actively completing `@` mentions — zero group scans during tab switches or background ticks.
-  const [trigger, setTrigger] = useState<(ComposerTrigger & { sel: number }) | null>(null);
+  const [trigger, setTrigger] = useState<ActiveTrigger | null>(null);
   const trackOpenFiles = !hidden && trigger?.kind === "@";
   const selectOpenFilePaths = useMemo(() => {
     let previousGroups: UiState["groups"] | undefined;
@@ -745,10 +761,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     };
   }, [hidden]);
 
-  const fileSearch = useWorkspaceFiles(p.workspaceId, !hidden && trigger?.kind === "@");
-  const { files } = fileSearch;
-
   const atOpen = !hidden && trigger?.kind === "@";
+  const fileQuery = atOpen ? trigger.query.trim().toLowerCase() : "";
+  const fileSearch = useWorkspaceFileContinuation(p.workspaceId, atOpen, fileQuery, matchesMentionPath);
+  const { files, additionalFiles } = fileSearch;
+  const moreFiles = fileQuery && fileSearch.limited ? fileSearch.more : null;
   const hashOrAtOpen = !hidden && (trigger?.kind === "@" || trigger?.kind === "#");
 
   const liveAllAgents = useHostTree((s) => (atOpen ? s.agents : null));
@@ -849,7 +866,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         const tokensChanged = nextTokens !== undefined && !sameMentionTokens(curTokens, nextTokens);
         if (!textChanged && !tokensChanged) return {};
         const patch: Partial<UiState> = {};
-        if (textChanged) patch.drafts = { ...s.drafts, [p.target]: v };
+        if (textChanged) patch.drafts = editDraft(s.drafts, p.target, v);
         if (tokensChanged) {
           const map = { ...s.draftTokens };
           if (nextTokens.length === 0) delete map[p.target];
@@ -2035,6 +2052,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           !controller.signal.aborted &&
           (latest.drafts[p.target] ?? "") === draft &&
           (latest.draftMaterials[p.target] ?? EMPTY_MATERIALS) === sendMaterials &&
+          latest.comp[p.target]?.accountChoice === prefs.accountChoice &&
           (latest.comp[p.target]?.workspaceId ?? p.workspaceId) === (overrideWorkspaceId ?? p.workspaceId)
         );
       };
@@ -2115,6 +2133,15 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     [exec?.name, execId, fastActive, model.effort, model.model?.label, model.modelId, perm, t],
   );
 
+  const priorChoice = trigger?.choice;
+  const choice =
+    priorChoice &&
+    priorChoice.host === api.host &&
+    priorChoice.target === p.target &&
+    priorChoice.workspaceId === p.workspaceId &&
+    priorChoice.fileScope === fileSearch.fileScope
+      ? priorChoice
+      : null;
   const {
     sections: triggerSections,
     flat: filtered,
@@ -2126,6 +2153,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     workspaceId: p.workspaceId,
     currentAgentId: p.agentId,
     files,
+    additionalFiles,
+    selectedKey: choice?.key,
     openFilePaths,
     gitChangedFiles,
     allAgents,
@@ -2141,6 +2170,24 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     hasConversation: Boolean(p.agentId),
     linkedControl,
   });
+
+  // Only explicit choices follow a candidate through re-ranking. The default follows the best match.
+  const choiceIndex = choice ? filtered.findIndex((cand) => cand.key === choice.key) : -1;
+  if (trigger && priorChoice && choiceIndex < 0) setTrigger({ ...trigger, choice: null });
+  const activeIndex = Math.max(0, choiceIndex);
+  const highlightCandidate = (index: number, source: "keyboard" | "pointer") => {
+    const cand = filtered[index];
+    if (!trigger || !cand) return;
+    const next = {
+      key: cand.key,
+      source,
+      host: api.host,
+      target: p.target,
+      workspaceId: p.workspaceId,
+      fileScope: fileSearch.fileScope,
+    };
+    setTrigger((prev) => (prev === trigger ? { ...trigger, choice: next } : prev));
+  };
 
   const pickCandidate = (cand: TriggerCandidate) => {
     if (!trigger) return;
@@ -3131,10 +3178,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               const key = `${next.kind}:${next.from}:${next.to}:${next.query}`;
               if (dismissedTriggerRef.current === key) return;
               dismissedTriggerRef.current = null;
-              setTrigger((prev) => ({
-                ...next,
-                sel: prev && prev.kind === next.kind && prev.query === next.query ? prev.sel : 0,
-              }));
+              setTrigger((prev) =>
+                prev?.kind === next.kind && prev.query === next.query && prev.from === next.from && prev.to === next.to
+                  ? prev
+                  : next,
+              );
             }}
             onLeadingCommandChange={setLeadingCmd}
             onPasteFiles={ingestFiles}
@@ -3165,25 +3213,18 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 toggleEditorExpanded();
                 return true;
               }
-              // Trigger popup navigation (clamped safely against async list shrinks + scrollIntoView)
+              // Navigate and accept the same candidate the popup highlights.
               if (trigger && filtered.length) {
-                const safeSel = Math.min(trigger.sel, filtered.length - 1);
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                   if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
                   e.preventDefault();
                   const d = e.key === "ArrowDown" ? 1 : -1;
-                  const nextSel = (safeSel + d + filtered.length) % filtered.length;
-                  setTrigger({ ...trigger, sel: nextSel });
-                  requestAnimationFrame(() => {
-                    mentionPopRef.current
-                      ?.querySelectorAll<HTMLElement>('[role="option"]')
-                      [nextSel]?.scrollIntoView({ block: "nearest" });
-                  });
+                  highlightCandidate((activeIndex + d + filtered.length) % filtered.length, "keyboard");
                   return true;
                 }
                 if (e.key === "Enter" || (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
                   e.preventDefault();
-                  const hit = filtered[safeSel];
+                  const hit = filtered[activeIndex];
                   if (hit) pickCandidate(hit);
                   return true;
                 }
@@ -3264,7 +3305,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           {trigger ? (
             <ComposerTriggerPop
               popRef={mentionPopRef}
-              trigger={trigger}
+              trigger={{ ...trigger, sel: activeIndex }}
+              selectionSource={choice?.source ?? "default"}
               sections={triggerSections}
               flat={filtered}
               totalAvailable={totalAvailable}
@@ -3272,8 +3314,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               branchName={currentWsObj?.branch ?? null}
               filesLoaded={files !== null}
               fileSearchLive={fileSearch.live}
+              fileSearchLimited={fileSearch.limited}
+              fileSearchPending={fileSearch.refreshing}
               fileSearchError={fileSearch.error}
-              onRetryFiles={fileSearch.retry}
+              onMoreFiles={moreFiles}
+              onRetryFiles={moreFiles ?? fileSearch.retry}
               slashSyncing={slash.syncing}
               slashProbeError={slash.probeError}
               onRefreshSlash={slash.forceRefresh}
@@ -3283,7 +3328,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               }}
               virtualKb={isVirtualKb}
               onSelect={pickCandidate}
-              onHoverIndex={(idx) => setTrigger((prev) => (prev ? { ...prev, sel: idx } : prev))}
+              onHoverIndex={(idx) => highlightCandidate(idx, "pointer")}
               onSwitchTrigger={(nextKind) => {
                 dismissedTriggerRef.current = null;
                 editorRef.current?.switchTrigger(nextKind, { from: trigger.from, to: trigger.to });
@@ -3578,6 +3623,20 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               />
             );
             const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
+            // The toolbar and its container queries must agree about exactly
+            // which action is rendered. Avoid relational selectors on every
+            // inline element inserted elsewhere in the conversation.
+            const runningAction = showPreparing
+              ? "preparing"
+              : !p.running
+                ? null
+                : armedCommand && canRunArmed
+                  ? "command"
+                  : hasSendablePayload
+                    ? altHow
+                      ? "split"
+                      : "single"
+                    : null;
             const runningPrimarySend = (
               <button
                 type="button"
@@ -3596,7 +3655,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             return (
               <>
                 <VoiceDictationBar voice={voiceDictation} compact={isMobile} />
-                <div className="cbar" data-mobile={isMobile ? "true" : undefined}>
+                <div
+                  className="cbar"
+                  data-mobile={isMobile ? "true" : undefined}
+                  data-send-action={runningAction ?? undefined}
+                  data-goal-mode={goalModeNode ? "true" : undefined}
+                  data-orchestration={orchNode ? "true" : undefined}
+                >
                   <div className="l">
                     {attachNode}
                     {isMobile ? (
@@ -3631,7 +3696,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                       </>
                     ) : null}
                     {voiceNode}
-                    {showPreparing ? (
+                    {runningAction === "preparing" ? (
                       <button
                         type="button"
                         className="send queue-send is-preparing"
@@ -3643,7 +3708,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                       </button>
                     ) : p.running ? (
                       <>
-                        {armedCommand && canRunArmed ? (
+                        {runningAction === "command" && armedCommand ? (
                           <button
                             type="button"
                             className="send queue-send"
@@ -3656,7 +3721,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                             <Icon name="play" cls="xs" />
                             <span>{t("composer.slash.run")}</span>
                           </button>
-                        ) : hasSendablePayload ? (
+                        ) : runningAction ? (
                           altHow ? (
                             <div className="send-split has-alt">
                               {runningPrimarySend}

@@ -8618,39 +8618,39 @@ button.fv-wt-pill:active {
 /* Progressive single-row composer toolbar compression, driven by the composer's own inline size
    (works uniformly across New Agent, Conversation, Split Panes, Tablet, and Companion Composer). */
 @container composer (max-width: 580px) {
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) {
+  .cbar:not([data-mobile="true"])[data-send-action] {
     gap: 4px;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .l,
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .r {
+  .cbar:not([data-mobile="true"])[data-send-action] .l,
+  .cbar:not([data-mobile="true"])[data-send-action] .r {
     gap: 2px;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .chip.prof {
+  .cbar:not([data-mobile="true"])[data-send-action] .chip.prof {
     flex: 0 0 auto;
     gap: 2px;
     padding: 0 5px 0 6px;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .chip.prof .lbl-opt {
+  .cbar:not([data-mobile="true"])[data-send-action] .chip.prof .lbl-opt {
     display: none;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .chip.orch-pick {
+  .cbar:not([data-mobile="true"])[data-send-action] .chip.orch-pick {
     max-width: 112px;
     padding: 0 6px 0 7px;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .chip.orch-pick .tray-lbl-full {
+  .cbar:not([data-mobile="true"])[data-send-action] .chip.orch-pick .tray-lbl-full {
     display: none;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .chip.orch-pick .tray-lbl-short {
+  .cbar:not([data-mobile="true"])[data-send-action] .chip.orch-pick .tray-lbl-short {
     display: inline;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .chip.model {
+  .cbar:not([data-mobile="true"])[data-send-action] .chip.model {
     gap: 4px;
     padding: 0 5px 0 7px;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .chip.model .ef[data-short] .ef-txt {
+  .cbar:not([data-mobile="true"])[data-send-action] .chip.model .ef[data-short] .ef-txt {
     display: none;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split, .send.queue-send) .chip.model .ef[data-short]::after {
+  .cbar:not([data-mobile="true"])[data-send-action] .chip.model .ef[data-short]::after {
     content: attr(data-short);
   }
 }
@@ -8693,27 +8693,27 @@ button.fv-wt-pill:active {
   }
   /* When a running split Steer/Queue pill shares a mid-width bar, give the model name full breathing room
      by collapsing effort to its semantic tier dot and dropping the redundant chevron on locked executors. */
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.prof[data-locked="true"] {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.prof[data-locked="true"] {
     padding: 0 6px;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.prof[data-locked="true"] .i.xs {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.prof[data-locked="true"] .i.xs {
     display: none;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.model .ef {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.model .ef {
     width: 16px;
     height: 16px;
     padding: 0;
     gap: 0;
     justify-content: center;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.model .ef .ef-txt {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.model .ef .ef-txt {
     display: none;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.model .ef::after {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.model .ef::after {
     content: none;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split) .send-split .send.queue-send,
-  .cbar:not([data-mobile="true"]):has(.send-split) .send-split .send-alt {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .send-split .send.queue-send,
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .send-split .send-alt {
     padding: 0 8px 0 6px;
     gap: 3px;
   }
@@ -8729,30 +8729,30 @@ button.fv-wt-pill:active {
   }
 }
 @container composer (max-width: 490px) {
-  .cbar:not([data-mobile="true"]):has(.send-split) .mention-toggle:not(.on) {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .mention-toggle:not(.on) {
     display: none;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.orch-pick {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.orch-pick {
     width: 30px;
     min-width: 30px;
     padding: 0;
     justify-content: center;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.orch-pick .orch-chip-lbl,
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.orch-pick .i.xs {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.orch-pick .orch-chip-lbl,
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.orch-pick .i.xs {
     display: none;
   }
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.orch-pick.is-active .orch-dot {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.orch-pick.is-active .orch-dot {
     display: block;
   }
 }
 @container composer (max-width: 430px) {
-  .cbar:not([data-mobile="true"]):has(.send-split) .chip.prof[data-locked="true"] {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] .chip.prof[data-locked="true"] {
     display: none;
   }
 }
 @container composer (max-width: 390px) {
-  .cbar:not([data-mobile="true"]):has(.send-split) :is(.ring, .ctx-entry-pill) {
+  .cbar:not([data-mobile="true"])[data-send-action="split"] :is(.ring, .ctx-entry-pill) {
     display: none;
   }
 }

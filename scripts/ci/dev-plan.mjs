@@ -28,6 +28,25 @@ export function validate(scope, scenario) {
   if (!scopes.includes(scope) || !scenarios.includes(scenario) || (scope !== "visual" && scenario !== "all"))
     throw new Error("Unknown verification scope or scenario");
 }
+
+// The planner owns merge-base, tags and rename selection. Known task runners
+// need just the checked-out tree and HEAD, except for Turbo's ...[base] filter.
+// Unclassified tasks always retain the full checkout.
+export function developmentJobs(tasks, full, prodH5) {
+  const pair = prodH5 && tasks.includes("build-web") && tasks.includes("acceptance");
+  return tasks
+    .filter((task) => !pair || task !== "build-web")
+    .map((task) => ({
+      task,
+      web: pair && task === "acceptance",
+      shallow:
+        (task === "types" && full === true) ||
+        /^(?:policy|types-(?:host|ui)|host-[1-3]-3|workbench-ui-[1-4]-4|build-(?:desktop|web|mobile)|acceptance|visual)$/.test(
+          task,
+        ),
+    }));
+}
+
 export function devPlan(tree, scope, scenario) {
   validate(scope, scenario);
   const files = [...new Set([...tree.files, ...tree.dirty])];
@@ -51,6 +70,8 @@ export function devPlan(tree, scope, scenario) {
   if (scope === "visual" || (auto && impact.tabletAudit)) tasks.push("visual");
   const windows = scope === "platform" || (auto && impact.platformWindows);
   const macos = scope === "platform" || (auto && impact.platformMacos);
+  const full = auto && impact.scope === "full";
+  const prodH5 = scope === "acceptance" || (auto && impact.prodH5);
   return {
     head: tree.head,
     base: tree.base,
@@ -58,6 +79,7 @@ export function devPlan(tree, scope, scenario) {
     scope,
     scenario,
     tasks,
+    jobs: developmentJobs(tasks, full, prodH5),
     affected: workspaceAffected(files.filter((f) => !/(?:^|\/)README(?:\.zh-CN)?\.md$/.test(f))),
     visualReview: impact.visualReview,
     nativeReview: files.some((f) => !f.endsWith(".md") && /^(native\/computer|apps\/(mobile|desktop))\//.test(f)),
@@ -66,8 +88,8 @@ export function devPlan(tree, scope, scenario) {
     ),
     changed: files.length,
     selection: auto ? impact.scope : "explicit",
-    full: auto && impact.scope === "full",
-    prodH5: scope === "acceptance" || (auto && impact.prodH5),
+    full,
+    prodH5,
     multiHost: scope === "acceptance" || (auto && impact.multiHostSmoke),
     rust: scope === "rust" || (auto && impact.rust),
     rustWindows: scope === "rust" || (auto && impact.rustWindows),
@@ -93,6 +115,11 @@ if (import.meta.main) {
   if (tree.head !== EXPECT_HEAD || GITHUB_SHA !== tree.head || tree.baseTip !== EXPECT_BASE || tree.dirty.length)
     throw new Error("Source changed. Replan against the current revision.");
   const result = devPlan(tree, SCOPE, SCENARIO);
+  // Resolve abbreviations against the complete object database. A shallow
+  // clone could otherwise shorten a revision past a colliding prefix.
+  result.buildSha = git("rev-parse", "--short=7", "HEAD");
+  result.sourceSha = git("rev-parse", "--short", "HEAD");
+  result.buildTime = new Date().toISOString();
   console.log(JSON.stringify(result, null, 2));
   appendFileSync(GITHUB_OUTPUT, `plan=${JSON.stringify(result)}\n`);
 }

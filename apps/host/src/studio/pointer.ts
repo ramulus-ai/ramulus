@@ -1,4 +1,6 @@
-import { readFile, stat } from "node:fs/promises";
+import { type FileHandle, open, readFile, rm, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import {
   studioClipPointer as clipPointer,
   type StudioPointerPoint as Point,
@@ -26,7 +28,7 @@ export async function readPointer(path: string) {
 
 // Each command is in the original screen plane. Overlay before zoom, loupe,
 // padding and split layout so the pointer hotspot and content never diverge.
-export function pointerLayers(
+function* pointerBatches(
   track: ClipPointer,
   clip: StudioClip,
   fps: StudioTimeline["fps"],
@@ -62,6 +64,12 @@ export function pointerLayers(
   const commands: string[] = [];
   let previous = "-4096 -4096";
   for (let frame = 0; frame < frames; frame++) {
+    // Count sampled frames, including stationary or hidden ones. Keep the
+    // previous pose, glyph indices and timebase across chunk boundaries.
+    if (frame && frame % 256 === 0) {
+      yield { positions: commands.join("\n"), transforms: transforms.join("\n") };
+      commands.length = transforms.length = 0;
+    }
     const pose = sample(frame);
     const { x, y } = pose ?? { x: -4096, y: -4096 };
     const t = (Math.floor((frame * 1e6) / fps) / 1e6).toFixed(6);
@@ -88,7 +96,65 @@ export function pointerLayers(
     // FFmpeg compares against PTS in microseconds; round down to the frame.
     commands.push(`${t} overlay@cursor x ${position(x, "w")},overlay@cursor y ${position(y, "h")};`);
   }
-  return { positions: commands.join("\n"), transforms: transforms.join("\n"), tile, slots, rotating, blurring };
+  yield { positions: commands.join("\n"), transforms: transforms.join("\n") };
+  return { tile, slots, rotating, blurring };
+}
+
+// Small synchronous callers and golden comparisons use the same sampler.
+export function pointerLayers(...args: Parameters<typeof pointerBatches>) {
+  const batches = pointerBatches(...args);
+  const positions: string[] = [],
+    transforms: string[] = [];
+  for (;;) {
+    const batch = batches.next();
+    if (batch.done) return { ...batch.value, positions: positions.join("\n"), transforms: transforms.join("\n") };
+    if (batch.value.positions) positions.push(batch.value.positions);
+    if (batch.value.transforms) transforms.push(batch.value.transforms);
+  }
+}
+
+export async function writePointerLayers(
+  { cwd, signal }: { cwd: string; signal: AbortSignal | undefined },
+  ...args: Parameters<typeof pointerBatches>
+) {
+  const batches = pointerBatches(...args);
+  const files = new Map<string, FileHandle>();
+  const append = async (name: string, text: string) => {
+    if (!text) return;
+    const path = join(cwd, name);
+    let file = files.get(path);
+    if (!file) {
+      file = await open(path, "w", 0o600);
+      files.set(path, file);
+    } else {
+      text = `\n${text}`;
+    }
+    await file.writeFile(text);
+  };
+  try {
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        const batch = batches.next();
+        if (batch.done) {
+          return {
+            ...batch.value,
+            positions: files.has(join(cwd, "cursor.cmd")),
+            transforms: files.has(join(cwd, "motion.cmd")),
+          };
+        }
+        await append("cursor.cmd", batch.value.positions);
+        await append("motion.cmd", batch.value.transforms);
+        // An unchanged pose can produce no I/O for many consecutive batches.
+        if (!batch.value.positions && !batch.value.transforms) await yieldTurn();
+      }
+    } finally {
+      await Promise.all(Array.from(files.values(), (file) => file.close()));
+    }
+  } catch (error) {
+    await Promise.all(Array.from(files.keys(), (path) => rm(path, { force: true })));
+    throw error;
+  }
 }
 
 // A single, centered texture strip keeps the hotspot fixed through every

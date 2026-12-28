@@ -1119,3 +1119,229 @@ test("browser visits share the website shell while feeds and the basic page stay
   for (const name of Object.keys(feeds)) assert.equal((await get(name, { headers })).status, 200);
   assert.equal((await get(release.manifest.assets[0].url, { headers })).status, 200);
 });
+
+test("Nightly coalesces 20 cold reads per adapter and isolates returned data and slots", async () => {
+  let now = 0;
+  let requests = 0;
+  const entry = { version: "0.1.2-nightly.1", at: date(0).toISOString(), sha: encode(1), digest: "a".repeat(64) };
+  const published = { schema: 1, sequence: 1, highWater: entry, history: [entry], pending: [], garbage: [] };
+  const withdrawn = { ...published, history: [] };
+  let pointer = published;
+  const transport = async () => {
+    requests++;
+    return Response.json(pointer);
+  };
+  const store = githubDownloads(transport, () => now);
+  const batch = () => Promise.all(Array.from({ length: 20 }, async () => (await store.get(indexKey)).json()));
+  const cold = await batch();
+  assert.equal(requests, 1);
+  assert.deepEqual(cold, Array(20).fill(published));
+  cold[0].history.length = 0;
+  assert.deepEqual(cold[1], published);
+  assert.deepEqual(await batch(), Array(20).fill(published));
+  assert.equal(requests, 1);
+  const independent = githubDownloads(transport, () => now);
+  assert.deepEqual(await (await independent.get(indexKey)).json(), published);
+  assert.equal(requests, 2);
+  pointer = withdrawn;
+  now += 15000;
+  assert.deepEqual(await batch(), Array(20).fill(withdrawn));
+  assert.equal(requests, 3);
+  assert.deepEqual(await batch(), Array(20).fill(withdrawn));
+  assert.equal(requests, 3);
+  now = 14_999;
+  await assert.rejects(store.get(indexKey), /unavailable/);
+  now = 15_000;
+  assert.deepEqual(await (await store.get(indexKey)).json(), withdrawn);
+  assert.equal(requests, 3);
+});
+
+function slowNightlyReads(t, count = 20) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  const calls = [];
+  const store = githubDownloads(
+    (_url, { signal }) => {
+      const response = Promise.withResolvers();
+      calls.push({ ...response, signal });
+      return response.promise;
+    },
+    () => now,
+  );
+  const reads = Array.from({ length: count }, async () => {
+    const result = await store.get(indexKey);
+    return result ? result.json() : null;
+  });
+  const results = Promise.allSettled(reads);
+  async function advance(ms) {
+    for (let i = 0; i < ms; i += 100) {
+      now += 100;
+      t.mock.timers.tick(100);
+      // Allow the adapter's own poll and Response.json() continuations to run.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+  return { store, calls, advance, results };
+}
+
+test("Nightly keeps 20 readers on one slow three-second refresh", async (t) => {
+  const { store, calls, advance, results } = slowNightlyReads(t);
+  const pointer = { schema: 1, sequence: 1, history: [], pending: [], garbage: [] };
+  await advance(3000);
+  assert.equal(calls.length, 1);
+  calls[0].resolve(Response.json(pointer));
+  await advance(200);
+  assert.deepEqual(await results, Array(20).fill({ status: "fulfilled", value: pointer }));
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.equal(calls.length, 1);
+});
+
+test("Nightly followers and the superseded owner wait for the same replacement", async (t) => {
+  const { store, calls, advance, results } = slowNightlyReads(t);
+  const pointer = { schema: 1, sequence: 2, history: [], pending: [], garbage: [] };
+  await advance(5000);
+  assert.equal(calls.length, 2);
+  // The first response arrives between the takeover and its owner's next poll.
+  assert.equal(calls[0].signal.aborted, false);
+  calls[0].resolve(Response.json({ ...pointer, sequence: 1 }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await advance(500);
+  assert.equal(calls.length, 2);
+  calls[1].resolve(Response.json(pointer));
+  await advance(200);
+  assert.deepEqual(await results, Array(20).fill({ status: "fulfilled", value: pointer }));
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.equal(calls.length, 2);
+});
+
+test("Nightly does not revive an older success after a replacement reports a missing index", async (t) => {
+  const { calls, advance, results } = slowNightlyReads(t);
+  await advance(5200);
+  assert.equal(calls.length, 2);
+  calls[1].resolve(new Response(null, { status: 404 }));
+  await advance(200);
+  calls[0].resolve(Response.json({ schema: 1, sequence: 1, history: [], pending: [], garbage: [] }));
+  assert.deepEqual(await results, Array(20).fill({ status: "fulfilled", value: null }));
+  assert.equal(calls.length, 2);
+});
+
+test("Nightly cancels a hung owner and all readers use the replacement without waiting for the deadline", async (t) => {
+  const { calls, advance, results } = slowNightlyReads(t);
+  await advance(5200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(calls[1].signal.aborted, false);
+  const pointer = { schema: 1, sequence: 2, history: [], pending: [], garbage: [] };
+  calls[1].resolve(Response.json(pointer));
+  await advance(200);
+  assert.deepEqual(await results, Array(20).fill({ status: "fulfilled", value: pointer }));
+  assert.equal(calls.length, 2);
+});
+
+test("Nightly bounds both owners and all followers by the same deadline, then allows a fresh read", async (t) => {
+  const { store, calls, advance, results } = slowNightlyReads(t);
+  await advance(9900);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].signal.aborted, false);
+  await advance(100);
+  assert.ok(calls.every(({ signal }) => signal.aborted));
+  const outcomes = await Promise.race([results, Promise.resolve(null)]);
+  assert.equal(outcomes?.length, 20);
+  for (const item of outcomes) {
+    assert.equal(item.status, "rejected");
+    assert.match(item.reason.message, /unavailable/);
+  }
+  const pointer = { schema: 1, sequence: 2, history: [], pending: [], garbage: [] };
+  const late = Response.json({ ...pointer, sequence: 1 });
+  calls[1].resolve(late);
+  calls[0].reject(Error("late transport error"));
+  await advance(500);
+  assert.equal(late.bodyUsed, true);
+  assert.equal(calls.length, 2);
+  const fresh = store.get(indexKey);
+  assert.equal(calls.length, 3);
+  calls[2].resolve(Response.json(pointer));
+  assert.deepEqual(await (await fresh).json(), pointer);
+});
+
+test("Nightly bounds a lone owner's stalled body and never caches its late result", async (t) => {
+  const { store, calls, advance, results } = slowNightlyReads(t, 1);
+  const body = Promise.withResolvers();
+  const pointer = { schema: 1, sequence: 1, history: [], pending: [], garbage: [] };
+  let reading = false;
+  calls[0].resolve({
+    status: 200,
+    headers: new Headers(),
+    json() {
+      reading = true;
+      return body.promise;
+    },
+  });
+  await advance(9900);
+  assert.ok(reading);
+  assert.equal(calls[0].signal.aborted, false);
+  await advance(100);
+  assert.equal(calls[0].signal.aborted, true);
+  const [outcome] = await results;
+  assert.equal(outcome.status, "rejected");
+  assert.match(outcome.reason.message, /unavailable/);
+  body.resolve(pointer);
+  await advance(100);
+  const fresh = store.get(indexKey);
+  assert.equal(calls.length, 2);
+  calls[1].resolve(new Response(null, { status: 404 }));
+  assert.equal(await fresh, null);
+});
+
+test("Nightly cannot retry past the original deadline during backoff", async (t) => {
+  const { calls, advance, results } = slowNightlyReads(t, 1);
+  await advance(9900);
+  calls[0].resolve(new Response(null, { status: 503 }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await advance(500);
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(calls.length, 1);
+  assert.equal((await results)[0].status, "rejected");
+});
+
+test("Nightly cancels a lone stalled fetch even when the slot clock is frozen", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let active;
+  const store = githubDownloads(
+    (_url, { signal }) => {
+      active = signal;
+      return new Promise(() => {});
+    },
+    () => 0,
+  );
+  const rejected = assert.rejects(store.get(indexKey), /Nightly index unavailable/);
+  t.mock.timers.tick(10_000);
+  assert.equal(active.aborted, true);
+  await rejected;
+});
+
+test("Nightly drops a failed cold read and never lets a late response restore the previous index", async () => {
+  const pointer = { schema: 1, sequence: 1, history: [], pending: [], garbage: [] };
+  let now = 0;
+  let calls = 0;
+  const delayed = Promise.withResolvers();
+  const store = githubDownloads(
+    async () => {
+      calls++;
+      if (calls === 1) return Response.json({ ...pointer, history: null });
+      if (calls === 2) return delayed.promise;
+      return Response.json(pointer);
+    },
+    () => now,
+  );
+  const failed = await Promise.allSettled(Array.from({ length: 20 }, () => store.get(indexKey)));
+  assert.ok(failed.every((result) => result.status === "rejected"));
+  assert.equal(calls, 1);
+  const late = store.get(indexKey);
+  now = 15000;
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  delayed.resolve(Response.json({ ...pointer, sequence: 0 }));
+  assert.deepEqual(await (await late).json(), pointer);
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.equal(calls, 3);
+});

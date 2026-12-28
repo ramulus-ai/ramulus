@@ -30,12 +30,17 @@ export const ACTIVE_RUN_STATES = ["starting", "running", "stopping"] as const sa
 export interface SchedulingStore extends UnitOfWork {
   afterCommit(effect: () => void): void;
   schedules(): Schedule[];
+  nextScheduleAt(): number | null;
   schedule(id: string): ScheduleRecord | null;
-  dueSchedules(now: number): ScheduleRecord[];
+  dueScheduleIds(now: number): string[];
   saveSchedule(record: ScheduleRecord): void;
   run(id: string): RunRecord | null;
   runForTurn(turnId: string): RunRecord | null;
   liveRuns(): RunRecord[];
+  liveRunsForSchedule(scheduleId: string): RunRecord[];
+  liveRunsForAgent(agentId: string): RunRecord[];
+  hasRunConflict(agentId: string | null, scheduleId: string | null, admission: "new" | "queued"): boolean;
+  queuedRunIds(): string[];
   recentRuns(): WorkRun[];
   saveRun(record: RunRecord): void;
   setFollowUpAuthority(itemId: string, authorityId: string | null): void;

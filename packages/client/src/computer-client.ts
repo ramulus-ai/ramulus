@@ -575,6 +575,9 @@ const MAX_KEEPALIVE_PAYLOAD_BYTES = 4096;
 const DEFAULT_RELAY_READ_TIMEOUT_MS = 35_000;
 const WEBRTC_DISCONNECT_GRACE_MS = 4_000;
 
+// Browsers hide the HTTP status of a failed WebSocket upgrade.
+class WebSocketUpgradeError extends Error {}
+
 function isTerminalStreamCloseCode(code: number): boolean {
   return code === 1001 || code === 4001 || code === 4003 || code === 4404;
 }
@@ -1593,7 +1596,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           const ws = new WsCtor(url, protocols);
           ws.binaryType = "arraybuffer";
           let settled = false;
-          const timeout = setTimeout(() => {
+          const fail = (error: Error) => {
             if (settled) return;
             settled = true;
             cleanup();
@@ -1602,8 +1605,9 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             } catch {
               // ignore
             }
-            reject(new Error("WebSocket stream connection timed out"));
-          }, timeoutMs);
+            reject(error);
+          };
+          const timeout = setTimeout(() => fail(new Error("WebSocket stream connection timed out")), timeoutMs);
           const cleanup = () => {
             clearTimeout(timeout);
             ws.removeEventListener("open", onOpen);
@@ -1617,29 +1621,15 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             cleanup();
             resolve(ws);
           };
-          const onError = () => {
+          const onError = () => fail(new WebSocketUpgradeError("WebSocket stream connection failed"));
+          const onEarlyClose = (event: CloseEvent) => {
             if (settled) return;
             settled = true;
             cleanup();
-            reject(new Error("WebSocket stream connection failed"));
+            const message = "WebSocket stream closed before opening";
+            reject(isTerminalStreamCloseCode(event.code) ? new Error(message) : new WebSocketUpgradeError(message));
           };
-          const onEarlyClose = () => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            reject(new Error("WebSocket stream closed before opening"));
-          };
-          const onAbort = () => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            try {
-              ws.close();
-            } catch {
-              // ignore
-            }
-            reject(new DOMException("Aborted", "AbortError"));
-          };
+          const onAbort = () => fail(new DOMException("Aborted", "AbortError"));
           ws.addEventListener("open", onOpen);
           ws.addEventListener("error", onError);
           ws.addEventListener("close", onEarlyClose);
@@ -1666,6 +1656,35 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           .sort((a, b) => rank(a.kind) - rank(b.kind));
       }
 
+      function streamSocketBase(origin: string): URL | null {
+        return isRelayBaseUrl(origin)
+          ? null
+          : viewerSocketBase(
+              origin || globalThis.location?.origin || "http://127.0.0.1:4317",
+              deps.getLanSocketOrigin?.(),
+            );
+      }
+
+      async function renewFallbackTicket(signal: AbortSignal, timeoutMs: number): Promise<ComputerStreamTicket> {
+        const deadline = new AbortController();
+        const scope = AbortSignal.any([signal, deadline.signal]);
+        const timer = setTimeout(() => deadline.abort(new Error("Stream ticket renewal timed out")), timeoutMs);
+        try {
+          scope.throwIfAborted();
+          // A transport may still be waiting for credentials or deliver a late body.
+          const cancelled = new Promise<never>((_, reject) => {
+            scope.addEventListener("abort", () => reject(scope.reason), { once: true });
+          });
+          return await Promise.race([
+            postJson(ComputerStreamTicket, ComputerRoutes.streamTicket(sessionId), {}, scope, timeoutMs),
+            cancelled,
+          ]);
+        } finally {
+          clearTimeout(timer);
+          deadline.abort();
+        }
+      }
+
       async function connectLocalWs(signal: AbortSignal, base: URL): Promise<void> {
         if (!WsCtor) throw new Error("WebSocket is not available in this environment");
         const routeKind = deps.getRouteKind?.() ?? null;
@@ -1677,24 +1696,18 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           routeKind === "lan" ||
           routeKind === "tailscale" ||
           !isLoopbackHostname(base.hostname);
-        const directProtocols = [
-          COMPUTER_WS_FLOW_PROTOCOL_V2,
-          COMPUTER_WS_FLOW_PROTOCOL,
-          "ramulus-computer-v2",
-          `ramulus-stream-ticket.${ticket.ticket}`,
-        ];
-        const fallbackProtocols = [
-          ...(wantFlow ? [COMPUTER_WS_FLOW_PROTOCOL] : []),
-          "ramulus-computer-v2",
-          `ramulus-stream-ticket.${ticket.ticket}`,
-        ];
-
         const eligibleDirect = filterEligibleDirectCandidates(ticket.directCandidates);
         let ws: WebSocket | null = null;
 
         // Race eligible Rust Direct WS candidates concurrently (1500ms budget); first open wins,
         // slower sockets are closed cleanly, and any HTTPS/firewall failure falls back seamlessly.
         if (eligibleDirect.length > 0) {
+          const directProtocols = [
+            COMPUTER_WS_FLOW_PROTOCOL_V2,
+            COMPUTER_WS_FLOW_PROTOCOL,
+            "ramulus-computer-v2",
+            `ramulus-stream-ticket.${ticket.ticket}`,
+          ];
           const raceAbort = new AbortController();
           const onOuterAbort = () => raceAbort.abort();
           signal.addEventListener("abort", onOuterAbort, { once: true });
@@ -1725,8 +1738,38 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
         if (!ws) {
           if (signal.aborted) return;
-          const fallbackUrl = viewerSocketUrl(base, ticket.fallbackWsPath ?? ticket.wsPath).toString();
-          ws = await openWebSocketWithTimeout(fallbackUrl, fallbackProtocols, signal, iceBudgetMs);
+          const openHost = (grant: ComputerStreamTicket, timeoutMs: number) =>
+            openWebSocketWithTimeout(
+              viewerSocketUrl(base, grant.fallbackWsPath ?? grant.wsPath).toString(),
+              [
+                ...(wantFlow ? [COMPUTER_WS_FLOW_PROTOCOL] : []),
+                "ramulus-computer-v2",
+                `ramulus-stream-ticket.${grant.ticket}`,
+              ],
+              signal,
+              timeoutMs,
+            );
+          const deadline = performance.now() + iceBudgetMs;
+          try {
+            // Consuming an unused ticket here also revokes its native registration.
+            ws = await openHost(ticket, iceBudgetMs);
+          } catch (error) {
+            // The daemon can report connected before the browser receives open.
+            // Only a failed upgrade after a direct attempt can require a fresh
+            // ticket. Stay on this route and spend the remaining Host budget once.
+            if (!eligibleDirect.length || !(error instanceof WebSocketUpgradeError)) throw error;
+            const sameRoute = () =>
+              !signal.aborted &&
+              !routeChangePending &&
+              (deps.getRouteKind?.() ?? null) === routeKind &&
+              streamSocketBase(deps.getDirectBaseUrl?.() || currentBaseUrl())?.origin === base.origin;
+            const remaining = Math.ceil(deadline - performance.now());
+            if (remaining <= 0 || !sameRoute()) throw error;
+            const fresh = await renewFallbackTicket(signal, remaining);
+            const handshakeMs = Math.ceil(deadline - performance.now());
+            if (fresh.ticket === ticket.ticket || handshakeMs <= 0 || !sameRoute()) throw error;
+            ws = await openHost(fresh, handshakeMs);
+          }
         }
 
         if (signal.aborted) {
@@ -1797,6 +1840,15 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         };
         const acknowledge = (frameSeq: number | undefined) => {
           if (closed || frameSeq === undefined || (!isFlowV1 && !isFlowV2)) return;
+          // Opus and video use separate sequence spaces. Both protocol
+          // versions acknowledge the earliest wire occurrence of a number.
+          // Combining equal receipts can strand the final picture indefinitely.
+          if (pendingAck === frameSeq) {
+            flushAck();
+            pendingAck = frameSeq;
+            flushAck();
+            return;
+          }
           pendingAck = frameSeq;
           receivedSinceAck++;
           if (receivedSinceAck >= 2) flushAck();
@@ -2561,12 +2613,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             await connectRelayHttp(signal);
             return;
           }
-          const socketBase = isRelayBaseUrl(origin)
-            ? null
-            : viewerSocketBase(
-                origin || globalThis.location?.origin || "http://127.0.0.1:4317",
-                deps.getLanSocketOrigin?.(),
-              );
+          const socketBase = streamSocketBase(origin);
           if (lock === "local_ws") {
             if (socketBase) await connectLocalWs(signal, socketBase);
             else await connectRelayHttp(signal);

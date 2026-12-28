@@ -20,7 +20,7 @@ function fixture() {
   const spawn = vi.fn(create);
   const registry = contentWindows({ session: () => store, create: spawn, changed: vi.fn(), quit, capturing: capture });
   const registrations = new Map<BrowserWindow, ReturnType<typeof registry.attach>>();
-  function create(record: WindowRecord, _preferencesFrom?: string) {
+  function create(record: WindowRecord, _preferencesFrom?: string, background = false) {
     const win = Object.assign(new EventEmitter(), {
       webContents: { send: vi.fn(), getZoomFactor: () => 2 },
       isDestroyed: () => false,
@@ -32,7 +32,7 @@ function fixture() {
       setAlwaysOnTop: vi.fn(),
       getContentBounds: () => ({ ...display, x: 800 }),
     }) as unknown as BrowserWindow;
-    registrations.set(win, registry.attach(win, record));
+    registrations.set(win, registry.attach(win, record, background));
     return win;
   }
   const first = create(store.launch()[0]!);
@@ -56,6 +56,22 @@ describe("independent content windows", () => {
     registry.handle(next, { type: "new" });
     expect(spawn).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "workbench" }), secondId);
   });
+  it("preserves routing, focus and saved order when pinned windows attach in the background", () => {
+    const { registry, next, create, store } = fixture();
+    const record = { ...newRecord("float"), pinned: true };
+    store.session.open.push(record);
+    const original = store.session.open.map((row) => row.id);
+    const extra = create(record, undefined, true);
+    expect(extra.setAlwaysOnTop).toHaveBeenCalledWith(true);
+    expect(extra.focus).not.toHaveBeenCalled();
+    expect(registry.route()).toBe(next);
+    expect(registry.ordered().map((row) => row.record.id)).toEqual(original);
+    expect(store.session.open.map((row) => row.id)).toEqual(original);
+    extra.emit("focus");
+    expect(store.session.open[0]?.id).toBe(record.id);
+    store.flush();
+  });
+
   it("keeps each window's requested material and palette across a system transparency override", () => {
     const workbench = { setVibrancy: vi.fn(), setBackgroundColor: vi.fn() };
     const floating = { setVibrancy: vi.fn(), setBackgroundColor: vi.fn() };

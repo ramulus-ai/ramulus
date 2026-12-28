@@ -8,3 +8,4 @@ export {
   FIXTURE_TRICKLE_AGENT,
   type FixtureState,
 } from "./fixture-data.ts";
+export { createStreamReplay, type ReplayScenario } from "./stream-replay.ts";

@@ -1,5 +1,5 @@
 import { computeHighlightRanges } from "@ramulus/core";
-import { type RefObject, useEffect } from "react";
+import { type RefObject, useEffect, useRef } from "react";
 import { threadScrollScale } from "./use-thread-scroll.ts";
 
 const CSS_HIGHLIGHT_ALL = "ramulus-find";
@@ -42,23 +42,47 @@ export function firstFindRange(entry: HTMLElement, needles: readonly string[]): 
 
 export function findScrollArea(scroller: HTMLElement) {
   const viewport = scroller.getBoundingClientRect();
-  const findBar = scroller.parentElement?.querySelector(".conv-findbar")?.getBoundingClientRect();
-  return {
-    top: Math.max(viewport.top, findBar?.bottom ?? viewport.top),
-    bottom: viewport.bottom,
-    height: viewport.height,
-  };
+  let top = viewport.top;
+  let bottom = viewport.bottom;
+  // Read only stage siblings. Searching through a long transcript on scroll
+  // would visit every rendered row before finding the bottom action.
+  const stage = scroller.parentElement;
+  if (stage) {
+    for (const child of stage.children) {
+      if (child.classList.contains("conv-findbar")) {
+        top = Math.max(top, child.getBoundingClientRect().bottom);
+      } else if (child.classList.contains("jump-dock")) {
+        // Navigation detaches the scroll pin and can reveal this button on
+        // the next frame. Reserve its mounted footprint during the transition.
+        const dock = child.getBoundingClientRect();
+        if (dock.height > 0 && dock.bottom > viewport.top) bottom = Math.min(bottom, dock.top);
+      }
+    }
+  }
+  // The full viewport height is needed for client-to-scroll coordinate scaling.
+  return { top, bottom, height: viewport.height, center: (top + viewport.bottom) / 2 };
 }
 
 export function scrollToFindMatch(scroller: HTMLElement | null, entry: HTMLElement, needles: readonly string[]) {
   if (!scroller) return false;
-  const match = firstFindRange(entry, needles)?.getBoundingClientRect();
-  if (!match) return false;
+  const range = firstFindRange(entry, needles);
+  if (!range) return false;
+  const match = range.getBoundingClientRect();
   const area = findScrollArea(scroller);
   if (area.top >= area.bottom) return false;
-  const delta = (match.top + match.bottom - area.top - area.bottom) / 2;
+  // Keep the usual anchor unless it would put the match against the dock.
+  const center = area.center + match.height <= area.bottom ? area.center : (area.top + area.bottom) / 2;
+  const delta = (match.top + match.bottom) / 2 - center;
+  // An opening disclosure translates its body to rest. Aim at that final
+  // position once, without chasing the animation or overriding later input.
+  const body = range.startContainer.parentElement?.closest(".rm-disc-body");
+  const transform = body && getComputedStyle(body).transform;
+  const shift =
+    transform && transform !== "none" && typeof DOMMatrixReadOnly !== "undefined"
+      ? new DOMMatrixReadOnly(transform).m42
+      : 0;
   scroller.scrollTo({
-    top: scroller.scrollTop + delta / threadScrollScale(scroller, area.height),
+    top: scroller.scrollTop + delta / threadScrollScale(scroller, area.height) - shift,
     behavior: "auto",
   });
   return true;
@@ -83,7 +107,18 @@ function applyCssFindHighlights(scroller: HTMLElement, needles: readonly string[
   const allRanges: Range[] = [];
   const activeRanges: Range[] = [];
   const activeAttr = activeEntryId ? `[data-find-entry="${escapeFindAttr(activeEntryId)}"]` : null;
-  const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+  const viewport = scroller.getBoundingClientRect();
+  const walker = scroller.ownerDocument.createTreeWalker(scroller, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      const element = node as HTMLElement;
+      if (viewport.height && element.hasAttribute("data-find-entry")) {
+        const rect = element.getBoundingClientRect();
+        if (rect.height && (rect.bottom < viewport.top || rect.top > viewport.bottom)) return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_SKIP;
+    },
+  });
   let total = 0;
   while (total < MAX_HIGHLIGHT_RANGES) {
     const node = walker.nextNode();
@@ -123,13 +158,21 @@ export function useThreadHighlights(
   activeFindEntryId: string | null,
   hidden: boolean,
 ) {
-  // Refresh text highlights when rows mount or text changes. Scrolling existing rows requires no text scan.
+  const current = useRef({ highlightNeedles, activeFindEntryId });
+  const schedule = useRef<(() => void) | null>(null);
+  const enabled = !hidden && highlightNeedles.length > 0;
+  useEffect(() => {
+    current.current = { highlightNeedles, activeFindEntryId };
+    schedule.current?.();
+  }, [highlightNeedles, activeFindEntryId]);
+  // Selection, query and DOM changes share one publication per animation frame.
   useEffect(() => {
     const scroller = scrollRef.current;
-    if (hidden || highlightNeedles.length === 0 || !scroller || !getCssHighlightApi()) return;
+    if (!enabled || !scroller || !getCssHighlightApi()) return;
 
     let rafId: number | null = null;
-    const syncHighlights = () => applyCssFindHighlights(scroller, highlightNeedles, activeFindEntryId);
+    const syncHighlights = () =>
+      applyCssFindHighlights(scroller, current.current.highlightNeedles, current.current.activeFindEntryId);
     const scheduleSync = () => {
       if (rafId !== null) return;
       if (typeof requestAnimationFrame === "function") {
@@ -143,16 +186,23 @@ export function useThreadHighlights(
     };
 
     scroller.setAttribute("data-thread-find", "");
-    syncHighlights();
+    schedule.current = scheduleSync;
+    scheduleSync();
+    scroller.addEventListener("scroll", scheduleSync, { passive: true });
+    const resize = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleSync) : null;
+    resize?.observe(scroller);
     const observer = new MutationObserver(scheduleSync);
     observer.observe(scroller, { childList: true, characterData: true, subtree: true });
     return () => {
       observer.disconnect();
+      resize?.disconnect();
+      scroller.removeEventListener("scroll", scheduleSync);
+      schedule.current = null;
       scroller.removeAttribute("data-thread-find");
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
       }
       if (highlightsByThread.delete(scroller)) syncCssFindHighlights();
     };
-  }, [activeFindEntryId, hidden, highlightNeedles, scrollRef]);
+  }, [enabled, scrollRef]);
 }

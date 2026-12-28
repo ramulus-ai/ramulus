@@ -1,9 +1,18 @@
-// Pure ACP v1 tool classification, rich content/output extraction, streaming delta, and plan parsing helpers.
+// ACP v1 tool classification, rich content/output extraction, streaming delta, and plan parsing helpers.
+import { constants } from "node:buffer";
+import { createHash, type Hash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { PlanEntry, ToolKind } from "@ramulus/core";
 import { arr, obj, str } from "./json.ts";
 
 const MAX_RAW_OUTPUT_JSON_CHARS = 16_000;
 const MAX_TRACKED_STREAM_CHARS = 128_000;
+const STREAM_SUFFIX_CHARS = 2048;
+// Shared across open calls in one ACP session. At most 2 MiB of additional
+// UTF-16 payload, with a block per 2048 units or fewer.
+const MAX_CACHED_PREFIX_UNITS = 1024 * 1024;
 
 export interface ClassifyAcpToolInput {
   kind?: string | null | undefined;
@@ -306,37 +315,244 @@ export function extractAcpRawOutput(rawOutput: unknown, maxChars = MAX_RAW_OUTPU
   if (fromContent) return fromContent;
 
   const hasMeaningfulField = keys.some(
-    (k) => !METADATA_ONLY_OUTPUT_KEYS.has(k) && rec[k] !== undefined && rec[k] !== null,
+    (k) => !METADATA_ONLY_OUTPUT_KEYS.has(k) && rec[k] !== undefined && rec[k] !== null && rec[k] !== "",
   );
   if (!hasMeaningfulField) return null;
 
   return boundedJsonStringify(rec, maxChars);
 }
 
-/**
- * Computes incremental streaming `outputDelta` from consecutive tool output snapshots
- * or incremental chunks, deduplicating identical snapshots and bounding tracked state.
- */
-export function computeAcpOutputDelta(
-  previousTracked: string,
-  nextText: string,
-): { delta: string | null; tracked: string } {
-  if (!nextText) return { delta: null, tracked: previousTracked };
-  if (!previousTracked) {
-    return { delta: nextText, tracked: nextText.slice(-MAX_TRACKED_STREAM_CHARS) };
+export interface AcpOutputFrame {
+  text: string;
+  mode: "snapshot" | "chunk" | "legacy";
+}
+
+/** ACP v1 replaces the content collection. Only explicitly incremental raw
+ * results are chunks. Untagged, opaque raw strings keep the legacy fallback. */
+export function acpOutputFrame(content: unknown, rawOutput: unknown, terminal: boolean): AcpOutputFrame | null {
+  const text = extractAcpToolContentText(content);
+  if (text) return { text, mode: "snapshot" };
+  const raw = obj(rawOutput);
+  const delta = raw.outputDelta ?? raw.output_delta;
+  if (typeof delta === "string") return delta ? { text: delta, mode: "chunk" } : null;
+  if (typeof rawOutput === "string") return rawOutput ? { text: rawOutput, mode: "legacy" } : null;
+  const result = extractAcpRawOutput(rawOutput);
+  if (result) return { text: result, mode: "snapshot" };
+  // Empty terminal frames often carry just the exit status. On progress an
+  // explicit empty text collection is a clear, unlike an omitted field.
+  if (
+    !terminal &&
+    Array.isArray(content) &&
+    (content.length === 0 || content.some((entry) => obj(obj(entry).content).type === "text"))
+  ) {
+    return { text: "", mode: "snapshot" };
   }
-  if (nextText === previousTracked) {
-    return { delta: null, tracked: previousTracked };
+  return null;
+}
+
+function detached(text: string): string {
+  if (text.length === 1) return String.fromCharCode(text.charCodeAt(0));
+  return Buffer.from(text, "utf16le").toString("utf16le");
+}
+
+/** One tracker per open native call. Offsets are UTF-16 code units. Long
+ * cumulative frames can reuse exact, detached blocks plus an unfinished tail.
+ * Chunk-only streams and frames outside the session budget keep the original
+ * short suffix and full digest. Corrections still spill independently. */
+export class AcpToolOutput {
+  #length = 0;
+  #tracked = "";
+  #blocks: string[] = [];
+  readonly #budget: { units: number };
+  #comparedUnits = 0;
+  #hashedUnits = 0;
+  #copiedUnits = 0;
+  #digest: Hash | undefined;
+  #correcting = false;
+  #pending = "";
+  #directory: string | undefined;
+  #writing: Promise<null> | undefined;
+  readonly #tempDir: () => string;
+
+  constructor(tempDir: () => string = tmpdir, budget = { units: 0 }) {
+    this.#tempDir = tempDir;
+    this.#budget = budget;
   }
-  if (nextText.startsWith(previousTracked)) {
-    const delta = nextText.slice(previousTracked.length);
-    return { delta: delta || null, tracked: nextText.slice(-MAX_TRACKED_STREAM_CHARS) };
+
+  get correcting(): boolean {
+    return this.#correcting;
   }
-  const combined = `${previousTracked}${nextText}`;
-  return {
-    delta: nextText,
-    tracked: combined.length > MAX_TRACKED_STREAM_CHARS ? combined.slice(-MAX_TRACKED_STREAM_CHARS) : combined,
-  };
+
+  get summary(): string {
+    const last = this.#blocks.at(-1);
+    if (!last) return this.#tracked;
+    return detached((last.slice(-STREAM_SUFFIX_CHARS) + this.#tracked).slice(-STREAM_SUFFIX_CHARS));
+  }
+
+  /** Logical UTF-16 units submitted to equality and hashing, copied into
+   * comparison storage and currently retained. Excludes spill I/O, returned
+   * strings and engine internals. Equality can stop at the first mismatch. */
+  get work() {
+    return {
+      comparedUnits: this.#comparedUnits,
+      hashedUnits: this.#hashedUnits,
+      copiedUnits: this.#copiedUnits,
+      retainedUnits: (this.#blocks.length ? this.#length : this.#tracked.length) + this.#pending.length,
+      blocks: this.#blocks.length,
+    };
+  }
+
+  #releaseBlocks() {
+    if (!this.#blocks.length) return;
+    this.#budget.units -= this.#length;
+    this.#blocks = [];
+  }
+
+  #reset() {
+    this.#releaseBlocks();
+    this.#length = 0;
+    this.#tracked = "";
+    this.#digest = undefined;
+    this.#pending = "";
+  }
+
+  // Progress is append-only. After divergence only tool.done can replace the
+  // Host's body. Spill large corrections in order, preserving even a surrogate
+  // pair split across writes. A newer rewrite overwrites the previous file.
+  async #spill(delta: string, reset: boolean): Promise<null> {
+    this.#directory ??= await mkdtemp(join(this.#tempDir(), "ramulus-acp-output-"));
+    const path = join(this.#directory, "body");
+    const pending = this.#pending;
+    this.#pending = "";
+    function* blocks() {
+      if (pending) yield Buffer.from(pending, "utf16le");
+      for (let i = 0; i < delta.length; i += MAX_TRACKED_STREAM_CHARS) {
+        yield Buffer.from(delta.slice(i, i + MAX_TRACKED_STREAM_CHARS), "utf16le");
+      }
+    }
+    await writeFile(path, blocks(), { flag: reset ? "w" : "a", mode: 0o600 });
+    return null;
+  }
+
+  /** Materialize the authoritative string once, only at settlement. */
+  async finish(authoritative?: string): Promise<string | null> {
+    try {
+      if (authoritative !== undefined) return authoritative;
+      if (!this.#correcting) return null;
+      if (this.#length <= MAX_TRACKED_STREAM_CHARS) return this.#tracked;
+      await this.#writing;
+      if (!this.#directory) throw new Error("Missing ACP tool correction");
+      return (await readFile(join(this.#directory, "body"), "utf16le")) + this.#pending;
+    } finally {
+      await this.dispose();
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#writing) await this.#writing.catch(() => {});
+    this.#writing = undefined;
+    this.#reset();
+    this.#correcting = false;
+    if (!this.#directory) return;
+    const dir = this.#directory;
+    this.#directory = undefined;
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  #hasPrefix(text: string): boolean {
+    if (text.length < this.#length) return false;
+    // ACP gives no stable-prefix guarantee. Compare every unit on an append,
+    // using short-lived string views instead of encoding the prefix again.
+    this.#comparedUnits += this.#tracked.length;
+    if (text.slice(this.#length - this.#tracked.length, this.#length) !== this.#tracked) return false;
+    let offset = 0;
+    for (const block of this.#blocks) {
+      this.#comparedUnits += block.length;
+      if (text.slice(offset, offset + block.length) !== block) return false;
+      offset += block.length;
+    }
+    if (!this.#digest) return true;
+    this.#hashedUnits += this.#length;
+    const prefix = createHash("sha256").update(text.slice(0, this.#length), "utf16le");
+    return this.#digest.copy().digest().equals(prefix.digest());
+  }
+
+  #cachePrefix(text: string, delta: string): string | null {
+    const source = this.#blocks.length ? delta : text;
+    const available = MAX_CACHED_PREFIX_UNITS - this.#budget.units;
+    // A new block that leaves no room for even one more code unit would
+    // be copied now and re-encoded in full on the very next append.
+    if (source.length > available || (!this.#blocks.length && source.length === available)) return null;
+    // Detach the first complete frame once, then only the added units.
+    // Flush the tail in blocks so equality never flattens a growing rope.
+    const added = detached(source);
+    this.#tracked = this.#blocks.length ? this.#tracked + added : added;
+    if (this.#tracked.length >= STREAM_SUFFIX_CHARS) {
+      this.#blocks.push(this.#tracked);
+      this.#tracked = "";
+    }
+    this.#budget.units += added.length;
+    this.#copiedUnits += added.length;
+    this.#digest = undefined;
+    // A queued delta or buffered correction must not pin its parent frame.
+    return added.length === delta.length ? added : delta && detached(delta);
+  }
+
+  #trackDigest(delta: string) {
+    if (!this.#digest) {
+      this.#hashedUnits += this.#length;
+      this.#digest = createHash("sha256");
+      for (const block of this.#blocks) this.#digest.update(block, "utf16le");
+      this.#digest.update(this.#tracked, "utf16le");
+    }
+    this.#hashedUnits += delta.length;
+    this.#digest.update(delta, "utf16le");
+    const tail = (delta.length >= STREAM_SUFFIX_CHARS ? delta : this.summary + delta).slice(-STREAM_SUFFIX_CHARS);
+    this.#releaseBlocks();
+    this.#tracked = detached(tail);
+    this.#copiedUnits += tail.length;
+  }
+
+  /** Await a spill before processing the next frame, including the prompt response. */
+  push({ text, mode }: AcpOutputFrame): string | null | Promise<null> {
+    let delta = text;
+    if (mode !== "chunk") {
+      if (this.#hasPrefix(text)) {
+        delta = text.slice(this.#length);
+        // A verified duplicate can become the reference once another call
+        // releases capacity, or after a run of explicit chunks.
+        if (!delta && this.#digest) this.#cachePrefix(text, delta);
+      } else if (mode === "snapshot" || this.#correcting) {
+        this.#correcting = true;
+        this.#reset();
+      }
+    }
+    if (!delta) return null;
+    const prior = this.#tracked;
+    const wasInline = this.#length <= MAX_TRACKED_STREAM_CHARS;
+    const length = this.#length + delta.length;
+    const cumulative = mode !== "chunk" && text.length === length;
+    if (length <= MAX_TRACKED_STREAM_CHARS) {
+      this.#tracked = cumulative ? text : this.#tracked + delta;
+    } else {
+      const cached = this.#blocks.length || cumulative ? this.#cachePrefix(text, delta) : null;
+      if (cached === null) this.#trackDigest(delta);
+      else delta = cached;
+    }
+    this.#length = length;
+    if (!this.#correcting) return delta;
+    if (this.#length <= MAX_TRACKED_STREAM_CHARS) return null;
+    // tool.done.output must fit one JS string. Never silently discard its prefix.
+    if (this.#length > constants.MAX_STRING_LENGTH) throw new RangeError("ACP tool correction exceeds string capacity");
+    if (wasInline) this.#pending = prior;
+    if (this.#pending.length + delta.length <= MAX_TRACKED_STREAM_CHARS - STREAM_SUFFIX_CHARS) {
+      // A small suffix sliced from a cumulative snapshot can pin the whole frame.
+      this.#pending += this.#blocks.length ? delta : detached(delta);
+      return null;
+    }
+    this.#writing = this.#spill(delta, wasInline);
+    return this.#writing;
+  }
 }
 
 function normalizePlanEntryStatus(raw: unknown): PlanEntry["status"] {

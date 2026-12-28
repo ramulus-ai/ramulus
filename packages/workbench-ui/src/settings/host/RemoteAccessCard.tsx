@@ -23,6 +23,7 @@ import { Disclosure } from "../../ui/Disclosure.tsx";
 import { QrCode } from "../../ui/QrCode.tsx";
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { writeClipboardText } from "../../workbench/actions.tsx";
+import { useNow, useRemainingMs, useStreamHidden } from "../../workbench/use-now.ts";
 import { broadcastStepUpStatus, useWebStepUpStatus } from "../agents/use-step-up.ts";
 import { CommandLine, Row, SetSection } from "../controls.tsx";
 import { openCreateDeviceInviteDialog } from "./HostConnections.tsx";
@@ -165,7 +166,7 @@ function StepUpUnlock({
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<"start" | "verify" | null>(null);
   const [error, setError] = useState("");
-  const [now, setNow] = useState(() => Date.now());
+  const remainingMs = useRemainingMs(status?.elevated ? status.expiresAt : null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -174,16 +175,6 @@ function StepUpUnlock({
       mountedRef.current = false;
     };
   }, []);
-
-  const statusElevated = status?.elevated ?? false;
-  const statusExpiresAt = status?.expiresAt ?? null;
-
-  useEffect(() => {
-    if (!statusElevated || !statusExpiresAt) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [statusElevated, statusExpiresAt]);
 
   if (!isWeb || !status) return null;
   if (status.loopback && status.elevated && !status.expiresAt) return null;
@@ -232,7 +223,6 @@ function StepUpUnlock({
   };
 
   if (status.elevated) {
-    const remainingMs = status.expiresAt ? Math.max(0, status.expiresAt - now) : 0;
     const unlockedRow = (
       <Row title={t("stepUp.unlockedTitle")} sub={t("stepUp.unlockedSub")}>
         <span className="set-status ok num">
@@ -333,37 +323,52 @@ function StepUpUnlock({
 
 // ── Pending Browser Step-Up Codes (Local Desktop Operator Only) ──────────────
 
+type PendingClient = { listPendingStepUpChallenges?: (signal?: AbortSignal) => Promise<StepUpPendingChallenge[]> };
+
+export function usePendingCodes(client: PendingClient, enabled: boolean) {
+  const hidden = useStreamHidden(enabled);
+  const visible = enabled && !hidden;
+  // A code may have been used or revoked while this panel was covered.
+  // Only keep results through transient failures within one visible session.
+  const session = useMemo(() => (visible ? { client } : null), [client, visible]);
+  const [snapshot, setSnapshot] = useState<{ session: typeof session; items: StepUpPendingChallenge[] }>();
+  const items = session && snapshot?.session === session ? snapshot.items : [];
+  useEffect(() => {
+    if (!session || !session.client.listPendingStepUpChallenges) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const load = async () => {
+      if (signal.aborted) return;
+      try {
+        const list = await session.client.listPendingStepUpChallenges?.(signal);
+        if (!signal.aborted && list) setSnapshot({ session, items: list });
+      } catch {
+        // Keep valid operator codes through transient connection failures.
+      } finally {
+        if (!signal.aborted) timer = setTimeout(load, 4_000);
+      }
+    };
+    void load();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [session]);
+
+  const time = Date.now();
+  const ticking = visible && items.some((item) => item.expiresAt > time);
+  const now = Math.max(useNow(ticking), time);
+  return { active: items.filter((item) => item.expiresAt > now), now };
+}
+
 export function PendingStepUpCodesCard() {
   const api = useShell();
   const t = useT();
   const locale = useLocale();
   const client = api.host.client;
   const isDesktop = api.platform.kind === "desktop";
-  const [items, setItems] = useState<StepUpPendingChallenge[]>([]);
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!isDesktop || !client.listPendingStepUpChallenges) return;
-    let disposed = false;
-    const load = async () => {
-      try {
-        const list = await client.listPendingStepUpChallenges?.();
-        if (!disposed && list) setItems(list);
-      } catch {
-        // Ignore when host is offline or non-operator.
-      }
-    };
-    void load();
-    const poll = setInterval(() => void load(), 4_000);
-    const tick = setInterval(() => setNow(Date.now()), 1_000);
-    return () => {
-      disposed = true;
-      clearInterval(poll);
-      clearInterval(tick);
-    };
-  }, [client, isDesktop]);
-
-  const active = items.filter((c) => c.expiresAt > now);
+  const { active, now } = usePendingCodes(client, isDesktop);
   if (!isDesktop || active.length === 0) return null;
 
   return (
@@ -542,7 +547,7 @@ export function WebLanQrPairCard() {
   const [enablingLan, setEnablingLan] = useState(false);
   const [error, setError] = useState("");
   const [copiedField, setCopiedField] = useState<"link" | "code" | null>(null);
-  const [now, setNow] = useState(() => Date.now());
+  const remainingMs = useRemainingMs(pairCode?.expiresAt);
   const [showCliFallback, setShowCliFallback] = useState(false);
   const hostVersion = useHostTree((state) => state.host?.version);
   const nightlyHost = hostVersion ? hostVersion.includes("-nightly.") : api.platform.distribution === "nightly";
@@ -577,13 +582,6 @@ export function WebLanQrPairCard() {
     }
   }, [origins, selectedOrigin]);
 
-  useEffect(() => {
-    if (!pairCode) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [pairCode]);
-
   const generatePairCode = async () => {
     if (busy) return;
     setBusy(true);
@@ -594,7 +592,6 @@ export function WebLanQrPairCard() {
       if (!mountedRef.current) return;
       setShowCliFallback(false);
       setPairCode(next);
-      setNow(Date.now());
       triggerHaptic(api.platform, api.ui, "success");
     } catch (err) {
       if (!mountedRef.current) return;
@@ -608,7 +605,6 @@ export function WebLanQrPairCard() {
   const activeOrigin = origins.some((item) => item.url === selectedOrigin) ? selectedOrigin : (origins[0]?.url ?? "");
   const pairUrl =
     pairCode && activeOrigin ? `${activeOrigin.replace(/\/+$/, "")}/pair#${encodeURIComponent(pairCode.code)}` : null;
-  const remainingMs = pairCode ? Math.max(0, pairCode.expiresAt - now) : 0;
   const isExpired = Boolean(pairCode && remainingMs <= 0);
   const ttlTone = isExpired ? "err" : remainingMs < 60_000 ? "att" : "ok";
 

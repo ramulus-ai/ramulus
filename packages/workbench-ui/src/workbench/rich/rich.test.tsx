@@ -332,6 +332,57 @@ describe("Step 6 rich rendering primitives", () => {
     expect(onOpenFile).toHaveBeenCalledWith("src/ui/app.ts", 19);
   });
 
+  it("skips height-only table measurements and tracks both widths in a single resize", () => {
+    const observers = new Map<Element, ResizeObserverCallback>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly callback: ResizeObserverCallback;
+        constructor(callback: ResizeObserverCallback) {
+          this.callback = callback;
+        }
+        observe(target: Element) {
+          observers.set(target, this.callback);
+        }
+        disconnect() {
+          for (const [target, callback] of observers) if (callback === this.callback) observers.delete(target);
+        }
+      },
+    );
+    try {
+      const { container, unmount } = render(wrap(<Markdown text={"A | B\n--- | ---\na | b"} />));
+      const scroll = container.querySelector<HTMLElement>(".rich-table-scroll")!;
+      const frame = scroll.parentElement!;
+      const table = scroll.querySelector("table")!;
+      const read = vi.fn(() => 420);
+      Object.defineProperty(scroll, "clientWidth", { value: 360, configurable: true });
+      Object.defineProperty(scroll, "scrollWidth", { get: read });
+      const resize = observers.get(scroll)!;
+      expect(observers.get(table)).toBe(resize);
+      const deliver = (...sizes: [Element, number][]) =>
+        act(() => {
+          const entries = sizes.map(([target, width]) => ({ target, contentRect: { width } }));
+          resize(entries as ResizeObserverEntry[], {} as ResizeObserver);
+        });
+      deliver([table, 420], [scroll, 360]);
+      expect(frame.dataset.fadeRight).toBe("true");
+      read.mockClear();
+      deliver([scroll, 360], [table, 420]);
+      deliver([table, 420]);
+      expect(read).not.toHaveBeenCalled();
+      read.mockReturnValue(360);
+      deliver([table, 360]);
+      expect(frame.dataset.fadeRight).toBeUndefined();
+      Object.defineProperty(scroll, "clientWidth", { value: 340 });
+      deliver([scroll, 340]);
+      expect(frame.dataset.fadeRight).toBe("true");
+      unmount();
+      expect(observers.has(table)).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("tracks RichTable column count and horizontal scroll edge fades across wide tables", () => {
     const md = [
       "| 检查项 | Nightly | Stable | 结论 |",

@@ -12,6 +12,147 @@ function deferred<T>() {
 }
 
 describe("ResourceCache", () => {
+  it("bounds ordinary history preview payloads on both read and prime", async () => {
+    const cache = createResourceCache();
+    try {
+      const pages = Array.from({ length: 40 }, (_, n) => ({
+        data: { items: [{ text: String(n % 10).repeat(1024 * 1024) }] },
+      }));
+      for (const [n, page] of pages.entries()) {
+        if (n % 2) cache.prime(String(n), page);
+        else await cache.read(String(n), async () => page);
+      }
+      const kept = pages.filter((_, n) => cache.peek(String(n)));
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.length).toBeLessThanOrEqual(16);
+      expect(cache.peek("39")?.data).toBe(pages[39]);
+      expect(cache.peek("0")).toBeNull();
+    } finally {
+      cache.clear();
+    }
+  });
+
+  it("settles shared readers and notifies once when sizeOf throws", async () => {
+    const cache = createResourceCache({ maxBytes: 16 });
+    const pending = deferred<string>();
+    const load = vi.fn(() => pending.promise);
+    const sizeOf = vi.fn(() => {
+      throw Error("measurement failed");
+    });
+    const listener = vi.fn(() => cache.peek("page")?.data);
+    const off = cache.subscribe("page", listener);
+    const caller = new AbortController();
+    try {
+      const first = cache.read("page", load, { sizeOf });
+      const second = cache.read("page", load);
+      const cancelled = cache.read("page", load, { signal: caller.signal });
+      caller.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+      pending.resolve("data");
+      await pending.promise;
+      expect(listener).toHaveBeenCalledOnce();
+      expect(listener).toHaveReturnedWith("data");
+      await expect(Promise.all([first, second])).resolves.toEqual(["data", "data"]);
+      expect(load).toHaveBeenCalledOnce();
+      expect(sizeOf).toHaveBeenCalledOnce();
+      expect(cache.usage?.()).toEqual({ entries: 1, bytes: 8, pinnedEntries: 1, pinnedBytes: 8 });
+    } finally {
+      off();
+      cache.clear();
+    }
+  });
+
+  it("keeps prime and background refresh bounded when sizeOf throws", async () => {
+    const cache = createResourceCache({ maxBytes: 8 });
+    const sizeOf = () => {
+      throw Error("measurement failed");
+    };
+    cache.prime("large", "oversized", { sizeOf });
+    expect(cache.peek("large")).toBeNull();
+    cache.prime("page", "old", { staleTimeMs: 0, sizeOf });
+    const pending = deferred<string>();
+    const listener = vi.fn();
+    const off = cache.subscribe("page", listener);
+    try {
+      await expect(cache.read("page", () => pending.promise, { sizeOf })).resolves.toBe("old");
+      pending.resolve("oversized");
+      await pending.promise;
+      expect(listener).toHaveBeenCalledOnce();
+      expect(cache.peek("page")?.data).toBe("oversized");
+      expect(cache.usage?.().pinnedBytes).toBeGreaterThan(8);
+    } finally {
+      off();
+    }
+    expect(cache.peek("page")).toBeNull();
+    expect(cache.usage?.().bytes).toBe(0);
+  });
+
+  it("does not republish a result cleared during a throwing sizeOf callback", async () => {
+    const cache = createResourceCache();
+    const sizeOf = () => {
+      cache.clear();
+      throw Error("scope changed");
+    };
+    const read = cache.read("page", async () => "old scope", { sizeOf });
+    await expect(read).rejects.toMatchObject({ name: "AbortError" });
+    expect(cache.peek("page")).toBeNull();
+    cache.prime("page", "old scope", { sizeOf });
+    expect(cache.peek("page")).toBeNull();
+  });
+
+  it("does not call shadowed accessors when accounting for binary data or collections", () => {
+    const cache = createResourceCache({ maxBytes: 64 });
+    const getter = vi.fn(() => 0);
+    const payloads = [
+      [new ArrayBuffer(128), "byteLength"],
+      [new Uint8Array(128), "buffer"],
+      [new DataView(new ArrayBuffer(128)), "buffer"],
+      [new Blob(["x".repeat(128)]), "size"],
+      [new Map([["x", "y".repeat(128)]]), "size"],
+      [new Set(["z".repeat(128)]), "size"],
+    ] as const;
+    for (const [data, property] of payloads) {
+      Object.defineProperty(data, property, { get: getter });
+      cache.prime("large", data);
+      expect(cache.peek("large")).toBeNull();
+    }
+    expect(getter).not.toHaveBeenCalled();
+    cache.clear();
+  });
+
+  it("accounts for shared backing buffers once and releases oversized subscribed data", async () => {
+    const cache = createResourceCache({ maxBytes: 256 });
+    const bytes = new Uint8Array(200);
+    const views = [bytes, bytes.subarray(2)];
+    cache.prime("views", views);
+    expect(cache.peek("views")?.data).toBe(views);
+    cache.prime("huge", new Blob([new Uint8Array(300)]));
+    expect(cache.peek("huge")).toBeNull();
+    const off = cache.subscribe("watched", () => {});
+    cache.prime("watched", { text: "a".repeat(300) });
+    expect(cache.peek("watched")).not.toBeNull();
+    expect(cache.usage?.().pinnedEntries).toBe(1);
+    expect(cache.usage?.().pinnedBytes).toBeGreaterThan(256);
+    off();
+    expect(cache.peek("watched")).toBeNull();
+    const cyclic: unknown[] = [];
+    cyclic.push(cyclic);
+    cache.prime("cycle", cyclic);
+    expect(cache.peek("cycle")?.data).toBe(cyclic);
+    const getter = vi.fn(() => "sensitive");
+    const obj = Object.defineProperty({}, "text", { enumerable: true, get: getter });
+    expect(await cache.read("uncertain", async () => obj)).toBe(obj);
+    expect(getter).not.toHaveBeenCalled();
+    expect(cache.peek("uncertain")).toBeNull();
+    const array = Object.defineProperty([], "0", { get: getter });
+    cache.prime("lazy", array);
+    expect(getter).not.toHaveBeenCalled();
+    expect(cache.peek("lazy")).toBeNull();
+    cache.prime("map", new Map([["payload", new Set(["z".repeat(256)])]]));
+    expect(cache.peek("map")).toBeNull();
+    expect(cache.usage?.().pinnedEntries).toBe(0);
+    cache.clear();
+  });
   it.each(["owner", "caller"])("honors %s cancellation during synchronous request setup", async (source) => {
     const cache = createResourceCache({ maxEntries: 0 });
     const caller = new AbortController();

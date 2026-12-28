@@ -109,7 +109,15 @@ import {
   type WorktreeEntry,
 } from "@ramulus/core";
 import type { BrowserClient } from "./browser-client.ts";
+import {
+  deliverRelay,
+  deliverRelayCancellation,
+  RelayDeliveryError,
+  type RelayIssue,
+  relayCancelKey,
+} from "./companion-relay.ts";
 import type { ComputerClient } from "./computer-client.ts";
+import { recordItemEdits } from "./conversation-edits.ts";
 import {
   aggregateHistoryFacets,
   aggregateHistoryStatus,
@@ -142,11 +150,13 @@ import {
   type CachedCompanionHotMemoryRecord,
   type CompanionLocalDraft,
   type CompanionOutboxItem,
+  cacheScopeKey,
   createClientCacheStorage,
   detectStreamProfile,
   inferDirectRouteKind,
   isLoopbackUrl,
 } from "./local-cache.ts";
+import { type CompanionCache, resumeCompanionMail, stageCompanionMail } from "./local-cache-companion.ts";
 import { clientPerfEnd, clientPerfStart } from "./perf-instrumentation.ts";
 import {
   createRemoteHostConnection,
@@ -161,6 +171,7 @@ import {
   type CompanionConversationState,
   type ConnectionStatus,
   type ConversationState,
+  conversationItemEdits,
   conversationLayout,
   createHostStore,
   type HostState,
@@ -176,11 +187,13 @@ type RemoteTransport = ReturnType<typeof createRemoteHostConnection>;
 type Entry = {
   key: string;
   store: HostStore;
+  treeGeneration?: string | undefined;
   binding?: RemoteHostBinding;
   transport?: RemoteTransport;
   /** The live Host's signed answer takes priority over a delayed directory heartbeat. */
   liveTailscaleOrigin?: string | null;
   cached?: CachedHostTree;
+  rescheduleExpiry?: () => void;
   enabled: boolean;
   dispose: () => void;
 };
@@ -323,6 +336,34 @@ const LOCAL_LATENCY_INTERVAL_MS = 30_000;
 const LOCAL_LATENCY_MAX_AGE_MS = 65_000;
 const HOST_BATCH_CONCURRENCY = 3;
 
+// A binding can be committed before IndexedDB cleanup finishes. Never open
+// an older tree or shared stream on the strength of a reused grant ID alone.
+// The shell's durable generation also fences removal and re-pairing. For
+// shells without one, partition by the non-secret grant policy.
+function remoteCacheKeys(binding: RemoteHostBinding, generation?: string) {
+  const { grant } = binding;
+  const policy = generation ?? [
+    binding.publicKey,
+    grant.devicePublicKey,
+    grant.scope,
+    grant.workspaceIds,
+    grant.agentDispatchWorkspaceIds,
+    grant.capabilities,
+    grant.hostMaintenance,
+    grant.management,
+    grant.paths,
+  ];
+  return {
+    treeCacheKey: `remote:v2:${JSON.stringify([binding.hostId, binding.dataEpoch, grant.id, policy])}`,
+    scope: {
+      hostId: binding.hostId,
+      dataEpoch: binding.dataEpoch,
+      grantId: grant.id,
+      generation: generation ?? JSON.stringify(policy),
+    },
+  };
+}
+
 function validCache(binding: RemoteHostBinding, cached?: CachedHostTree): CachedHostTree | undefined {
   const now = Date.now();
   return cached &&
@@ -330,7 +371,8 @@ function validCache(binding: RemoteHostBinding, cached?: CachedHostTree): Cached
     cached.tree.host.id === binding.hostId &&
     cached.tree.host.dataEpoch === binding.dataEpoch &&
     now - cached.observedAt <= MAX_TREE_AGE_MS &&
-    !binding.grant.revokedAt &&
+    binding.grant.revokedAt === null &&
+    binding.grant.capabilities.includes("read") &&
     now < binding.grant.expiresAt
     ? cached
     : undefined;
@@ -491,14 +533,18 @@ function hasTreeChanged(prev: HostState, next: HostState): boolean {
   return false;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  const CHUNK = 0x8000;
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
-    bin += String.fromCharCode.apply(null, slice as unknown as number[]);
-  }
-  return btoa(bin);
+export function relayDeliveryKey(d: CompanionDelegation) {
+  const { fromCompanion: a, toCompanion: b } = d;
+  return JSON.stringify([
+    a.hostId,
+    a.dataEpoch,
+    a.companionId,
+    b.hostId,
+    b.dataEpoch,
+    b.companionId,
+    d.delegationId,
+    d.version,
+  ]);
 }
 
 /** Aggregates multi-Host Projects sharing a canonical `groupKey` (or client link map) into logical CompositeProjects. */
@@ -728,9 +774,18 @@ export function createHostDirectoryStore(
   fetchRoute: RouteFetch,
   options: {
     initialHosts?: HostRows;
+    /** Changes with durable authority replacement, never with cosmetic edits. */
+    treeGeneration?: (binding: RemoteHostBinding) => string | undefined;
     saveBindings?: (rows: HostRows) => Promise<void>;
     saveBinding?: (key: string, row?: HostRows[number]) => Promise<void>;
     saveTree?: (binding: RemoteHostBinding, cached: CachedHostTree | undefined) => void;
+    /** Copy a tree only on IndexedDB failure. A commit covers fallbacks through the tree's
+     * observedAt. Losing authorization clears the fallback without a timestamp. */
+    saveTreeFallback?: (
+      binding: RemoteHostBinding,
+      cached: CachedHostTree | undefined,
+      committedThrough?: number,
+    ) => void;
     remoteOnly?: boolean;
     beforeRemoteCommand?: (review: RemoteCommandReview) => void | Promise<void>;
     sharedSse?: boolean;
@@ -739,7 +794,7 @@ export function createHostDirectoryStore(
   } = {},
 ): HostStore & { directory: HostDirectory } {
   const remoteOnly = Boolean(options.remoteOnly);
-  const cache = createClientCacheStorage();
+  const cache: CompanionCache = createClientCacheStorage();
   const resources = createResourceCache();
   const entries = new Map<string, Entry>();
   const wsFilesInvalidatedListeners = new Set<WorkspaceFilesInvalidatedListener>();
@@ -974,6 +1029,7 @@ export function createHostDirectoryStore(
   const NO_SYNC_WARNINGS: readonly HostSyncWarning[] = [];
   let running = false;
   let suspended = false;
+  let relayDeliveryIssues: Readonly<Record<string, RelayIssue>> = {};
   let disposed = false;
   let currentNetworkType: "wifi" | "cellular" | "none" | "unknown" = "unknown";
   let currentLowBandwidthMode: LowBandwidthMode = "auto";
@@ -1267,6 +1323,27 @@ export function createHostDirectoryStore(
     };
   }
 
+  function projectConversationItems(
+    items: Item[],
+    previous: Item[] | undefined,
+    projected: Item[] | undefined,
+    project: (item: Item) => Item,
+  ): Item[] {
+    if (!projected || !previous || previous.length !== projected.length) return items.map(project);
+    if (previous === items) return projected;
+    // Only skip the prefix when the Store can attest every edit against this exact base.
+    // Reconnects, full replacements and skipped generations may change arbitrary siblings.
+    const changes = conversationItemEdits(items, previous);
+    if (!changes) return items.map(project);
+    const copy = projected.slice();
+    for (const index of changes) {
+      const item = items[index];
+      if (item) copy[index] = project(item);
+    }
+    recordItemEdits(projected, copy, changes);
+    return copy;
+  }
+
   function scopeItemWithSource(item: Item, source: string): Item {
     const id = (v: string) => scoped(source, v);
     switch (item.kind) {
@@ -1475,26 +1552,6 @@ export function createHostDirectoryStore(
             : { ...row.target, executor: id(row.target.executor) },
     });
 
-    const projectItemsIncremental = (
-      items: readonly Item[],
-      priorRawItems: readonly Item[] | undefined,
-      priorProjItems: readonly Item[] | undefined,
-    ): Item[] => {
-      if (priorProjItems && priorRawItems === items) return priorProjItems as Item[];
-      if (priorProjItems && priorRawItems && priorRawItems.length === items.length) {
-        let changedAt = items.length - 1;
-        while (changedAt >= 0 && items[changedAt] === priorRawItems[changedAt]) changedAt--;
-        if (changedAt < 0) return priorProjItems as Item[];
-        const copy = priorProjItems.slice();
-        for (let i = changedAt; i < items.length; i++) {
-          const item = items[i];
-          if (item) copy[i] = projectItem(item);
-        }
-        return copy;
-      }
-      return items.map(projectItem);
-    };
-
     const projectedConversations: HostState["conversations"] =
       cached && old?.conversations === raw.conversations
         ? cached.conversations
@@ -1512,7 +1569,7 @@ export function createHostDirectoryStore(
                   priorProj && priorRaw?.turns === conversation.turns
                     ? priorProj.turns
                     : conversation.turns.map(projectTurn),
-                items: projectItemsIncremental(conversation.items, priorRaw?.items, priorProj?.items),
+                items: projectConversationItems(conversation.items, priorRaw?.items, priorProj?.items, projectItem),
               };
               if (priorProj && priorRaw && conversationLayout(priorRaw) === conversationLayout(conversation)) {
                 retainConversationLayout(projected, priorProj);
@@ -2335,6 +2392,7 @@ export function createHostDirectoryStore(
       companionLiveTraces,
       companionWorkers,
       companionDelegations,
+      relayDeliveryIssues,
       companionMatters,
       companionTriggers,
       companionTriggerRuns,
@@ -2394,10 +2452,20 @@ export function createHostDirectoryStore(
   }
 
   // ── Client Secure Relay (cross-Host CompanionDelegation with zero third-Host transitive hop) ──
-  const relayedAcceptIds = new Set<string>();
-  const relayedCancelIds = new Set<string>();
+  // Queue and preview eviction must not authorize another delivery. Keep
+  // one compact disposition per current sending-side delegation. A newer
+  // version, a confirmed removal or detaching the sender retires it.
+  type Disposition = {
+    key: string;
+    version: number;
+    owner: string;
+    epoch: string;
+    issue?: RelayIssue;
+    cancellation?: RelayDeliveryError["cancellation"];
+  };
+  const relayOutcomes = new Map<Entry, Map<string, Disposition>>();
+  const relayCancellations = new Map<string, "accepted" | "waiting">();
   const relayedReplyVersion = new Map<string, number>();
-  const relayedResultVersion = new Map<string, number>();
   const sourceDelegations = new Map<string, { entry: Entry; delegation: CompanionDelegation }>();
   const targetDelegations = new Map<string, { entry: Entry; delegation: CompanionDelegation }>();
   const inflightRelayOps = new Map<string, Promise<void>>();
@@ -2454,6 +2522,7 @@ export function createHostDirectoryStore(
     const opKey = `reply:${delegationId}:${replyVersion}`;
     if (inflightRelayOps.has(opKey) || !running || disposed) return;
     relayedReplyVersion.set(delegationId, replyVersion);
+    trimRelayMap(relayedReplyVersion);
     runRelayTask(opKey, async () => {
       try {
         const receipt = await targetEntry.store.client.command(
@@ -2518,13 +2587,6 @@ export function createHostDirectoryStore(
   }
 
   const MAX_RELAY_TRACKED = 256;
-  const trimRelaySet = (s: Set<string>) => {
-    while (s.size > MAX_RELAY_TRACKED) {
-      const oldest = s.values().next().value;
-      if (oldest === undefined) break;
-      s.delete(oldest);
-    }
-  };
   const trimRelayMap = <V>(m: Map<string, V>) => {
     while (m.size > MAX_RELAY_TRACKED) {
       const oldest = m.keys().next().value;
@@ -2533,32 +2595,306 @@ export function createHostDirectoryStore(
     }
   };
 
-  function recordObservedRelayDelegation(observerEntry: Entry, d: CompanionDelegation) {
-    if (d.transportMode !== "client_relay") return;
+  // A burst can exceed the history LRU while the first uploads are still running.
+  // Pin only queued/in-flight observations. Their versions guard every chunk.
+  function trimRelayObservations(index: typeof sourceDelegations) {
+    if (index.size <= MAX_RELAY_TRACKED) return;
+    for (const [id, { delegation }] of index) {
+      const key = relayDeliveryKey(delegation);
+      if (relayUploads.has(key) || pendingRelayFiles.has(key)) continue;
+      index.delete(id);
+      if (index.size <= MAX_RELAY_TRACKED) break;
+    }
+  }
+
+  function forgetRelayOutcome(entry: Entry, id: string, batch?: Set<string>) {
+    const map = relayOutcomes.get(entry);
+    const row = map?.get(id);
+    if (!row || !map) return;
+    map.delete(id);
+    if (map.size === 0) relayOutcomes.delete(entry);
+    if (row.issue && relayDeliveryIssues[row.key]) {
+      if (batch) {
+        batch.add(row.key);
+        return;
+      }
+      const issues = { ...relayDeliveryIssues };
+      delete issues[row.key];
+      relayDeliveryIssues = issues;
+    }
+  }
+
+  function removeRelayIssues(keys: Set<string>) {
+    if (!keys.size) return;
+    const issues = { ...relayDeliveryIssues };
+    for (const key of keys) delete issues[key];
+    relayDeliveryIssues = issues;
+  }
+
+  function recordObservedRelayDelegation(observerEntry: Entry, d: CompanionDelegation): boolean {
+    if (d.transportMode !== "client_relay") return false;
     const observerHostId = entryRealHostId(observerEntry);
-    if (!observerHostId) return;
+    const source = observerHostId === d.fromCompanion.hostId;
+    const sender = source ? d.fromCompanion : d.toCompanion;
+    if (!observerHostId || sender.hostId !== observerHostId || entryRealDataEpoch(observerEntry) !== sender.dataEpoch)
+      return false;
+    const previous = (source ? sourceDelegations : targetDelegations).get(d.delegationId);
+    if (previous?.entry === observerEntry && previous.delegation.version > d.version) return false;
+    const outcome = relayOutcomes.get(observerEntry)?.get(d.delegationId);
+    if (outcome) {
+      if (outcome.epoch === sender.dataEpoch) {
+        if (outcome.owner !== sender.companionId || d.version < outcome.version) return false;
+        if (d.version === outcome.version && outcome.key !== relayDeliveryKey(d)) return false;
+      }
+      if (outcome.epoch !== sender.dataEpoch || d.version > outcome.version) {
+        forgetRelayOutcome(observerEntry, d.delegationId);
+        if (outcome.issue) publish();
+      }
+    }
+    if (previous?.entry === observerEntry && previous.delegation === d) return true;
     if (observerHostId === d.fromCompanion.hostId) {
       const prev = sourceDelegations.get(d.delegationId);
       if (!prev || prev.entry !== observerEntry || d.version >= prev.delegation.version) {
         sourceDelegations.delete(d.delegationId);
         sourceDelegations.set(d.delegationId, { entry: observerEntry, delegation: d });
-        trimRelayMap(sourceDelegations);
+        trimRelayObservations(sourceDelegations);
       }
     } else if (observerHostId === d.toCompanion.hostId) {
       const prev = targetDelegations.get(d.delegationId);
       if (!prev || prev.entry !== observerEntry || d.version >= prev.delegation.version) {
         targetDelegations.delete(d.delegationId);
         targetDelegations.set(d.delegationId, { entry: observerEntry, delegation: d });
-        trimRelayMap(targetDelegations);
+        trimRelayObservations(targetDelegations);
       }
+    }
+    return true;
+  }
+
+  const relayUploads = new Map<string, AbortController>();
+  const pendingRelayFiles = new Map<string, () => void>();
+  let wakeRelayScan: (() => void) | undefined;
+  let relayOverflow = false;
+  let relaySyncGeneration = 0;
+  function drainTransfers() {
+    while (relayUploads.size < 4 && pendingRelayFiles.size && running && !disposed && !suspended) {
+      const first = pendingRelayFiles.entries().next().value;
+      if (!first) break;
+      pendingRelayFiles.delete(first[0]);
+      first[1]();
+    }
+    if (pendingRelayFiles.size <= MAX_RELAY_TRACKED / 2) {
+      wakeRelayScan?.();
+      if (relayOverflow) {
+        relayOverflow = false;
+        syncAllRelayDelegations();
+      }
+    }
+  }
+  function stopTransfers() {
+    relaySyncGeneration++;
+    relayOverflow = false;
+    wakeRelayScan?.();
+    pendingRelayFiles.clear();
+    for (const c of relayUploads.values()) c.abort();
+    relayUploads.clear();
+  }
+  function dispatchTransfer(
+    sender: Entry,
+    receiver: Entry,
+    d: CompanionDelegation,
+    direction: "accept" | "result" | "cancel",
+  ) {
+    if (direction === "cancel" && (!d.cancelRequested || d.status === "completed" || d.status === "failed")) return;
+    const key = relayDeliveryKey(d);
+    const prior = relayOutcomes.get(sender)?.get(d.delegationId);
+    const recovery =
+      direction === "cancel" && prior?.key === key && prior.version === d.version ? prior.cancellation : undefined;
+    if (prior && prior.version >= d.version && !recovery) return;
+    if ((relayDeliveryIssues[key] && !recovery) || relayUploads.has(key) || suspended) return;
+    // A queued closure can outlive a newer event, cancellation or a binding change.
+    if (!recordObservedRelayDelegation(sender, d)) return;
+    if (relayUploads.size >= 4) {
+      if (pendingRelayFiles.size >= MAX_RELAY_TRACKED && !pendingRelayFiles.has(key)) {
+        // The Host owns the durable pending list. Reconcile it once the queue
+        // drains instead of silently evicting the oldest unsent delivery.
+        relayOverflow = true;
+        return;
+      }
+      pendingRelayFiles.set(key, () => dispatchTransfer(sender, receiver, d, direction));
+      recordObservedRelayDelegation(sender, d);
+      return;
+    }
+    const abort = new AbortController();
+    relayUploads.set(key, abort);
+    recordObservedRelayDelegation(sender, d);
+    const { signal } = abort;
+    const current = () => {
+      const a = direction !== "result" ? sender : receiver;
+      const b = direction !== "result" ? receiver : sender;
+      const latest = (direction !== "result" ? sourceDelegations : targetDelegations).get(d.delegationId);
+      return (
+        !signal.aborted &&
+        running &&
+        !disposed &&
+        !suspended &&
+        entries.get(a.key) === a &&
+        entries.get(b.key) === b &&
+        isEntryRelayAuthorized(a) &&
+        isEntryRelayAuthorized(b) &&
+        entryRealHostId(a) === d.fromCompanion.hostId &&
+        entryRealHostId(b) === d.toCompanion.hostId &&
+        entryRealDataEpoch(a) === d.fromCompanion.dataEpoch &&
+        entryRealDataEpoch(b) === d.toCompanion.dataEpoch &&
+        latest?.entry === sender &&
+        relayDeliveryKey(latest.delegation) === key &&
+        latest.delegation.cancelRequested === d.cancelRequested
+      );
+    };
+    let cancellation = recovery;
+    const remember = (issue?: RelayIssue) => {
+      let map = relayOutcomes.get(sender);
+      if (!map) {
+        map = new Map();
+        relayOutcomes.set(sender, map);
+      }
+      const owner = direction !== "result" ? d.fromCompanion : d.toCompanion;
+      map.set(d.delegationId, {
+        key,
+        version: d.version,
+        owner: owner.companionId,
+        epoch: owner.dataEpoch,
+        ...(issue ? { issue } : {}),
+        ...(issue === "unknown" && cancellation ? { cancellation } : {}),
+      });
+    };
+    const onDispatch = (target: NonNullable<RelayDeliveryError["cancellation"]>) => {
+      cancellation = target;
+    };
+    const preserveCancellation = () => {
+      // Abort is synchronous. Fence the write before resume can start another
+      // scan, even if the old request ignores cancellation and settles later.
+      if (!cancellation || recovery || disposed || entries.get(sender.key) !== sender) return;
+      const latest = sourceDelegations.get(d.delegationId);
+      if (latest?.entry !== sender || relayDeliveryKey(latest.delegation) !== key) return;
+      remember("unknown");
+      relayDeliveryIssues = { ...relayDeliveryIssues, [key]: "unknown" };
+    };
+    if (direction === "cancel") signal.addEventListener("abort", preserveCancellation, { once: true });
+    const run = async () => {
+      const deadline = Date.now() + 60_000;
+      let issue: RelayIssue = "interrupted";
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (signal.aborted || !current()) return;
+        try {
+          if (direction === "cancel") {
+            await cancelInbound(receiver, d, current, signal, onDispatch, recovery);
+            if (recovery && current() && relayOutcomes.get(sender)?.get(d.delegationId) === prior) {
+              forgetRelayOutcome(sender, d.delegationId);
+              remember();
+              publish();
+            }
+            return;
+          }
+          await deliverRelay({
+            sender: sender.store.client,
+            receiver: receiver.store.client,
+            delegation: d,
+            direction,
+            current,
+            signal,
+          });
+          if (signal.aborted || !current()) return;
+          remember();
+          return;
+        } catch (err) {
+          if (signal.aborted || !current()) return;
+          // Failure to refresh authorization is not an answer to a previous
+          // write. Keep the original receipt target until it can be checked.
+          if (recovery && !(err instanceof RelayDeliveryError && err.issue === "rejected")) return;
+          if (err instanceof RelayDeliveryError) {
+            cancellation = err.cancellation;
+            issue = err.issue;
+            break;
+          }
+          if (attempt === 2 || Date.now() >= deadline) break;
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", done);
+              resolve();
+            };
+            const timer = setTimeout(done, (300 + Math.random() * 200) * 2 ** attempt);
+            signal.addEventListener("abort", done, { once: true });
+          });
+        }
+      }
+      if (signal.aborted || !current()) return;
+      remember(issue);
+      relayDeliveryIssues = { ...relayDeliveryIssues, [key]: issue };
+      publish();
+    };
+    void run().finally(() => {
+      if (direction === "cancel") signal.removeEventListener("abort", preserveCancellation);
+      if (relayUploads.get(key) === abort) relayUploads.delete(key);
+      trimRelayObservations(direction !== "result" ? sourceDelegations : targetDelegations);
+      drainTransfers();
+    });
+  }
+
+  // Cancellations share the transfer budget, backoff, teardown and manual
+  // retry path. Reconcile receipts before every send, including retries.
+  async function cancelInbound(
+    targetEntry: Entry,
+    d: CompanionDelegation,
+    current: () => boolean,
+    signal: AbortSignal,
+    onDispatch: (target: NonNullable<RelayDeliveryError["cancellation"]>) => void,
+    recovery?: RelayDeliveryError["cancellation"],
+  ) {
+    const grantId = targetEntry.binding?.grant.id;
+    const receiver = targetEntry.store.client;
+    // Browser sessions have distinct receipt owners even on the local Host.
+    const context = grantId ? undefined : await receiver.context?.(signal).catch(RelayDeliveryError.rethrowRequest);
+    if (context && (context.host.id !== d.toCompanion.hostId || context.host.dataEpoch !== d.toCompanion.dataEpoch))
+      throw new RelayDeliveryError("rejected");
+    const authority = grantId ?? context?.actor.authorityId;
+    if (!authority) throw new RelayDeliveryError("rejected");
+    const key = await relayCancelKey(d, authority);
+    const prior = relayCancellations.get(key);
+    if (!current() || (!recovery && prior === "accepted")) return;
+    const observed = () => {
+      const target = targetDelegations.get(d.delegationId);
+      return target?.entry === targetEntry ? target.delegation : undefined;
+    };
+    const active = (row?: CompanionDelegation) => row?.status === "running" || row?.status === "needs_input";
+    const cancel = (target?: CompanionDelegation) =>
+      deliverRelayCancellation({
+        receiver,
+        delegation: d,
+        observed: target,
+        commandId: key,
+        signal,
+        current,
+        localOperator: context?.actor.kind === "local-operator",
+        recovery,
+        onDispatch,
+      });
+    const target = observed();
+    if (!recovery && prior === "waiting" && !active(target)) return;
+    let result = await cancel(target);
+    // A target event can overtake the legacy lookup while this transfer owns the slot.
+    const latest = observed();
+    if (result === "waiting" && current() && active(latest)) result = await cancel(latest);
+    if (current()) {
+      relayCancellations.set(key, result);
+      trimRelayMap(relayCancellations);
     }
   }
 
   function processRelayDelegation(observerEntry: Entry, d: CompanionDelegation) {
     if (!running || disposed || d.transportMode !== "client_relay") return;
     const observerHostId = entryRealHostId(observerEntry);
-    if (!observerHostId) return;
-    recordObservedRelayDelegation(observerEntry, d);
+    if (!observerHostId || !recordObservedRelayDelegation(observerEntry, d)) return;
 
     // Zero third-Host transitive hop: observer MUST be either the originating Host or the target Host.
     if (observerHostId === d.fromCompanion.hostId) {
@@ -2568,67 +2904,11 @@ export function createHostDirectoryStore(
       const targetEpoch = entryRealDataEpoch(targetEntry);
       if (targetEpoch && d.toCompanion.dataEpoch && targetEpoch !== d.toCompanion.dataEpoch) return;
 
-      if (d.status === "pending_delivery" && !relayedAcceptIds.has(d.delegationId)) {
-        runRelayTask(`accept:${d.delegationId}`, async () => {
-          const attachments: Array<{
-            name: string;
-            mime: string;
-            sizeBytes: number;
-            sha256: string;
-            contentBase64: string;
-          }> = [];
-          if (!d.cancelRequested && d.attachments.length > 0 && observerEntry.store.client.companion) {
-            for (const att of d.attachments) {
-              const blob = await observerEntry.store.client.companion.delegationAttachment(
-                d.fromCompanion.companionId,
-                d.delegationId,
-                att.name,
-              );
-              const bytes = new Uint8Array(await blob.arrayBuffer());
-              attachments.push({
-                name: att.name,
-                mime: att.mime,
-                sizeBytes: bytes.byteLength,
-                sha256: att.sha256,
-                contentBase64: bytesToBase64(bytes),
-              });
-            }
-          }
-          const receipt = await targetEntry.store.client.command(
-            "companion.delegate.relayAccept",
-            {
-              delegation: d,
-              ...(attachments.length > 0
-                ? { attachments: attachments as CommandInput<"companion.delegate.relayAccept">["attachments"] }
-                : {}),
-            },
-            `relay-accept-${d.delegationId}`,
-          );
-          if (receipt.status === "accepted") {
-            relayedAcceptIds.add(d.delegationId);
-            trimRelaySet(relayedAcceptIds);
-          }
-        });
+      if (d.status === "pending_delivery" && !d.cancelRequested) {
+        dispatchTransfer(observerEntry, targetEntry, d, "accept");
       }
 
-      if (
-        d.cancelRequested &&
-        !relayedCancelIds.has(d.delegationId) &&
-        d.status !== "completed" &&
-        d.status !== "failed"
-      ) {
-        runRelayTask(`cancel:${d.delegationId}`, async () => {
-          const receipt = await targetEntry.store.client.command(
-            "companion.delegate.cancel",
-            { companionId: d.toCompanion.companionId, delegationId: d.delegationId },
-            `relay-cancel-${d.delegationId}`,
-          );
-          if (receipt.status === "accepted") {
-            relayedCancelIds.add(d.delegationId);
-            trimRelaySet(relayedCancelIds);
-          }
-        });
-      }
+      if (d.cancelRequested) dispatchTransfer(observerEntry, targetEntry, d, "cancel");
 
       if (d.status === "running" && d.needsInputPrompt) {
         if (targetDelegations.has(d.delegationId)) {
@@ -2647,6 +2927,17 @@ export function createHostDirectoryStore(
       const sourceEpoch = entryRealDataEpoch(sourceEntry);
       if (sourceEpoch && d.fromCompanion.dataEpoch && sourceEpoch !== d.fromCompanion.dataEpoch) return;
 
+      // An early cancellation can collide with another operator's legacy tombstone.
+      // Once the target appears, retry under the receiving authority's own key.
+      const source = sourceDelegations.get(d.delegationId);
+      if (
+        (d.status === "running" || d.status === "needs_input") &&
+        source?.entry === sourceEntry &&
+        source.delegation.cancelRequested
+      ) {
+        dispatchTransfer(sourceEntry, observerEntry, source.delegation, "cancel");
+        return;
+      }
       if (d.status === "needs_input") {
         if (sourceDelegations.has(d.delegationId)) {
           maybeRelayReply(d.delegationId);
@@ -2654,51 +2945,8 @@ export function createHostDirectoryStore(
           void syncRelayDelegationsForEntry(sourceEntry);
         }
       }
-      if (
-        (d.status === "completed" || d.status === "failed" || d.status === "needs_input" || d.status === "cancelled") &&
-        (relayedResultVersion.get(d.delegationId) ?? -1) < d.version
-      ) {
-        const ver = d.version;
-        runRelayTask(`result:${d.delegationId}:${ver}`, async () => {
-          const resultArtifacts: Array<{
-            name: string;
-            mime: string;
-            sizeBytes: number;
-            sha256: string;
-            immutableRelPath: string;
-            contentBase64: string;
-          }> = [];
-          if (d.resultArtifacts.length > 0 && observerEntry.store.client.companion) {
-            for (const art of d.resultArtifacts) {
-              const blob = await observerEntry.store.client.companion.relayDelegationArtifact(d.delegationId, art.name);
-              const bytes = new Uint8Array(await blob.arrayBuffer());
-              resultArtifacts.push({
-                name: art.name,
-                mime: art.mime,
-                sizeBytes: bytes.byteLength,
-                sha256: art.sha256,
-                immutableRelPath: art.immutableRelPath,
-                contentBase64: bytesToBase64(bytes),
-              });
-            }
-          }
-          const receipt = await sourceEntry.store.client.command(
-            "companion.delegate.relayDeliverResult",
-            {
-              delegationId: d.delegationId,
-              version: ver,
-              status: d.status as "completed" | "failed" | "needs_input" | "cancelled",
-              resultSummary: d.resultSummary,
-              needsInputPrompt: d.needsInputPrompt,
-              ...(resultArtifacts.length > 0 ? { resultArtifacts } : {}),
-            },
-            `relay-result-${d.delegationId}-${ver}`,
-          );
-          if (receipt.status === "accepted") {
-            relayedResultVersion.set(d.delegationId, ver);
-            trimRelayMap(relayedResultVersion);
-          }
-        });
+      if (d.status === "completed" || d.status === "failed" || d.status === "needs_input" || d.status === "cancelled") {
+        dispatchTransfer(observerEntry, sourceEntry, d, "result");
       }
     }
   }
@@ -2707,15 +2955,34 @@ export function createHostDirectoryStore(
     if (!running || disposed || !isEntryRelayAuthorized(entry) || !entry.store.client.companion) return [];
     const companions = entry.store.getState().companions;
     const out: CompanionDelegation[] = [];
+    // Take one identity snapshot per scan, even when a Host owns many Companions.
+    const byOwner = new Map<string, Map<string, Disposition>>();
+    for (const [id, row] of relayOutcomes.get(entry) ?? []) {
+      let owned = byOwner.get(row.owner);
+      if (!owned) {
+        owned = new Map();
+        byOwner.set(row.owner, owned);
+      }
+      owned.set(id, row);
+    }
     for (const p of companions) {
       try {
+        const before = byOwner.get(p.companionId);
         const list = await entry.store.client.companion.delegations(p.companionId);
-        if (!running || disposed) return out;
-        for (const d of list) {
-          if (d.transportMode === "client_relay") {
-            recordObservedRelayDelegation(entry, d);
-            out.push(d);
+        if (!running || disposed || entries.get(entry.key) !== entry || !isEntryRelayAuthorized(entry)) return out;
+        // Only a successful complete owner list proves absence. Never
+        // discard a disposition created while this request was in flight.
+        if (before?.size) {
+          const ids = new Set(list.map((d) => d.delegationId));
+          const retired = new Set<string>();
+          for (const [id, row] of before) {
+            if (!ids.has(id) && relayOutcomes.get(entry)?.get(id) === row) forgetRelayOutcome(entry, id, retired);
           }
+          removeRelayIssues(retired);
+          if (retired.size) publish();
+        }
+        for (const d of list) {
+          if (recordObservedRelayDelegation(entry, d)) out.push(d);
         }
       } catch {
         /* ignore transient fetch failure */
@@ -2738,7 +3005,7 @@ export function createHostDirectoryStore(
   let relaySyncQueued = false;
 
   function syncAllRelayDelegations() {
-    if (!running || disposed) return;
+    if (!running || disposed || suspended) return;
     // Client-side Companion delegation relay requires at least 2 live relay-authorized Hosts.
     let relayCapableHosts = 0;
     for (const entry of entries.values()) {
@@ -2753,16 +3020,27 @@ export function createHostDirectoryStore(
     if (relaySyncTimer !== null) return;
     relaySyncTimer = setTimeout(() => {
       relaySyncTimer = null;
-      if (!running || disposed) return;
+      if (!running || disposed || suspended) return;
       relaySyncInFlight = true;
       relaySyncQueued = false;
+      const generation = relaySyncGeneration;
       const liveEntries = [...entries.values()];
       void Promise.all(liveEntries.map(async (entry) => ({ entry, list: await fetchRelayDelegationsForEntry(entry) })))
-        .then((results) => {
-          if (!running || disposed) return;
+        .then(async (results) => {
+          const active = () => generation === relaySyncGeneration && running && !disposed && !suspended;
           for (const { entry, list } of results) {
             for (const d of list) {
-              processRelayDelegation(entry, d);
+              if (!active()) return;
+              while (pendingRelayFiles.size >= MAX_RELAY_TRACKED) {
+                await new Promise<void>((resolve) => {
+                  wakeRelayScan = () => {
+                    wakeRelayScan = undefined;
+                    resolve();
+                  };
+                });
+                if (!active()) return;
+              }
+              if (entries.get(entry.key) === entry) processRelayDelegation(entry, d);
             }
           }
         })
@@ -2860,41 +3138,14 @@ export function createHostDirectoryStore(
                 prev.turnCache.set(turn, nextTurn);
                 return nextTurn;
               });
-        let items: Item[];
-        if (priorProj && priorRaw?.items === conversation.items) {
-          items = priorProj.items;
-        } else if (priorProj && priorRaw && priorRaw.items.length === conversation.items.length) {
-          // Delta snapshots usually replace one tail item. Find the changed suffix
-          // from the end so a 50k-item conversation does not scan its whole prefix
-          // before projecting the single new object.
-          let changedAt = conversation.items.length - 1;
-          while (changedAt >= 0 && conversation.items[changedAt] === priorRaw.items[changedAt]) changedAt--;
-          if (changedAt < 0) {
-            items = priorProj.items;
-          } else {
-            const copy = priorProj.items.slice();
-            for (let i = changedAt; i < conversation.items.length; i++) {
-              const rawItem = conversation.items[i];
-              if (!rawItem) continue;
-              let hit = prev.itemCache.get(rawItem);
-              if (!hit) {
-                hit = scopeItemWithSource(rawItem, source);
-                prev.itemCache.set(rawItem, hit);
-              }
-              copy[i] = hit;
-            }
-            items = copy;
+        const items = projectConversationItems(conversation.items, priorRaw?.items, priorProj?.items, (rawItem) => {
+          let hit = prev.itemCache.get(rawItem);
+          if (!hit) {
+            hit = scopeItemWithSource(rawItem, source);
+            prev.itemCache.set(rawItem, hit);
           }
-        } else {
-          items = conversation.items.map((rawItem) => {
-            let hit = prev.itemCache.get(rawItem);
-            if (!hit) {
-              hit = scopeItemWithSource(rawItem, source);
-              prev.itemCache.set(rawItem, hit);
-            }
-            return hit;
-          });
-        }
+          return hit;
+        });
         const projectedConv: ConversationState = { ...conversation, turns, items };
         if (priorProj && priorRaw && conversationLayout(priorRaw) === conversationLayout(conversation)) {
           retainConversationLayout(projectedConv, priorProj);
@@ -3056,6 +3307,9 @@ export function createHostDirectoryStore(
       publish(true);
     });
     entry.dispose = () => {
+      const retired = new Set<string>();
+      for (const id of relayOutcomes.get(entry)?.keys() ?? []) forgetRelayOutcome(entry, id, retired);
+      removeRelayIssues(retired);
       unobserve();
       unfiles?.();
       unpaths?.();
@@ -3066,6 +3320,31 @@ export function createHostDirectoryStore(
     };
   }
   if (!remoteOnly) wire(local);
+
+  function mailApproval(entry: Entry, binding: RemoteHostBinding) {
+    const { grant } = binding;
+    return {
+      owner: cacheScopeKey({ hostId: binding.hostId, dataEpoch: binding.dataEpoch, grantId: grant.id }),
+      token: binding.token,
+      policy: JSON.stringify([remoteCacheKeys(binding).treeCacheKey, grant.expiresAt]),
+      current: () =>
+        !disposed &&
+        entries.get(entry.key) === entry &&
+        entry.enabled &&
+        entry.store.getState().connection !== "unauthorized" &&
+        grant.capabilities.includes("read") &&
+        grant.revokedAt === null &&
+        grant.expiresAt > Date.now(),
+    };
+  }
+
+  function resumeMail(entry: Entry) {
+    const binding = entry.binding;
+    if (!binding?.grant.paths.includes("tailscale") || !entry.enabled) return;
+    const { scope } = remoteCacheKeys(binding, entry.treeGeneration);
+    const approval = mailApproval(entry, binding);
+    if (approval.current()) cache[resumeCompanionMail]?.(approval, cacheScopeKey(scope), scope.generation);
+  }
 
   function restore(binding: RemoteHostBinding, enabled: boolean, cached?: CachedHostTree) {
     const key = binding.hostId;
@@ -3107,10 +3386,28 @@ export function createHostDirectoryStore(
                 grant: { ...current.grant, paths: [...current.grant.paths, "tailscale"] },
               }),
           };
+          if (next.grant !== current.grant) {
+            const approval = mailApproval(entry, next);
+            if (!approval.current()) return;
+            const from = remoteCacheKeys(current, entry.treeGeneration).scope;
+            const target = options.treeGeneration
+              ? (options.treeGeneration(next) ?? null)
+              : remoteCacheKeys(next).scope.generation;
+            await cache[stageCompanionMail]?.(approval, cacheScopeKey(from), target);
+            if (!approval.current()) return;
+          }
           await persist(key, { binding: next, enabled: entry.enabled, ...(entry.cached && { cached: entry.cached }) });
           if (disposed || entries.get(key) !== entry) return;
           entry.liveTailscaleOrigin = origin;
           entry.binding = next;
+          if (next.grant !== current.grant) {
+            // A signed path approval changes the persisted namespace without
+            // changing the reader's workspace access or the live transport.
+            entry.treeGeneration = options.treeGeneration?.(next);
+            const keys = remoteCacheKeys(next, entry.treeGeneration);
+            resumeMail(entry);
+            entry.store.adoptApprovedPath?.(keys.treeCacheKey, keys.scope.generation);
+          }
           transport.updateRoutes(routes, next.syncedTailscaleOrigin, next.syncedLanOrigins);
           publish();
         }).catch(() => {}); // Keep the live binding on a storage failure and retry on the next proof.
@@ -3167,6 +3464,8 @@ export function createHostDirectoryStore(
     if (currentNetworkType !== "unknown") transport.setNetworkType?.(currentNetworkType);
     if (currentLowBandwidthMode !== "auto") transport.setLowBandwidthMode?.(currentLowBandwidthMode);
     const prior = validCache(binding, cached);
+    const treeGeneration = options.treeGeneration?.(binding);
+    const { treeCacheKey, scope } = remoteCacheKeys(binding, treeGeneration);
     const defaultColdKind = (): RouteKind =>
       binding.routes.length > 0 && binding.routes.every((r) => r.kind === "relay") ? "relay" : "lan";
     let remoteProfile: StreamProfile = detectStreamProfile(transport.path() ?? defaultColdKind(), null, null, {
@@ -3176,6 +3475,7 @@ export function createHostDirectoryStore(
       key,
       binding,
       transport,
+      treeGeneration,
       enabled,
       ...(prior && { cached: prior }),
       store: createHostStore(client, {
@@ -3184,13 +3484,33 @@ export function createHostDirectoryStore(
           return source !== null && observedCompanionWindows.has(scoped(source, id));
         },
         ...(prior && { cachedTree: prior.tree }),
-        treeCacheKey: `remote:${binding.hostId}|${binding.grant.id}`,
-        acceptCachedTree: (tree) => validCache(binding, tree) !== undefined,
-        ...(options.sharedSse ? { sharedSseKey: `remote:${binding.hostId}|${binding.grant.id}` } : {}),
+        treeCacheKey,
+        acceptCachedTree: (tree) => validCache(entry.binding ?? binding, tree) !== undefined,
+        ...(options.saveTreeFallback && {
+          onTreePersisted(tree: CachedHostTree, committed: boolean) {
+            if (disposed || entries.get(key) !== entry || !entry.binding || !validCache(entry.binding, tree)) return;
+            entry.cached = tree;
+            if (committed) {
+              options.saveTreeFallback?.(entry.binding, undefined, tree.observedAt);
+              return;
+            }
+            // The legacy shell cache excludes readiness diagnostics and
+            // environment details. Only build this projection on IDB failure.
+            options.saveTreeFallback?.(entry.binding, {
+              ...tree,
+              tree: { ...tree.tree, executors: tree.tree.executors.map(slimExecutorForCache) },
+            });
+          },
+        }),
+        ...(options.sharedSse ? { sharedSseKey: treeCacheKey } : {}),
         cache,
         ...(options.performanceFlags ? { performanceFlags: options.performanceFlags } : {}),
         grantId: binding.grant.id,
-        initialScope: { hostId: binding.hostId, dataEpoch: binding.dataEpoch, grantId: binding.grant.id },
+        initialScope: scope,
+        isCurrentCacheScope: () => {
+          const grant = (entries.get(key)?.binding ?? binding).grant;
+          return grant.revokedAt === null && grant.expiresAt > Date.now() && grant.capabilities.includes("read");
+        },
         getProfile: () => {
           if (currentLowBandwidthMode === "on") {
             remoteProfile = "constrained";
@@ -3219,13 +3539,15 @@ export function createHostDirectoryStore(
         onSlashCommandsPrimed: (ev) => forwardSlashCommandsPrimed(entry, ev),
         onInvalidated() {
           delete entry.cached;
-          options.saveTree?.(binding, undefined);
+          options.saveTree?.(entry.binding ?? binding, undefined);
+          options.saveTreeFallback?.(entry.binding ?? binding, undefined);
           invalidateEntryResources(entry, true);
         },
       }),
       dispose: () => {},
     };
     entries.set(key, entry);
+    resumeMail(entry);
     wire(entry);
     if (hasDirectoryFocus) {
       const initialIds =
@@ -3275,13 +3597,12 @@ export function createHostDirectoryStore(
     const disposeBase = entry.dispose;
     let expiry: ReturnType<typeof setTimeout>;
     function checkExpiry() {
-      const remaining = binding.grant.expiresAt - Date.now();
-      if (remaining > 0) {
+      const current = entry.binding ?? binding;
+      const remaining = current.grant.expiresAt - Date.now();
+      if (current.grant.revokedAt === null && remaining > 0) {
         expiry = setTimeout(checkExpiry, Math.min(remaining, 0x7fff_ffff));
         return;
       }
-      delete entry.cached;
-      options.saveTree?.(binding, undefined);
       entry.store.invalidate?.("Device authorization expired");
       entry.transport?.stop();
     }
@@ -3296,9 +3617,13 @@ export function createHostDirectoryStore(
       unobserve();
       disposeBase();
     };
+    entry.rescheduleExpiry = () => {
+      clearTimeout(expiry);
+      checkExpiry();
+    };
     checkExpiry();
     if (activeHostKeys !== null) syncBackgroundIdleTimer(entry);
-    if (enabled && running && !suspended) {
+    if (enabled && running && !suspended && entry.store.getState().connection !== "unauthorized") {
       transport.start();
       entry.store.start();
     }
@@ -3752,12 +4077,18 @@ export function createHostDirectoryStore(
   }
 
   function sameBindingAuthority(a: RemoteHostBinding, b: RemoteHostBinding): boolean {
+    const now = Date.now();
     if (
       a.hostId !== b.hostId ||
       a.dataEpoch !== b.dataEpoch ||
       a.publicKey !== b.publicKey ||
       a.token !== b.token ||
       a.grant.id !== b.grant.id ||
+      a.grant.devicePublicKey !== b.grant.devicePublicKey ||
+      a.grant.hostMaintenance !== b.grant.hostMaintenance ||
+      JSON.stringify(a.grant.management) !== JSON.stringify(b.grant.management) ||
+      a.grant.expiresAt <= now ||
+      b.grant.expiresAt <= now ||
       a.grant.scope !== b.grant.scope ||
       a.grant.revokedAt !== b.grant.revokedAt ||
       b.grant.revokedAt !== null
@@ -3766,6 +4097,7 @@ export function createHostDirectoryStore(
     }
     return (
       JSON.stringify(a.grant.workspaceIds) === JSON.stringify(b.grant.workspaceIds) &&
+      JSON.stringify(a.grant.agentDispatchWorkspaceIds) === JSON.stringify(b.grant.agentDispatchWorkspaceIds) &&
       JSON.stringify(a.grant.capabilities) === JSON.stringify(b.grant.capabilities) &&
       JSON.stringify(a.grant.paths) === JSON.stringify(b.grant.paths)
     );
@@ -3790,68 +4122,89 @@ export function createHostDirectoryStore(
     );
   }
 
+  async function retireBinding(entry: Entry, binding: RemoteHostBinding) {
+    // Stop the old writers before purging. A new grant can reuse both the
+    // public Host ID and the storage key of a narrower authorization.
+    invalidateEntryResources(entry, true);
+    entries.delete(entry.key);
+    entry.dispose();
+    const { scope } = remoteCacheKeys(binding, entry.treeGeneration);
+    // Also retire the unversioned rows written by older clients.
+    await Promise.all([
+      cache.purgeScope(scope),
+      cache.purgeScope({ hostId: binding.hostId, dataEpoch: binding.dataEpoch, grantId: binding.grant.id }),
+    ]);
+  }
+
+  async function reconcileBindings(rows: HostRows, replaceAll: boolean) {
+    let mutated = false;
+    const next = new Map(rows.map((row) => [row.binding.hostId, row]));
+    if (replaceAll) {
+      for (const [key, entry] of entries) {
+        if (!entry.binding || next.has(key)) continue;
+        await retireBinding(entry, entry.binding);
+        mutated = true;
+      }
+    }
+    for (const [key, row] of next) {
+      if (key === local.key || key === local.store.getState().host?.id) continue;
+      const entry = entries.get(key);
+      if (
+        !entry?.binding ||
+        !entry.transport ||
+        entry.treeGeneration !== options.treeGeneration?.(row.binding) ||
+        !sameBindingAuthority(entry.binding, row.binding)
+      ) {
+        // A legacy offline tree only identifies its Host, epoch and grant.
+        // The same key can survive a permission change, so a replacement
+        // cannot attest to ownership of an old tree carried in the row.
+        const reusedKey =
+          entry?.binding?.grant.id === row.binding.grant.id && entry?.binding?.dataEpoch === row.binding.dataEpoch;
+        if (entry?.binding) await retireBinding(entry, entry.binding);
+        if (disposed) return;
+        restore(row.binding, row.enabled, reusedKey ? undefined : row.cached);
+        mutated = true;
+        continue;
+      }
+      if (entry.enabled === row.enabled && JSON.stringify(entry.binding) === JSON.stringify(row.binding)) continue;
+      // Preserve live sessions and the offline tree on a still-authorized renewal.
+      mutated = true;
+      const prev = entry.binding;
+      entry.binding = row.binding;
+      if (prev.grant.expiresAt !== row.binding.grant.expiresAt) entry.rescheduleExpiry?.();
+      if (prev.allowNatTraversal !== row.binding.allowNatTraversal) {
+        entry.transport.setNatTraversal(row.binding.allowNatTraversal !== false);
+      }
+      if (
+        JSON.stringify(prev.routes) !== JSON.stringify(row.binding.routes) ||
+        JSON.stringify(prev.syncedLanOrigins) !== JSON.stringify(row.binding.syncedLanOrigins)
+      ) {
+        entry.transport.updateRoutes(
+          row.binding.routes,
+          row.binding.syncedTailscaleOrigin,
+          row.binding.syncedLanOrigins,
+        );
+      }
+      if (prev.mode !== row.binding.mode) {
+        void entry.transport.setMode(row.binding.mode).catch(() => {});
+      }
+      if (entry.enabled !== row.enabled) {
+        entry.enabled = row.enabled;
+        if (row.enabled) resumeMail(entry);
+        entry.store.stop();
+        entry.transport.stop();
+        if (running && row.enabled && !suspended && entry.store.getState().connection !== "unauthorized") {
+          entry.transport.start();
+          entry.store.start();
+        }
+      }
+    }
+    if (mutated) publish();
+  }
+
   const directory: HostDirectory = {
     replaceBindings(rows) {
-      return changeBindings(async () => {
-        let mutated = false;
-        const next = new Map(rows.map((row) => [row.binding.hostId, row]));
-        for (const [key, entry] of entries) {
-          if (!entry.binding) continue;
-          const row = next.get(key);
-          if (row && sameBindingAuthority(entry.binding, row.binding)) {
-            continue;
-          }
-          mutated = true;
-          entries.delete(key);
-          entry.dispose();
-          await cache.purgeScope({
-            hostId: entry.binding.hostId,
-            dataEpoch: entry.binding.dataEpoch,
-            grantId: entry.binding.grant.id,
-          });
-        }
-        for (const [key, row] of next) {
-          if (key === local.key || key === local.store.getState().host?.id) continue;
-          const entry = entries.get(key);
-          if (entry?.enabled === row.enabled && JSON.stringify(entry.binding) === JSON.stringify(row.binding)) continue;
-          // In-place update when Host identity, token, and grant authority are unchanged:
-          // preserves live Noise/SSE sessions and IndexedDB cache across alias, route, mode, or sliding expiresAt updates!
-          if (entry?.binding && entry.transport && sameBindingAuthority(entry.binding, row.binding)) {
-            mutated = true;
-            const prev = entry.binding;
-            entry.binding = row.binding;
-            if (prev.allowNatTraversal !== row.binding.allowNatTraversal) {
-              entry.transport.setNatTraversal(row.binding.allowNatTraversal !== false);
-            }
-            if (
-              JSON.stringify(prev.routes) !== JSON.stringify(row.binding.routes) ||
-              JSON.stringify(prev.syncedLanOrigins) !== JSON.stringify(row.binding.syncedLanOrigins)
-            ) {
-              entry.transport.updateRoutes(
-                row.binding.routes,
-                row.binding.syncedTailscaleOrigin,
-                row.binding.syncedLanOrigins,
-              );
-            }
-            if (prev.mode !== row.binding.mode) {
-              void entry.transport.setMode(row.binding.mode).catch(() => {});
-            }
-            if (entry.enabled !== row.enabled) {
-              entry.enabled = row.enabled;
-              entry.store.stop();
-              entry.transport.stop();
-              if (running && row.enabled && !suspended) {
-                entry.transport.start();
-                entry.store.start();
-              }
-            }
-            continue;
-          }
-          mutated = true;
-          restore(row.binding, row.enabled, row.cached ?? entry?.cached);
-        }
-        if (mutated) publish();
-      });
+      return changeBindings(() => reconcileBindings(rows, true));
     },
     add(binding, enabled = true) {
       return changeBindings(async () => {
@@ -3860,7 +4213,9 @@ export function createHostDirectoryStore(
           throw new HostRequestError(400, "duplicate_host", "This Host is already connected locally");
         }
         const current = entries.get(key);
-        if (current?.binding?.grant.id === binding.grant.id && current.binding.token === binding.token) return;
+        const prior = current?.binding;
+        const renewing = prior !== undefined && sameBindingAuthority(prior, binding);
+        if (renewing && prior.grant.expiresAt === binding.grant.expiresAt) return;
         let nextBinding = binding;
         if (current?.binding) {
           const preservedAlias = !binding.alias && current.binding.alias ? current.binding.alias : undefined;
@@ -3879,23 +4234,17 @@ export function createHostDirectoryStore(
             };
           }
         }
-        await persist(key, { binding: nextBinding, enabled });
-        restore(nextBinding, enabled);
-        publish();
+        const row = { binding: nextBinding, enabled, ...(renewing && current?.cached && { cached: current.cached }) };
+        await persist(key, row);
+        await reconcileBindings([row], false);
       });
     },
     remove(key) {
       return changeBindings(async () => {
         const entry = entries.get(key);
         if (!entry?.binding) return;
-        await cache.purgeScope({
-          hostId: entry.binding.hostId,
-          dataEpoch: entry.binding.dataEpoch,
-          grantId: entry.binding.grant.id,
-        });
         await persist(key);
-        entries.delete(key);
-        entry.dispose();
+        await retireBinding(entry, entry.binding);
         publish();
       });
     },
@@ -3905,9 +4254,10 @@ export function createHostDirectoryStore(
         if (!entry?.binding || entry.enabled === enabled) return;
         await persist(key, { binding: entry.binding, enabled, ...(entry.cached && { cached: entry.cached }) });
         entry.enabled = enabled;
+        if (enabled) resumeMail(entry);
         entry.store.stop();
         entry.transport?.stop();
-        if (running && enabled && !suspended) {
+        if (running && enabled && !suspended && entry.store.getState().connection !== "unauthorized") {
           entry.transport?.start();
           entry.store.start();
         }
@@ -4125,6 +4475,7 @@ export function createHostDirectoryStore(
     suspend() {
       if (!running || suspended || disposed) return;
       suspended = true;
+      stopTransfers();
       startupGeneration++;
       clearLocalLatency();
       for (const entry of entries.values()) {
@@ -5437,13 +5788,7 @@ export function createHostDirectoryStore(
                 workspaces: storeState.workspaces.length ? storeState.workspaces : cachedTree.workspaces,
                 agents: cachedTree.agents,
               };
-        const cacheScope =
-          entry.store.scopeForResource?.() ??
-          (entry.binding
-            ? { hostId: entry.binding.hostId, dataEpoch: entry.binding.dataEpoch, grantId: entry.binding.grant.id }
-            : rawState.host?.id
-              ? { hostId: rawState.host.id, dataEpoch: rawState.host.dataEpoch ?? "", grantId: null }
-              : null);
+        const cacheScope = entry.store.scopeForResource?.() ?? null;
         return {
           hostId: entryHostId(entry),
           hostName: entryHostName(entry),
@@ -6209,7 +6554,14 @@ export function createHostDirectoryStore(
 
           if (origin?.store.client.companion) {
             try {
-              const directTargets = await origin.store.client.companion.delegationTargets(signal);
+              const wait =
+                typeof originHostIdOrSignal === "object" &&
+                originHostIdOrSignal &&
+                "waitForPeers" in originHostIdOrSignal &&
+                originHostIdOrSignal.waitForPeers;
+              const directTargets = await origin.store.client.companion.delegationTargets(
+                wait ? { waitForPeers: true, ...(signal && { signal }) } : signal,
+              );
               for (const t of directTargets) {
                 const key = `${t.hostId}:${t.companionId}`;
                 byKey.set(key, t);
@@ -7766,7 +8118,7 @@ export function createHostDirectoryStore(
         })),
       };
     },
-    async workspaceTree(id, signal) {
+    async workspaceTree(id, signal, cursor) {
       const { entry, value } = route(id);
       if (!entry.store.client.workspaceTree) {
         throw new HostRequestError(
@@ -7775,7 +8127,7 @@ export function createHostDirectoryStore(
           "Workspace file tree index is unavailable on this Host",
         );
       }
-      return entry.store.client.workspaceTree(value, signal);
+      return entry.store.client.workspaceTree(value, signal, cursor);
     },
     async workspaceWorktrees(id, signal): Promise<WorktreeEntry[]> {
       const { entry, source, value } = route(id);
@@ -9036,6 +9388,7 @@ export function createHostDirectoryStore(
 
   function stop() {
     running = false;
+    stopTransfers();
     suspended = false;
     startupGeneration++;
     clearInterval(localLatencyTimer);
@@ -9364,15 +9717,57 @@ export function createHostDirectoryStore(
       observedCompanionWindows.clear();
       wsFilesInvalidatedListeners.clear();
       refreshedCapacityByHost.clear();
-      relayedAcceptIds.clear();
-      relayedCancelIds.clear();
+      relayOutcomes.clear();
+      relayDeliveryIssues = {};
+      relayCancellations.clear();
       relayedReplyVersion.clear();
-      relayedResultVersion.clear();
       sourceDelegations.clear();
       targetDelegations.clear();
       inflightRelayOps.clear();
       resources.clear();
       cache.close();
+    },
+    retryRelayDelivery(key: string) {
+      if (!running || suspended || disposed || relayDeliveryIssues[key] !== "interrupted") return;
+      for (const [entry, dispositions] of relayOutcomes) {
+        for (const [id, row] of dispositions) {
+          if (row.key !== key || row.issue !== "interrupted") continue;
+          if (!isEntryRelayAuthorized(entry)) return;
+          const retry = (d: CompanionDelegation) => {
+            if (
+              disposed ||
+              suspended ||
+              !running ||
+              dispositions.get(id) !== row ||
+              entries.get(entry.key) !== entry ||
+              !isEntryRelayAuthorized(entry) ||
+              relayDeliveryKey(d) !== key
+            )
+              return;
+            const other = findLiveEntryByHostId(
+              entryRealHostId(entry) === d.fromCompanion.hostId ? d.toCompanion.hostId : d.fromCompanion.hostId,
+            );
+            if (!other || !isEntryRelayAuthorized(other)) return;
+            forgetRelayOutcome(entry, id);
+            publish();
+            processRelayDelegation(entry, d);
+          };
+          const observed = [sourceDelegations.get(id), targetDelegations.get(id)].find(
+            (value) => value?.entry === entry && relayDeliveryKey(value.delegation) === key,
+          );
+          if (observed) retry(observed.delegation);
+          else {
+            // The preview LRU may no longer contain this delivery. Keep the
+            // failure visible until the owner confirms the exact retry target.
+            runRelayTask(`retry:${key}`, async () => {
+              const list = await entry.store.client.companion?.delegations(row.owner);
+              const d = list?.find((candidate) => relayDeliveryKey(candidate) === key);
+              if (d) retry(d);
+            });
+          }
+          return;
+        }
+      }
     },
     dismissSyncWarnings(hostKey?: string) {
       if (hostKey) {

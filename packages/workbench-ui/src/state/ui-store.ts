@@ -47,12 +47,11 @@ import {
 } from "./composer-memory.ts";
 import { type CustomThemePreset, sanitizeCustomThemeList } from "./custom-themes.ts";
 import {
-  DebouncedDraftTokensWriter,
   DebouncedDraftWriter,
-  DebouncedMaterialsWriter,
   DebouncedNewDraftStashWriter,
   type DraftAccountState,
   type DraftMaterial,
+  type DraftSaveStatus,
   loadPersistedDrafts,
   loadPersistedDraftTokens,
   loadPersistedMaterials,
@@ -1847,6 +1846,8 @@ function defaultComposer(): ComposerPrefs {
 import { sharedPrefs, sharedWindowKey, softGlass, windowPreferenceSeed, windowStorageKey } from "../windows.ts";
 export interface UiStore extends StoreApi<UiState> {
   flush?(): boolean;
+  observeDraftSave?(listener: (status: DraftSaveStatus) => void): () => void;
+  retryDraftSave?(): void;
   /** Synchronously flushes any pending debounced persistence writes and cleans up listeners/timers. */
   dispose(): void;
   /** Re-attaches persistence subscriptions & unload listeners if previously disposed (StrictMode-safe). */
@@ -1957,17 +1958,18 @@ function boundOpenMap(open: Record<string, boolean>): Record<string, boolean> {
   return bounded;
 }
 
+function parsePersistedUiState(raw: string | null): Partial<UiState> | null {
+  if (!raw) return null;
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  const state = "state" in rec && rec.state && typeof rec.state === "object" ? rec.state : rec;
+  return state as Partial<UiState>;
+}
+
 export function readPersistedUiState(storageKey: string): Partial<UiState> | null {
-  const storage = safeLocalStorage();
-  if (!storage) return null;
   try {
-    const raw = storage.getItem(storageKey);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const rec = parsed as Record<string, unknown>;
-    const state = "state" in rec && rec.state && typeof rec.state === "object" ? rec.state : rec;
-    return state as Partial<UiState>;
+    return parsePersistedUiState(safeLocalStorage()?.getItem(storageKey) ?? null);
   } catch {
     return null;
   }
@@ -2392,12 +2394,17 @@ export function createUiStore(
     );
   });
 
-  const draftWriter = new DebouncedDraftWriter(storageKey, PERSIST_DEBOUNCE_MS);
-  const draftTokensWriter = new DebouncedDraftTokensWriter(storageKey, PERSIST_DEBOUNCE_MS);
-  const materialsWriter = new DebouncedMaterialsWriter(storageKey, PERSIST_DEBOUNCE_MS);
+  const initialState = store.getState();
+  const draftWriter = new DebouncedDraftWriter(
+    storageKey,
+    PERSIST_DEBOUNCE_MS,
+    Boolean(persisted?.drafts),
+    initialState.drafts,
+    initialState,
+    persisted ?? {},
+  );
   const newDraftStashWriter = new DebouncedNewDraftStashWriter(storageKey, PERSIST_DEBOUNCE_MS);
 
-  const initialState = store.getState();
   const lastSeen = {} as Record<PersistedKey, unknown>;
   for (const k of PERSISTED_KEYS) lastSeen[k] = initialState[k];
   let prevDrafts = initialState.drafts;
@@ -2413,7 +2420,7 @@ export function createUiStore(
   let unsub: (() => void) | null = null;
   let attached = false;
 
-  const flushUi = () => {
+  const flushUi = (retry = true): void => {
     if (uiTimer !== null) {
       clearTimeout(uiTimer);
       uiTimer = null;
@@ -2424,10 +2431,15 @@ export function createUiStore(
     if (!storage) return;
     try {
       const state = store.getState();
-      const existing = readPersistedUiState(storageKey);
+      const raw = storage.getItem(storageKey);
+      const existing = parsePersistedUiState(raw);
       const basePayload: Record<string, unknown> = existing
         ? { ...extractPersistedUiState(state), ...existing }
         : { ...extractPersistedUiState(state) };
+      // The draft writer owns these rows. Never seed a layout save with
+      // unconfirmed local edits, even when the stored window has no rows yet.
+      basePayload.comp = existing?.comp ?? {};
+      basePayload.submissions = existing?.submissions ?? {};
       if ("threadSort" in basePayload) {
         delete basePayload.threadSort;
         basePayload.wbSort = state.wbSort;
@@ -2440,7 +2452,14 @@ export function createUiStore(
           basePayload[k] = k === "open" ? boundOpenMap(state.open) : state[k];
         }
       }
-      storage.setItem(storageKey, JSON.stringify({ state: basePayload, version: PERSIST_VERSION }));
+      const serialized = JSON.stringify({ state: basePayload, version: PERSIST_VERSION });
+      // A concurrent migration can retire the embedded copy while this
+      // window serializes unrelated settings. Never write that copy back.
+      if (storage.getItem(storageKey) !== raw) {
+        if (retry) flushUi(false);
+        return;
+      }
+      storage.setItem(storageKey, serialized);
       if (desktop && (dirtyKeys.has("prefs") || dirtyKeys.has("browserData") || dirtyKeys.has("onboarded"))) {
         const current = readPersistedUiState(sharedWindowKey);
         const prefs = { ...sharedPrefs(current?.prefs ?? state.prefs), ...sharedPrefs(pendingPrefs) };
@@ -2465,29 +2484,45 @@ export function createUiStore(
     }, PERSIST_DEBOUNCE_MS);
   };
 
+  const flushDrafts = () => {
+    const results = [draftWriter.flush(), newDraftStashWriter.flush()];
+    return results.every(Boolean);
+  };
+
   const flushNow = () => {
+    // A late completion can still hold this store after its owner signed out.
+    if (!attached) return false;
     flushUi();
-    const results = [
-      draftWriter.flush(),
-      draftTokensWriter.flush(),
-      materialsWriter.flush(),
-      newDraftStashWriter.flush(),
-    ];
-    return dirtyKeys.size === 0 && results.every(Boolean);
+    return flushDrafts() && dirtyKeys.size === 0;
+  };
+
+  const onBeforeUnload = (event: BeforeUnloadEvent) => {
+    flushUi();
+    // Keep an unconfirmed draft in the active editor. Use the browser's
+    // own confirmation without putting draft text in a second storage area.
+    if (!flushDrafts()) event.preventDefault();
+  };
+
+  const onVisibilityChange = () => {
+    // Mobile browsers can suspend a hidden page before pagehide or the timer.
+    if (window.document.hidden) {
+      flushNow();
+      draftWriter.releaseTextBuffer();
+    }
   };
 
   const onStoreUpdate = (state: UiState) => {
-    if (state.drafts !== prevDrafts) {
+    if (
+      state.drafts !== prevDrafts ||
+      state.draftTokens !== prevDraftTokens ||
+      state.draftMaterials !== prevMaterials ||
+      state.comp !== lastSeen.comp ||
+      state.submissions !== lastSeen.submissions
+    ) {
       prevDrafts = state.drafts;
-      draftWriter.schedule(state.drafts);
-    }
-    if (state.draftTokens !== prevDraftTokens) {
       prevDraftTokens = state.draftTokens;
-      draftTokensWriter.schedule(state.draftTokens);
-    }
-    if (state.draftMaterials !== prevMaterials) {
       prevMaterials = state.draftMaterials;
-      materialsWriter.schedule(state.draftMaterials);
+      draftWriter.schedule(state.drafts, state.draftTokens, state.draftMaterials, state);
     }
     if (state.newDraftStash !== prevNewDraftStash) {
       prevNewDraftStash = state.newDraftStash;
@@ -2505,6 +2540,7 @@ export function createUiStore(
     for (const k of PERSISTED_KEYS) {
       if (!Object.is(state[k], lastSeen[k])) {
         lastSeen[k] = state[k];
+        if (k === "comp" || k === "submissions") continue;
         dirtyKeys.add(k);
         changed = true;
       }
@@ -2513,6 +2549,8 @@ export function createUiStore(
   };
 
   const onStorage = (e: StorageEvent) => {
+    if (e.storageArea && e.storageArea !== safeLocalStorage()) return;
+    draftWriter.observeStorageChange(e);
     if (e.key !== (desktop ? sharedWindowKey : storageKey) || !e.newValue) return;
     try {
       const parsed = JSON.parse(e.newValue) as unknown;
@@ -2574,20 +2612,23 @@ export function createUiStore(
     unsub = store.subscribe(onStoreUpdate);
     if (typeof window !== "undefined") {
       window.addEventListener("pagehide", flushNow);
-      window.addEventListener("beforeunload", flushNow);
+      window.addEventListener("beforeunload", onBeforeUnload);
+      window.document.addEventListener("visibilitychange", onVisibilityChange);
       window.addEventListener("storage", onStorage);
     }
   };
 
   const dispose = () => {
-    flushNow();
     if (!attached) return;
+    flushNow();
+    draftWriter.releaseTextBuffer();
     attached = false;
     unsub?.();
     unsub = null;
     if (typeof window !== "undefined") {
       window.removeEventListener("pagehide", flushNow);
-      window.removeEventListener("beforeunload", flushNow);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("storage", onStorage);
     }
   };
@@ -2609,7 +2650,15 @@ export function createUiStore(
     dirtyKeys.add("prefs");
     flushUi();
   }
-  return Object.assign(store, { dispose, attach, flush: flushNow });
+  return Object.assign(store, {
+    dispose,
+    attach,
+    flush: flushNow,
+    observeDraftSave: draftWriter.observeSave,
+    retryDraftSave: () => {
+      if (attached) draftWriter.retrySave();
+    },
+  });
 }
 
 export type { DraftMaterial, StashedNewDraft };

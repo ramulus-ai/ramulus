@@ -321,7 +321,7 @@ export class WorktreeService {
 
       let prunable = false;
       try {
-        const entries = await listWorktreesPorcelain(baseRepoPath, undefined, { prefetchDirty: false });
+        const entries = await listWorktreesPorcelain(baseRepoPath);
         const targetPath = canonicalPathForWorktree(ws.path);
         prunable = entries.some((entry) => canonicalPathForWorktree(entry.path) === targetPath && entry.prunable);
       } catch {
@@ -1001,7 +1001,7 @@ export class WorktreeService {
   }
 
   /** Lists all Git Worktrees sharing the Workspace's repository, merged with Ramulus Workspace registration state & real ahead/behind telemetry. */
-  async listWorktrees(workspaceId: string): Promise<WorktreeEntry[]> {
+  async listWorktrees(workspaceId: string, fresh = false): Promise<WorktreeEntry[]> {
     return this.runWithEnv(async () => {
       const ws = this.repo.workspace(workspaceId);
       if (!ws) throw new CommandError("not_found", "Workspace not found");
@@ -1024,6 +1024,27 @@ export class WorktreeService {
             const porcelain = await listWorktreesPorcelain(ws.path, fetchSignal);
             const primaryPorcelain = porcelain.find((wt) => wt.path === wsGit.primaryPath) ?? porcelain[0] ?? null;
             const primaryBranch = primaryPorcelain?.branch ?? null;
+            // These promises belong only to this repository scan. Pin known branch
+            // tips to porcelain's OIDs and reuse a base/upstream comparison even
+            // when two detached worktrees are at the same commit. HEAD and
+            // per-worktree refs must still resolve in their own checkout.
+            const tips = new Map<string, string>();
+            for (const wt of porcelain) {
+              if (wt.branch && wt.head) tips.set(wt.branch, wt.head);
+            }
+            const comparisons = new Map<string, ReturnType<typeof revListAheadBehind>>();
+            const compare: typeof revListAheadBehind = (path, base, head) => {
+              const left = tips.get(base) ?? base;
+              const right = tips.get(head) ?? head;
+              const local = /(?:HEAD|@|^refs\/(?:worktree|bisect|rewritten)\/)/.test(left);
+              const key = `${local ? path : ""}\0${left}\0${right}`;
+              let result = comparisons.get(key);
+              if (!result) {
+                result = revListAheadBehind(path, left, right, fetchSignal);
+                comparisons.set(key, result);
+              }
+              return result;
+            };
             const rows: CachedWorktreeGitRow[] = new Array(porcelain.length);
             let cursor = 0;
             const worker = async () => {
@@ -1043,9 +1064,9 @@ export class WorktreeService {
                 const [aheadBehind, upstreamStat] = isAccessible
                   ? await Promise.all([
                       compareBase && headRef
-                        ? revListAheadBehind(wt.path, compareBase, headRef, fetchSignal)
+                        ? compare(wt.path, compareBase, headRef, fetchSignal)
                         : Promise.resolve(null),
-                      getUpstreamStatus(wt.path, wt.branch, fetchSignal),
+                      getUpstreamStatus(wt.path, wt.branch, fetchSignal, compare),
                     ])
                   : [null, { upstream: null, ahead: null, behind: null }];
                 rows[i] = {
@@ -1071,6 +1092,7 @@ export class WorktreeService {
             return rows;
           }),
         currentGitAbortSignal(),
+        fresh,
       );
 
       // Re-read live Workspace registration, PR cache, and active Agent counts over the cached Git snapshot.
@@ -1424,6 +1446,7 @@ export class WorktreeService {
     targetWorkspaceId: string;
     mode?: "three-dot" | "two-dot";
     statOnly?: boolean;
+    includeFirstPatch?: boolean;
     path?: string;
   }): Promise<WorktreeDiffResult> {
     return this.runWithEnv(async () => {
@@ -1433,8 +1456,8 @@ export class WorktreeService {
       if (!base.git || !target.git || base.git.repoKey !== target.git.repoKey) {
         throw new CommandError("invalid", "Workspaces do not belong to the same Git repository");
       }
-      const baseRef = base.branch ?? base.git.headCommit;
-      const targetRef = target.branch ?? target.git.headCommit;
+      const baseRef = base.git.detached ? base.git.headCommit : (base.branch ?? base.git.headCommit);
+      const targetRef = target.git.detached ? target.git.headCommit : (target.branch ?? target.git.headCommit);
       if (!baseRef || !targetRef) throw new CommandError("invalid", "Unable to resolve Git ref for worktree");
       try {
         return await diffGitRefs({
@@ -1449,6 +1472,7 @@ export class WorktreeService {
           targetRef,
           mode: options.mode ?? "three-dot",
           ...(options.statOnly !== undefined ? { statOnly: options.statOnly } : {}),
+          ...(options.includeFirstPatch ? { includeFirstPatch: true } : {}),
           ...(options.path ? { path: options.path } : {}),
         });
       } catch (err) {

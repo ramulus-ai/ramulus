@@ -90,6 +90,16 @@ it("reveals the first grapheme of a new packet immediately without replaying exi
   expect(fresh.result.current.text).toBe(text);
 });
 
+it.each(["hello", "好", "👩🏽‍💻", "e\u0301"])("starts a spaced reply with its first visible unit (%s)", (word) => {
+  vi.useFakeTimers();
+  const first = ` ${word}`;
+  const text = `${first} follow-up text`;
+  const { result } = renderHook(() => useSmoothStreamFrame(text, true, true));
+  expect(result.current.text).toBe(first);
+  act(() => vi.advanceTimersByTime(1000));
+  expect(result.current.text).toBe(text);
+});
+
 it("keeps a fresh visual fence on the fast path without skipping its trailing prose", () => {
   const visual = "```genui\n<div>Preview</div>\n```\n";
   const { result } = renderHook(() => useSmoothStreamFrame(`${visual}后面的正文`, true, true));
@@ -146,7 +156,51 @@ it.each([60, 120])("keeps a 700ms delivery cadence flowing at %i Hz without accu
   expect(result.current).toBe(text);
 });
 
+it.each([60, 120])("bounds steady 60 Hz text lag without batching the reveal at %i Hz", (hz) => {
+  let now = 1000;
+  let next: FrameRequestCallback | null = null;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+    next = cb;
+    return 1;
+  });
+  vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {
+    next = null;
+  });
+  let text = "";
+  const { result, rerender } = renderHook(() => useSmoothStream(text, true));
+  const step = () => {
+    now += 1000 / hz;
+    const cb: FrameRequestCallback | null = next;
+    next = null;
+    if (cb) act(() => cb(now));
+  };
+  let peak = 0;
+  let changes = 0;
+  for (let i = 0; i < 240; i++) {
+    text += "字".repeat(5);
+    rerender();
+    for (let f = 0; f < hz / 60; f++) {
+      const prev = result.current.length;
+      step();
+      if (i < 120) continue;
+      const advanced = result.current.length - prev;
+      expect(advanced).toBeGreaterThanOrEqual(0);
+      expect(advanced).toBeLessThanOrEqual(8);
+      if (advanced) changes++;
+      peak = Math.max(peak, text.length - result.current.length);
+    }
+  }
+  expect(changes).toBeGreaterThanOrEqual(hz * 1.9);
+  expect(peak).toBeLessThanOrEqual(60);
+  for (let i = 0; i < hz; i++) step();
+  expect(result.current).toBe(text);
+});
+
 it("does not stretch first packets, fast deliveries, large catch-ups or outages", () => {
+  const steady = (backlog: number) =>
+    computeSmoothStreamCps({ frequent: true, backlog, arrivalCps: 300, draining: false });
+  expect(steady(81)).toBeGreaterThanOrEqual(steady(80));
   const speed = (deliveryGapMs: number, backlog = 32) =>
     computeSmoothStreamCps({ deliveryGapMs, backlog, arrivalCps: 45, draining: false });
   expect(speed(160)).toBe(speed(0));

@@ -185,6 +185,18 @@ class StubBrowserDriver implements BrowserDriver {
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
+function pauseOpening() {
+  let resume!: () => void;
+  let ready!: () => void;
+  const started = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  return { started, ready, gate, resume };
+}
+
 afterEach(async () => {
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
@@ -869,6 +881,117 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
     expect(desktop.closedIds.length).toBe(beforeClosed + 1);
     expect(desktop.sessions.size).toBe(0);
     expect(host.browser.listSessions().some((s) => s.name === "failed-dt")).toBe(false);
+  });
+
+  it("keeps a shared opening alive when the creator and a later observer independently cancel", async () => {
+    const driver = new StubBrowserDriver("headless_cdp");
+    const { host } = await bootHost(driver);
+    const actor = { kind: "local-operator", actorId: "operator" } as const;
+    const pause = pauseOpening();
+    const ensure = driver.ensureSession.bind(driver);
+    driver.hasLiveSession = (id) => driver.sessions.has(id);
+    const evaluate = vi.spyOn(driver, "evaluate");
+    const initialize = vi.fn(async (id: string, options: { profileId: string }, signal?: AbortSignal) => {
+      const nav = await ensure(id, options);
+      pause.ready();
+      await pause.gate;
+      signal?.throwIfAborted();
+      return nav;
+    });
+    driver.ensureSession = initialize;
+    const creator = new AbortController();
+    const first = host.browser.openSession(
+      { name: "shared", backend: "headless_cdp", url: "https://example.test/" },
+      actor,
+      creator.signal,
+    );
+    await pause.started;
+    const { id } = host.browser.getSession("shared", actor);
+    const kept = host.browser.evaluate(id, "kept", actor);
+    const observer = new AbortController();
+    const cancelled = host.browser.evaluate(id, "cancelled", actor, observer.signal);
+    try {
+      observer.abort();
+      creator.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+      expect(evaluate).not.toHaveBeenCalled();
+      expect(initialize.mock.calls[0]?.[2]?.aborted).toBe(false);
+    } finally {
+      pause.resume();
+    }
+    await first;
+    await expect(kept).resolves.toMatchObject({ value: "eval:kept" });
+    expect(host.browser.getSession(id, actor)).toMatchObject({ state: "ready", loading: false });
+    expect(driver.closedIds).toEqual([]);
+    expect(initialize).toHaveBeenCalledOnce();
+    expect(evaluate).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "waits for backend rollback before a retry with session removal set to %s",
+    async (removed) => {
+      const driver = new StubBrowserDriver("headless_cdp");
+      const { host } = await bootHost(driver);
+      const actor = { kind: "local-operator", actorId: "operator" } as const;
+      const { id } = await host.browser.openSession({ lazy: true }, actor);
+      const pause = pauseOpening();
+      const initialize = vi.spyOn(driver, "ensureSession").mockImplementationOnce(async () => {
+        pause.ready();
+        await pause.gate;
+        throw new Error("late failure");
+      });
+      driver.hasLiveSession = (key) => driver.sessions.has(key);
+      const controller = new AbortController();
+      const first = host.browser.evaluate(id, "first", actor, controller.signal);
+      await pause.started;
+      controller.abort();
+      const retry = host.browser.evaluate(id, "retry", actor);
+      try {
+        await expect(first).rejects.toMatchObject({ name: "AbortError" });
+        expect(initialize).toHaveBeenCalledOnce();
+        // An abandoned Agent open also deletes the provisional session.
+        if (removed) host.repo.write(() => host.repo.deleteBrowserSession(id));
+      } finally {
+        pause.resume();
+      }
+      if (removed) {
+        await expect(retry).rejects.toMatchObject({ status: 404 });
+        expect(driver.sessions.size).toBe(0);
+        expect(initialize).toHaveBeenCalledOnce();
+        return;
+      }
+      await expect(retry).resolves.toMatchObject({ value: "eval:retry" });
+      await host.browser.evaluate(id, "warm", actor);
+      expect(driver.closedIds).toEqual([id]);
+      expect(driver.sessions.has(id)).toBe(true);
+      expect(initialize).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("ignores a late detach from the previous attachment of the same driver", async () => {
+    const driver = new StubBrowserDriver("headless_cdp");
+    const { host } = await bootHost(driver);
+    const actor = { kind: "local-operator", actorId: "operator" } as const;
+    const initialize = vi.spyOn(driver, "ensureSession");
+    driver.hasLiveSession = (id) => driver.sessions.has(id);
+    const { id } = await host.browser.openSession({ backend: "headless_cdp" }, actor);
+    const pause = pauseOpening();
+    vi.spyOn(driver, "evaluate").mockImplementationOnce(async () => {
+      pause.ready();
+      await pause.gate;
+      throw new Error("CDP connection closed");
+    });
+    const old = host.browser.evaluate(id, "old", actor);
+    await pause.started;
+    driver.sessions.delete(id);
+    try {
+      await expect(host.browser.evaluate(id, "fresh", actor)).resolves.toMatchObject({ value: "eval:fresh" });
+    } finally {
+      pause.resume();
+    }
+    await expect(old).resolves.toMatchObject({ value: "eval:old" });
+    expect(initialize).toHaveBeenCalledTimes(2);
+    expect(driver.closedIds).toEqual([]);
   });
 
   it("reuses warm drivers without re-ensuring, hoists batch, resolves names server-side, avoids waking hibernated logs, and sweeps idle sessions", async () => {

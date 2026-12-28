@@ -7,7 +7,10 @@ interface LifecycleLogger {
 }
 
 export interface RendererLifecycleOptions {
+  /** Shared across all windows. Resolves after selection, including bundled fallback. */
+  selection?: Promise<void> | undefined;
   reveal?: () => void;
+  requestReload?: (load: () => void) => void;
   devUrl: URL | null;
   rendererFile: string;
   isQuitting: () => boolean;
@@ -30,6 +33,22 @@ const DEFAULT_MAX_CRASH_RELOADS = 2;
 const DEFAULT_CRASH_WINDOW_MS = 30_000;
 const DEFAULT_CRASH_RELOAD_DELAY_MS = 200;
 const DEFAULT_REVEAL_FALLBACK_MS = 4_000;
+
+// A queued navigation waits for frontend selection. Its promise lets the
+// restore scheduler start the ready deadline once we call loadFile/loadURL.
+const queuedLoads = new WeakMap<object, Promise<void>>();
+
+export function queuedRendererLoad(win: object) {
+  return queuedLoads.get(win);
+}
+
+// A stalled first navigation may not have a committed URL to reload. Let
+// restoration retry only the load owned by this window's lifecycle.
+const pendingLoads = new WeakMap<object, () => void>();
+
+export function pendingRendererLoad(win: object) {
+  return pendingLoads.get(win);
+}
 
 function isAbortedLoadError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -90,8 +109,10 @@ export function attachRendererLifecycle(
     }
   }
 
+  let selecting: Promise<void> | undefined;
+  let revealOnLoad = !!options.selection;
   function showWindow(): void {
-    if (shown || !active()) return;
+    if (selecting || shown || !active()) return;
     shown = true;
     if (revealTimer !== undefined) {
       clearTimeout(revealTimer);
@@ -103,9 +124,22 @@ export function attachRendererLifecycle(
 
   function load(): void {
     if (!active()) return;
+    if (selecting) {
+      queuedLoads.set(win, selecting);
+      return;
+    }
+    // Crash recovery can still be waiting for a slot after selection.
+    if (revealOnLoad) {
+      revealOnLoad = false;
+      watchReveal();
+    }
     const attempt = { failed: false };
     loadAttempt = attempt;
     const pending = devUrl ? win.loadURL(devUrl.href) : win.loadFile(rendererFile);
+    pendingLoads.set(win, () => {
+      if (attempt.failed || (loadAttempt && loadAttempt !== attempt) || retryTimer || crashTimer) return;
+      load();
+    });
     void Promise.resolve(pending)
       .catch((error: unknown) => {
         // Electron can report the same navigation through did-fail-load and this promise.
@@ -113,25 +147,46 @@ export function attachRendererLifecycle(
         log.error("[desktop:renderer] Load promise rejected:", error);
       })
       .finally(() => {
-        if (loadAttempt === attempt) loadAttempt = undefined;
+        if (loadAttempt === attempt) {
+          loadAttempt = undefined;
+          pendingLoads.delete(win);
+        }
       });
   }
 
   function dispose(): void {
     disposed = true;
+    queuedLoads.delete(win);
+    pendingLoads.delete(win);
     clearTimers();
   }
 
-  win.once("ready-to-show", showWindow);
+  function requestReload(): void {
+    if (!active()) return;
+    if (options.requestReload) options.requestReload(load);
+    else load();
+  }
+
   win.once("closed", dispose);
 
-  if (revealFallbackMs > 0) {
+  function watchReveal() {
+    win.once("ready-to-show", showWindow);
+    if (revealFallbackMs <= 0) return;
     revealTimer = setTimeout(() => {
       revealTimer = undefined;
       showWindow();
     }, revealFallbackMs);
     revealTimer.unref?.();
   }
+  if (options.selection) {
+    // The native window can be constructed while the worker runs. A deadline,
+    // late restore or renderer retry must not reveal an empty or mixed page.
+    selecting = options.selection.then(() => {
+      if (!active()) return;
+      selecting = undefined;
+      if (queuedLoads.delete(win)) load();
+    });
+  } else watchReveal();
 
   win.webContents.on("did-navigate", (_event: Event, _url: string, httpResponseCode: number) => {
     // Chromium can finish loading its own error page after a failed dev navigation.
@@ -146,7 +201,7 @@ export function attachRendererLifecycle(
   win.webContents.on(
     "did-fail-load",
     (_event: Event, errorCode: number, errorDescription: string, validatedURL: string, isMainFrame: boolean) => {
-      if (!active() || !isMainFrame || errorCode === ERR_ABORTED) return;
+      if (!active() || !isMainFrame || errorCode === ERR_ABORTED || crashTimer !== undefined) return;
       if (loadAttempt) loadAttempt.failed = true;
       const location = validatedURL || (devUrl ? devUrl.href : rendererFile);
       const reason = `${errorCode}: ${errorDescription}`;
@@ -156,7 +211,7 @@ export function attachRendererLifecycle(
         if (retryTimer !== undefined) clearTimeout(retryTimer);
         retryTimer = setTimeout(() => {
           retryTimer = undefined;
-          load();
+          requestReload();
         }, delayMs);
         retryTimer.unref?.();
         return;
@@ -175,6 +230,14 @@ export function attachRendererLifecycle(
 
   win.webContents.on("render-process-gone", (_event: Event, details: RenderProcessGoneDetails) => {
     if (!active() || details.reason === "clean-exit") return;
+    // The crash releases this window's restore slot. Only its scheduled
+    // recovery may request navigation again, even if selection is still pending.
+    queuedLoads.delete(win);
+    // A pending dev-server retry belongs to the renderer that just exited.
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    clearTimeout(crashTimer);
+    crashTimer = undefined;
     log.error(
       `[desktop:renderer] Process exited unexpectedly (reason=${details.reason}, exitCode=${details.exitCode})`,
     );
@@ -188,10 +251,9 @@ export function attachRendererLifecycle(
       return;
     }
     crashTimestamps.push(now);
-    if (crashTimer !== undefined) clearTimeout(crashTimer);
     crashTimer = setTimeout(() => {
       crashTimer = undefined;
-      load();
+      requestReload();
     }, crashReloadDelayMs);
     crashTimer.unref?.();
   });

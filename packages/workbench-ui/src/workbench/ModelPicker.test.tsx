@@ -1,4 +1,4 @@
-import { createHostStore } from "@ramulus/client";
+import { createHostStore, type HostClient } from "@ramulus/client";
 import type { ExecutorInfo } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
@@ -1171,19 +1171,14 @@ describe("<ModelChip> & ModelPopover", () => {
     }
   });
 
-  it("refreshes the selected dynamic tiers explicitly and keeps the previous list on failure", async () => {
+  async function openDynamicPicker() {
     const exec = { ...CODEX_EXEC, capabilities: { ...CODEX_EXEC.capabilities, modelEffortOptions: true } };
+    const updated = { ...exec, readiness: { ...exec.readiness, modelRevision: "v2" } };
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
-    const read = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("busy"))
-      .mockResolvedValue({ efforts: ["low", "xhigh"], defaultEffort: "low" });
+    const read = vi.fn<NonNullable<HostClient["modelEffortOptions"]>>();
+    const refreshExecutor = vi.fn(async (): Promise<ExecutorInfo> => updated);
     const store = createHostStore(
-      {
-        ...fixture,
-        refreshExecutor: async () => ({ ...exec, readiness: { ...exec.readiness, modelRevision: "v2" } }),
-        modelEffortOptions: read,
-      },
+      { ...fixture, refreshExecutor, modelEffortOptions: read },
       { cachedTree: { ...(await fixture.snapshot()), executors: [exec] } },
     );
     const view = render(
@@ -1203,10 +1198,28 @@ describe("<ModelChip> & ModelPopover", () => {
         </HostProvider>
       </I18nProvider>,
     );
+    fireEvent.click(screen.getByRole("button", { name: /GPT-5-Codex/ }));
+    expect(read).not.toHaveBeenCalled();
+    return {
+      store,
+      read,
+      updated,
+      refreshExecutor,
+      refresh: () => fireEvent.click(screen.getByRole("button", { name: "Refresh models" })),
+      dispose() {
+        view.unmount();
+        store.dispose?.();
+        fixture.dispose();
+      },
+    };
+  }
+
+  it("refreshes the selected dynamic tiers explicitly and keeps the previous list on failure", async () => {
+    const { read, refresh, dispose } = await openDynamicPicker();
+    read.mockRejectedValueOnce(new Error("busy"));
+    read.mockResolvedValue({ efforts: ["low", "xhigh"], defaultEffort: "low" });
     try {
-      fireEvent.click(screen.getByRole("button", { name: /GPT-5-Codex/ }));
-      expect(read).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+      refresh();
       await screen.findByRole("alert");
       expect(screen.getByText("GPT-5-Codex", { selector: "b" })).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -1215,8 +1228,85 @@ describe("<ModelChip> & ModelPopover", () => {
       fireEvent.click(screen.getByRole("button", { name: "Reasoning effort" }));
       await waitFor(() => expect(document.querySelectorAll(".effort-stop")).toHaveLength(2));
     } finally {
-      view.unmount();
-      store.dispose?.();
+      dispose();
+    }
+  });
+
+  function delayed<T>(value: T) {
+    let complete!: () => void;
+    const promise = new Promise<T>((resolve) => {
+      complete = () => resolve(value);
+    });
+    return { promise, complete };
+  }
+
+  function leaveModel(action: "close" | "switch") {
+    if (action === "close") {
+      fireEvent.pointerDown(document.body);
+      expect(screen.queryByRole("radiogroup")).toBeNull();
+    } else {
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /Gemini 4 Hydrogen/ }));
+      fireEvent.click(screen.getByTitle("Gemini 4 Hydrogen · router"));
+      expect(screen.getByRole("radiogroup").getAttribute("aria-busy")).toBe("false");
+    }
+  }
+
+  it.each(["close", "switch"] as const)(
+    "skips manual effort discovery on %s before the catalog returns",
+    async (action) => {
+      const { read, refresh, refreshExecutor, updated, store, dispose } = await openDynamicPicker();
+      const catalog = delayed(updated);
+      refreshExecutor.mockReturnValueOnce(catalog.promise);
+      try {
+        refresh();
+        expect(refreshExecutor).toHaveBeenCalledOnce();
+        leaveModel(action);
+        await act(async () => catalog.complete());
+        expect(store.getState().executors[0]?.readiness.modelRevision).toBe("v2");
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        dispose();
+      }
+    },
+  );
+
+  it.each(["close", "switch"] as const)("withdraws the pending manual effort reader on %s", async (action) => {
+    const { read, refresh, dispose } = await openDynamicPicker();
+    const probe = delayed({ efforts: ["low", "xhigh"], defaultEffort: "low" });
+    read.mockReturnValue(probe.promise);
+    try {
+      refresh();
+      await waitFor(() => expect(read).toHaveBeenCalledOnce());
+      const signal = read.mock.calls[0]?.[3];
+      expect(signal?.aborted).toBe(false);
+      leaveModel(action);
+      expect(signal?.aborted).toBe(true);
+      await act(async () => probe.complete());
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      dispose();
+    }
+  });
+
+  it("keeps shared manual effort discovery alive for the remaining reader", async () => {
+    const { read, refresh, store, dispose } = await openDynamicPicker();
+    const tiers = { efforts: ["low", "xhigh"], defaultEffort: "low" };
+    const probe = delayed(tiers);
+    read.mockReturnValue(probe.promise);
+    try {
+      refresh();
+      await waitFor(() => expect(read).toHaveBeenCalledOnce());
+      const other = renderHook(() => useModelEffortOptions("ws-1", "codex", "gpt-5-codex"), {
+        wrapper: ({ children }) => <HostProvider store={store}>{children}</HostProvider>,
+      });
+      leaveModel("close");
+      expect(read.mock.calls[0]?.[3]?.aborted).toBe(false);
+      await act(async () => probe.complete());
+      expect(read).toHaveBeenCalledOnce();
+      expect(other.result.current.data).toEqual(tiers);
+      other.unmount();
+    } finally {
+      dispose();
     }
   });
 

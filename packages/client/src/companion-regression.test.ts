@@ -13,14 +13,19 @@ import type {
   Snapshot,
 } from "@ramulus/core";
 import {
+  CompanionRoutes,
   createDefaultCompanionInstanceConfig,
   createDefaultHostCompanionDefaults,
+  HostAccessRoutes,
   hostProofPayload,
+  RELAY_CHUNK_BYTES,
+  RELAY_UPLOAD_BYTES,
+  tailscaleRoutePayload,
   toCompanionSummary,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHostClient, HostRequestError, SILENT_RECONNECT_GRACE_MS } from "./host-client.ts";
-import { createHostDirectoryStore } from "./host-directory.ts";
+import { createHostDirectoryStore, relayDeliveryKey } from "./host-directory.ts";
 import { type CompanionOutboxItem, cacheScopeKey, createClientCacheStorage } from "./local-cache.ts";
 import { createHostStore } from "./store.ts";
 
@@ -30,7 +35,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function createFakeIndexedDb() {
+function createFakeIndexedDb(abortMove?: () => boolean, beforeStage?: () => void) {
   const dbs = new Map<
     string,
     {
@@ -90,6 +95,13 @@ function createFakeIndexedDb() {
     },
     transaction(storeNames: string | string[]) {
       const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+      const abort = names.includes("drafts") && names.includes("outbox") && names.length === 3 && abortMove?.();
+      const originals = abort
+        ? names.map((name) => {
+            const store = dbState.stores.get(name)!;
+            return { store, records: new Map(store.records) };
+          })
+        : null;
       const tx = {
         oncomplete: null as (() => void) | null,
         onerror: null as (() => void) | null,
@@ -137,13 +149,16 @@ function createFakeIndexedDb() {
             return req;
           };
           return {
+            count: () => makeReq(() => st.records.size),
             get: (key: string) => makeReq(() => st.records.get(key)),
-            put: (val: Record<string, unknown>) =>
-              makeReq(() => {
+            put: (val: Record<string, unknown>) => {
+              if (name === "summaries" && "proof" in val) beforeStage?.();
+              return makeReq(() => {
                 const k = String(val[st.keyPath]);
                 st.records.set(k, val);
                 return k;
-              }),
+              });
+            },
             delete: (key: string) =>
               makeReq(() => {
                 st.records.delete(key);
@@ -177,7 +192,11 @@ function createFakeIndexedDb() {
           };
         },
       };
-      setTimeout(() => tx.oncomplete?.(), 5);
+      setTimeout(() => {
+        if (!originals) return tx.oncomplete?.();
+        for (const { store, records } of originals) store.records = records;
+        tx.onabort?.();
+      }, 5);
       return tx;
     },
     close() {},
@@ -594,6 +613,381 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
   });
 });
 
+describe("Paired Companion mail", () => {
+  it("keeps the original send after signed Tailscale approval", () => signedApproval("live"));
+  it("resumes an interrupted approval only for the authenticated binding", () => signedApproval("restart"));
+  it("retires an interrupted approval after revocation even if the saved binding reopens", () =>
+    signedApproval("revoked"));
+  it("retries an aborted mail transaction on the next read", () => signedApproval("retry"));
+  it("retains the source through an aborted transaction and restart", () => signedApproval("abort"));
+  it("keeps the prior binding when recording approval fails", () => signedApproval("stage"));
+
+  async function signedApproval(scenario: "live" | "restart" | "revoked" | "retry" | "abort" | "stage") {
+    const interrupted = scenario === "restart" || scenario === "revoked";
+    let failStage = scenario === "stage";
+    let stageFailures = 0;
+    let abort = scenario === "retry" || scenario === "abort";
+    let attempts = 0;
+    const fake = createFakeIndexedDb(
+      () => {
+        attempts++;
+        return abort;
+      },
+      () => {
+        if (failStage) {
+          stageFailures++;
+          throw new DOMException("Full", "QuotaExceededError");
+        }
+      },
+    );
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const hostId = "mail-host";
+    const companionId = "companion-mail";
+    const dataEpoch = "ep-1";
+    const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const publicKey = b64u(new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey)));
+    const sign = async (payload: Uint8Array<ArrayBuffer>) =>
+      b64u(new Uint8Array(await crypto.subtle.sign("Ed25519", pair.privateKey, payload)));
+    const identity = { hostId, dataEpoch, publicKey, instanceId: "mail-instance" };
+    const binding: RemoteHostBinding = {
+      hostId,
+      dataEpoch,
+      publicKey,
+      name: "Mail",
+      token: "B".repeat(43),
+      mode: "relay",
+      routes: [
+        {
+          kind: "relay",
+          origin: "wss://relay.example.invalid",
+          hostPublicKey: "K".repeat(43),
+          accessToken: "T".repeat(43),
+        },
+      ],
+      grant: {
+        id: "mail-grant",
+        name: "Device",
+        expiresAt: Date.now() + 60_000,
+        revokedAt: null,
+        devicePublicKey: publicKey,
+        scope: "all_workspaces",
+        workspaceIds: [],
+        capabilities: ["read", "operate"],
+        paths: ["relay"],
+      },
+    };
+    const origin = "https://mail.example.ts.net:8444";
+    let approved = false;
+    const snap = makeSnapshot(hostId, { companions: [makeCompanionSummary(hostId, companionId)] });
+    const posts: unknown[] = [];
+    const receipts: string[] = [];
+    const fetchRoute: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === HostAccessRoutes.proof) {
+        const nonce = url.searchParams.get("nonce")!;
+        const signature = await sign(hostProofPayload(identity, nonce));
+        const proof = await sign(
+          tailscaleRoutePayload(identity, nonce, approved ? binding.grant.id : "wrong-grant", origin),
+        );
+        return Response.json({
+          ...identity,
+          nonce,
+          signature,
+          sessionOk: true,
+          ...(url.searchParams.get("routes") === "1" && { tailscale: { origin, signature: proof } }),
+        });
+      }
+      if (url.pathname === "/api/snapshot") return Response.json(snap);
+      if (url.pathname === "/api/events")
+        return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
+      if (url.pathname === "/api/commands") {
+        posts.push(JSON.parse(String(init?.body)));
+        return new Response("{", { headers: { "content-type": "application/json" } });
+      }
+      if (url.pathname.startsWith("/api/receipts/")) {
+        const commandId = url.pathname.split("/").at(-1)!;
+        receipts.push(commandId);
+        if (!approved)
+          return Response.json({ error: { code: "receipt_not_found", message: "Missing" } }, { status: 404 });
+        return Response.json({ commandId, status: "accepted", result: null, error: null, at: 1000 });
+      }
+      return Response.json({ ok: true });
+    };
+    let saved: RemoteHostBinding | undefined;
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const open = (initial: RemoteHostBinding, generation = "approved") =>
+      createHostDirectoryStore(createHostClient({ baseUrl: "https://unused.invalid" }), () => fetchRoute, {
+        remoteOnly: true,
+        initialHosts: [{ binding: initial, enabled: true }],
+        // The web shell allocates its generation during the binding write.
+        treeGeneration: (row) =>
+          row.grant.paths.includes("tailscale") ? (saved || !interrupted ? generation : undefined) : "prior",
+        saveBinding: async (_, row) => {
+          if (!row?.binding.grant.paths.includes("tailscale")) return;
+          saved = structuredClone(row.binding);
+          if (interrupted) await paused;
+        },
+      });
+    let store = open(binding);
+    const cold = createClientCacheStorage();
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().hostSources?.[0]?.connection).toBe("live"));
+      const id = store.getState().companions[0]!.companionId;
+      const before = store.scopeForResource!(id)!;
+      expect(before.generation).toBe("prior");
+      const draft = { text: "keep writing", matterId: null, mode: "steer" as const };
+      await store.saveCompanionDraft!(id, draft);
+      const commandId = "mail-lost-reply";
+      const sent = await store.sendCompanionOutbox!(id, { text: "once", mode: "queue" }, commandId);
+      expect(sent.status).toBe("unconfirmed");
+      // Confirm that a missing receipt would permit manual retry, then let
+      // the Host record the late success before the user retries.
+      expect((await store.reconcileCompanionOutbox!(id, commandId))[0]?.canExplicitRetry).toBe(true);
+      approved = true;
+      await store.directory.recheck(hostId);
+      if (scenario === "stage") {
+        await vi.waitFor(() => expect(stageFailures).toBeGreaterThan(0));
+        expect(saved).toBeUndefined();
+        expect(store.scopeForResource!(id)?.generation).toBe("prior");
+        expect(await store.cache!.getCompanionDraft!(before, companionId)).toMatchObject(draft);
+        failStage = false;
+        await store.directory.recheck(hostId);
+      }
+      await vi.waitFor(() => expect(saved).toBeDefined());
+      const destination = { ...before, generation: "approved" };
+      const journal = fake.dbs.get("ramulus-companion-v1")!.stores.get("summaries")!.records;
+      const intent = () => [...journal.values()].find((row) => row.from === cacheScopeKey(before));
+      if (scenario === "abort" || scenario === "retry") {
+        await vi.waitFor(() => {
+          expect(attempts).toBeGreaterThan(0);
+          expect(intent()).toBeDefined();
+        });
+        const original = createClientCacheStorage();
+        try {
+          expect(await original.getCompanionDraft!(before, companionId)).toMatchObject(draft);
+          expect(await original.getCompanionOutboxItem!(before, commandId)).toMatchObject({ commandId });
+        } finally {
+          original.close();
+        }
+        abort = false;
+      }
+      if (interrupted || scenario === "abort") {
+        store.dispose?.();
+        release();
+        expect(intent()).toBeDefined();
+        expect(JSON.stringify(intent())).not.toContain(binding.token);
+        if (scenario === "revoked") {
+          const revoked = open({ ...saved!, grant: { ...saved!.grant, revokedAt: Date.now() } });
+          try {
+            await vi.waitFor(() => expect(intent()).toBeUndefined());
+            expect(await revoked.cache!.getCompanionDraft!(destination, companionId)).toBeNull();
+            expect(await revoked.cache!.getCompanionOutboxItem!(destination, commandId)).toBeNull();
+          } finally {
+            revoked.dispose?.();
+          }
+          store = open(saved!);
+          expect(await store.cache!.getCompanionDraft!(destination, companionId)).toBeNull();
+          expect(await store.cache!.getCompanionOutboxItem!(destination, commandId)).toBeNull();
+          expect(attempts).toBe(0);
+          expect(posts).toHaveLength(1);
+          return;
+        }
+        if (scenario === "abort") {
+          const replaced = open(saved!, "unrelated");
+          const other = { ...before, generation: "unrelated" };
+          try {
+            expect(await replaced.cache!.getCompanionDraft!(other, companionId)).toBeNull();
+            expect(await replaced.cache!.getCompanionOutboxItem!(other, commandId)).toBeNull();
+          } finally {
+            replaced.dispose?.();
+          }
+        }
+        if (scenario === "restart") {
+          expect(attempts).toBe(0);
+          const marker = intent()!;
+          const proof = marker.proof;
+          marker.proof = "forged";
+          const untrusted = open(saved!);
+          try {
+            expect(await untrusted.cache!.getCompanionDraft!(destination, companionId)).toBeNull();
+            expect(await untrusted.cache!.getCompanionOutboxItem!(destination, commandId)).toBeNull();
+          } finally {
+            untrusted.dispose?.();
+            marker.proof = proof;
+          }
+          for (const other of [
+            { ...saved!, token: "C".repeat(43) },
+            { ...saved!, grant: { ...saved!.grant, capabilities: ["read" as const] } },
+          ]) {
+            const isolated = open(other);
+            try {
+              expect(await isolated.cache!.getCompanionDraft!(destination, companionId)).toBeNull();
+              expect(await isolated.cache!.getCompanionOutboxItem!(destination, commandId)).toBeNull();
+            } finally {
+              isolated.dispose?.();
+            }
+            expect(intent()?.proof).toBe(proof);
+          }
+          expect(attempts).toBe(0);
+        }
+        store = open(saved!);
+        store.start();
+        await vi.waitFor(() => expect(store.getState().hostSources?.[0]?.connection).toBe("live"));
+      }
+      await vi.waitFor(() => expect(store.scopeForResource!(id)?.generation).toBe("approved"));
+      await store.cache!.getCompanionOutbox!(destination);
+      expect(intent()).toBeUndefined();
+      if (scenario === "retry" || scenario === "abort") expect(attempts).toBeGreaterThan(1);
+      const after = store.scopeForResource!(id)!;
+      expect(await store.cache!.getCompanionDraft!(after, companionId)).toMatchObject(draft);
+      await vi.waitFor(async () => expect(await cold.getCompanionDraft!(after, companionId)).toMatchObject(draft));
+      expect(await cold.getCompanionOutboxItem!(after, commandId)).toMatchObject({
+        commandId,
+        status: "unconfirmed",
+        payload: { companionId, text: "once", mode: "queue" },
+      });
+      expect(await cold.getCompanionDraft!(before, companionId)).toBeNull();
+      expect(await cold.getCompanionOutboxItem!(before, commandId)).toBeNull();
+      expect((await store.retryCompanionOutboxItem!(id, commandId)).status).toBe("accepted");
+      expect(receipts).toEqual([commandId, commandId]);
+      expect(posts).toEqual([{ type: "companion.send", commandId, companionId, text: "once", mode: "queue" }]);
+      expect(await store.cache!.getCompanionOutboxItem!(after, commandId)).toBeNull();
+    } finally {
+      release();
+      store.dispose?.();
+      cold.close();
+    }
+  }
+
+  const scope = { hostId: "mail", dataEpoch: "ep-1", grantId: "device" };
+  const prior = { ...scope, generation: "before" };
+  const after = { ...scope, generation: "after" };
+  const id = "companion-mail";
+  function pairedStore(initialScope: typeof after) {
+    const client = createHostClient({ baseUrl: "https://mail.invalid" });
+    client.snapshot = async () => makeSnapshot(scope.hostId);
+    client.observe = async function* (_since, signal, open) {
+      open?.();
+      await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+    };
+    return createHostStore(client, { grantId: scope.grantId, initialScope, treeCacheKey: initialScope.generation });
+  }
+
+  it("moves cold drafts and an in-flight send without changing the retry payload", async () => {
+    vi.stubGlobal("indexedDB", createFakeIndexedDb().indexedDB);
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const seed = createClientCacheStorage();
+    const draft = { companionId: id, text: "unopened", matterId: "matter", mode: "queue" as const, updatedAt: 3 };
+    await seed.putCompanionDraft!(prior, draft);
+    await seed.putCompanionDraft!(prior, { ...draft, companionId: "other" });
+    await seed.putCompanionDraft!(after, { ...draft, companionId: "other", text: "newer" });
+    seed.close();
+    const store = pairedStore(prior);
+    const commandId = "cmd-spanning-approval";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const command = vi
+      .spyOn(store.client, "command")
+      .mockImplementationOnce(async () => {
+        await gate;
+        throw new TypeError("connection lost");
+      })
+      .mockResolvedValue({ status: "accepted", commandId, result: null, error: null, at: 10 });
+    const receipt = vi.fn<NonNullable<typeof store.client.getReceipt>>().mockResolvedValue(null);
+    store.client.getReceipt = receipt;
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+      const input = { text: "same payload", mode: "steer" as const };
+      const send = store.sendCompanionOutbox!(id, input, commandId);
+      await vi.waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+      store.adoptApprovedPath!("after", "after");
+      store.restoreCachedCompanionDraft!(id);
+      release();
+      expect((await send).status).toBe("unconfirmed");
+      await vi.waitFor(() => expect(store.getState().companionDrafts?.[id]).toEqual(draft));
+      const cold = createClientCacheStorage();
+      try {
+        expect(await cold.getCompanionDraft!(after, "other")).toMatchObject({ text: "newer" });
+        expect(await cold.getCompanionOutboxItem!(prior, commandId)).toBeNull();
+        expect(await cold.getCompanionOutboxItem!(after, commandId)).toMatchObject({ status: "unconfirmed" });
+      } finally {
+        cold.close();
+      }
+      expect((await store.retryCompanionOutboxItem!(id, commandId)).status).toBe("accepted");
+      expect(receipt).toHaveBeenCalledWith(commandId, undefined);
+      expect(command.mock.calls).toEqual(Array(2).fill(["companion.send", { ...input, companionId: id }, commandId]));
+      expect(receipt.mock.invocationCallOrder[0]).toBeLessThan(command.mock.invocationCallOrder[1]!);
+    } finally {
+      release();
+      store.dispose?.();
+    }
+  });
+
+  it("checks legacy receipts without exposing or resending unverified mail", async () => {
+    vi.stubGlobal("indexedDB", createFakeIndexedDb().indexedDB);
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const seed = createClientCacheStorage();
+    const commandId = "legacy-unknown";
+    for (const owner of [prior, scope]) {
+      await seed.putCompanionDraft!(owner, {
+        companionId: id,
+        text: "private",
+        matterId: null,
+        mode: "queue",
+        updatedAt: 42,
+      });
+      await seed.putCompanionOutboxItem!(owner, makeOutboxItem("legacy-queued", id, "queued_offline", "private"));
+    }
+    await seed.putCompanionOutboxItem!(scope, {
+      ...makeOutboxItem(commandId, id, "unconfirmed", "private"),
+      errorMessage: "private",
+    });
+    await seed.putCompanionOutboxItem!(prior, makeOutboxItem("retired-item", id, "sending", "private"));
+    seed.close();
+    const store = pairedStore(after);
+    const command = vi.spyOn(store.client, "command").mockRejectedValue(new Error("unexpected POST"));
+    const receipt = vi
+      .fn<NonNullable<typeof store.client.getReceipt>>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({ commandId, status: "accepted", at: 42, result: null, error: null });
+    store.client.getReceipt = receipt;
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+      store.restoreCachedCompanionDraft!(id);
+      expect(receipt).not.toHaveBeenCalled();
+      const pending = await store.retryCompanionOutboxItem!(id, commandId);
+      expect(pending).toMatchObject({ commandId, status: "unconfirmed", payload: {}, canExplicitRetry: false });
+      expect(JSON.stringify(pending)).not.toContain("private");
+      const recovered = await store.reconcileCompanionOutbox!(id);
+      expect(recovered).toMatchObject([{ commandId, status: "accepted", payload: {}, canExplicitRetry: false }]);
+      await expect(store.retryCompanionOutboxItem!(id, "retired-item")).rejects.toMatchObject({
+        code: "outbox_item_not_found",
+      });
+      await expect(store.retryCompanionOutboxItem!(id, "legacy-queued")).rejects.toMatchObject({
+        code: "outbox_item_not_found",
+      });
+      expect(receipt.mock.calls.map(([key]) => key)).toEqual([commandId, commandId]);
+      expect(command).not.toHaveBeenCalled();
+      expect(store.getState().companionDrafts?.[id]).toBeUndefined();
+      expect(store.getState().companionOutbox?.[id]).toBeUndefined();
+      expect(await store.cache!.getCompanionOutbox!(after)).toEqual([]);
+      expect((await store.cache!.getCompanionDraft!(scope, id))?.text).toBe("private");
+      expect((await store.cache!.getCompanionOutboxItem!(scope, commandId))?.payload.text).toBe("private");
+    } finally {
+      store.dispose?.();
+    }
+  });
+});
+
 describe("Gate 2 Regression: Outbox reconciliation & no silent resend", () => {
   it("never silently re-sends unconfirmed items on reconnect and reconciles accepted/rejected/missing via getReceipt", async () => {
     const fake = createFakeIndexedDb();
@@ -872,6 +1266,12 @@ describe("Gate 2 Regression: silent reconnect grace & 410 cursor_expired anchor 
 
 describe("Gate 2 Regression: HostDirectory client_relay edge cases", () => {
   async function setupThreeHosts(opts: {
+    sourceDelegations?: CompanionDelegation[];
+    targetDelegations?: CompanionDelegation[];
+    targetGrant?: string;
+    targetReceipt?: (id: string) => string | undefined | Promise<string | undefined>;
+    relayFailure?: (id: string) => string;
+    interruptProbe?: () => boolean;
     allowCrossA?: boolean;
     allowCrossB?: boolean;
     bCapabilities?: ("read" | "operate")[];
@@ -943,10 +1343,47 @@ describe("Gate 2 Regression: HostDirectory client_relay edge cases", () => {
         }
         if (url.pathname === "/api/snapshot") return Response.json(snap);
         if (url.pathname === "/api/companions/delegation-targets") return Response.json([]);
-        if (url.pathname.endsWith("/delegations")) return Response.json([]);
+        if (url.pathname.startsWith("/api/receipts/")) {
+          const commandId = decodeURIComponent(url.pathname.slice("/api/receipts/".length));
+          const code = hostId === "host-b" && (await opts.targetReceipt?.(commandId));
+          if (code === "accepted")
+            return Response.json({ commandId, status: "accepted", result: null, error: null, at: 1000 });
+          if (code)
+            return Response.json({
+              commandId,
+              status: "rejected",
+              result: null,
+              error: { code, message: "Earlier outcome" },
+              at: 1000,
+            });
+          return Response.json({ error: { code: "receipt_not_found", message: "Missing receipt" } }, { status: 404 });
+        }
+        if (url.pathname === CompanionRoutes.companionRelayTransfer && hostId === "host-b" && opts.interruptProbe?.())
+          return Response.json({ error: { code: "temporarily_unavailable", message: "Busy" } }, { status: 503 });
+        if (url.pathname === CompanionRoutes.companionRelayTransfer)
+          return Response.json({
+            op: "capabilities",
+            protocol: 1,
+            chunkBytes: RELAY_CHUNK_BYTES,
+            maxBytes: RELAY_UPLOAD_BYTES,
+          });
+        if (url.pathname.endsWith("/delegations")) {
+          if (hostId === "host-b") return Response.json(opts.targetDelegations ?? []);
+          return Response.json(hostId === "host-a" ? (opts.sourceDelegations ?? []) : []);
+        }
         if (url.pathname === "/api/commands") {
           const body = JSON.parse(String(init?.body)) as { commandId: string; type: string; [k: string]: unknown };
           cmds.push({ type: body.type, commandId: body.commandId, input: body });
+          const code = opts.relayFailure?.(body.commandId);
+          if (code) {
+            return Response.json({
+              commandId: body.commandId,
+              status: "rejected",
+              result: null,
+              error: { code, message: "not delivered" },
+              at: 1000,
+            });
+          }
           return Response.json({ commandId: body.commandId, status: "accepted", result: null, error: null, at: 1000 });
         }
         if (url.pathname === "/api/events") {
@@ -979,7 +1416,7 @@ describe("Gate 2 Regression: HostDirectory client_relay edge cases", () => {
       publicKey: pubB,
       name: "Host B",
       grant: {
-        id: "grant-b",
+        id: opts.targetGrant ?? "grant-b",
         name: "Desktop",
         expiresAt: Date.now() + 60_000,
         revokedAt: null,
@@ -1051,6 +1488,58 @@ describe("Gate 2 Regression: HostDirectory client_relay edge cases", () => {
     };
   }
 
+  it("preserves optional catalog freshness through SDK parsing and multi-Host target merging", async () => {
+    const { dir } = await setupThreeHosts({});
+    try {
+      const target = {
+        hostId: "host-b",
+        hostName: "Host B",
+        dataEpoch: "ep-b",
+        companionId: "companion-b",
+        slug: "b",
+        name: "Companion B",
+        isPrimary: false,
+        status: "active",
+        local: false,
+        transportMode: "peer_direct",
+        eligible: true,
+        ineligibleReason: null,
+      };
+      const rows = [
+        { ...target, catalogUpdatedAt: 1234, catalogStale: true, eligible: false, ineligibleReason: "Paused" },
+        { ...target, companionId: "fresh", catalogUpdatedAt: 4321, catalogStale: false },
+        { ...target, companionId: "legacy" },
+        { ...target, companionId: "timestamp-only", catalogUpdatedAt: 0 },
+        { ...target, companionId: "flag-only", catalogStale: true },
+      ];
+      const urls: string[] = [];
+      const source = createHostClient({
+        baseUrl: "https://host-a.invalid",
+        fetch: async (input) => {
+          urls.push(input instanceof Request ? input.url : String(input));
+          return Response.json(rows);
+        },
+      });
+      const local = dir.directory.clientForHost!("local")!.companion!;
+      vi.spyOn(local, "delegationTargets").mockImplementation(source.companion!.delegationTargets);
+
+      const targets = await dir.client.companion!.delegationTargets("host-a");
+      expect(urls.at(-1)).toMatch(/delegation-targets$/);
+      await dir.client.companion!.delegationTargets({ originHostId: "host-a", waitForPeers: true });
+      expect(urls.at(-1)).toMatch(/delegation-targets\?waitForPeers=1$/);
+      expect(targets.filter((t) => t.hostId === "host-b")).toEqual([
+        { ...rows[0], transportModes: ["peer_direct", "client_relay"] },
+        ...rows.slice(1),
+      ]);
+      for (const t of targets.filter((t) => t.hostId !== "host-b")) {
+        expect(t).not.toHaveProperty("catalogUpdatedAt");
+        expect(t).not.toHaveProperty("catalogStale");
+      }
+    } finally {
+      dir.dispose!();
+    }
+  });
+
   it("classifies local vs client_relay accurately from a secondary originHostId in delegationTargets(originHostId)", async () => {
     const ctx = await setupThreeHosts({ allowCrossA: true, allowCrossB: true });
     const fromB = await ctx.dir.client.companion!.delegationTargets("host-b");
@@ -1101,6 +1590,276 @@ describe("Gate 2 Regression: HostDirectory client_relay edge cases", () => {
     expect(ctx.cmdsB).toHaveLength(0);
     expect(ctx.cmdsC).toHaveLength(0);
     ctx.dir.dispose!();
+  });
+
+  it("isolates active relay cancellation receipts by target grant across windows", async () => {
+    const active = makeRelayDelegation("cancel-inbound", { status: "running", version: 2 });
+    const cancelled = { ...active, status: "cancelled" as const, cancelRequested: true, version: 3 };
+    const owners = new Map<string, string>();
+    const run = async (grant: string) => {
+      let outcome = "";
+      const ctx = await setupThreeHosts({
+        targetGrant: grant,
+        sourceDelegations: [cancelled],
+        targetDelegations: [active],
+        relayFailure(id) {
+          const owner = owners.get(id);
+          owners.set(id, owner ?? grant);
+          outcome = owner && owner !== grant ? "command_conflict" : grant === "grant-owner" ? "" : "forbidden";
+          return outcome;
+        },
+      });
+      try {
+        await vi.waitFor(() => expect(ctx.cmdsB).toHaveLength(1));
+        const cmd = ctx.cmdsB[0]!;
+        // Adding a suffix to delegate.cancel would select ordinary cancellation and skip the owner check.
+        expect(cmd.type).toBe("companion.delegate.relayAccept");
+        expect(cmd.input.delegation).toMatchObject({ delegationId: active.delegationId, cancelRequested: true });
+        expect(cmd.input).not.toHaveProperty("attachments");
+        expect(cmd.commandId).not.toContain(grant);
+        expect(cmd.commandId).not.toContain("B".repeat(43));
+        expect(ctx.cmdsC).toHaveLength(0);
+        return { id: cmd.commandId, outcome };
+      } finally {
+        await ctx.dir.dispose!();
+      }
+    };
+    const other = await run("grant-other");
+    const owner = await run("grant-owner");
+    expect(other.outcome).toBe("forbidden");
+    expect(owner.outcome).toBe("");
+    expect(owner.id).not.toBe(other.id);
+    expect(await run("grant-owner")).toEqual(owner);
+  });
+
+  it.each([
+    ["forbidden", "rejected"],
+    ["outcome_unknown", "unknown"],
+  ] as const)("keeps %s cancellation receipts visible through replay and reconnect", async (code, issue) => {
+    const targetDelegations = ["prior", "new"].map((id) => makeRelayDelegation(id, { status: "running", version: 2 }));
+    const cancelled = targetDelegations.map((d) => ({
+      ...d,
+      status: "cancelled" as const,
+      cancelRequested: true,
+      version: 3,
+    }));
+    const sourceDelegations: CompanionDelegation[] = [...cancelled];
+    const ctx = await setupThreeHosts({
+      sourceDelegations,
+      targetDelegations,
+      targetReceipt: (id) => (id === "relay-cancel-prior" ? code : undefined),
+      relayFailure: (id) => (id.startsWith("relay-cancel-") ? code : ""),
+    });
+    const expected = Object.fromEntries(cancelled.map((d) => [relayDeliveryKey(d), issue]));
+    try {
+      await vi.waitFor(() => expect(ctx.dir.getState().relayDeliveryIssues).toEqual(expected));
+      for (const [index, delegation] of cancelled.entries()) {
+        ctx.dir.retryRelayDelivery?.(relayDeliveryKey(delegation));
+        const seq = 11 + index;
+        const event: HostEvent = { seq, type: "companion.delegation.upserted", delegation };
+        ctx.ctrlA().enqueue(new TextEncoder().encode(`id: ${seq}\nevent: host\ndata: ${JSON.stringify(event)}\n\n`));
+      }
+      const observed = () => Object.values(ctx.dir.getState().companionDelegations ?? {}).flat();
+      await vi.waitFor(() => expect(observed()).toHaveLength(2));
+      // The marker is only discoverable by the reconnect scan.
+      sourceDelegations.push(makeRelayDelegation("reconnected"));
+      ctx.ctrlA().error(new Error("lost stream"));
+      await vi.waitFor(() => expect(ctx.cmdsB.some((c) => c.commandId === "relay-accept-reconnected")).toBe(true), {
+        timeout: 5000,
+      });
+      expect(ctx.dir.getState().relayDeliveryIssues).toEqual(expected);
+      expect(ctx.cmdsB.map((c) => c.commandId)).toEqual([
+        expect.stringMatching(/^relay-cancel-v2-/),
+        "relay-accept-reconnected",
+      ]);
+      expect(ctx.cmdsA).toHaveLength(0);
+      expect(ctx.cmdsC).toHaveLength(0);
+    } finally {
+      ctx.dir.dispose!();
+    }
+  });
+
+  it.each(["accepted", "forbidden"])(
+    "rechecks only the lost cancellation receipt on reconnect (%s)",
+    async (outcome) => {
+      const active = makeRelayDelegation("lost-cancel-receipt", { status: "running", version: 2 });
+      const d = { ...active, status: "cancelled" as const, cancelRequested: true, version: 3 };
+      const key = relayDeliveryKey(d);
+      let lostId = "";
+      let online = false;
+      const checked: string[] = [];
+      const ctx = await setupThreeHosts({
+        sourceDelegations: [d],
+        targetDelegations: [active],
+        relayFailure(id) {
+          lostId = id;
+          return "outcome_unknown";
+        },
+        targetReceipt(id) {
+          if (online) checked.push(id);
+          return online && id === lostId ? outcome : undefined;
+        },
+      });
+      try {
+        const issue = () => ctx.dir.getState().relayDeliveryIssues?.[key];
+        await vi.waitFor(() => expect(issue()).toBe("unknown"));
+        expect(lostId).toMatch(/^relay-cancel-v2-/);
+        online = true;
+        ctx.ctrlA().error(new Error("lost stream"));
+        await vi.waitFor(() => expect(issue()).toBe(outcome === "accepted" ? undefined : "rejected"), {
+          timeout: 5000,
+        });
+        expect(checked).toEqual([lostId]);
+        expect(ctx.cmdsB.map((c) => c.commandId)).toEqual([lostId]);
+        expect(ctx.cmdsA).toHaveLength(0);
+        expect(ctx.cmdsC).toHaveLength(0);
+      } finally {
+        await ctx.dir.dispose!();
+      }
+    },
+  );
+
+  it("only reads the original receipt after suspension during cancellation reconciliation", async () => {
+    const active = makeRelayDelegation("suspended-cancel", { status: "running", version: 2 });
+    const d = { ...active, status: "cancelled" as const, cancelRequested: true, version: 3 };
+    let release!: (value: undefined) => void;
+    const gate = new Promise<undefined>((resolve) => {
+      release = resolve;
+    });
+    const key = relayDeliveryKey(d);
+    let sent = "";
+    let checks = 0;
+    let accepted = false;
+    const ctx = await setupThreeHosts({
+      sourceDelegations: [d],
+      targetDelegations: [active],
+      relayFailure(id) {
+        sent = id;
+        return "outcome_unknown";
+      },
+      targetReceipt(id) {
+        if (!sent || id !== sent) return;
+        if (++checks === 1) return gate;
+        return accepted ? "accepted" : undefined;
+      },
+    });
+    try {
+      await vi.waitFor(() => expect(checks).toBe(1));
+      ctx.dir.directory.suspend?.();
+      release(undefined);
+      expect(ctx.dir.directory.resume?.()).toBe(true);
+      await vi.waitFor(
+        () => {
+          expect(checks).toBeGreaterThan(1);
+          expect(ctx.dir.getState().relayDeliveryIssues?.[key]).toBe("unknown");
+        },
+        { timeout: 5000 },
+      );
+      expect(ctx.cmdsB.map((c) => c.commandId)).toEqual([sent]);
+      accepted = true;
+      ctx.ctrlA().error(new Error("disconnect"));
+      await vi.waitFor(() => expect(ctx.dir.getState().relayDeliveryIssues?.[key]).toBeUndefined(), { timeout: 5000 });
+      expect(ctx.cmdsB.map((c) => c.commandId)).toEqual([sent]);
+    } finally {
+      release(undefined);
+      await ctx.dir.dispose!();
+    }
+  });
+
+  it.each([1, 3])("recovers a relay cancellation after %i failed probes without another event", async (failures) => {
+    const active = makeRelayDelegation("cancel-probe", { status: "running", version: 2 });
+    const d = { ...active, status: "cancelled" as const, cancelRequested: true, version: 3 };
+    let probes = 0;
+    const ctx = await setupThreeHosts({
+      sourceDelegations: [d],
+      targetDelegations: [active],
+      interruptProbe: () => ++probes <= failures,
+    });
+    const key = relayDeliveryKey(d);
+    const issue = () => ctx.dir.getState().relayDeliveryIssues?.[key];
+    try {
+      if (failures === 3) {
+        await vi.waitFor(() => expect(issue()).toBe("interrupted"), { timeout: 6000 });
+        expect(ctx.cmdsB).toHaveLength(0);
+        ctx.dir.retryRelayDelivery?.(key);
+      }
+      await vi.waitFor(() => expect(ctx.cmdsB).toHaveLength(1), { timeout: 4000 });
+      expect(probes).toBe(failures + 1);
+      expect(ctx.cmdsB[0]?.type).toBe("companion.delegate.relayAccept");
+      expect(issue()).toBeUndefined();
+      expect(ctx.cmdsC).toHaveLength(0);
+    } finally {
+      await ctx.dir.dispose!();
+    }
+  });
+
+  it("rechecks a legacy cancellation collision when the matching target appears later", async () => {
+    const active = makeRelayDelegation("late-inbound", { status: "running", version: 2 });
+    const legacy = `relay-cancel-${active.delegationId}`;
+    const ctx = await setupThreeHosts({
+      sourceDelegations: [{ ...active, status: "cancelled", cancelRequested: true, version: 3 }],
+      relayFailure: (id) => (id === legacy ? "command_conflict" : ""),
+    });
+    try {
+      await vi.waitFor(() => expect(ctx.cmdsB.map((cmd) => cmd.commandId)).toEqual([legacy]));
+      expect(ctx.dir.getState().relayDeliveryIssues).toEqual({});
+      const event: HostEvent = { seq: 11, type: "companion.delegation.upserted", delegation: active };
+      ctx.ctrlB().enqueue(new TextEncoder().encode(`id: 11\nevent: host\ndata: ${JSON.stringify(event)}\n\n`));
+      await vi.waitFor(() => expect(ctx.cmdsB).toHaveLength(2));
+      expect(ctx.cmdsB[1]).toMatchObject({
+        type: "companion.delegate.relayAccept",
+        input: { delegation: { delegationId: active.delegationId, cancelRequested: true } },
+      });
+      expect(ctx.cmdsB[1]?.commandId).not.toBe(legacy);
+    } finally {
+      await ctx.dir.dispose!();
+    }
+  });
+
+  it("drains more than one pending relay window without evicting unsent work", async () => {
+    const sourceDelegations = Array.from({ length: 320 }, (_, i) => makeRelayDelegation(`burst-${i}`));
+    const ctx = await setupThreeHosts({ sourceDelegations });
+    try {
+      await vi.waitFor(() => expect(ctx.cmdsB).toHaveLength(sourceDelegations.length), { timeout: 10_000 });
+      expect(new Set(ctx.cmdsB.map((c) => c.commandId))).toEqual(
+        new Set(sourceDelegations.map((d) => `relay-accept-${d.delegationId}`)),
+      );
+      expect(ctx.cmdsC).toHaveLength(0);
+    } finally {
+      ctx.dir.dispose!();
+    }
+  });
+
+  it("keeps rejected and unknown outcomes when a relay observation window overflows", async () => {
+    const sourceDelegations = Array.from({ length: 320 }, (_, i) => makeRelayDelegation(`failed-${i}`));
+    const ctx = await setupThreeHosts({
+      sourceDelegations,
+      relayFailure: (id) => (id.endsWith("failed-0") ? "outcome_unknown" : "invalid_state"),
+    });
+    const issues = () => ctx.dir.getState().relayDeliveryIssues ?? {};
+    const emit = (seq: number, delegation: CompanionDelegation) => {
+      const event: HostEvent = { seq, type: "companion.delegation.upserted", delegation };
+      ctx.ctrlA().enqueue(new TextEncoder().encode(`id: ${seq}\nevent: host\ndata: ${JSON.stringify(event)}\n\n`));
+    };
+    try {
+      await vi.waitFor(() => expect(Object.keys(issues())).toHaveLength(320), { timeout: 15_000 });
+      const first = sourceDelegations[0]!;
+      const second = sourceDelegations[1]!;
+      expect(issues()[relayDeliveryKey(first)]).toBe("unknown");
+      expect(issues()[relayDeliveryKey(second)]).toBe("rejected");
+      ctx.dir.retryRelayDelivery?.(relayDeliveryKey(first));
+      emit(11, first);
+      emit(12, second);
+      const newer = { ...second, version: 2 };
+      emit(13, newer);
+      await vi.waitFor(() => expect(issues()[relayDeliveryKey(newer)]).toBe("rejected"));
+      expect(issues()[relayDeliveryKey(second)]).toBeUndefined();
+      expect(issues()[relayDeliveryKey(first)]).toBe("unknown");
+      expect(ctx.cmdsB).toHaveLength(321);
+      expect(ctx.cmdsC).toHaveLength(0);
+    } finally {
+      ctx.dir.dispose!();
+    }
   });
 
   it("enforces duplicate delegationId idempotency and zero 3rd-Host transitive hop", async () => {

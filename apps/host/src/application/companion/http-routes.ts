@@ -10,7 +10,8 @@ import {
   CompanionAvatarFrameMode,
   CompanionAvatarMotionStyle,
   CompanionCustomAvatarKind,
-  type CompanionDelegation,
+  CompanionDelegation,
+  CompanionDelegationAttachment,
   CompanionLayeredSvgPivots,
   CompanionRoutes,
   CompanionSpriteSheetSpec,
@@ -18,6 +19,7 @@ import {
   companionFsWorkspaceId,
   type DeviceGrant,
   isCompanionPrincipalReadOnly,
+  RelayTransferRequest,
 } from "@ramulus/core";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -25,15 +27,18 @@ import { z } from "zod";
 import { SAFE_INLINE_IMAGE_MIMES } from "../../storage/attachments.ts";
 import type { AgentPrincipal } from "../agents/access.ts";
 import { CommandError } from "../command-error.ts";
-import type { RelayAttachmentInput } from "./delegation.ts";
+
 import type { CompanionHostService } from "./index.ts";
 
 type CompanionHttpErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 500 | 501 | 503;
 
 export interface CompanionRouteHelpers {
+  transferOwner?: (c: Context) => string | null;
+  relayAccessGuard?: (c: Context) => () => void;
   grantOf: (c: Context) => DeviceGrant | null | undefined;
   agentPrincipalOf: (c: Context) => AgentPrincipal | null;
   companionPrincipalOf: (c: Context) => CompanionTokenPrincipal | null;
+  canDeliverTrace: (c: Context) => Promise<boolean>;
   isInternalRelayHook?: (c: Context) => boolean;
   fail: (c: Context, status: CompanionHttpErrorStatus, code: string, message: string) => Response;
 }
@@ -113,6 +118,27 @@ function requireCompanionReadAccess(
   return null;
 }
 
+const LegacyRelayAttachment = CompanionDelegationAttachment.extend({ contentBase64: z.string() });
+const LegacyRelayRequest = z.object({
+  delegation: CompanionDelegation,
+  attachments: z.array(LegacyRelayAttachment).max(16).optional(),
+});
+
+function requireRelayOperator(c: Context, helpers: CompanionRouteHelpers): Response | string {
+  const denied = requireCompanionReadAccess(c, helpers);
+  if (denied) return denied;
+  const grant = helpers.grantOf(c);
+  const owner = helpers.transferOwner?.(c);
+  if (
+    !owner ||
+    helpers.agentPrincipalOf(c) ||
+    helpers.companionPrincipalOf(c) ||
+    (grant && !grant.capabilities.includes("operate"))
+  )
+    return helpers.fail(c, 403, "forbidden", "Delegation writes require an operator");
+  return owner;
+}
+
 function parseByteRange(
   header: string | null,
   totalSize: number,
@@ -180,7 +206,7 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
     if (denied) return denied;
     try {
       if (companionService.stage23?.listDelegationTargets) {
-        return c.json(await companionService.stage23.listDelegationTargets());
+        return c.json(await companionService.stage23.listDelegationTargets(c.req.query("waitForPeers") === "1"));
       }
       return fail(c, 501, "not_implemented", "Inter-Companion delegation targets are enabled in Stage 3 (M2A)");
     } catch (err) {
@@ -188,24 +214,43 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
     }
   });
 
+  app.post(
+    CompanionRoutes.companionRelayTransfer,
+    bodyLimit({ maxSize: 512 * 1024, onError: (c) => fail(c, 413, "too_large", "Transfer frame exceeds limit") }),
+    async (c) => {
+      const owner = requireRelayOperator(c, helpers);
+      if (typeof owner !== "string") return owner;
+      const input = RelayTransferRequest.safeParse(await c.req.json().catch(() => null));
+      if (!input.success) return fail(c, 400, "invalid_input", "Invalid transfer frame");
+      try {
+        c.header("cache-control", "no-store");
+        const check = helpers.relayAccessGuard?.(c);
+        check?.();
+        const result = await companionService.delegation.relayTransfer(owner, input.data, check);
+        check?.();
+        return c.json(result);
+      } catch (err) {
+        return handleCompanionError(c, err, fail);
+      }
+    },
+  );
+
   app.post(CompanionRoutes.companionRelayDelegations, async (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
-    if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
+    const owner = requireRelayOperator(c, helpers);
+    if (typeof owner !== "string") return owner;
     try {
       if (companionService.stage23?.relayCreateDelegation) {
-        const body = (await c.req.json().catch(() => null)) as {
-          delegation?: CompanionDelegation;
-          attachments?: RelayAttachmentInput[];
-        } | null;
-        if (!body?.delegation) return fail(c, 400, "invalid_input", "Missing delegation payload");
+        const parsed = LegacyRelayRequest.safeParse(await c.req.json().catch(() => null));
+        if (!parsed.success) return fail(c, 400, "invalid_input", "Invalid delegation payload");
+        const body = parsed.data;
         return c.json(
-          await companionService.stage23.relayCreateDelegation({
-            delegation: body.delegation,
-            ...(body.attachments ? { attachments: body.attachments } : {}),
-          }),
+          await companionService.stage23.relayCreateDelegation(
+            {
+              delegation: body.delegation,
+              ...(body.attachments ? { attachments: body.attachments } : {}),
+            },
+            owner,
+          ),
         );
       }
       return fail(c, 501, "not_implemented", "Peer Host Companion delegation relay is enabled in Stage 3 (M2A)");
@@ -231,14 +276,11 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
   });
 
   app.post("/api/companions/relay/delegations/:delegationId/cancel", async (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
-    if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
+    const owner = requireRelayOperator(c, helpers);
+    if (typeof owner !== "string") return owner;
     try {
       if (companionService.stage23?.relayCancelDelegation) {
-        return c.json(await companionService.stage23.relayCancelDelegation(c.req.param("delegationId")));
+        return c.json(await companionService.stage23.relayCancelDelegation(c.req.param("delegationId"), owner));
       }
       return fail(c, 501, "not_implemented", "Peer Host Companion delegation relay is enabled in Stage 3 (M2A)");
     } catch (err) {
@@ -247,11 +289,8 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
   });
 
   app.post("/api/companions/relay/delegations/:delegationId/reply", async (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
-    if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
+    const owner = requireRelayOperator(c, helpers);
+    if (typeof owner !== "string") return owner;
     try {
       if (companionService.stage23?.relayReplyDelegation) {
         const body = (await c.req.json().catch(() => null)) as { text?: unknown } | null;
@@ -267,17 +306,13 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
   });
 
   app.post("/api/companions/relay/delegations/:delegationId/attachments", async (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
-    if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
+    const owner = requireRelayOperator(c, helpers);
+    if (typeof owner !== "string") return owner;
     try {
       if (companionService.stage23?.relayUploadAttachment) {
-        const body = (await c.req.json().catch(() => null)) as RelayAttachmentInput | null;
-        if (!body?.name || !body?.sha256 || !body?.contentBase64) {
-          return fail(c, 400, "invalid_input", "Missing attachment fields (name, sha256, contentBase64)");
-        }
+        const parsed = LegacyRelayAttachment.safeParse(await c.req.json().catch(() => null));
+        if (!parsed.success) return fail(c, 400, "invalid_input", "Invalid attachment payload");
+        const body = parsed.data;
         return c.json(await companionService.stage23.relayUploadAttachment(c.req.param("delegationId"), body));
       }
       return fail(c, 501, "not_implemented", "Peer Host Companion delegation relay is enabled in Stage 3 (M2A)");
@@ -903,7 +938,7 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
     }
   });
 
-  app.get("/api/companions/:companionId/turns/:turnId/trace", (c) => {
+  app.get("/api/companions/:companionId/turns/:turnId/trace", async (c) => {
     const companionId = c.req.param("companionId");
     const turnId = c.req.param("turnId");
     const denied = requireCompanionReadAccess(c, helpers, companionId);
@@ -915,13 +950,14 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
       const offset = offsetRaw !== undefined ? Number.parseInt(offsetRaw, 10) : undefined;
       const limit = limitRaw !== undefined ? Number.parseInt(limitRaw, 10) : undefined;
       c.header("cache-control", "no-store");
-      return c.json(
-        companionService.dispatcher.readTurnTrace(companionId, turnId, {
-          ...(offset !== undefined && Number.isFinite(offset) ? { offset } : {}),
-          ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
-          ...(filter ? { filter } : {}),
-        }),
-      );
+      const page = await companionService.dispatcher.readTurnTrace(companionId, turnId, {
+        ...(offset !== undefined && Number.isFinite(offset) ? { offset } : {}),
+        ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
+        ...(filter ? { filter } : {}),
+        signal: c.req.raw.signal,
+      });
+      if (!(await helpers.canDeliverTrace(c))) return fail(c, 403, "forbidden", "Read access has changed");
+      return c.json(page);
     } catch (err) {
       return handleCompanionError(c, err, fail);
     }

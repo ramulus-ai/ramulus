@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { globSync } from "node:fs";
+import { appendFileSync, globSync } from "node:fs";
 import { join } from "node:path";
 import { shaPattern } from "./dev-plan.mjs";
+import { webBuild, webInputs, webProof } from "./dev-web.mjs";
 
 export function commands(task, p, temp) {
   if (!p.tasks.includes(task) || !shaPattern.test(p.base)) throw new Error("Unexpected task or comparison base");
@@ -55,7 +56,7 @@ export function commands(task, p, temp) {
     const client = build[1];
     const dir = `apps/${client}${client === "desktop" ? "/out" : "/dist"}`;
     return [
-      ["pnpm", "--filter", `@ramulus/${client}`, "build"],
+      client === "web" ? webBuild : ["pnpm", "--filter", `@ramulus/${client}`, "build"],
       ["node", "scripts/ci/bundle-sizes.mjs", client, dir, "--enforce-budget"],
       ...(client === "desktop"
         ? [["xvfb-run", "-a", "node", "scripts/ci/smoke-electron.mjs", "--root", join(temp, "electron"), "--json"]]
@@ -80,11 +81,71 @@ export function commands(task, p, temp) {
     ];
   throw new Error("Unknown development task");
 }
-if (import.meta.main) {
-  const p = JSON.parse(process.env.PLAN);
-  if (execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() !== p.head)
-    throw new Error("Checkout mismatch");
-  for (const [cmd, ...args] of commands(process.env.TASK, p, process.env.RUNNER_TEMP)) {
-    execFileSync(cmd, args, { stdio: "inherit" });
+
+const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+
+export function checkoutPlan(task, p, read = git) {
+  if (!shaPattern.test(p.head) || read("rev-parse", "HEAD") !== p.head) throw new Error("Checkout mismatch");
+  if (task !== "types" || p.full) return p;
+  if (!shaPattern.test(p.base)) throw new Error("Invalid comparison base");
+  try {
+    // A retry may run after the base disappears. Keep both Turbo commands
+    // and widen them instead of trusting an incomplete comparison.
+    if (read("rev-parse", "--is-shallow-repository") === "false" && read("merge-base", "--", "HEAD", p.base) === p.base)
+      return p;
+  } catch {
+    // Missing objects require the unfiltered plan.
   }
+  return { ...p, full: true };
+}
+
+export function runDevelopmentTask(task, p, root, env, run, read = git, inputs = webInputs) {
+  const effective = checkoutPlan(task, p, read);
+  if (effective !== p) console.warn("Comparison unavailable. Running unfiltered workspace checks.");
+  const launch = { ...env };
+  if (["build-web", "build-mobile", "acceptance", "visual"].includes(task)) {
+    if (
+      !/^[0-9a-f]{7,40}$/.test(p.buildSha) ||
+      !p.head.startsWith(p.buildSha) ||
+      !/^[0-9a-f]{4,40}$/.test(p.sourceSha) ||
+      !p.head.startsWith(p.sourceSha)
+    ) {
+      throw new Error("Invalid planned revision abbreviations");
+    }
+    const dirty = read("status", "--porcelain");
+    launch.VITE_RAMULUS_BUILD_SHA ||= p.buildSha + (dirty ? "-dirty" : "");
+    launch.CI_SOURCE_SHA = p.sourceSha;
+    if (p.buildTime && p.prodH5 && p.tasks.includes("build-web") && ["build-web", "acceptance"].includes(task))
+      launch.VITE_RAMULUS_BUILD_TIME ||= p.buildTime;
+  }
+  const paired = task === "build-web" && p.prodH5 && p.tasks.includes("acceptance");
+  const start = performance.now();
+  const identity = paired ? inputs(root, launch) : null;
+  const setup = performance.now() - start;
+  for (const command of commands(task, effective, env.RUNNER_TEMP)) {
+    const before = performance.now();
+    run(command, launch);
+    if (command !== webBuild || !identity) continue;
+    const built = performance.now();
+    const proof = webProof(root, identity);
+    if (proof) {
+      const compile = Math.round(built - before);
+      const overhead = Math.round(setup + performance.now() - built);
+      appendFileSync(env.GITHUB_OUTPUT, `proof=${proof}\ncompile_ms=${compile}\nproof_ms=${overhead}\n`);
+      appendFileSync(
+        env.GITHUB_STEP_SUMMARY,
+        `Same-origin Web compilation took ${compile}ms. Input and output checks took ${overhead}ms.\n`,
+      );
+    }
+  }
+}
+
+if (import.meta.main) {
+  runDevelopmentTask(
+    process.env.TASK,
+    JSON.parse(process.env.PLAN),
+    process.cwd(),
+    process.env,
+    ([cmd, ...args], env) => execFileSync(cmd, args, { stdio: "inherit", env }),
+  );
 }

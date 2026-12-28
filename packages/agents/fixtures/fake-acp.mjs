@@ -883,6 +883,43 @@ function scenario(text, promptId) {
     result("done", "task_output", {}, details("succeeded"));
     result("background", "bash", {}, details("started"));
     end("end_turn");
+  } else if (text === "output-semantics") {
+    const prefix = `头${"a".repeat(144000)}`;
+    const snapshot = (toolCallId, text) =>
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "in_progress",
+        content: [{ type: "content", content: { type: "text", text } }],
+      });
+    for (const toolCallId of ["long", "rewritten", "short", "chunks"]) {
+      update({ sessionUpdate: "tool_call", toolCallId, kind: "execute", title: "Bash", status: "pending" });
+      if (toolCallId === "chunks") {
+        for (let i = 0; i < 2; i++) {
+          update({
+            sessionUpdate: "tool_call_update",
+            toolCallId,
+            status: "in_progress",
+            rawOutput: { outputDelta: "界" },
+          });
+        }
+      } else {
+        snapshot(toolCallId, prefix);
+        snapshot(toolCallId, `${prefix}Z`);
+        snapshot(toolCallId, `${prefix}Z`);
+        if (toolCallId === "rewritten") snapshot(toolCallId, `新${prefix.slice(1)}Z`);
+        if (toolCallId === "short") snapshot(toolCallId, "short");
+      }
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "failed",
+        content: [],
+        rawOutput: toolCallId === "chunks" ? { outputDelta: "!", exitCode: 17 } : { exitCode: 17 },
+      });
+      snapshot(toolCallId, "late");
+    }
+    end("end_turn");
   } else if (text === "kimi-execute") {
     update({ sessionUpdate: "tool_call", toolCallId: "2:call-a", title: "Bash", status: "pending" });
     update({
@@ -1323,6 +1360,10 @@ onFrames((frame) => {
   const { id, method, params } = frame;
   switch (method) {
     case "initialize":
+      if (process.env.FAKE_ACP_STALL_INIT) {
+        log({ stalledPid: process.pid });
+        return;
+      }
       if (process.env.FAKE_ACP_CATALOG_DB && process.env.OPENCODE_DB) {
         writeFileSync(process.env.OPENCODE_DB, "isolated", { flag: "wx" });
         log({ catalogDb: process.env.OPENCODE_DB });

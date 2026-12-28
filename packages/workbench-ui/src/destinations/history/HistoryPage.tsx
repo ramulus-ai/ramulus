@@ -28,6 +28,7 @@ import { HistoryFilterBar } from "./HistoryFilterBar.tsx";
 import { HistoryList, type HistorySessionActions } from "./HistoryList.tsx";
 import { HistoryPreview } from "./HistoryPreview.tsx";
 import { HistoryBody, HistoryGroupBy, HistorySearchBox } from "./HistorySidebar.tsx";
+import { createHistoryRevision } from "./history-rows.ts";
 import {
   type HistoryPreviewJump,
   hasHistoryFilters,
@@ -44,7 +45,8 @@ export function HistoryPage() {
   const tier = useFormTier();
   const t = useT();
 
-  const agents = useHostTree((s) => s.agents);
+  const selectRevision = useMemo(() => createHistoryRevision(), []);
+  const revision = useHostTree(selectRevision);
 
   const hasAnyFilter = useHistoryUi(hasHistoryFilters);
   const submittedQuery = useHistoryUi((s) => s.submittedQuery);
@@ -72,13 +74,6 @@ export function HistoryPage() {
 
   const isSearchMode = submittedQuery.trim().length > 0;
   const tzOffsetMin = useMemo(() => new Date().getTimezoneOffset(), []);
-
-  // Lightweight tree fingerprint so History refreshes when agents are created/archived/renamed without reacting to text deltas
-  const agentTreeSig = useMemo(() => {
-    let archived = 0;
-    for (const a of agents) if (a.archived) archived += 1;
-    return `${agents.length}:${archived}`;
-  }, [agents]);
 
   // Bridge ⌘K "Search all History" & ⇧⌘F focus requests into the History UI store
   useEffect(() => {
@@ -124,8 +119,7 @@ export function HistoryPage() {
 
   const {
     first,
-    items,
-    hits,
+    entries,
     totalCount,
     nextCursor,
     hint,
@@ -136,15 +130,40 @@ export function HistoryPage() {
     error,
     scope,
     denied,
-  } = useHistoryPages(query, refreshNonce, { revision: agentTreeSig });
-  const previousScope = useRef(scope);
+  } = useHistoryPages(query, refreshNonce, { revision, rememberBrowse: !hasAnyFilter });
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const reading = useRef(new WeakMap<object, number>());
+  const hasResults = entries.length > 0;
+  const rowVersion = entries.keys.identity;
   useLayoutEffect(() => {
-    if (previousScope.current === scope && !denied) return;
-    previousScope.current = scope;
-    selectPreview(null);
-    useHistoryUi.setState({ knownSessions: {}, facets: null, hostStates: [], selectedKeys: [], selectMode: false });
-  }, [denied, scope, selectPreview]);
-  const totalMatches = useMemo(() => hits.reduce((acc, hit) => acc + Math.max(1, hit.matchCount), 0), [hits]);
+    const pane = scrollRef.current;
+    if (!pane || !hasResults) return;
+    const prior = reading.current.get(rowVersion);
+    if (prior !== undefined) pane.scrollTop = prior;
+    const remember = () => {
+      if (pane.clientHeight > 0 || pane.scrollTop > 0) reading.current.set(rowVersion, pane.scrollTop);
+    };
+    pane.addEventListener("scroll", remember, { passive: true });
+    return () => pane.removeEventListener("scroll", remember);
+  }, [rowVersion, hasResults]);
+  // The shared selection can outlive the mounted page. Never start a preview
+  // read with a session from a previous authorization, even on the first frame.
+  const changedScope = useHistoryUi((s) => s.sessionScope !== null && s.sessionScope !== scope);
+  const resetSessions = denied || changedScope;
+  useLayoutEffect(() => {
+    if (resetSessions) {
+      selectPreview(null);
+      useHistoryUi.setState({
+        sessionScope: scope,
+        knownSessions: {},
+        facets: null,
+        hostStates: [],
+        selectedKeys: [],
+        selectMode: false,
+      });
+    } else if (useHistoryUi.getState().sessionScope !== scope) useHistoryUi.setState({ sessionScope: scope });
+  }, [resetSessions, scope, selectPreview]);
+  const totalMatches = entries.totalMatches;
   useEffect(() => {
     if (!first) return;
     setFacetsAndHostStates(first.facets, first.hostStates);
@@ -279,14 +298,11 @@ export function HistoryPage() {
     [api, bumpRefresh, host, resolveAgent, t],
   );
 
-  const hasResults = isSearchMode ? hits.length > 0 : items.length > 0;
-
   // Resolve active preview session from either store cache or loaded list/hits
   const activePreviewSession = useMemo(() => {
-    if (!selectedKey || denied) return null;
-    if (selectedSession && selectedSession.key === selectedKey) return selectedSession;
-    return items.find((i) => i.key === selectedKey) ?? hits.find((h) => h.session.key === selectedKey)?.session ?? null;
-  }, [denied, hits, items, selectedKey, selectedSession]);
+    if (!selectedKey || resetSessions) return null;
+    return entries.get(selectedKey)?.session ?? (selectedSession?.key === selectedKey ? selectedSession : null);
+  }, [resetSessions, entries, selectedKey, selectedSession]);
 
   const closePreview = useCallback(() => selectPreview(null), [selectPreview]);
 
@@ -354,6 +370,7 @@ export function HistoryPage() {
 
         <PullToRefresh
           className="hist-scroll"
+          scrollRef={scrollRef}
           onRefresh={async () => {
             await host.recheck?.();
             bumpRefresh();
@@ -375,8 +392,7 @@ export function HistoryPage() {
             />
 
             <HistoryList
-              items={items}
-              hits={hits}
+              entries={entries}
               isSearchMode={isSearchMode}
               loading={loading}
               error={error}

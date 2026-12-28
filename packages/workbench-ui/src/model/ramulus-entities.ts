@@ -132,13 +132,16 @@ function setWithUnscoped<T>(map: Map<string, T>, id: string | null | undefined, 
   if (raw && raw !== id && !map.has(raw)) map.set(raw, value);
 }
 
-function fnv1a(input: string): string {
-  let hash = 0x811c9dc5;
+function appendHash(input: string, hash = 0x811c9dc5): number {
   for (let i = 0; i < input.length; i++) {
     hash ^= input.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193);
   }
-  return (hash >>> 0).toString(36);
+  return hash >>> 0;
+}
+
+function fnv1a(input: string): string {
+  return appendHash(input).toString(36);
 }
 
 function agentTone(agent: Pick<Agent, "state" | "attention" | "archived">): EntityStatusTone {
@@ -321,18 +324,53 @@ export function extractRamulusEntityCandidates(raw: string | null | undefined): 
  */
 export function computeScopedEntitySignature(candidates: readonly string[], index: RamulusEntityIndex): string {
   if (candidates.length === 0) return "";
-  const parts: string[] = [];
-  for (let i = 0; i < candidates.length; i++) {
+  return summarizeCandidates(candidates, index).tag;
+}
+
+interface CandidateSummary {
+  candidates: readonly string[];
+  count: number;
+  hash: number;
+  tag: string;
+  needsDeferredSlice: boolean;
+}
+
+function needsDeferredEntity(raw: string): boolean {
+  if (/^ramulus:\/\/(?:report|runs?)\//i.test(raw)) return true;
+  const bare = unscopeIdentifier(raw.startsWith("@") ? raw.slice(1) : raw);
+  return bare.startsWith("rep-") || bare.startsWith("r-");
+}
+
+// A streamed code span can replace the last candidate. Continue only from
+// an exact prefix on the same index. Keep one summary per mounted message.
+function summarizeCandidates(
+  candidates: readonly string[],
+  index: RamulusEntityIndex,
+  previous?: CandidateSummary,
+): CandidateSummary {
+  const prefix =
+    previous &&
+    previous.candidates.length <= candidates.length &&
+    previous.candidates.every((id, i) => id === candidates[i])
+      ? previous
+      : undefined;
+  let count = prefix?.count ?? 0;
+  let hash = prefix?.hash ?? 0x811c9dc5;
+  let needsDeferredSlice = prefix?.needsDeferredSlice ?? false;
+  for (let i = prefix?.candidates.length ?? 0; i < candidates.length; i++) {
     const raw = candidates[i] as string;
-    const uriTarget = parseRamulusUri(raw);
-    const resolved = uriTarget ? resolveRamulusUriTarget(uriTarget, index) : resolveInlineRamulusIdentifier(raw, index);
+    needsDeferredSlice ||= needsDeferredEntity(raw);
+    const resolved = resolveInlineRamulusIdentifier(raw, index);
     if (!resolved) continue;
-    parts.push(
+    if (count > 0) hash = appendHash("\x1e", hash);
+    count++;
+    hash = appendHash(
       `${raw}\x1f${resolved.kind}\x1f${resolved.label}\x1f${resolved.badge ?? ""}\x1f${resolved.tooltip}\x1f${resolved.uri}\x1f${resolved.statusTone ?? ""}\x1f${resolved.executor ?? ""}\x1f${resolved.found ? 1 : 0}${resolved.isPriorNativeSession ? 1 : 0}${resolved.isNativeOnly ? 1 : 0}`,
+      hash,
     );
   }
-  if (parts.length === 0) return "";
-  return `s${fnv1a(parts.join("\x1e"))}:${parts.length}`;
+  const tag = count ? `s${hash.toString(36)}:${count}` : "";
+  return { candidates, count, hash, tag, needsDeferredSlice };
 }
 
 function computeEntityIndexTag(
@@ -796,28 +834,33 @@ export function useOptionalRamulusEntityIndex(): RamulusEntityIndex {
 export function createEntityCandidateScanner() {
   let source = "";
   let offset = 0;
+  const seen = new Set<string>();
   let settled: readonly string[] = EMPTY_CANDIDATES;
   let tail: readonly string[] = EMPTY_CANDIDATES;
   let result: readonly string[] = EMPTY_CANDIDATES;
   return (text: string) => {
     if (source === text) return result;
     const previous = settled;
-    if (!text.startsWith(source)) {
+    if (text.slice(0, source.length) !== source) {
       offset = 0;
+      seen.clear();
       settled = EMPTY_CANDIDATES;
     }
     source = text;
     const boundary = text.lastIndexOf("\n") + 1;
     if (boundary > offset) {
-      const added = extractRamulusEntityCandidates(text.slice(offset, boundary));
-      if (added.length) settled = settled.length ? [...new Set([...settled, ...added])] : added;
+      const added = extractRamulusEntityCandidates(text.slice(offset, boundary)).filter((id) => !seen.has(id));
+      if (added.length) {
+        for (const id of added) seen.add(id);
+        settled = settled.length ? settled.concat(added) : added;
+      }
       offset = boundary;
     }
     const next = extractRamulusEntityCandidates(text.slice(offset));
     if (next.length === 0) {
       result = settled;
     } else if (previous !== settled || next.length !== tail.length || next.some((id, i) => id !== tail[i])) {
-      result = settled.length ? [...new Set([...settled, ...next])] : next;
+      result = settled.length ? settled.concat(next.filter((id) => !seen.has(id))) : next;
     }
     tail = next;
     return result;
@@ -852,30 +895,15 @@ export function useScopedRamulusEntityIndex(
   // context unconditionally would still render it on every tab switch.
   const store = active ? use(HostContext) : null;
   const hidden = active && use(TabVisibilityContext);
-  const needsDeferredSlice = useMemo(() => {
-    if (!active) return false;
-    for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i] as string;
-      if (/^ramulus:\/\/(?:report|runs?)\//i.test(c)) return true;
-      const bare = unscopeIdentifier(c.startsWith("@") ? c.slice(1) : c);
-      if (bare.startsWith("rep-") || bare.startsWith("r-")) return true;
-    }
-    return false;
-  }, [active, candidates]);
-
-  useEffect(() => {
-    if (!active || hidden || !needsDeferredSlice || !store?.ensureDeferredSnapshot) return;
-    void store.ensureDeferredSnapshot().catch(() => {});
-  }, [active, hidden, needsDeferredSlice, store]);
-
-  const cacheRef = useRef<{
-    store: typeof store;
-    candidates: readonly string[];
-    // An unresolved code span should not keep a retired Host index alive.
-    fullIndex: WeakRef<RamulusEntityIndex>;
-    scopedSig: string;
-    result: RamulusEntityIndex;
-  } | null>(null);
+  const cacheRef = useRef<
+    | (CandidateSummary & {
+        store: typeof store;
+        // An unresolved code span should not keep a retired Host index alive.
+        fullIndex: WeakRef<RamulusEntityIndex>;
+        result: RamulusEntityIndex;
+      })
+    | null
+  >(null);
 
   const subscribe = useCallback(
     (listener: () => void) => {
@@ -907,39 +935,33 @@ export function useScopedRamulusEntityIndex(
   const getSnapshot = useCallback(() => {
     if (explicitEntityIndex !== undefined || candidates.length === 0) {
       cacheRef.current = null;
-      return explicitEntityIndex ?? EMPTY_ENTITY_INDEX;
+      return null;
     }
     const prev = cacheRef.current;
-    if (hidden && prev && prev.store === store && prev.candidates === candidates) {
-      return prev.result;
-    }
+    const sameCandidates = prev && prev.store === store && prev.candidates === candidates;
+    if (hidden && sameCandidates) return prev;
     const hostState = store && typeof store.getState === "function" ? store.getState() : null;
     const knownSessions = useHistoryUi.getState().knownSessions;
     const fullIndex = getCachedIndexForHostState(hostState, knownSessions);
-    if (prev && prev.store === store && prev.candidates === candidates && prev.fullIndex.deref() === fullIndex) {
-      return prev.result;
-    }
-    const scopedSig = computeScopedEntitySignature(candidates, fullIndex);
-    if (!scopedSig) {
-      cacheRef.current = {
-        store,
-        candidates,
-        fullIndex: new WeakRef(fullIndex),
-        scopedSig: "",
-        result: EMPTY_ENTITY_INDEX,
-      };
-      return EMPTY_ENTITY_INDEX;
-    }
-    if (prev && prev.store === store && prev.candidates === candidates && prev.scopedSig === scopedSig) {
+    const sameIndex = prev && prev.store === store && prev.fullIndex.deref() === fullIndex;
+    if (sameCandidates && sameIndex) return prev;
+    const summary = summarizeCandidates(candidates, fullIndex, sameIndex ? prev : undefined);
+    if (sameCandidates && prev.tag === summary.tag) {
       prev.fullIndex = new WeakRef(fullIndex);
-      return prev.result;
+      return prev;
     }
-    const result: RamulusEntityIndex = { ...fullIndex, tag: scopedSig };
-    cacheRef.current = { store, candidates, fullIndex: new WeakRef(fullIndex), scopedSig, result };
-    return result;
+    const result = summary.tag ? { ...fullIndex, tag: summary.tag } : EMPTY_ENTITY_INDEX;
+    cacheRef.current = { ...summary, store, fullIndex: new WeakRef(fullIndex), result };
+    return cacheRef.current;
   }, [candidates, explicitEntityIndex, hidden, store]);
 
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const needsDeferredSlice = snapshot?.needsDeferredSlice;
+  useEffect(() => {
+    if (hidden || !needsDeferredSlice || !store?.ensureDeferredSnapshot) return;
+    void store.ensureDeferredSnapshot().catch(() => {});
+  }, [hidden, needsDeferredSlice, store]);
+  return explicitEntityIndex ?? snapshot?.result ?? EMPTY_ENTITY_INDEX;
 }
 
 const DEFAULT_EXECUTOR_DISPLAY_NAMES: Readonly<Record<string, string>> = {

@@ -321,6 +321,7 @@ impl DaemonIpcV2Backend {
                 match ev {
                     DirectWsEvent::Connected {
                         conn_id,
+                        ticket_hash,
                         session_id,
                         actor_id,
                         device_grant_id,
@@ -331,6 +332,7 @@ impl DaemonIpcV2Backend {
                             "media.direct.state",
                             json!({
                                 "connId": conn_id,
+                                "ticketHash": ticket_hash,
                                 "sessionId": session_id,
                                 "actorId": actor_id,
                                 "deviceGrantId": device_grant_id,
@@ -759,13 +761,54 @@ impl DaemonIpcV2Backend {
         });
     }
 
-    async fn resolve_target(&self, target_id: &str) -> Result<ResolvedTargetInfo, RpcError> {
+    /// The Host and lease fast path pin pointer input to a pid. Key/text
+    /// currently carry only a window ID. Never infer their owner from focus.
+    async fn resolve_input_target(
+        &self,
+        target_id: &str,
+        operation: &'static str,
+        expected_pid: Option<i64>,
+    ) -> Result<ResolvedTargetInfo, RpcError> {
+        if !direct_input_enabled() || !target_id.starts_with("window:") {
+            return self.resolve_target(target_id, operation).await;
+        }
+        resolve_input_window(
+            target_id,
+            operation,
+            expected_pid,
+            &self.epoch,
+            |pid| {
+                self.sdk
+                    .invoke_native_window_raw("list_windows", json!({"pid": pid, "on_screen_only": true}))
+            },
+            || self.targets_list(),
+        )
+        .await
+    }
+
+    async fn resolve_target(&self, target_id: &str, operation: &'static str) -> Result<ResolvedTargetInfo, RpcError> {
         #[cfg(target_os = "macos")]
         if let Some(summary) = self.macos_input_target(target_id) {
             return Ok(ResolvedTargetInfo { summary });
         }
 
+        let start = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
         let targets = self.targets_list().await?;
+        if let Some(start) = start {
+            tracing::trace!(
+                operation,
+                platform = std::env::consts::OS,
+                listed = targets.len(),
+                probes = 0,
+                enumerations = 1,
+                elapsed_us = start.elapsed().as_micros() as u64,
+                "target resolution required enumeration"
+            );
+        }
+        Self::from_listing(target_id, targets)
+    }
+
+    fn from_listing(target_id: &str, targets: Vec<TargetSummary>) -> Result<ResolvedTargetInfo, RpcError> {
         if target_id.is_empty() || target_id == "primary" || target_id == "display:primary" {
             if let Some(primary) = targets.iter().find(|t| t.kind == "display") {
                 return Ok(ResolvedTargetInfo {
@@ -1137,6 +1180,19 @@ fn modifiers_to_strings(mods: &[Modifier]) -> Vec<String> {
         .collect()
 }
 
+fn media_capabilities(encoders: &[String]) -> DaemonMediaCapabilities {
+    let hevc_webrtc = encoders.iter().any(|e| e == "hevc");
+    DaemonMediaCapabilities {
+        rust_webrtc: hevc_webrtc || encoders.iter().any(|e| e == "h264"),
+        hevc_webrtc,
+        opus_audio: true,
+        direct_ws: true,
+        browser_media: true,
+        input_fast_path: true,
+        relay_mux: true,
+    }
+}
+
 #[async_trait]
 impl IpcV2Backend for DaemonIpcV2Backend {
     async fn hello(&self) -> DaemonHelloResult {
@@ -1174,15 +1230,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                 protected_recording: cfg!(target_os = "macos"),
                 pointer_shape: ramulus_computer_core::pointer_shape::pointer_shape_backend().is_some(),
                 background_input: true,
-                media: Some(DaemonMediaCapabilities {
-                    rust_webrtc: true,
-                    hevc_webrtc: self.encoders.iter().any(|e| e == "hevc"),
-                    opus_audio: true,
-                    direct_ws: true,
-                    browser_media: true,
-                    input_fast_path: true,
-                    relay_mux: true,
-                }),
+                media: Some(media_capabilities(&self.encoders)),
                 blackout_zones: true,
                 live_annotations: true,
                 global_kill_switch: true,
@@ -1445,7 +1493,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
 
     async fn resolve_target_bounds(&self, target_id: Option<&str>) -> Result<(TargetBounds, u32), RpcError> {
         let tid = target_id.unwrap_or("primary");
-        let resolved = self.resolve_target(tid).await?;
+        let resolved = self.resolve_target(tid, "bounds").await?;
         Ok((resolved.summary.bounds, resolved.summary.geometry_epoch))
     }
 
@@ -1662,29 +1710,11 @@ impl IpcV2Backend for DaemonIpcV2Backend {
     }
 
     async fn input_pointer(&self, params: InputPointerParams) -> Result<Value, RpcError> {
-        let resolved = self.resolve_target(&params.target_id).await?;
+        let resolved = self
+            .resolve_input_target(&params.target_id, "pointer", params.expected_pid)
+            .await?;
         let target = resolved.summary;
-        if target.geometry_epoch > 0 && params.geometry_epoch != target.geometry_epoch {
-            return Err(RpcError::stale_geometry_epoch(
-                target.geometry_epoch,
-                params.geometry_epoch,
-            ));
-        }
-
-        check_window_owner(params.expected_pid, target.pid)?;
-        if params
-            .expected_width
-            .is_some_and(|width| (width - target.bounds.width).abs() > 1.0)
-            || params
-                .expected_height
-                .is_some_and(|height| (height - target.bounds.height).abs() > 1.0)
-        {
-            return Err(RpcError {
-                code: -32001,
-                message: "The selected target changed size".into(),
-                data: Some(json!({ "code": "stale_geometry_epoch" })),
-            });
-        }
+        validate_pointer_target(&params, &target)?;
 
         let (x, y) = Self::target_xy(&target, params.nx, params.ny);
         let mods = parse_modifiers(&params.modifiers);
@@ -2307,7 +2337,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
     }
 
     async fn input_key(&self, params: InputKeyParams) -> Result<Value, RpcError> {
-        let resolved = self.resolve_target(&params.target_id).await?;
+        let resolved = self.resolve_input_target(&params.target_id, "key", None).await?;
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut target = resolved.summary;
         let session_key = params.session_id.as_deref().unwrap_or("default");
@@ -2505,7 +2535,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
     }
 
     async fn input_text(&self, params: InputTextParams) -> Result<Value, RpcError> {
-        let resolved = self.resolve_target(&params.target_id).await?;
+        let resolved = self.resolve_input_target(&params.target_id, "text", None).await?;
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut target = resolved.summary;
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -2619,6 +2649,13 @@ impl IpcV2Backend for DaemonIpcV2Backend {
     }
 
     async fn media_rtc_offer(&self, params: Value) -> Result<Value, RpcError> {
+        // A stale caller may still offer RTC. Reject it before subscribing or
+        // allocating a peer when the screen source only supplies still images.
+        if !media_capabilities(&self.encoders).rust_webrtc {
+            return Err(RpcError::invalid_params(
+                "media.rtc.offer requires an H.264 or HEVC screen encoder",
+            ));
+        }
         let peer_id = params
             .get("peerId")
             .and_then(Value::as_str)
@@ -2893,7 +2930,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
             .configure(scope)
             .await
             .map_err(|e| RpcError::internal(format!("media.direct.configure failed: {e}")))?;
-        Ok(json!({ "candidates": candidates }))
+        Ok(json!({ "candidates": candidates, "reportsTicketHash": true }))
     }
 
     async fn media_ticket_register(&self, params: Value) -> Result<Value, RpcError> {
@@ -3111,7 +3148,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
             .and_then(Value::as_str)
         {
             Some(id) if !id.trim().is_empty() => {
-                let summary = self.resolve_target(id).await?.summary;
+                let summary = self.resolve_target(id, "overlay").await?.summary;
                 if geometry_epoch != 0 && summary.geometry_epoch != 0 && geometry_epoch != summary.geometry_epoch {
                     return Err(RpcError::stale_geometry_epoch(summary.geometry_epoch, geometry_epoch));
                 }
@@ -3320,7 +3357,19 @@ impl IpcV2Backend for DaemonIpcV2Backend {
             .or_else(|| params.get("allow_secure_field"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let target_summary = self.resolve_target(&target_id).await.ok().map(|r| r.summary);
+        let target_summary = if direct_input_enabled() && target_id.starts_with("window:") {
+            let expected_pid = live_input_pid(&params)?;
+            Some(
+                self.resolve_input_target(&target_id, "live_preflight", expected_pid)
+                    .await?
+                    .summary,
+            )
+        } else {
+            self.resolve_target(&target_id, "live_preflight")
+                .await
+                .ok()
+                .map(|r| r.summary)
+        };
         let screen_pt = match (
             &target_summary,
             params.get("nx").and_then(Value::as_f64),
@@ -3568,7 +3617,11 @@ impl DaemonIpcV2Backend {
             actor_id: params.get("actorId").and_then(Value::as_str).map(str::to_owned),
             actor_kind: actor_kind.map(str::to_owned),
             geometry_epoch,
-            expected_pid: src.get("expectedPid").and_then(Value::as_i64),
+            expected_pid: if direct_input_enabled() && target_id.starts_with("window:") {
+                live_input_pid(params)?
+            } else {
+                src.get("expectedPid").and_then(Value::as_i64)
+            },
             expected_width: src.get("expectedWidth").and_then(Value::as_f64),
             expected_height: src.get("expectedHeight").and_then(Value::as_f64),
             action: raw_kind.to_owned(),
@@ -3610,7 +3663,7 @@ impl DaemonIpcV2Backend {
         };
 
         let start = Instant::now();
-        let target = self.resolve_target(target_id).await?.summary;
+        let target = self.resolve_target(target_id, "vision").await?.summary;
         check_window_owner(expected_pid, target.pid)?;
         let resolved = Instant::now();
         let epoch = target.geometry_epoch.max(self.epoch.load(Ordering::Acquire));
@@ -3903,6 +3956,201 @@ fn parse_blackout_config(params: &Value) -> Result<BlackoutConfig, RpcError> {
         blocked_apps,
         custom_rects,
     })
+}
+
+// D11 requires separate native evidence before enabling either platform.
+fn direct_input_enabled() -> bool {
+    if !cfg!(all(debug_assertions, any(target_os = "windows", target_os = "linux")))
+        || crate::env_vars::var("RAMULUS_COMPUTER_EXPERIMENTAL_INPUT_WINDOW").as_deref() != Some("1")
+    {
+        return false;
+    }
+    // Keep manifest-based observation and partial grants on the existing
+    // discovery path with exactly its original SDK arguments.
+    if !matches!(
+        ramulus_computer_core::session_manifest::configured_capability_manifest(),
+        Ok(None)
+    ) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if ramulus_computer_linux::desktop::desktop() != ramulus_computer_linux::desktop::Desktop::X11 {
+        return false;
+    }
+    true
+}
+
+fn live_input_pid(params: &Value) -> Result<Option<i64>, RpcError> {
+    let read = |key| match params.pointer(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_i64().map(Some).ok_or_else(input_target_lost),
+    };
+    let outer = read("/expectedPid")?;
+    let inner = read("/action/expectedPid")?;
+    if inner.is_some() {
+        check_window_owner(outer, inner)?;
+    }
+    Ok(inner.or(outer))
+}
+
+fn validate_pointer_target(params: &InputPointerParams, target: &TargetSummary) -> Result<(), RpcError> {
+    if target.geometry_epoch > 0 && params.geometry_epoch != target.geometry_epoch {
+        return Err(RpcError::stale_geometry_epoch(
+            target.geometry_epoch,
+            params.geometry_epoch,
+        ));
+    }
+
+    check_window_owner(params.expected_pid, target.pid)?;
+    if params
+        .expected_width
+        .is_some_and(|width| (width - target.bounds.width).abs() > 1.0)
+        || params
+            .expected_height
+            .is_some_and(|height| (height - target.bounds.height).abs() > 1.0)
+    {
+        return Err(RpcError {
+            code: -32001,
+            message: "The selected target changed size".into(),
+            data: Some(json!({ "code": "stale_geometry_epoch" })),
+        });
+    }
+
+    Ok(())
+}
+
+fn input_target_lost() -> RpcError {
+    RpcError {
+        code: -32002,
+        message: "The selected window is unavailable or ambiguous".into(),
+        data: Some(json!({ "code": "target_lost" })),
+    }
+}
+
+fn input_window_id(id: &str) -> Option<u64> {
+    let digits = id.strip_prefix("window:")?;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Both XIDs and the interoperable part of an HWND are 32-bit.
+    digits.parse::<u32>().ok().map(u64::from)
+}
+
+/// A miss (e.g. another window has focus) is recoverable via the ordinary
+/// listing. Permission failures, malformed replies and contradictory owner
+/// evidence are terminal. No observation survives this resolution.
+async fn resolve_input_window<P, L>(
+    id: &str,
+    operation: &'static str,
+    expected_pid: Option<i64>,
+    epoch: &AtomicU32,
+    probe: impl FnOnce(u32) -> P,
+    list: impl FnOnce() -> L,
+) -> Result<ResolvedTargetInfo, RpcError>
+where
+    P: std::future::Future<Output = Result<Value, String>>,
+    L: std::future::Future<Output = Result<Vec<TargetSummary>, RpcError>>,
+{
+    let start = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
+    let wid = input_window_id(id).ok_or_else(input_target_lost)?;
+    let probes = u8::from(expected_pid.is_some());
+    if let Some(expected) = expected_pid {
+        let pid = u32::try_from(expected)
+            .ok()
+            .filter(|p| *p != 0 && *p != std::process::id())
+            .ok_or_else(input_target_lost)?;
+        let before = epoch.load(Ordering::Acquire);
+        let reply = probe(pid).await.map_err(RpcError::internal)?;
+        if reply.get("isError") == Some(&Value::Bool(true))
+            || reply.pointer("/structuredContent/input_probe") != Some(&Value::Bool(true))
+        {
+            return Err(input_target_lost());
+        }
+        let report: ramulus_computer_contract::ListWindowsOutput =
+            serde_json::from_value(reply["structuredContent"].clone()).map_err(|_| input_target_lost())?;
+        if report.windows.len() > 1 {
+            return Err(input_target_lost());
+        }
+        if let Some(row) = report.windows.into_iter().next() {
+            check_window_owner(expected_pid, row.pid.map(i64::from))?;
+            if row.window_id == wid {
+                let bounds = TargetBounds {
+                    x: row.bounds.x,
+                    y: row.bounds.y,
+                    width: row.bounds.width,
+                    height: row.bounds.height,
+                };
+                if !row.is_on_screen || row.minimized == Some(true) || bounds.width <= 1.0 || bounds.height <= 1.0 {
+                    return Err(input_target_lost());
+                }
+                let current = epoch.load(Ordering::Acquire);
+                if current != before {
+                    return Err(RpcError::stale_geometry_epoch(current, before));
+                }
+                if let Some(start) = start {
+                    tracing::trace!(
+                        operation,
+                        platform = std::env::consts::OS,
+                        probes,
+                        enumerations = 0,
+                        elapsed_us = start.elapsed().as_micros() as u64,
+                        "resolved focused input window"
+                    );
+                }
+                return Ok(ResolvedTargetInfo {
+                    summary: TargetSummary {
+                        id: id.to_owned(),
+                        kind: "window".into(),
+                        label: id.to_owned(),
+                        detail: None,
+                        app_name: None,
+                        pid: expected_pid,
+                        window_id: Some(wid),
+                        display_id: None,
+                        bounds,
+                        pixel_scale: None,
+                        space_id: None,
+                        on_current_space: Some(true),
+                        background_capable: true,
+                        geometry_epoch: current,
+                    },
+                });
+            }
+        }
+    }
+
+    let before = epoch.load(Ordering::Acquire);
+    let targets = list().await?;
+    let current = epoch.load(Ordering::Acquire);
+    if before != current {
+        return Err(RpcError::stale_geometry_epoch(current, before));
+    }
+    if let Some(start) = start {
+        tracing::trace!(
+            operation,
+            platform = std::env::consts::OS,
+            probes,
+            enumerations = 1,
+            listed = targets.len(),
+            elapsed_us = start.elapsed().as_micros() as u64,
+            "target resolution required enumeration"
+        );
+    }
+    let mut matches = targets.into_iter().filter(|t| t.id == id);
+    let summary = matches.next().ok_or_else(input_target_lost)?;
+    if matches.next().is_some()
+        || summary.kind != "window"
+        || summary.window_id != Some(wid)
+        || !summary
+            .pid
+            .is_some_and(|p| p > 0 && p != i64::from(std::process::id()) && u32::try_from(p).is_ok())
+        || summary.bounds.width <= 1.0
+        || summary.bounds.height <= 1.0
+    {
+        return Err(input_target_lost());
+    }
+    check_window_owner(expected_pid, summary.pid)?;
+    Ok(ResolvedTargetInfo { summary })
 }
 
 fn check_window_owner(expected: Option<i64>, actual: Option<i64>) -> Result<(), RpcError> {
@@ -4491,6 +4739,289 @@ fn resolve_macos_permissions_status(
         accessibility: in_process_ax(),
         screen_recording: in_process_sr(),
         restart_required: false,
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::media_capabilities;
+
+    #[test]
+    fn rtc_requires_a_video_encoder_and_keeps_still_transports_available() {
+        for (codec, rtc, hevc) in [("lossless", false, false), ("h264", true, false), ("hevc", true, true)] {
+            let caps = media_capabilities(&[codec.into()]);
+            assert_eq!((caps.rust_webrtc, caps.hevc_webrtc), (rtc, hevc));
+            assert!(caps.direct_ws && caps.relay_mux);
+        }
+    }
+}
+
+#[cfg(test)]
+mod target_resolution_tests {
+    use super::*;
+
+    fn listed_windows(count: u64, pid: i64, x: f64, width: f64) -> Vec<TargetSummary> {
+        (1..=count)
+            .map(|id| TargetSummary {
+                id: format!("window:{id}"),
+                window_id: Some(id),
+                pid: Some(pid),
+                label: "same title".into(),
+                kind: "window".into(),
+                bounds: TargetBounds {
+                    x,
+                    y: 0.0,
+                    width,
+                    height: 480.0,
+                },
+                detail: None,
+                app_name: None,
+                display_id: None,
+                pixel_scale: None,
+                space_id: None,
+                on_current_space: Some(true),
+                background_capable: true,
+                geometry_epoch: 1,
+            })
+            .collect::<Vec<_>>()
+    }
+
+    fn input_reply(id: u64, pid: i64, x: i32, width: u32) -> Value {
+        json!({"structuredContent": {"input_probe": true, "windows": [{
+            "window_id": id, "pid": pid, "app_name": "", "title": "", "z_index": null, "is_on_screen": true,
+            "bounds": {"x": x, "y": -32, "width": width, "height": 480}
+        }]}})
+    }
+
+    #[test]
+    fn input_probe_uses_the_existing_window_contract_for_hit_and_miss() {
+        for reply in [
+            input_reply(71, 19, -128, 640)["structuredContent"].clone(),
+            json!({"input_probe":true, "windows":[]}),
+        ] {
+            assert_eq!(
+                ramulus_computer_contract::validate_success_output("list_windows", reply),
+                Ok(true)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pointer_and_live_preflight_probe_again_without_full_enumeration() {
+        let epoch = AtomicU32::new(7);
+        let pid = i64::from(std::process::id()) + 1;
+        for count in [1_u64, 20, 100] {
+            let id = format!("window:{count}");
+            let mut windows = listed_windows(count, pid, 10.0, 640.0);
+            let mut probes = 0;
+            let mut enumerations = 0;
+            let mut pointer: InputPointerParams = serde_json::from_value(json!({
+                "targetId": id, "expectedPid": pid, "expectedWidth": 640, "expectedHeight": 480,
+                "geometryEpoch": 7, "action": "pointer_move", "nx": 0.5, "ny": 0.5
+            }))
+            .unwrap();
+            for (operation, x, width) in [
+                ("live_preflight", 10, 640),
+                ("pointer", -180, 640),
+                ("pointer", 30, 800),
+            ] {
+                let focused = windows.last_mut().unwrap();
+                focused.bounds.x = f64::from(x);
+                focused.bounds.width = f64::from(width);
+                let hit = resolve_input_window(
+                    &pointer.target_id,
+                    operation,
+                    pointer.expected_pid,
+                    &epoch,
+                    |owner| {
+                        assert_eq!(i64::from(owner), pid);
+                        probes += 1;
+                        let top = windows.last().unwrap();
+                        std::future::ready(Ok(input_reply(
+                            top.window_id.unwrap(),
+                            top.pid.unwrap(),
+                            top.bounds.x as i32,
+                            top.bounds.width as u32,
+                        )))
+                    },
+                    || {
+                        enumerations += 1;
+                        std::future::ready(Ok(windows.clone()))
+                    },
+                )
+                .await
+                .unwrap()
+                .summary;
+                assert_eq!(
+                    (hit.window_id, hit.pid, hit.bounds.x, hit.bounds.width),
+                    (Some(count), Some(pid), f64::from(x), f64::from(width))
+                );
+                assert_eq!(validate_pointer_target(&pointer, &hit).is_ok(), width == 640);
+                pointer.geometry_epoch = 6;
+                assert!(validate_pointer_target(&pointer, &hit).is_err());
+                pointer.geometry_epoch = 7;
+                let mut args = serde_json::Map::new();
+                DaemonIpcV2Backend::add_target_args(&mut args, hit.pid.zip(hit.window_id), "click", false);
+                assert_eq!(json!(args), json!({"pid":pid,"window_id":count}));
+            }
+            assert_eq!((probes, enumerations), (3, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_ambiguous_and_refused_probes_never_retry_as_desktop_or_listing() {
+        let pid = i64::from(std::process::id()) + 1;
+        let epoch = AtomicU32::new(1);
+        let mut duplicate = input_reply(7, pid, 0, 640);
+        let row = duplicate["structuredContent"]["windows"][0].clone();
+        duplicate["structuredContent"]["windows"]
+            .as_array_mut()
+            .unwrap()
+            .push(row);
+        let mut hidden = input_reply(7, pid, 0, 640);
+        hidden["structuredContent"]["windows"][0]["is_on_screen"] = json!(false);
+        for reply in [
+            duplicate,
+            hidden,
+            input_reply(7, pid + 1, 0, 640),
+            input_reply(7, pid, 0, 1),
+            json!({"isError":true}),
+            json!({}),
+        ] {
+            let result = resolve_input_window(
+                "window:7",
+                "pointer",
+                Some(pid),
+                &epoch,
+                |_| async { Ok(reply) },
+                || -> std::future::Ready<_> { panic!("denial must be terminal") },
+            )
+            .await;
+            assert_eq!(result.unwrap_err().data.unwrap()["code"], "target_lost");
+        }
+        let changed = resolve_input_window(
+            "window:7",
+            "pointer",
+            Some(pid),
+            &epoch,
+            |_| async {
+                epoch.store(2, Ordering::Release);
+                Ok(input_reply(7, pid, 0, 640))
+            },
+            || -> std::future::Ready<_> { panic!("epoch changed in flight") },
+        )
+        .await;
+        assert_eq!(changed.unwrap_err().code, -32001);
+    }
+
+    #[test]
+    fn only_canonical_ids_and_consistent_live_owners_are_eligible() {
+        for invalid in [
+            "window:",
+            "window:0",
+            "window:07",
+            "window:+7",
+            "window:7 ",
+            "window:4294967296",
+            "primary",
+            "display:7",
+        ] {
+            assert_eq!(input_window_id(invalid), None);
+        }
+        assert_eq!(
+            live_input_pid(&json!({"expectedPid": 18, "action": {}})).unwrap(),
+            Some(18)
+        );
+        assert_eq!(
+            live_input_pid(&json!({"action": {"expectedPid": 19}})).unwrap(),
+            Some(19)
+        );
+        assert!(live_input_pid(&json!({"expectedPid": 18, "action": {"expectedPid": 19}})).is_err());
+        assert!(live_input_pid(&json!({"expectedPid": "18"})).is_err());
+        let mut env = crate::env_vars::Overrides::new();
+        env.unset("RAMULUS_COMPUTER_EXPERIMENTAL_INPUT_WINDOW");
+        assert!(!direct_input_enabled());
+    }
+
+    #[tokio::test]
+    async fn fallback_picks_one_exact_owner_and_never_substitutes_a_focused_sibling() {
+        let pid = i64::from(std::process::id()) + 1;
+        let epoch = AtomicU32::new(1);
+        let mut probes = 0;
+        let mut lists = 0;
+        let empty = json!({"structuredContent": {"input_probe": true, "windows": []}});
+        let closed = resolve_input_window(
+            "window:100",
+            "pointer",
+            Some(pid),
+            &epoch,
+            |_| std::future::ready(Ok(empty)),
+            || std::future::ready(Ok(listed_windows(99, pid, 0.0, 640.0))),
+        )
+        .await;
+        assert_eq!(closed.unwrap_err().data.unwrap()["code"], "target_lost");
+        for operation in ["pointer", "key", "text"] {
+            let pinned = (operation == "pointer").then_some(pid);
+            for scenario in ["valid", "closed", "duplicate", "unowned", "replaced"] {
+                if scenario == "replaced" && pinned.is_none() {
+                    continue;
+                }
+                let result = resolve_input_window(
+                    "window:100",
+                    operation,
+                    pinned,
+                    &epoch,
+                    |_| {
+                        probes += 1;
+                        std::future::ready(Ok(input_reply(1, pid, 0, 640)))
+                    },
+                    || {
+                        lists += 1;
+                        let mut rows = listed_windows(100, pid, 50.0, 800.0);
+                        match scenario {
+                            "closed" => {
+                                rows.pop();
+                            }
+                            "duplicate" => rows.push(rows[99].clone()),
+                            "unowned" => rows[99].pid = None,
+                            "replaced" => rows[99].pid = Some(pid + 1),
+                            _ => {}
+                        }
+                        std::future::ready(Ok(rows))
+                    },
+                )
+                .await;
+                if scenario == "valid" {
+                    assert_eq!(result.unwrap().summary.window_id, Some(100));
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+        assert_eq!((probes, lists), (5, 13));
+    }
+
+    #[test]
+    fn current_listing_preserves_selected_window_identity_and_geometry() {
+        // Model repeated SDK replies. No desktop interaction or cached
+        // identity is needed to exercise the fallback selection path.
+        for count in [1_u64, 20, 100] {
+            let listing = |pid, x, width| listed_windows(count, pid, x, width);
+            let id = format!("window:{count}");
+            let resolve = |rows| DaemonIpcV2Backend::from_listing(&id, rows).map(|v| v.summary);
+            let first = resolve(listing(11, 0.0, 640.0)).unwrap();
+            assert_eq!(first.window_id, Some(count));
+            let moved = resolve(listing(11, 120.0, 800.0)).unwrap();
+            assert_eq!((moved.bounds.x, moved.bounds.width), (120.0, 800.0));
+            assert!(check_window_owner(first.pid, moved.pid).is_ok());
+            let mut closed = listing(11, 120.0, 800.0);
+            closed.pop();
+            assert!(resolve(closed).is_err());
+            let replaced = resolve(listing(12, 120.0, 800.0)).unwrap();
+            assert!(check_window_owner(first.pid, replaced.pid).is_err());
+            assert!(check_window_owner(first.pid, None).is_err());
+            assert!(resolve(Vec::new()).is_err());
+        }
     }
 }
 

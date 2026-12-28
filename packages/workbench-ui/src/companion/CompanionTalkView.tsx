@@ -28,6 +28,7 @@ import { Icon } from "../icons.tsx";
 import { MobileCompanionBack, useShell, useTabHidden } from "../shell/context.ts";
 import { SidebarCollapse } from "../shell/SidebarPrimitives.tsx";
 import { canAnimateStage } from "../shell/stage-motion.ts";
+import { editDraft } from "../state/draft-store.ts";
 import { panes } from "../state/layout.ts";
 import { useUi } from "../state/ui-store.ts";
 import { motionTime } from "../ui/gesture-motion.ts";
@@ -148,7 +149,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const localText = useUi((state) => state.drafts[target]);
   const isolated = !!api.platform.desktop?.windows;
   const saveText = useCallback(
-    (text: string) => api.ui.setState((state) => ({ drafts: { ...state.drafts, [target]: text } })),
+    (text: string) => api.ui.setState((state) => ({ drafts: editDraft(state.drafts, target, text) })),
     [api.ui, target],
   );
   const setDraft = isolated ? saveText : stream.setDraft;

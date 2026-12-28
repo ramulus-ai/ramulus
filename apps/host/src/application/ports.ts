@@ -241,7 +241,7 @@ interface CompanionStore extends UnitOfWork {
   runningCompanionWorkers(companionId?: string): CompanionWorkerSession[];
   saveCompanionWorker(worker: CompanionWorkerSession, opts?: { emit?: boolean }): void;
   companionDelegations(companionId?: string): CompanionDelegation[];
-  companionDelegation(delegationId: string): CompanionDelegation | null;
+  companionDelegation(delegationId: string, opts?: { requireReadable: boolean }): CompanionDelegation | null;
   companionDelegationByOpId(fromHostId: string, fromCompanionId: string, opId: string): CompanionDelegation | null;
   saveCompanionDelegation(
     delegation: CompanionDelegation,
@@ -296,6 +296,12 @@ interface RelayWebhookHandler {
 }
 
 export interface CompanionCommandContext {
+  /** The exact receipt owner, including local browser sessions. */
+  receiptOwner?: string;
+  /** Complete the reservation in the same write as a staged relay's durable effect. */
+  confirmRelay?: (result: Record<string, string>) => void;
+  /** Recheck the initiating operator immediately before publishing staged files. */
+  assertRelayAccess?: (() => void) | undefined;
   authorityId: string | null;
   companionPrincipal?: CompanionTokenPrincipal | null;
   now: number;

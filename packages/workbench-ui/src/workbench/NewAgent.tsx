@@ -1454,6 +1454,9 @@ export function NewAgentDraft({
           },
         };
       });
+      // A manual choice belongs to the source workspace. Keep it stale so the
+      // destination prompts for review before copying attachments or sending.
+      if (authOverride) return { cancel: true };
       return { workspaceId: newWsId };
     } finally {
       setCreatingWt(false);

@@ -29,6 +29,7 @@ import {
   type Mention,
   pendingFollowUps,
   type Turn,
+  type WorkRun,
 } from "@ramulus/core";
 import type { Repo } from "../../storage/repo.ts";
 import type { NotificationService } from "../notifications.ts";
@@ -61,6 +62,14 @@ export interface AutoResumeCoordinatorDeps {
   overrides?: AutoResumeOverrides;
 }
 
+/** Only valid within one synchronous startup/wake scan. Dispatch always rechecks live state. */
+interface ResumeCandidate {
+  agent: Agent;
+  settings: AutoResumeSettings;
+  latestTurn: Turn | null;
+  heldRun: WorkRun | null;
+}
+
 interface ScheduledEntry {
   agentId: string;
   rootTurnId: string;
@@ -72,6 +81,8 @@ interface ScheduledEntry {
   backoffIndex: number;
   runAt: number;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Present only while native history is being checked, before admission. */
+  reconcilingChildren?: Set<string>;
 }
 
 const DEFAULT_LIVE_BACKOFF_MS: readonly number[] = [5_000, 15_000, 45_000, 120_000];
@@ -95,8 +106,9 @@ export class AutoResumeCoordinator {
 
   private readonly scheduled = new Map<string, ScheduledEntry>();
   /** Parent coordinators deferred until their recovering child Assignments are back to running/settled. */
-  private readonly deferredParents = new Map<string, { trigger: AutoResumeTrigger; childAgentIds: Set<string> }>();
-  private readonly inFlight = new Set<string>();
+  private readonly deferredParents = new Map<string, { entry: ScheduledEntry; childAgentIds: Set<string> }>();
+  private readonly waitingParentsByChild = new Map<string, Set<string>>();
+  private readonly inFlight = new Map<string, ScheduledEntry>();
   private readonly readyQueue: string[] = [];
   private staggerTimer: ReturnType<typeof setTimeout> | null = null;
   private clockDriftTimer: ReturnType<typeof setInterval> | null = null;
@@ -147,16 +159,15 @@ export class AutoResumeCoordinator {
 
   /** Called when a turn finishes or disconnects live inside a running Host. */
   onTurnFinished(agentId: string, turn: Turn): void {
-    if (this.closed) return;
+    if (this.closed || turn.status === "running") return;
 
-    // 1. If a recovered child settled (in any terminal/non-running state), release any deferred parent coordinator.
-    if (turn.status !== "running") {
+    if (turn.interruptionKind === "user_stop") {
       this.releaseDeferredParentsForChild(agentId);
+      return;
     }
-    if (turn.interruptionKind === "user_stop") return;
 
-    // 2. Normal completion clears active auto-resume ledger cleanly.
     if (turn.status === "completed") {
+      this.releaseDeferredParentsForChild(agentId);
       const ag = this.repo.agent(agentId);
       if (
         ag?.autoResumeState &&
@@ -167,18 +178,16 @@ export class AutoResumeCoordinator {
       return;
     }
 
-    const cfg = this.settings();
-
-    // 3. Handle failed auto-resume turn (e.g., transient start failure or session_expired).
-    if (turn.status === "failed" && turn.origin === "auto_resume") {
-      this.handleAutoResumeTurnFailed(agentId, turn, cfg);
-      return;
-    }
-
-    // 4. Live transport loss during an active turn.
-    const kind = inferTurnInterruptionKind(turn);
-    if (kind === "transport_lost" && cfg.onLiveDisconnect) {
-      this.evaluateAndScheduleAgent(agentId, "transport_lost", { useBackoff: true });
+    // A child active during a wake scan may need another attempt before its parents can run.
+    try {
+      const cfg = this.settings();
+      if (turn.status === "failed" && turn.origin === "auto_resume") {
+        this.handleAutoResumeTurnFailed(agentId, turn, cfg);
+      } else if (inferTurnInterruptionKind(turn) === "transport_lost" && cfg.onLiveDisconnect) {
+        this.evaluateAndScheduleAgent(agentId, "transport_lost", { useBackoff: true });
+      }
+    } finally {
+      if (!this.scheduled.has(agentId)) this.releaseDeferredParentsForChild(agentId);
     }
   }
 
@@ -199,29 +208,13 @@ export class AutoResumeCoordinator {
         entry.backoffIndex = 0;
         entry.runAt = fastRunAt;
         this.armEntryTimer(entry);
-        this.persistState(entry.agentId, {
-          rootTurnId: entry.rootTurnId,
-          trigger: entry.trigger,
-          tier: entry.tier,
-          status: "scheduled",
-          attempt: entry.attempt,
-          maxAttempts: entry.maxAttempts,
-          scheduledAt: now,
-          runAt: entry.runAt,
-          updatedAt: now,
-          reason: null,
-          ...(entry.toolNames.length > 0 ? { toolNames: entry.toolNames } : {}),
-        });
+        this.persistScheduledState(entry, now);
         woken += 1;
       }
     }
 
     // 2. Re-scan recently disconnected/skipped agents (e.g. skipped while offline or executor unavailable).
-    const beforeCount = this.scheduled.size;
-    if (cfg.onLiveDisconnect) {
-      this.scanCandidates("power_resume");
-    }
-    const newlyScheduled = Math.max(0, this.scheduled.size - beforeCount);
+    const newlyScheduled = cfg.onLiveDisconnect ? this.scanCandidates("power_resume") : 0;
     return { woken, scheduled: newlyScheduled };
   }
 
@@ -251,16 +244,17 @@ export class AutoResumeCoordinator {
    * (`agent.send`, `agent.stop`, `agent.archive`, `agent.reconcileUnknown`, `workRun.*`, etc.).
    */
   onManualActivity(agentId: string): void {
-    const entry = this.scheduled.get(agentId);
-    if (entry) {
-      if (entry.timer) clearTimeout(entry.timer);
-      this.scheduled.delete(agentId);
-    }
-    this.removeFromReadyQueue(agentId);
-    this.deferredParents.delete(agentId);
+    const checking = this.cancelReconciliation(agentId);
+    this.unschedule(agentId);
+    this.removeDeferredParent(agentId);
     this.releaseDeferredParentsForChild(agentId);
     const ag = this.repo.agent(agentId);
-    if (ag?.autoResumeState && (ag.autoResumeState.status === "scheduled" || ag.autoResumeState.status === "skipped")) {
+    if (
+      ag?.autoResumeState &&
+      (ag.autoResumeState.status === "scheduled" ||
+        ag.autoResumeState.status === "skipped" ||
+        (checking && ag.autoResumeState.status === "reconciling"))
+    ) {
       this.runtime.setAutoResumeState(agentId, null);
     }
   }
@@ -278,16 +272,19 @@ export class AutoResumeCoordinator {
 
   /** Explicit operator command: cancel one Agent's pending auto-resume, or all pending entries. */
   cancel(agentId?: string): { cancelled: number } {
-    const targets = agentId ? [agentId] : [...new Set([...this.scheduled.keys(), ...this.deferredParents.keys()])];
+    const targets = new Set(agentId ? [agentId] : [...this.scheduled.keys(), ...this.deferredParents.keys()]);
+    if (!agentId) {
+      for (const entry of this.inFlight.values()) {
+        if (entry.reconcilingChildren) targets.add(entry.agentId);
+      }
+    }
     let cancelled = 0;
     const now = this.now();
     for (const id of targets) {
-      const entry = this.scheduled.get(id);
+      const entry = this.scheduled.get(id) ?? this.cancelReconciliation(id);
       const deferred = this.deferredParents.get(id);
       if (entry) {
-        if (entry.timer) clearTimeout(entry.timer);
-        this.scheduled.delete(id);
-        this.removeFromReadyQueue(id);
+        this.unschedule(id);
         this.persistState(id, {
           rootTurnId: entry.rootTurnId,
           trigger: entry.trigger,
@@ -303,7 +300,7 @@ export class AutoResumeCoordinator {
         });
         cancelled += 1;
       } else if (deferred) {
-        this.deferredParents.delete(id);
+        this.removeDeferredParent(id);
         const ag = this.repo.agent(id);
         if (ag?.autoResumeState) {
           this.persistState(id, {
@@ -328,7 +325,8 @@ export class AutoResumeCoordinator {
           cancelled += 1;
         }
       }
-      this.releaseDeferredParentsForChild(id);
+      // Bulk cancellation already includes every waiter. Do not arm them in between cancellations.
+      if (agentId) this.releaseDeferredParentsForChild(id);
     }
     return { cancelled };
   }
@@ -361,7 +359,9 @@ export class AutoResumeCoordinator {
       entry.timer = null;
     }
     this.scheduled.clear();
+    this.inFlight.clear();
     this.deferredParents.clear();
+    this.waitingParentsByChild.clear();
     this.readyQueue.length = 0;
     if (this.staggerTimer) {
       clearTimeout(this.staggerTimer);
@@ -375,28 +375,50 @@ export class AutoResumeCoordinator {
 
   // ── Scanning & DAG Ordering ──
 
-  private scanCandidates(defaultTrigger: AutoResumeTrigger): void {
+  private scanCandidates(defaultTrigger: AutoResumeTrigger): number {
     const agents = this.repo.agents().filter((a) => !a.archived && !isNativeSubagent(a));
-    if (agents.length === 0) return;
+    if (agents.length === 0) return 0;
+    const agentsById = new Map(agents.map((a) => [a.id, a]));
+    const settings = this.settings();
+    const candidates = agents.filter(
+      (agent) =>
+        effectiveAgentAutoResumeMode(settings, agent.autoResume) !== "off" &&
+        !this.scheduled.has(agent.id) &&
+        !this.deferredParents.has(agent.id) &&
+        !this.inFlight.has(agent.id) &&
+        !this.runtime.isActive(agent.id) &&
+        !this.runtime.isStarting(agent.id),
+    );
+    // A live retry can join an existing countdown between scans without adding a new candidate.
+    if (!candidates.length && this.scheduled.size + this.deferredParents.size + this.inFlight.size < 2) return 0;
+    const latest = candidates.length ? this.repo.latestTurnsForResume(candidates.map((agent) => agent.id)) : null;
+    const held = new Map<string, WorkRun>();
+    for (const run of candidates.length ? this.scheduler.liveRuns() : []) {
+      if (run.status === "held" && run.trigger === "interactive" && run.agentId && !held.has(run.agentId)) {
+        held.set(run.agentId, run);
+      }
+    }
 
     // Build parent → child map from Orchestration assignments so children always recover before parents.
     const assignments = this.repo.assignments();
     const childrenByParent = new Map<string, Set<string>>();
-    const parentByChild = new Map<string, string>();
+    const parentsByChild = new Map<string, Set<string>>();
     const depthByAgent = new Map<string, number>();
 
     for (const asgn of assignments) {
       // Skip completed historical assignments and remote-host children (never trigger local onTurnFinished).
       if (asgn.status === "completed") continue;
       const childId = asgn.toAgent?.agentId;
-      if (!childId || asgn.toAgent?.hostId !== asgn.fromAgent.hostId) continue;
-      if (!this.repo.agent(childId)) continue;
+      if (!childId || asgn.toAgent?.hostId !== this.hostId || asgn.fromAgent.hostId !== this.hostId) continue;
+      if (!agentsById.has(childId)) continue;
       const parentId = asgn.fromAgent.agentId;
       if (parentId === "operator") continue;
       const set = childrenByParent.get(parentId) ?? new Set<string>();
       set.add(childId);
       childrenByParent.set(parentId, set);
-      parentByChild.set(childId, parentId);
+      const parents = parentsByChild.get(childId) ?? new Set<string>();
+      parents.add(parentId);
+      parentsByChild.set(childId, parents);
     }
 
     const computeDepth = (agentId: string, seen = new Set<string>()): number => {
@@ -404,9 +426,14 @@ export class AutoResumeCoordinator {
       if (cached !== undefined) return cached;
       if (seen.has(agentId)) return 0;
       seen.add(agentId);
-      const ag = this.repo.agent(agentId);
-      const parentId = ag?.parentId ?? ag?.spawnedByAgentId ?? parentByChild.get(agentId) ?? null;
-      const depth = parentId ? 1 + computeDepth(parentId, seen) : 0;
+      const ag = agentsById.get(agentId);
+      const parents = parentsByChild.get(agentId);
+      const lineage = ag?.parentId ?? ag?.spawnedByAgentId;
+      let depth = 0;
+      for (const parentId of parents ?? (lineage ? [lineage] : [])) {
+        depth = Math.max(depth, 1 + computeDepth(parentId, seen));
+      }
+      seen.delete(agentId);
       depthByAgent.set(agentId, depth);
       return depth;
     };
@@ -414,66 +441,90 @@ export class AutoResumeCoordinator {
     // Deepest leaf children first, standalone agents next, parent coordinators last.
     const sorted = [...agents].sort((a, b) => computeDepth(b.id) - computeDepth(a.id) || b.updatedAt - a.updatedAt);
 
-    // Track which agents are eligible so we can defer any parent coordinator waiting on recovering children.
-    const scheduledChildSet = new Set<string>();
+    // Only wait on earlier recoveries in this order. A malformed back edge cannot form a wait cycle.
+    const recovering = new Set<string>();
+    let newlyScheduled = 0;
 
     for (const agent of sorted) {
-      if (this.scheduled.has(agent.id) || this.inFlight.has(agent.id)) {
-        scheduledChildSet.add(agent.id);
-        continue;
-      }
       const childIds = childrenByParent.get(agent.id);
-      const recoveringChildren = childIds
-        ? [...childIds].filter((cid) => scheduledChildSet.has(cid) || this.runtime.isActive(cid))
-        : [];
-
-      if (recoveringChildren.length > 0 && this.hasRecoverableWork(agent)) {
-        // Defer parent coordinator only when it is actually eligible to resume.
-        const plan = this.inspectAgentEligibility(agent, defaultTrigger);
-        if (plan.kind === "eligible") {
-          this.deferredParents.set(agent.id, {
-            trigger: defaultTrigger,
-            childAgentIds: new Set(recoveringChildren),
-          });
-          const now = this.now();
-          this.persistState(agent.id, {
-            rootTurnId: plan.rootTurnId,
-            trigger: plan.trigger,
-            tier: plan.tier,
-            status: "scheduled",
-            attempt: plan.priorAttempts,
-            maxAttempts: plan.maxAttempts,
-            scheduledAt: now,
-            runAt: null,
-            updatedAt: now,
-            reason: "waiting_for_child_workers",
-            ...(plan.toolNames.length > 0 ? { toolNames: plan.toolNames } : {}),
-          });
+      const active = this.inFlight.get(agent.id);
+      if (active) {
+        if (active.reconcilingChildren) {
+          active.reconcilingChildren.clear();
+          for (const child of childIds ?? []) {
+            if (recovering.has(child)) active.reconcilingChildren.add(child);
+          }
         }
+        recovering.add(agent.id);
         continue;
       }
-
-      if (this.evaluateAndScheduleAgent(agent.id, defaultTrigger, { useBackoff: false })) {
-        scheduledChildSet.add(agent.id);
+      const pending = this.scheduled.get(agent.id) ?? this.deferredParents.get(agent.id)?.entry;
+      if (pending) {
+        // A child can become eligible while its parent is counting down or queued for a slot.
+        for (const child of childIds ?? []) {
+          if (recovering.has(child)) this.waitForChild(pending, child);
+        }
+        recovering.add(agent.id);
+        continue;
       }
+      const latestTurn = latest?.get(agent.id) ?? null;
+      if (latestTurn === "unreadable") continue;
+      const heldRun = held.get(agent.id) ?? null;
+      if (!heldRun && (!latestTurn || latestTurn.status === "completed")) continue;
+      const candidate = { agent, settings, latestTurn, heldRun };
+      const waitFor = childIds ? [...childIds].filter((id) => recovering.has(id) || this.runtime.isActive(id)) : [];
+      if (this.evaluateAndScheduleAgent(agent.id, defaultTrigger, { useBackoff: false, candidate, waitFor })) {
+        recovering.add(agent.id);
+        // Deferring an existing parent must not offset its newly scheduled child on wake.
+        if (!waitFor.length) newlyScheduled++;
+      }
+    }
+    return newlyScheduled;
+  }
+
+  private waitForChild(entry: ScheduledEntry, child: string): void {
+    const deferred = this.deferredParents.get(entry.agentId) ?? { entry, childAgentIds: new Set<string>() };
+    if (deferred.childAgentIds.has(child)) return;
+    deferred.childAgentIds.add(child);
+    this.deferredParents.set(entry.agentId, deferred);
+    const parents = this.waitingParentsByChild.get(child) ?? new Set<string>();
+    parents.add(entry.agentId);
+    this.waitingParentsByChild.set(child, parents);
+    if (this.scheduled.has(entry.agentId)) {
+      this.unschedule(entry.agentId);
+      this.persistScheduledState(entry, this.now());
     }
   }
 
-  private hasRecoverableWork(agent: Agent): boolean {
-    if (this.scheduler.heldRunForAgent(agent.id)) return true;
-    const latest = this.repo.latestTurn(agent.id);
-    if (!latest) return false;
-    if (latest.status !== "interrupted" && latest.status !== "unknown") return false;
-    return isAutoResumableInterruption(inferTurnInterruptionKind(latest));
+  private removeDeferredParent(agentId: string): void {
+    const deferred = this.deferredParents.get(agentId);
+    if (!deferred) return;
+    this.deferredParents.delete(agentId);
+    for (const child of deferred.childAgentIds) {
+      const parents = this.waitingParentsByChild.get(child);
+      parents?.delete(agentId);
+      if (!parents?.size) this.waitingParentsByChild.delete(child);
+    }
   }
 
   private releaseDeferredParentsForChild(childAgentId: string): void {
-    for (const [parentId, deferred] of [...this.deferredParents.entries()]) {
-      if (!deferred.childAgentIds.has(childAgentId)) continue;
-      deferred.childAgentIds.delete(childAgentId);
-      if (deferred.childAgentIds.size === 0) {
+    // Recheck only direct waiters. A parent that no longer qualifies has no future
+    // dispatch or turn callback, so propagate that outcome up the chain now.
+    const settled = [childAgentId];
+    for (const child of settled) {
+      const parents = this.waitingParentsByChild.get(child);
+      if (!parents) continue;
+      this.waitingParentsByChild.delete(child);
+      for (const parentId of parents) {
+        const deferred = this.deferredParents.get(parentId);
+        if (!deferred?.childAgentIds.delete(child) || deferred.childAgentIds.size) continue;
         this.deferredParents.delete(parentId);
-        this.evaluateAndScheduleAgent(parentId, deferred.trigger, { useBackoff: false });
+        try {
+          if (this.evaluateAndScheduleAgent(parentId, deferred.entry.trigger, { useBackoff: false })) continue;
+        } catch (err) {
+          this.recordRecoveryFailure(deferred.entry, err);
+        }
+        settled.push(parentId);
       }
     }
   }
@@ -483,6 +534,7 @@ export class AutoResumeCoordinator {
   private inspectAgentEligibility(
     agent: Agent,
     defaultTrigger: AutoResumeTrigger,
+    candidate?: ResumeCandidate,
   ):
     | { kind: "none" }
     | {
@@ -515,19 +567,19 @@ export class AutoResumeCoordinator {
         maxAttempts: number;
         toolNames: string[];
       } {
-    const cfg = this.settings();
+    const cfg = candidate?.settings ?? this.settings();
     const effectiveMode = effectiveAgentAutoResumeMode(cfg, agent.autoResume);
     if (effectiveMode === "off") return { kind: "none" };
     if (agent.archived || isNativeSubagent(agent)) return { kind: "none" };
     if (this.runtime.isActive(agent.id) || this.runtime.isStarting(agent.id)) return { kind: "none" };
 
     const now = this.now();
-    const ws = this.repo.workspace(agent.workspaceId);
-
     // Check held interactive run first (Tier A — never sent to native CLI before restart).
-    const heldRun = this.scheduler.heldRunForAgent(agent.id);
-    const allTurns = this.repo.turns(agent.id);
-    const latestTurn = allTurns.at(-1) ?? null;
+    const heldRun = candidate ? candidate.heldRun : this.scheduler.heldRunForAgent(agent.id)?.run;
+    const latestTurn = candidate
+      ? candidate.latestTurn
+      : (this.repo.latestTurnsForResume([agent.id]).get(agent.id) ?? null);
+    if (latestTurn === "unreadable") return { kind: "none" };
 
     // Does the agent have an unresolved unknown/interrupted turn from disconnect/restart,
     // or a transient failed auto-resume turn eligible for backoff retry?
@@ -555,14 +607,18 @@ export class AutoResumeCoordinator {
       return { kind: "none" };
     }
 
+    const ws = this.repo.workspace(agent.workspaceId);
     // If only a held run exists (previous turn completed cleanly before restart):
     if (!resumableTurn && heldRun) {
-      const heldAge = now - (heldRun.run.createdAt || now);
+      if (agent.autoResumeState?.rootTurnId === heldRun.id && agent.autoResumeState.status === "cancelled") {
+        return { kind: "none" };
+      }
+      const heldAge = now - (heldRun.createdAt || now);
       if (heldAge > cfg.freshnessWindowMs) return { kind: "none" };
       if (!ws || ws.unavailable) {
         return {
           kind: "skip",
-          rootTurnId: heldRun.run.id,
+          rootTurnId: heldRun.id,
           trigger: defaultTrigger,
           tier: "not_dispatched",
           attempt: 0,
@@ -574,7 +630,7 @@ export class AutoResumeCoordinator {
       if (!execInfo || (execInfo.readiness.status !== "ready" && execInfo.readiness.status !== "partial")) {
         return {
           kind: "skip",
-          rootTurnId: heldRun.run.id,
+          rootTurnId: heldRun.id,
           trigger: defaultTrigger,
           tier: "not_dispatched",
           attempt: 0,
@@ -584,7 +640,7 @@ export class AutoResumeCoordinator {
       }
       return {
         kind: "eligible",
-        rootTurnId: heldRun.run.id,
+        rootTurnId: heldRun.id,
         trigger: defaultTrigger,
         tier: "not_dispatched",
         priorAttempts: 0,
@@ -612,10 +668,6 @@ export class AutoResumeCoordinator {
 
     // Determine root turn anchoring the retry chain.
     const rootTurnId = turn.autoResumeOfTurnId ?? turn.id;
-    const priorAutoTurns = allTurns.filter((t) => t.autoResumeOfTurnId === rootTurnId);
-    const persistedAttempts = agent.autoResumeState?.rootTurnId === rootTurnId ? agent.autoResumeState.attempt : 0;
-    const priorAttempts = Math.max(priorAutoTurns.length, persistedAttempts);
-
     // If the operator already explicitly cancelled this exact interruption chain, respect it.
     if (agent.autoResumeState?.rootTurnId === rootTurnId && agent.autoResumeState.status === "cancelled") {
       return { kind: "none" };
@@ -623,6 +675,9 @@ export class AutoResumeCoordinator {
 
     // Neither a replay nor an automatic continuation can restore a Live grant.
     if (hasComputerLiveInput(this.repo.itemsForTurns(agent.id, [turn.id], false))) return { kind: "none" };
+
+    const persistedAttempts = agent.autoResumeState?.rootTurnId === rootTurnId ? agent.autoResumeState.attempt : 0;
+    const priorAttempts = Math.max(this.repo.autoResumeAttempts(agent.id, rootTurnId), persistedAttempts);
 
     // Classify tier.
     const originalRun = this.scheduler.runRecordForTurn(turn.id);
@@ -634,11 +689,17 @@ export class AutoResumeCoordinator {
         (turn.message?.includes("before this turn started") ?? false));
 
     const toolNames = turn.interruptedToolNames ?? agent.autoResumeState?.toolNames ?? [];
+    // An aggressive settlement writes an interrupted turn. Waiting for a child
+    // must not turn that unconfirmed outcome into a clean continuation.
+    const pendingAggressive =
+      agent.autoResumeState?.rootTurnId === rootTurnId &&
+      agent.autoResumeState.status === "scheduled" &&
+      agent.autoResumeState.tier === "unknown_aggressive";
     const tier: AutoResumeTier = isTransientFailedAutoResume
       ? (agent.autoResumeState?.tier ?? "clean_interrupted")
       : wasNeverDispatched
         ? "not_dispatched"
-        : turn.status === "interrupted" && !turn.interruptedWithOpenTool
+        : turn.status === "interrupted" && !turn.interruptedWithOpenTool && !pendingAggressive
           ? "clean_interrupted"
           : "unknown_aggressive";
 
@@ -745,15 +806,18 @@ export class AutoResumeCoordinator {
   private evaluateAndScheduleAgent(
     agentId: string,
     defaultTrigger: AutoResumeTrigger,
-    opts: { useBackoff: boolean; backoffIndex?: number },
+    opts: { useBackoff: boolean; backoffIndex?: number; candidate?: ResumeCandidate; waitFor?: string[] },
   ): boolean {
     if (this.closed || this.inFlight.has(agentId)) return false;
-    const agent = this.repo.agent(agentId);
+    const agent = opts.candidate?.agent ?? this.repo.agent(agentId);
     if (!agent) return false;
-    const result = this.inspectAgentEligibility(agent, defaultTrigger);
+    const result = this.inspectAgentEligibility(agent, defaultTrigger, opts.candidate);
     const now = this.now();
 
-    if (result.kind === "none") return false;
+    if (result.kind === "none") {
+      if (agent.autoResumeState?.status === "scheduled") this.runtime.setAutoResumeState(agentId, null);
+      return false;
+    }
     if (result.kind === "skip") {
       const prev = agent.autoResumeState;
       const unchanged =
@@ -801,7 +865,7 @@ export class AutoResumeCoordinator {
       return false;
     }
 
-    const cfg = this.settings();
+    const cfg = opts.candidate?.settings ?? this.settings();
     const backoffIndex = opts.backoffIndex ?? 0;
     const delayMs = opts.useBackoff
       ? (this.liveBackoffMs[Math.min(backoffIndex, this.liveBackoffMs.length - 1)] ?? cfg.graceDelayMs)
@@ -823,8 +887,20 @@ export class AutoResumeCoordinator {
       runAt,
       timer: null,
     };
-    this.scheduled.set(agentId, entry);
-    this.persistState(agentId, {
+    const waiting = opts.waitFor?.length ? opts.waitFor : null;
+    if (waiting) {
+      for (const child of waiting) this.waitForChild(entry, child);
+    } else {
+      this.scheduled.set(agentId, entry);
+    }
+    this.persistScheduledState(entry, now);
+    if (!waiting) this.armEntryTimer(entry);
+    return true;
+  }
+
+  private persistScheduledState(entry: ScheduledEntry, now: number): void {
+    const waiting = this.deferredParents.has(entry.agentId);
+    this.persistState(entry.agentId, {
       rootTurnId: entry.rootTurnId,
       trigger: entry.trigger,
       tier: entry.tier,
@@ -832,13 +908,11 @@ export class AutoResumeCoordinator {
       attempt: entry.attempt,
       maxAttempts: entry.maxAttempts,
       scheduledAt: now,
-      runAt,
+      runAt: waiting ? null : entry.runAt,
       updatedAt: now,
-      reason: null,
+      reason: waiting ? "waiting_for_child_workers" : null,
       ...(entry.toolNames.length > 0 ? { toolNames: entry.toolNames } : {}),
     });
-    this.armEntryTimer(entry);
-    return true;
   }
 
   private armEntryTimer(entry: ScheduledEntry): void {
@@ -866,9 +940,23 @@ export class AutoResumeCoordinator {
     }
   }
 
-  private removeFromReadyQueue(agentId: string): void {
+  private unschedule(agentId: string): void {
+    const entry = this.scheduled.get(agentId);
+    if (entry?.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    this.scheduled.delete(agentId);
     const idx = this.readyQueue.indexOf(agentId);
     if (idx >= 0) this.readyQueue.splice(idx, 1);
+  }
+
+  private cancelReconciliation(agentId: string): ScheduledEntry | undefined {
+    const entry = this.inFlight.get(agentId);
+    if (!entry?.reconcilingChildren) return;
+    this.inFlight.delete(agentId);
+    if (this.readyQueue.length) this.scheduleNextPump();
+    return entry;
   }
 
   private pumpReadyQueue(): void {
@@ -880,13 +968,15 @@ export class AutoResumeCoordinator {
       const entry = this.scheduled.get(nextId);
       if (!entry) continue;
       this.scheduled.delete(nextId);
-      this.inFlight.add(nextId);
+      this.inFlight.set(nextId, entry);
       void this.executeEntry(entry)
-        .catch((err) => {
-          console.error(`[auto-resume] executeEntry failed (${entry.agentId}):`, err);
-        })
+        .catch((err) => this.recordRecoveryFailure(entry, err))
         .finally(() => {
-          this.inFlight.delete(nextId);
+          // A cancelled or deferred check already yielded its slot, possibly to a newer attempt.
+          if (this.inFlight.get(nextId) === entry) {
+            this.inFlight.delete(nextId);
+            if (!this.closed && !this.scheduled.has(nextId)) this.releaseDeferredParentsForChild(nextId);
+          }
           if (!this.closed && this.readyQueue.length > 0) {
             this.scheduleNextPump();
           }
@@ -915,6 +1005,24 @@ export class AutoResumeCoordinator {
 
   // ── Core Execution Pipeline ──
 
+  private recordRecoveryFailure(entry: ScheduledEntry, err: unknown): void {
+    console.error(`[auto-resume] recovery failed (${entry.agentId}):`, err);
+    if (this.closed) return;
+    const now = this.now();
+    this.persistState(entry.agentId, {
+      rootTurnId: entry.rootTurnId,
+      trigger: entry.trigger,
+      tier: entry.tier,
+      status: "skipped",
+      attempt: entry.attempt,
+      maxAttempts: entry.maxAttempts,
+      scheduledAt: now,
+      runAt: null,
+      updatedAt: now,
+      reason: "recovery_failed",
+    });
+  }
+
   private async executeEntry(entry: ScheduledEntry): Promise<void> {
     if (this.closed) return;
     const agent = this.repo.agent(entry.agentId);
@@ -924,18 +1032,30 @@ export class AutoResumeCoordinator {
     const effectiveMode = effectiveAgentAutoResumeMode(cfg, agent.autoResume);
     if (effectiveMode === "off" || agent.archived || isNativeSubagent(agent)) {
       this.runtime.setAutoResumeState(agent.id, null);
-      this.releaseDeferredParentsForChild(agent.id);
       return;
     }
     if (this.runtime.isBusyForConfig(agent.id)) {
       this.runtime.setAutoResumeState(agent.id, null);
-      this.releaseDeferredParentsForChild(agent.id);
       return;
     }
 
     // Re-check eligibility right before executing (user may have changed state during countdown).
-    const freshCheck = this.inspectAgentEligibility(agent, entry.trigger);
+    const latestTurn = this.repo.latestTurnsForResume([agent.id]).get(agent.id) ?? null;
+    if (latestTurn === "unreadable") {
+      this.runtime.setAutoResumeState(agent.id, null);
+      return;
+    }
+    const heldRun = this.scheduler.heldRunForAgent(agent.id)?.run ?? null;
+    const freshCheck = this.inspectAgentEligibility(agent, entry.trigger, {
+      agent,
+      settings: cfg,
+      latestTurn,
+      heldRun,
+    });
     if (freshCheck.kind !== "eligible") {
+      if (freshCheck.kind === "none" && agent.autoResumeState?.status === "scheduled") {
+        this.runtime.setAutoResumeState(agent.id, null);
+      }
       if (freshCheck.kind === "skip" || freshCheck.kind === "exhausted") {
         const now = this.now();
         this.persistState(agent.id, {
@@ -955,17 +1075,14 @@ export class AutoResumeCoordinator {
           this.notifySkippedOrExhausted(agent, freshCheck.reason, freshCheck.kind === "exhausted");
         }
       }
-      this.releaseDeferredParentsForChild(agent.id);
       return;
     }
 
     const now = this.now();
-    const latestTurn = this.repo.latestTurn(agent.id);
-    const heldRun = this.scheduler.heldRunForAgent(agent.id);
 
     // ── Path A1: Held interactive run with no blocking unknown/interrupted turn ──
     if (freshCheck.tier === "not_dispatched" && heldRun && (!latestTurn || latestTurn.status === "completed")) {
-      const resumed = this.scheduler.resumeHeldRun(heldRun.run.id);
+      const resumed = this.scheduler.resumeHeldRun(heldRun.id);
       this.persistState(agent.id, {
         rootTurnId: freshCheck.rootTurnId,
         trigger: freshCheck.trigger,
@@ -978,14 +1095,16 @@ export class AutoResumeCoordinator {
         updatedAt: this.now(),
         reason: resumed ? "Resumed restart-held queued task" : "authorization_revoked",
       });
-      this.releaseDeferredParentsForChild(agent.id);
       return;
     }
 
     if (!latestTurn) return;
 
-    // Verify schedule grant if the interrupted turn belonged to a scheduled automation.
-    const originalRun = this.scheduler.runRecordForTurn(latestTurn.id);
+    // Older resume attempts lost their schedule binding. The root run still
+    // owns the original revision and grant, even after another disconnect.
+    const originalRun =
+      this.scheduler.runRecordForTurn(freshCheck.rootTurnId) ??
+      (freshCheck.rootTurnId !== latestTurn.id ? this.scheduler.runRecordForTurn(latestTurn.id) : null);
     if (originalRun && !this.scheduler.scheduleGrantValid(originalRun)) {
       this.persistState(agent.id, {
         rootTurnId: freshCheck.rootTurnId,
@@ -999,7 +1118,6 @@ export class AutoResumeCoordinator {
         updatedAt: this.now(),
         reason: "schedule_disabled",
       });
-      this.releaseDeferredParentsForChild(agent.id);
       return;
     }
 
@@ -1007,6 +1125,8 @@ export class AutoResumeCoordinator {
 
     // ── Step 1: Non-destructive native history reconciliation when turn is `unknown` ──
     if (latestTurn.status === "unknown" || agent.state === "unknown") {
+      const children = new Set<string>();
+      entry.reconcilingChildren = children;
       this.persistState(agent.id, {
         rootTurnId: freshCheck.rootTurnId,
         trigger: freshCheck.trigger,
@@ -1022,8 +1142,9 @@ export class AutoResumeCoordinator {
       });
       try {
         const check = await this.runtime.reconcileUnknown(agent.id, "check");
-        if (this.closed) return;
+        if (this.inFlight.get(agent.id) !== entry) return;
         if (check.settledAs === "completed") {
+          delete entry.reconcilingChildren;
           // Native runtime already finished the turn! No redundant resume prompt needed.
           // If a restart-held run or pending follow-up is waiting behind it, advance it cleanly.
           const waitingHeld = this.scheduler.heldRunForAgent(agent.id);
@@ -1055,7 +1176,6 @@ export class AutoResumeCoordinator {
             updatedAt: this.now(),
             reason: "recovered_from_native_history",
           });
-          this.releaseDeferredParentsForChild(agent.id);
           return;
         }
         if (check.settledAs === "interrupted") {
@@ -1078,16 +1198,17 @@ export class AutoResumeCoordinator {
               ...(freshCheck.toolNames.length > 0 ? { toolNames: freshCheck.toolNames } : {}),
             });
             this.notifySkippedOrExhausted(agent, "unconfirmed_side_effects", false);
-            this.releaseDeferredParentsForChild(agent.id);
             return;
           }
           // Aggressive mode: explicitly settle & release the unknown turn with full audit trail.
           await this.runtime.reconcileUnknown(agent.id, "settle", {
             reason: "Auto-resume (aggressive) released unconfirmed turn after disconnect",
           });
+          if (this.inFlight.get(agent.id) !== entry) return;
           resolvedTier = "unknown_aggressive";
         }
       } catch (err) {
+        if (this.inFlight.get(agent.id) !== entry) return;
         const msg = err instanceof Error ? err.message : String(err);
         this.persistState(agent.id, {
           rootTurnId: freshCheck.rootTurnId,
@@ -1101,7 +1222,21 @@ export class AutoResumeCoordinator {
           updatedAt: this.now(),
           reason: msg,
         });
-        this.releaseDeferredParentsForChild(agent.id);
+        return;
+      } finally {
+        delete entry.reconcilingChildren;
+      }
+
+      // Only children still recovering after the await can block this admission.
+      for (const child of children) {
+        if (this.scheduled.has(child) || this.deferredParents.has(child) || this.inFlight.has(child)) {
+          this.waitForChild(entry, child);
+        }
+      }
+      if (this.deferredParents.has(agent.id)) {
+        this.inFlight.delete(agent.id);
+        entry.tier = resolvedTier;
+        this.persistScheduledState(entry, this.now());
         return;
       }
     }
@@ -1179,8 +1314,6 @@ export class AutoResumeCoordinator {
         reason: admitted.admitted ? null : "already_admitted",
         ...(freshCheck.toolNames.length > 0 ? { toolNames: freshCheck.toolNames } : {}),
       });
-      // Release deferred parent coordinators once the child assignment is back in `running` state!
-      this.releaseDeferredParentsForChild(agent.id);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.persistState(agent.id, {
@@ -1197,7 +1330,6 @@ export class AutoResumeCoordinator {
         ...(freshCheck.toolNames.length > 0 ? { toolNames: freshCheck.toolNames } : {}),
       });
       this.notifySkippedOrExhausted(agent, msg, false);
-      this.releaseDeferredParentsForChild(agent.id);
     }
   }
 

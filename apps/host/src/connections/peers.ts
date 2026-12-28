@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { arch, cpus, platform } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   claimCloudHost,
   createRemoteHostConnection,
@@ -61,6 +62,7 @@ import { configuredPeerUdpEndpoint, createNativeDirectRtc, dialPeerUdp } from ".
 
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
+const STABLE_STREAM_MS = 30_000;
 const DEFAULT_CAPACITY_REFRESH_MS = 60_000;
 const CAPACITY_REFRESH_TIMEOUT_MS = 10_000;
 const TEST_PEER_TIMEOUT_MS = 12_000;
@@ -94,6 +96,8 @@ interface ActivePeerRuntime {
   enabled: boolean;
   binding: RemoteHostBinding;
   grant: DeviceGrant;
+  catalogScope: object;
+  deliveryRoute?: RemoteHostBinding["routes"][number];
   connection: ReturnType<typeof createRemoteHostConnection>;
   abort: AbortController | null;
   capacity: HostCapacitySnapshot | null;
@@ -108,6 +112,7 @@ export async function* observePeerEvents(
   since: number,
   signal: AbortSignal,
   options: ObserveOptions,
+  onOpen?: () => void,
 ) {
   while (!signal.aborted) {
     const path = new AbortController();
@@ -116,7 +121,7 @@ export async function* observePeerEvents(
     });
     try {
       const lifetime = AbortSignal.any([path.signal, signal]);
-      for await (const event of connection.client.observe(since, lifetime, undefined, options)) {
+      for await (const event of connection.client.observe(since, lifetime, onOpen, options)) {
         if (lifetime.aborted) break;
         yield event;
         if ("seq" in event && typeof event.seq === "number") since = Math.max(since, event.seq);
@@ -167,7 +172,8 @@ export interface PeerHostManagerOptions {
     attention: string | null,
   ) => void;
   onRemoteReportEvent?: (peerHostId: string, report: AgentReport) => void;
-  onRemoteCompanionDelegationEvent?: (peerHostId: string, delegation: CompanionDelegation) => void;
+  onRemoteCompanionDelegationEvent?: (peerHostId: string, delegation: CompanionDelegation, scope: object) => void;
+  onPeerOnline?: (peerHostId: string) => void;
   onRemoteCompanionCatalogChanged?: (peerHostId: string) => void;
   now?: () => number;
   capacityRefreshMs?: number;
@@ -329,7 +335,12 @@ export class PeerHostManager {
     attention: string | null,
   ) => void;
   private readonly onRemoteReportEvent?: (peerHostId: string, report: AgentReport) => void;
-  private readonly onRemoteCompanionDelegationEvent?: (peerHostId: string, delegation: CompanionDelegation) => void;
+  private readonly onRemoteCompanionDelegationEvent?: (
+    peerHostId: string,
+    delegation: CompanionDelegation,
+    scope: object,
+  ) => void;
+  private readonly onPeerOnline?: (peerHostId: string) => void;
   private readonly onRemoteCompanionCatalogChanged?: (peerHostId: string) => void;
   private readonly now: () => number;
   private readonly capacityRefreshMs: number;
@@ -351,6 +362,7 @@ export class PeerHostManager {
     if (options.onRemoteReportEvent) this.onRemoteReportEvent = options.onRemoteReportEvent;
     if (options.onRemoteCompanionDelegationEvent)
       this.onRemoteCompanionDelegationEvent = options.onRemoteCompanionDelegationEvent;
+    if (options.onPeerOnline) this.onPeerOnline = options.onPeerOnline;
     if (options.onRemoteCompanionCatalogChanged)
       this.onRemoteCompanionCatalogChanged = options.onRemoteCompanionCatalogChanged;
     this.now = options.now ?? Date.now;
@@ -455,6 +467,7 @@ export class PeerHostManager {
       enabled: stored.enabled,
       binding: stored.binding,
       grant: stored.binding.grant,
+      catalogScope: {},
       connection,
       abort: null,
       capacity: null,
@@ -476,14 +489,31 @@ export class PeerHostManager {
 
   private async readPairedGrant(peer: ActivePeerRuntime, signal?: AbortSignal): Promise<DeviceGrant> {
     const client = peer.connection.client;
-    const grant = await client.deviceGrant?.(signal);
+    let grant: DeviceGrant | undefined;
+    try {
+      grant = await client.deviceGrant?.(signal);
+    } catch (err) {
+      if (err instanceof HostRequestError && (err.status === 401 || err.status === 403)) peer.catalogScope = {};
+      throw err;
+    }
     if (signal?.aborted || this.peers.get(peer.binding.hostId) !== peer || !peer.enabled) {
       throw new CommandError("peer_unavailable", "Paired Host connection changed");
     }
     if (!grant || grant.id !== peer.binding.grant.id) {
+      peer.catalogScope = {};
       throw new CommandError("peer_dispatch_forbidden", "Paired Host device grant changed");
     }
-    if (JSON.stringify(peer.grant) !== JSON.stringify(grant)) {
+    if (!isDeepStrictEqual(peer.grant, grant)) {
+      // Redemption can omit management. A subsequent live grant with null
+      // advertises support without granting any additional authority. Keep the
+      // receipt scope only when every effective grant field is unchanged.
+      if (
+        !isDeepStrictEqual(
+          { ...peer.grant, management: peer.grant.management ?? null },
+          { ...grant, management: grant.management ?? null },
+        )
+      )
+        peer.catalogScope = {};
       peer.grant = grant;
       if (!grantAllowsDispatch(grant)) peer.capacity = null;
       this.persistSummary(peer);
@@ -500,6 +530,7 @@ export class PeerHostManager {
     void (async () => {
       let attempt = 0;
       while (!signal.aborted && peer.enabled && this.peers.get(peer.binding.hostId) === peer) {
+        let openedAt: number | undefined;
         let capacityTimer: ReturnType<typeof setInterval> | null = null;
         try {
           if (this.paired.has(peer.binding.hostId)) {
@@ -523,7 +554,6 @@ export class PeerHostManager {
           peer.capacity = freshCapacity ?? snap.capacity ?? peer.capacity ?? null;
           peer.status = "live";
           peer.error = null;
-          attempt = 0;
           this.persistSummary(peer);
           for (const agent of snap.agents) {
             if (agent.assignmentId) {
@@ -568,14 +598,28 @@ export class PeerHostManager {
             focus: [],
             profile: "constrained",
           };
-          for await (const ev of observePeerEvents(peer.connection, snap.seq, signal, observeOpts)) {
+          const onOpen = () => {
+            if (signal.aborted || openedAt !== undefined) return;
+            openedAt = this.now();
+            this.onPeerOnline?.(peer.binding.hostId);
+          };
+          for await (const ev of observePeerEvents(peer.connection, snap.seq, signal, observeOpts, onOpen)) {
             if (signal.aborted) return;
+            onOpen();
+            attempt = 0;
             if (ev.type === "agent.upserted") {
               this.onRemoteAssignmentEvent?.(peer.binding.hostId, ev.agent.id, ev.agent.state, ev.agent.attention);
             } else if (ev.type === "report.created") {
               this.onRemoteReportEvent?.(peer.binding.hostId, ev.report);
             } else if (ev.type === "companion.delegation.upserted") {
-              this.onRemoteCompanionDelegationEvent?.(peer.binding.hostId, ev.delegation);
+              // The Host queues this event for fault isolation. Capture the
+              // emitting session before a re-pair can replace it in that gap.
+              this.onRemoteCompanionDelegationEvent?.(peer.binding.hostId, ev.delegation, peer.catalogScope);
+            } else if (ev.type === "companion.defaults.updated") {
+              // A policy change supersedes both cached eligibility and any outstanding read.
+              // Waiting for an ordinary stale-while-revalidate refresh would keep the old grant visible.
+              peer.catalogScope = {};
+              this.onRemoteCompanionCatalogChanged?.(peer.binding.hostId);
             } else if (ev.type === "companion.upserted" || ev.type === "companion.removed") {
               this.onRemoteCompanionCatalogChanged?.(peer.binding.hostId);
             }
@@ -603,6 +647,9 @@ export class PeerHostManager {
             capacityTimer = null;
           }
         }
+        // An accepted snapshot or stream header alone says nothing about
+        // sustained SSE availability. Quiet streams need no extra timer.
+        if (openedAt !== undefined && this.now() - openedAt >= STABLE_STREAM_MS) attempt = 0;
         const baseDelay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** Math.min(attempt, 5));
         const jitter = baseDelay * (0.75 + Math.random() * 0.5);
         const delayMs = Math.min(RECONNECT_MAX_MS, Math.max(RECONNECT_MIN_MS, Math.round(jitter)));
@@ -718,6 +765,7 @@ export class PeerHostManager {
     if (!peer || !stored) throw new CommandError("not_found", "Peer Host not found");
     stored.enabled = enabled;
     this.writeBindingFile(stored);
+    if (peer.enabled !== enabled) peer.catalogScope = {};
     peer.enabled = enabled;
     if (enabled) {
       peer.status = "connecting";
@@ -1052,9 +1100,43 @@ export class PeerHostManager {
     return Boolean(
       peer &&
         peer.enabled &&
+        peer.grant.revokedAt == null &&
+        peer.grant.expiresAt > this.now() &&
         peer.grant.capabilities.includes("operate") &&
         (!this.paired.has(hostId) || grantAllowsDispatch(peer.grant)),
     );
+  }
+
+  /** Opaque lifetime identity. A re-pair or grant update cannot reuse another directory. */
+  companionCatalogScope(hostId: string, dataEpoch: string): object | null {
+    const peer = this.peers.get(hostId);
+    if (!peer || peer.binding.dataEpoch !== dataEpoch || !this.hasCompanionCapability(hostId)) return null;
+    return peer.catalogScope;
+  }
+
+  async checkCompanionDelivery(hostId: string, dataEpoch: string, signal: AbortSignal) {
+    const peer = this.peers.get(hostId);
+    if (!peer?.enabled) throw new CommandError("peer_unavailable", "Peer is unavailable");
+    if (peer.binding.dataEpoch !== dataEpoch) throw new CommandError("forbidden", "Peer data epoch changed");
+    try {
+      await this.readPairedGrant(peer, signal);
+    } catch (error) {
+      if (error instanceof HostRequestError && (error.status === 401 || error.status === 403))
+        throw new CommandError("forbidden", "Peer grant was revoked");
+      signal.throwIfAborted();
+      // Legacy unpaired Hosts can lack the grant endpoint. Fall back only on
+      // a confirmed unsupported route and check destination policy live.
+      if (this.paired.has(hostId) || !(error instanceof HostRequestError && error.status === 404)) throw error;
+    }
+    signal.throwIfAborted();
+    const scope = this.companionCatalogScope(hostId, dataEpoch);
+    if (this.peers.get(hostId) !== peer || !scope)
+      throw new CommandError("forbidden", "Peer grant no longer permits delegation");
+    // Never use the directory's cached policy to authorize attachment bytes.
+    const defaults = await this.readPeerCatalog<HostCompanionDefaults>(hostId, "/api/companions/defaults", signal);
+    if (!defaults.allowCrossHostDelegation || scope !== this.companionCatalogScope(hostId, dataEpoch))
+      throw new CommandError("forbidden", "Peer disallows delegation");
+    return scope;
   }
 
   private async peerFetch(hostId: string, path: string, init: RequestInit = {}): Promise<Response> {
@@ -1062,14 +1144,22 @@ export class PeerHostManager {
     if (!peer || !peer.enabled) {
       throw new CommandError("peer_unavailable", `Peer Host ${hostId} is disabled or not found`);
     }
+    const create = init.method === "POST" && path === "/api/companions/relay/delegations";
     const activeKind = peer.connection.path();
-    const activeRoute = activeKind ? peer.binding.routes.find((r) => r.kind === activeKind) : undefined;
+    // If the active route is unavailable, send through the path on which
+    // this peer's current policy was just confirmed.
+    const activeRoute =
+      (create && peer.deliveryRoute) ||
+      (activeKind ? peer.binding.routes.find((r) => r.kind === activeKind) : undefined);
     const routes = [...(activeRoute ? [activeRoute] : []), ...peer.binding.routes.filter((r) => r !== activeRoute)];
     if (routes.length === 0) {
       throw new CommandError("peer_unavailable", `Peer Host ${hostId} has no configured routes`);
     }
     let lastErr: unknown = null;
     for (const route of routes) {
+      const timeout = init.signal ?? AbortSignal.timeout(TEST_PEER_TIMEOUT_MS);
+      const signal = peer.abort ? AbortSignal.any([peer.abort.signal, timeout]) : timeout;
+      signal.throwIfAborted();
       const origin = route.kind === "relay" ? "https://ramulus-host.internal" : route.origin.replace(/\/+$/, "");
       const headers = new Headers(init.headers);
       headers.set("authorization", `Ramulus-Device ${peer.binding.token}`);
@@ -1080,34 +1170,43 @@ export class PeerHostManager {
       }
       try {
         const fetchFn = this.routeFetch(route, peer.binding.hostId);
-        return await fetchFn(`${origin}${path}`, {
+        const response = await fetchFn(`${origin}${path}`, {
           ...init,
           headers,
           redirect: "error",
-          signal: init.signal ?? AbortSignal.timeout(TEST_PEER_TIMEOUT_MS),
+          signal,
         });
+        if (response.ok && path === "/api/companions/defaults") peer.deliveryRoute = route;
+        if (response.status === 401 || response.status === 403) peer.catalogScope = {};
+        return response;
       } catch (err) {
+        // An interrupted create can have committed. Reconcile its original
+        // delegation before considering another route.
+        if (create) throw err;
         lastErr = err;
       }
     }
     throw lastErr instanceof Error ? lastErr : new CommandError("peer_unavailable", String(lastErr));
   }
 
-  async listPeerCompanions(
-    hostId: string,
-  ): Promise<{ defaults: HostCompanionDefaults; companions: CompanionSummary[] }> {
-    const [companionsRes, defRes] = await Promise.all([
-      this.peerFetch(hostId, "/api/companions"),
-      this.peerFetch(hostId, "/api/companions/defaults"),
+  private async readPeerCatalog<T>(hostId: string, path: string, signal?: AbortSignal): Promise<T> {
+    const res = await this.peerFetch(hostId, path, signal ? { signal } : {});
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
+      throw new CommandError(
+        res.status === 401 || res.status === 403 ? "forbidden" : "peer_unavailable",
+        `Peer catalog fetch failed (${res.status})`,
+      );
+    }
+    return (await res.json()) as T;
+  }
+
+  async listPeerCompanions(hostId: string, signal?: AbortSignal, cachedCompanions?: CompanionSummary[]) {
+    const [companions, defaults] = await Promise.all([
+      cachedCompanions ?? this.readPeerCatalog<CompanionSummary[]>(hostId, "/api/companions", signal),
+      this.readPeerCatalog<HostCompanionDefaults>(hostId, "/api/companions/defaults", signal),
     ]);
-    if (!companionsRes.ok)
-      throw new CommandError("peer_unavailable", `Peer companions fetch failed (${companionsRes.status})`);
-    if (!defRes.ok)
-      throw new CommandError("peer_unavailable", `Peer companion defaults fetch failed (${defRes.status})`);
-    return {
-      companions: (await companionsRes.json()) as CompanionSummary[],
-      defaults: (await defRes.json()) as HostCompanionDefaults,
-    };
+    return { companions, defaults };
   }
 
   async relayCompanionDelegation(
@@ -1117,15 +1216,22 @@ export class PeerHostManager {
       attachments?: Array<{ name: string; mime: string; sizeBytes: number; sha256: string; contentBase64: string }>;
       opId?: string;
     },
+    signal?: AbortSignal,
   ): Promise<CompanionDelegation> {
     const res = await this.peerFetch(hostId, "/api/companions/relay/delegations", {
+      ...(signal && { signal }),
       method: "POST",
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
       const errBody = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
       throw new CommandError(
-        errBody?.error?.code ?? "peer_unavailable",
+        res.status === 413
+          ? "payload_too_large"
+          : res.status === 401 || res.status === 403
+            ? "forbidden"
+            : (errBody?.error?.code ??
+              (res.status === 400 || res.status === 422 ? "invalid_input" : "peer_unavailable")),
         errBody?.error?.message ?? `Peer delegation relay failed (${res.status})`,
       );
     }
@@ -1154,12 +1260,26 @@ export class PeerHostManager {
     }
   }
 
-  async getPeerDelegationStatus(hostId: string, delegationId: string): Promise<CompanionDelegation> {
-    const res = await this.peerFetch(hostId, `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}`);
+  async getPeerDelegationStatus(
+    hostId: string,
+    delegationId: string,
+    signal?: AbortSignal,
+  ): Promise<CompanionDelegation> {
+    const res = await this.peerFetch(
+      hostId,
+      `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}`,
+      signal ? { signal } : {},
+    );
     if (!res.ok) {
       const errBody = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
       throw new CommandError(
-        errBody?.error?.code ?? "peer_unavailable",
+        res.status === 401 || res.status === 403
+          ? "forbidden"
+          : res.status === 404 && errBody?.error?.code === "not_found"
+            ? "not_found"
+            : res.status === 501
+              ? "not_implemented"
+              : "peer_unavailable",
         errBody?.error?.message ?? `Peer delegation status failed (${res.status})`,
       );
     }
@@ -1208,12 +1328,15 @@ export class PeerHostManager {
     hostId: string,
     delegationId: string,
     name: string,
+    signal?: AbortSignal,
   ): Promise<{ bytes: Uint8Array; mime: string }> {
     const res = await this.peerFetch(
       hostId,
       `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}/artifacts/${encodeURIComponent(name)}`,
+      signal ? { signal: AbortSignal.any([signal, AbortSignal.timeout(TEST_PEER_TIMEOUT_MS)]) } : {},
     );
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
       throw new CommandError("peer_unavailable", `Peer delegation artifact download failed (${res.status})`);
     }
     const buf = new Uint8Array(await res.arrayBuffer());

@@ -163,6 +163,87 @@ function isValidWebSocketUpgrade(req: IncomingMessage): boolean {
   return key.length > 0;
 }
 
+// Each response owns one byte-counted Web queue. Leave the IncomingMessage in
+// readable mode so Node applies its own socket backpressure. Read short chunks
+// immediately (SSE) and leave any oversized remainder in Node's buffer.
+const RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
+const RESPONSE_LOW_WATER_BYTES = 128 * 1024;
+const RESPONSE_CHUNK_BYTES = 64 * 1024;
+const RESPONSE_STALL_MS = 30_000;
+
+function proxyBody(res: IncomingMessage, finish: (cancelled: boolean) => void) {
+  let controller: ReadableStreamDefaultController<Uint8Array>;
+  let stall: NodeJS.Timeout | undefined;
+  let splitTailBytes = 0;
+  let done = false;
+
+  function stop(cancelled: boolean, error?: Error) {
+    if (done) return;
+    done = true;
+    clearTimeout(stall);
+    res.off("readable", pump);
+    if (error) controller.error(error);
+    else if (!cancelled) controller.close();
+    if (cancelled) res.destroy();
+    finish(cancelled);
+  }
+
+  function abort(error: Error) {
+    stop(true, error);
+  }
+
+  function pump() {
+    if (done || stall) return;
+    while (res.readableLength > 0) {
+      // Finish a split read before Node can copy its tail into the next block.
+      const available = splitTailBytes || Math.min(res.readableLength, RESPONSE_CHUNK_BYTES);
+      // Overfilling hides short reads from the stall timer until desiredSize is positive.
+      const size = Math.min(available, controller.desiredSize ?? 0);
+      const chunk: Buffer | null = res.read(size);
+      if (!chunk) return;
+      splitTailBytes = available - size;
+      controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      if ((controller.desiredSize ?? 0) <= 0) {
+        stall = setTimeout(() => abort(new Error("Service proxy response stalled")), RESPONSE_STALL_MS);
+        stall.unref();
+        return;
+      }
+    }
+    // A readable notification can also signal EOF with no bytes left.
+    res.read(0);
+  }
+
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(target) {
+        controller = target;
+        res.on("readable", pump);
+        res.once("end", () => stop(false));
+        res.once("error", abort);
+        res.once("aborted", () => abort(new Error("Upstream response aborted")));
+        res.once("close", () => abort(new Error("Upstream response closed prematurely")));
+      },
+      pull() {
+        // While flowing, 'readable' owns the pump. enqueue() can call pull()
+        // synchronously, and a nested pump would arm a second stall timer.
+        if (!stall) return;
+        if ((controller.desiredSize ?? 0) < RESPONSE_HIGH_WATER_BYTES - RESPONSE_LOW_WATER_BYTES) {
+          stall.refresh();
+          return;
+        }
+        clearTimeout(stall);
+        stall = undefined;
+        pump();
+      },
+      cancel() {
+        stop(true);
+      },
+    },
+    { highWaterMark: RESPONSE_HIGH_WATER_BYTES, size: (chunk) => chunk.byteLength },
+  );
+  return { stream, abort };
+}
+
 interface LoopbackCacheEntry {
   host: "127.0.0.1" | "::1";
   expiresAt: number;
@@ -322,7 +403,10 @@ export class WorkspaceServiceProxy {
     const route = this.matchHost(rawHost);
     if (!route) return null;
 
+    const aborted = () => new Response("Client request aborted", { status: 499 });
+    if (request.signal.aborted) return aborted();
     const targetHost = await this.resolveTargetHost(route);
+    if (request.signal.aborted) return aborted();
     if (!targetHost) {
       return new Response(`Workspace service "${route.service}" on port ${route.port} is unreachable`, {
         status: 502,
@@ -352,10 +436,19 @@ export class WorkspaceServiceProxy {
 
     return new Promise<Response>((resolveResponse) => {
       let settled = false;
-      const settle = (resp: Response) => {
+      let body: ReturnType<typeof proxyBody> | undefined;
+      let upload: Readable | undefined;
+      const finish = (cancelled: boolean) => {
+        request.signal.removeEventListener("abort", onClientAbort);
+        if (cancelled || (upload && !upload.readableEnded)) {
+          upload?.destroy();
+          upstream.destroy();
+        }
+      };
+      const settle = (resp: Response, cancelled = false) => {
         if (settled) return;
         settled = true;
-        cleanupAbort();
+        if (!body) finish(cancelled);
         resolveResponse(resp);
       };
 
@@ -368,6 +461,10 @@ export class WorkspaceServiceProxy {
           headers: forwardHeaders,
         },
         (res) => {
+          if (settled) {
+            res.destroy();
+            return;
+          }
           // Headers received: clear header timeout so long-lived SSE/streaming responses stay alive.
           upstream.setTimeout(0);
           const respHeaders = new Headers();
@@ -382,9 +479,18 @@ export class WorkspaceServiceProxy {
             }
           }
           const status = res.statusCode ?? 502;
+          if (status < 200 || status > 599) {
+            res.destroy();
+            settle(new Response("Invalid upstream response status", { status: 502 }), true);
+            return;
+          }
           const bodyless = request.method === "HEAD" || status === 204 || status === 205 || status === 304;
           if (bodyless) {
-            res.resume();
+            res.on("error", () => upstream.destroy());
+            // Node can deliver a streaming body for 205. There is no Web
+            // reader to cancel it once we return a bodyless Response.
+            if (status === 205 && res.headers["content-length"] !== "0" && !res.complete) res.destroy();
+            else res.resume();
             settle(
               new Response(null, {
                 status,
@@ -395,46 +501,9 @@ export class WorkspaceServiceProxy {
             return;
           }
 
-          // Stream upstream body directly so SSE / chunked SSR dev servers work with O(1) memory.
-          const webBody = new ReadableStream<Uint8Array>({
-            start(controller) {
-              res.on("data", (chunk: Buffer) => {
-                try {
-                  controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-                } catch {
-                  res.destroy();
-                }
-              });
-              res.once("end", () => {
-                try {
-                  controller.close();
-                } catch {
-                  // Already closed/errored.
-                }
-              });
-              res.once("error", (err) => {
-                try {
-                  controller.error(err);
-                } catch {
-                  // Ignore double-close.
-                }
-              });
-              res.once("aborted", () => {
-                try {
-                  controller.error(new Error("Upstream response aborted"));
-                } catch {
-                  // Ignore double-close.
-                }
-              });
-            },
-            cancel() {
-              res.destroy();
-              upstream.destroy();
-            },
-          });
-
+          body = proxyBody(res, finish);
           settle(
-            new Response(webBody, {
+            new Response(body.stream, {
               status,
               statusText: res.statusMessage ?? "",
               headers: respHeaders,
@@ -444,37 +513,38 @@ export class WorkspaceServiceProxy {
       );
 
       const onClientAbort = () => {
-        upstream.destroy(new Error("Client request aborted"));
-        settle(new Response("Client request aborted", { status: 499 }));
+        if (body) body.abort(new Error("Client request aborted"));
+        else settle(aborted(), true);
       };
-      const cleanupAbort = () => {
-        request.signal.removeEventListener("abort", onClientAbort);
-      };
-      if (request.signal.aborted) {
-        onClientAbort();
-        return;
-      }
       request.signal.addEventListener("abort", onClientAbort, { once: true });
 
       upstream.setTimeout(UPSTREAM_HEADER_TIMEOUT_MS, () => {
         upstream.destroy(new Error("Upstream response timeout"));
       });
+      upstream.once("close", () => {
+        // An unexpected protocol switch can close the request without
+        // emitting either a regular response or an error.
+        if (!settled) settle(new Response("Upstream closed before response", { status: 502 }), true);
+      });
       upstream.on("error", (err) => {
+        if (body) return body.abort(err);
+        if (settled) return;
         this.invalidateTargetHost(route.port);
         settle(
           new Response(`Upstream service error: ${err.message}`, {
             status: 502,
             headers: { "content-type": "text/plain; charset=utf-8" },
           }),
+          true,
         );
       });
 
       if (request.method !== "GET" && request.method !== "HEAD" && request.body) {
-        const nodeBody = Readable.fromWeb(request.body as unknown as NodeWebReadableStream<Uint8Array>);
-        nodeBody.on("error", (err) => {
+        upload = Readable.fromWeb(request.body as unknown as NodeWebReadableStream<Uint8Array>);
+        upload.on("error", (err) => {
           upstream.destroy(err);
         });
-        nodeBody.pipe(upstream);
+        upload.pipe(upstream);
       } else {
         upstream.end();
       }
@@ -580,7 +650,7 @@ export class WorkspaceServiceProxy {
     if (!route) return false;
     const rawHost = req.headers.host ?? route.hostname;
     void this.resolveTargetHost(route).then((targetHost) => {
-      if (res.writableEnded) return;
+      if (res.destroyed || res.writableEnded) return;
       if (!targetHost) {
         res.statusCode = 502;
         res.end("Upstream workspace service unreachable");
@@ -599,12 +669,22 @@ export class WorkspaceServiceProxy {
           headers,
         },
         (upRes) => {
+          if (res.destroyed) {
+            upRes.destroy();
+            return;
+          }
           res.writeHead(upRes.statusCode ?? 502, upRes.headers);
           upRes.on("error", () => res.destroy());
           upRes.pipe(res);
         },
       );
+      // A completed GET does not emit request 'aborted' if the reader
+      // disconnects halfway through the response.
+      res.once("close", () => {
+        if (!res.writableFinished) upstream.destroy();
+      });
       upstream.on("error", (err) => {
+        if (res.destroyed) return;
         this.invalidateTargetHost(route.port);
         if (!res.headersSent) {
           res.statusCode = 502;

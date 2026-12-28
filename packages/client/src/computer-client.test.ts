@@ -17,7 +17,7 @@ import {
   encodeCursorPoseBinary,
 } from "@ramulus/core";
 import { describe, expect, it, vi } from "vitest";
-import { createComputerClient } from "./computer-client.ts";
+import { type ComputerTransportRequest, createComputerClient } from "./computer-client.ts";
 import { createHostClient } from "./host-client.ts";
 import { applyEvent, createHostStore } from "./store.ts";
 
@@ -53,10 +53,14 @@ const session: ComputerSession = {
   updatedAt: 100,
 };
 
-function makeMediaPacket(seq: number, epoch: number): Uint8Array<ArrayBuffer> {
+function makeMediaPacket(
+  seq: number,
+  epoch: number,
+  codec: "audio_opus" | "h264_annexb" = "h264_annexb",
+): Uint8Array<ArrayBuffer> {
   const payload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65]);
   const header = encodeComputerFrameHeader({
-    codec: "h264_annexb",
+    codec,
     flags: COMPUTER_FRAME_FLAG_KEYFRAME,
     frameSeq: seq,
     geometryEpoch: epoch,
@@ -1655,6 +1659,198 @@ describe("Computer relay media consent", () => {
   });
 });
 
+describe("Computer WebSocket fallback after a delayed direct handshake", () => {
+  const directUrl = "ws://127.0.0.1:49900/media";
+  const ticket = (id: string, direct = true) =>
+    Response.json({
+      ticket: id,
+      expiresAt: Date.now() + 30_000,
+      wsPath: ComputerRoutes.stream("cs-1"),
+      fallbackWsPath: `/fallback/${id}`,
+      directCandidates: direct ? [{ kind: "loopback", url: directUrl }] : [],
+    });
+
+  async function start(direct = true) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
+    const sockets: TestSocket[] = [];
+    class TestSocket extends EventTarget {
+      readyState = 0;
+      url: string;
+      protocols: string[];
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      constructor(url: string, protocols: string[]) {
+        super();
+        this.url = url;
+        this.protocols = protocols;
+        sockets.push(this);
+      }
+      open() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+    }
+    const parent = new AbortController();
+    const request = vi.fn<ComputerTransportRequest>().mockResolvedValueOnce(ticket("original", direct));
+    const onTransportChange = vi.fn();
+    const onError = vi.fn();
+    const onTerminalError = vi.fn();
+    let reroute!: () => void;
+    const route = { origin: "https://host.example" };
+    const client = createComputerClient({
+      baseUrl: route.origin,
+      getDirectBaseUrl: () => route.origin,
+      request,
+      onRouteChange: (restart) => {
+        reroute = restart;
+      },
+    });
+    const conn = client.connectStream(
+      "cs-1",
+      { onFrame: vi.fn(), onTransportChange, onError, onTerminalError },
+      {
+        WebSocketImpl: TestSocket as unknown as typeof WebSocket,
+        transportLock: "local_ws",
+        reconnect: false,
+        signal: parent.signal,
+        iceBudgetMs: 2_000,
+      },
+    );
+    const cleanup = () => {
+      conn.close();
+      vi.useRealTimers();
+    };
+    await vi.advanceTimersByTimeAsync(0);
+    return { conn, sockets, request, parent, route, reroute, onTransportChange, onError, onTerminalError, cleanup };
+  }
+
+  it.each([true, false])("renews only if the original Host upgrade fails (consumed = %s)", async (consumed) => {
+    const t = await start();
+    try {
+      t.request.mockResolvedValueOnce(ticket("fresh"));
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(t.sockets[0]?.close).toHaveBeenCalledOnce();
+      expect(t.request).toHaveBeenCalledOnce();
+      expect(t.sockets[1]?.protocols.at(-1)).toBe("ramulus-stream-ticket.original");
+      if (consumed) {
+        t.sockets[1]?.dispatchEvent(new Event("error"));
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      t.sockets[0]?.open(); // The browser finally delivers the losing direct event.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.conn.transport).toBeNull();
+      const id = consumed ? "fresh" : "original";
+      expect(t.sockets.at(-1)?.protocols).toEqual([
+        "ramulus-computer-flow-v1",
+        "ramulus-computer-v2",
+        `ramulus-stream-ticket.${id}`,
+      ]);
+      t.sockets.at(-1)?.open();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.sockets.map((s) => s.url)).toEqual([
+        directUrl,
+        "wss://host.example/fallback/original",
+        ...(consumed ? ["wss://host.example/fallback/fresh"] : []),
+      ]);
+      expect(t.request).toHaveBeenCalledTimes(consumed ? 2 : 1);
+      for (const [path, init] of t.request.mock.calls) {
+        expect(path).toBe(ComputerRoutes.streamTicket("cs-1"));
+        expect(init).toMatchObject({ method: "POST", body: "{}" });
+      }
+      expect(t.onTransportChange.mock.calls).toEqual([["local_ws"]]);
+      expect(t.onError).not.toHaveBeenCalled();
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it.each(["no direct candidate", "denied", "second rejection"])("limits ticket requests on %s", async (failure) => {
+    const t = await start(failure !== "no direct candidate");
+    try {
+      const denied = Object.assign(new Error("Access denied"), { status: 403 });
+      if (failure === "denied") t.request.mockRejectedValueOnce(denied);
+      else t.request.mockResolvedValueOnce(ticket("fresh"));
+      await vi.advanceTimersByTimeAsync(1_500);
+      t.sockets.at(-1)?.dispatchEvent(new Event("error"));
+      await vi.advanceTimersByTimeAsync(0);
+      if (failure === "second rejection") t.sockets.at(-1)?.dispatchEvent(new Event("error"));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(t.request).toHaveBeenCalledTimes(failure === "no direct candidate" ? 1 : 2);
+      expect(t.conn.transport).toBeNull();
+      if (failure === "denied") expect(t.onTerminalError).toHaveBeenCalledWith(denied);
+      else expect(t.onError).toHaveBeenCalledOnce();
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it.each(["before", "during"])("stops if the verified Host address changes %s renewal", async (when) => {
+    const t = await start();
+    try {
+      t.request.mockImplementationOnce(async () => {
+        t.route.origin = "https://other.example";
+        return ticket("fresh");
+      });
+      await vi.advanceTimersByTimeAsync(1_500);
+      if (when === "before") t.route.origin = "https://other.example";
+      t.sockets[1]?.dispatchEvent(new Event("error"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.request).toHaveBeenCalledTimes(when === "before" ? 1 : 2);
+      expect(t.sockets).toHaveLength(2);
+      expect(t.onError).toHaveBeenCalledOnce();
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it.each(["timeout", "abort", "reroute", "slow upgrade"])(
+    "bounds renewal and ignores late results on %s",
+    async (end) => {
+      const t = await start();
+      try {
+        let reply!: (response: Response) => void;
+        t.request.mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              reply = resolve;
+            }),
+        );
+        await vi.advanceTimersByTimeAsync(2_000);
+        t.sockets[1]?.dispatchEvent(new Event("error"));
+        await vi.advanceTimersByTimeAsync(0);
+        const renewal = t.request.mock.calls[1]?.[1];
+        expect(renewal?.timeoutMs).toBe(1_500);
+        if (end === "abort") t.parent.abort();
+        if (end === "reroute") {
+          t.request.mockResolvedValueOnce(ticket("new-route", false));
+          t.reroute();
+        }
+        if (end === "slow upgrade") {
+          await vi.advanceTimersByTimeAsync(1_000);
+          reply(ticket("fresh"));
+          await vi.advanceTimersByTimeAsync(0);
+          await vi.advanceTimersByTimeAsync(500);
+          expect(t.sockets[2]?.close).toHaveBeenCalledOnce();
+          t.sockets[2]?.open();
+        } else {
+          if (end === "timeout") await vi.advanceTimersByTimeAsync(1_500);
+          expect(renewal?.signal?.aborted).toBe(true);
+          reply(ticket("late"));
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        expect(t.sockets.map((s) => s.url)).not.toContain("wss://host.example/fallback/late");
+        expect(t.request).toHaveBeenCalledTimes(end === "reroute" ? 3 : 2);
+        expect(t.onError).toHaveBeenCalledTimes(end === "timeout" || end === "slow upgrade" ? 1 : 0);
+        expect(t.onTransportChange).not.toHaveBeenCalled();
+      } finally {
+        t.cleanup();
+      }
+    },
+  );
+});
+
 describe("Direct Rust WS candidate racing & Relay HTTP control-batch (T10/T11)", () => {
   it("keeps flow-v2 presentation feedback local to the socket and the displayed frame", async () => {
     let restart!: () => void;
@@ -1673,8 +1869,8 @@ describe("Direct Rust WS candidate racing & Relay HTTP control-batch (T10/T11)",
         const value = wrapped && JSON.parse(new TextDecoder().decode(wrapped.payload));
         if (value?.type === "frame_ack") acks.push(value);
       }
-      frame(seq: number) {
-        this.dispatchEvent(new MessageEvent("message", { data: makeMediaPacket(seq, 1) }));
+      frame(seq: number, codec?: "audio_opus" | "h264_annexb") {
+        this.dispatchEvent(new MessageEvent("message", { data: makeMediaPacket(seq, 1, codec) }));
       }
       close() {
         this.readyState = 3;
@@ -1717,10 +1913,14 @@ describe("Direct Rust WS candidate racing & Relay HTTP control-batch (T10/T11)",
       await vi.waitFor(() => expect(conn.transport).toBe("local_ws"));
       socket.frame(100);
       socket.frame(101);
+      socket.frame(102, "audio_opus");
+      socket.frame(102);
       expect(acks).toEqual([
         { type: "frame_ack", frameSeq: 11, presentedFrameSeq: 10, decodeUs: 1800, displayHz: 60 },
         { type: "frame_ack", frameSeq: 13, presentedFrameSeq: 12, displayHz: 120 },
         { type: "frame_ack", frameSeq: 101 },
+        { type: "frame_ack", frameSeq: 102 },
+        { type: "frame_ack", frameSeq: 102 },
       ]);
     } finally {
       conn.close();

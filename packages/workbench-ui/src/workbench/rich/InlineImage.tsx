@@ -23,6 +23,7 @@ import { isUrlDecoded, markUrlDecoded, predecodeImageUrl } from "./image-decode-
 import { formatImageBytes } from "./image-format.ts";
 import {
   adjacentImagePrefetch,
+  cachedImagePrefetch,
   desiredWorkspaceThumbEdge,
   isLocalMediaHost,
   isSaveDataEnabled,
@@ -533,7 +534,10 @@ function makeLightboxItem(
       loadFull: (signal) => loadWithPriority(0, signal),
       loadRawFull: (signal) => loadRawWithPriority(0, signal),
       ...(loadStreamUrl ? { loadStreamUrl } : {}),
-      prefetch: adjacentImagePrefetch(api, source.ref.id, (signal) => loadWithPriority(2, signal)),
+      prefetch:
+        source.ref.size > 0
+          ? adjacentImagePrefetch(api, source.ref.id, (signal) => loadRawWithPriority(2, signal))
+          : undefined,
     };
   }
   if (source.kind === "workspace") {
@@ -566,7 +570,11 @@ function makeLightboxItem(
       loadFull: (signal) => loadWorkspace(signal, true),
       loadRawFull: (signal, retry) => loadRawWorkspace(signal, true, retry),
       ...(loadStreamUrl ? { loadStreamUrl } : {}),
-      prefetch: adjacentImagePrefetch(api, source.workspaceId, (signal) => loadWorkspace(signal, false)),
+      prefetch: cachedImagePrefetch(
+        api,
+        source.workspaceId,
+        workspacePreviewResourceKey(source.workspaceId, source.path),
+      ),
     };
   }
   if (source.kind === "unavailable") {

@@ -1,3 +1,4 @@
+import { fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -6,17 +7,19 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { createLocalHostControl } from "./client.ts";
-import { DESKTOP_HOST_PROTOCOL } from "./index.ts";
+import { DESKTOP_HOST_PROTOCOL, type LocalHostDeferRestartResult, type LocalHostStatus } from "./index.ts";
 import { readMacSession } from "./mac-session.ts";
 import {
   type Discovery,
   discoveryPath,
   fileRevision,
   HOST_BUILD_MANIFEST_FILENAME,
+  type LocalObservation,
   processExists,
   readClosure,
   readJournal,
   readJson,
+  requestSupervisor,
   writeJson,
 } from "./private-state.ts";
 import { removeTestDir, stopTestSupervisor } from "./testing/stop-supervisor.ts";
@@ -306,6 +309,132 @@ async function allocFreePort(): Promise<number> {
   await new Promise<void>((resolve) => portOwner.close(() => resolve()));
   return endpoint.port;
 }
+
+it("keeps the same deferred restart time across 100 polls as nextScheduleAt changes", { timeout: 25_000 }, async () => {
+  const baseUrl = `http://127.0.0.1:${await allocFreePort()}`;
+  const home = mkdtempSync(join(tmpdir(), "ramulus-defer-clock-"));
+  const entry = fileURLToPath(testHostModuleUrl);
+  const supervisor = join(home, "supervisor.mjs");
+  writeFileSync(join(home, "supports-reservation"), "1");
+  // Advance only the supervisor's clock. Wait for each real observation to drain before
+  // advancing again, otherwise the single-flight guard could skip ticks on slow machines.
+  writeFileSync(
+    supervisor,
+    `import { subscribe, unsubscribe } from "node:diagnostics_channel";
+     import { once } from "node:events";
+     import { mock } from "node:test";
+     await import(${JSON.stringify(supervisorModuleUrl)});
+     mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+     process.on("message", async (ms) => {
+       const polls = [];
+       const capture = ({ request }) => {
+         let body = "";
+         // Leave the response paused until observe() reads it.
+         request.once("response", res => res.pause().on("data", chunk => { body += chunk; }));
+         polls.push(once(request, "close").then(() => JSON.parse(body).nextScheduleAt));
+       };
+       subscribe("http.client.request.created", capture);
+       mock.timers.tick(ms);
+       unsubscribe("http.client.request.created", capture);
+       process.send(await Promise.all(polls));
+     });`,
+  );
+  const config = { home, entry, baseUrl, node: process.execPath, autoBootstrap: true, watchParentPid: process.pid };
+  const child = fork(supervisor, [JSON.stringify(config)], {
+    execArgv: [],
+    env: {
+      ...process.env,
+      RAMULUS_HOME: home,
+      RAMULUS_HOST_ENTRY: entry,
+      RAMULUS_HOST_DEFER_POLL_MS: "100",
+      RAMULUS_HOST_DEFER_IDLE_TICKS: "3",
+      RAMULUS_HOST_LIVENESS_WATCH_MS: "0",
+    },
+  });
+  const tick = async (ms = 100) => {
+    const reply = once(child, "message", { signal: AbortSignal.timeout(3_000) });
+    child.send(ms);
+    return (await reply)[0];
+  };
+  const activity = (update: Partial<LocalObservation>) =>
+    writeFileSync(join(home, "active-agents.json"), JSON.stringify(update));
+  const closing = join(home, "closing");
+  try {
+    await expect.poll(() => readJournal(home).managed?.hostId, { timeout: 8_000 }).toBeTruthy();
+    const found = readJson<Discovery>(discoveryPath(home));
+    if (!found || found.pid !== child.pid) throw new Error("Missing controlled supervisor");
+    const defer = async () => {
+      const result = await requestSupervisor<LocalHostDeferRestartResult>(found, "/defer-restart", {});
+      expect(result.mode).toBe("deferred");
+      if (!result.deferred) throw new Error("Expected a queued restart");
+      return result.deferred;
+    };
+
+    // An imminent plan still allows an idle reservation attempt. A new write prevents it.
+    const status = () => requestSupervisor<LocalHostStatus>(found, "/status");
+    const due = (await status()).observedAt + 200;
+    activity({ nextScheduleAt: due });
+    writeFileSync(join(home, "write-arrived"), "1");
+    const cancelled = await defer();
+    expect(existsSync(join(home, "reservation-denied"))).toBe(true);
+    rmSync(join(home, "write-arrived"));
+    expect(await tick()).toEqual([due]);
+    expect(await tick()).toEqual([due]);
+    const cleared = await requestSupervisor<LocalHostStatus>(found, "/cancel-deferred-restart", {});
+    expect(cleared.deferredRestart).toBeNull();
+    expect(await tick(400)).toEqual([]);
+    expect(readJournal(home).operations[cancelled.id]).toBeUndefined();
+
+    for (const withSchedule of [false, true]) {
+      activity({ nextScheduleAt: null, activeAgents: 1 });
+      const { id, requestedAt } = await defer();
+      const original = readJournal(home).managed?.id;
+      let next: number | null = null;
+      for (let poll = 1; poll <= 100; poll++) {
+        if (withSchedule) {
+          // A new plan, an earlier committed deadline, execution, then a plan due at admission.
+          if (poll === 20) next = requestedAt + 5_000;
+          if (poll === 30) next = requestedAt + 4_000;
+          if (poll === 41) next = null;
+          if (poll === 98) next = requestedAt + 10_000;
+        }
+        // Each kind of activity interrupts two idle polls. Only 98–100 form a full idle streak.
+        activity({
+          nextScheduleAt: next,
+          activeAgents: poll < 40 || poll === 91 ? 1 : 0,
+          pendingAgents: poll === 94 ? 1 : 0,
+          busyJobs: (poll >= 40 && poll <= 88) || poll === 97 ? 1 : 0,
+        });
+        expect(await tick()).toEqual([next]);
+      }
+      await expect.poll(() => existsSync(closing) && readFileSync(closing, "utf8"), { timeout: 3_000 }).toBe(original);
+      writeFileSync(closing, "allow exit");
+      const operation = () => readJournal(home).operations[id];
+      await expect.poll(() => operation()?.outcome, { timeout: 6_000 }).toBe("complete");
+      const after = await status();
+      expect(after.deferredRestart).toBeNull();
+      expect(after.instance?.id).not.toBe(original);
+      expect(operation()).toMatchObject({
+        action: "restart",
+        createdAt: requestedAt + 10_000,
+        steps: [
+          { state: "closed", instanceId: original },
+          { state: "ready", instanceId: after.instance?.id },
+        ],
+      });
+      expect(await tick(400)).toEqual([]);
+    }
+    expect(readFileSync(join(home, "launches"), "utf8").trim().split("\n")).toHaveLength(3);
+  } finally {
+    await stopTestSupervisor(home);
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, "exit");
+      child.kill("SIGKILL");
+      await exit;
+    }
+    removeTestDir(home);
+  }
+});
 
 it("leaves the running Desktop Host untouched if the candidate supervisor reports a different release", {
   timeout: 20_000,

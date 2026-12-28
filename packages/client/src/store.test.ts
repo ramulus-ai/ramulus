@@ -18,6 +18,7 @@ import {
   applyEvent,
   applySoftwareEvent,
   conversationChangeHint,
+  conversationItemEdits,
   conversationLayout,
   createHostStore,
   type HostState,
@@ -192,6 +193,53 @@ describe("projection", () => {
     expect(conversationLayout(s.conversations.a1!)).toBe(base.conversations.a1);
     const done = applyEvent(s, { seq: 4, type: "item.upserted", item: { ...msg, text: "Hello", streaming: false } });
     expect(conversationLayout(done.conversations.a1!)).toBe(done.conversations.a1);
+  });
+
+  it("tracks the preceding snapshot and stable layout across deltas and invalidates reorders", () => {
+    const prior = applyDelta(base, delta);
+    const item = { ...msg, text: "Hello", streaming: false };
+    const done = applyEvent(prior, { seq: 4, type: "item.upserted", item });
+    const items = done.conversations.a1!.items;
+    expect(conversationItemEdits(items, prior.conversations.a1!.items)).toEqual([0]);
+    expect(conversationItemEdits(items, base.conversations.a1!.items)).toEqual([0]);
+    expect(conversationItemEdits(items, base.conversations.a1!.items.slice())).toBeUndefined();
+    const moved = applyEvent(done, { seq: 5, type: "item.upserted", item: { ...item, order: item.order + 1 } });
+    expect(conversationItemEdits(moved.conversations.a1!.items, items)).toBeUndefined();
+  });
+
+  it("carries the sorted append index forward without searching old IDs again or sharing it across branches", () => {
+    let reads = 0;
+    const initial = Array.from({ length: 512 }, (_, i) => ({
+      ...msg,
+      order: i,
+      get id() {
+        reads++;
+        return `item-${i}`;
+      },
+    }));
+    const root: HostState = { ...base, conversations: { a1: { ...base.conversations.a1!, items: initial } } };
+    const upsert = (state: HostState, id: string, order: number) =>
+      applyEvent(state, { seq: state.seq + 1, type: "item.upserted", item: { ...msg, id, order } });
+    let s = upsert(root, "item-512", 512);
+    reads = 0;
+    for (let i = 513; i < 577; ++i) {
+      const prior = s.conversations.a1!.items;
+      s = upsert(s, `item-${i}`, i);
+      expect(conversationItemEdits(s.conversations.a1!.items, prior)).toEqual([i]);
+    }
+    expect(reads).toBeLessThan(64);
+    const tail = s.conversations.a1!.items;
+    expect(conversationItemEdits(tail, initial)).toBeUndefined();
+    expect(tail).toHaveLength(577);
+    const branch = upsert(root, "item-576", 512);
+    expect(branch.conversations.a1!.items).toHaveLength(513);
+    const moved = upsert(s, "item-12", 620);
+    expect(moved.conversations.a1!.items.at(-1)?.id).toBe("item-12");
+    expect(conversationItemEdits(moved.conversations.a1!.items, tail)).toBeUndefined();
+    const inserted = upsert(moved, "between", 42);
+    expect(conversationItemEdits(inserted.conversations.a1!.items, moved.conversations.a1!.items)).toBeUndefined();
+    expect(inserted.conversations.a1!.items).toHaveLength(578);
+    expect(s.conversations.a1!.items[12]?.id).toBe("item-12");
   });
 
   it("ignores items for conversations that are not loaded", () => {
@@ -1447,7 +1495,7 @@ describe("store", () => {
                 items: [doneItem(1), doneItem(2)],
                 hasMore: false,
                 oldestTurnIndex: 1,
-                seq: 10,
+                seq: convQueries.length === 2 ? 10 : 12,
               });
             }
             if (url.searchParams.get("sinceSeq") === "10" && convQueries.length === 1) {
@@ -1495,12 +1543,131 @@ describe("store", () => {
 
     // Revalidating latest window [3..5] preserves paginated older turns [1..2] without gaps!
     await store.loadConversation("a1");
+    expect(convQueries[3]).toContain("beforeTurn=3");
     expect(store.getConversation!("a1")?.turns.map((t) => t.index)).toEqual([1, 2, 3, 4, 5]);
 
     // 401 from command() transitions store to unauthorized and purges cache.
     await expect(store.command("project.create", { name: "Fail" })).rejects.toThrow("revoked");
     expect(store.getState().connection).toBe("unauthorized");
     cache.close();
+  });
+
+  it("revalidates an overlapping prefix after replay overflow before caching the new cursor", async () => {
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const scope = { hostId: "local", dataEpoch: "ep1", grantId: null };
+    const first = { ...turn, status: "completed" as const, endedAt: 2 };
+    const second = { ...first, id: "t2", index: 2 };
+    const third = { ...first, id: "t3", index: 3 };
+    const gone = { ...msg, streaming: false };
+    const kept = { ...gone, id: "kept", order: 2 };
+    await cache.putConversation(scope, {
+      agentId: "a1",
+      turns: [first, second],
+      items: [gone, kept],
+      oldestTurnIndex: 1,
+      hasMore: false,
+      seq: 10,
+    });
+    const client = createHostClient({ baseUrl: "http://host" });
+    const read = vi.spyOn(client, "conversation");
+    const store = createHostStore(client, { cache, initialScope: scope });
+    stores.add(store);
+    const prefix = deferred<void>();
+    const waiting = deferred<void>();
+    read.mockResolvedValueOnce({
+      agentId: "a1",
+      turns: [second, third],
+      items: [],
+      hasMore: true,
+      oldestTurnIndex: 2,
+      seq: 1511,
+    });
+    read.mockImplementationOnce(async () => {
+      waiting.resolve();
+      await prefix.promise;
+      return { agentId: "a1", turns: [first], items: [kept], hasMore: false, seq: 1512 };
+    });
+    read.mockResolvedValueOnce({ agentId: "a1", turns: [], items: [], unchanged: true, seq: 1512 });
+    try {
+      const loading = store.loadConversation("a1");
+      expect(store.getConversation!("a1")).toMatchObject({ cached: true, items: [gone, kept], seq: 10 });
+      await Promise.race([waiting.promise, loading]);
+      expect(read.mock.calls[0]?.[1]).toMatchObject({ sinceSeq: 10, incremental: true });
+      expect(read.mock.calls[1]?.[1]).toMatchObject({ beforeTurn: 2, limit: 1, compact: true });
+      expect(cache.peekConversation(scope, "a1")?.seq).toBe(10);
+      prefix.resolve();
+      await loading;
+      const expected = { turns: [first, second, third], items: [kept], oldestTurnIndex: 1, hasMore: false, seq: 1511 };
+      expect(store.getConversation!("a1")).toMatchObject(expected);
+      expect(cache.peekConversation(scope, "a1")).toMatchObject(expected);
+      await store.loadConversation("a1");
+      expect(read.mock.calls[2]?.[1]).toMatchObject({ sinceSeq: 1511, incremental: true });
+      expect(store.getConversation!("a1")?.items).toEqual([kept]);
+    } finally {
+      prefix.resolve();
+      cache.close();
+    }
+  });
+
+  it.each([false, true])(
+    "restores the reading anchor without replacing the cached fallback tail (deep overlap %s)",
+    async (deep) => {
+      const client = createHostClient({ baseUrl: "http://host" });
+      const cache = createClientCacheStorage({ disableIdb: true });
+      const scope = { hostId: "local", dataEpoch: "ep1" };
+      const prior = { agentId: "a1", turns: [turn], items: [msg], hasMore: false, seq: 3 };
+      const index = deep ? 501 : 9;
+      const tail = { ...prior, turns: [{ ...turn, id: `t${index}`, index }], items: [], hasMore: true, seq: 1510 };
+      const history = deep
+        ? [turn, ...Array.from({ length: 500 }, (_, i) => ({ ...turn, id: `t${i + 2}`, index: i + 2 }))]
+        : [turn];
+      const read = vi
+        .spyOn(client, "conversation")
+        .mockResolvedValueOnce({ ...prior, turns: history })
+        .mockResolvedValueOnce(tail)
+        .mockResolvedValueOnce({ ...prior, items: [], hasNewer: true, seq: 1511 });
+      const store = createHostStore(client, { cache, initialScope: scope });
+      stores.add(store);
+      try {
+        await store.loadConversation("a1");
+        store.setConversationReadAnchor!("a1", 1);
+        await store.loadConversation("a1");
+        expect(read.mock.calls[1]?.[1]).toMatchObject({ sinceSeq: 3, incremental: true });
+        expect(read.mock.calls[2]?.[1]).toMatchObject({ aroundTurn: 1 });
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(store.getConversation!("a1")).toMatchObject({ hasNewer: true, turns: [turn], items: [] });
+        expect(cache.peekConversation(scope, "a1")).toMatchObject(tail);
+      } finally {
+        cache.close();
+      }
+    },
+  );
+
+  it("rejects a delayed older page after a full fallback at the same paging boundary", async () => {
+    const client = createHostClient({ baseUrl: "http://host" });
+    const page = { agentId: "a1", turns: [{ ...turn, id: "t2", index: 2 }], items: [], hasMore: true, seq: 3 };
+    const pending = deferred<void>();
+    const read = vi
+      .spyOn(client, "conversation")
+      .mockResolvedValueOnce(page)
+      .mockImplementationOnce(async () => {
+        await pending.promise;
+        return { agentId: "a1", turns: [turn], items: [msg], hasMore: false, seq: 3 };
+      })
+      .mockResolvedValueOnce({ ...page, seq: 4 })
+      .mockResolvedValueOnce({ agentId: "a1", turns: [turn], items: [], hasMore: false, seq: 4 });
+    const store = createHostStore(client);
+    stores.add(store);
+    await store.loadConversation("a1");
+    const older = store.loadOlderTurns!("a1");
+    await Promise.resolve();
+    await store.loadConversation("a1");
+    pending.resolve();
+    await older;
+    expect(read.mock.calls[1]?.[1]).toMatchObject({ beforeTurn: 2, signal: { aborted: true } });
+    expect(store.getConversation!("a1")).toMatchObject({ oldestTurnIndex: 2, loadingOlder: false, seq: 4 });
+    await store.loadOlderTurns!("a1");
+    expect(store.getConversation!("a1")).toMatchObject({ oldestTurnIndex: 1, items: [], seq: 4 });
   });
 
   it("pauses reconnect retries while offline and wakes immediately on recheck()", async () => {
@@ -1611,6 +1778,74 @@ describe("store", () => {
     for (const fn of visibilityListeners) fn();
     await vi.waitFor(() => expect(streams).toBe(2));
     expect(store.getState().connection).toBe("live");
+  });
+
+  it("preserves a rejected cursor across suspend while the replacement snapshot is pending", async () => {
+    const first = eventStream();
+    const resumed = eventStream();
+    const pending = deferred<Response>();
+    const started = deferred<void>();
+    let snapshots = 0;
+    const cursors: string[] = [];
+    const store = makeStore(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/snapshot") {
+        if (++snapshots === 1) return Response.json(snapshot);
+        if (snapshots === 2) {
+          started.resolve();
+          return pending.promise;
+        }
+        return Response.json({ ...snapshot, seq: 8 });
+      }
+      if (url.pathname === "/api/events") {
+        cursors.push(url.searchParams.get("since") ?? "");
+        if (cursors.length === 1) return first.response();
+        if (cursors.length === 2) return new Response(null, { status: 410 });
+        return resumed.response();
+      }
+      return new Response(null, { status: 204 });
+    });
+    await waitForState(store, (s) => s.connection === "live");
+    first.end();
+    await started.promise;
+    store.suspend?.();
+    store.resume?.();
+    await resumed.opened;
+    pending.resolve(Response.json({ ...snapshot, seq: 5 }));
+    await waitForState(store, (s) => s.connection === "live");
+    expect(cursors).toEqual(["3", "3", "8"]);
+    expect(store.getState().seq).toBe(8);
+    expect(snapshots).toBe(3);
+  });
+
+  it("honors a snapshot rejection while the background relay is suspended", async () => {
+    const pending = deferred<Response>();
+    const started = deferred<void>();
+    const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    vi.stubGlobal("document", doc);
+    const client = createHostClient({
+      baseUrl: "https://ramulus-host.invalid",
+      getRouteKind: () => "relay",
+      fetch: async () => {
+        started.resolve();
+        return pending.promise;
+      },
+    });
+    const store = createHostStore(client, { reconnectDelayMs: 10, relayBgSuspendMs: 30 });
+    stores.add(store);
+    store.start();
+    await started.promise;
+    vi.useFakeTimers();
+    try {
+      doc.visibilityState = "hidden";
+      doc.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(100);
+      pending.resolve(new Response(null, { status: 401 }));
+      await vi.advanceTimersByTimeAsync(25);
+      expect(store.getState().connection).toBe("unauthorized");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reopens the reader's history after an expired SSE cursor", async () => {
@@ -1936,6 +2171,211 @@ describe("store", () => {
     store.setObservedAgents?.(["a2", "a3"]);
     finish();
     await vi.waitFor(() => expect(calls).toEqual([["a1"], ["a2", "a3"]]));
+  });
+
+  async function focusedStream() {
+    const urls: URL[] = [];
+    const stream = eventStream();
+    const read = vi.fn(async () => loaded({ ...msg, text: "Hello world!" }));
+    const store = makeStore(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/snapshot")
+        return Response.json({ ...snapshot, agents: [{ ...agent, state: "running" }] });
+      if (url.pathname === "/api/events") return stream.response();
+      if (url.pathname.endsWith("/conversation")) {
+        urls.push(url);
+        return read();
+      }
+      return new Response(null, { status: 204 });
+    });
+    await waitForState(store, (s) => s.connection === "live");
+    store.setObservedAgents?.(["a1"]);
+    read.mockResolvedValueOnce(loaded());
+    await store.loadConversation("a1");
+    const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    vi.stubGlobal("document", doc);
+    vi.useFakeTimers();
+    const send = async (offset: number, text: string, advanceMs = 18) => {
+      stream.send({ ...delta, offset, delta: text });
+      await vi.advanceTimersByTimeAsync(advanceMs);
+    };
+    return { store, stream, send, read, doc, urls, item: () => store.getConversation!("a1")?.items[0] };
+  }
+
+  it.each(["covered", "short", "unchanged", "behind", "repaired"] as const)(
+    "checks a known streaming gap incrementally and bounds full recovery when %s",
+    async (mode) => {
+      const { read, send, urls, item, store } = await focusedStream();
+      try {
+        const complete = { ...msg, text: "Hello world!" };
+        const partial = { ...msg, text: "Hello " };
+        read.mockResolvedValueOnce(
+          Response.json({
+            agentId: "a1",
+            seq: 3,
+            turns: [],
+            ...(mode === "unchanged"
+              ? { unchanged: true, items: [] }
+              : { incremental: true, items: [mode === "covered" ? complete : partial] }),
+          }),
+        );
+        if (mode === "behind") read.mockImplementation(async () => loaded(partial));
+        await send(6, "world!");
+        await vi.advanceTimersByTimeAsync(260);
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(urls[1]?.searchParams.get("sinceSeq")).toEqual("3");
+        expect(urls[1]?.searchParams.has("incremental")).toBe(true);
+        expect(store.getConversation!("a1")?.status).toBe("ready");
+        if (mode === "repaired") await send(6, "world!");
+        await vi.advanceTimersByTimeAsync(1500);
+        const needsFull = mode !== "covered" && mode !== "repaired";
+        expect(read).toHaveBeenCalledTimes(needsFull ? 3 : 2);
+        if (needsFull) expect(urls[2]?.searchParams.has("sinceSeq")).toBe(false);
+        expect(item()).toMatchObject(mode === "behind" ? partial : complete);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("reads a full page for a missing row instead of relying on a partial update", async () => {
+    const { read, stream, urls } = await focusedStream();
+    try {
+      stream.send({ ...delta, itemId: "unknown" });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(urls[1]?.searchParams.has("sinceSeq")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a full confirmation due when the missing range grows after a slow delta read", async () => {
+    const { send, read, item, urls } = await focusedStream();
+    try {
+      const pending = deferred<Response>();
+      read.mockReturnValueOnce(pending.promise);
+      await send(6, "wo");
+      await send(8, "r");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(urls[1]?.searchParams.get("sinceSeq")).toBe("3");
+      pending.resolve(Response.json({ agentId: "a1", seq: 3, unchanged: true, turns: [], items: [] }));
+      await vi.advanceTimersByTimeAsync(5);
+      await send(9, "ld!");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(urls[2]?.searchParams.has("sinceSeq")).toBe(false);
+      expect(item()).toMatchObject({ text: "Hello world!" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("repairs a growing foreground gap before the animation buffer runs out, even across a sibling update", async () => {
+    const { send, read, stream, item, store } = await focusedStream();
+    try {
+      const pending = deferred<Response>();
+      read.mockReturnValueOnce(pending.promise);
+      await send(6, "wo");
+      expect(read).toHaveBeenCalledTimes(1);
+      stream.send({ type: "item.upserted", seq: 4, item: { ...msg, id: "other", order: 2 } });
+      await send(8, "rld!");
+      await vi.advanceTimersByTimeAsync(48);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(store.getConversation!("a1")?.status).toBe("ready");
+      expect(item()).toMatchObject({ text: "Hel" });
+      await send(12, " More");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(read).toHaveBeenCalledTimes(2);
+      pending.resolve(loaded({ ...msg, text: "Hello world!" }));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(item()).toMatchObject({ text: "Hello world! More" });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not cancel a missing delta on unrelated durable traffic during an incremental read", async () => {
+    const { send, read, stream, store, item } = await focusedStream();
+    try {
+      const pending = deferred<Response>();
+      read.mockReturnValueOnce(pending.promise);
+      const loading = store.loadConversation("a1", { silent: true });
+      await vi.advanceTimersByTimeAsync(5);
+      await send(6, "world!");
+      stream.send({ type: "item.upserted", seq: 4, item: { ...msg, id: "other", order: 2 } });
+      await vi.advanceTimersByTimeAsync(16);
+      pending.resolve(loaded());
+      await loading;
+      await vi.advanceTimersByTimeAsync(520);
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(item()).toMatchObject({ text: "Hello world!" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("coalesces repeated offsets and accepts an in-stream repair without a read", async () => {
+    const { send, read, item } = await focusedStream();
+    try {
+      await send(6, "world!");
+      await send(6, "world!");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(read).toHaveBeenCalledTimes(1);
+      await send(3, "lo world!");
+      await vi.advanceTimersByTimeAsync(400);
+      expect(item()).toMatchObject({ text: "Hello world!" });
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("checks a short early response once more even if the writer pauses", async () => {
+    const { send, read, item } = await focusedStream();
+    try {
+      read.mockResolvedValueOnce(loaded({ ...msg, text: "Hello " }));
+      await send(6, "wor");
+      await send(9, "ld!");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(item()).toMatchObject({ text: "Hello " });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(item()).toMatchObject({ text: "Hello world!" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("limits expedited reads when the Host tail is still behind", async () => {
+    const { send, read } = await focusedStream();
+    try {
+      read.mockImplementation(async () => loaded());
+      for (let i = 0; i < 12; i++) await send(6 + i, "x");
+      expect(read).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["hidden", "unobserved", "disposed"])("keeps the foreground shortcut off when %s", async (reason) => {
+    const { send, read, store, doc } = await focusedStream();
+    try {
+      await send(6, "wo");
+      if (reason === "unobserved") store.setObservedAgents?.([]);
+      if (reason === "hidden") doc.visibilityState = "hidden";
+      await send(8, "rld!", 5);
+      if (reason === "disposed") store.dispose?.();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(read).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(read).toHaveBeenCalledTimes(reason === "hidden" ? 2 : 1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("recovers from mid-turn streaming delta offset gap via silent debounced resync without loading flicker", async () => {
@@ -3439,6 +3879,68 @@ describe("store", () => {
     await vi.waitFor(() => expect(store.resources.peek(key)?.stale).toBe(true));
   });
 
+  it.each([2, 1501])("accepts authoritative tool replacements after a %i-event fallback", async (span) => {
+    const stream = eventStream();
+    const pending = deferred<Response>();
+    const started = deferred<void>();
+    const preview: Item = {
+      kind: "tool_call",
+      id: "tool",
+      agentId: agent.id,
+      turnId: turn.id,
+      order: 1,
+      createdAt: 2,
+      callId: "same-call",
+      toolKind: "execute",
+      title: "Run",
+      status: "completed",
+      input: null,
+      output: "new preview",
+      exitCode: 0,
+      locations: [],
+      diffs: [],
+      detailOmitted: true,
+    };
+    const old = { ...preview, output: "old private detail", detailOmitted: undefined };
+    const restarted = {
+      ...preview,
+      status: "running" as const,
+      exitCode: null,
+      output: "restarted",
+      detailOmitted: false,
+    };
+    const page = (seq: number, item: Item) => Response.json({ agentId: agent.id, seq, turns: [turn], items: [item] });
+    const cursors: (string | null)[] = [];
+    const store = makeStore(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/snapshot") return Response.json(snapshot);
+      if (url.pathname === "/api/events") return stream.response();
+      if (url.pathname.endsWith("/conversation")) {
+        cursors.push(url.searchParams.get("sinceSeq"));
+        if (cursors.length === 1) return page(3, old);
+        if (cursors.length === 2) return page(3 + span, span === 2 ? restarted : preview);
+        started.resolve();
+        return pending.promise;
+      }
+      return new Response(null, { status: 404 });
+    });
+    await waitForState(store, (s) => s.connection === "live");
+    await store.loadConversation(agent.id);
+    await store.loadConversation(agent.id, { silent: true });
+    expect(store.getConversation?.(agent.id)?.items).toMatchObject([span === 2 ? restarted : preview]);
+
+    const refresh = store.loadConversation(agent.id, { silent: true });
+    await started.promise;
+    const through = 3 + span * 2;
+    stream.send({ type: "item.removed", seq: through + 1, agentId: agent.id, itemId: preview.id });
+    stream.send({ type: "item.upserted", seq: through + 2, item: restarted });
+    await waitForState(store, (s) => s.seq === through + 2);
+    pending.resolve(page(through, preview));
+    await refresh;
+    expect(cursors).toEqual([null, "3", String(3 + span)]);
+    expect(store.getConversation?.(agent.id)).toMatchObject({ seq: through + 2, items: [restarted] });
+  });
+
   it("uses LAN budgets on Tailscale URLs, merges incremental deltas, and preserves on-demand hydrated tool_call items across compact refreshes", async () => {
     const stream = eventStream();
     const convQueries: URLSearchParams[] = [];
@@ -3521,6 +4023,40 @@ describe("store", () => {
                 seq: 5,
               });
             }
+            if (convCalls >= 5) {
+              const tool = {
+                ...compactEditItem,
+                turnId: "t2",
+                order: 2,
+                status: "running",
+                completedAt: null,
+                output: "restarted",
+              };
+              return Response.json({
+                agentId: "a1",
+                turns: [],
+                items: convCalls === 5 ? [tool] : [{ ...tool, output: "changed" }, reply2],
+                recreatedItemIds: ["i-edit", "i-reply-2"],
+                incremental: true,
+                seq: 6 + convCalls,
+              });
+            }
+            if (convCalls >= 3) {
+              return Response.json({
+                agentId: "a1",
+                turns: [],
+                items:
+                  convCalls === 3
+                    ? [{ ...compactEditItem, turnId: "t2", order: 2 }]
+                    : [{ ...reply2, turnId: "t1", text: "new stream", streaming: true }],
+                incremental: true,
+                hasMore: false,
+                hasNewer: false,
+                oldestTurnIndex: 1,
+                newestTurnIndex: 2,
+                seq: 6 + convCalls,
+              });
+            }
             // Incremental delta response carries turn2 + reply2 AND re-sends compactEditItem.
             return Response.json({
               agentId: "a1",
@@ -3567,6 +4103,31 @@ describe("store", () => {
     const persistedEdit = conv?.items.find((it) => it.id === "i-edit");
     expect(persistedEdit?.kind === "tool_call" && persistedEdit.detailOmitted).toBeUndefined();
     expect(persistedEdit?.kind === "tool_call" && persistedEdit.output).toBe("full output text");
+
+    // A deleted ID recreated in another turn cannot inherit the old output or a late detail response.
+    await store.loadConversation("a1", { silent: true });
+    expect(store.getConversation?.("a1")?.items.find((it) => it.id === "i-edit")).toMatchObject({
+      turnId: "t2",
+      detailOmitted: true,
+      output: compactEditItem.output,
+    });
+    expect(await store.loadConversationItem!("a1", "i-edit")).toBeNull();
+    await store.loadConversation("a1", { silent: true });
+    expect(store.getConversation?.("a1")?.items.find((it) => it.id === "i-reply-2")).toMatchObject({
+      turnId: "t1",
+      streaming: true,
+      text: "new stream",
+    });
+    // Reusing a tool ID in the same turn must discard the old terminal
+    // status and output even when creation timestamps collide.
+    for (const output of ["restarted", "changed"]) {
+      await store.loadConversation("a1", { silent: true });
+      expect(store.getConversation?.("a1")?.items.find((it) => it.id === "i-edit")).toMatchObject({
+        turnId: "t2",
+        status: "running",
+        output,
+      });
+    }
   });
 
   const compactExec = {

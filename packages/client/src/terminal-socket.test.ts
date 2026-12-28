@@ -145,7 +145,7 @@ describe("connectTerminalSession", () => {
 
     const conn = connectTerminalSession(
       "term-2",
-      { onOpen, onData, onExit },
+      { onOpen, onData, onExit, onTruncated: () => onData("gap") },
       {
         getBaseUrl: () => "http://127.0.0.1:4317",
         issueTicket: async () => ({
@@ -155,7 +155,7 @@ describe("connectTerminalSession", () => {
         }),
         sseStream: async function* (_id, _sig, opts) {
           opts?.onOpen?.();
-          yield { type: "data", data: "from-sse", cursor: 8 };
+          yield { type: "data", data: "from-sse", cursor: 8, truncated: true };
           yield { type: "exit", exitCode: 0 };
         },
         httpInput,
@@ -169,6 +169,7 @@ describe("connectTerminalSession", () => {
 
     await vi.waitFor(() => expect(onExit).toHaveBeenCalledWith(0));
     expect(onOpen).toHaveBeenCalledWith("sse");
+    expect(onData).toHaveBeenNthCalledWith(1, "gap");
     expect(onData).toHaveBeenCalledWith("from-sse", 8);
     expect(conn.mode).toBe("sse");
     await conn.sendInput("x");

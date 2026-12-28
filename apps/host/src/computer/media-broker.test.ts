@@ -95,6 +95,7 @@ class FakeIpc extends EventEmitter {
   sessionRevokeCalls: Array<Record<string, unknown>> = [];
   deviceRevokeCalls: Array<Record<string, unknown>> = [];
   directConfigureCalls: Array<Record<string, unknown>> = [];
+  reportsTicketHash = true;
   ticketRegisterCalls: Array<Record<string, unknown>> = [];
   ticketRevokeCalls: Array<Record<string, unknown>> = [];
   directSendControlCalls: Array<Record<string, unknown>> = [];
@@ -172,6 +173,7 @@ class FakeIpc extends EventEmitter {
   async mediaDirectConfigure(params: Record<string, unknown>) {
     this.directConfigureCalls.push(params);
     return {
+      ...(this.reportsTicketHash && { reportsTicketHash: true }),
       candidates: [
         {
           scope: "loopback" as const,
@@ -289,8 +291,7 @@ async function listenForViewers({
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing stream listener");
 
-  return async () => {
-    const issued = broker.issueStreamTicket(session.id, actor);
+  return async (issued = broker.issueStreamTicket(session.id, actor)) => {
     const ws = new WebSocket(`ws://127.0.0.1:${address.port}${issued.wsPath}`, [
       COMPUTER_WS_FLOW_PROTOCOL,
       `ramulus-stream-ticket.${issued.ticket}`,
@@ -326,8 +327,8 @@ function pairedViewer(devices: DeviceAccess, relay = true) {
 }
 
 describe("Emergency stop media revocation", () => {
-  async function directViewer() {
-    const ctx = await setupBroker();
+  async function directViewer(now?: () => number) {
+    const ctx = await setupBroker(now ? { now } : undefined);
     ctx.coordinator.attachMediaBroker(ctx.broker);
     ctx.ipc.mediaCapabilities = {
       rustWebrtc: true,
@@ -340,6 +341,269 @@ describe("Emergency stop media revocation", () => {
     };
     return ctx;
   }
+
+  it("keeps the renewed ticket and both viewers alive until each has released", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => vi.useRealTimers());
+    let now = 0;
+    const { ipc, broker, session, actor, coordinator } = await directViewer(() => now);
+    const close = vi.spyOn(ipc, "closeStream");
+    await broker.issueStreamTicketWithDirect(session.id, actor);
+    now += 20_000;
+    await broker.issueStreamTicketWithDirect(session.id, actor);
+    now += 20_000;
+    vi.advanceTimersByTime(20_000);
+    expect(close).not.toHaveBeenCalled();
+    const viewer = (connId: string, state: string) =>
+      ipc.emit("media.direct.state", {
+        connId,
+        state,
+        sessionId: session.id,
+        actorId: actor.actorId,
+        ...(state === "connected" && { ticketHash: ipc.ticketRegisterCalls.at(-1)?.ticketHash }),
+      });
+    viewer("a", "connected");
+    await broker.issueStreamTicketWithDirect(session.id, actor);
+    viewer("b", "connected");
+    now += 40_000;
+    vi.advanceTimersByTime(40_000);
+    viewer("b", "disconnected");
+    viewer("b", "disconnected");
+    expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1");
+    expect(ipc.openCalls).toHaveLength(1);
+    viewer("a", "disconnected");
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    await broker.shutdown();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("consumes the exact direct ticket when the same viewer connects out of order", async () => {
+    const { ipc, broker, session, actor, coordinator } = await directViewer();
+    const close = vi.spyOn(ipc, "closeStream");
+    const first = await broker.issueStreamTicketWithDirect(session.id, actor);
+    const second = await broker.issueStreamTicketWithDirect(session.id, actor);
+    const [a, b] = ipc.ticketRegisterCalls.map((call) => call.ticketHash);
+    expect(a).not.toEqual(b);
+    const event = { state: "connected", sessionId: session.id, actorId: actor.actorId };
+    ipc.emit("media.direct.state", { ...event, connId: "b", ticketHash: b });
+    expect(broker.consumeStreamTicket(session.id, second.ticket)).toBeNull();
+    ipc.emit("media.direct.state", { ...event, connId: "replay", ticketHash: b });
+    ipc.emit("media.direct.state", { ...event, connId: "a", ticketHash: a });
+    expect(broker.consumeStreamTicket(session.id, first.ticket)).toBeNull();
+    ipc.emit("media.direct.state", { ...event, state: "disconnected", connId: "b" });
+    expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1");
+    expect(close).not.toHaveBeenCalled();
+    ipc.emit("media.direct.state", { ...event, state: "disconnected", connId: "a" });
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    await broker.shutdown();
+    expect(close).toHaveBeenCalledOnce();
+    expect(ipc.ticketRevokeCalls).toEqual([]);
+  });
+
+  it("hands a fresh Host ticket to the viewer while the timed-out direct connection is still draining", async () => {
+    const ctx = await directViewer();
+    const { ipc, broker, session, actor, coordinator } = ctx;
+    const connect = await listenForViewers(ctx);
+    const close = vi.spyOn(ipc, "closeStream");
+    const first = await broker.issueStreamTicketWithDirect(session.id, actor);
+    const event = { sessionId: session.id, actorId: actor.actorId, connId: "direct" };
+    ipc.emit("media.direct.state", {
+      ...event,
+      state: "connected",
+      ticketHash: ipc.ticketRegisterCalls[0]?.ticketHash,
+    });
+    await expect(connect(first)).rejects.toThrow(/401/);
+
+    const fresh = await broker.issueStreamTicketWithDirect(session.id, actor);
+    const ticketHash = ipc.ticketRegisterCalls[1]?.ticketHash;
+    expect(fresh.ticket).not.toBe(first.ticket);
+    const viewer = await connect(fresh);
+    expect(broker.consumeStreamTicket(session.id, fresh.ticket)).toBeNull();
+    ipc.emit("media.direct.state", { ...event, state: "connected", connId: "late", ticketHash });
+    ipc.emit("media.direct.state", { ...event, state: "disconnected" });
+    expect(ipc.ticketRevokeCalls).toEqual([{ ticketHash }]);
+    expect(ipc.openCalls).toHaveLength(1);
+    expect(close).not.toHaveBeenCalled();
+    viewer.close();
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBeNull());
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("burns a fallback ticket if the live device grant lost Computer access during the handshake", async () => {
+    const { ipc, broker, session, coordinator, devices } = await directViewer();
+    const viewer = pairedViewer(devices);
+    const close = vi.spyOn(ipc, "closeStream");
+    const issued = await broker.issueStreamTicketWithDirect(session.id, viewer);
+    expect(devices.updateGrant(viewer.deviceGrant.id, { capabilities: ["read"] })).not.toBeNull();
+    expect(broker.consumeStreamTicket(session.id, issued.ticket)).toBeNull();
+    expect(devices.updateGrant(viewer.deviceGrant.id, { capabilities: ["computer"] })).not.toBeNull();
+    expect(broker.consumeStreamTicket(session.id, issued.ticket)).toBeNull();
+    await Promise.resolve();
+    expect(ipc.ticketRevokeCalls).toEqual([{ ticketHash: ipc.ticketRegisterCalls[0]?.ticketHash }]);
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("retires a consumed native ticket on failed session revalidation without stopping a second viewer", async () => {
+    const { ipc, broker, session, actor, coordinator } = await directViewer();
+    const close = vi.spyOn(ipc, "closeStream");
+    await broker.issueStreamTicketWithDirect(session.id, actor);
+    const denied = await broker.issueStreamTicketWithDirect(session.id, actor);
+    const [a, b] = ipc.ticketRegisterCalls.map((x) => x.ticketHash);
+    const event = { state: "connected", sessionId: session.id, actorId: actor.actorId };
+    ipc.emit("media.direct.state", { ...event, connId: "a", ticketHash: a });
+    vi.spyOn(coordinator, "assertSessionViewable").mockImplementationOnce(() => {
+      throw new Error("revoked");
+    });
+    ipc.emit("media.direct.state", { ...event, connId: "b", ticketHash: b });
+    ipc.emit("media.direct.state", { ...event, connId: "duplicate", ticketHash: b });
+    expect(ipc.ticketRevokeCalls).toEqual([{ ticketHash: b }]);
+    expect(broker.consumeStreamTicket(session.id, denied.ticket)).toBeNull();
+    expect(close).not.toHaveBeenCalled();
+    expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1");
+    ipc.emit("media.direct.state", { ...event, state: "disconnected", connId: "a" });
+    await broker.shutdown();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("preserves the other fallback ticket and ignores stale or mismatched direct notifications", async () => {
+    const { ipc, broker, session, actor, coordinator } = await directViewer();
+    const close = vi.spyOn(ipc, "closeStream");
+    const first = await broker.issueStreamTicketWithDirect(session.id, actor);
+    const second = await broker.issueStreamTicketWithDirect(session.id, actor);
+    const [a, b] = ipc.ticketRegisterCalls.map((call) => call.ticketHash);
+    const event = { state: "connected", sessionId: session.id, actorId: actor.actorId };
+    for (const [i, invalid] of [
+      {},
+      { ticketHash: "" },
+      { ticketHash: "unknown" },
+      { ticketHash: a, actorId: "other" },
+      { ticketHash: a, sessionId: "other" },
+      { ticketHash: a, deviceGrantId: "other" },
+    ].entries()) {
+      ipc.emit("media.direct.state", { ...event, ...invalid, connId: `invalid-${i}` });
+    }
+    ipc.emit("media.direct.state", { ...event, connId: "b", ticketHash: b });
+    expect(broker.consumeStreamTicket(session.id, second.ticket)).toBeNull();
+    ipc.emit("media.direct.state", { ...event, state: "disconnected", connId: "b" });
+    expect(close).not.toHaveBeenCalled();
+    expect(broker.consumeStreamTicket(session.id, first.ticket)).toEqual(actor);
+    ipc.emit("media.direct.state", { ...event, connId: "late", ticketHash: a });
+    await Promise.resolve();
+    expect(ipc.ticketRevokeCalls).toEqual([{ ticketHash: a }]);
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("keeps legacy direct notifications unambiguous and overlapping Host fallback usable", async () => {
+    const { ipc, broker, session, actor, coordinator } = await directViewer();
+    ipc.reportsTicketHash = false;
+    const direct = await broker.issueStreamTicketWithDirect(session.id, actor);
+    const fallback = await broker.issueStreamTicketWithDirect(session.id, actor);
+    expect(direct.directCandidates).toHaveLength(1);
+    expect(fallback.directCandidates).toBeUndefined();
+    expect(ipc.ticketRegisterCalls).toHaveLength(1);
+    const event = { connId: "legacy", sessionId: session.id, actorId: actor.actorId };
+    ipc.emit("media.direct.state", { ...event, state: "connected" });
+    expect(broker.consumeStreamTicket(session.id, direct.ticket)).toBeNull();
+    expect(broker.consumeStreamTicket(session.id, fallback.ticket)).toEqual(actor);
+    expect(broker.consumeStreamTicket(session.id, fallback.ticket)).toBeNull();
+    ipc.emit("media.direct.state", { ...event, state: "disconnected" });
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    expect((await broker.issueStreamTicketWithDirect(session.id, actor)).directCandidates).toHaveLength(1);
+  });
+
+  it("hands off a fallback ticket to a synchronous subscriber and drains the last capture on shutdown", async () => {
+    const { ipc, broker, session, actor } = await directViewer();
+    const close = vi.spyOn(ipc, "closeStream");
+    const ticket = await broker.issueStreamTicketWithDirect(session.id, actor);
+    expect(broker.consumeStreamTicket(session.id, ticket.ticket)).toEqual(actor);
+    const viewer = new AbortController();
+    broker.openHttpStream(session.id, actor, viewer.signal);
+    await Promise.resolve();
+    expect(ipc.ticketRevokeCalls).toHaveLength(1);
+    expect(ipc.openCalls).toHaveLength(1);
+    expect(close).not.toHaveBeenCalled();
+    await broker.shutdown();
+    viewer.abort();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("drains late opens after cancellation with another waiter = %s", async (shared) => {
+    const { ipc, broker, session, actor, coordinator } = await directViewer();
+    const close = vi.spyOn(ipc, "closeStream");
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const original = ipc.openStream.bind(ipc);
+    const open = vi.spyOn(ipc, "openStream").mockImplementationOnce(async (params) => {
+      await gate;
+      return original(params);
+    });
+    const controller = new AbortController();
+    const first = broker.issueStreamTicketWithDirect(session.id, actor, { signal: controller.signal });
+    const second = shared ? broker.issueStreamTicketWithDirect(session.id, actor) : undefined;
+    try {
+      await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
+      controller.abort();
+      await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      resume();
+    }
+    if (second) {
+      expect((await second).directCandidates).toHaveLength(1);
+      expect(close).not.toHaveBeenCalled();
+    }
+    await broker.shutdown();
+    expect(close).toHaveBeenCalledOnce();
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    expect(ipc.ticketRegisterCalls).toHaveLength(shared ? 1 : 0);
+  });
+
+  it("transfers a pending relay open to a concurrent direct ticket without restarting capture", async () => {
+    const { ipc, broker, session, actor, coordinator } = await directViewer();
+    const close = vi.spyOn(ipc, "closeStream");
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    const original = ipc.openStream.bind(ipc);
+    const open = vi.spyOn(ipc, "openStream").mockImplementationOnce(async (params) => {
+      await promise;
+      return original(params);
+    });
+    const viewer = new AbortController();
+    broker.openHttpStream(session.id, actor, viewer.signal, { relayLite: true });
+    await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
+    const ticket = broker.issueStreamTicketWithDirect(session.id, actor);
+    try {
+      await vi.waitFor(() => expect(ipc.directConfigureCalls).toHaveLength(1));
+      // Let native setup join the existing open before detaching the viewer.
+      await new Promise<void>((done) => setImmediate(done));
+      viewer.abort();
+    } finally {
+      resolve();
+    }
+    expect((await ticket).directCandidates).toHaveLength(1);
+    expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1");
+    expect(open).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    await broker.shutdown();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("releases a failed native registration and still issues a usable fallback", async () => {
+    const { ipc, broker, session, actor, coordinator } = await directViewer();
+    const close = vi.spyOn(ipc, "closeStream");
+    vi.spyOn(ipc, "mediaTicketRegister").mockRejectedValueOnce(new Error("registration failed"));
+    const issued = await broker.issueStreamTicketWithDirect(session.id, actor);
+    expect(issued.directCandidates).toBeUndefined();
+    expect(broker.consumeStreamTicket(session.id, issued.ticket)).toEqual(actor);
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    await broker.shutdown();
+    expect(close).toHaveBeenCalledOnce();
+  });
 
   it("revokes an unused direct WS ticket even with no connected peer", async () => {
     const { ipc, broker, coordinator, session, actor } = await directViewer();
@@ -434,6 +698,226 @@ describe("Emergency stop media revocation", () => {
     expect(close.mock.calls.map(([input]) => input.streamId)).toEqual(["stream-1", "stream-1"]);
     await expect(stop("again")).resolves.toMatchObject({ state: "stopped" });
     expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  async function expireDirectStream() {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+    cleanups.push(() => vi.useRealTimers());
+    const ctx = await directViewer();
+    const { broker, session, actor, coordinator, ipc } = ctx;
+    const close = vi.spyOn(ipc, "closeStream").mockRejectedValueOnce(new Error("IPC failed before delivery"));
+    await broker.issueStreamTicketWithDirect(session.id, actor);
+    vi.advanceTimersByTime(40_000);
+    // Let the failed close settle before a new viewer or stop takes ownership.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    expect(ipc.ticketRevokeCalls).toHaveLength(1);
+    expect(close).toHaveBeenCalledOnce();
+    const renew = async () => {
+      const open = ipc.openStream.bind(ipc);
+      vi.spyOn(ipc, "openStream").mockImplementationOnce(async (params) => ({
+        ...(await open(params)),
+        streamId: "renewed",
+      }));
+      await broker.issueStreamTicketWithDirect(session.id, actor);
+      ipc.emit("media.direct.state", {
+        ...ipc.ticketRegisterCalls.at(-1),
+        connId: "viewer",
+        state: "connected",
+      });
+      expect(coordinator.getSessionStreamId(session.id)).toBe("renewed");
+    };
+    return { ...ctx, close, renew };
+  }
+
+  it("retries an expired stream without closing a renewed viewer", async () => {
+    const { broker, session, actor, coordinator, ipc, close, renew } = await expireDirectStream();
+    await renew();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(close.mock.calls.map(([input]) => input.streamId)).toEqual(["stream-1", "stream-1"]);
+    expect(coordinator.getSessionStreamId(session.id)).toBe("renewed");
+    expect(ipc.sessionRevokeCalls).toHaveLength(0);
+    await expect(coordinator.emergencyStop(session.id, "test", actor, "stop")).resolves.toMatchObject({
+      state: "stopped",
+    });
+    await broker.shutdown();
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    expect(close.mock.calls.map(([input]) => input.streamId)).toEqual(["stream-1", "stream-1", "renewed"]);
+  });
+
+  it("keeps an expired stream unconfirmed until a fresh stop verifies the original ID", async () => {
+    const { coordinator, session, actor, close, renew } = await expireDirectStream();
+    await renew();
+    close.mockImplementation(async ({ streamId }) => ({ ok: true, closed: streamId === "renewed" }));
+    const stop = (key: string) => coordinator.emergencyStop(session.id, "test", actor, key);
+    await expect(stop("first")).resolves.toMatchObject({ state: "unconfirmed" });
+    await expect(stop("first")).resolves.toMatchObject({ state: "unconfirmed" });
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    expect(close).toHaveBeenCalledTimes(3);
+    close.mockResolvedValue({ closed: true });
+    await expect(stop("verify")).resolves.toMatchObject({ state: "stopped" });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(close.mock.calls.map(([input]) => input.streamId)).toEqual(["stream-1", "stream-1", "renewed", "stream-1"]);
+  });
+
+  it("bounds expired stream retries and shares the reconnect attempt with stop", async () => {
+    const { coordinator, session, actor, ipc, close } = await expireDirectStream();
+    close.mockResolvedValue({ closed: false });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(close).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(close).toHaveBeenCalledTimes(4);
+    ipc.emit("disconnected", null);
+    ipc.emit("connected", ipc.helloInfo());
+    expect(close).toHaveBeenCalledTimes(5);
+    const stop = (key: string) => coordinator.emergencyStop(session.id, "test", actor, key);
+    await expect(stop("reconnecting")).resolves.toMatchObject({ state: "unconfirmed" });
+    expect(close).toHaveBeenCalledTimes(5);
+    close.mockResolvedValueOnce({ closed: true });
+    await expect(stop("verify")).resolves.toMatchObject({ state: "stopped" });
+    expect(close).toHaveBeenCalledTimes(6);
+  });
+
+  it("rechecks the exact stream when the previous socket rejects after reconnect and renewal", async () => {
+    const { broker, coordinator, session, ipc, close, renew } = await expireDirectStream();
+    let fail!: () => void;
+    close.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = () => reject(new Error("Old socket closed"));
+        }),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    const connected = vi.spyOn(ipc, "isConnected").mockReturnValue(false);
+    ipc.emit("disconnected", null);
+    connected.mockReturnValue(true);
+    ipc.emit("connected", ipc.helloInfo());
+    await renew();
+    expect(close).toHaveBeenCalledTimes(2);
+    fail();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(close.mock.calls.map(([p]) => p.streamId)).toEqual(["stream-1", "stream-1", "stream-1"]);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(coordinator.getSessionStreamId(session.id)).toBe("renewed");
+    await broker.shutdown();
+    expect(close.mock.calls.map(([p]) => p.streamId)).toEqual(["stream-1", "stream-1", "stream-1", "renewed"]);
+  });
+
+  it("keeps the lost daemon's close unknown across 100 renewals without retiring replacement viewers", async () => {
+    const { broker, coordinator, session, actor, ipc, close } = await expireDirectStream();
+    close.mockResolvedValue({ closed: false });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(close).toHaveBeenCalledTimes(4);
+
+    // Same build, new StreamEngine. It has neither the old capture nor its close result.
+    const connected = vi.spyOn(ipc, "isConnected").mockReturnValue(false);
+    ipc.emit("disconnected", null);
+    const captures = new Set<string>();
+    const open = ipc.openStream.bind(ipc);
+    vi.spyOn(ipc, "openStream").mockImplementation(async (params) => {
+      const stream = await open(params);
+      const streamId = `new-${ipc.openCalls.length}`;
+      captures.add(streamId);
+      return { ...stream, streamId };
+    });
+    close.mockClear().mockImplementation(async ({ streamId }) => ({ closed: captures.delete(streamId) }));
+    connected.mockReturnValue(true);
+    ipc.emit("connected", ipc.helloInfo());
+    const issue = () => broker.issueStreamTicketWithDirect(session.id, actor);
+    for (let cycle = 0; cycle < 100; cycle++) {
+      await issue();
+      expect(captures.size).toBe(1);
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(captures.size).toBe(0);
+      expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+    }
+    for (const connId of ["first", "second"]) {
+      await issue();
+      ipc.emit("media.direct.state", { ...ipc.ticketRegisterCalls.at(-1), connId, state: "connected" });
+    }
+    ipc.emit("media.direct.state", { connId: "first", state: "disconnected" });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect([...captures]).toEqual(["new-102"]);
+    expect(coordinator.getSessionStreamId(session.id)).toBe("new-102");
+    const closeIds = close.mock.calls.map(([p]) => p.streamId);
+    expect(closeIds.filter((id) => id === "stream-1")).toHaveLength(4);
+    expect(closeIds.filter((id) => id.startsWith("new-"))).toEqual(
+      Array.from({ length: 100 }, (_, i) => `new-${i + 2}`),
+    );
+    await expect(coordinator.emergencyStop(session.id, "test", actor, "after-restart")).resolves.toMatchObject({
+      state: "unconfirmed",
+    });
+    expect(captures.size).toBe(0);
+    await expect(broker.shutdown()).rejects.toThrow(/stream close was not confirmed/);
+    expect(close.mock.calls.slice(-3).map(([p]) => p.streamId)).toEqual(["stream-1", "new-102", "stream-1"]);
+  });
+
+  it("bounds outstanding captures and reconnect work, then recovers every original ID before admitting more", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+    cleanups.push(() => vi.useRealTimers());
+    const { broker, coordinator, session, actor, ipc } = await directViewer();
+    const open = ipc.openStream.bind(ipc);
+    vi.spyOn(ipc, "openStream").mockImplementation(async (params) => ({
+      ...(await open(params)),
+      streamId: `capture-${ipc.openCalls.length}`,
+    }));
+    const close = vi.spyOn(ipc, "closeStream").mockRejectedValue(new Error("IPC delivery failed"));
+    const issue = () => broker.issueStreamTicketWithDirect(session.id, actor);
+    for (let i = 0; i < 256; i++) {
+      const { ticket } = await issue();
+      // A Host fallback upgrade that disappears before attaching its subscriber.
+      broker.consumeStreamTicket(session.id, ticket);
+      await Promise.resolve();
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(close).toHaveBeenCalledTimes(256);
+    expect((await issue()).directCandidates).toBeUndefined();
+    const viewer = new AbortController();
+    const stream = broker.openHttpStream(session.id, actor, viewer.signal);
+    await expect(stream.getReader().read()).resolves.toMatchObject({ done: true });
+    viewer.abort();
+    expect(ipc.openCalls).toHaveLength(256);
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+
+    const connected = vi.spyOn(ipc, "isConnected").mockReturnValue(false);
+    ipc.emit("disconnected", null);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(close).toHaveBeenCalledTimes(256);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    close.mockClear().mockImplementation(async () => {
+      await gate;
+      return { closed: true };
+    });
+    connected.mockReturnValue(true);
+    ipc.emit("connected", ipc.helloInfo());
+    try {
+      expect(close).toHaveBeenCalledTimes(8);
+      const stopping = broker.closeSession(session.id);
+      expect(close).toHaveBeenCalledTimes(256);
+      release();
+      await expect(stopping).resolves.toBe(true);
+    } finally {
+      release();
+    }
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(close.mock.calls.map(([p]) => p.streamId)).toEqual(
+      Array.from({ length: 256 }, (_, i) => `capture-${i + 1}`),
+    );
+    expect((await issue()).directCandidates).toHaveLength(1);
+    expect(coordinator.getSessionStreamId(session.id)).toBe("capture-257");
+    await broker.shutdown();
+  });
+
+  it.each([true, false])("checks an expired stream again at shutdown with closed = %s", async (closed) => {
+    const { broker, close } = await expireDirectStream();
+    close.mockResolvedValue({ closed });
+    if (closed) await broker.shutdown();
+    else await expect(broker.shutdown()).rejects.toThrow(/stream close was not confirmed/);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(close.mock.calls.map(([input]) => input.streamId)).toEqual(["stream-1", "stream-1"]);
   });
 
   it("does not publish a ticket that finished registering after stop", async () => {
@@ -699,6 +1183,8 @@ describe("MediaBroker public direct consent", () => {
 
 describe("MediaBroker stream quality", () => {
   it("expires unused direct ticket actor bindings and revokes the native ticket", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => vi.useRealTimers());
     let clock = 10_000;
     const ctx = await setupBroker({ now: () => clock });
     ctx.coordinator.attachMediaBroker(ctx.broker);
@@ -711,10 +1197,24 @@ describe("MediaBroker stream quality", () => {
       inputFastPath: false,
       relayMux: false,
     };
+    const close = vi.spyOn(ctx.ipc, "closeStream");
     await ctx.broker.issueStreamTicketWithDirect(ctx.session.id, ctx.actor);
-    clock += 40_000;
+    expect(ctx.coordinator.getSessionStreamId(ctx.session.id)).toBe("stream-1");
+    for (const elapsed of [40_000, 600_000]) {
+      clock += elapsed;
+      vi.advanceTimersByTime(elapsed);
+      const state = ctx.broker as unknown as {
+        directTicketActors: Map<string, unknown>;
+        fanouts: Map<string, unknown>;
+      };
+      expect(state.directTicketActors.size).toBe(0);
+      expect(state.fanouts.size).toBe(0);
+      expect(ctx.coordinator.getSessionStreamId(ctx.session.id)).toBeNull();
+      expect(close).toHaveBeenCalledOnce();
+      expect(ctx.ipc.ticketRevokeCalls).toHaveLength(1);
+    }
     await ctx.broker.issueStreamTicketWithDirect(ctx.session.id, ctx.actor);
-    await vi.waitFor(() => expect(ctx.ipc.ticketRevokeCalls.length).toBeGreaterThan(0));
+    expect(ctx.ipc.openCalls).toHaveLength(2);
   });
 
   it("clamps viewer reconfigure requests to Host resource limits", async () => {
@@ -1789,6 +2289,7 @@ describe("MediaBroker native Rust WebRTC delegation (T7)", () => {
     // Simulate Rust Direct WS connected + control ping + instant device revocation
     ipc.emit("media.direct.state", {
       connId: "direct-1",
+      ticketHash: ipc.ticketRegisterCalls[0]?.ticketHash,
       sessionId: session.id,
       actorId: viewer.actorId,
       deviceGrantId: viewer.deviceGrant!.id,

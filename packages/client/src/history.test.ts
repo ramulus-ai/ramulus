@@ -449,6 +449,71 @@ describe("HostClient history & conversation search APIs", () => {
     expect(nsUrl.searchParams.get("limit")).toBe("50");
   });
 
+  it("carries conversation search anchors and preserves totals without assuming an older Host supports paging", async () => {
+    const queries: URLSearchParams[] = [];
+    const anchor = "i& +/中文";
+    const hit: ConversationSearchResponse["hits"][number] = {
+      itemId: "later",
+      turnId: "t",
+      turnIndex: 3,
+      kind: "note",
+      field: "note",
+      matchCountInItem: 2,
+      snippet: "echo echo",
+      highlights: [
+        [0, 4],
+        [5, 9],
+      ],
+      timestamp: 1,
+    };
+    const response = {
+      agentId: "a1",
+      query: "echo",
+      hits: [hit],
+      totalItems: 402,
+      totalOccurrences: 804,
+      truncated: true,
+    };
+    let body: unknown = { ...response, offset: 200 };
+    const client = createHostClient({
+      baseUrl: "http://host",
+      fetch: async (input) => {
+        queries.push(new URL(String(input)).searchParams);
+        return Response.json(body);
+      },
+    });
+    const search = () =>
+      client.searchConversation!("a1", "echo", {
+        scope: "all",
+        limit: 2,
+        page: "after",
+        anchorItemId: anchor,
+      });
+    expect(await search()).toEqual(body);
+    expect(Object.fromEntries(queries[0]!)).toEqual({
+      q: "echo",
+      scope: "all",
+      limit: "2",
+      page: "after",
+      anchorItemId: anchor,
+    });
+    body = response;
+    expect(await search()).not.toHaveProperty("offset");
+    await client.searchConversation!("a1", "echo");
+    expect(Object.fromEntries(queries[2]!)).toEqual({ q: "echo" });
+    for (const invalid of [
+      { offset: 402 },
+      { offset: 2, query: "stale" },
+      { offset: 2, totalOccurrences: 1 },
+      { offset: 2, hits: [hit, { ...hit, itemId: "b" }, { ...hit, itemId: "c" }] },
+      { offset: 2, hits: [hit, hit] },
+      { offset: 2, hits: [{ ...hit, itemId: anchor }] },
+    ]) {
+      body = { ...response, ...invalid };
+      await expect(search()).rejects.toThrow("Invalid conversation search page");
+    }
+  });
+
   it("supports searchConversation, agentById, conversation({ aroundTurn, afterTurn }), searchAgents flags, and SSE history events", async () => {
     const seenUrls: string[] = [];
     const archivedAgent = makeAgent("a-old", { archived: true, archivedAt: 1_700_000_050_000 });

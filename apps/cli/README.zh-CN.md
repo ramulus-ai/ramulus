@@ -221,6 +221,10 @@ Desktop 与操作者 CLI 共用本机 Host 服务持有的已配对连接记录�
 
 在目标电脑上运行 `ramulus host devices --json` 找到已配对设备。对已拥有完整范围管理权限的设备，使用 `ramulus host device-permissions <id> --host-maintenance on` 开启 [Web 维护 Host](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)，用 `off` 关闭。单独使用该选项会保留原有权限。旧 Host 需先在本机完成升级。
 
+## 等待终端
+
+使用 `ramulus terminal wait <termId> --exit` 等待退出码，或使用 `--pattern <regex>` 匹配输出。若事件流在终端退出前正常结束，CLI 会在短暂退避后从最后已知的游标重新连接。原始超时时限覆盖全部尝试。回放被截断时会清除未完成的匹配，防止将缺口两侧的文字拼成一次命中。
+
 ## 电脑控制输入
 
 运行 `ramulus computer targets --json`，核对应用和窗口 ID，再用 `ramulus computer session open <targetId> --lifecycle task --isolation background_only --json` 创建会话。使用返回的 ID 检查窗口、交接或关闭会话。目标不存在时应报错，不能改用主屏。

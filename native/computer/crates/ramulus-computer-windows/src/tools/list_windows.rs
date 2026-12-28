@@ -56,6 +56,25 @@ impl Tool for ListWindowsTool {
         use ramulus_computer_core::tool_args::ArgsExt;
         let filter_pid = args.opt_u64("pid").map(|v| v as u32);
         let on_screen_only = args.bool_or("on_screen_only", false);
+        // Only the in-process native-pixel adapter can supply this marker.
+        // Stay inside normal list_windows admission (including revocation
+        // and private observation consent). The daemon checks the exact ID
+        // before it can use this one foreground candidate.
+        if cfg!(debug_assertions)
+            && args.get(ramulus_computer_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG) == Some(&Value::Bool(true))
+            && on_screen_only
+            && args.get("app").is_none()
+            && std::env::var("RAMULUS_COMPUTER_EXPERIMENTAL_INPUT_WINDOW").as_deref() == Ok("1")
+        {
+            if let Some(pid) = filter_pid {
+                let candidate =
+                    tokio::task::spawn_blocking(move || crate::win32::windows::focused_input_window(pid)).await;
+                let Ok(candidate) = candidate else {
+                    return ToolResult::error("Window lookup failed");
+                };
+                return input_window_result(candidate);
+            }
+        }
         let (mut windows, pid_to_name) = tokio::task::spawn_blocking(move || {
             let wins = crate::win32::list_windows(filter_pid);
             let procs = crate::win32::list_processes();
@@ -183,6 +202,20 @@ impl Tool for ListWindowsTool {
     }
 }
 
+fn input_window_result(candidate: Option<crate::win32::WindowInfo>) -> ToolResult {
+    let windows = candidate
+        .iter()
+        .map(|w| {
+            json!({
+                "window_id": w.hwnd, "pid": w.pid, "is_on_screen": w.is_on_screen,
+                "app_name": "", "title": "", "z_index": null,
+                "bounds": { "x": w.x, "y": w.y, "width": w.width, "height": w.height }
+            })
+        })
+        .collect::<Vec<_>>();
+    ToolResult::text("").with_structured(json!({ "input_probe": true, "windows": windows }))
+}
+
 fn drop_own_windows(windows: &mut Vec<crate::win32::WindowInfo>, own_pid: u32) {
     windows.retain(|w| w.pid != own_pid);
 }
@@ -191,6 +224,18 @@ fn drop_own_windows(windows: &mut Vec<crate::win32::WindowInfo>, own_pid: u32) {
 mod list_windows_z_index_tests {
     use super::{drop_own_windows, exact_window_ownership_result, z_index_from_front_to_back};
     use crate::win32::WindowInfo;
+
+    #[test]
+    fn focused_input_reply_passes_registry_output_validation() {
+        for candidate in [None, Some(window(71, 19))] {
+            let reply = super::input_window_result(candidate).structured_content.unwrap();
+            assert_eq!(reply["input_probe"], true);
+            assert_eq!(
+                ramulus_computer_contract::validate_success_output("list_windows", reply),
+                Ok(true)
+            );
+        }
+    }
 
     #[test]
     fn explicit_pid_hwnd_guard_refuses_wrong_or_stale_owners() {

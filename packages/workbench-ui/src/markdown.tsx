@@ -14,7 +14,6 @@ import {
   inferGenuiTitleFromHtml,
   isGenuiFenceLang,
   isGenuiHtmlWithinLimit,
-  isIncompleteRamulusDirectiveLine,
   isSafeRamulusHref,
   MAX_GENUI_PER_MESSAGE,
   parseGenuiDirectiveLine,
@@ -40,8 +39,14 @@ import {
   useRef,
 } from "react";
 import { type T, useOptionalT } from "./i18n.tsx";
-import { createInlineMathExtension, createRamulusMarked, matchInlineMathAtStart } from "./markdown-extensions.ts";
+import { createInlineMathExtension, createRamulusMarked } from "./markdown-extensions.ts";
 import { type MarkdownMedia, placeMarkdownMedia } from "./markdown-media.ts";
+import {
+  hasClosingFence,
+  type StreamingBlockState,
+  stabilizeStreamingMarkdownWithMeta,
+  tableWindow,
+} from "./markdown-streaming.ts";
 import { copyIdItem, copyUriItem, fileCopyItems, pathCopyItem } from "./model/entity-copy.ts";
 import { fileReferenceUri, referenceRoot, resolveReferenceWorkspace } from "./model/file-reference.ts";
 import { fileRevealItems } from "./model/file-reveal.ts";
@@ -81,8 +86,9 @@ const LazyInlineHtmlCard = lazy(() =>
 import { InlineMath, isKatexLoaded, renderKatexSync, useKatexReady } from "./workbench/rich/InlineMath.tsx";
 import { LruCache, textRenderCache } from "./workbench/rich/lru.ts";
 import { MermaidDiagram } from "./workbench/rich/MermaidDiagram.tsx";
-import { RichTable } from "./workbench/rich/RichTable.tsx";
+import { RichTable, tableCellTokenKey } from "./workbench/rich/RichTable.tsx";
 import { isRenderableReactFence } from "./workbench/rich/react-fence-check.ts";
+import { continueTableRows, tablePages } from "./workbench/rich/table-rows.ts";
 import { VisualizationReference, visualizationTokenizer } from "./workbench/rich/VisualizationReference.tsx";
 import {
   type FileLocationRange,
@@ -450,466 +456,83 @@ function tokenHasInlineMath(token: Token): boolean {
   return found;
 }
 
-const SINGLE_STAR_BEFORE_RE = /[\s\u3000-\u303f\u4e00-\u9fff\uff00-\uffef（([【「『]/;
-
-/**
- * Finds the start index of the active inline-formatting block at the tail of `out`:
- * - For GFM table rows (`| ...`), restricts stabilization to the active trailing cell after the last `|`
- *   so an unclosed `**` never leaks across cell boundaries.
- * - For paragraphs, list items, and blockquotes, walks back across single-newline soft wraps while
- *   stopping at blank lines, fenced blocks, headings, HRs, list starts, or preceding table rows.
- */
-function findActiveInlineStart(out: string): number {
-  const lastNl = out.lastIndexOf("\n");
-  const lastLine = lastNl >= 0 ? out.slice(lastNl + 1) : out;
-  if (/^[ \t]{0,3}\|/.test(lastLine)) {
-    const lineStart = lastNl + 1;
-    let lastPipe = -1;
-    for (let i = out.length - 1; i >= lineStart; i--) {
-      if (out[i] === "|" && (i === lineStart || out[i - 1] !== "\\")) {
-        lastPipe = i;
-        break;
-      }
-    }
-    return lastPipe >= 0 ? lastPipe + 1 : lineStart;
-  }
-
-  let blockStart = lastNl >= 0 ? lastNl + 1 : 0;
-  let cursor = lastNl;
-  while (cursor > 0) {
-    const prevNl = out.lastIndexOf("\n", cursor - 1);
-    const line = out.slice(prevNl + 1, cursor);
-    const trimmed = line.replace(/^[ \t]{0,3}/, "");
-    if (!trimmed) break;
-    if (/^(?:`{3,}|~{3,})/.test(trimmed)) break;
-    if (/^#{1,6}(?:[ \t]|$)/.test(trimmed)) break;
-    if (/^(?:[-*_][ \t]*){3,}$/.test(trimmed)) break;
-    if (/^\|/.test(trimmed)) break;
-    blockStart = prevNl + 1;
-    if (/^(?:[*+-]|\d+[.)])[ \t]+/.test(trimmed)) break;
-    cursor = prevNl;
-  }
-  return blockStart;
-}
-
-function stabilizeInlineSegment(segment: string): string {
-  if (!segment) return segment;
-
-  // 1. Pair multi-backtick inline code spans per CommonMark (respecting `\` escapes outside code).
-  let seg = segment;
-  const protectedRanges: Array<[number, number]> = [];
-  {
-    let i = 0;
-    while (i < seg.length) {
-      if (seg[i] === "\\") {
-        i += 2;
-        continue;
-      }
-      if (seg[i] !== "`") {
-        i++;
-        continue;
-      }
-      let ticks = 0;
-      while (i + ticks < seg.length && seg[i + ticks] === "`") ticks++;
-      const closer = "`".repeat(ticks);
-      let scan = i + ticks;
-      let closeIdx = -1;
-      while (scan < seg.length) {
-        const hit = seg.indexOf(closer, scan);
-        if (hit < 0) break;
-        const beforeTick = hit > 0 && seg[hit - 1] === "`";
-        const afterTick = seg[hit + ticks] === "`";
-        if (!beforeTick && !afterTick) {
-          closeIdx = hit;
-          break;
-        }
-        scan = hit + 1;
-      }
-      if (closeIdx >= 0) {
-        protectedRanges.push([i, closeIdx + ticks]);
-        i = closeIdx + ticks;
-      } else {
-        // Unclosed inline code span: avoid emitting empty `` (literal backticks in CommonMark).
-        const afterOpen = seg.slice(i + ticks);
-        if (!afterOpen) {
-          seg = seg.slice(0, i);
-        } else {
-          let trailingTicks = 0;
-          while (trailingTicks < afterOpen.length && afterOpen[afterOpen.length - 1 - trailingTicks] === "`") {
-            trailingTicks++;
-          }
-          if (trailingTicks > 0 && trailingTicks < ticks) {
-            seg = `${seg}${"`".repeat(ticks - trailingTicks)}`;
-          } else {
-            seg = `${seg}${closer}`;
-          }
-          protectedRanges.push([i, seg.length]);
-        }
-        break;
-      }
-    }
-  }
-
-  const findProtectedRange = (idx: number): [number, number] | undefined =>
-    protectedRanges.find(([s, e]) => idx >= s && idx < e);
-
-  // Also protect completed inline `$...$` / `\(...\)` math spans so `*` inside math never trips emphasis balancing.
-  if (seg.includes("$") || seg.includes("\\(")) {
-    for (let i = 0; i < seg.length; ) {
-      const existing = findProtectedRange(i);
-      if (existing) {
-        i = existing[1];
-        continue;
-      }
-      if (seg[i] === "\\") {
-        if (seg[i + 1] === "(") {
-          const prevCh = i > 0 ? (seg[i - 1] ?? "") : "";
-          const hit = matchInlineMathAtStart(seg.slice(i), prevCh);
-          if (hit) {
-            protectedRanges.push([i, i + hit.raw.length]);
-            i += hit.raw.length;
-            continue;
-          }
-        }
-        i += 2;
-        continue;
-      }
-      if (seg[i] === "$") {
-        const prevCh = i > 0 ? (seg[i - 1] ?? "") : "";
-        const hit = matchInlineMathAtStart(seg.slice(i), prevCh);
-        if (hit) {
-          protectedRanges.push([i, i + hit.raw.length]);
-          i += hit.raw.length;
-          continue;
-        }
-      }
-      i++;
-    }
-  }
-
-  // 2. Incomplete markdown link/image `[label](https://...` outside protected spans -> close paren linearly.
-  const openLinkIdx = seg.lastIndexOf("](");
-  if (openLinkIdx > 0 && !findProtectedRange(openLinkIdx)) {
-    const openBracket = seg.lastIndexOf("[", openLinkIdx - 1);
-    if (
-      openBracket >= 0 &&
-      !findProtectedRange(openBracket) &&
-      !seg.slice(openBracket + 1, openLinkIdx).includes("]") &&
-      !/[)\s]/.test(seg.slice(openLinkIdx + 2))
-    ) {
-      seg = `${seg})`;
-    }
-  }
-
-  // 3. Linear delimiter-stack scan for `*` / `**` / `***` and `~~` outside code/math/escapes/list-markers.
-  // Preserve trailing whitespace so synthetic closers insert right before spaces/newlines (CommonMark rule).
-  const wsMatch = /([ \t\n]+)$/.exec(seg);
-  const trailingWs = wsMatch?.[1] ?? "";
-  let body = trailingWs ? seg.slice(0, -trailingWs.length) : seg;
-
-  const bulletStarIndices = new Set<number>();
-  {
-    let lineStart = 0;
-    while (lineStart < body.length) {
-      const nl = body.indexOf("\n", lineStart);
-      const lineEnd = nl < 0 ? body.length : nl;
-      const line = body.slice(lineStart, lineEnd);
-      const m = /^[ \t]{0,3}(?:>[ \t]?)*[ \t]{0,3}(\*)[ \t]+/.exec(line);
-      if (m) {
-        bulletStarIndices.add(lineStart + m[0].indexOf("*"));
-      }
-      if (nl < 0) break;
-      lineStart = nl + 1;
-    }
-  }
-
-  const starStack: Array<{ len: number; pos: number }> = [];
-  let strikeOpenPos = -1;
-
-  for (let i = 0; i < body.length; ) {
-    const range = findProtectedRange(i);
-    if (range) {
-      i = range[1];
-      continue;
-    }
-    if (body[i] === "\\") {
-      i += 2;
-      continue;
-    }
-    if (body[i] === "~" && body[i + 1] === "~") {
-      let run = 0;
-      while (i + run < body.length && body[i + run] === "~") run++;
-      if (run === 2) {
-        const prev = i > 0 ? (body[i - 1] ?? "") : "";
-        const next = i + 2 < body.length ? (body[i + 2] ?? "") : "";
-        if (strikeOpenPos >= 0 && prev && !/\s/.test(prev)) {
-          strikeOpenPos = -1;
-        } else if (strikeOpenPos < 0 && (!next || !/\s/.test(next))) {
-          strikeOpenPos = i;
-        }
-      }
-      i += run;
-      continue;
-    }
-    if (body[i] === "*") {
-      let run = 0;
-      while (i + run < body.length && body[i + run] === "*") run++;
-      if (run === 1 && bulletStarIndices.has(i)) {
-        i += 1;
-        continue;
-      }
-      if (run >= 1 && run <= 3) {
-        const prev = i > 0 ? (body[i - 1] ?? "") : "";
-        const next = i + run < body.length ? (body[i + run] ?? "") : "";
-        const atEnd = i + run === body.length;
-        const prevIsWs = !prev || /\s/.test(prev);
-        const nextIsWs = !next || /\s/.test(next);
-
-        if (atEnd) {
-          if (starStack.length === 0) {
-            if (run >= 2 || !prev || SINGLE_STAR_BEFORE_RE.test(prev)) {
-              body = body.slice(0, i);
-              break;
-            }
-          } else {
-            const top = starStack[starStack.length - 1];
-            if (prevIsWs) {
-              body = body.slice(0, i);
-              break;
-            }
-            if (top && top.len === run) {
-              starStack.pop();
-            } else if (top && top.len > run) {
-              body = `${body}${"*".repeat(top.len - run)}`;
-              starStack.pop();
-              break;
-            } else {
-              let rem = run;
-              while (rem > 0 && starStack.length > 0) {
-                const peek = starStack[starStack.length - 1];
-                if (!peek || peek.len > rem) break;
-                rem -= peek.len;
-                starStack.pop();
-              }
-              const cur = starStack[starStack.length - 1];
-              if (rem > 0 && cur) {
-                body = `${body}${"*".repeat(cur.len - rem)}`;
-                starStack.pop();
-                break;
-              }
-            }
-          }
-          i += run;
-          continue;
-        }
-
-        const canClose = !prevIsWs;
-        const canOpen = !nextIsWs && (run >= 2 || !prev || SINGLE_STAR_BEFORE_RE.test(prev));
-
-        let rem = run;
-        if (canClose && starStack.length > 0) {
-          const top = starStack[starStack.length - 1];
-          const second = starStack[starStack.length - 2];
-          if (top && top.len === rem) {
-            starStack.pop();
-            rem = 0;
-          } else if (rem === 3 && top && second && top.len + second.len === 3) {
-            starStack.pop();
-            starStack.pop();
-            rem = 0;
-          } else if (top && top.len === 3 && (rem === 1 || rem === 2)) {
-            top.len -= rem;
-            rem = 0;
-          }
-        }
-        if (rem > 0 && canOpen) {
-          starStack.push({ len: rem, pos: i });
-        }
-      }
-      i += run;
-      continue;
-    }
-    i++;
-  }
-
-  if (strikeOpenPos >= 0) {
-    if (strikeOpenPos + 2 === body.length) {
-      body = body.slice(0, strikeOpenPos);
-    } else if (body.endsWith("~") && !body.endsWith("~~")) {
-      body = `${body}~`;
-    } else {
-      body = `${body}~~`;
-    }
-  }
-
-  while (starStack.length > 0) {
-    const top = starStack.pop();
-    if (!top) break;
-    if (top.pos + top.len === body.length) {
-      body = body.slice(0, top.pos);
-    } else {
-      body = `${body}${"*".repeat(top.len)}`;
-    }
-  }
-
-  return body + trailingWs;
-}
-
-/**
- * Returns true when a fenced Markdown code block's raw source ends with a real matching closing fence
- * (as opposed to hitting EOF without a closing fence). Indented code blocks return true.
- */
-export function hasClosingFence(rawBlock: string): boolean {
-  if (!rawBlock) return false;
-  const open = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(rawBlock);
-  if (!open?.[1]) return true;
-  // Only the last nonblank line can close the block. Avoid allocating a
-  // string per line for the entire body just to compare the two delimiters.
-  let end = rawBlock.length;
-  while (end > 0) {
-    let start = end;
-    while (start > 0 && rawBlock[start - 1] !== "\n" && rawBlock[start - 1] !== "\r") start--;
-    if (start === 0) return false;
-    const line = rawBlock.slice(start, end);
-    if (line.trim()) {
-      const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      return !!close?.[1] && close[1].startsWith(open[1]);
-    }
-    end = start - 1;
-  }
-  return false;
-}
-
-interface StreamingBlockState {
-  source: string;
-  openFenceChar: "`" | "~" | null;
-  openFenceLen: number;
-  mathOpen: boolean;
-  bracketMathOpen: boolean;
-}
-
-/**
- * Stabilizes streaming Markdown and reports whether an open trailing code fence was synthetically closed.
- */
-export function stabilizeStreamingMarkdownWithMeta(
-  src: string,
-  cursor?: { current: StreamingBlockState | null },
-): {
-  text: string;
-  syntheticFenceClosed: boolean;
-} {
-  if (!src) return { text: src, syntheticFenceClosed: false };
-  const out = src;
-
-  // 1. Scan lines tracking exact CommonMark fence char & length AND display math (`$$` / `\[`) outside fences.
-  const prior = cursor?.current && out.startsWith(cursor.current.source) ? cursor.current : null;
-  let openFenceChar = prior?.openFenceChar ?? null;
-  let openFenceLen = prior?.openFenceLen ?? 0;
-  let mathOpen = prior?.mathOpen ?? false;
-  let bracketMathOpen = prior?.bracketMathOpen ?? false;
-  const rest = out.slice(prior?.source.length ?? 0);
-  const lines = openFenceChar || /`{3}|~{3}|\$\$|\\[[\]]/.test(rest) ? rest.split("\n") : [];
-  for (const [index, line] of lines.entries()) {
-    if (cursor && index === lines.length - 1) {
-      cursor.current = {
-        source: out.slice(0, out.length - line.length),
-        openFenceChar,
-        openFenceLen,
-        mathOpen,
-        bracketMathOpen,
-      };
-    }
-    const trimmed = line.replace(/^[ \t]{0,3}/, "");
-    if (openFenceChar) {
-      const closeRe = openFenceChar === "`" ? /^(`{3,})[ \t]*$/ : /^(~{3,})[ \t]*$/;
-      const m = closeRe.exec(trimmed);
-      if (m?.[1] && m[1].length >= openFenceLen) {
-        openFenceChar = null;
-        openFenceLen = 0;
-      }
-      continue;
-    }
-    const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
-    if (openMatch?.[1]) {
-      const ch = openMatch[1][0] as "`" | "~";
-      const info = openMatch[2] ?? "";
-      // Backtick fences cannot contain backticks in their info string (CommonMark rule).
-      if (ch === "~" || !info.includes("`")) {
-        openFenceChar = ch;
-        openFenceLen = openMatch[1].length;
-        continue;
-      }
-    }
-    if (/^\$\$[ \t]*$/.test(trimmed)) {
-      mathOpen = !mathOpen;
-    } else if (!mathOpen) {
-      if (/^\\\[[ \t]*$/.test(trimmed)) bracketMathOpen = true;
-      else if (bracketMathOpen && /^\\\][ \t]*$/.test(trimmed)) bracketMathOpen = false;
-    }
-  }
-  if (openFenceChar) {
-    // A closing fence may arrive a character at a time. Complete its prefix
-    // in place so it never flashes as an extra line of code before disappearing.
-    const fence = openFenceChar.repeat(openFenceLen);
-    const last = lines.at(-1) ?? "";
-    const marker = last.replace(/^[ \t]{0,3}/, "");
-    const partial = marker.length < openFenceLen && fence.startsWith(marker);
-    const body = partial ? out.slice(0, out.length - last.length) : `${out}\n`;
-    return { text: body + fence, syntheticFenceClosed: true };
-  }
-  if (mathOpen) {
-    return { text: `${out}\n$$`, syntheticFenceClosed: false };
-  }
-  if (bracketMathOpen) {
-    return { text: `${out}\n\\]`, syntheticFenceClosed: false };
-  }
-
-  // 2. Guard block-prefix flickers on the trailing line (fences, Setext underlines, empty headings/HRs, directives).
-  const lastNl = out.lastIndexOf("\n");
-  const head = lastNl >= 0 ? out.slice(0, lastNl + 1) : "";
-  const tailLine = lastNl >= 0 ? out.slice(lastNl + 1) : out;
-
-  if (/^[ \t]{0,3}(?:`{1,2}|~{1,2})$/.test(tailLine)) {
-    return { text: head, syntheticFenceClosed: false };
-  }
-
-  const hasPrevNonBlankLine = head.length > 0 && !/\n[ \t]*\n$/.test(head);
-  if (hasPrevNonBlankLine && /^[ \t]{0,3}(?:[-=]+[ \t]*|-[ \t]+)$/.test(tailLine)) {
-    return { text: head, syntheticFenceClosed: false };
-  }
-
-  const isFreshBlockLine = head === "" || /\n[ \t]*\n$/.test(head);
-  if (
-    isFreshBlockLine &&
-    (/^[ \t]{0,3}#{1,6}[ \t]*$/.test(tailLine) || /^[ \t]{0,3}(?:[-*_][ \t]*){1,2}$/.test(tailLine))
-  ) {
-    return { text: head, syntheticFenceClosed: false };
-  }
-
-  if (isIncompleteRamulusDirectiveLine(tailLine)) {
-    return { text: head, syntheticFenceClosed: false };
-  }
-
-  // 3. Stabilize inline delimiters across the active paragraph/list-item/table-cell segment (linear-time, no ReDoS).
-  const inlineStart = findActiveInlineStart(out);
-  return {
-    text: out.slice(0, inlineStart) + stabilizeInlineSegment(out.slice(inlineStart)),
-    syntheticFenceClosed: false,
-  };
-}
-
-/**
- * Gracefully auto-closes dangling streaming syntax (fences, `$$` math blocks, inline backticks,
- * bold `**` / `***`, italic `*`, strikethrough `~~`, incomplete links) so mid-token streaming
- * never flashes raw syntax across soft line wraps, lists, or table cells.
- */
-export function stabilizeStreamingMarkdown(src: string): string {
-  return stabilizeStreamingMarkdownWithMeta(src).text;
-}
+export {
+  hasClosingFence,
+  stabilizeStreamingMarkdown,
+  stabilizeStreamingMarkdownWithMeta,
+} from "./markdown-streaming.ts";
 
 interface MarkdownPrefix {
   source: string;
   blocks: MarkdownBlockToken[];
+  table?: Tokens.Table | undefined;
+}
+
+// Marked includes a single newline in the heading's raw text. Inserting a
+// blank line moves that newline into a space token, invalidating the split.
+function endsWithHeadingLine(blocks: MarkdownBlockToken[]): boolean {
+  const last = blocks.at(-1);
+  return last?.token.type === "heading" && last.raw.endsWith("\n");
+}
+
+// Marked resets raw HTML mode per cell, but an inline anchor can leave
+// inLink set for later cells (including bare URLs). Ordinary comparisons,
+// code, autolinks and other tags don't carry that state between rows.
+const MAY_OPEN_INLINE_ANCHOR = /<a\s/i;
+
+// Let the normal GFM tokenizer handle pipes, padding and alignment. It calls
+// inline once per cell in row order. Keep only exact, same-column matches in
+// the header and the one unfinished row. All other cells use the regular
+// queue, including our CJK and math extensions.
+class TableContinuationLexer extends marked.Lexer {
+  private position = 0;
+  private header?: Tokens.TableCell[] | undefined;
+  private partial?: Tokens.TableCell[] | undefined;
+
+  lexTable(source: string, header: Tokens.TableCell[], partial: Tokens.TableCell[] | undefined) {
+    this.header = header;
+    this.partial = partial;
+    try {
+      return this.lex(source);
+    } finally {
+      // Marked can keep a reference to its most recent lexer in the tokenizer.
+      this.header = this.partial = undefined;
+    }
+  }
+
+  override inline(src: string, tokens?: Token[]): Token[] {
+    if (this.header && !tokens) {
+      const i = this.position++;
+      const prior = i < this.header.length ? this.header[i] : this.partial?.[i - this.header.length];
+      if (prior?.text === src) return prior.tokens;
+    }
+    return super.inline(src, tokens);
+  }
+}
+
+// A single trailing GFM table can keep its fully terminated body rows.
+// Re-lex the header and unfinished line with the same lexer. Any ambiguity
+// (definitions, HTML lexer state, another block, a rewritten prefix, or a
+// synthetic closing delimiter crossing a newline) takes the ordinary path.
+function continueTable(tail: string, previous: Tokens.Table): Tokens.Table | undefined {
+  const raw = previous.raw;
+  if (tail === raw) return previous;
+  const window = tableWindow(tail, previous);
+  if (!window) return;
+  const { closed, source } = window;
+  // Marked strips a trailing whitespace-only line from the row list even
+  // when that line is still present in raw. It has no row to replace.
+  const count = previous.rows.length - Number(/[^ \t]/.test(raw.slice(closed)));
+  if (count < 0) return;
+  const remaining = tail.slice(closed);
+  // GFM permits rows without an outer pipe. Let the same lexer decide
+  // whether the new lines still belong to the table. A blank line ends it.
+  if (!remaining || /^[ \t]*\n/.test(remaining)) return;
+  const lexer = new TableContinuationLexer(marked.defaults);
+  const tokens = lexer.lexTable(source, previous.header, previous.rows[count]);
+  const table = tokens[0];
+  if (tokens.length !== 1 || table?.type !== "table" || table.raw !== source) return;
+  return { ...previous, raw: tail, rows: continueTableRows(previous.rows, count, table.rows) };
 }
 
 /** Splits Markdown into top-level renderable blocks while preserving reference-link definitions. */
@@ -917,6 +540,7 @@ export function lexMarkdownBlocks(
   src: string,
   prefix?: MarkdownPrefix,
   renderVisualizations = false,
+  streaming = true,
 ): {
   blocks: MarkdownBlockToken[];
   links: MarkdownLinks;
@@ -926,16 +550,31 @@ export function lexMarkdownBlocks(
     if (prefix) {
       prefix.source = "";
       prefix.blocks = [];
+      prefix.table = undefined;
     }
     return { blocks: [], links: EMPTY_LINKS, linksKey: "" };
   }
   const mayDefineLinks = prefix && src.includes("]:");
-  const reuse = prefix && src.startsWith(prefix.source) && !(mayDefineLinks && prefix.source.includes("["));
+  const reuse =
+    prefix &&
+    src.slice(0, prefix.source.length) === prefix.source &&
+    !(mayDefineLinks && prefix.source.includes("[")) &&
+    !(endsWithHeadingLine(prefix.blocks) && /^[ \t]*(?:[\r\n]|$)/.test(src.slice(prefix.source.length)));
   let offset = reuse ? prefix.source.length : 0;
   const tail = src.slice(offset);
   const hasVis = renderVisualizations && tail.includes("\uE200");
   const hasGenui = tail.includes("::genui{");
   const lexer = hasVis ? conversationMarkdown : hasGenui ? genuiMarkdown : marked;
+  const cacheTable = prefix && lexer === marked && !tail.includes("\r") && !MAY_OPEN_INLINE_ANCHOR.test(tail);
+  const previous = reuse && cacheTable ? prefix?.table : undefined;
+  if (prefix) prefix.table = undefined;
+  if (prefix && previous) {
+    const table = continueTable(tail, previous);
+    if (table) {
+      if (streaming) prefix.table = table;
+      return { blocks: [...prefix.blocks, { raw: tail, token: table }], links: EMPTY_LINKS, linksKey: "" };
+    }
+  }
   const tokens = lexer.lexer(tail);
   const blocks: MarkdownBlockToken[] = reuse ? prefix.blocks.slice() : [];
   let cacheable = Boolean(prefix);
@@ -943,11 +582,16 @@ export function lexMarkdownBlocks(
   let boundary = offset;
   let blockCount = blocks.length;
   for (const token of tokens) {
-    // Only checkpoint source-aligned top-level blocks separated by a real blank line.
+    // Only checkpoint source-aligned top-level blocks at a known boundary.
     // A list or indented code can continue across blank lines. HTML and reference
     // syntax can carry lexer state into other blocks. Leave those to the full lexer.
     if (cacheable && !src.startsWith(token.raw, offset)) cacheable = false;
     if (cacheable) {
+      // A parsed heading closes before a table even without a blank line.
+      if (token.type === "table" && endsWithHeadingLine(blocks)) {
+        boundary = offset;
+        blockCount = blocks.length;
+      }
       offset += token.raw.length;
       if (token.type === "space") {
         if (closedBlock && /^\n{2,}$/.test(token.raw)) {
@@ -959,7 +603,11 @@ export function lexMarkdownBlocks(
         closedBlock =
           fenced || ["paragraph", "heading", "hr", "table", "blockquote", "genuiDirective"].includes(token.type);
         cacheable =
-          fenced || (token.type !== "html" && !/\r/.test(token.raw) && !(mayDefineLinks && token.raw.includes("[")));
+          fenced ||
+          (token.type !== "html" &&
+            !/\r/.test(token.raw) &&
+            !MAY_OPEN_INLINE_ANCHOR.test(token.raw) &&
+            !(mayDefineLinks && token.raw.includes("[")));
       }
     }
     if (token.type === "space" || token.type === "def") continue;
@@ -969,11 +617,23 @@ export function lexMarkdownBlocks(
     prefix.source = src.slice(0, boundary);
     prefix.blocks = blocks.slice(0, blockCount);
   }
+  const last = blocks.at(-1)?.token;
   const links = tokens.links;
   const linkKeys = Object.keys(links);
-  const linksKey = linkKeys.length
-    ? linkKeys.map((k) => `${k}=${links[k]?.href ?? ""}:${links[k]?.title ?? ""}`).join("|")
-    : "";
+  // A literal "]:" in a cell is not a definition. Only keep a complete,
+  // source-aligned trailing table with no actual reference dependencies.
+  if (
+    prefix &&
+    streaming &&
+    cacheTable &&
+    !linkKeys.length &&
+    last?.type === "table" &&
+    last.raw === src.slice(prefix.source.length)
+  ) {
+    prefix.table = last as Tokens.Table;
+  }
+  // Keep field boundaries unambiguous even when URLs or titles contain colons or pipes.
+  const linksKey = linkKeys.length ? JSON.stringify(links) : "";
   return { blocks, links: linkKeys.length ? links : EMPTY_LINKS, linksKey };
 }
 
@@ -1231,6 +891,36 @@ function canLinkInlineCode(value: string): boolean {
   );
 }
 
+function inlineCodeNeedsFiles(tokens: Token[]): boolean {
+  let found = false;
+  void marked.walkTokens(tokens, (child) => {
+    if (child.type === "codespan" && child.text.length >= 2 && child.text.length <= 260) {
+      found ||= canLinkInlineCode(child.text.trim());
+    }
+  });
+  return found;
+}
+
+// Completed rows retain their token arrays while streaming. This predicate
+// only checks syntax, never the contents of a particular workspace.
+const rowFileHints = new WeakMap<Tokens.TableCell[], boolean>();
+function rowNeedsFiles(row: Tokens.TableCell[]): boolean {
+  const prior = rowFileHints.get(row);
+  if (prior !== undefined) return prior;
+  const found = row.some((cell) => inlineCodeNeedsFiles(cell.tokens));
+  rowFileHints.set(row, found);
+  return found;
+}
+
+const pageFileHints = new WeakMap<Tokens.Table["rows"], boolean>();
+function pageNeedsFiles(rows: Tokens.Table["rows"]): boolean {
+  const prior = pageFileHints.get(rows);
+  if (prior !== undefined) return prior;
+  const found = rows.some(rowNeedsFiles);
+  pageFileHints.set(rows, found);
+  return found;
+}
+
 function mayNeedWorkspaceFiles({ raw, token }: MarkdownBlockToken): boolean {
   if (token.type === "code") return false;
   if (/<code>/i.test(raw)) {
@@ -1239,13 +929,11 @@ function mayNeedWorkspaceFiles({ raw, token }: MarkdownBlockToken): boolean {
     }
   }
   if (!raw.includes("`")) return false;
-  let found = false;
-  void marked.walkTokens([token], (child) => {
-    if (child.type === "codespan" && child.text.length >= 2 && child.text.length <= 260) {
-      found ||= canLinkInlineCode(child.text.trim());
-    }
-  });
-  return found;
+  if (token.type === "table") {
+    const table = token as Tokens.Table;
+    return rowNeedsFiles(table.header) || tablePages(table.rows).some(pageNeedsFiles);
+  }
+  return inlineCodeNeedsFiles([token]);
 }
 
 const RAMULUS_ANCHOR_RE = /<a\b([^>]*\bdata-ramulus-href="([^"]+)"[^>]*)>([\s\S]*?)<\/a>/gi;
@@ -1774,6 +1462,7 @@ const PLAIN_CELL_TEXT_RE = /^[\p{L}\p{M}\p{N} ,%()+/]+$/u;
 
 function renderInlineCellHtml(
   raw: string,
+  tokens: Token[],
   allowFileLinks: boolean,
   knownFiles?: ReadonlySet<string> | null,
   fileCtx?: InlineFileContext,
@@ -1783,17 +1472,18 @@ function renderInlineCellHtml(
   if (!raw) return "";
   // Common labels and counts contain no HTML syntax, GFM autolinks, or entity IDs.
   if (PLAIN_CELL_TEXT_RE.test(raw)) return raw;
-  const mathTag = renderMath ? (isKatexLoaded() ? "m1" : "m0") : "m-";
-  const cacheKey = `${allowFileLinks ? "1" : "0"}:${mathTag}:${knownFilesTag(knownFiles)}:${fileContextTag(fileCtx)}:${entityTagForRaw(raw, entityIndex)}\0${raw}`;
+  const mayHaveMath = raw.includes("$") || raw.includes("\\(");
+  const mathTag = renderMath && mayHaveMath ? (isKatexLoaded() ? "m1" : "m0") : "m-";
+  const cacheKey = `${allowFileLinks ? "1" : "0"}:${mathTag}:${knownFilesTag(knownFiles)}:${fileContextTag(fileCtx)}:${entityTagForRaw(raw, entityIndex)}\0${tableCellTokenKey(tokens)}`;
   const cached = cellHtmlCache.get(cacheKey);
   if (cached !== undefined) return cached;
   const { html, pendingMath } = withInlineMathHydration(
     renderMath,
-    () => marked.parseInline(raw) as string,
+    () => marked.Parser.parseInline(tokens, marked.defaults),
     (rawHtml) =>
       enhanceRenderedHtml(sanitizeInlineMarkdownHtml(rawHtml), allowFileLinks, knownFiles, fileCtx, entityIndex),
   );
-  if (renderMath && !pendingMath) cellHtmlCache.set(cacheKey, html);
+  if (!mayHaveMath || (renderMath && !pendingMath)) cellHtmlCache.set(cacheKey, html);
   return html;
 }
 
@@ -2502,12 +2192,15 @@ const MarkdownBlock = memo(
       [isBlockStreaming, token],
     );
     const katexReady = useKatexReady(blockHasInlineMath);
+    // Ending a stream changes rendering only for tables with actual math.
+    // Keep the callback stable so ordinary settled cells retain their DOM.
+    const tableMathReady = blockHasInlineMath && katexReady;
     const renderTableCellHtml = useCallback(
-      (raw: string) => {
-        void katexReady;
-        return renderInlineCellHtml(raw, allowFileLinks, knownFiles, fileCtx, entityIndex, !isBlockStreaming);
+      (raw: string, tokens: Token[]) => {
+        void tableMathReady;
+        return renderInlineCellHtml(raw, tokens, allowFileLinks, knownFiles, fileCtx, entityIndex, blockHasInlineMath);
       },
-      [allowFileLinks, entityIndex, fileCtx, isBlockStreaming, katexReady, knownFiles],
+      [allowFileLinks, blockHasInlineMath, entityIndex, fileCtx, tableMathReady, knownFiles],
     );
     const requestFiles = useContext(WorkspaceFileLookupContext);
     useEffect(() => {
@@ -2961,7 +2654,7 @@ const MarkdownBody = memo(function MarkdownBody({
     const prev = envelopeScanRef.current;
     // Incremental O(1) check during streaming appends: if the prior prefix had zero protocol envelopes,
     // only check the newly appended tail (+ 64-char overlap covering all opener tags) before scanning full text.
-    if (prev && !prev.hadEnvelope && raw.length >= prev.source.length && raw.startsWith(prev.source)) {
+    if (prev && !prev.hadEnvelope && raw.slice(0, prev.source.length) === prev.source) {
       if (raw.length === prev.source.length) return null;
       const tail = raw.slice(Math.max(0, prev.source.length - 64));
       if (!tail.includes("<") && !tail.includes("ramulus:human:")) {
@@ -3000,21 +2693,20 @@ const MarkdownBody = memo(function MarkdownBody({
     if (!effectiveStreaming) {
       visibleText = smoothed;
     } else {
-      const settledPrefix = prefix.current.source;
-      if (settledPrefix && smoothed.startsWith(settledPrefix)) {
-        const res = stabilizeStreamingMarkdownWithMeta(smoothed.slice(settledPrefix.length), blockScan);
-        visibleText = settledPrefix + res.text;
-        syntheticFenceClosed = res.syntheticFenceClosed;
-      } else {
-        const res = stabilizeStreamingMarkdownWithMeta(smoothed, blockScan);
-        visibleText = res.text;
-        syntheticFenceClosed = res.syntheticFenceClosed;
-      }
+      const reuse = smoothed.slice(0, prefix.current.source.length) === prefix.current.source;
+      const settledPrefix = reuse ? prefix.current.source : "";
+      const res = stabilizeStreamingMarkdownWithMeta(
+        smoothed.slice(settledPrefix.length),
+        blockScan,
+        reuse ? prefix.current.table : undefined,
+      );
+      visibleText = settledPrefix + res.text;
+      syntheticFenceClosed = res.syntheticFenceClosed;
     }
     // On completion the settled prefix has already been lexed. The lexer
     // validates the source and reference definitions before reusing it.
-    const checkpoint = effectiveStreaming || prefix.current.source ? prefix.current : undefined;
-    const parsed = lexMarkdownBlocks(visibleText, checkpoint, renderVisualizations);
+    const checkpoint = effectiveStreaming || prefix.current.source || prefix.current.table ? prefix.current : undefined;
+    const parsed = lexMarkdownBlocks(visibleText, checkpoint, renderVisualizations, effectiveStreaming);
     const result = { ...parsed, settled: prefix.current.blocks, tailFenceSyntheticallyClosed: syntheticFenceClosed };
     workbenchPerfEnd("markdownRender", startedAt, { count: smoothed.length, changed: result.blocks.length });
     return result;

@@ -165,6 +165,40 @@ function scenario(text) {
       isError: false,
     });
     settle("stop");
+  } else if (text === "nested-progress") {
+    const tool = { toolCallId: "outer", toolName: "codemode" };
+    const calls = Array.from({ length: 128 }, (_, i) => ({ id: `call-${i}`, name: "bash", status: "running" }));
+    const progress = (value = "") =>
+      send({
+        type: "tool_execution_update",
+        ...tool,
+        partialResult: { content: [{ type: "text", text: value }], details: { calls } },
+      });
+    send({ type: "tool_execution_start", ...tool, args: {} });
+    progress();
+    for (let i = 0; i < 1000; i++) progress();
+    progress("first");
+    calls.reverse();
+    progress("first");
+    send({
+      type: "tool_execution_end",
+      toolCallId: "call-127",
+      parentToolCallId: "outer",
+      toolName: "bash",
+      isError: true,
+      result: { content: [{ type: "text", text: "failed to read" }] },
+    });
+    // Stale "running" status cannot erase an observed failure.
+    progress("first second");
+    for (const call of calls.slice(1)) call.status = "ok";
+    send({
+      type: "tool_execution_end",
+      ...tool,
+      isError: true,
+      result: { details: { calls }, content: [{ type: "text", text: "first second" }] },
+    });
+    progress("late");
+    settle("stop");
   } else if (text === "approve") {
     ui({ id: "ui-1", method: "confirm", title: "Allow bash?", message: "rm -rf build" }, (r) => {
       send({ type: "tool_execution_start", toolCallId: "tc2", toolName: "bash", args: { command: "rm -rf build" } });

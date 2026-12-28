@@ -25,8 +25,9 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
-import java.util.concurrent.Executors;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
@@ -47,6 +48,12 @@ final class FrontendPatches {
   private boolean selected;
   private boolean trial;
   private File active;
+  private Pending pending;
+  private long generation;
+
+  private record Checked(JSONObject pointer, File site) {}
+  private record Pending(String raw, String phase, int cohort, FrontendStartupProbe sample,
+      CompletableFuture<Checked> result) {}
 
   static SharedPreferences preferences(Context context) {
     return context.getSharedPreferences("ramulus-frontend-v1", Context.MODE_PRIVATE);
@@ -114,35 +121,101 @@ final class FrontendPatches {
     return p.getLong("issued") <= now && now < p.getLong("expires");
   }
 
-  void prepare(Bridge.Builder builder) {
+  // Runs without an Activity or a Bridge. A valid but ineligible receipt stays recoverable.
+  private Checked verify(String raw, String phase, int cohort, FrontendStartupProbe probe) throws Exception {
+    JSONObject p = authenticate(raw);
+    if (p.isNull("digest") || cohort >= p.getInt("percent") || ("staged".equals(phase) && !fresh(p)))
+      return new Checked(p, null);
+    File slot = new File(root, p.getString("digest"));
+    if (probe != null) probe.archiveBytes = p.getLong("bytes");
+    return new Checked(p, FrontendArchive.check(slot, p.getString("index"), probe));
+  }
+
+  private void install(Checked checked, String phase, FrontendStartupProbe probe) throws Exception {
+    require(checked != null);
+    if (checked.site() == null) return;
+    if ("staged".equals(phase)) {
+      if (!fresh(checked.pointer())) return;
+      require(prefs.edit().putString(field("phase"),"trial").commit());
+      trial = true;
+    }
+    active = checked.site();
+    if (probe != null) probe.verified();
+  }
+
+  FrontendLaunch prepare(Bridge.Builder builder, FrontendStartupProbe probe) {
+    generation++;
     // Keep one resource tree per process, including activity recreation.
     if (!selected) {
       selected = true;
       try {
-        if (!enabled()) return;
+        if (!enabled()) return null;
         String raw = prefs.getString(field("receipt"), null);
-        if (raw == null) return;
-        JSONObject p = authenticate(raw);
+        if (raw == null) return null;
         String phase = prefs.getString(field("phase"), "");
         if ("trial".equals(phase)) {
+          if (probe != null) probe.rejected();
           finish(false);
-          return;
+          return null;
         }
-        if (!"active".equals(phase) && !"staged".equals(phase)) return;
-        if (p.isNull("digest") || bucket() >= p.getInt("percent")) return;
-        if ("staged".equals(phase) && !fresh(p)) return;
-        File slot = new File(root, p.getString("digest"));
-        File verified = FrontendArchive.check(slot, p.getString("index"));
-        if ("staged".equals(phase)) {
-          require(prefs.edit().putString(field("phase"),"trial").commit());
-          trial = true;
+        if (!"active".equals(phase) && !"staged".equals(phase)) return null;
+        int cohort = bucket();
+        if (BuildConfig.DEBUG && BuildConfig.FRONTEND_VERIFY_WORKER) {
+          // Keep late measurements private even if the UI times out during a read.
+          FrontendStartupProbe sample = probe == null ? null : new FrontendStartupProbe();
+          pending = new Pending(raw, phase, cohort, sample, CompletableFuture.supplyAsync(() -> {
+            try { return verify(raw, phase, cohort, sample); }
+            catch (Exception invalid) { return null; }
+          }, IO));
+        } else {
+          install(verify(raw, phase, cohort, probe), phase, probe);
         }
-        active = verified;
       } catch (Exception ignored) {
+        if (probe != null) probe.rejected();
         finish(false);
       }
     }
+    if (pending != null) {
+      FrontendLaunch launch = new FrontendLaunch(pending.result());
+      builder.setServerPath(new ServerPath(ServerPath.PathType.ASSET_PATH, "frontend-wait"));
+      builder.addWebViewListener(launch);
+      return launch;
+    }
     if (active != null) builder.setServerPath(new ServerPath(ServerPath.PathType.BASE_PATH,active.getAbsolutePath()));
+    return null;
+  }
+
+  void resume(Activity owner, Bridge bridge, FrontendLaunch launch, FrontendStartupProbe probe) {
+    long session = generation;
+    launch.whenReady(ready -> {
+      if (session != generation || owner.isDestroyed() || owner.isFinishing()) return;
+      Pending choice = pending;
+      pending = null;
+      // A timeout or withdrawal never consumes or rejects a candidate. No IO
+      // task can publish a trial, change the server root or retain this Activity.
+      if (!ready) {
+        bridge.getWebView().stopLoading();
+        if (probe != null) probe.rejected();
+      } else if (choice != null && enabled() && choice.raw().equals(prefs.getString(field("receipt"), null))
+          && choice.phase().equals(prefs.getString(field("phase"), "")) && choice.cohort() == prefs.getInt("bucket", -1)) {
+        if (probe != null && choice.sample() != null) {
+          probe.archiveBytes = choice.sample().archiveBytes;
+          probe.verifiedBytes = choice.sample().verifiedBytes;
+          probe.verifiedFiles = choice.sample().verifiedFiles;
+        }
+        try {
+          install(choice.result().getNow(null), choice.phase(), probe);
+        } catch (Exception invalid) {
+          if (probe != null) probe.rejected();
+          finish(false);
+        }
+      }
+      if (probe != null) probe.selected();
+      if (active != null) bridge.setServerBasePath(active.getAbsolutePath());
+      else bridge.setServerAssetPath("public");
+      watch(owner, bridge);
+      if (probe != null) probe.observe(owner, bridge.getWebView());
+    });
   }
 
   private void finish(boolean mounted) {

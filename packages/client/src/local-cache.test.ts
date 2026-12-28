@@ -262,6 +262,55 @@ describe("ClientCacheStorage & MediaFetchScheduler", () => {
     cache.close();
   });
 
+  it.each(["memory", "IndexedDB"])("isolates late same-grant writes by generation in %s", async (tier) => {
+    vi.stubGlobal("indexedDB", createFakeIndexedDb().indexedDB);
+    const legacy = { hostId: "h", dataEpoch: "epoch", grantId: "same" };
+    const before = { ...legacy, generation: "before" };
+    const after = { ...legacy, generation: "after" };
+    const writer = createClientCacheStorage({ disableIdb: tier === "memory" });
+    const reader = tier === "memory" ? writer : createClientCacheStorage();
+    const tail = { agentId: "agent", turns: [], items: [], hasMore: false, oldestTurnIndex: null, seq: 9 };
+    const messages = { companionId: "c", messages: [], hasMore: false, oldestSeq: null, newestSeq: null, hostSeq: 9 };
+    const tree: CachedHostTree = {
+      grantId: legacy.grantId,
+      observedAt: Date.now(),
+      tree: {
+        host: { id: "h", dataEpoch: "epoch", name: "Host", kind: "local", status: "online", version: "1" },
+        agents: [],
+        executors: [],
+        workspaces: [],
+        projects: [],
+      },
+    };
+    try {
+      for (const scope of [legacy, before]) {
+        await writer.putConversation(scope, tail);
+        await writer.putCompanionMessages!(scope, messages);
+      }
+      expect(reader.peekConversation(after, "agent")).toBeNull();
+      expect(await reader.getConversation(after, "agent")).toBeNull();
+      expect(await reader.getCompanionMessages!(after, "c")).toBeNull();
+      await writer.putConversation(after, { ...tail, seq: 2 });
+      await writer.putCompanionMessages!(after, { ...messages, hostSeq: 2 });
+      for (const scope of [after, before]) {
+        await writer.putTree(scope.generation, tree, { generation: scope.generation });
+        expect(await reader.getTree(scope.generation)).toEqual(tree);
+      }
+      await writer.putConversation(before, { ...tail, seq: 10 });
+      await writer.putCompanionMessages!(before, { ...messages, hostSeq: 10 });
+      expect((await reader.getConversation(before, "agent"))?.seq).toBe(10);
+      await reader.purgeScope(before);
+      expect(await reader.getTree("before")).toBeNull();
+      expect(await reader.getTree("after")).toEqual(tree);
+      expect((await reader.getConversation(after, "agent"))?.seq).toBe(2);
+      expect((await reader.getCompanionMessages!(after, "c"))?.hostSeq).toBe(2);
+      expect(reader.peekCompanionMessages!(after, "c")?.hostSeq).toBe(2);
+    } finally {
+      writer.close();
+      if (reader !== writer) reader.close();
+    }
+  });
+
   it("persists Host trees in ramulus-tree-v1 with 24h TTL and supports sync peekConversation + sweepStaleScopes", async () => {
     const fake = createFakeIndexedDb();
     vi.stubGlobal("indexedDB", fake.indexedDB);

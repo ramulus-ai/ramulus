@@ -221,6 +221,10 @@ For a paired Host authorized for Agent delegation, create a local coordinator wi
 
 On the computer running the Host, use `ramulus host devices --json` to find the paired device. `ramulus host device-permissions <id> --host-maintenance on` enables [Web maintenance](../../docs/en/architecture/host-continuity.md#web-host-maintenance) for a full-scope administrator. Use `off` to remove it. The flag alone preserves the existing capabilities. Update older Hosts locally before using this option.
 
+## Wait for a terminal
+
+Use `ramulus terminal wait <termId> --exit` for the exit code or `--pattern <regex>` for matching output. If the event stream ends cleanly before the terminal exits, the CLI reconnects from the last known cursor with a short backoff. The original timeout covers every attempt. A truncated replay resets the partial match so text on either side of a gap cannot match together.
+
 ## Computer input
 
 Run `ramulus computer targets --json`, verify the app and window ID, then use `ramulus computer session open <targetId> --lifecycle task --isolation background_only --json`. Use the returned ID for inspection, handoff and cleanup. A missing target is an error, not permission to use the primary screen.

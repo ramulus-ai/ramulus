@@ -72,7 +72,14 @@ export function useDraftSubmission(
     const existing = ui.getState().submissions[target];
     if (existing && (prepare || existing.sending || existing.checkingReceipt || !stillAuthorized(host, existing)))
       return;
-    const command = existing?.command ?? prepare?.(newCommandId());
+    let command: DraftCommand | undefined;
+    try {
+      command = existing?.command ?? prepare?.(newCommandId());
+    } catch (err) {
+      // Local validation failed before dispatch. Leave the draft and uploads intact.
+      setError({ message: formatUserError(err, t), unknown: false });
+      return;
+    }
     if (!command) return;
 
     const selected = host.directory?.sourceForWorkspace(

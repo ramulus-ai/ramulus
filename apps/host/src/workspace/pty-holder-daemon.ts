@@ -5,7 +5,7 @@
 // Portable Linux, and Windows.
 import { randomBytes } from "node:crypto";
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
+import { createServer } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import type { TerminalInfo } from "@ramulus/core";
 import { IpcEndpointOccupiedError, listenAtomicIpcServer } from "@ramulus/host-service/ipc-endpoint";
@@ -22,7 +22,6 @@ import {
   PTY_HOLDER_MAX_FRAME_BYTES,
   PTY_HOLDER_PROTOCOL_VERSION,
   type PtyHolderClientMessage,
-  type PtyHolderServerMessage,
   readPtyHolderKey,
   verifyHexProof,
 } from "@ramulus/host-service/pty-holder";
@@ -30,6 +29,7 @@ import { EXITED_TERMINAL_TTL_MS, TerminalScrollback } from "@ramulus/host-servic
 import type { IPty } from "node-pty";
 import { createHolderIdleTimer } from "../runtime/holder-idle.ts";
 import { ensureSpawnHelper } from "../util/pty-spawn.ts";
+import { PtyHolderWriter } from "./pty-holder-writer.ts";
 import { cleanOscTitle, parseOsc7Cwd } from "./terminal-osc.ts";
 
 const MAX_HELD_TERMINALS = 32;
@@ -54,15 +54,6 @@ interface HeldTerminal {
   paused: boolean;
   exited: Promise<void>;
   disposePty: (() => void) | null;
-}
-
-function writeFrame(socket: Socket | null, msg: PtyHolderServerMessage): void {
-  if (!socket || socket.destroyed || !socket.writable) return;
-  try {
-    socket.write(`${JSON.stringify(msg)}\n`);
-  } catch {
-    // Ignore write error on closing client socket; PTYs stay alive.
-  }
 }
 
 export interface PtyHolderDaemonOptions {
@@ -91,8 +82,8 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
   const terms = new Map<string, HeldTerminal>();
   const closing = new Set<HeldTerminal>();
 
-  let boundTimeline: { hostId: string; dataEpoch: string } | null = null;
-  let activeClient: Socket | null = null;
+  let boundTimeline: { hostId: string; dataEpoch: string; instanceId: string } | null = null;
+  let activeClient: PtyHolderWriter | null = null;
   let clientSubscribed = false;
   let closed = false;
 
@@ -108,8 +99,8 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
     idleExitMs,
     empty: () => !closed && terms.size === 0 && closing.size === 0,
     requestDetach: () => {
-      if (!activeClient || activeClient.destroyed) return false;
-      writeFrame(activeClient, { type: "idle" });
+      if (!activeClient || activeClient.socket.destroyed) return false;
+      activeClient.write({ type: "idle" });
       return true;
     },
     exit: () => {
@@ -118,6 +109,20 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
       });
     },
   });
+
+  function resumeDetachedTerminals() {
+    // Resume any PTYs that were paused solely for the departing Host's slow subscribers.
+    for (const term of terms.values()) {
+      if (term.paused && term.pty && typeof term.pty.resume === "function") {
+        term.paused = false;
+        try {
+          term.pty.resume();
+        } catch {
+          // Ignore resume errors on closing PTY.
+        }
+      }
+    }
+  }
 
   function snapshotOf(term: HeldTerminal): HolderTerminalSnapshot {
     flushPendingOutput(term);
@@ -181,7 +186,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
       term.oscTail = "";
     }
     if ((nextTitle !== undefined || nextCwd !== undefined) && activeClient && clientSubscribed) {
-      writeFrame(activeClient, {
+      activeClient.write({
         type: "event",
         event: "meta",
         id: term.info.id,
@@ -210,7 +215,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
     term.info.cursor = cursor;
     scanOscMetadata(term, data);
     if (activeClient && clientSubscribed) {
-      writeFrame(activeClient, {
+      activeClient.write({
         type: "event",
         event: "data",
         id: term.info.id,
@@ -308,7 +313,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
       exit.dispose();
       resolveExited();
       if (activeClient && clientSubscribed) {
-        writeFrame(activeClient, {
+        activeClient.write({
           type: "event",
           event: "exit",
           id: term.info.id,
@@ -344,7 +349,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
     }
     terms.delete(id);
     if (emitRemoved && activeClient && clientSubscribed) {
-      writeFrame(activeClient, { type: "event", event: "removed", id });
+      activeClient.write({ type: "event", event: "removed", id });
     }
     refreshIdleTimer();
     return true;
@@ -354,13 +359,18 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
     for (const id of [...terms.keys()]) {
       closeTerminal(id, false);
     }
-    await Promise.race([
-      Promise.all([...closing].map((t) => t.exited)),
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 4_000);
-        timer.unref?.();
-      }),
-    ]);
+    if (!closing.size) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all([...closing].map((t) => t.exited)),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 4_000).unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function pruneExitedTerminals(maxAgeMs = EXITED_TERMINAL_TTL_MS): number {
@@ -400,7 +410,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
         for (const term of terms.values()) {
           const snapshot = snapshotOf(term);
           const replayText = term.scrollback.text();
-          const replayBytes = Buffer.byteLength(replayText, "utf8");
+          const replayBytes = Buffer.byteLength(JSON.stringify(replayText), "utf8");
           const defer = inlineBytes + replayBytes > INLINE_ADOPT_REPLAY_BUDGET;
           if (!defer) inlineBytes += replayBytes;
           adopted.push({
@@ -581,6 +591,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
   }
 
   const server = createServer((socket) => {
+    const writer = new PtyHolderWriter(socket);
     const serverNonce = randomBytes(32).toString("hex");
     const decoder = new StringDecoder("utf8");
     let buffer = "";
@@ -591,16 +602,20 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
     }, AUTH_TIMEOUT_MS);
     authTimer.unref?.();
 
-    writeFrame(socket, {
-      type: "challenge",
+    const challenge = {
+      type: "challenge" as const,
+      supportsResume: true,
       protocolVersion: PTY_HOLDER_PROTOCOL_VERSION,
       nonce: serverNonce,
       holderPid: process.pid,
       startedAt,
-    });
+    };
+    writer.write(challenge);
 
     const processLine = async (line: string) => {
-      if (closed) {
+      // Another event can block the writer between drain and this continuation.
+      while (writer.ready) await writer.ready;
+      if (closed || socket.destroyed || !socket.writable) {
         socket.destroy();
         return;
       }
@@ -627,7 +642,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
           !msg.instanceId ||
           typeof msg.proof !== "string"
         ) {
-          writeFrame(socket, { type: "auth_error", code: "bad_auth", message: "Invalid authentication message" });
+          writer.write({ type: "auth_error", code: "bad_auth", message: "Invalid authentication message" });
           socket.end();
           return;
         }
@@ -640,26 +655,44 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
           instanceId: msg.instanceId,
         });
         if (!verifyHexProof(msg.proof, expected)) {
-          writeFrame(socket, { type: "auth_error", code: "unauthorized", message: "Authentication failed" });
+          writer.write({ type: "auth_error", code: "unauthorized", message: "Authentication failed" });
+          socket.end();
+          return;
+        }
+        const timelineReset = Boolean(
+          boundTimeline && (boundTimeline.hostId !== msg.hostId || boundTimeline.dataEpoch !== msg.dataEpoch),
+        );
+        // A reconnect can only recover the last disconnected session. It
+        // must never evict a successor or reset another Host's timeline.
+        if (
+          "resumeOnly" in msg &&
+          msg.resumeOnly === true &&
+          (timelineReset ||
+            boundTimeline?.instanceId !== msg.instanceId ||
+            (activeClient && !activeClient.socket.destroyed))
+        ) {
+          writer.write({ type: "auth_error", code: "superseded", message: "PTY holder session superseded" });
           socket.end();
           return;
         }
         clearTimeout(authTimer);
         authenticated = true;
 
-        let timelineReset = false;
-        if (boundTimeline && (boundTimeline.hostId !== msg.hostId || boundTimeline.dataEpoch !== msg.dataEpoch)) {
-          timelineReset = true;
-          await killAllTerminals();
-        }
-        boundTimeline = { hostId: msg.hostId, dataEpoch: msg.dataEpoch };
-
-        // Retire any stale prior Host control connection cleanly WITHOUT killing held PTYs.
-        if (activeClient && activeClient !== socket && !activeClient.destroyed) {
-          activeClient.destroy();
-        }
-        activeClient = socket;
+        // Claim the connection before waiting for old children to exit. A
+        // disconnected or superseded handshake must never evict its successor.
+        const previous = activeClient;
+        activeClient = writer;
         clientSubscribed = false;
+        if (previous && previous !== writer) {
+          previous.socket.destroy();
+          // Its asynchronous close handler can no longer own this session.
+          if (!timelineReset) resumeDetachedTerminals();
+        }
+        if (timelineReset) {
+          await killAllTerminals();
+          if (closed || activeClient !== writer || socket.destroyed || !socket.writable) return;
+        }
+        boundTimeline = { hostId: msg.hostId, dataEpoch: msg.dataEpoch, instanceId: msg.instanceId };
         refreshIdleTimer();
 
         const serverProof = computePtyHolderServerProof(options.keyHex, {
@@ -667,7 +700,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
           clientNonce: msg.clientNonce,
           serverNonce,
         });
-        writeFrame(socket, {
+        writer.write({
           type: "auth_ok",
           protocolVersion: PTY_HOLDER_PROTOCOL_VERSION,
           holderPid: process.pid,
@@ -683,10 +716,10 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
       }
       try {
         const result = await handleRequest(msg.method, msg.params);
-        writeFrame(socket, { type: "res", id: msg.id, ok: true, result });
+        writer.write({ type: "res", id: msg.id, ok: true, result });
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
-        writeFrame(socket, { type: "res", id: msg.id, ok: false, code: "error", error });
+        writer.write({ type: "res", id: msg.id, ok: false, code: "error", error });
       }
     };
 
@@ -709,20 +742,10 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
 
     const onDisconnect = () => {
       clearTimeout(authTimer);
-      if (activeClient === socket) {
+      if (activeClient === writer) {
         activeClient = null;
         clientSubscribed = false;
-        // Resume any PTYs that were paused solely for the departing Host's slow subscribers.
-        for (const term of terms.values()) {
-          if (term.paused && term.pty && typeof term.pty.resume === "function") {
-            term.paused = false;
-            try {
-              term.pty.resume();
-            } catch {
-              // Ignore resume errors on closing PTY.
-            }
-          }
-        }
+        resumeDetachedTerminals();
         onClientDetached();
       }
     };
@@ -748,7 +771,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
 
   const pruneTimer = setInterval(() => {
     pruneExitedTerminals();
-    if (options.keyFilePath && (!activeClient || activeClient.destroyed) && !existsSync(options.keyFilePath)) {
+    if (options.keyFilePath && (!activeClient || activeClient.socket.destroyed) && !existsSync(options.keyFilePath)) {
       void shutdownDaemon({ killAll: true }).finally(() => {
         options.onIdleExit?.();
       });
@@ -763,8 +786,8 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
       closed = true;
       clearIdleTimer();
       clearInterval(pruneTimer);
-      if (activeClient && !activeClient.destroyed) {
-        activeClient.destroy();
+      if (activeClient && !activeClient.socket.destroyed) {
+        activeClient.socket.destroy();
         activeClient = null;
       }
       await ipcHandle.close();

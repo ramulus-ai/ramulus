@@ -132,7 +132,10 @@ test("publishes the exact reviewed bytes before the pointer, refuses replay and 
   t.mock.method(globalThis, "fetch", async (url, options) => {
     const path = decodeURIComponent(new URL(url).pathname.split("/").at(-1));
     if (options.method === "PUT") {
-      kv.set(path, options.body);
+      assert.ok(options.body instanceof FormData);
+      const value = Buffer.from(await options.body.get("value").arrayBuffer());
+      assert.deepEqual(JSON.parse(options.body.get("metadata")), { size: value.length, sha256: digest(value) });
+      kv.set(path, path.endsWith(".json") ? value.toString() : value);
       return new Response();
     }
     if (!kv.has(path)) return new Response(null, { status: 404 });
@@ -157,4 +160,113 @@ test("publishes the exact reviewed bytes before the pointer, refuses replay and 
   await assert.rejects(withdraw, /Check publication/);
   assert.equal(kv.get(path), JSON.stringify(restore));
   await assert.rejects(send, /sequence/);
+});
+
+test("update archive and pointer HEAD read only exact KV metadata and match streaming GET", async () => {
+  for (const archive of [true, false]) {
+    const bytes = Buffer.from(archive ? "gzip bytes" : '{"signed":"metadata"}');
+    const metadata = { sha256: digest(bytes), size: bytes.length };
+    const key = archive ? `frontend/v1/assets/${metadata.sha256}.gz` : "frontend/v1/desktop/stable/1.0.2/index.json";
+    const etag = `"${metadata.sha256}"`;
+    let reads = 0;
+    let legacy = false;
+    const kv = {
+      async list({ prefix, limit }) {
+        assert.equal(limit, 1);
+        return { keys: [{ name: prefix === key ? key : `${prefix}.bak`, metadata: legacy ? {} : metadata }] };
+      },
+      async getWithMetadata(name, type) {
+        assert.equal(type, "stream");
+        if (name !== key) return { value: null, metadata: null };
+        reads++;
+        return { value: new Response(bytes).body, metadata: legacy ? null : metadata };
+      },
+    };
+    const request = (method, condition, name = key) =>
+      worker.fetch(
+        new Request(`https://releases.ramulus.dev/${name}`, {
+          method,
+          headers: condition ? { "if-none-match": condition } : {},
+        }),
+        { RELEASES_KV: kv },
+      );
+    const head = await request("HEAD");
+    assert.equal(head.status, 200);
+    assert.equal(head.body, null);
+    assert.equal(head.headers.get("etag"), etag);
+    assert.equal(head.headers.get("content-length"), String(bytes.length));
+    assert.equal(head.headers.get("cache-control"), archive ? "public, max-age=31536000, immutable" : "no-store");
+    assert.equal((await request("HEAD", `W/${etag}`)).status, 304);
+    assert.equal(reads, 0);
+    const get = await request("GET", '"old"');
+    assert.deepEqual([...get.headers], [...head.headers]);
+    assert.deepEqual(Buffer.from(await get.arrayBuffer()), bytes);
+    assert.equal((await request("GET", `"old", ${etag}`)).status, 304);
+    assert.equal(reads, archive ? 1 : 2);
+    const other = key.replace(metadata.sha256, "b".repeat(64)).replace("1.0.2", "1.0.3");
+    for (const method of ["HEAD", "GET"]) {
+      const missing = await request(method, "*", other);
+      assert.equal(missing.status, 404);
+      assert.equal(missing.headers.get("cache-control"), "no-store");
+    }
+    legacy = true;
+    const before = reads;
+    assert.deepEqual([...(await request("HEAD")).headers], [...head.headers]);
+    assert.equal(reads, before + 1);
+    assert.deepEqual(Buffer.from(await (await request("GET")).arrayBuffer()), bytes);
+  }
+});
+
+test("versioned R2 HEAD and matching validators avoid opening bodies, missing versions still redirect", async () => {
+  const key = "v1.2.3/desktop.zip";
+  const payload = "versioned";
+  let reads = 0;
+  const meta = {
+    size: payload.length,
+    httpEtag: '"r2-object"',
+    writeHttpMetadata: (headers) => headers.set("content-type", "application/zip"),
+  };
+  const bucket = {
+    async head(name) {
+      return name === key ? meta : null;
+    },
+    async get(name) {
+      if (name !== key) return null;
+      reads++;
+      return { ...meta, body: new Response(payload).body };
+    },
+  };
+  const request = (method, condition, name = key) =>
+    worker.fetch(
+      new Request(`https://releases.ramulus.dev/${name}`, {
+        method,
+        headers: condition ? { "if-none-match": condition } : {},
+      }),
+      { RELEASES_R2: bucket },
+    );
+  const head = await request("HEAD");
+  assert.equal(head.status, 200);
+  assert.equal(head.body, null);
+  assert.equal(head.headers.get("content-length"), String(payload.length));
+  assert.equal(head.headers.get("etag"), meta.httpEtag);
+  assert.equal(head.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  for (const method of ["HEAD", "GET"]) {
+    const unchanged = await request(method, meta.httpEtag);
+    assert.equal(unchanged.status, 304);
+    assert.equal(unchanged.body, null);
+    const missing = await request(method, undefined, "v1.2.3/missing.zip");
+    assert.equal(missing.status, 302);
+    assert.ok(missing.headers.get("location").endsWith("/v1.2.3/missing.zip"));
+  }
+  assert.equal(reads, 0);
+  const get = await request("GET", '"old"');
+  assert.deepEqual([...get.headers], [...head.headers]);
+  assert.equal(await get.text(), payload);
+  assert.equal(reads, 1);
+  bucket.head = async () => ({ size: payload.length });
+  assert.deepEqual([...(await request("HEAD")).headers], [...head.headers]);
+  assert.equal(reads, 2);
+  delete bucket.head;
+  assert.deepEqual([...(await request("HEAD")).headers], [...head.headers]);
+  assert.equal(reads, 3);
 });

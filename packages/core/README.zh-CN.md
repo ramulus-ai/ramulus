@@ -218,6 +218,8 @@ GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可�
 
 容错读模型解码（`text-bounds.ts`、`resilience.ts`）为 Host 投影元数据（`AssignmentBlockerDetail`、`CompanionStreamPhase`、`ComputerTarget`、`CompanionPendingPermission`、`CompanionTurn`、`NotificationRecord`、`BrowserSession`、`Agent.pendingNativeTitle`）提供 UTF-16 代理对安全的有界显示截断，并提供分层故障隔离解码器（`parseSnapshotResilient`、`parseHostEventResilient`、`parseConversationResilient`），在保持对 Tier-A 结构身份/游标字段和调用方写入命令严格校验的前提下，对单个畸形记录进行挽救或隔离。
 
+大响应可通过 `parseConversationBatches` 分批校验条目，只有最终结果会返回会话。遇到异常条目时只修复所在批次。解码器保留条目顺序，轮次、条目和元数据共用同一诊断数量上限。
+
 - 入口：`src/index.ts`
 - Workspace 依赖：无
 
@@ -284,3 +286,13 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 用 `agentPreferenceOperation` 判断动作能否进入 Host 实时授权检查。`ComposioOAuthInput` 与 `ComposioApiKeyInput` 共享分配校验。`AccountReadback` 区分已确认、不匹配和未知的原生结果。`AccountImpact` 分别列出身份、启动参数和活跃租约的影响。
 
 `SkillFileChange` 通过 `expectedHash` 区分预览（省略）、新建（写入时传 `null`）以及覆盖或删除（传入已复核的哈希）。`SkillFileResult` 返回变更前后的哈希、字节数和结果，省略文件正文。
+
+增量 `Conversation` 在请求区间内先删除某项又复用其 ID 时，可返回 `recreatedItemIds`。对其中的替换项，先清除旧项的完整详情和终态，再应用新记录。`removedItemIds` 只列最终被删除的项。旧发送端不提供这个可选列表。
+
+## Companion 委派中继传输
+
+协议 1 的能力响应可选返回 `scopedCancellation: true`，表示支持按授权主体区分取消命令。客户端收到该标记后可使用 `relay-cancel-v2-` 加 64 位小写十六进制摘要作为命令 ID。该 ID 用于区分回执。授权仍由通过认证的请求决定。未返回标记的接收端沿用原有取消格式。
+
+小请求沿用原有内联命令。`companion.delegate.relayAccept` 与 `companion.delegate.relayDeliverResult` 可以通过可选的 `relayUploadId` 引用已完成的上传。`CompanionRoutes.companionRelayTransfer` 接收 `RelayTransferRequest` 帧并返回 `RelayTransferResponse`。发送大文件前，收发两台 Host 都要确认支持版本 1。清单绑定双方的 Companion 引用、数据代、方向、委派标识、版本和有序文件元数据。一次传输最多包含 16 个文件，总量不超过 64 MiB。追加请求携带 256 KiB 分块或最后一块的剩余内容，以及对应的 SHA-256 摘要。同一所有者以相同清单重复调用 `begin` 可取回会话和偏移。`resume` 操作只允许继续已有会话，不创建新会话。引用与内联内容不能混用。
+
+暂存交付的 HTTP 请求使用 `companion.delegate.relayAccept.v2` 或 `companion.delegate.relayDeliverResult.v2`。内联结果中若有以空 Base64 字符串表示的零字节文件，也使用后者。旧版 Host 会在执行前拒绝这两种请求，回滚后也一样。兼容的 Host 先还原原命令类型，再执行校验、授权和回执查询。其他内联请求保持原有传输格式。

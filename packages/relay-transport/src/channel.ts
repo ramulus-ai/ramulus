@@ -386,6 +386,8 @@ export function openRelaySocket(
 
 export interface SocketStreamOptions {
   onActivity?: () => void;
+  /** Emitted after a successful socket send, including queued writes. */
+  onWrite?: () => void;
   /** Optional handler for text control/keepalive messages (e.g. `"pong"` / `"ctrl:..."`) on the same WebSocket. */
   onTextMessage?: (text: string) => void;
   drainTimeoutMs?: number;
@@ -460,6 +462,7 @@ abstract class BaseRelayMessageStream extends TypedEventEmitter<MessageStreamEve
   protected readonly socket: BinaryChannel;
   protected readonly frameBytes: number;
   protected readonly signal: AbortSignal;
+  private readonly onWrite: (() => void) | undefined;
   protected readonly onActivity: (() => void) | undefined;
   protected readonly drainTimeoutMs: number;
   protected readonly drainPollMs: number;
@@ -482,6 +485,7 @@ abstract class BaseRelayMessageStream extends TypedEventEmitter<MessageStreamEve
     this.direction = direction;
     this.signal = signal;
     this.onActivity = options.onActivity;
+    this.onWrite = options.onWrite;
     this.drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
     this.drainPollMs = options.drainPollMs ?? DEFAULT_DRAIN_POLL_MS;
     this.maxWriteBufferLength = options.maxWriteBufferLength ?? RELAY_BUFFER_BYTES;
@@ -530,6 +534,7 @@ abstract class BaseRelayMessageStream extends TypedEventEmitter<MessageStreamEve
       for (let offset = 0; offset < bytes.length; offset += this.frameBytes) {
         this.socket.send(this.encodeWireChunk(bytes.subarray(offset, offset + this.frameBytes)));
       }
+      if (bytes.byteLength) this.onWrite?.();
       this.onActivity?.();
       if (this.socket.bufferedAmount >= this.highWaterMark) {
         this.writableNeedsDrain = true;
@@ -608,6 +613,7 @@ abstract class BaseRelayMessageStream extends TypedEventEmitter<MessageStreamEve
           }
           this.drainStalledSince = Date.now();
           nextPollMs = this.drainPollMs;
+          this.onWrite?.();
           this.onActivity?.();
         } else {
           break;

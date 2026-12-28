@@ -6,6 +6,7 @@ import {
   type BrowserSession,
   type ComputerSession,
   canLinkWorktreeAgent,
+  indexAgentArchiveBlockers,
   type TerminalInfo,
   unscopeIdentifier,
   type Workspace,
@@ -145,15 +146,26 @@ function buildPlacements(agents: readonly Agent[], workspaces: readonly Workspac
   return result;
 }
 
-export function buildAgentOwnershipIndex({
-  agents,
-  workspaces,
-  assignments,
-  terminals,
-  browserSessions,
-  computerSessions,
-  t,
-}: AgentOwnershipInput): AgentOwnershipIndex {
+// Both mobile surfaces can be mounted at once. Keep just the latest schedule
+// projection for each live immutable agent snapshot, including during a sheet transition.
+type Schedules = Parameters<typeof indexAgentArchiveBlockers>[1];
+const mobileBlockers = new WeakMap<
+  readonly Agent[],
+  {
+    schedules: Schedules;
+    blockers: ReturnType<typeof indexAgentArchiveBlockers>;
+  }
+>();
+
+export function mobileArchiveBlockers(agents: readonly Agent[], schedules: Schedules) {
+  const cached = mobileBlockers.get(agents);
+  if (cached?.schedules === schedules) return cached.blockers;
+  const blockers = indexAgentArchiveBlockers(agents, schedules);
+  mobileBlockers.set(agents, { schedules, blockers });
+  return blockers;
+}
+
+function agentResolver(agents: readonly Agent[]) {
   const byId = new Map<string, Agent>();
   const byRawId = new Map<string, Agent[]>();
   for (const agent of agents) {
@@ -163,8 +175,37 @@ export function buildAgentOwnershipIndex({
     if (list) list.push(agent);
     else byRawId.set(raw, [agent]);
   }
+  return { byId, resolveAgent: (id: string | null | undefined) => resolveAgentById(id, byId, byRawId) };
+}
 
-  const resolveAgent = (agentId: string | null | undefined): Agent | null => resolveAgentById(agentId, byId, byRawId);
+/** Sessions in the phone strip are already sorted and filtered to the selected workspace. */
+export function mobileSessionOwners(agents: readonly Agent[], sessions: readonly RuntimeSessionView[]) {
+  const owners = new Map<RuntimeSessionView, Agent>();
+  const byAgent = new Map<string, RuntimeSessionView[]>();
+  if (sessions.length) {
+    const { resolveAgent: resolve } = agentResolver(agents);
+    for (const session of sessions) {
+      const owner = resolve(session.agentId);
+      if (!owner) continue;
+      owners.set(session, owner);
+      const list = byAgent.get(owner.id);
+      if (list) list.push(session);
+      else byAgent.set(owner.id, [session]);
+    }
+  }
+  return { owners, byAgent };
+}
+
+export function buildAgentOwnershipIndex({
+  agents,
+  workspaces,
+  assignments,
+  terminals,
+  browserSessions,
+  computerSessions,
+  t,
+}: AgentOwnershipInput): AgentOwnershipIndex {
+  const { resolveAgent, byId } = agentResolver(agents);
 
   // Index runtime sessions owned by each Agent (terminals, browsers, active computers).
   const sessionsByAgent = new Map<string, RuntimeSessionView[]>();

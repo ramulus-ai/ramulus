@@ -28,6 +28,8 @@ const scanConcurrency = 4;
 export interface WorkspaceFileIndex {
   files: FileEntry[];
   limited: boolean;
+  /** Resume through HostClient.workspaceTree(workspaceId, signal, nextCursor). */
+  nextCursor?: string;
 }
 
 const treeProjections = new WeakMap<WorkspaceTree, WorkspaceFileIndex>();
@@ -62,6 +64,7 @@ async function scanViaTree(
         };
       }),
       limited: tree.truncated,
+      ...(tree.nextCursor ? { nextCursor: tree.nextCursor } : {}),
     };
     treeProjections.set(tree, index);
     treePaths.set(index, new Set(tree.files));

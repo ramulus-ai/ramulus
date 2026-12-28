@@ -4,6 +4,8 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RAMULUS_URLS } from "@ramulus/core/official-urls";
 import { authenticate, digest, type Envelope, type Identity, unpack, validateIdentity } from "./frontend-archive.ts";
+import type { PatchSample } from "./startup-probe.ts";
+import { verifyFrontend } from "./verify-frontend.ts";
 
 type Phase = "staged" | "trial" | "active" | "rejected" | "bundled";
 interface State {
@@ -60,14 +62,26 @@ const mime: Record<string, string> = {
 };
 
 /** Serve verified bytes at the existing renderer URL. No writable path becomes a trusted IPC sender. */
-export function rendererResponse(root: string, files: Map<string, Buffer>, request: Request): Response | null {
+export function rendererResponse(
+  root: string,
+  files: ReadonlyMap<string, Uint8Array>,
+  request: Request,
+): Response | null {
   const url = new URL(request.url);
   url.search = url.hash = "";
   if (!url.href.startsWith(root)) return null;
   const name = url.href.slice(root.length);
   const bytes = files.get(name);
   if (!bytes || !["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 404 });
-  return new Response(request.method === "HEAD" ? null : new Uint8Array(bytes), {
+  // Response snapshots its input. View just this file's slice of the verified
+  // archive instead of copying the payload twice on the main thread.
+  const body =
+    request.method === "HEAD"
+      ? null
+      : bytes.buffer instanceof ArrayBuffer
+        ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        : Uint8Array.from(bytes);
+  return new Response(body, {
     headers: {
       "content-type": mime[name.split(".").at(-1) ?? ""] ?? "application/octet-stream",
       "cache-control": "no-store",
@@ -162,8 +176,8 @@ export function frontendPatches(options: FrontendOptions) {
       busy = false;
     }
   }
-  function boot() {
-    if (!key) return;
+  function select(sample?: PatchSample) {
+    if (!key || busy || trial) return;
     const state = read();
     if (!state) return;
     const { phase, receipt } = state;
@@ -174,18 +188,60 @@ export function frontendPatches(options: FrontendOptions) {
     }
     if (!p.digest || (phase !== "staged" && phase !== "active") || !options.enabled() || bucket() >= p.percent) return;
     if (phase === "staged" && (p.issued > Date.now() || p.expires <= Date.now())) return;
-    try {
-      const files = unpack(p, readFileSync(blob(p.digest)), bundled);
+    if (sample) sample.archiveBytes = p.bytes;
+    function install(files: ReadonlyMap<string, Uint8Array>) {
+      if (sample) {
+        sample.verifiedFiles = files.size;
+        for (const bytes of files.values()) sample.verifiedBytes += bytes.length;
+      }
       if (phase === "staged") {
         save(receipt, "trial");
         trial = receipt;
       }
       const root = new URL(".", pathToFileURL(entry)).href;
       return (req: Request) => rendererResponse(root, files, req);
+    }
+    return { p, phase, receipt, path: blob(p.digest), install };
+  }
+  function boot(sample?: PatchSample) {
+    const candidate = select(sample);
+    if (!candidate) return;
+    try {
+      return candidate.install(unpack(candidate.p, readFileSync(candidate.path), bundled));
     } catch (error) {
-      save(receipt, "rejected");
+      save(candidate.receipt, "rejected");
       throw error;
     }
+  }
+  function bootInWorker(signal: AbortSignal, sample?: PatchSample) {
+    if (signal.aborted) return;
+    const candidate = select(sample);
+    if (!candidate) return;
+    const { p, path, phase, receipt, install } = candidate;
+    busy = true;
+    // A worker launch error or shutdown is not evidence of a damaged release.
+    // Keep that candidate for a future cold start, without serving any bytes.
+    return verifyFrontend({ pointer: p, archive: path, bundled: dirname(entry) }, signal)
+      .then((files) => {
+        if (signal.aborted || !options.enabled()) return;
+        const latest = read();
+        if (
+          latest?.phase !== phase ||
+          latest.receipt.payload !== receipt.payload ||
+          latest.receipt.signature !== receipt.signature ||
+          bucket() >= p.percent ||
+          (phase === "staged" && (p.issued > Date.now() || p.expires <= Date.now()))
+        )
+          return;
+        if (!files) {
+          save(receipt, "rejected");
+          throw Error("Invalid frontend archive");
+        }
+        return install(files);
+      })
+      .finally(() => {
+        busy = false;
+      });
   }
   function finish(ok: boolean) {
     if (!trial) return;
@@ -193,5 +249,5 @@ export function frontendPatches(options: FrontendOptions) {
     trial = undefined;
     save(receipt, ok ? "active" : "rejected");
   }
-  return { check, boot, finish, testing: () => !!trial };
+  return { check, boot, bootInWorker, finish, testing: () => !!trial };
 }

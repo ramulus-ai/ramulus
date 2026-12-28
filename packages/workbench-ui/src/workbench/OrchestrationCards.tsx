@@ -1647,7 +1647,8 @@ function SubagentLiveWhisper({
   variant: "single" | "batch";
 }) {
   const t = useT();
-  const conv = useConversation(childId);
+  // Revealing a settled batch only needs child content for missing previews.
+  const conv = useConversation(running || !summary ? childId : null);
   useObserveAgent(useHostStore(), running && conv ? childId : null);
 
   let text: string | null = summary;
@@ -1712,14 +1713,29 @@ export function SubagentCard({
   items,
   actions,
   fresh,
+  autoExpandKey,
+  findVisitKey,
+  findStateForItem,
 }: {
   items: readonly ItemOf<"subagent">[];
   actions?: (Pick<ThreadActions, "openAgent"> & { agent?: { executor: string } }) | undefined;
   fresh: boolean;
+  autoExpandKey?: string | null;
+  findVisitKey?: string | null;
+  findStateForItem?: ((id: string) => "active" | "match" | undefined) | undefined;
 }) {
   const t = useT();
   const agents = useVisibleHostTree((s) => s.agents);
   const [expandedAll, setExpandedAll] = useState(false);
+  const [collapsedHit, setCollapsedHit] = useState<string | null>(null);
+  // A fold during find applies to this visit only. Keep the reader's normal
+  // preference intact and reveal the next hidden hit in the same render.
+  const reveal =
+    autoExpandKey && items.findIndex((item) => item.id === autoExpandKey) >= MAX_VISIBLE_BATCH_ROWS
+      ? (findVisitKey ?? autoExpandKey)
+      : null;
+  if (collapsedHit && collapsedHit !== reveal) setCollapsedHit(null);
+  const expanded = reveal ? collapsedHit !== reveal : expandedAll;
 
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const fallbackExecutor = actions?.agent?.executor ?? null;
@@ -1739,6 +1755,7 @@ export function SubagentCard({
     const canOpen = Boolean(childId && actions?.openAgent);
     return {
       item,
+      findHit: findStateForItem?.(item.id),
       childId,
       live,
       status,
@@ -1876,7 +1893,7 @@ export function SubagentCard({
           : "muted";
 
   const visibleRows =
-    expandedAll || resolved.length <= MAX_VISIBLE_BATCH_ROWS ? resolved : resolved.slice(0, MAX_VISIBLE_BATCH_ROWS);
+    expanded || resolved.length <= MAX_VISIBLE_BATCH_ROWS ? resolved : resolved.slice(0, MAX_VISIBLE_BATCH_ROWS);
   const hiddenCount = resolved.length - visibleRows.length;
 
   return (
@@ -1924,7 +1941,13 @@ export function SubagentCard({
 
       <div className="orch-deleg-list">
         {visibleRows.map((row) => (
-          <div key={row.item.id} className="orch-deleg-row" data-tone={row.tone}>
+          <div
+            key={row.item.id}
+            className={`orch-deleg-row${row.findHit ? " find-entry-wrap" : ""}`}
+            data-tone={row.tone}
+            data-find-entry={row.item.id}
+            data-find-hit={row.findHit}
+          >
             {row.executor ? (
               <span className="orch-exec-dot" aria-hidden="true">
                 <ExecLogo executor={row.executor} />
@@ -1999,11 +2022,14 @@ export function SubagentCard({
         <button
           type="button"
           className="orch-fold-btn orch-more-btn"
-          aria-expanded={expandedAll}
-          onClick={() => setExpandedAll((v) => !v)}
+          aria-expanded={expanded}
+          onClick={() => {
+            if (reveal) setCollapsedHit(expanded ? reveal : null);
+            else setExpandedAll((v) => !v);
+          }}
         >
-          <Icon name="chev" cls={`chv xs${expandedAll ? " open" : ""}`} />
-          <span>{expandedAll ? t("orch.showLessTasks") : t("orch.showMoreTasks", { n: hiddenCount })}</span>
+          <Icon name="chev" cls={`chv xs${expanded ? " open" : ""}`} />
+          <span>{expanded ? t("orch.showLessTasks") : t("orch.showMoreTasks", { n: hiddenCount })}</span>
         </button>
       ) : null}
     </section>

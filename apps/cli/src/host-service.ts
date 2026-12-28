@@ -94,6 +94,16 @@ export function resolveCliLocalHostEntry(
   return resolve(fromDir, "../../host/src/main.ts");
 }
 
+function cliHostControl(env: NodeJS.ProcessEnv) {
+  return createLocalHostControl(resolveCliLocalHostEntry(import.meta.dirname, env), env);
+}
+
+/** Read-only entry for the npm launcher. Use the same authenticated observation as host status. */
+export function createCliStatusReader(env: NodeJS.ProcessEnv) {
+  const control = cliHostControl(env);
+  return () => control.status();
+}
+
 export async function runLocalHostCommand(args: string[]): Promise<boolean> {
   const json = args.includes("--json");
   const filtered = args.filter((part) => part !== "--json");
@@ -203,7 +213,7 @@ export async function runLocalHostCommand(args: string[]): Promise<boolean> {
     }
     return true;
   }
-  const control = createLocalHostControl(resolveCliLocalHostEntry());
+  const control = cliHostControl(process.env);
   switch (cmd) {
     case "status":
     case "doctor": {

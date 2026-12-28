@@ -31,7 +31,7 @@ import {
   SourcePreview,
 } from "../preview/lazy-previews.ts";
 import { cachedLocalPreview } from "../preview/local-media.ts";
-import { warmPreviewImageBlob } from "../rich/image-decode-cache.ts";
+import { warmAdjacentImage, warmPreviewImageBlob } from "../rich/image-decode-cache.ts";
 import { prepareSvgTextBlob } from "../rich/svg-utils.ts";
 import { type FileViewMode, getFileViewMode, hydrateFileSession } from "./file-sessions.ts";
 
@@ -65,6 +65,8 @@ type HighlightModule = typeof import("../preview/source-highlight.ts");
 let highlightModPromise: Promise<HighlightModule> | null = null;
 const idlePrewarms = new Map<"workbench" | "files", () => void>();
 let activeHoverPrefetches = 0;
+// One speculative reader per resource. Explicit readers still join via ResourceCache.
+const siblingReads = new WeakMap<HostStore, Map<string, AbortSignal>>();
 
 const prefetchedStreamTickets = new Map<string, { ticket: PrefetchedStreamTicket; expiresAt: number }>();
 const inFlightStreamTickets = new Map<string, Promise<PrefetchedStreamTicket | null>>();
@@ -291,6 +293,99 @@ export function takePrefetchedStreamTicket(ws: string, path: string): StreamTick
   return null;
 }
 
+function fileLoader(host: HostStore, ws: string, path: string, resourceKey: string) {
+  const format = binaryFilePreview(path);
+  return async (signal: AbortSignal) => {
+    if (format?.mime === "image/svg+xml") {
+      const content = await host.client.readFile(ws, path, signal);
+      signal.throwIfAborted();
+      if (content.text !== null) return content;
+      return host.client.readFilePreview(ws, path, signal);
+    }
+    if (format) {
+      const previous = host.resources?.peek<FileContent | Blob>(resourceKey)?.data;
+      return host.client.readFilePreview(ws, path, signal, previous instanceof Blob ? previous : undefined);
+    }
+    return host.client.readFile(ws, path, signal);
+  };
+}
+
+function canPrefetchSibling(host: HostStore, ws: string): boolean {
+  return (
+    !isDataSaverEnabled() &&
+    (host.connectionForWorkspace?.(ws) ?? host.getState().connection) === "live" &&
+    (host.routeKindForResource?.(ws) ?? host.client.getRouteKind?.()) !== "relay"
+  );
+}
+
+// Reserve advertised source bytes across sibling reads through decode. Unknown
+// sizes from older Hosts may still use a cached blob. Cancel only this waiter,
+// leaving an explicit reader of the same ResourceCache flight untouched.
+export async function prefetchSiblingImage(
+  host: HostStore,
+  ws: string,
+  { path, size }: { path: string; size?: number | null },
+  signal: AbortSignal,
+  warm?: (blob: Blob) => Promise<void>,
+) {
+  const format = binaryFilePreview(path);
+  if (signal.aborted || !host.resources || format?.kind !== "image" || !canPrefetchSibling(host, ws)) return;
+  if (format.mime === "image/svg+xml") return;
+  const key = `filePreview:${ws}:${path}`;
+  const entry = host.resources.peek<Blob>(key);
+  // A stale ResourceCache read would start a detached refresh that outlives
+  // the page, even when its only speculative waiter is cancelled.
+  if (entry?.stale || signal.aborted) return;
+  const cached = entry?.data;
+  if (cached && !(cached instanceof Blob)) return;
+  const load = async () => {
+    if (activeHoverPrefetches >= MAX_HOVER_PREFETCHES) return;
+    let reads = siblingReads.get(host);
+    if (!reads) {
+      reads = new Map();
+      siblingReads.set(host, reads);
+    }
+    if (reads.get(key)?.aborted === false) return;
+    const reader = new AbortController();
+    const waiter = AbortSignal.any([signal, reader.signal]);
+    reads.set(key, waiter);
+    activeHoverPrefetches++;
+    try {
+      return await host.resources.read<Blob>(
+        key,
+        (shared) =>
+          host.client.readFilePreview(ws, path, shared, undefined, {
+            onContentLength: (length) => {
+              // The directory may predate an in-place edit. Withdraw only this
+              // reservation, so an explicit reader can finish the same request.
+              if (length > (size ?? 0)) reader.abort();
+            },
+          }),
+        {
+          staleTimeMs: FILE_RESOURCE_STALE_MS,
+          sizeOf: fileResourceBytes,
+          tags: ["files", `files:${ws}`],
+          signal: waiter,
+        },
+      );
+    } finally {
+      if (reads.get(key) === waiter) reads.delete(key);
+      activeHoverPrefetches--;
+    }
+  };
+  await warmAdjacentImage(
+    cached ?? { size: size ?? 0, load },
+    signal,
+    async (blob) => {
+      const latest = host.resources.peek<Blob>(key);
+      if (!latest || latest.stale || latest.data !== blob || !canPrefetchSibling(host, ws) || signal.aborted) return;
+      if (warm) await warm(blob);
+      else await warmPreviewImageBlob("file-preview", `${ws}:${path}`, blob, signal);
+    },
+    format.mime,
+  );
+}
+
 /**
  * Speculatively preloads chunks, syntax grammar, and Host file content into the shared `ResourceCache`
  * (and eagerly hydrates `FileSession` on text reads so `FileView` mounts editable on frame 0).
@@ -375,26 +470,11 @@ export function prefetchWorkspaceFile(
   }
 
   const tags = ["files", `files:${ws}`];
-  const readPromise = host.resources.read<FileContent | Blob>(
-    resourceKey,
-    async (signal) => {
-      if (svg) {
-        const content = await host.client.readFile(ws, path, signal);
-        if (content.text !== null) return content;
-        return await host.client.readFilePreview(ws, path, signal);
-      }
-      if (format) {
-        const previous = host.resources?.peek<FileContent | Blob>(resourceKey)?.data;
-        return await host.client.readFilePreview(ws, path, signal, previous instanceof Blob ? previous : undefined);
-      }
-      return await host.client.readFile(ws, path, signal);
-    },
-    {
-      staleTimeMs: FILE_RESOURCE_STALE_MS,
-      sizeOf: fileResourceBytes,
-      tags,
-    },
-  );
+  const readPromise = host.resources.read<FileContent | Blob>(resourceKey, fileLoader(host, ws, path, resourceKey), {
+    staleTimeMs: FILE_RESOURCE_STALE_MS,
+    sizeOf: fileResourceBytes,
+    tags,
+  });
 
   void readPromise
     .then((data) => {
@@ -493,6 +573,7 @@ export function prefetchWorkspaceCommitDiff(
 export function prefetchWorkbenchTab(host: HostStore, key: string, priority: PrefetchPriority = "commit"): void {
   if (!key) return;
   const type = keyType(key);
+  if (type === "agent" && priority === "hover" && isDataSaverEnabled()) return;
   if (type === "file") {
     const { ws, rest } = wsAndRest(key);
     prefetchWorkspaceFile(host, ws, rest, { priority });

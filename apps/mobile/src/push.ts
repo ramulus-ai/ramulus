@@ -2,12 +2,12 @@
 // Requests permission, registers device tokens with every connected remote Host, and routes notification taps
 // directly into Ramulus's mobile deep-link router.
 
-import type { HostDirectory, HostStore } from "@ramulus/client";
+import { HostRequestError, type HostSourceSummary } from "@ramulus/client";
 import {
   NotificationPushTarget,
   type NotificationPushTarget as NotificationPushTargetValue,
   type PushPlatform,
-  type PushTokenRegistration,
+  PushTokenRegistration,
   parseRamulusUri,
 } from "@ramulus/core";
 import { createMobileDeepLink, isMobileDeepLinkForDistribution } from "./build-metadata.ts";
@@ -48,12 +48,23 @@ export interface CapacitorPushNotificationsPlugin {
 }
 
 export interface PushRegistrableHostClient {
-  registerPushToken?: (input: PushTokenRegistration) => Promise<unknown>;
+  registerPushToken?: (input: PushTokenRegistration, signal?: AbortSignal) => Promise<unknown>;
+  unregisterPushToken?: (token: string, signal?: AbortSignal) => Promise<unknown>;
+}
+
+type PushTarget = { hostKey: string; client: PushRegistrableHostClient | undefined };
+
+interface ConnectedPushHosts {
+  (onReconnecting?: (hostKey: string, client: PushRegistrableHostClient) => void): PushTarget[];
+  /** Defer the first Host registration until syncPreferences supplies the device settings. */
+  waitForPreferences?: boolean;
+  /** All paired authorities in the latest directory snapshot, including offline and disabled Hosts. */
+  authorities?: ReadonlyMap<string, string>;
 }
 
 export interface MobilePushBridgeOptions {
-  /** Returns connected remote Host targets that can accept a push token registration. */
-  getConnectedHosts?: () => { hostKey: string; client: PushRegistrableHostClient | undefined }[];
+  /** Returns live targets. A temporarily disconnected client can retain its registration and retry deadline. */
+  getConnectedHosts?: ConnectedPushHosts;
   /** Invoked when tapping a push notification yields a Ramulus deep link URL. */
   onDeepLink?: (url: string) => void;
   /** Invoked when a push notification arrives while the app is in the foreground. */
@@ -462,19 +473,96 @@ export function extractPushNotificationDeepLink(
 }
 
 /** Creates a connected-Host selector backed by a mobile `HostDirectory` store. */
-export function createHostDirectoryPushTargets(
-  store: Pick<HostStore, "getState"> & { directory: Pick<HostDirectory, "clientForHost"> },
-): () => { hostKey: string; client: PushRegistrableHostClient | undefined }[] {
-  return () => {
+export function createHostDirectoryPushTargets(store: {
+  getState(): {
+    hostSources?: (Pick<HostSourceSummary, "key" | "connection" | "local" | "enabled"> &
+      Partial<Pick<HostSourceSummary, "reference" | "publicKey">>)[];
+  };
+  directory: { clientForHost?(key: string): PushRegistrableHostClient | undefined };
+}): ConnectedPushHosts {
+  const authorities = new Map<string, string>();
+  const select: ConnectedPushHosts = (onReconnecting) => {
     const sources = store.getState().hostSources ?? [];
-    const targets: { hostKey: string; client: PushRegistrableHostClient | undefined }[] = [];
+    const targets: PushTarget[] = [];
+    authorities.clear();
     for (const source of sources) {
-      if (source.local || !source.enabled || source.connection !== "live") continue;
-      const client = store.directory.clientForHost?.(source.key) as PushRegistrableHostClient | undefined;
-      targets.push({ hostKey: source.key, client });
+      if (source.local || source.connection === "unauthorized") continue;
+      // The SDK reference binds Host ID, data epoch and device grant. A Host key alone can be re-paired.
+      if (source.reference) authorities.set(source.key, JSON.stringify([source.publicKey, source.reference]));
+      if (!source.enabled) continue;
+      const client = store.directory.clientForHost?.(source.key);
+      if (source.connection === "live") targets.push({ hostKey: source.key, client });
+      else if (client && (source.connection === "connecting" || source.connection === "reconnecting")) {
+        onReconnecting?.(source.key, client);
+      }
     }
     return targets;
   };
+  // The Workbench supplies saved preferences after the first live connection.
+  // An earlier POST would clear existing mutes and DND on the Host.
+  select.waitForPreferences = true;
+  select.authorities = authorities;
+  return select;
+}
+
+// Capacitor isolates WebView storage per installation. Keep only confirmed rows,
+// including the previous token until its DELETE succeeds, across cold starts.
+function createPushReceipts(platform: PushPlatform) {
+  const storageKey = `ramulus.mobile.push.v1.${platform}`;
+  const rows = new Map<string, { authority: string; tokens: Set<string> }>();
+  let loaded = false;
+
+  function load() {
+    loaded = true;
+    try {
+      const saved: unknown = JSON.parse(globalThis.localStorage.getItem(storageKey) ?? "[]");
+      if (!Array.isArray(saved)) return;
+      for (const record of saved) {
+        if (!Array.isArray(record)) continue;
+        const [key, authority, ...values] = record;
+        if (typeof key !== "string" || typeof authority !== "string") continue;
+        const tokens = new Set<string>();
+        for (const value of values) {
+          const token = PushTokenRegistration.shape.token.safeParse(value);
+          if (token.success) tokens.add(token.data);
+        }
+        rows.set(key, { authority, tokens });
+      }
+    } catch {
+      // An unavailable or malformed cache cannot establish ownership.
+    }
+  }
+
+  function save() {
+    try {
+      const records: string[][] = [];
+      for (const [key, row] of rows) {
+        if (row.tokens.size) records.push([key, row.authority, ...row.tokens]);
+      }
+      if (records.length) globalThis.localStorage.setItem(storageKey, JSON.stringify(records));
+      else globalThis.localStorage.removeItem(storageKey);
+    } catch {
+      // Storage restrictions must not block registration or in-memory cleanup.
+    }
+  }
+
+  function reconcile(authorities: ReadonlyMap<string, string>) {
+    if (!loaded) load();
+    // Replacing the set also invalidates pending work, even if the same key
+    // and client are presented again after revocation.
+    let changed = false;
+    for (const [key, row] of rows) {
+      if (row.authority === authorities.get(key)) continue;
+      rows.delete(key);
+      if (row.tokens.size) changed = true;
+    }
+    if (changed) save();
+    for (const [key, authority] of authorities) {
+      if (!rows.has(key)) rows.set(key, { authority, tokens: new Set() });
+    }
+  }
+
+  return { reconcile, save, confirmed: (key: string) => rows.get(key)?.tokens };
 }
 
 /**
@@ -491,12 +579,155 @@ export function installMobilePushBridge(options: MobilePushBridgeOptions = {}): 
   let disposed = false;
   let requestRegistration: (() => Promise<void>) | undefined;
   let currentToken: string | null = null;
+  let preferencesReady = !options.getConnectedHosts?.waitForPreferences;
   let currentPrefs: Pick<PushTokenRegistration, "locale" | "mutedEvents" | "mutedKinds" | "dndUntil" | "quietHours"> =
     {};
   let supported = Boolean(getBridgedPushPlugin());
   const handles: PushPluginListenerHandle[] = [];
-  const registeredFingerprintByHost = new Map<string, string>();
-  const inFlightHosts = new Set<string>();
+  const receipts = createPushReceipts(platform);
+  type TokenHistory = { tokens: Set<string>; confirmed: Set<string> | undefined };
+  // A new client always starts unsynced. Confirmed rows establish cleanup
+  // ownership only, never permission to skip a fresh POST or reuse a retry.
+  type Registration = TokenHistory & {
+    client: PushRegistrableHostClient;
+    desired: string;
+    synced: boolean;
+    failures: number;
+    retry?: ReturnType<typeof setTimeout>;
+    request?: {
+      controller: AbortController;
+      fingerprint: string;
+      removing: string | undefined;
+      invalidated: boolean;
+    };
+  };
+  const registrations = new Map<string, Registration>();
+  // Uncertain POSTs stay with the client that made them, even while disabled.
+  let tokensByClient = new WeakMap<PushRegistrableHostClient, Map<string, TokenHistory>>();
+
+  function possibleTokens(key: string, client: PushRegistrableHostClient) {
+    let hosts = tokensByClient.get(client);
+    if (!hosts) {
+      hosts = new Map();
+      tokensByClient.set(client, hosts);
+    }
+    const confirmed = receipts.confirmed(key);
+    let history = hosts.get(key);
+    if (!history || history.confirmed !== confirmed) {
+      // Older builds kept no durable receipts. A native callback cannot tie a
+      // superseded token to this grant, and both Host push endpoints mutate rows.
+      history = { tokens: new Set(confirmed), confirmed };
+      hosts.set(key, history);
+    }
+    return history;
+  }
+
+  function staleToken(state: Registration) {
+    if (!state.client.unregisterPushToken) return;
+    for (const token of state.tokens) {
+      if (token !== currentToken) return token;
+    }
+  }
+
+  function cancelRetry(state: Registration) {
+    if (state.retry !== undefined) clearTimeout(state.retry);
+    delete state.retry;
+  }
+
+  function interrupt(state: Registration) {
+    const request = state.request;
+    if (!request) return;
+    delete state.request;
+    if (request.removing) state.tokens.add(request.removing);
+    request.controller.abort();
+  }
+
+  function forget(key: string, state: Registration) {
+    registrations.delete(key);
+    cancelRetry(state);
+    interrupt(state);
+  }
+
+  function scheduleRetry(key: string, state: Registration) {
+    const delay = Math.min(60_000, 1000 * 2 ** Math.min(state.failures++, 6));
+    state.retry = setTimeout(() => {
+      delete state.retry;
+      if (!disposed && registrations.get(key) === state) void syncHosts();
+    }, delay);
+  }
+
+  async function send(key: string, state: Registration, input: PushTokenRegistration | string) {
+    const removing = typeof input === "string";
+    const token = removing ? input : input.token;
+    const request = {
+      controller: new AbortController(),
+      fingerprint: state.desired,
+      removing: removing ? token : undefined,
+      invalidated: false,
+    };
+    state.request = request;
+    // Take the token out before DELETE. A late POST can add it again while
+    // DELETE is in flight, in which case its row needs another reconciliation.
+    if (removing) state.tokens.delete(token);
+    let outcome: "confirmed" | "rejected" | "unknown" = "unknown";
+    try {
+      const receipt = removing
+        ? await state.client.unregisterPushToken?.(token, request.controller.signal)
+        : await state.client.registerPushToken?.(input, request.controller.signal);
+      outcome =
+        receipt && typeof receipt === "object" && "ok" in receipt && receipt.ok === false ? "rejected" : "confirmed";
+    } catch (error) {
+      // Only the SDK's pre-execution rejections rule out a committed POST.
+      if (
+        error instanceof HostRequestError &&
+        error.code !== "outcome_unknown" &&
+        [400, 401, 403, 404, 409, 413, 422, 429].includes(error.status)
+      ) {
+        outcome = "rejected";
+      }
+    }
+    if (disposed || state.confirmed !== receipts.confirmed(key)) return;
+    // Remember an uncertain POST for cleanup, but only a confirmed replacement
+    // can mark the current registration synced and allow stale token removal.
+    if (outcome !== "rejected" && !removing && state.client.unregisterPushToken) {
+      state.tokens.add(token);
+      if (outcome === "confirmed" && state.confirmed && !state.confirmed.has(token)) {
+        state.confirmed.add(token);
+        receipts.save();
+      }
+    }
+    const active = registrations.get(key);
+    if (active !== state || state.request !== request) {
+      // An interrupted request may still have committed. Never acknowledge the
+      // new attempt with its receipt or replay it against a different grant.
+      if (outcome === "rejected" || active?.client !== state.client || active.confirmed !== state.confirmed) return;
+      if (token === currentToken) {
+        if (!removing && request.fingerprint === buildFingerprint(token)) return;
+        // A late DELETE or preference update can land after the current POST
+        // committed but before its receipt arrives. Reassert the latest intent.
+        if (active.synced) cancelRetry(active);
+        active.synced = false;
+        if (active.request) active.request.invalidated = true;
+      }
+      await syncHosts();
+      return;
+    }
+    delete state.request;
+    if (removing && outcome !== "confirmed") state.tokens.add(token);
+    if (removing && outcome === "confirmed" && !state.tokens.has(token) && state.confirmed?.delete(token)) {
+      receipts.save();
+    }
+    if (request.invalidated || state.desired !== request.fingerprint) {
+      // Re-read live targets before draining the latest token and preferences.
+      await syncHosts();
+    } else if (outcome === "confirmed") {
+      if (!removing) state.synced = true;
+      state.failures = 0;
+      if (!state.synced || staleToken(state)) await syncHosts();
+    } else {
+      scheduleRetry(key, state);
+    }
+  }
 
   const buildFingerprint = (token: string): string =>
     JSON.stringify([
@@ -523,7 +754,11 @@ export function installMobilePushBridge(options: MobilePushBridgeOptions = {}): 
 
   async function syncHosts(): Promise<void> {
     if (disposed || !options.getConnectedHosts) return;
-    const targets = options.getConnectedHosts();
+    // Keep the original timer running through a connection flap. If it expires
+    // offline, only the next live sync can send, using the latest fingerprint.
+    const reconnecting = new Map<string, PushRegistrableHostClient>();
+    const targets = options.getConnectedHosts((key, client) => reconnecting.set(key, client));
+    if (supported && options.getConnectedHosts.authorities) receipts.reconcile(options.getConnectedHosts.authorities);
     if (requestRegistration && targets.some(({ client }) => typeof client?.registerPushToken === "function")) {
       const register = requestRegistration;
       requestRegistration = undefined;
@@ -534,51 +769,42 @@ export function installMobilePushBridge(options: MobilePushBridgeOptions = {}): 
       }
       return;
     }
-    if (!currentToken) return;
+    if (!currentToken || !preferencesReady) return;
     const token = currentToken;
     const fingerprint = buildFingerprint(token);
-    const prefsSnapshot = { ...currentPrefs };
-    const activeKeys = new Set(targets.map((t) => t.hostKey));
-
-    // Drop stale entries for hosts that are no longer live so re-connected hosts re-register cleanly.
-    for (const hostKey of [...registeredFingerprintByHost.keys()]) {
-      if (!activeKeys.has(hostKey)) {
-        registeredFingerprintByHost.delete(hostKey);
+    const active = new Map(targets.map(({ hostKey, client }) => [hostKey, client]));
+    for (const [key, state] of registrations) {
+      const client = active.get(key) ?? reconnecting.get(key);
+      if (!client?.registerPushToken || state.client !== client || state.confirmed !== receipts.confirmed(key)) {
+        forget(key, state);
+      } else if (!active.has(key) && state.request) {
+        // Retire the attempt before aborting. A transport can settle late or
+        // ignore cancellation, and must never overwrite the next attempt.
+        if (state.request.fingerprint === fingerprint) scheduleRetry(key, state);
+        interrupt(state);
       }
     }
 
     const work: Promise<void>[] = [];
-    for (const { hostKey, client } of targets) {
-      if (!client || typeof client.registerPushToken !== "function") continue;
-      if (registeredFingerprintByHost.get(hostKey) === fingerprint) continue;
-      if (inFlightHosts.has(hostKey)) continue;
-
-      inFlightHosts.add(hostKey);
-      const task = Promise.resolve()
-        .then(() =>
-          client.registerPushToken?.({
-            platform,
-            token,
-            ...(deviceLabel ? { deviceLabel } : {}),
-            ...(prefsSnapshot.locale ? { locale: prefsSnapshot.locale } : {}),
-            ...(prefsSnapshot.mutedEvents ? { mutedEvents: prefsSnapshot.mutedEvents } : {}),
-            ...(prefsSnapshot.mutedKinds ? { mutedKinds: prefsSnapshot.mutedKinds } : {}),
-            ...(prefsSnapshot.dndUntil !== undefined ? { dndUntil: prefsSnapshot.dndUntil } : {}),
-            ...(prefsSnapshot.quietHours !== undefined ? { quietHours: prefsSnapshot.quietHours } : {}),
-          }),
-        )
-        .then(() => {
-          if (!disposed && currentToken === token && buildFingerprint(token) === fingerprint) {
-            registeredFingerprintByHost.set(hostKey, fingerprint);
-          }
-        })
-        .catch(() => {
-          // Leave unrecorded so the next sync attempt retries cleanly.
-        })
-        .finally(() => {
-          inFlightHosts.delete(hostKey);
-        });
-      work.push(task);
+    for (const [key, client] of active) {
+      if (typeof client?.registerPushToken !== "function") continue;
+      let state = registrations.get(key);
+      if (!state) {
+        state = { client, ...possibleTokens(key, client), desired: fingerprint, synced: false, failures: 0 };
+        registrations.set(key, state);
+      } else if (state.desired !== fingerprint) {
+        cancelRetry(state);
+        state.desired = fingerprint;
+        state.synced = false;
+        state.failures = 0;
+      }
+      if (state.request || state.retry !== undefined) continue;
+      if (state.synced) {
+        const stale = staleToken(state);
+        if (stale) work.push(send(key, state, stale));
+      } else {
+        work.push(send(key, state, { platform, token, ...(deviceLabel ? { deviceLabel } : {}), ...currentPrefs }));
+      }
     }
 
     if (work.length > 0) {
@@ -595,8 +821,11 @@ export function installMobilePushBridge(options: MobilePushBridgeOptions = {}): 
       ...(prefs.mutedEvents ? { mutedEvents: [...prefs.mutedEvents] } : {}),
       ...(prefs.mutedKinds ? { mutedKinds: [...prefs.mutedKinds] } : {}),
       ...(prefs.dndUntil !== undefined ? { dndUntil: prefs.dndUntil } : {}),
-      ...(prefs.quietHours !== undefined ? { quietHours: prefs.quietHours } : {}),
+      ...(prefs.quietHours !== undefined
+        ? { quietHours: prefs.quietHours ? { ...prefs.quietHours } : prefs.quietHours }
+        : {}),
     };
+    preferencesReady = true;
     await syncHosts();
   }
 
@@ -615,7 +844,6 @@ export function installMobilePushBridge(options: MobilePushBridgeOptions = {}): 
             const changed = token !== currentToken;
             currentToken = token;
             if (changed) {
-              registeredFingerprintByHost.clear();
               options.onToken?.(token, platform);
             }
             void syncHosts();
@@ -676,8 +904,10 @@ export function installMobilePushBridge(options: MobilePushBridgeOptions = {}): 
     dispose() {
       if (disposed) return;
       disposed = true;
-      registeredFingerprintByHost.clear();
-      inFlightHosts.clear();
+      requestRegistration = undefined;
+      currentToken = null;
+      for (const [key, state] of registrations) forget(key, state);
+      tokensByClient = new WeakMap();
       for (const handle of handles.splice(0)) {
         void Promise.resolve(handle.remove()).catch(() => {});
       }

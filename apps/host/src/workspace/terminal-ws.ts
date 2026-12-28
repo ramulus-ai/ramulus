@@ -12,6 +12,7 @@ import {
   Routes,
   TERMINAL_INPUT_MAX_LENGTH,
   TERMINAL_WS_PING_PACKET,
+  TERMINAL_WS_PKT_REPLAY_GAP,
   TERMINAL_WS_PONG_PACKET,
   TERMINAL_WS_PROTOCOL,
   TERMINAL_WS_TICKET_PREFIX,
@@ -45,6 +46,7 @@ interface TerminalTicketEntry {
 }
 
 export interface TerminalWsGatewayOptions {
+  replayGaps?: boolean;
   terminals: Terminals;
   devices: DeviceAccess;
   allowedOrigins?: () => readonly string[];
@@ -107,7 +109,6 @@ function* chunkReplay(
     yield { data, cursor: finalCursor };
     return;
   }
-  const startCursor = Math.max(0, finalCursor - data.length);
   let pos = 0;
   while (pos < data.length) {
     let end = Math.min(data.length, pos + maxChunkChars);
@@ -118,13 +119,16 @@ function* chunkReplay(
         if (end <= pos) end = Math.min(data.length, pos + 2);
       }
     }
-    const chunkCursor = end >= data.length ? finalCursor : Math.min(finalCursor, startCursor + end);
+    // Mode restoration bytes are outside the PTY cursor. Count backwards
+    // from the last real cursor, clamping only the result.
+    const chunkCursor = Math.max(0, finalCursor - (data.length - end));
     yield { data: data.slice(pos, end), cursor: chunkCursor };
     pos = end;
   }
 }
 
 export class TerminalWsGateway {
+  readonly replayGaps: boolean;
   private readonly terminals: Terminals;
   private readonly devices: DeviceAccess;
   private readonly allowedOrigins: () => readonly string[];
@@ -141,6 +145,7 @@ export class TerminalWsGateway {
   private closed = false;
 
   constructor(options: TerminalWsGatewayOptions) {
+    this.replayGaps = options.replayGaps === true;
     this.terminals = options.terminals;
     this.devices = options.devices;
     this.allowedOrigins = options.allowedOrigins ?? (() => []);
@@ -206,7 +211,7 @@ export class TerminalWsGateway {
     return entry;
   }
 
-  private matchTerminalPath(urlPath: string | undefined): { terminalId: string; since?: number } | null {
+  private matchTerminalPath(urlPath: string | undefined): { terminalId: string; since?: number; gaps: boolean } | null {
     if (!urlPath) return null;
     let parsed: URL;
     try {
@@ -224,7 +229,11 @@ export class TerminalWsGateway {
     }
     const sinceRaw = parsed.searchParams.get("since");
     const sinceParsed = sinceRaw !== null ? Number.parseInt(sinceRaw, 10) : Number.NaN;
-    return Number.isFinite(sinceParsed) && sinceParsed >= 0 ? { terminalId, since: sinceParsed } : { terminalId };
+    return {
+      terminalId,
+      gaps: this.replayGaps && parsed.searchParams.get("replayGaps") === "1",
+      ...(Number.isFinite(sinceParsed) && sinceParsed >= 0 ? { since: sinceParsed } : {}),
+    };
   }
 
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
@@ -265,12 +274,18 @@ export class TerminalWsGateway {
     }
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.attachSocket(ws, matched.terminalId, entry, matched.since);
+      this.attachSocket(ws, matched.terminalId, entry, matched.gaps, matched.since);
     });
     return true;
   }
 
-  private attachSocket(ws: WebSocket, terminalId: string, ticket: TerminalTicketEntry, since?: number): void {
+  private attachSocket(
+    ws: WebSocket,
+    terminalId: string,
+    ticket: TerminalTicketEntry,
+    gaps: boolean,
+    since?: number,
+  ): void {
     if (this.closed || !this.terminals.get(terminalId)) {
       try {
         ws.close(1001, "Terminal closed");
@@ -454,6 +469,7 @@ export class TerminalWsGateway {
         (m) => {
           if (closed || ws.readyState !== WebSocket.OPEN) return;
           if (m.type === "data") {
+            if (gaps && m.truncated) sendPacket(new Uint8Array([TERMINAL_WS_PKT_REPLAY_GAP]));
             if (m.data.length > REPLAY_CHUNK_CHARS) {
               for (const chunk of chunkReplay(m.data, m.cursor)) {
                 sendPacket(encodeTerminalDataPacket(chunk.cursor, chunk.data), chunk.data.length);

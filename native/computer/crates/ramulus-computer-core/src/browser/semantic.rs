@@ -15,6 +15,8 @@ use serde_json::Value;
 
 use super::store::{BrowserActionKind, BrowserVisibility, FrameRef, RefEntry, SemanticScope};
 
+mod occlusion;
+
 pub(crate) const SEMANTIC_COMPUTED_STYLES: &[&str] = &[
     "display",
     "visibility",
@@ -106,6 +108,11 @@ struct LayoutMeta {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LayoutIndex {
     nodes: HashMap<i64, LayoutMeta>,
+    // A repeated backend ID can only make this upper bound conservative.
+    highest_paint: Option<i64>,
+    // A captured layout is immutable and shared by the local frames of one CDP
+    // session. An OOPIF or a fresh capture always gets a separate LayoutIndex.
+    occluders: std::sync::OnceLock<occlusion::Occluders>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -278,8 +285,8 @@ impl SemanticDocument {
 }
 
 impl DomIndex {
-    fn is_ancestor_of(&self, ancestor: i64, mut descendant: i64) -> bool {
-        let mut visited = HashSet::new();
+    fn is_ancestor_of(&self, ancestor: i64, mut descendant: i64, visited: &mut HashSet<i64>) -> bool {
+        visited.clear();
         while visited.insert(descendant) {
             let Some(parent) = self.nodes.get(&descendant).and_then(|node| node.parent_backend_node_id) else {
                 return false;
@@ -290,10 +297,6 @@ impl DomIndex {
             descendant = parent;
         }
         false
-    }
-
-    fn shares_dom_branch(&self, left: i64, right: i64) -> bool {
-        self.is_ancestor_of(left, right) || self.is_ancestor_of(right, left)
     }
 }
 
@@ -464,6 +467,8 @@ pub(crate) fn build_layout_index(snapshot: &Value, metrics: &Value) -> LayoutInd
                     }
                 }
             }
+            let paint_order = paint_orders.get(layout_idx).and_then(Value::as_i64);
+            out.highest_paint = out.highest_paint.max(paint_order);
             out.nodes.insert(
                 backend,
                 LayoutMeta {
@@ -471,7 +476,7 @@ pub(crate) fn build_layout_index(snapshot: &Value, metrics: &Value) -> LayoutInd
                     client_rect: client_rects.get(layout_idx).and_then(css_rect),
                     scroll_rect: scroll_rects.get(layout_idx).and_then(css_rect),
                     styles: computed,
-                    paint_order: paint_orders.get(layout_idx).and_then(Value::as_i64),
+                    paint_order,
                 },
             );
         }
@@ -563,7 +568,7 @@ pub(crate) fn compose_accessibility_tree(
     }
 
     supplement_dom_actions(&mut nodes, dom, layout, viewport, &frame);
-    apply_page_occlusion(&mut nodes, dom, layout);
+    occlusion::apply(&mut nodes, dom, layout, &frame);
     remove_redundant_static_text(&mut nodes);
     SemanticDocument {
         nodes,
@@ -571,46 +576,6 @@ pub(crate) fn compose_accessibility_tree(
         unprovable_frame_count: 0,
         not_rendered_count: 0,
         complete: true,
-    }
-}
-
-fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &LayoutIndex) {
-    for node in nodes {
-        if node.visibility != BrowserVisibility::InViewport {
-            continue;
-        }
-        let Some(target_backend) = node.backend_node_id else {
-            continue;
-        };
-        let Some(target) = layout.nodes.get(&target_backend) else {
-            continue;
-        };
-        let (Some(target_bounds), Some(target_paint)) = (target.bounds, target.paint_order) else {
-            continue;
-        };
-        let covered = layout.nodes.iter().any(|(&backend, overlay)| {
-            if backend == target_backend
-                || dom.shares_dom_branch(backend, target_backend)
-                || overlay.paint_order.is_none_or(|paint| paint <= target_paint)
-                || !overlay
-                    .styles
-                    .get("position")
-                    .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"))
-                || overlay
-                    .styles
-                    .get("pointer-events")
-                    .is_some_and(|value| value == "none")
-                || layout_hidden(overlay)
-            {
-                return false;
-            }
-            overlay
-                .bounds
-                .is_some_and(|bounds| bounds.has_area() && bounds.covers(target_bounds))
-        });
-        if covered {
-            node.visibility = BrowserVisibility::PageOccluded;
-        }
     }
 }
 

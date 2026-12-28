@@ -229,7 +229,7 @@ export function createRelayServer(options: RelayServerOptions = {}) {
   const regionLabel = options.region?.trim() || "self-hosted";
   const idleTimeoutMs = Math.max(100, options.idleTimeoutMs ?? RELAY_IDLE_TIMEOUT_MS);
   const highWaterMark = Math.max(1, options.highWaterMark ?? RELAY_BUFFER_BYTES);
-  const lowWaterMark = Math.min(highWaterMark, Math.max(0, options.lowWaterMark ?? Math.floor(highWaterMark / 2)));
+  const lowWaterMark = Math.min(highWaterMark - 1, Math.max(0, options.lowWaterMark ?? Math.floor(highWaterMark / 2)));
   const hardBufferCap = Math.max(
     highWaterMark + RELAY_HOST_FRAME_BYTES,
     options.hardBufferCap ?? RELAY_BUFFER_BYTES * 2,
@@ -452,6 +452,7 @@ export function createRelayServer(options: RelayServerOptions = {}) {
     to: WebSocket,
     bp: DirectionBackpressure,
     onStall: () => void,
+    onReady: () => void,
   ) {
     if (bp.timer !== null) return;
     const poll = () => {
@@ -462,7 +463,7 @@ export function createRelayServer(options: RelayServerOptions = {}) {
       }
       const buffered = to.bufferedAmount;
       if (buffered <= lowWaterMark) {
-        resumeDirection(from, bp);
+        onReady();
         return;
       }
       if (buffered < bp.lastBuffered) {
@@ -568,7 +569,7 @@ export function createRelayServer(options: RelayServerOptions = {}) {
         bp.stalledSince = Date.now();
         from.pause();
       }
-      monitorBackpressure(isAlive, from, to, bp, onFatal);
+      monitorBackpressure(isAlive, from, to, bp, onFatal, () => resumeDirection(from, bp));
     }
   }
 
@@ -579,121 +580,72 @@ export function createRelayServer(options: RelayServerOptions = {}) {
   function pumpDevice(link: DeviceLink) {
     const to = link.device;
     const bp = link.outboundBp;
-    if (link.outboundWriterActive) return;
+    if (link.closed || link.owner.closed || bp.paused || link.outboundWriterActive) return;
     link.outboundWriterActive = true;
-    try {
-      let written = 0;
-      while (!link.closed && link.outboundQueue.length > 0 && to.readyState === WebSocket.OPEN) {
-        const next = link.outboundQueue[0];
-        if (!next) break;
-        const buffered = to.bufferedAmount;
-        // Do not turn the queue into an unbounded socket backlog. Let the
-        // monitor resume us after the peer drains below lowWaterMark.
-        if (written > 0 && buffered >= highWaterMark) {
-          bp.paused = true;
-          bp.lastBuffered = buffered;
-          bp.stalledSince ||= Date.now();
-          break;
-        }
-        if (written > 0 && written + next.byteLength > deviceWriteBudgetBytes) {
-          // Yield between bounded writer budgets even when ws has already
-          // handed the previous batch to the kernel and reports no backlog.
-          // This avoids a needless 15 ms poll delay on fast links.
-          queueMicrotask(() => {
-            if (!link.closed && !bp.paused && to.readyState === WebSocket.OPEN) pumpDevice(link);
-          });
-          break;
-        }
-        link.outboundQueue.shift();
-        link.outboundQueueBytes = Math.max(0, link.outboundQueueBytes - next.byteLength);
-        written += next.byteLength;
-        try {
-          // ws preserves call order. Do not await one callback before issuing
-          // the next frame. Waiting here reduced the effective send window to
-          // a single frame even when the socket had ample capacity.
-          to.send(next, { binary: true }, (error) => {
-            if (error) closeDeviceLink(link, true, "device_write_stalled");
-          });
-        } catch {
-          closeDeviceLink(link, true, "device_write_stalled");
-          break;
-        }
-      }
-    } finally {
-      link.outboundWriterActive = false;
-      if (bp.paused && bp.timer === null && !link.closed && to.readyState === WebSocket.OPEN) {
-        const poll = () => {
-          bp.timer = null;
-          if (link.closed || link.owner.closed || to.readyState !== WebSocket.OPEN) {
+    let written = 0;
+    let count = 0;
+    while (!link.closed && to.readyState === WebSocket.OPEN) {
+      // Check even before the first frame and after the last one. Only this
+      // monitor can restart a paused writer, including when no new frame arrives.
+      const buffered = to.bufferedAmount;
+      if (buffered >= highWaterMark) {
+        bp.paused = true;
+        bp.lastBuffered = buffered;
+        bp.stalledSince = Date.now();
+        monitorBackpressure(
+          () => !link.closed && !link.owner.closed,
+          link.owner.socket,
+          to,
+          bp,
+          () => closeDeviceLink(link, true, "device_write_stalled"),
+          () => {
             bp.paused = false;
-            return;
-          }
-          const buffered = to.bufferedAmount;
-          if (buffered <= lowWaterMark) {
-            bp.paused = false;
-            bp.stalledSince = 0;
             pumpDevice(link);
-            return;
-          }
-          if (buffered < bp.lastBuffered) bp.stalledSince = Date.now();
-          bp.lastBuffered = buffered;
-          if (Date.now() - bp.stalledSince >= backpressureTimeoutMs) {
-            closeDeviceLink(link, true, "device_write_stalled");
-            return;
-          }
-          bp.timer = setTimeout(poll, backpressurePollMs).unref();
-        };
-        bp.timer = setTimeout(poll, backpressurePollMs).unref();
+          },
+        );
+        break;
       }
+      const next = link.outboundQueue[count];
+      if (!next || (written > 0 && written + next.byteLength > deviceWriteBudgetBytes)) break;
+      count++;
+      link.outboundQueueBytes -= next.byteLength;
+      written += next.byteLength;
+      try {
+        // ws preserves send order. Keep the window open until backpressure.
+        to.send(next, { binary: true }, (error) => {
+          if (error) closeDeviceLink(link, true, "device_write_stalled");
+        });
+      } catch {
+        closeDeviceLink(link, true, "device_write_stalled");
+      }
+    }
+    if (count === link.outboundQueue.length) link.outboundQueue.length = 0;
+    else if (count) link.outboundQueue.splice(0, count);
+
+    if (!bp.paused && !link.closed && to.readyState === WebSocket.OPEN && link.outboundQueue.length) {
+      // Keep ownership across the yield so new arrivals cannot start a
+      // competing batch before other devices have had a turn.
+      queueMicrotask(() => {
+        link.outboundWriterActive = false;
+        pumpDevice(link);
+      });
+    } else {
+      link.outboundWriterActive = false;
     }
   }
 
   function forwardToDevice(link: DeviceLink, wire: Uint8Array) {
     const to = link.device;
-    if (to.readyState !== WebSocket.OPEN) {
+    if (
+      to.readyState !== WebSocket.OPEN ||
+      to.bufferedAmount + link.outboundQueueBytes + wire.byteLength + RELAY_PONG.length > hardBufferCap
+    ) {
       closeDeviceLink(link, true, "device_write_stalled");
       return;
     }
-    if (to.bufferedAmount + link.outboundQueueBytes + wire.byteLength > hardBufferCap) {
-      closeDeviceLink(link, true, "device_write_stalled");
-      return;
-    }
-    const bp = link.outboundBp;
     link.outboundQueue.push(wire);
     link.outboundQueueBytes += wire.byteLength;
     pumpDevice(link);
-
-    if (to.bufferedAmount >= highWaterMark) {
-      if (!bp.paused) {
-        bp.paused = true;
-        bp.lastBuffered = to.bufferedAmount;
-        bp.stalledSince = Date.now();
-      }
-      if (bp.timer === null) {
-        const poll = () => {
-          bp.timer = null;
-          if (link.closed || link.owner.closed || to.readyState !== WebSocket.OPEN) {
-            bp.paused = false;
-            return;
-          }
-          const buffered = to.bufferedAmount;
-          if (buffered <= lowWaterMark) {
-            bp.paused = false;
-            return;
-          }
-          if (buffered < bp.lastBuffered) {
-            bp.stalledSince = Date.now();
-          }
-          bp.lastBuffered = buffered;
-          if (Date.now() - bp.stalledSince >= backpressureTimeoutMs) {
-            closeDeviceLink(link, true, "device_write_stalled");
-            return;
-          }
-          bp.timer = setTimeout(poll, backpressurePollMs).unref();
-        };
-        bp.timer = setTimeout(poll, backpressurePollMs).unref();
-      }
-    }
   }
 
   function registerHost(
@@ -931,6 +883,12 @@ export function createRelayServer(options: RelayServerOptions = {}) {
         const text = rawDataToString(raw);
         if (text === RELAY_PING) {
           if (device.readyState === WebSocket.OPEN) {
+            // Data admission reserves one edge reply. Repeated probes still
+            // share the device's hard limit while its writer is stopped.
+            if (device.bufferedAmount + link.outboundQueueBytes + RELAY_PONG.length > hardBufferCap) {
+              closeDeviceLink(link, true, "device_write_stalled");
+              return;
+            }
             device.send(RELAY_PONG, (err) => {
               if (err) closeDeviceLink(link, true, "device_pong_failed");
             });

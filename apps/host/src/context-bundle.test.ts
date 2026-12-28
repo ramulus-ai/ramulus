@@ -1,6 +1,6 @@
 import { registerSecretRedactor } from "@ramulus/agents";
 import type { Agent, Item, Turn, Workspace } from "@ramulus/core";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildCarriedContextBundle,
   formatCarriedContextEnvelope,
@@ -65,6 +65,101 @@ function makeTurn(index: number, overrides: Partial<Turn> = {}): Turn {
 }
 
 describe("buildCarriedContextBundle & formatCarriedContextEnvelope", () => {
+  it.each([250, 500, 1000])(
+    "assembles a %i-turn timeline only once and preserves the exact retained suffix",
+    (count) => {
+      const agent = makeAgent();
+      const workspace = makeWorkspace();
+      const turns = Array.from({ length: count }, (_, idx) => makeTurn(idx + 1));
+      const items: Item[] = turns.map((turn) => ({
+        kind: "user_message",
+        id: `u-${turn.index}`,
+        agentId: agent.id,
+        turnId: turn.id,
+        order: 1,
+        createdAt: NOW,
+        text: "x".repeat(256),
+        mentions: [],
+      }));
+      const join = vi.spyOn(Array.prototype, "join");
+      const build = () => {
+        try {
+          const bundle = buildCarriedContextBundle({ agent, workspace, turns, items, now: NOW });
+          const assemblies = join.mock.contexts.filter(
+            (blocks) => Array.isArray(blocks) && blocks.includes("## Conversation Timeline"),
+          ).length;
+          return { bundle, assemblies };
+        } finally {
+          join.mockRestore();
+        }
+      };
+      const { bundle, assemblies } = build();
+      expect(assemblies).toBe(1);
+      const sections = turns.map((t) => `### Turn ${t.index}\n**User:** ${"x".repeat(256)}`);
+      const reference = (dropped: number) =>
+        [
+          `## Session Context\n- Source: ${agent.title} (gemini / gemini-2.5-pro)\n- Workspace: ramulus (branch: feat/fork-carry)\n- Turns: 1..${count} (${count} turns)`,
+          "## Conversation Timeline",
+          ...(dropped
+            ? [
+                `> _[${dropped} earlier turn(s) omitted to fit standard budget; inspect via \`ramulus agent read a-src\`]._`,
+              ]
+            : []),
+          ...sections.slice(dropped),
+          "_Source Agent ID: `a-src` — inspect omitted details via `ramulus agent read a-src` when authorized._",
+        ].join("\n\n");
+      // Work backwards from the newest turn to identify the maximal fitting suffix independently.
+      let first = count - 1;
+      while (first > 1 && reference(first - 1).length <= 26_000) first--;
+      expect(bundle.markdown).toBe(reference(first));
+      const droppedChars = sections.slice(0, first).reduce((sum, s) => sum + s.length, 0);
+      expect(bundle.omittedChars).toBe(Math.max(droppedChars, reference(0).length - bundle.markdown.length));
+    },
+  );
+
+  it.each(["compact", "standard", "full"] as const)(
+    "preserves exact %s Markdown with a compaction anchor, 100 omissions and an oversized last turn",
+    (preset) => {
+      const agent = makeAgent();
+      const turns = Array.from({ length: 102 }, (_, i) => makeTurn(i + 1));
+      const text = "end".repeat(25000);
+      const items: Item[] = turns.map((turn) => ({
+        id: `u-${turn.index}`,
+        agentId: agent.id,
+        turnId: turn.id,
+        createdAt: NOW,
+        order: 0,
+        kind: "user_message",
+        text: turn.index === 102 ? text : "old",
+        mentions: [],
+      }));
+      items.push({
+        id: "summary",
+        agentId: agent.id,
+        turnId: "t-1",
+        createdAt: NOW,
+        order: 1,
+        kind: "note",
+        text: "Context compacted: summary",
+      });
+      const bundle = buildCarriedContextBundle({ agent, workspace: makeWorkspace(), turns, items, preset, now: NOW });
+      const prefix = [
+        `## Session Context\n- Source: ${agent.title} (gemini / gemini-2.5-pro)\n- Workspace: ramulus (branch: feat/fork-carry)\n- Turns: 1..102 (102 turns)`,
+        "## Compacted Summary (up to Turn 1)\nsummary",
+        "## Conversation Timeline",
+        `> _[100 earlier turn(s) omitted to fit ${preset} budget; inspect via \`ramulus agent read a-src\`]._\n\n`,
+      ].join("\n\n");
+      const suffix =
+        "\n\n_Source Agent ID: `a-src` — inspect omitted details via `ramulus agent read a-src` when authorized._";
+      const last = `### Turn 102\n**User:** ${text}`;
+      const retained = resolveCharBudget(preset) - prefix.length - suffix.length - 48 - 40;
+      const head = Math.floor(retained * 0.65);
+      const marker = `\n... (${last.length - retained} chars omitted) ...\n`;
+      expect(bundle.markdown).toBe(prefix + last.slice(0, head) + marker + last.slice(head - retained) + suffix);
+      expect(bundle.anchoredFromCompaction).toBe(true);
+    },
+  );
+
   it("handles empty 0-turn conversations and ignores synthetic turn 0", () => {
     const agent = makeAgent();
     const ws = makeWorkspace();

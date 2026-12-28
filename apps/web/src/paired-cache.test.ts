@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { pairedCache } from "./paired-cache.ts";
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   localStorage.clear();
 });
@@ -41,6 +42,46 @@ it("keeps a second successful exchange isolated from a late writer in the first 
   expect(first.isCurrentCacheScope()).toBe(true);
   await other.pair("second");
   expect(first.isCurrentCacheScope()).toBe(false);
+  expect(first.isCurrentProjection()).toBe(false);
+  expect(second.isCurrentProjection()).toBe(true);
   expect(second.isCurrentCacheScope()).toBe(true);
   expect(first.sharedSseKey).not.toBe(second.sharedSseKey);
+});
+
+it("isolates live reads when storage is blocked and retires them when a new scope appears", async () => {
+  vi.stubGlobal("localStorage", {
+    getItem() {
+      throw new DOMException("Unavailable", "SecurityError");
+    },
+  });
+  const tab = pairedCache({ pair: vi.fn() }, location.origin, false);
+  const other = pairedCache({ pair: vi.fn() }, location.origin, false);
+  expect(tab.isCurrentCacheScope()).toBe(false);
+  expect(tab.isCurrentProjection()).toBe(true);
+  expect(tab.sharedSseKey).not.toBe(other.sharedSseKey);
+  vi.unstubAllGlobals();
+  const client = { pair: vi.fn().mockResolvedValue(undefined) };
+  pairedCache(client, location.origin, true);
+  await client.pair("new");
+  expect(tab.isCurrentProjection()).toBe(false);
+});
+
+it("allows fresh reads after a quota failure without trusting the old cache", async () => {
+  const client = { pair: vi.fn().mockResolvedValue(undefined) };
+  const pending = pairedCache(client, location.origin, true);
+  vi.stubGlobal("localStorage", {
+    getItem: localStorage.getItem.bind(localStorage),
+    setItem() {
+      throw new DOMException("Quota", "QuotaExceededError");
+    },
+  });
+  expect(pending.isCurrentProjection()).toBe(false);
+  await client.pair("private");
+  expect(pending.isCurrentProjection()).toBe(true);
+  expect(pending.isCurrentCacheScope()).toBe(false);
+  vi.unstubAllGlobals();
+  const next = { pair: vi.fn().mockResolvedValue(undefined) };
+  pairedCache(next, location.origin, true);
+  await next.pair("new");
+  expect(pending.isCurrentProjection()).toBe(false);
 });

@@ -553,6 +553,7 @@ describe("Popover scrolling and placement", () => {
       expect(item.firstElementChild?.classList.contains("mi-icon-slot")).toBe(true);
       expect(item.querySelector(".mi-icon-slot > svg.i")).not.toBeNull();
     }
+    expect(items[1]?.closest(".m-body")?.hasAttribute("data-wide-icons")).toBe(true);
     expect(items[0]?.classList.contains("has-preview")).toBe(true);
     expect(items[1]?.classList.contains("has-preview")).toBe(false);
 

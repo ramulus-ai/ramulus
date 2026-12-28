@@ -277,7 +277,26 @@ describe("Compact conversation projection, incremental delta sync, on-demand hyd
     expect(delta.turns.map((t) => t.id)).toEqual(["t2"]);
     expect(delta.items.map((it) => it.id)).toEqual(["i3"]);
     expect(delta.removedItemIds).toEqual(["i2"]);
+    expect(delta.recreatedItemIds).toBeUndefined();
     expect(delta.seq).toBeGreaterThan(seq1);
+
+    h.host.repo.write(() => h.host.repo.saveItem({ ...i2, text: "new generation", streaming: true }));
+    const read = async (cursor: number) =>
+      (await (
+        await app.request(`/api/agents/${agentId}/conversation?compact=1&sinceSeq=${cursor}&incremental=1`, {
+          headers,
+        })
+      ).json()) as Conversation;
+    const recreated = await read(seq1);
+    expect(recreated.incremental).toBe(true);
+    expect(recreated.recreatedItemIds).toEqual(["i2"]);
+    expect(recreated.removedItemIds).toBeUndefined();
+    expect(recreated.items.find((item) => item.id === i2.id)).toMatchObject({
+      text: "new generation",
+      streaming: true,
+    });
+    // The deletion is outside a reader's interval once it has observed the tombstone.
+    expect((await read(delta.seq!)).recreatedItemIds).toBeUndefined();
   });
 
   it("supports ?sinceSeq=&incremental=1 on GET /api/companions/:companionId/messages", async () => {

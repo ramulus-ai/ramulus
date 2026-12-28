@@ -1,14 +1,18 @@
 // Command palette ⌘K and file mode ⌘P.
 
+import { cacheScopeKey } from "@ramulus/client";
 import {
   computeDndUntilPreset,
   type HistorySearchHit,
   isDndActive,
   parseSessionIdentifier,
+  scopeIdentifier,
+  splitHostScope,
   unscopeIdentifier,
 } from "@ramulus/core";
 import type { MessageKey } from "@ramulus/i18n";
 import {
+  formatNumber,
   GENERIC_LANGUAGE_SEARCH_KEYWORDS,
   getLocaleMeta,
   LANGUAGE_SEARCH_KEYWORDS,
@@ -31,7 +35,7 @@ import { resolveLatestCoordinationId, resolveParentAgentId } from "../model/tree
 import { activeCloudUser, useCloudAccountState } from "../model/use-cloud-account.ts";
 import { runWorkbenchCloudE2eeSync } from "../model/use-cloud-e2ee-sync.ts";
 import { useResolvedTheme } from "../model/use-resolved-theme.ts";
-import { useWorkspaceFiles } from "../model/workspace-files.ts";
+import { useWorkspaceFileSearch } from "../model/workspace-files.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
 import { openCloudSignInDialog } from "../settings/host/CloudSignInDialog.tsx";
 import { SETTING_ITEMS, SETTING_PAGE_BY_ID, visibleSettingPages } from "../settings/registry.ts";
@@ -71,7 +75,33 @@ interface PaletteEntry extends PaletteItem {
 
 const DESKTOP_ONLY_ICONS = new Set(["splitR", "splitD", "panelL", "panelR"]);
 
-export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
+type PaletteMode = NonNullable<UiState["palette"]>;
+const NO_COMMANDS: PaletteItem[] = [];
+const RESULT_LIMIT = 60;
+
+// Destination hooks can return a fresh command list. Keep selection and
+// keyboard navigation local to the child so they never rebuild that list.
+export function Palette({ mode }: { mode: PaletteMode }) {
+  const api = useShell();
+  const dest = api.dests[api.ui.getState().dest];
+  const commands = dest.useCommands?.() ?? NO_COMMANDS;
+  return <PaletteContent mode={mode} destCommands={commands} />;
+}
+
+export function usePaletteMatches(items: readonly PaletteItem[], needle: string) {
+  return useMemo(() => {
+    const matches: PaletteItem[] = [];
+    for (const item of items) {
+      if (needle && !`${item.label} ${item.sub ?? ""} ${item.searchText ?? ""}`.toLowerCase().includes(needle))
+        continue;
+      matches.push(item);
+      if (matches.length === RESULT_LIMIT) break;
+    }
+    return matches;
+  }, [items, needle]);
+}
+
+function PaletteContent({ mode, destCommands }: { mode: PaletteMode; destCommands: PaletteItem[] }) {
   const api = useShell();
   const [windowList, setWindowList] = useState<WindowList>();
   useEffect(() => {
@@ -96,13 +126,14 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
   const virtualKbd = env.input.keyboardMode === "virtual";
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
+  const [filePage, setFilePage] = useState(0);
+  const pendingMatch = useRef<{ count: number; last: string | undefined } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const chosen = useRef<HTMLButtonElement>(null);
   const listId = useId();
   const ret = useRef<HTMLElement | null>(null);
   const dest = api.dests[api.ui.getState().dest];
-  const destCommands = dest.useCommands?.() ?? [];
   const agents = useStableAgents();
   const workspaces = useHostTree((s) => s.workspaces);
   const assignments = useHostTree((s) => s.assignments);
@@ -128,50 +159,97 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     const id = focusKey.slice(6);
     return agents.find((a) => a.id === id) ?? null;
   }, [agents, focusKey]);
-  const activeAgentWs = useMemo(
-    () => (activeAgent ? (workspaces.find((w) => w.id === activeAgent.workspaceId) ?? null) : null),
-    [activeAgent, workspaces],
-  );
+  const workspaceById = useMemo(() => new Map(workspaces.map((w) => [w.id, w])), [workspaces]);
+  const activeAgentWs = activeAgent ? (workspaceById.get(activeAgent.workspaceId) ?? null) : null;
   const trimmedQ = q.trim();
   const needle = trimmedQ.toLowerCase();
-  const { files, error, live, retry } = useWorkspaceFiles(ws, mode !== "command" || !!needle);
-  const wsName = workspaces.find((w) => w.id === ws)?.name ?? "";
-  const hasHistorySearch = mode === "command" && typeof api.host.client.history?.search === "function";
-  const [historyState, setHistoryState] = useState<{ query: string; hits: HistorySearchHit[] }>({
-    query: "",
-    hits: [],
+  const fileQuery = mode === "file" ? needle : "";
+  const { fileScope, files, matches, limited, more, refreshing, error, live, retry } = useWorkspaceFileSearch(
+    ws ?? "",
+    !!ws && (mode !== "command" || !!needle),
+    fileQuery,
+  );
+  // File search already filters by path. Keep command and content matching on the shared index.
+  const pageCount = fileQuery ? Math.ceil(matches.length / RESULT_LIMIT) : 0;
+  const page = Math.min(filePage, Math.max(0, pageCount - 1));
+  const fileRows = useMemo(() => {
+    if (mode !== "file") return files;
+    const rows = fileQuery ? matches : files;
+    return rows?.slice(page * RESULT_LIMIT, (page + 1) * RESULT_LIMIT);
+  }, [fileQuery, files, matches, mode, page]);
+  const showFileStatus = mode === "file" && files !== null && (limited || !!error || pageCount > 1);
+  const loadMore = fileQuery && limited ? more : null;
+  const wsName = ws ? (workspaceById.get(ws)?.name ?? "") : "";
+  const history = mode === "command" && needle.length >= 2 ? api.host.client.history : undefined;
+  const historyScope = useHostTree((state) => {
+    if (!history?.search || state.connection === "unauthorized") return null;
+    // A source reference and workspace count can both survive a grant replacement.
+    // Resolve each participant even if it has no currently visible workspaces.
+    const scopeKey = (id?: string) => {
+      const scope = api.host.scopeForResource?.(id);
+      return scope ? cacheScopeKey(scope) : null;
+    };
+    return JSON.stringify([
+      scopeKey(),
+      state.hostSources?.map((source) => [
+        source.key,
+        source.reference,
+        source.reference ? scopeKey(scopeIdentifier(source.reference, "")) : null,
+        source.host?.id,
+        source.enabled,
+        source.capabilities,
+        source.authorization,
+        source.connection === "unauthorized",
+      ]),
+    ]);
   });
-  const [historyLoading, setHistoryLoading] = useState(false);
+  const historyRequest = useMemo(
+    () => (history && historyScope !== null ? { host: api.host, history, scope: historyScope, query: trimmedQ } : null),
+    [api.host, history, historyScope, trimmedQ],
+  );
+  const [historyState, setHistoryState] = useState<{ request: typeof historyRequest; hits: HistorySearchHit[] } | null>(
+    null,
+  );
+  // Hide stale snippets and actions during render, including A -> B -> A
+  // changes while a superseded request is still waiting for cancellation.
+  const historyHits = historyRequest && historyState?.request === historyRequest ? historyState.hits : null;
+  const historyLoading = historyRequest !== null && historyHits === null;
   const showHistoryProgress = useDelayedPending(historyLoading);
 
   useEffect(() => {
-    if (!hasHistorySearch || needle.length < 2) {
-      setHistoryState({ query: "", hits: [] });
-      setHistoryLoading(false);
+    if (!historyRequest) {
+      setHistoryState(null);
       return;
     }
-    const searchFn = api.host.client.history?.search;
-    if (!searchFn) return;
     const ac = new AbortController();
-    setHistoryLoading(true);
     const timer = setTimeout(() => {
-      void searchFn(trimmedQ, { limit: 6, signal: ac.signal })
+      void historyRequest.history
+        .search(historyRequest.query, { limit: 6, signal: ac.signal })
         .then((res) => {
           if (ac.signal.aborted) return;
-          setHistoryState({ query: trimmedQ, hits: res.hits });
-          setHistoryLoading(false);
+          // A federated search can include cached offline sessions. Leave
+          // authorized offline hits usable, but exclude retired sources.
+          const sources = historyRequest.host.getState().hostSources;
+          const hits = sources
+            ? res.hits.filter(({ session }) => {
+                const scope = splitHostScope(session.key.replace(/^(?:ramulus|native):/, "")).sourceKey;
+                const owner = scope
+                  ? sources.find((source) => source.reference === scope)
+                  : sources.find((source) => source.host?.id === session.hostId || source.key === session.hostId);
+                return owner?.enabled && owner.connection !== "unauthorized";
+              })
+            : res.hits;
+          setHistoryState({ request: historyRequest, hits });
         })
         .catch(() => {
-          if (ac.signal.aborted) return;
-          setHistoryState({ query: trimmedQ, hits: [] });
-          setHistoryLoading(false);
+          if (!ac.signal.aborted) setHistoryState({ request: historyRequest, hits: [] });
         });
     }, 150);
     return () => {
       clearTimeout(timer);
       ac.abort();
     };
-  }, [api.host.client.history, hasHistorySearch, needle.length, trimmedQ]);
+  }, [historyRequest]);
 
   const close = useCallback(() => api.ui.getState().set(() => ({ palette: null, palettePaneId: null })), [api]);
 
@@ -229,7 +307,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
 
   const fileItems = useMemo<PaletteItem[]>(
     () =>
-      (files ?? []).map((f) => ({
+      (fileRows ?? []).map((f) => ({
         group: "palette.groupFiles" as MessageKey,
         label: f.name,
         ...(f.path !== f.name ? { sub: f.path } : {}),
@@ -248,7 +326,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                 : { beside: true }),
           }),
       })),
-    [api, files, palettePaneId, ws],
+    [api, fileRows, palettePaneId, ws],
   );
 
   const hasQuery = needle.length > 0;
@@ -260,7 +338,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         (a) => !a.archived && activeWorkspaceIds.has(a.workspaceId) && (mode !== "content" || a.workspaceId === ws),
       )
       .map((a) => {
-        const aWs = workspaces.find((w) => w.id === a.workspaceId);
+        const aWs = workspaceById.get(a.workspaceId);
         const src = api.host.directory?.sourceForWorkspace(a.workspaceId);
         const hostTag = src && !src.local ? src.name : null;
         const subParts = [aWs?.name, aWs?.branch, hostTag].filter(Boolean);
@@ -776,6 +854,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     fileItems,
     agents,
     workspaces,
+    workspaceById,
     api,
     t,
     activeLocale,
@@ -796,10 +875,8 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
   ]);
 
   const historyItems = useMemo<PaletteEntry[]>(() => {
-    if (!hasHistorySearch || needle.length < 2) return [];
-    if (historyState.query !== trimmedQ || historyState.hits.length === 0) return [];
-    const activeHits = historyState.hits;
-    const rows: PaletteEntry[] = activeHits.map((hit) => {
+    if (!historyHits?.length) return [];
+    const rows: PaletteEntry[] = historyHits.map((hit) => {
       const { session } = hit;
       const topSnippet = hit.snippets[0];
       const badge = session.archived
@@ -846,7 +923,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
       },
     });
     return rows;
-  }, [api, hasHistorySearch, historyState.hits, historyState.query, needle.length, t, trimmedQ]);
+  }, [api, historyHits, t, trimmedQ]);
 
   const directIdentifierEntry = useMemo<PaletteEntry | null>(() => {
     if (mode !== "command" || trimmedQ.length < 3 || /\s/.test(trimmedQ)) return null;
@@ -873,14 +950,15 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     };
   }, [api, entityIndex, mode, trimmedQ, ws]);
 
-  const localShown: PaletteEntry[] = items
-    .filter((x) => !needle || `${x.label} ${x.sub ?? ""} ${x.searchText ?? ""}`.toLowerCase().includes(needle))
-    .slice(0, historyItems.length > 0 ? Math.max(20, 60 - historyItems.length) : 60);
-  const shown: PaletteEntry[] = [
-    ...(directIdentifierEntry ? [directIdentifierEntry] : []),
-    ...localShown,
-    ...historyItems,
-  ];
+  const localMatches = usePaletteMatches(items, mode === "file" ? "" : needle);
+  const shown = useMemo<PaletteEntry[]>(
+    () => [
+      ...(directIdentifierEntry ? [directIdentifierEntry] : []),
+      ...localMatches.slice(0, Math.max(20, RESULT_LIMIT - historyItems.length)),
+      ...historyItems,
+    ],
+    [directIdentifierEntry, historyItems, localMatches],
+  );
   const cur = Math.max(0, Math.min(sel, shown.length - 1));
   const activeItem = shown[cur];
   useEffect(() => {
@@ -907,6 +985,35 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     close();
     x.run(beside);
   };
+  const select = (index: number) => {
+    pendingMatch.current = null;
+    setSel(index);
+  };
+  const changePage = (next: number) => {
+    setFilePage(next);
+    select(0);
+    if (!virtualKbd) input.current?.focus({ preventScroll: true });
+  };
+  const continueSearch = () => {
+    if (!live || refreshing || !loadMore) return;
+    pendingMatch.current = { count: matches.length, last: matches.at(-1)?.path };
+    if (!virtualKbd) input.current?.focus({ preventScroll: true });
+    void loadMore();
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a cursor retry may only move its own search's selection
+  useLayoutEffect(() => {
+    pendingMatch.current = null;
+  }, [api.host, fileScope, ws, mode, live]);
+  // Keep the current selection on errors and empty pages. A full tail can rotate without growing.
+  useLayoutEffect(() => {
+    const prior = pendingMatch.current;
+    if (!prior || refreshing) return;
+    pendingMatch.current = null;
+    if (error || !matches.length || matches.at(-1)?.path === prior.last) return;
+    const index = Math.min(prior.count, matches.length - 1);
+    setFilePage(Math.floor(index / RESULT_LIMIT));
+    setSel(index % RESULT_LIMIT);
+  }, [error, matches, refreshing]);
   let lastGroup = "";
   const seenRowKeys = new Map<string, number>();
   const content = (
@@ -946,19 +1053,21 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
             aria-activedescendant={shown.length ? `${listId}-${cur}` : undefined}
             onChange={(e) => {
               setQ(e.target.value);
-              setSel(0);
+              select(0);
+              setFilePage(0);
             }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing) return;
               if (e.key === "ArrowDown") {
-                setSel(Math.min(cur + 1, Math.max(0, shown.length - 1)));
+                select(Math.min(cur + 1, Math.max(0, shown.length - 1)));
                 e.preventDefault();
               } else if (e.key === "ArrowUp") {
-                setSel(Math.max(cur - 1, 0));
+                select(Math.max(cur - 1, 0));
                 e.preventDefault();
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                run(cur, e.ctrlKey);
+                if (!shown.length && loadMore) continueSearch();
+                else run(cur, e.ctrlKey);
               }
             }}
           />
@@ -994,7 +1103,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                     role="option"
                     tabIndex={-1}
                     aria-selected={i === cur}
-                    onMouseMove={() => setSel(i)}
+                    onMouseMove={() => select(i)}
                     onPointerDown={() => x.prefetch?.()}
                     onClick={(e) => run(i, e.altKey)}
                   >
@@ -1044,7 +1153,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                 </div>
               );
             })
-          ) : (
+          ) : showFileStatus ? null : (
             <div className="empty-note" style={{ padding: 18 }}>
               {error ? (
                 <>
@@ -1064,7 +1173,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
               ) : (
                 <>
                   {t("palette.noMatch", { q })}
-                  {hasHistorySearch && needle.length >= 2 && historyState.query === trimmedQ ? (
+                  {historyHits ? (
                     <>
                       {" · "}
                       <button
@@ -1085,6 +1194,54 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
             </div>
           )}
         </div>
+        {showFileStatus ? (
+          <div className="empty-note" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <span className="grow" role="status" style={{ flexBasis: "16ch", overflowWrap: "anywhere" }}>
+              {error ? (
+                t("palette.fileFailed", { message: error })
+              ) : refreshing ? (
+                <SurfacePending variant="inline" labelKey="palette.loadingFiles" />
+              ) : limited ? (
+                t("right.searchLimited")
+              ) : null}
+            </span>
+            {pageCount > 1 ? (
+              <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <button
+                  type="button"
+                  className="ibtn"
+                  aria-label={t("history.quick.previousPage")}
+                  disabled={!page}
+                  onClick={() => changePage(page - 1)}
+                >
+                  <Icon name="back" cls="sm" />
+                </button>
+                <span className="num">
+                  {formatNumber(page + 1, activeLocale)} / {formatNumber(pageCount, activeLocale)}
+                </span>
+                <button
+                  type="button"
+                  className="ibtn"
+                  aria-label={t("history.quick.nextPage")}
+                  disabled={page + 1 >= pageCount}
+                  onClick={() => changePage(page + 1)}
+                >
+                  <Icon name="arrowR" cls="sm" />
+                </button>
+              </span>
+            ) : null}
+            {loadMore || error ? (
+              <button
+                type="button"
+                className="btn sm ghost"
+                disabled={!live || refreshing}
+                onClick={loadMore ? continueSearch : retry}
+              >
+                {t(error ? "common.retry" : "tree.showMore")}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         {mode === "content" && shown.length > 0 && ws && !files ? (
           <div className="empty-note" role="status">
             {error ? (

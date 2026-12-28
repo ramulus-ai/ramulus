@@ -25,6 +25,7 @@ import {
   type FileSelectionPayload,
   findMarkdownSelectionLines,
   LARGE_SELECTION_INLINE_CHARS,
+  MAX_STORED_SNIPPET_CHARS,
   normalizeCodeMirrorSelection,
   quickAskWithSelection,
   resolveHandoffTargets,
@@ -154,6 +155,43 @@ describe("selection-handoff pure model", () => {
       "The Host owns authorization and SQLite transactions.\nEvery client connects through @ramulus/client.",
     );
     expect(multi).toEqual({ fromLine: 3, toLine: 4 });
+  });
+
+  it("stops JSON handoff before visiting a deep wide tail and keeps the JSONPath reference", () => {
+    const tail = new Array<number>(400_000);
+    const read = vi.fn(() => {
+      throw new Error("Handoff visited the wide tail");
+    });
+    Object.defineProperty(tail, 0, { get: read });
+    let value: unknown = tail;
+    for (let i = 0; i < 1_000; i++) value = [value];
+    const selection = buildJsonNodeSelection({
+      sourceWorkspaceId: "ws-main",
+      path: "input.json",
+      jsonPath: "$.payload",
+      value,
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(selection.text).toHaveLength(MAX_STORED_SNIPPET_CHARS);
+    expect(selection.charCount).toBeGreaterThan(MAX_STORED_SNIPPET_CHARS);
+    expect(selection.charCountIsLowerBound).toBe(true);
+    expect(selection.referenceOnly).toBe(true);
+    expect(formatSnippetForPrompt(buildSnippetMaterialFromSelection(selection))).toBe("`input.json` ($.payload)");
+  });
+
+  it("honors the exact JSON inline and storage boundaries including quoting and escapes", () => {
+    const select = (value: unknown) =>
+      buildJsonNodeSelection({ sourceWorkspaceId: "ws-main", path: "input.json", jsonPath: "$", value });
+    const small = { "a\n": [null, true, false, 'q"', {}, []] };
+    expect(select(small).text).toBe(JSON.stringify(small, null, 2));
+    expect(select("a".repeat(LARGE_SELECTION_INLINE_CHARS - 2)).referenceOnly).toBe(false);
+    expect(select("a".repeat(LARGE_SELECTION_INLINE_CHARS - 1)).referenceOnly).toBe(true);
+    const exact = select("a".repeat(MAX_STORED_SNIPPET_CHARS - 2));
+    expect(exact.text).toHaveLength(MAX_STORED_SNIPPET_CHARS);
+    expect(exact.charCountIsLowerBound).toBeUndefined();
+    const split = select(`${"a".repeat(MAX_STORED_SNIPPET_CHARS - 2)}🌱`);
+    expect(split.text).toBe(exact.text.slice(0, -1));
+    expect(split.charCountIsLowerBound).toBe(true);
   });
 
   it("formats file snippets with clickable path:line code spans, referenceOnly, branch tags, and JSONPath", () => {

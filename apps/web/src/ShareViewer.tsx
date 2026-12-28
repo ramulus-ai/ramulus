@@ -1,10 +1,12 @@
 // Zero-Knowledge Encrypted Public Share Viewer (`https://ramulus.app/s/<id>#k=<key>`).
 // Decryption happens strictly in browser memory using the AES-256-GCM key in the URL `#k=` fragment,
 // which browsers never transmit to any server. Pure React Markdown renderer (zero `dangerouslySetInnerHTML`).
-import { createCloudClient, decryptShareSnapshot, type EncryptedShareDocument } from "@ramulus/client";
-import { RAMULUS_URLS, ramulusSiteUrl } from "@ramulus/core";
+import type { EncryptedShareDocument } from "@ramulus/client/share";
+import { RAMULUS_URLS, ramulusSiteUrl } from "@ramulus/core/official-urls";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { loadShareClient, readShareLink } from "./share-viewer-link.ts";
+import "./share-viewer.css";
 
 type ShareTheme = "light" | "dark";
 
@@ -20,6 +22,8 @@ interface ShareStrings {
   errorTitle: string;
   missingKey: string;
   decryptFailed: string;
+  loadFailed: string;
+  reload: string;
   expiresPrefix: string;
   zeroKnowledgeMeta: string;
   footerNote: string;
@@ -53,6 +57,8 @@ const STRINGS_EN: ShareStrings = {
   errorTitle: "Unable to open encrypted snapshot",
   missingKey: "Missing decryption key in URL fragment (#k=...). Ask the sender for the complete share link.",
   decryptFailed: "This encrypted snapshot could not be decrypted or has expired.",
+  loadFailed: "The snapshot reader could not load. Check your connection and reload the page.",
+  reload: "Reload",
   expiresPrefix: "Expires",
   zeroKnowledgeMeta: "Decrypted locally",
   footerNote:
@@ -87,6 +93,8 @@ const STRINGS_ZH: ShareStrings = {
   errorTitle: "无法打开加密快照",
   missingKey: "链接缺少片段解密密钥（#k=...），请向分享者索取完整链接。",
   decryptFailed: "该加密快照无法解密，或已超过有效期。",
+  loadFailed: "无法加载快照阅读器。请检查网络连接并重新加载页面。",
+  reload: "重新加载",
   expiresPrefix: "有效期至",
   zeroKnowledgeMeta: "已在本地解密",
   footerNote: "全程使用 AES-256-GCM 端到端加密。解密密钥仅保存在浏览器链接片段（#k=）中，绝不会发送至 Ramulus Cloud。",
@@ -115,10 +123,6 @@ function detectLocale(): "zh-CN" | "en" {
   return "en";
 }
 
-function detectStrings(): ShareStrings {
-  return detectLocale() === "zh-CN" ? STRINGS_ZH : STRINGS_EN;
-}
-
 function ShareLinkIcon({ d }: { d: string }) {
   return (
     <svg
@@ -143,16 +147,6 @@ function detectInitialTheme(): ShareTheme {
     return "dark";
   }
   return "light";
-}
-
-function extractFragmentKey(): string | null {
-  if (typeof location === "undefined") return null;
-  const raw = location.hash.replace(/^#/, "");
-  if (!raw) return null;
-  const params = new URLSearchParams(raw);
-  const k = params.get("k")?.trim();
-  if (k) return k;
-  return /^[A-Za-z0-9_-]{32,64}$/.test(raw) ? raw : null;
 }
 
 function safeHref(raw: string): string | null {
@@ -582,12 +576,21 @@ function SafeMarkdownView({ content, palette, strings }: { content: string; pale
 }
 
 function ShareViewerApp({ shareId }: { shareId: string }) {
-  const strings = useMemo(() => detectStrings(), []);
+  const [locale, setLocale] = useState(detectLocale);
+  const strings = locale === "zh-CN" ? STRINGS_ZH : STRINGS_EN;
+  useEffect(() => {
+    const update = () => setLocale(detectLocale());
+    window.addEventListener("languagechange", update);
+    return () => window.removeEventListener("languagechange", update);
+  }, []);
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
   const [theme, setTheme] = useState<ShareTheme>(detectInitialTheme);
   const [viewMode, setViewMode] = useState<"rendered" | "raw">("rendered");
   const [state, setState] = useState<
     | { status: "loading" }
-    | { status: "error"; message: string }
+    | { status: "error"; message: "missingKey" | "decryptFailed" | "loadFailed" }
     | { status: "ready"; doc: EncryptedShareDocument; expiresAt: number }
   >({ status: "loading" });
   const [copied, setCopied] = useState(false);
@@ -651,33 +654,36 @@ function ShareViewerApp({ shareId }: { shareId: string }) {
   }, [theme, palette.bg]);
 
   useEffect(() => {
-    let currentKey: string | null | undefined;
+    let currentKey: string | null = null;
     let controller: AbortController | undefined;
     const load = async () => {
-      const fragmentKey = extractFragmentKey();
-      if (fragmentKey === currentKey) return;
-      currentKey = fragmentKey;
+      const link = readShareLink(shareId, location.hash);
+      if (link.key !== null && link.key === currentKey) return;
+      currentKey = link.key;
       controller?.abort();
       setCopied(false);
-      if (!fragmentKey) {
-        setState({ status: "error", message: strings.missingKey });
+      if (link.key === null) {
+        setState({ status: "error", message: link.message });
         return;
       }
       setState({ status: "loading" });
       controller = new AbortController();
       const { signal } = controller;
+      const client = await loadShareClient();
+      if (signal.aborted) return;
+      if (!client) {
+        setState({ status: "error", message: "loadFailed" });
+        return;
+      }
       try {
-        const env = await createCloudClient().getEncryptedShare(shareId, signal);
+        const env = await client.createCloudClient().getEncryptedShare(shareId, signal);
         if (signal.aborted) return;
-        const doc = await decryptShareSnapshot(env.kind, env.ciphertext, env.iv, fragmentKey);
+        const doc = await client.decryptShareSnapshot(env.kind, env.ciphertext, env.iv, link.key);
         if (signal.aborted) return;
         setState({ status: "ready", doc, expiresAt: env.expiresAt });
-      } catch (err) {
+      } catch {
         if (signal.aborted) return;
-        setState({
-          status: "error",
-          message: err instanceof Error ? err.message : strings.decryptFailed,
-        });
+        setState({ status: "error", message: "decryptFailed" });
       }
     };
     window.addEventListener("hashchange", load);
@@ -686,7 +692,7 @@ function ShareViewerApp({ shareId }: { shareId: string }) {
       controller?.abort();
       window.removeEventListener("hashchange", load);
     };
-  }, [shareId, strings]);
+  }, [shareId]);
 
   const handleCopy = () => {
     if (state.status !== "ready") return;
@@ -836,7 +842,14 @@ function ShareViewerApp({ shareId }: { shareId: string }) {
           ) : state.status === "error" ? (
             <div style={{ padding: "24px 0", display: "flex", flexDirection: "column", gap: 8 }}>
               <h1 style={{ margin: 0, fontSize: 20 }}>{strings.errorTitle}</h1>
-              <p style={{ margin: 0, fontSize: 14, color: palette.secondary, lineHeight: 1.65 }}>{state.message}</p>
+              <p style={{ margin: 0, fontSize: 14, color: palette.secondary, lineHeight: 1.65 }}>
+                {strings[state.message]}
+              </p>
+              {state.message === "loadFailed" ? (
+                <button type="button" style={{ ...pillBtn, alignSelf: "flex-start" }} onClick={() => location.reload()}>
+                  {strings.reload}
+                </button>
+              ) : null}
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
@@ -869,8 +882,8 @@ function ShareViewerApp({ shareId }: { shareId: string }) {
                       {state.doc.kind}
                     </span>
                     <span style={{ fontSize: 12, color: palette.secondary }}>
-                      {new Date(state.doc.createdAt).toLocaleString()} · {strings.zeroKnowledgeMeta} ·{" "}
-                      {strings.expiresPrefix} {new Date(state.expiresAt).toLocaleDateString()}
+                      {new Date(state.doc.createdAt).toLocaleString(locale)} · {strings.zeroKnowledgeMeta} ·{" "}
+                      {strings.expiresPrefix} {new Date(state.expiresAt).toLocaleDateString(locale)}
                     </span>
                   </div>
                   <h1 style={{ margin: 0, fontSize: 23, lineHeight: 1.3, color: palette.text }}>{state.doc.title}</h1>
@@ -959,7 +972,7 @@ function ShareViewerApp({ shareId }: { shareId: string }) {
             style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 8 }}
           >
             {(() => {
-              const loc = detectLocale();
+              const loc = locale;
               const linkPill: CSSProperties = {
                 display: "inline-flex",
                 alignItems: "center",

@@ -2,8 +2,8 @@
 // including through symbolic links. Protected metadata paths (.git) cannot be mutated through file APIs.
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { constants, type Dirent } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
+import { constants, type Dir, type Dirent } from "node:fs";
+import { lstat, mkdir, open, opendir, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -192,122 +192,259 @@ export async function listDir(root: string, rel: string): Promise<FileEntry[]> {
 export interface ReadWorkspaceTreeOptions {
   maxFiles?: number;
   maxDepth?: number;
+  maxDirectories?: number;
+  maxEntries?: number;
+  maxBytes?: number;
   signal?: AbortSignal;
 }
 
+interface WalkDirectory {
+  abs: string;
+  rel: string;
+  depth: number;
+  handle?: Dir;
+  pending?: Dirent;
+  exhausted?: boolean;
+  stamp?: string;
+}
+
+async function directoryStamp(path: string): Promise<string | null> {
+  const st = await lstat(path, { bigint: true }).catch(() => null);
+  return st?.isDirectory() ? `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}` : null;
+}
+
+export function staleTreeCursor(): FileAccessError {
+  return new FileAccessError(409, "Workspace tree changed or expired. Restart the scan.", {
+    code: "tree_cursor_expired",
+  });
+}
+
+function treeEtag(tree: WorkspaceTree) {
+  // Only names and coverage affect this projection. No unbounded mtime list.
+  const digest = createHash("sha1")
+    .update(JSON.stringify([tree.files, tree.truncated]))
+    .digest("hex");
+  return `W/"tree-${digest.slice(0, 20)}"`;
+}
+
 /**
- * Performs a single bounded async walk of a workspace directory, skipping build/vendor folders
- * and symlinks escaping the workspace, and computes a lightweight ETag from directory mtimes + count.
+ * Keep an open directory's position instead of collecting an entire wide layer
+ * or rescanning a growing prefix. Each level queues at most one group of 16
+ * children. Only the current stack and a bounded set of symlink targets survive
+ * a page. The caller must close the walk when it no longer needs the cursor.
  */
+export class WorkspaceTreeWalk {
+  private readonly stack: WalkDirectory[] = [];
+  private readonly linked = new Set<string>();
+  private linkBytes = 0;
+  private openCount = 0;
+  private limited = false;
+  private filesInWindow = 0;
+  private root: string | undefined;
+
+  close(): void {
+    for (const dir of this.stack) {
+      try {
+        dir.handle?.closeSync();
+      } catch {
+        // Release all remaining handles even if one directory has disappeared.
+      }
+    }
+    this.stack.length = 0;
+    this.openCount = 0;
+    this.linked.clear();
+  }
+
+  async read(path: string, options: ReadWorkspaceTreeOptions = {}) {
+    const maxFiles = Math.max(1, Math.trunc(options.maxFiles ?? DEFAULT_TREE_MAX_FILES));
+    const maxDepth = Math.max(0, Math.trunc(options.maxDepth ?? DEFAULT_TREE_MAX_DEPTH));
+    const maxDirectories = Math.max(1, Math.trunc(options.maxDirectories ?? 1024));
+    const maxEntries = Math.max(1, Math.trunc(options.maxEntries ?? 8192));
+    const maxBytes = Math.max(1, Math.trunc(options.maxBytes ?? 1024 * 1024));
+    const { signal } = options;
+    signal?.throwIfAborted();
+    const root = await realpath(path).catch(() => null);
+    if (!root) throw new FileAccessError(404, "Workspace not found");
+    if (!this.root) {
+      this.root = root;
+      this.linked.add(root);
+      this.stack.push({ abs: root, rel: "", depth: 0 });
+    } else {
+      if (this.root !== root) throw staleTreeCursor();
+      // A paused handle can outlive an unlink, rename or symlink swap.
+      for (const dir of this.stack) {
+        if (!dir.handle) continue;
+        signal?.throwIfAborted();
+        if ((await directoryStamp(dir.abs)) !== dir.stamp) throw staleTreeCursor();
+      }
+    }
+
+    let directories = 0;
+    let entries = 0;
+    let bytes = 0;
+    let peakQueued = this.stack.length;
+    const files: string[] = [];
+    let paused = false;
+    let fileLimitReached = false;
+    while (this.stack.length && !paused) {
+      signal?.throwIfAborted();
+      const current = this.stack.at(-1);
+      if (!current) break;
+      if (!current.handle) {
+        if (directories >= maxDirectories) break;
+        // The rest of the stack may contain suspended parents. Open siblings
+        // concurrently, reserving a single slot for deeper descent.
+        const count = Math.min(maxDirectories - directories, Math.max(1, TREE_WALK_CONCURRENCY - this.openCount));
+        const batch: WalkDirectory[] = [];
+        while (batch.length < count && this.stack.length && !this.stack.at(-1)?.handle) {
+          const dir = this.stack.pop();
+          if (dir) batch.push(dir);
+        }
+        directories += batch.length;
+        await Promise.all(
+          batch.map(async (dir) => {
+            const stamp = await directoryStamp(dir.abs);
+            if (!stamp || signal?.aborted) return;
+            const canonical = await realpath(dir.abs).catch(() => null);
+            if (canonical !== dir.abs || signal?.aborted) return;
+            const handle = await opendir(dir.abs).catch(() => null);
+            if (handle) {
+              dir.stamp = stamp;
+              dir.handle = handle;
+            }
+          }),
+        );
+        for (const dir of batch.reverse()) {
+          if (dir.handle) {
+            this.stack.push(dir);
+            this.openCount++;
+          } else {
+            this.limited = true;
+          }
+        }
+        signal?.throwIfAborted();
+        continue;
+      }
+      const children: WalkDirectory[] = [];
+      while (children.length < TREE_WALK_CONCURRENCY) {
+        signal?.throwIfAborted();
+        if (entries >= maxEntries || bytes >= maxBytes) {
+          paused = true;
+          break;
+        }
+        const entry = current.exhausted
+          ? null
+          : (current.pending ??
+            (await current.handle.read().catch(() => {
+              this.limited = true;
+              return null;
+            })));
+        delete current.pending;
+        if (!entry) {
+          // Keep the parent's identity until its final queued children have
+          // been visited, even when the directory fit in a single batch.
+          if (children.length) {
+            current.exhausted = true;
+            break;
+          }
+          current.handle.closeSync();
+          this.openCount--;
+          this.stack.pop();
+          break;
+        }
+        const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
+        const cost = Buffer.byteLength(JSON.stringify(rel)) + 1;
+        if (cost > maxBytes) throw new FileAccessError(413, "File path exceeds workspace tree page budget");
+        if (bytes + cost > maxBytes) {
+          current.pending = entry;
+          paused = true;
+          break;
+        }
+        bytes += cost;
+        entries++;
+        if (HIDDEN.has(entry.name)) continue;
+        let abs = join(current.abs, entry.name);
+        let isFile = entry.isFile();
+        let isDir = entry.isDirectory();
+        if (entry.isSymbolicLink()) {
+          signal?.throwIfAborted();
+          const target = await realpath(abs).catch(() => null);
+          if (!target || !isInside(root, target)) continue;
+          signal?.throwIfAborted();
+          const st = await lstat(target).catch(() => null);
+          if (!st) continue;
+          isFile = st.isFile();
+          isDir = st.isDirectory();
+          if (isDir) {
+            if (this.linked.has(target) || TREE_SKIP_DIRS.has(entry.name)) continue;
+            this.linkBytes += Buffer.byteLength(target);
+            if (this.linkBytes > 1024 * 1024) {
+              this.limited = true;
+              continue;
+            }
+            this.linked.add(target);
+            abs = target;
+          }
+        }
+        if (isFile) {
+          if (this.filesInWindow >= maxFiles) {
+            // Look ahead so exactly maxFiles without a successor stays complete.
+            // A legacy read closes here. A paged reader can request the next
+            // window without losing the first file or any queued directories.
+            current.pending = entry;
+            this.filesInWindow = 0;
+            fileLimitReached = true;
+            paused = true;
+            break;
+          }
+          files.push(rel);
+          this.filesInWindow++;
+        } else if (isDir && !TREE_SKIP_DIRS.has(entry.name)) {
+          if (current.depth < maxDepth) children.push({ abs, rel, depth: current.depth + 1 });
+          else this.limited = true;
+        }
+      }
+      this.stack.push(...children.reverse());
+      peakQueued = Math.max(peakQueued, this.stack.length);
+    }
+    signal?.throwIfAborted();
+    const more = this.stack.length > 0;
+    const tree: WorkspaceTree = { files: files.sort(), truncated: more || this.limited, scannedAt: Date.now() };
+    return { tree, etag: treeEtag(tree), more, fileLimitReached, directories, entries, bytes, peakQueued };
+  }
+}
+
+/** Legacy one-shot readers get the existing shape and an honest truncation flag. */
 export async function readWorkspaceTree(
   root: string,
   options: ReadWorkspaceTreeOptions = {},
 ): Promise<{ tree: WorkspaceTree; etag: string }> {
-  const maxFiles = Math.max(1, Math.trunc(options.maxFiles ?? DEFAULT_TREE_MAX_FILES));
-  const maxDepth = Math.max(0, Math.trunc(options.maxDepth ?? DEFAULT_TREE_MAX_DEPTH));
-  const signal = options.signal;
-  signal?.throwIfAborted();
-
-  const realRoot = await realpath(root).catch(() => {
-    throw new FileAccessError(404, "Workspace not found");
-  });
-
-  const files: string[] = [];
-  const dirMtimes: string[] = [];
-  let truncated = false;
-  const visitedDirs = new Set<string>([realRoot]);
-
-  interface WalkDir {
-    abs: string;
-    rel: string;
-    depth: number;
-  }
-
-  let frontier: WalkDir[] = [{ abs: realRoot, rel: "", depth: 0 }];
-
-  while (frontier.length > 0 && !truncated) {
-    signal?.throwIfAborted();
-    const nextFrontier: WalkDir[] = [];
-    for (let i = 0; i < frontier.length && !truncated; i += TREE_WALK_CONCURRENCY) {
-      signal?.throwIfAborted();
-      const batch = frontier.slice(i, i + TREE_WALK_CONCURRENCY);
-      const scanned = await Promise.all(
-        batch.map(async (dir) => {
-          const [st, dirents] = await Promise.all([
-            stat(dir.abs).catch(() => null),
-            readdir(dir.abs, { withFileTypes: true }).catch(() => null),
-          ]);
-          return { dir, st, dirents };
-        }),
-      );
-      for (const { dir, st, dirents } of scanned) {
-        if (!dirents) continue;
-        if (st) dirMtimes.push(`${dir.rel}:${Math.trunc(st.mtimeMs)}`);
-        for (const d of dirents) {
-          if (HIDDEN.has(d.name)) continue;
-          const childRel = dir.rel ? `${dir.rel}/${d.name}` : d.name;
-          const childAbs = join(dir.abs, d.name);
-          if (d.isDirectory()) {
-            if (TREE_SKIP_DIRS.has(d.name)) continue;
-            if (dir.depth < maxDepth) {
-              nextFrontier.push({ abs: childAbs, rel: childRel, depth: dir.depth + 1 });
-            } else {
-              truncated = true;
-            }
-            continue;
-          }
-          if (d.isFile()) {
-            if (files.length >= maxFiles) {
-              truncated = true;
-              break;
-            }
-            files.push(childRel);
-            continue;
-          }
-          if (d.isSymbolicLink()) {
-            const target = await realpath(childAbs).catch(() => null);
-            if (!target || !isInside(realRoot, target)) continue;
-            const targetStat = await lstat(target).catch(() => null);
-            if (targetStat?.isFile()) {
-              if (files.length >= maxFiles) {
-                truncated = true;
-                break;
-              }
-              files.push(childRel);
-            } else if (targetStat?.isDirectory()) {
-              if (TREE_SKIP_DIRS.has(d.name)) continue;
-              if (visitedDirs.has(target)) continue;
-              if (dir.depth < maxDepth) {
-                visitedDirs.add(target);
-                nextFrontier.push({ abs: target, rel: childRel, depth: dir.depth + 1 });
-              } else {
-                truncated = true;
-              }
-            }
-          }
-        }
-        if (truncated) break;
-      }
+  const walk = new WorkspaceTreeWalk();
+  try {
+    const first = await walk.read(root, options);
+    // Legacy callers cannot follow a cursor. Bound each batch, but keep
+    // walking past empty directories up to the original file/depth limit.
+    // Explicit per-call budgets still request a single bounded batch.
+    if (
+      !first.more ||
+      first.fileLimitReached ||
+      options.maxDirectories !== undefined ||
+      options.maxEntries !== undefined ||
+      options.maxBytes !== undefined
+    ) {
+      return { tree: first.tree, etag: first.etag };
     }
-    frontier = nextFrontier;
+    const files = first.tree.files;
+    let page = first;
+    while (page.more && !page.fileLimitReached) {
+      page = await walk.read(root, options);
+      files.push(...page.tree.files);
+    }
+    const tree = { ...page.tree, files: files.sort() };
+    return { tree, etag: treeEtag(tree) };
+  } finally {
+    walk.close();
   }
-
-  files.sort();
-  dirMtimes.sort();
-  const hash = createHash("sha1");
-  hash.update(String(files.length));
-  hash.update("\0");
-  hash.update(truncated ? "1" : "0");
-  hash.update("\0");
-  for (const dm of dirMtimes) {
-    hash.update(dm);
-    hash.update("\n");
-  }
-  const etag = `W/"tree-${hash.digest("hex").slice(0, 20)}"`;
-  return {
-    tree: { files, truncated, scannedAt: Date.now() },
-    etag,
-  };
 }
 
 export async function openWorkspaceFile(root: string, rel: string) {

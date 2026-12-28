@@ -439,29 +439,29 @@ button.goal-summary:focus-visible .goal-mark {
 
 /* Give the goal chip a stable label before compressing optional toolbar labels. */
 @container composer (max-width: 800px) {
-  .cbar:not([data-mobile]):has(.goal-mode) > .l {
+  .cbar:not([data-mobile])[data-goal-mode] > .l {
     flex: none;
     max-width: 54%;
     overflow-x: auto;
     scrollbar-width: none;
     overscroll-behavior-x: contain;
   }
-  .cbar:not([data-mobile]):has(.goal-mode) .chip.orch-pick .orch-chip-lbl {
+  .cbar:not([data-mobile])[data-goal-mode] .chip.orch-pick .orch-chip-lbl {
     display: none;
   }
-  .cbar:not([data-mobile]):has(.goal-mode) .chip.orch-pick {
+  .cbar:not([data-mobile])[data-goal-mode] .chip.orch-pick {
     flex: none;
   }
 }
 
 @container composer (max-width: 695px) {
-  .cbar:not([data-mobile]):has(.goal-mode) .chip.orch-pick {
+  .cbar:not([data-mobile])[data-goal-mode] .chip.orch-pick {
     width: 30px;
     padding: 0;
     justify-content: center;
   }
-  .cbar:not([data-mobile]):has(.goal-mode) .chip.orch-pick .i.xs,
-  .cbar:not([data-mobile]):has(.goal-mode):has(.orch-pick) .chip.prof .lbl-opt {
+  .cbar:not([data-mobile])[data-goal-mode] .chip.orch-pick .i.xs,
+  .cbar:not([data-mobile])[data-goal-mode][data-orchestration] .chip.prof .lbl-opt {
     display: none;
   }
 }

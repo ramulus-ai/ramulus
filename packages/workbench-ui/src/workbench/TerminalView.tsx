@@ -1179,6 +1179,9 @@ function TerminalSession({
           lastSizeRef.current = "";
         }
 
+        const onTruncated = () => {
+          if (!cancelled) api.overlays.toast(t("term.replayGap"));
+        };
         if (client.connectTerminal) {
           const conn = client.connectTerminal(
             id,
@@ -1187,6 +1190,7 @@ function TerminalSession({
                 markOpen();
                 resizeRef.current({ claim: createdLocally });
               },
+              onTruncated,
               onData: (data, cursor) => enqueueOutput(data, cursor),
               onExit: async (exitCode) => {
                 if (cancelled) return;
@@ -1222,6 +1226,7 @@ function TerminalSession({
         for await (const m of client.streamTerminal(id, abort.signal, streamOpts)) {
           if (cancelled) return;
           if (m.type === "data") {
+            if (m.truncated) onTruncated();
             const wait = enqueueOutput(m.data, m.cursor);
             if (wait) await wait;
             if (cancelled) return;

@@ -29,7 +29,7 @@ function isSlowCellularNetwork(): boolean {
 export function adjacentImagePrefetch(
   api: Pick<ShellApi, "host" | "ui"> | null,
   resourceId: string,
-  load: (signal: AbortSignal) => Promise<Blob>,
+  load: (signal: AbortSignal) => Promise<Blob | undefined>,
 ) {
   return async (signal: AbortSignal): Promise<Blob | undefined> => {
     if (!api || signal.aborted || isSaveDataEnabled()) return;
@@ -47,6 +47,15 @@ export function adjacentImagePrefetch(
     }
     return load(signal);
   };
+}
+
+/** Gallery entries without a source size can reuse a fresh original. Calling
+ * ResourceCache.read here would start detached revalidation for stale entries. */
+export function cachedImagePrefetch(api: Pick<ShellApi, "host" | "ui"> | null, resourceId: string, key: string) {
+  return adjacentImagePrefetch(api, resourceId, async () => {
+    const cached = api?.host.resources?.peek<Blob>(key);
+    return cached && !cached.stale && cached.data instanceof Blob ? cached.data : undefined;
+  });
 }
 
 export function effectiveDevicePixelRatio(): number {

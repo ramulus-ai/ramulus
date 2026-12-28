@@ -14,12 +14,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::capabilities::SubscriberCapabilities;
 use crate::frame::{MediaFrame, RenditionId};
 
 pub type SubscriberId = u64;
+
+type PictureAdmission = Arc<dyn Fn(&MediaFrame, bool) -> bool + Send + Sync>;
+
+tokio::task_local! {
+    // The same subscription factory serves direct, browser and relay clients.
+    // Install the direct writer's limit before making its slot visible to capture.
+    static PICTURE_ADMISSION: PictureAdmission;
+}
 
 const DEFAULT_VIDEO_QUEUE: usize = 16;
 const HIGH_REFRESH_VIDEO_QUEUE: usize = 24;
@@ -42,6 +50,7 @@ struct Slot {
     video_tx: mpsc::Sender<MediaFrame>,
     audio_tx: mpsc::Sender<MediaFrame>,
     detail_tx: mpsc::Sender<MediaFrame>,
+    admission: Option<PictureAdmission>,
     recovery: RecoveryState,
     last_lite_ts_us: Option<u64>,
     dropped_frames: u64,
@@ -64,6 +73,28 @@ pub struct MediaSubscription {
 }
 
 impl MediaSubscription {
+    /// Bind a synchronous, constant-time check to this subscription only.
+    /// It runs under the hub lock, after reserving a channel slot. A missing
+    /// slot is reported so a flow-controlled writer can recover a lost IDR.
+    pub async fn with_picture_admission(
+        admit: impl Fn(&MediaFrame, bool) -> bool + Send + Sync + 'static,
+        subscribe: impl std::future::Future<Output = anyhow::Result<Self>>,
+    ) -> anyhow::Result<Self> {
+        let policy: PictureAdmission = Arc::new(admit);
+        let sub = PICTURE_ADMISSION.scope(Arc::clone(&policy), subscribe).await?;
+        // Never publish an existing or detached, unmetered subscription.
+        let bound = sub
+            .hub
+            .slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&sub.id)
+            .and_then(|slot| slot.admission.as_ref())
+            .is_some_and(|entry| Arc::ptr_eq(entry, &policy));
+        anyhow::ensure!(bound, "picture admission not bound to subscription");
+        Ok(sub)
+    }
+
     pub async fn recv(&mut self) -> Option<MediaFrame> {
         tokio::select! {
             biased;
@@ -92,6 +123,7 @@ impl Drop for MediaSubscription {
 pub struct SubscriberHub {
     next_id: AtomicU64,
     slots: Mutex<HashMap<SubscriberId, Slot>>,
+    idle_wake: Option<Arc<Notify>>,
 }
 
 impl Default for SubscriberHub {
@@ -105,6 +137,15 @@ impl SubscriberHub {
         Self {
             next_id: AtomicU64::new(1),
             slots: Mutex::new(HashMap::new()),
+            idle_wake: None,
+        }
+    }
+
+    /// The stream may be parked inside an interruptible native start.
+    pub fn with_idle_wake(wake: Arc<Notify>) -> Self {
+        Self {
+            idle_wake: Some(wake),
+            ..Self::new()
         }
     }
 
@@ -135,6 +176,7 @@ impl SubscriberHub {
                 video_tx,
                 audio_tx,
                 detail_tx,
+                admission: PICTURE_ADMISSION.try_with(Arc::clone).ok(),
                 recovery: RecoveryState::KeyframeRequested,
                 last_lite_ts_us: None,
                 dropped_frames: 0,
@@ -180,7 +222,14 @@ impl SubscriberHub {
 
     pub fn remove_subscriber(&self, id: SubscriberId) -> bool {
         let mut guard = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-        guard.remove(&id).is_some()
+        let removed = guard.remove(&id).is_some();
+        // Dispatch may already have pruned a just-closed receiver.
+        if guard.is_empty() {
+            if let Some(wake) = &self.idle_wake {
+                wake.notify_one();
+            }
+        }
+        removed
     }
 
     /// Instantly drop all subscriptions bound to a revoked `device_grant_id`.
@@ -266,7 +315,7 @@ impl SubscriberHub {
                 if slot.video_tx.capacity() < slot.video_tx.max_capacity() {
                     continue;
                 }
-                if slot.detail_tx.try_send(frame.clone()).is_ok() {
+                if send_picture(slot, &slot.detail_tx, frame) {
                     report.delivered += 1;
                 } else {
                     slot.dropped_frames += 1;
@@ -293,26 +342,37 @@ impl SubscriberHub {
                 continue;
             }
 
-            match slot.video_tx.try_send(frame.clone()) {
-                Ok(()) => {
-                    if is_keyframe {
-                        slot.recovery = RecoveryState::Continuous;
-                    }
-                    report.delivered += 1;
+            if send_picture(slot, &slot.video_tx, frame) {
+                if is_keyframe {
+                    slot.recovery = RecoveryState::Continuous;
                 }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    if is_video {
-                        slot.recovery = RecoveryState::WaitingForCapacity;
-                    }
-                    slot.dropped_frames += 1;
-                    report.dropped += 1;
+                report.delivered += 1;
+            } else if !slot.video_tx.is_closed() {
+                // A metered writer waits for actual byte credit before
+                // requesting recovery. Queue space alone is insufficient.
+                if is_video && slot.admission.is_none() {
+                    slot.recovery = RecoveryState::WaitingForCapacity;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
+                slot.dropped_frames += 1;
+                report.dropped += 1;
             }
         }
 
         report
     }
+}
+
+fn send_picture(slot: &Slot, tx: &mpsc::Sender<MediaFrame>, frame: &MediaFrame) -> bool {
+    let Some(admit) = &slot.admission else {
+        return tx.try_send(frame.clone()).is_ok();
+    };
+    let permit = tx.try_reserve();
+    if !admit(frame, permit.is_ok()) {
+        return false;
+    }
+    let Ok(permit) = permit else { return false };
+    permit.send(frame.clone());
+    true
 }
 
 #[cfg(test)]
@@ -362,6 +422,32 @@ mod tests {
         let rep = hub.dispatch(&video_frame(1, true, RenditionId::Primary, 1_000));
         assert_eq!(rep.delivered, 1);
         assert!(sub_b.video_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn picture_admission_applies_to_the_first_dispatch_and_only_the_owning_subscription() {
+        let hub = Arc::new(SubscriberHub::new());
+        let subscribe = || hub.subscribe(SubscriberCapabilities::default(), None, RenditionId::Primary);
+        let mut existing = subscribe();
+        let key = video_frame(1, true, RenditionId::Primary, 0);
+        let mut limited = MediaSubscription::with_picture_admission(|_, _| false, async {
+            let sub = subscribe();
+            tokio::task::yield_now().await;
+            let report = hub.dispatch(&key);
+            assert_eq!((report.delivered, report.dropped), (1, 1));
+            Ok(sub)
+        })
+        .await
+        .unwrap();
+        assert_eq!(existing.video_rx.try_recv().unwrap(), key);
+        assert!(limited.video_rx.try_recv().is_err());
+        let mut later = subscribe();
+        assert_eq!(hub.dispatch(&key).delivered, 2);
+        assert_eq!(later.video_rx.try_recv().unwrap(), key);
+        // A factory that returns an already-live slot cannot bypass admission.
+        let result = MediaSubscription::with_picture_admission(|_, _| true, async { Ok(later) }).await;
+        assert!(result.is_err());
+        assert_eq!(hub.subscriber_count(), 2);
     }
 
     #[test]

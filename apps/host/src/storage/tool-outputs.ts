@@ -2,7 +2,7 @@
 // bounded 50 MiB per-item cap, 16 KiB head + 24 KiB rolling tail previews, paginated UTF-8 reads,
 // and retention cleanup.
 import { chmodSync, copyFileSync, existsSync, mkdirSync, rmdirSync, statSync, unlinkSync } from "node:fs";
-import { type FileHandle, mkdir, open, opendir, stat } from "node:fs/promises";
+import { type FileHandle, mkdir, open, opendir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { ToolOutputChunk } from "@ramulus/core";
 
@@ -21,6 +21,10 @@ function safeSegment(id: string): string {
   return id.replace(/[^A-Za-z0-9_.-]/g, "_");
 }
 
+function utf8Width(lead: number): number {
+  return lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4;
+}
+
 function trimUtf8End(buf: Buffer): Buffer {
   let end = buf.length;
   let cont = 0;
@@ -30,7 +34,7 @@ function trimUtf8End(buf: Buffer): Buffer {
   }
   if (end > 0) {
     const lead = buf[end - 1] ?? 0;
-    const expected = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4;
+    const expected = utf8Width(lead);
     if (buf.length - (end - 1) < expected) {
       return buf.subarray(0, end - 1);
     }
@@ -44,6 +48,46 @@ function trimUtf8Start(buf: Buffer): Buffer {
     start++;
   }
   return buf.subarray(start);
+}
+
+function pageRange(offsetRaw: number, limitRaw: number) {
+  const offset = Math.max(0, Math.trunc(Number.isFinite(offsetRaw) ? offsetRaw : 0));
+  const limit = Math.min(
+    MAX_PAGE_LIMIT,
+    Math.max(1, Math.trunc(Number.isFinite(limitRaw) ? limitRaw : DEFAULT_PAGE_LIMIT)),
+  );
+  // An unaligned seek can skip up to three bytes before a four-byte character.
+  return { offset, limit, readLength: Math.max(7, limit) };
+}
+
+// Readers advance by the UTF-8 length of text. Drop any incomplete final
+// code point and let even a one-byte request consume one whole character.
+function outputPage(itemId: string, offset: number, limit: number, totalBytes: number, buf: Buffer): ToolOutputChunk {
+  const aligned = trimUtf8Start(buf);
+  const start = offset + (buf.length - aligned.length);
+  const complete = trimUtf8End(aligned);
+  const page =
+    complete.length <= limit
+      ? complete
+      : trimUtf8End(complete.subarray(0, Math.max(limit, utf8Width(complete[0] ?? 0))));
+  return {
+    itemId,
+    offset: start,
+    totalBytes,
+    text: page.toString("utf8"),
+    hasMore: page.length > 0 && (page.length < complete.length || offset + buf.length < totalBytes),
+  };
+}
+
+export function inlineToolOutputPage(
+  itemId: string,
+  text: string,
+  offsetRaw: number,
+  limitRaw: number,
+): ToolOutputChunk {
+  const { offset, limit, readLength } = pageRange(offsetRaw, limitRaw);
+  const buf = Buffer.from(text);
+  return outputPage(itemId, offset, limit, buf.length, buf.subarray(offset, offset + readLength));
 }
 
 function formatToolOutputPreview(head: Buffer, tail: Buffer, totalBytes: number): string {
@@ -79,6 +123,7 @@ export function truncateToolOutput(full: string): {
 // writers encode at most 64 Ki UTF-16 units (192 KiB UTF-8) each at a time across the Host.
 const SPILL_WRITE_UNITS = 64 * 1024;
 const SPILL_WRITE_COALESCE_BYTES = 32 * 1024;
+const UTF8_REPLACEMENT = Buffer.from("\uFFFD");
 let availableWriters = 8;
 const waitingWriters: (() => void)[] = [];
 
@@ -101,6 +146,7 @@ export class ToolOutputSpill {
   private readonly tailRing = Buffer.allocUnsafe(TOOL_OUTPUT_TAIL_BYTES);
   private tailLen = 0;
   private tailPos = 0;
+  private pendingHighSurrogate = 0;
   private total = 0;
   private spilled = 0;
   private pendingWriteChunks: Buffer[] = [];
@@ -115,7 +161,8 @@ export class ToolOutputSpill {
   }
 
   get totalBytes(): number {
-    return this.total;
+    // The runtime snapshots the final preview and count before calling finish().
+    return this.total + (this.pendingHighSurrogate ? UTF8_REPLACEMENT.length : 0);
   }
   get spilledBytes(): number {
     return this.spilled + this.pendingWriteBytes;
@@ -135,7 +182,18 @@ export class ToolOutputSpill {
     return out;
   }
   preview(): string {
-    return formatToolOutputPreview(this.head, this.tail, this.total);
+    const tail = this.tail;
+    if (!this.pendingHighSurrogate) return formatToolOutputPreview(this.head, tail, this.total);
+    // Project an unmatched unit as UTF-8 would, without committing it to the ring or log.
+    const head =
+      this.head.length < TOOL_OUTPUT_HEAD_BYTES
+        ? Buffer.concat([this.head, UTF8_REPLACEMENT]).subarray(0, TOOL_OUTPUT_HEAD_BYTES)
+        : this.head;
+    return formatToolOutputPreview(
+      head,
+      Buffer.concat([tail, UTF8_REPLACEMENT]).subarray(-TOOL_OUTPUT_TAIL_BYTES),
+      this.totalBytes,
+    );
   }
 
   private pushTail(chunk: Buffer): void {
@@ -187,27 +245,48 @@ export class ToolOutputSpill {
     this.spilled += payload.length;
   }
 
+  private pushChunk(chunk: Buffer): void {
+    this.total += chunk.length;
+    if (this.head.length < TOOL_OUTPUT_HEAD_BYTES)
+      this.head = Buffer.concat([this.head, chunk.subarray(0, TOOL_OUTPUT_HEAD_BYTES - this.head.length)]);
+    this.pushTail(chunk);
+    const budget = MAX_TOOL_OUTPUT_SPILL_BYTES - this.spilled - this.pendingWriteBytes;
+    if (!this.target || budget <= 0) return;
+    const slice = chunk.length > budget ? chunk.subarray(0, budget) : chunk;
+    this.pendingWriteChunks.push(slice);
+    this.pendingWriteBytes += slice.length;
+  }
+
   async append(data: string | Buffer): Promise<number> {
     if (this.writing || this.finishing) throw new Error("Tool output writes must be awaited in order");
     const task = withSpillWriter(async () => {
       for (let pos = 0; pos < data.length; ) {
-        let end = Math.min(data.length, pos + SPILL_WRITE_UNITS);
-        if (typeof data === "string" && end < data.length) {
-          const unit = data.charCodeAt(end - 1);
-          if (unit >= 0xd800 && unit <= 0xdbff) end--;
+        if (this.pendingHighSurrogate) {
+          // Only a string can complete a pair. A byte buffer starts a new encoding boundary.
+          const next = typeof data === "string" ? data.charCodeAt(pos) : 0;
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            this.pushChunk(Buffer.from(String.fromCharCode(this.pendingHighSurrogate, next)));
+            pos++;
+          } else {
+            this.pushChunk(UTF8_REPLACEMENT);
+          }
+          this.pendingHighSurrogate = 0;
+        } else {
+          let end = Math.min(data.length, pos + SPILL_WRITE_UNITS);
+          if (typeof data === "string") {
+            const unit = data.charCodeAt(end - 1);
+            if (unit >= 0xd800 && unit <= 0xdbff) {
+              end--;
+              if (end === pos) {
+                this.pendingHighSurrogate = unit;
+                break;
+              }
+            }
+          }
+          this.pushChunk(typeof data === "string" ? Buffer.from(data.slice(pos, end)) : data.subarray(pos, end));
+          pos = end;
         }
-        const chunk = typeof data === "string" ? Buffer.from(data.slice(pos, end)) : data.subarray(pos, end);
-        pos = end;
-        this.total += chunk.length;
-        if (this.head.length < TOOL_OUTPUT_HEAD_BYTES)
-          this.head = Buffer.concat([this.head, chunk.subarray(0, TOOL_OUTPUT_HEAD_BYTES - this.head.length)]);
-        this.pushTail(chunk);
-        const budget = MAX_TOOL_OUTPUT_SPILL_BYTES - this.spilled - this.pendingWriteBytes;
-        if (!this.target || budget <= 0) continue;
-        const slice = chunk.length > budget ? chunk.subarray(0, budget) : chunk;
-        this.pendingWriteChunks.push(slice);
-        this.pendingWriteBytes += slice.length;
-        if (!this.file || this.pendingWriteBytes >= SPILL_WRITE_COALESCE_BYTES) {
+        if (this.pendingWriteBytes && (!this.file || this.pendingWriteBytes >= SPILL_WRITE_COALESCE_BYTES)) {
           await this.drainPendingWrites();
         }
       }
@@ -215,7 +294,7 @@ export class ToolOutputSpill {
     this.writing = task;
     try {
       await task;
-      return this.total;
+      return this.totalBytes;
     } finally {
       this.writing = undefined;
     }
@@ -238,6 +317,10 @@ export class ToolOutputSpill {
     this.finishing ??= (async () => {
       try {
         await this.writing;
+        if (this.pendingHighSurrogate) {
+          this.pendingHighSurrogate = 0;
+          this.pushChunk(UTF8_REPLACEMENT);
+        }
         if (this.pendingWriteBytes > 0) {
           await withSpillWriter(() => this.drainPendingWrites());
         }
@@ -326,6 +409,13 @@ export class ToolOutputStore {
     const task = (async () => {
       await priorSpill?.finish();
       await priorWrite;
+      // An empty authoritative result must not leave an earlier spill readable.
+      if (!text) {
+        await unlink(filePath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        return;
+      }
       const replacement = new ToolOutputSpill({ dir, filePath });
       try {
         await replacement.append(text);
@@ -368,11 +458,6 @@ export class ToolOutputStore {
     fallbackText?: string,
   ): Promise<ToolOutputChunk> {
     await this.flushItem(agentId, itemId);
-    const offset = Math.max(0, Math.trunc(Number.isFinite(offsetRaw) ? offsetRaw : 0));
-    const limit = Math.min(
-      MAX_PAGE_LIMIT,
-      Math.max(1, Math.trunc(Number.isFinite(limitRaw) ? limitRaw : DEFAULT_PAGE_LIMIT)),
-    );
     let fh: FileHandle | undefined;
     try {
       fh = await open(this.logPath(agentId, itemId), "r");
@@ -381,31 +466,23 @@ export class ToolOutputStore {
     }
     if (fh) {
       try {
+        const { offset, limit, readLength } = pageRange(offsetRaw, limitRaw);
         const { size: totalBytes } = await fh.stat();
-        const length = Math.min(limit, Math.max(0, totalBytes - offset));
+        const length = Math.min(readLength, Math.max(0, totalBytes - offset));
         if (!length) return { itemId, offset, totalBytes, text: "", hasMore: false };
         const buf = Buffer.allocUnsafe(length);
-        const { bytesRead } = await fh.read(buf, 0, length, offset);
-        return {
-          itemId,
-          offset,
-          totalBytes,
-          text: buf.toString("utf8", 0, bytesRead),
-          hasMore: offset + bytesRead < totalBytes,
-        };
+        let read = 0;
+        while (read < length) {
+          const { bytesRead } = await fh.read(buf, read, length - read, offset + read);
+          if (!bytesRead) break;
+          read += bytesRead;
+        }
+        return outputPage(itemId, offset, limit, totalBytes, buf.subarray(0, read));
       } finally {
         await fh.close();
       }
     }
-    const buf = Buffer.from(fallbackText ?? "", "utf8");
-    const slice = buf.subarray(offset, offset + limit);
-    return {
-      itemId,
-      offset,
-      totalBytes: buf.length,
-      text: slice.toString("utf8"),
-      hasMore: offset + slice.length < buf.length,
-    };
+    return inlineToolOutputPage(itemId, fallbackText ?? "", offsetRaw, limitRaw);
   }
 
   private invalidateScan(): void {

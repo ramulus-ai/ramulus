@@ -58,32 +58,61 @@ jobs:
         run: node scripts/ci/dev-plan.mjs
 
   tasks:
+    name: tasks (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.plan).tasks[0] != null
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.web && 50 || 25 }}
     strategy:
       fail-fast: false
       max-parallel: 5
       matrix:
-        task: ${{ fromJSON(needs.plan.outputs.plan).tasks }}
+        include: ${{ fromJSON(needs.plan.outputs.plan).jobs }}
     steps:
+      - name: Start checkout measurements
+        run: |
+          echo "CHECKOUT_STARTED=$(date +%s%3N)" >> "$GITHUB_ENV"
+          echo "CHECKOUT_RX=$(awk 'NR>2 && $1!="lo:" {n+=$2} END{printf "%.0f",n}' /proc/net/dev)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.shallow && 1 || 0 }}
           persist-credentials: false
+      - name: Report checkout cost
+        env:
+          TASK: ${{ matrix.task }}
+        run: |
+          elapsed=$(($(date +%s%3N) - CHECKOUT_STARTED))
+          rx=$(awk 'NR>2 && $1!="lo:" {n+=$2} END{printf "%.0f",n}' /proc/net/dev)
+          objects=$(du -sb .git/objects | cut -f1)
+          echo "$TASK checkout took ${elapsed}ms. Runner received $((rx - CHECKOUT_RX)) bytes during checkout. Git objects occupy $objects bytes." >> "$GITHUB_STEP_SUMMARY"
       - uses: ./.github/actions/setup
+        id: workspace
+      # Build and enforce the budget even if later browser preparation fails.
+      # A failed budget still fails this job and must not suppress smoke checks.
+      - name: Build Web and check budget for production H5
+        id: web
+        if: matrix.web
+        env:
+          PLAN: ${{ needs.plan.outputs.plan }}
+          NODE_OPTIONS: --max-old-space-size=5120
+          TASK: build-web
+        run: node scripts/ci/dev-task.mjs
       - if: startsWith(matrix.task, 'host-')
         run: bash scripts/ci/install-ffmpeg.sh
       - if: matrix.task == 'visual'
         run: bash scripts/ci/prepare-browser.sh --video
-      - if: matrix.task == 'acceptance'
+      - if: "!cancelled() && steps.workspace.outcome == 'success' && matrix.task == 'acceptance'"
+        id: browser
         run: bash scripts/ci/prepare-browser.sh
       - name: Run selected check
+        if: success() || (!cancelled() && matrix.web && steps.browser.outcome == 'success')
         env:
-          TASK: ${{ matrix.task }}
           PLAN: ${{ needs.plan.outputs.plan }}
           NODE_OPTIONS: --max-old-space-size=5120
+          TASK: ${{ matrix.task }}
+          CI_WEB_PROOF: ${{ steps.web.outputs.proof }}
+          CI_WEB_COMPILE_MS: ${{ steps.web.outputs.compile_ms }}
+          CI_WEB_PROOF_MS: ${{ steps.web.outputs.proof_ms }}
         run: node scripts/ci/dev-task.mjs
       - if: matrix.task == 'build-mobile'
         uses: actions/upload-artifact@v7

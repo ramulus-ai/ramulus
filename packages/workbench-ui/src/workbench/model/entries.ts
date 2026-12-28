@@ -4,6 +4,7 @@
 // live and settled, with zero second-level cluster nesting), single steps stay flat without wrappers,
 // final summaries can include intermediate prose but keep first-class cards visible, and optimistic sends
 // maintain seamless key & timer continuity from the instant the user hits Send.
+import { conversationItemEdits } from "@ramulus/client";
 import {
   type Agent,
   type Assignment,
@@ -206,7 +207,7 @@ export interface BuildEntriesChangeHint {
 }
 
 export interface BuildEntriesOptions {
-  /** Ephemeral Client hint used to avoid rescanning the stable history prefix. */
+  /** Replay and window changes bypass the incremental process projection. */
   changeHint?: BuildEntriesChangeHint;
   /** Optimistic start timestamps captured when the user hit Send, keyed by turnId. */
   turnStartOverrides?: ReadonlyMap<string, number>;
@@ -387,24 +388,30 @@ export function diffCounts(d: FileDiff): DiffStats {
 }
 
 export function summarizeToolCalls(items: readonly ToolCallItem[]): WorkStats {
-  const counts = new Map<ToolKind, number>();
-  let add = 0;
-  let del = 0;
-  for (const t of items) {
+  return updateToolStats(EMPTY_STATS, items);
+}
+
+function updateToolStats(base: WorkStats, items: readonly ToolCallItem[], replaced?: ToolCallItem): WorkStats {
+  if (!replaced && !items.length) return base;
+  const counts = new Map<ToolKind, number>(base.counts.map(({ kind, n }) => [kind, n]));
+  let { add, del } = base.diffStats;
+  function account(t: ToolCallItem, sign: 1 | -1) {
     const kind: ToolKind = t.diffs.length && (t.toolKind === "other" || t.toolKind === "write") ? "edit" : t.toolKind;
-    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    counts.set(kind, (counts.get(kind) ?? 0) + sign);
     for (const d of t.diffs) {
       const c = diffCounts(d);
-      add += c.add;
-      del += c.del;
+      add += sign * c.add;
+      del += sign * c.del;
     }
   }
+  if (replaced) account(replaced, -1);
+  for (const t of items) account(t, 1);
   const ordered: VerbCount[] = [];
   for (const k of TOOL_ORDER) {
     const n = counts.get(k);
     if (n) ordered.push({ kind: k, n });
   }
-  return { counts: ordered, stepCount: items.length, diffStats: { add, del } };
+  return { counts: ordered, stepCount: base.stepCount + items.length - (replaced ? 1 : 0), diffStats: { add, del } };
 }
 
 function statsOfSteps(steps: readonly ProcessStep[]): WorkStats {
@@ -691,7 +698,7 @@ function prepareCompletedWork(entries: Entry[], answer: number, turn: Turn, star
   };
 }
 
-interface WorkActivity {
+export interface WorkActivity {
   busyItems?: ReadonlyMap<string, number> | undefined;
   busyTurnId?: string | undefined;
   agents?: readonly Agent[];
@@ -699,12 +706,11 @@ interface WorkActivity {
   followUps?: readonly ItemOf<"follow_up">[];
 }
 
-/** Card and task snapshots update independently of the cached turn and its items. */
-export function collapseCompletedWork(entries: readonly Entry[], activity: WorkActivity = {}): Entry[] {
-  const result: Entry[] = [];
+function busyWorkTurns(cards: readonly Entry[], activity: WorkActivity) {
   const busy = new Set<string>();
   if (activity.busyTurnId) busy.add(activity.busyTurnId);
-  const { busyItems, agents, assignments, followUps } = activity;
+  if (!cards.length) return busy;
+  const { agents, assignments, followUps } = activity;
   const queued = new Set(followUps?.flatMap((f) => f.delegationUpdates?.map((d) => d.assignmentId) ?? []));
   let byAgent: Map<string, Agent> | undefined;
   let byAssignment: Map<string, Assignment> | undefined;
@@ -714,9 +720,7 @@ export function collapseCompletedWork(entries: readonly Entry[], activity: WorkA
     return byAgent.get(id);
   };
 
-  // All execution entries must precede a closing answer. A late step invalidates
-  // that answer in buildTurnEntries and restores the original timeline.
-  for (const entry of entries) {
+  for (const entry of cards) {
     if (entry.k === "delegation") {
       byAssignment ??= new Map(assignments?.map((assignment) => [assignment.id, assignment]));
       for (const item of entry.items) {
@@ -734,17 +738,83 @@ export function collapseCompletedWork(entries: readonly Entry[], activity: WorkA
       for (const item of entry.items) {
         if (effectiveSubagentStatus(item, child(item.childAgentId)) === "running") busy.add(item.turnId);
       }
-    } else if (busyItems?.size) {
+    }
+  }
+  return busy;
+}
+
+// Each view owns a single projection for its current immutable timeline. An
+// unrelated Host snapshot only needs to recheck the child and delegation cards.
+export function createCompletedWorkProjection(entries: readonly Entry[]) {
+  const cards = entries.filter((entry) => entry.k === "delegation" || entry.k === "subagent");
+  let previous: { busy: Set<string>; items: WorkActivity["busyItems"]; result: Entry[] } | undefined;
+  return (activity: WorkActivity = {}) => {
+    const busy = busyWorkTurns(cards, activity);
+    const items = activity.busyItems?.size ? activity.busyItems : undefined;
+    if (previous && previous.items === items && previous.busy.size === busy.size) {
+      const last = previous;
+      if (Array.from(busy).every((id) => last.busy.has(id))) return last.result;
+    }
+    const result = projectWork(entries, busy, items);
+    previous = { busy, items, result };
+    return result;
+  };
+}
+
+export function collapseCompletedWork(entries: readonly Entry[], activity: WorkActivity = {}): Entry[] {
+  return createCompletedWorkProjection(entries)(activity);
+}
+
+function projectWork(entries: readonly Entry[], blocked: ReadonlySet<string>, busyItems: WorkActivity["busyItems"]) {
+  const result: Entry[] = [];
+  const busy = busyItems ? new Set(blocked) : undefined;
+  // All execution entries must precede a closing answer. A late step invalidates
+  // that answer in buildTurnEntries and restores the original timeline.
+  for (const entry of entries) {
+    if (busy && busyItems) {
       if (entry.k === "tool" && busyItems.has(entry.id)) busy.add(entry.item.turnId);
       if (entry.k === "process" && entry.steps.some((step) => busyItems.has(step.id))) busy.add(entry.turnId);
     }
     const work = entry.k === "prose" && entry.completedWork;
-    if (work && !busy.has(work.group.turnId)) {
-      result.splice(result.length - work.count, work.count, work.group);
+    if (work && work.count <= result.length && !(busy ?? blocked).has(work.group.turnId)) {
+      result.length -= work.count;
+      result.push(work.group);
     }
     result.push(entry);
   }
   return result;
+}
+
+// An append hint can follow a skipped correction, and a new card may hide
+// earlier tools. Prove continuity while grouping the actual visible steps.
+// Keep only the last pair weakly so neither a turn nor its first item pins
+// obsolete layouts. Another pane can replace the pair at any time.
+const runningGroups = new WeakMap<
+  Item,
+  {
+    current: WeakRef<ProcessStep[]>;
+    previous: WeakRef<ProcessStep[]> | undefined;
+    unchanged: boolean;
+    replacedLast?: boolean;
+  }
+>();
+
+/** Compare search inputs only. A reasoning step can gain a duration on append. */
+export function sharedProcessSteps(steps: readonly ProcessStep[], prefix: readonly ProcessStep[]): number {
+  if (prefix.length > steps.length) return 0;
+  if (prefix === steps) return prefix.length;
+  const first = steps[0];
+  const pair = first && runningGroups.get(first.item);
+  if (pair?.current.deref() === steps && pair.previous?.deref() === prefix) {
+    if (pair.replacedLast) return prefix.length - 1;
+    return pair.unchanged ? prefix.length : 0;
+  }
+  for (let i = 0; i < prefix.length; ++i) {
+    const step = prefix[i],
+      next = steps[i];
+    if (!step || !next || step.k !== next.k || step.id !== next.id || step.item !== next.item) return 0;
+  }
+  return prefix.length;
 }
 
 export function buildTurnEntries(
@@ -956,15 +1026,27 @@ export function buildTurnEntries(
     }
     const runStart = i;
     const steps: ProcessStep[] = [];
+    const previousRef = turn.status === "running" ? runningGroups.get(cur.item)?.current : undefined;
+    const previous = previousRef?.deref();
+    let unchanged = !!previous;
+    let reasoningCount = 0;
+    let live = false;
     while (i < raw.length) {
       const cand = raw[i];
       if (!cand || (cand.k !== "think" && cand.k !== "tool" && cand.k !== "plan")) break;
-      if (cand.k === "think") {
-        steps.push({ k: "think", id: cand.id, item: cand.item, seconds: cand.seconds, preview: cand.preview });
-      } else if (cand.k === "plan") {
-        steps.push({ k: "plan", id: cand.id, item: cand.item });
+      // The builder derives both kind and id from the immutable item.
+      const old = previous?.[steps.length];
+      const reusable = old?.item === cand.item ? old : undefined;
+      if (old && !reusable) unchanged = false;
+      if (cand.k === "tool") {
+        live ||= cand.live;
+        steps.push(reusable ?? { k: "tool", id: cand.id, item: cand.item });
       } else {
-        steps.push({ k: "tool", id: cand.id, item: cand.item });
+        if (cand.k === "think") {
+          reasoningCount++;
+          live ||= cand.item.streaming;
+        }
+        steps.push(cand);
       }
       i++;
     }
@@ -976,11 +1058,10 @@ export function buildTurnEntries(
     }
     const firstStep = steps[0] as ProcessStep;
     const lastStep = steps[steps.length - 1] as ProcessStep;
+    if (turn.status === "running") {
+      runningGroups.set(cur.item, { current: new WeakRef(steps), previous: previousRef, unchanged });
+    }
     const stats = statsOfSteps(steps);
-    const reasoningCount = steps.reduce((n, s) => n + (s.k === "think" ? 1 : 0), 0);
-    const live = steps.some(
-      (s) => (s.k === "think" && s.item.streaming) || (s.k === "tool" && s.item.status === "running"),
-    );
     const isTrailing = i === raw.length;
     const active = turn.status === "running" && (live || isTrailing);
 
@@ -1086,18 +1167,21 @@ export function buildTurnEntries(
   return out;
 }
 
-// Per-turn entry memoization: completed turns reuse cached Entry[] when turn and item refs are unchanged.
-const completedTurnCache = new WeakMap<
-  Turn,
-  {
-    items: Item[];
-    latestTurn: boolean;
-    start: number;
-    reconciledCommandId: string | undefined;
-    itemCommandsSig: string;
-    entries: Entry[];
-  }
->();
+interface CompletedProjection {
+  turn: Turn;
+  items: Item[];
+  latestTurn: boolean;
+  start: number;
+  reconciledCommandId: string | undefined;
+  itemCommandsSig: string;
+  entries: Entry[];
+}
+
+// Replay and pagination can share a Turn while showing different revisions.
+// Keep each projection alive with its displayed rows, never with an item that
+// might remain in the middle of every future page after repeated prepends.
+const completedTurnCache = new WeakMap<Item | Turn, WeakRef<CompletedProjection>>();
+const displayedProjections = new WeakMap<Entry, CompletedProjection>();
 
 function itemCommandsSignature(items: readonly Item[], map: ReadonlyMap<string, string> | undefined): string {
   if (!map?.size) return "";
@@ -1117,7 +1201,17 @@ function sameItemRefs(a: readonly Item[], b: readonly Item[]): boolean {
   return true;
 }
 
+interface RunningProcess {
+  source: WeakRef<readonly Item[]>;
+  last: Extract<ProcessStep, { k: "tool" | "think" }>;
+  before: Entry[];
+  group: Extract<Entry, { k: "process" }>;
+  live: Extract<Entry, { k: "live" }>;
+}
+
 interface TurnIndex {
+  running?: RunningProcess;
+  source?: WeakRef<readonly Item[]>;
   ordered: Turn[];
   ids: Set<string>;
   history: readonly Item[];
@@ -1135,7 +1229,7 @@ interface TurnIndex {
 // SDK snapshots retain immutable turn rows and earlier items during a delta.
 // Compare the actual history prefix so pagination, corrections, and removals all invalidate it.
 const turnIndices = new WeakMap<readonly Turn[], TurnIndex>();
-function indexTurns(turns: readonly Turn[], items: readonly Item[], changeHint?: BuildEntriesChangeHint) {
+function indexTurns(turns: readonly Turn[], items: readonly Item[]) {
   let index = turnIndices.get(turns);
   if (!index) {
     const ordered = [...turns].sort((a, b) => a.index - b.index);
@@ -1143,90 +1237,53 @@ function indexTurns(turns: readonly Turn[], items: readonly Item[], changeHint?:
     turnIndices.set(turns, index);
   }
   const latest = index.ordered.at(-1);
+  const prior = index.source?.deref();
+  if (prior === items) return { index, tail: index.history.length };
+  const edits = prior && conversationItemEdits(items, prior);
+  index.source = new WeakRef(items);
   let tail = items.length;
   if (latest?.status === "running") {
-    while (tail > 0 && items[tail - 1]?.turnId === latest.id) tail--;
-  }
-  let historySame = index.history.length === tail;
-  let changedAt = -1;
-  let prefixStable = false;
-  const hintedAppendPrefix = Boolean(
-    changeHint?.kind === "append" &&
-      changeHint.itemIndex !== undefined &&
-      index.history.length < tail &&
-      changeHint.itemIndex >= index.history.length &&
-      changeHint.itemIndex < tail,
-  );
-  const hintedActiveSuffix = Boolean(
-    (changeHint?.kind === "stream" || changeHint?.kind === "append") &&
-      changeHint.itemIndex !== undefined &&
-      changeHint.itemIndex >= tail,
-  );
-  if (historySame && index.history !== items) {
-    if (hintedActiveSuffix) {
-      // The changed item belongs to the running-turn suffix, which is intentionally
-      // excluded from the indexed history.
-    } else if (changeHint?.itemIndex !== undefined && changeHint.itemIndex < tail) {
-      // Store-provided indexes avoid walking a large stable history prefix for corrections.
-      if (index.history[changeHint.itemIndex] !== items[changeHint.itemIndex]) {
-        changedAt = changeHint.itemIndex;
-        historySame = false;
-      }
+    // Replacement proofs preserve order and turn IDs. A sorted append to
+    // the active turn cannot move the history boundary either.
+    if (edits && (prior?.length === items.length || items.at(-1)?.turnId === latest.id)) {
+      tail = index.history.length;
     } else {
-      // Streaming corrections are usually at the tail. Walk backwards so a single
-      // changed item does not rescan the entire long conversation prefix.
-      for (let i = tail - 1; i >= 0; i--) {
-        if (index.history[i] !== items[i]) {
-          changedAt = i;
-          historySame = false;
-          break;
-        }
-      }
+      while (tail > 0 && items[tail - 1]?.turnId === latest.id) tail--;
     }
-  } else if (!historySame && index.history.length > 0 && index.history.length < tail) {
-    // Store append hints identify a stable prefix even when many SSE items were
-    // coalesced into one snapshot. Other changes retain the defensive scan.
-    prefixStable = hintedAppendPrefix || index.history.every((it, i) => it === items[i]);
   }
-  if (!historySame) {
-    const latestId = index.ordered.at(-1)?.id;
-    let latestStart = tail;
+  // A public update hint can describe only the final event in a batch. Do
+  // not let a later append conceal earlier corrections or inserted history.
+  const limit = Math.min(index.history.length, tail);
+  let common = 0;
+  if (edits) {
+    common = limit;
+    for (const pos of edits) common = Math.min(common, pos);
+  } else {
+    while (common < limit && index.history[common] === items[common]) ++common;
+  }
+  if (common !== tail || tail !== index.history.length) {
+    const latestId = latest?.id;
+    // Only replace a complete suffix of the newest turn. Both boundaries
+    // must agree, including when an old message was inserted or removed.
+    let latestStart = tail,
+      oldStart = index.history.length;
     if (latestId) {
-      while (latestStart > 0 && items[latestStart - 1]?.turnId === latestId) latestStart--;
+      while (latestStart > 0 && items[latestStart - 1]?.turnId === latestId) --latestStart;
+      while (oldStart > 0 && index.history[oldStart - 1]?.turnId === latestId) --oldStart;
     }
-    const preserveCompletedPrefix = Boolean(
-      index.prefix && ((changedAt >= latestStart && changedAt >= 0 && index.history.length === tail) || prefixStable),
-    );
-    // Tail corrections and appends inside the newest completed turn can reuse every older turn group.
-    // Pagination, removals, and mixed-history corrections fall through to the full rebuild below.
-    const patchLatestTurn = Boolean(
-      latestId && ((changedAt >= latestStart && changedAt >= 0 && index.history.length === tail) || prefixStable),
-    );
-    if (patchLatestTurn && latestId) {
-      const latestItems: Item[] = [];
-      let valid = true;
-      for (let i = latestStart; i < tail; i++) {
-        const item = items[i];
-        if (!item || item.turnId !== latestId) {
-          valid = false;
-          break;
-        }
-        if (item.kind !== "follow_up") latestItems.push(item);
-      }
-      if (valid) {
-        index.history = tail === items.length ? items : items.slice(0, tail);
-        const byTurn = new Map(index.byTurn);
-        if (latestItems.length > 0) byTurn.set(latestId, latestItems);
-        else byTurn.delete(latestId);
-        index.byTurn = byTurn;
-        if (!preserveCompletedPrefix) delete index.prefix;
-        return { index, tail };
-      }
-    }
+    const first = latestId ? index.byTurn.get(latestId)?.[0] : undefined;
+    const patchLatest =
+      latestId && latestStart === oldStart && common >= latestStart && (!first || first === index.history[oldStart]);
     index.history = tail === items.length ? items : items.slice(0, tail);
+    if (patchLatest && latestId) {
+      const changed = index.history.slice(latestStart).filter((item) => item.kind !== "follow_up");
+      if (changed.length) index.byTurn.set(latestId, changed);
+      else index.byTurn.delete(latestId);
+      return { index, tail };
+    }
     index.byTurn = new Map();
     index.markers = [];
-    if (!preserveCompletedPrefix) delete index.prefix;
+    delete index.prefix;
     for (const it of index.history) {
       if (!index.ids.has(it.turnId)) {
         if (it.kind === "carried_context") index.markers.push({ k: "carriedContext", id: it.id, item: it });
@@ -1248,31 +1305,179 @@ function sameOverrides<T>(snapshot: ReadonlyMap<string, T> | undefined, value: R
   return true;
 }
 
-/** Builds the thread for one conversation. Items are already sorted by turn index and order. */
-export function buildEntries(turns: readonly Turn[], items: readonly Item[], options?: BuildEntriesOptions): Entry[] {
-  const startedAt = workbenchPerfStart();
-  const { index, tail } = indexTurns(turns, items, options?.changeHint);
-  const { ordered, byTurn } = index;
-  const prefix = index.prefix;
-  const reusable =
-    prefix &&
+function reusablePrefix(index: TurnIndex | undefined, options: BuildEntriesOptions | undefined) {
+  const prefix = index?.prefix;
+  return prefix &&
     prefix.awaiting === options?.awaitingInputTurnId &&
     sameOverrides(prefix.starts, options?.turnStartOverrides) &&
     sameOverrides(prefix.commands, options?.reconciledTurnCommands) &&
-    sameOverrides(prefix.itemCommands, options?.reconciledItemCommands);
-  const out = (reusable ? prefix.entries : index.markers).slice();
+    sameOverrides(prefix.itemCommands, options?.reconciledItemCommands)
+    ? prefix
+    : undefined;
+}
+
+// A late subagent, worktree card or delegation can remove earlier tool rows.
+// A permission, question or parallel tool can override the activity strip.
+// Start the incremental path only where the trailing step owns that strip.
+function captureProcess(index: TurnIndex, items: readonly Item[], turnItems: readonly Item[], built: Entry[]) {
+  const live = built.at(-1);
+  const group = built.at(-2);
+  // An end timestamp can supply the duration for an otherwise open reasoning
+  // step while a replay reconciles the turn. Use the full timing rules then.
+  if (
+    live?.k !== "live" ||
+    live.turn.endedAt != null ||
+    group?.k !== "process" ||
+    !group.active ||
+    index.byTurn.has(live.turn.id)
+  )
+    return;
+  const last = group.steps.at(-1);
+  if (!last || (last.k !== "tool" && last.k !== "think") || last.item !== items.at(-1)) return;
+  for (let i = 0; i < turnItems.length; ++i) {
+    const it = turnItems[i];
+    if (it?.kind === "tool_call") {
+      if (it.status === "running" && i !== turnItems.length - 1) return;
+    } else if (it?.kind === "reasoning") {
+      if (it.streaming && i !== turnItems.length - 1) return;
+    } else if (
+      it?.kind !== "user_message" &&
+      it?.kind !== "agent_message" &&
+      it?.kind !== "plan" &&
+      it?.kind !== "note"
+    ) {
+      return;
+    }
+  }
+  index.running = { source: new WeakRef(items), last, before: built.slice(0, -2), group, live };
+}
+
+function advanceProcess(
+  old: RunningProcess,
+  items: readonly Item[],
+  options: BuildEntriesOptions | undefined,
+): RunningProcess | undefined {
+  const hint = options?.changeHint?.kind;
+  if (hint && hint !== "append" && hint !== "replace" && hint !== "stream") return;
+  const source = old.source.deref();
+  const { turn, startedAt, reconciledKey } = old.live;
+  if (!source || resolveEffectiveTurnStart(turn, options?.turnStartOverrides) !== startedAt) return;
+  if (source === items) return old;
+  const append = items.length === source.length + 1;
+  const item = items.at(-1);
+  const prev = old.last;
+  if (!item || item.turnId !== turn.id || (item.kind !== "tool_call" && item.kind !== "reasoning")) return;
+  if (append) {
+    if (old.group.live) return;
+  } else if (
+    items.length !== source.length ||
+    item.kind !== prev.item.kind ||
+    item.id !== prev.id ||
+    item.order !== prev.item.order ||
+    item.createdAt !== prev.item.createdAt
+  )
+    return;
+
+  // Only trust a proof tied to these exact input arrays. A hint from the last
+  // notification cannot vouch for skipped publications or an interior edit.
+  const changes = conversationItemEdits(items, source);
+  if (changes) {
+    if (changes.length !== 1 || changes[0] !== items.length - 1) return;
+  } else {
+    for (let i = items.length - 2; i >= 0; --i) if (items[i] !== source[i]) return;
+  }
+  const step: ProcessStep =
+    item.kind === "tool_call"
+      ? { k: "tool", id: item.id, item }
+      : { k: "think", id: item.id, item, seconds: null, preview: textExcerpt(item.text, false, 96) };
+  // Published arrays and steps can still be on screen in another pane.
+  const steps = append ? old.group.steps.concat(step) : old.group.steps.slice();
+  if (!append) steps[steps.length - 1] = step;
+  else if (prev.k === "think" && item.createdAt >= prev.item.createdAt) {
+    steps[steps.length - 2] = {
+      ...prev,
+      seconds: Math.max(1, Math.round((item.createdAt - prev.item.createdAt) / 1000)),
+    };
+  }
+  const first = steps[0];
+  if (!first) return;
+  runningGroups.set(first.item, {
+    current: new WeakRef(steps),
+    previous: new WeakRef(old.group.steps),
+    unchanged: append,
+    replacedLast: !append,
+  });
+  const update = (stats: WorkStats) =>
+    item.kind === "tool_call"
+      ? updateToolStats(stats, [item], !append && prev.k === "tool" ? prev.item : undefined)
+      : stats;
+  const group = {
+    ...old.group,
+    steps,
+    stats: update(old.group.stats),
+    reasoningCount: old.group.reasoningCount + (append && item.kind === "reasoning" ? 1 : 0),
+    live: item.kind === "tool_call" ? item.status === "running" : item.streaming,
+  };
+  const activity = activityOf([item], turn);
+  return {
+    source: new WeakRef(items),
+    last: step,
+    before: old.before,
+    group,
+    live: {
+      k: "live",
+      id: old.live.id,
+      turn,
+      startedAt,
+      activity,
+      stats: update(old.live.stats),
+      ...(reconciledKey ? { reconciledKey } : {}),
+      ...(activity.kind === "thinking" && item.kind === "reasoning" ? { reasoning: item } : {}),
+      ...(activity.kind === "thinking" || activity.kind === "tool" ? { detailProcessId: group.id } : {}),
+    },
+  };
+}
+
+/** Builds the thread for one conversation. Items are already sorted by turn index and order. */
+export function buildEntries(turns: readonly Turn[], items: readonly Item[], options?: BuildEntriesOptions): Entry[] {
+  const { history, current } = buildEntrySections(turns, items, options);
+  return history.length ? history.concat(current) : current;
+}
+
+const EMPTY_HISTORY: readonly Entry[] = [];
+
+// The boundary is always between turns. Consumers may carry the same history
+// through filtering and collapsing only while this exact array is unchanged.
+export function buildEntrySections(turns: readonly Turn[], items: readonly Item[], options?: BuildEntriesOptions) {
+  const startedAt = workbenchPerfStart();
+  const prev = turnIndices.get(turns);
+  const running =
+    prev?.running && reusablePrefix(prev, options) ? advanceProcess(prev.running, items, options) : undefined;
+  const { index, tail } = prev && running ? { index: prev, tail: prev.history.length } : indexTurns(turns, items);
+  const { ordered, byTurn } = index;
+  const reusable = reusablePrefix(index, options);
+  if (!running) delete index.running;
+  let out: Entry[] = reusable ? [] : index.markers.slice();
   for (let i = reusable ? Math.max(0, ordered.length - 1) : 0; i < ordered.length; i++) {
     const turn = ordered[i];
     if (!turn) continue;
     const isLatest = i === ordered.length - 1;
     if (isLatest && !reusable) {
       index.prefix = {
-        entries: out.slice(),
+        entries: out,
         starts: options?.turnStartOverrides ? new Map(options.turnStartOverrides) : undefined,
         commands: options?.reconciledTurnCommands ? new Map(options.reconciledTurnCommands) : undefined,
         itemCommands: options?.reconciledItemCommands ? new Map(options.reconciledItemCommands) : undefined,
         awaiting: options?.awaitingInputTurnId,
       };
+      out = [];
+    }
+    if (isLatest && running) {
+      index.running = running;
+      index.source = running.source;
+      out.push(...running.before, running.group);
+      if (turn.id !== options?.awaitingInputTurnId) out.push(running.live);
+      continue;
     }
     let turnItems = byTurn.get(turn.id) ?? [];
     if (isLatest && tail < items.length) {
@@ -1286,9 +1491,10 @@ export function buildEntries(turns: readonly Turn[], items: readonly Item[], opt
     if (turn.status !== "running") {
       const effectiveStart = resolveEffectiveTurnStart(turn, options?.turnStartOverrides);
       const itemCommandsSig = itemCommandsSignature(turnItems, options?.reconciledItemCommands);
-      const cached = completedTurnCache.get(turn);
+      const key = turnItems[0] ?? turn;
+      const cached = completedTurnCache.get(key)?.deref();
       if (
-        cached &&
+        cached?.turn === turn &&
         cached.latestTurn === isLatest &&
         cached.start === effectiveStart &&
         cached.reconciledCommandId === reconciledCommandId &&
@@ -1306,14 +1512,17 @@ export function buildEntries(turns: readonly Turn[], items: readonly Item[], opt
         reconciledCommandId,
         options?.reconciledItemCommands,
       );
-      completedTurnCache.set(turn, {
+      const projection: CompletedProjection = {
+        turn,
         items: turnItems,
         latestTurn: isLatest,
         start: effectiveStart,
         reconciledCommandId,
         itemCommandsSig,
         entries: built,
-      });
+      };
+      if (built[0]) displayedProjections.set(built[0], projection);
+      completedTurnCache.set(key, new WeakRef(projection));
       out.push(...built);
       continue;
     }
@@ -1325,11 +1534,13 @@ export function buildEntries(turns: readonly Turn[], items: readonly Item[], opt
       reconciledCommandId,
       options?.reconciledItemCommands,
     );
+    if (isLatest) captureProcess(index, items, turnItems, built);
     for (const entry of built) {
       if (entry.k !== "live" || turn.id !== options?.awaitingInputTurnId) out.push(entry);
     }
   }
 
+  let history: readonly Entry[] = index.prefix?.entries ?? EMPTY_HISTORY;
   // Optimistic user bubble + immediate 0s live timer shown the instant the user hits Send (or ↑ in FollowUpQueue).
   const optimistics: OptimisticSend[] = [];
   if (options?.optimisticSend) optimistics.push(options.optimisticSend);
@@ -1369,6 +1580,12 @@ export function buildEntries(turns: readonly Turn[], items: readonly Item[], opt
       optimistic: true,
     };
     if (opt.steer) {
+      // A replay may leave the newest turn empty with a live row just
+      // before it. Preserve insertion order without editing shared history.
+      if (!out.length && history.at(-1)?.k === "live") {
+        out = history.slice();
+        history = EMPTY_HISTORY;
+      }
       // Insert optimistic steer bubble immediately before the trailing live indicator without duplicating live.
       const last = out[out.length - 1];
       if (last?.k === "live") {
@@ -1394,8 +1611,8 @@ export function buildEntries(turns: readonly Turn[], items: readonly Item[], opt
     }
   }
 
-  workbenchPerfEnd("buildEntries", startedAt, { count: items.length, changed: out.length });
-  return out;
+  workbenchPerfEnd("buildEntries", startedAt, { count: items.length, changed: history.length + out.length });
+  return { history, current: out };
 }
 
 /** Blocking prompts first, then live native requests, then messages that also accept a later reply. */

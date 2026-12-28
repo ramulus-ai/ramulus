@@ -11,8 +11,10 @@ import {
   type AgentProjectScope,
   type AgentReport,
   type AgentScopeFence,
+  type Assignment,
   BrowserRoutes,
   type Command,
+  type CompanionDefaultWorkspacePolicy,
   type CompanionGrantCap,
   CompanionRoutes,
   type CompanionStreamPhase,
@@ -131,6 +133,18 @@ export function isAgentWorkspaceVisibleInScope(
   if (personal !== false) return false;
   if (projectScope === "all_projects") return true;
   return ws.projectId === p.projectId;
+}
+
+/** Only an endpoint on this Host can match its local Agent list or scope cache. */
+export function hasVisibleLocalAgent(
+  hostId: string,
+  { fromAgent, toAgent }: Pick<Assignment, "fromAgent" | "toAgent">,
+  visible: (id: string) => boolean,
+): boolean {
+  return (
+    (fromAgent?.hostId === hostId && visible(fromAgent.agentId)) ||
+    (toAgent?.hostId === hostId && visible(toAgent.agentId))
+  );
 }
 
 /** Snapshot, history and exact-ID reads must use the same visibility even for Agents outside the archived window. */
@@ -254,6 +268,7 @@ export class AgentAccessService {
   private static readonly MAX_AGENT_SCOPE_CACHE = 2_000;
   private computerEnabled: boolean;
   private projectScope: AgentProjectScope;
+  private companionEventPolicy: CompanionDefaultWorkspacePolicy | undefined;
   private readonly unsubscribeRepo: (() => void) | null;
 
   private putBounded<V>(map: Map<string, V>, key: string, value: V, limit: number): void {
@@ -294,6 +309,21 @@ export class AgentAccessService {
         ? options.repo.subscribe((ev) => {
             if (ev.type === "computer.settings.upserted") {
               this.computerEnabled = ev.settings.safety.scopeMode !== "disabled";
+            } else if (ev.type === "companion.defaults.updated") {
+              this.companionEventPolicy = undefined;
+            } else if (ev.type === "companion.upserted" && ev.config) {
+              // Active turn tokens, including already open streams, must see
+              // grant changes on the next read. Keep token role and caps intact.
+              for (const { principal } of this.companionByTurn.values()) {
+                if (principal.companionId !== ev.companion.companionId) continue;
+                principal.workspaceGrants = ev.config.workspaceGrants.map(({ scopeKind, scopeId, access }) => ({
+                  scopeKind,
+                  scopeId,
+                  access,
+                }));
+              }
+            } else if (ev.type === "companion.removed") {
+              this.revokeCompanionTokensForCompanion(ev.companionId);
             } else if (ev.type === "host.permissions.updated") {
               this.projectScope = ev.settings.prefs.agentProjectScope;
             } else if (ev.type === "project.upserted") {
@@ -568,6 +598,7 @@ export class AgentAccessService {
     this.byAgent.clear();
     this.companionByHash.clear();
     this.companionByTurn.clear();
+    this.companionEventPolicy = undefined;
     this.workspaceScopeCache.clear();
     this.projectPersonalCache.clear();
     this.agentWorkspaceCache.clear();
@@ -732,6 +763,11 @@ export class AgentAccessService {
     if (removed) {
       this.onCompanionSessionsDrainedFn?.(companionId);
     }
+  }
+
+  isActiveCompanionPrincipal(principal: CompanionTokenPrincipal): boolean {
+    const entry = this.companionByTurn.get(principal.turnId);
+    return !!entry && entry.principal === principal && entry.active && entry.expiresAt > this.now();
   }
 
   /** Verifies `Authorization: Ramulus-Agent <token>` for a Companion turn principal. */
@@ -1816,6 +1852,7 @@ export class AgentAccessService {
     const projectIds = new Set(workspaces.map((ws) => ws.projectId));
     const agents = snapshot.agents.filter((a) => this.agentVisible(p, a.id)).map(agentWithoutAccounts);
     const agentIds = new Set(agents.map((a) => a.id));
+    const inSnapshot = (id: string) => agentIds.has(id);
     const scopedArchivedTotal =
       snapshot.archivedAgentTotal !== undefined
         ? this.repo.countArchivedAgentsForScope(p.agentId, p.rootAgentId, [...wsIds])
@@ -1850,10 +1887,7 @@ export class AgentAccessService {
       companions: [],
       primaryCompanionId: null,
       assignments: (snapshot.assignments ?? []).filter(
-        (a) =>
-          a.coordinationId === p.rootAgentId ||
-          (!!a.toAgent && agentIds.has(a.toAgent.agentId)) ||
-          agentIds.has(a.fromAgent.agentId),
+        (a) => a.coordinationId === p.rootAgentId || hasVisibleLocalAgent(this.hostId, a, inSnapshot),
       ),
       reports: visibleReports(
         snapshot.reports ?? [],
@@ -1861,8 +1895,7 @@ export class AgentAccessService {
         p.rootAgentId,
       ),
       crossQuestions: (snapshot.crossQuestions ?? []).filter(
-        (q) =>
-          q.coordinationId === p.rootAgentId || agentIds.has(q.fromAgent.agentId) || agentIds.has(q.toAgent.agentId),
+        (q) => q.coordinationId === p.rootAgentId || hasVisibleLocalAgent(this.hostId, q, inSnapshot),
       ),
       worktreeOps: (snapshot.worktreeOps ?? []).filter(
         (op) =>
@@ -1936,16 +1969,14 @@ export class AgentAccessService {
       case "assignment.upserted":
         return (
           event.assignment.coordinationId === p.rootAgentId ||
-          this.agentVisible(p, event.assignment.fromAgent.agentId) ||
-          (!!event.assignment.toAgent && this.agentVisible(p, event.assignment.toAgent.agentId))
+          hasVisibleLocalAgent(this.hostId, event.assignment, (id) => this.agentVisible(p, id))
         );
       case "report.created":
         return event.report.coordinationId === p.rootAgentId || this.agentVisible(p, event.report.agentId);
       case "crossQuestion.upserted":
         return (
           event.question.coordinationId === p.rootAgentId ||
-          this.agentVisible(p, event.question.fromAgent.agentId) ||
-          this.agentVisible(p, event.question.toAgent.agentId)
+          hasVisibleLocalAgent(this.hostId, event.question, (id) => this.agentVisible(p, id))
         );
       case "worktreeOp.upserted":
         return (
@@ -2818,6 +2849,7 @@ export class AgentAccessService {
     const projectIds = new Set(visibleWorkspaces.map((w) => w.projectId));
     const agents = isMain ? snapshot.agents.filter((a) => wsIds.has(a.workspaceId)).map(agentWithoutAccounts) : [];
     const agentIds = new Set(agents.map((a) => a.id));
+    const inSnapshot = (id: string) => agentIds.has(id);
     const canComputer = this.computerEnabled && isMainWritable && Boolean(principal.computerScope);
     const { computerSettings, ...rest } = snapshot;
     return {
@@ -2838,17 +2870,13 @@ export class AgentAccessService {
           }
         : {}),
       assignments: isMain
-        ? (snapshot.assignments ?? []).filter(
-            (a) => agentIds.has(a.fromAgent.agentId) || (!!a.toAgent && agentIds.has(a.toAgent.agentId)),
-          )
+        ? (snapshot.assignments ?? []).filter((a) => hasVisibleLocalAgent(this.hostId, a, inSnapshot))
         : [],
       reports: isMain
         ? visibleReports(snapshot.reports ?? [], (id) => agentIds.has(id) || this.companionAgentVisible(principal, id))
         : [],
       crossQuestions: isMain
-        ? (snapshot.crossQuestions ?? []).filter(
-            (q) => agentIds.has(q.fromAgent.agentId) || agentIds.has(q.toAgent.agentId),
-          )
+        ? (snapshot.crossQuestions ?? []).filter((q) => hasVisibleLocalAgent(this.hostId, q, inSnapshot))
         : [],
       worktreeOps: isMain
         ? (snapshot.worktreeOps ?? []).filter(
@@ -2894,6 +2922,36 @@ export class AgentAccessService {
     const isMain = principal.role === "main";
     const isMainWritable = isMain && !isCompanionPrincipalReadOnly(principal);
     const companionActorId = `companion:${principal.companionId}`;
+    // Use event-maintained inputs only when the store supports notifications.
+    // A standalone store reuses values just for this synchronous decision.
+    let policy: CompanionDefaultWorkspacePolicy | undefined;
+    const getPolicy = () => {
+      if (policy !== undefined) return policy;
+      if (this.unsubscribeRepo) {
+        this.companionEventPolicy ??= this.companionDefaultWorkspacePolicy();
+        policy = this.companionEventPolicy;
+      } else {
+        policy = this.companionDefaultWorkspacePolicy();
+      }
+      return policy;
+    };
+    let priorId: string | undefined;
+    let prior: CompanionWorkspaceAccess | "none" = "none";
+    const accessFor = (workspaceId: string) => {
+      if (workspaceId === priorId) return prior;
+      const ws = this.unsubscribeRepo ? this.cachedWorkspaceScope(workspaceId) : this.repo.workspace(workspaceId);
+      priorId = workspaceId;
+      prior = resolveCompanionWorkspaceAccess(
+        principal.workspaceGrants,
+        { workspaceId, projectId: ws?.projectId ?? null },
+        getPolicy(),
+      );
+      return prior;
+    };
+    const agentVisible = (id: string) => {
+      const wsId = isMain && this.cachedAgentWorkspaceId(id);
+      return !!wsId && accessFor(wsId) !== "none";
+    };
     switch (event.type) {
       case "host.cursor":
       case "executors.updated":
@@ -2936,64 +2994,61 @@ export class AgentAccessService {
       case "companion.trace.entry":
         return event.companionId === principal.companionId;
       case "workspace.upserted":
-        return (
-          principal.role !== "delegate" && this.companionWorkspaceAccessFor(principal, event.workspace.id) !== "none"
-        );
+        return principal.role !== "delegate" && accessFor(event.workspace.id) !== "none";
       case "workspace.deleted":
         return principal.role !== "delegate";
       case "project.upserted":
         return (
-          isMain && !event.project.personal && this.companionProjectAccessFor(principal, event.project.id) !== "none"
+          isMain &&
+          !event.project.personal &&
+          resolveCompanionWorkspaceAccess(
+            principal.workspaceGrants,
+            { workspaceId: "", projectId: event.project.id },
+            getPolicy(),
+          ) !== "none"
         );
       case "project.deleted":
         return isMain;
       case "agent.upserted":
-        return isMain && this.companionWorkspaceAccessFor(principal, event.agent.workspaceId) !== "none";
+        return isMain && accessFor(event.agent.workspaceId) !== "none";
       case "turn.upserted":
-        return this.companionAgentVisible(principal, event.turn.agentId);
+        return agentVisible(event.turn.agentId);
       case "turn.usage.updated":
-        return this.companionAgentVisible(principal, event.usage.agentId);
+        return agentVisible(event.usage.agentId);
       case "item.upserted":
-        return this.companionAgentVisible(principal, event.item.agentId);
+        return agentVisible(event.item.agentId);
       case "item.delta":
       case "item.removed":
-        return this.companionAgentVisible(principal, event.agentId);
+        return agentVisible(event.agentId);
       case "assignment.upserted":
-        return (
-          this.companionAgentVisible(principal, event.assignment.fromAgent.agentId) ||
-          Boolean(event.assignment.toAgent && this.companionAgentVisible(principal, event.assignment.toAgent.agentId))
-        );
+        return hasVisibleLocalAgent(this.hostId, event.assignment, agentVisible);
       case "report.created":
-        return this.companionAgentVisible(principal, event.report.agentId);
+        return agentVisible(event.report.agentId);
       case "crossQuestion.upserted":
-        return (
-          this.companionAgentVisible(principal, event.question.fromAgent.agentId) ||
-          this.companionAgentVisible(principal, event.question.toAgent.agentId)
-        );
+        return hasVisibleLocalAgent(this.hostId, event.question, agentVisible);
       case "worktreeOp.upserted":
         return (
           isMain &&
           Boolean(
-            (event.operation.workspaceId &&
-              this.companionWorkspaceAccessFor(principal, event.operation.workspaceId) !== "none") ||
-              (event.operation.sourceWorkspaceId &&
-                this.companionWorkspaceAccessFor(principal, event.operation.sourceWorkspaceId) !== "none"),
+            (event.operation.workspaceId && accessFor(event.operation.workspaceId) !== "none") ||
+              (event.operation.sourceWorkspaceId && accessFor(event.operation.sourceWorkspaceId) !== "none"),
           )
         );
-      case "spec.upserted":
-        return this.companionSpecVisible(principal, event.spec.id);
+      case "spec.upserted": {
+        const spec = isMain && this.repo.spec(event.spec.id);
+        return !!spec && (spec.scope === "global" || !spec.workspaceId || accessFor(spec.workspaceId) !== "none");
+      }
       case "spec.removed":
         return isMain;
       case "terminal.upserted":
-        return isMain && this.companionWorkspaceAccessFor(principal, event.terminal.workspaceId) !== "none";
+        return isMain && accessFor(event.terminal.workspaceId) !== "none";
       case "terminal.removed":
         return isMain;
       case "browser.session.upserted":
         return (
           isMain &&
           (event.session.agentId === companionActorId ||
-            (!!event.session.workspaceId &&
-              this.companionWorkspaceAccessFor(principal, event.session.workspaceId) !== "none"))
+            (!!event.session.workspaceId && accessFor(event.session.workspaceId) !== "none"))
         );
       case "browser.session.removed":
         return isMain;
@@ -3005,8 +3060,7 @@ export class AgentAccessService {
           isMainWritable &&
           Boolean(principal.computerScope) &&
           (event.session.agentId === companionActorId ||
-            (!!event.session.workspaceId &&
-              this.companionWorkspaceAccessFor(principal, event.session.workspaceId) !== "none"))
+            (!!event.session.workspaceId && accessFor(event.session.workspaceId) !== "none"))
         );
       case "computer.session.removed":
         return this.computerEnabled && isMainWritable && Boolean(principal.computerScope);
@@ -3018,17 +3072,9 @@ export class AgentAccessService {
           event.handoff.agentId === companionActorId
         );
       case "schedule.upserted":
-        return (
-          isMain &&
-          (event.schedule.workspaceId === null ||
-            this.companionWorkspaceAccessFor(principal, event.schedule.workspaceId) !== "none")
-        );
+        return isMain && (event.schedule.workspaceId === null || accessFor(event.schedule.workspaceId) !== "none");
       case "run.upserted":
-        return (
-          isMain &&
-          (event.run.workspaceId === null ||
-            this.companionWorkspaceAccessFor(principal, event.run.workspaceId) !== "none")
-        );
+        return isMain && (event.run.workspaceId === null || accessFor(event.run.workspaceId) !== "none");
       default:
         return false;
     }
@@ -3049,25 +3095,36 @@ export class AgentAccessService {
       options;
     const actorAgent = agentPrincipal ? this.repo.agent(agentPrincipal.agentId) : null;
     const workspace = agentPrincipal ? this.repo.workspace(agentPrincipal.workspaceId) : null;
-    const peers = this.repo.peerHosts();
     const visiblePeers = agentPrincipal
       ? agentPrincipal.scopeFence === null
-        ? peers.filter(
-            (peer) =>
-              agentPrincipal.allowedPeerHostIds.length === 0 || agentPrincipal.allowedPeerHostIds.includes(peer.hostId),
-          )
+        ? this.repo
+            .peerHosts()
+            .filter(
+              (peer) =>
+                agentPrincipal.allowedPeerHostIds.length === 0 ||
+                agentPrincipal.allowedPeerHostIds.includes(peer.hostId),
+            )
         : []
       : kind === "local-operator" || kind === "browser"
-        ? peers
+        ? this.repo.peerHosts()
         : [];
 
     const memoryReview = companionPrincipal && this.isCompanionMemoryReview(companionPrincipal.turnId);
     const allWorkspaces = workspace || (companionPrincipal && !memoryReview) ? this.repo.workspaces() : [];
     const workspaceProject = workspace ? this.repo.project(workspace.projectId) : null;
-    const companionVisibleWorkspaces =
-      companionPrincipal && companionPrincipal.role !== "delegate"
-        ? allWorkspaces.filter((w) => this.companionWorkspaceAccessFor(companionPrincipal, w.id) !== "none")
-        : [];
+    const workspacePrincipal =
+      companionPrincipal && !memoryReview && companionPrincipal.role !== "delegate" ? companionPrincipal : null;
+    const companionPolicy = workspacePrincipal ? this.companionDefaultWorkspacePolicy() : undefined;
+    const companionVisibleWorkspaces = workspacePrincipal
+      ? allWorkspaces.filter(
+          (w) =>
+            resolveCompanionWorkspaceAccess(
+              workspacePrincipal.workspaceGrants,
+              { workspaceId: w.id, projectId: w.projectId },
+              companionPolicy,
+            ) !== "none",
+        )
+      : [];
     const companionVisibleWsIds = new Set(companionVisibleWorkspaces.map((w) => w.id));
     const visibleWorkspaceIds = agentPrincipal
       ? allWorkspaces.filter((w) => this.workspaceVisible(agentPrincipal, w.id)).map((w) => w.id)
@@ -3085,7 +3142,11 @@ export class AgentAccessService {
                 companionVisibleProjectIds.has(proj.id) ||
                 (companionPrincipal.role === "main" &&
                   !proj.personal &&
-                  this.companionProjectAccessFor(companionPrincipal, proj.id) !== "none"),
+                  resolveCompanionWorkspaceAccess(
+                    companionPrincipal.workspaceGrants,
+                    { workspaceId: "", projectId: proj.id },
+                    companionPolicy,
+                  ) !== "none"),
             )
             .map((proj) => proj.id)
         : null;

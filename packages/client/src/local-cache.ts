@@ -1,5 +1,5 @@
 // Local-first client caches (IndexedDB v2 with memory fallback + cross-tab sync) and priority media scheduler.
-// Strictly scoped by (hostId, dataEpoch, grantId) so credential revocation or epoch changes purge atomically.
+// Paired projections also carry the durable authorization generation or the legacy grant policy.
 import {
   CachedHostTree,
   type CompanionMatter,
@@ -22,14 +22,27 @@ import {
   Turn,
 } from "@ramulus/core";
 import { z } from "zod";
+import {
+  type CompanionCache,
+  type CompanionMessageWrite,
+  companionWrite,
+  type MailApproval,
+  moveCompanionMail,
+  resumeCompanionMail,
+  stageCompanionMail,
+} from "./local-cache-companion.ts";
 
 export interface CacheScope {
   hostId: string;
   dataEpoch: string;
   grantId?: string | null;
+  /** Non-secret authorization generation for paired projections, including offline reads. */
+  generation?: string;
 }
 
 export function cacheScopeKey(scope: CacheScope): string {
+  if (scope.generation !== undefined)
+    return JSON.stringify([scope.hostId, scope.dataEpoch, scope.grantId ?? null, scope.generation]);
   return `${scope.hostId}|${scope.dataEpoch}|${scope.grantId ?? "local"}`;
 }
 
@@ -159,6 +172,7 @@ export interface CachedCompanionMessagesRecord {
   oldestSeq: number | null;
   newestSeq: number | null;
   hostSeq?: number | undefined;
+  matterId?: string | null | undefined;
   cachedAt: number;
 }
 
@@ -205,9 +219,41 @@ const CachedCompanionMessagesSchema = z.object({
   oldestSeq: z.number().int().nullable(),
   newestSeq: z.number().int().nullable(),
   hostSeq: z.number().int().nonnegative().optional(),
+  matterId: z.string().nullable().optional(),
   cachedAt: z.number().int(),
   lastAccess: z.number().optional(),
 });
+
+const CompanionTailVersion = CachedCompanionMessagesSchema.pick({
+  scope: true,
+  companionId: true,
+  matterId: true,
+  hostSeq: true,
+  cachedAt: true,
+});
+
+function readCompanionTail(raw: unknown, scopeKey: string, companionId: string, now: number) {
+  const parsed = CachedCompanionMessagesSchema.safeParse(raw);
+  if (
+    !parsed.success ||
+    parsed.data.scope !== scopeKey ||
+    parsed.data.companionId !== companionId ||
+    now - parsed.data.cachedAt > MAX_COMPANION_AGE_MS
+  )
+    return null;
+  const { messages, ...tail } = parsed.data;
+  const capped = messages.slice(-MAX_CACHED_COMPANION_MESSAGES);
+  return {
+    ...tail,
+    key: `${scopeKey}|${companionId}`,
+    messages: capped,
+    hasMore: tail.hasMore || capped.length < messages.length,
+    oldestSeq: capped[0]?.seq ?? tail.oldestSeq,
+    newestSeq: capped.at(-1)?.seq ?? tail.newestSeq,
+    matterId: tail.matterId ?? null,
+    lastAccess: now,
+  };
+}
 
 const CachedCompanionMattersSchema = z.object({
   key: z.string().optional(),
@@ -332,11 +378,12 @@ function idbTxDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
-function treeScopeKey(tree: CachedHostTree): string {
+function treeScopeKey(tree: CachedHostTree, generation?: string): string {
   return cacheScopeKey({
     hostId: tree.tree.host.id,
     dataEpoch: tree.tree.host.dataEpoch ?? "",
     grantId: tree.grantId,
+    ...(generation !== undefined ? { generation } : {}),
   });
 }
 
@@ -355,7 +402,7 @@ export interface ClientCacheStorage {
   putTree(
     key: string,
     tree: CachedHostTree,
-    extra?: { snapshot?: Snapshot; etag?: string; snapshotPath?: string },
+    extra?: { snapshot?: Snapshot; etag?: string; snapshotPath?: string; generation?: string },
   ): Promise<boolean>;
   deleteTree(key: string): Promise<void>;
   getMedia(scope: CacheScope, key: string): Promise<Blob | null>;
@@ -441,6 +488,9 @@ export function estimateRecordBytes(value: unknown): number {
 export function createClientCacheStorage(options?: { disableIdb?: boolean }): ClientCacheStorage {
   const useIdb = !options?.disableIdb && typeof indexedDB !== "undefined";
   const convMem = new Map<string, CachedConversationRecord & { key: string; lastAccess: number }>();
+  // RAM eviction may precede a slow IDB open. A purge or replacement,
+  // however, must retire the pending write even after eviction.
+  const pendingConversationWrites = new Map<string, { scope: string }>();
   const pendingMediaWrites = new Map<string, MediaMemEntry>();
   const mediaMem = new Map<string, MediaMemEntry>();
   const treeMem = new Map<string, TreeMemEntry>();
@@ -490,14 +540,21 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     try {
       channel = new BroadcastChannel(BROADCAST_CHANNEL);
       channel.onmessage = (ev) => {
-        const msg = ev.data as { type?: string; scopeKey?: string; event?: CompanionCacheBroadcastEvent } | null;
+        const msg = ev.data as {
+          type?: string;
+          scopeKey?: string;
+          event?: CompanionCacheBroadcastEvent;
+          through?: number;
+        } | null;
         if (msg?.type === "purge-scope" && typeof msg.scopeKey === "string") {
           readGeneration++;
           dropMemScope(msg.scopeKey);
           for (const l of purgeListeners) l(msg.scopeKey);
         } else if (msg?.type === "purge-all") {
           readGeneration++;
+          movingMail.clear();
           convMem.clear();
+          pendingConversationWrites.clear();
           mediaMem.clear();
           pendingMediaWrites.clear();
           treeMem.clear();
@@ -544,7 +601,10 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
           } else if (pev.kind === "summaries") {
             companionSummariesMem.delete(pev.scopeKey);
           } else if (pev.kind === "messages") {
-            companionMessagesMem.delete(`${pev.scopeKey}|${pev.companionId}`);
+            const key = `${pev.scopeKey}|${pev.companionId}`;
+            const local = companionMessagesMem.get(key);
+            if (local?.hostSeq === undefined || msg.through === undefined || local.hostSeq <= msg.through)
+              companionMessagesMem.delete(key);
           } else if (pev.kind === "matters") {
             companionMattersMem.delete(`${pev.scopeKey}|${pev.companionId}`);
           } else if (pev.kind === "memory") {
@@ -768,6 +828,9 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
   }
 
   function dropMemScope(scopeKey: string) {
+    movingMail.delete(scopeKey);
+    for (const [key, entry] of pendingConversationWrites)
+      if (entry.scope === scopeKey) pendingConversationWrites.delete(key);
     for (const [key, entry] of pendingMediaWrites) if (entry.scope === scopeKey) pendingMediaWrites.delete(key);
     for (const [k, v] of convMem) {
       if (v.scope === scopeKey) {
@@ -789,6 +852,20 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
         mediaMemBytes = Math.max(0, mediaMemBytes - v.size);
       }
     }
+  }
+
+  function peekCompanionMessages(scope: CacheScope, companionId: string) {
+    const scopeKey = cacheScopeKey(scope);
+    const fullKey = `${scopeKey}|${companionId}`;
+    const mem = companionMessagesMem.get(fullKey);
+    if (!mem) return null;
+    const now = Date.now();
+    if (now - mem.cachedAt > MAX_COMPANION_AGE_MS) {
+      companionMessagesMem.delete(fullKey);
+      return null;
+    }
+    mem.lastAccess = now;
+    return mem;
   }
 
   function trimCompanionMap<T extends { lastAccess: number }>(map: Map<string, T>) {
@@ -886,10 +963,10 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     };
   }
 
-  function broadcastCompanionSync(event: CompanionCacheBroadcastEvent) {
+  function broadcastCompanionSync(event: CompanionCacheBroadcastEvent, through?: number) {
     emitCompanionUpdate(event);
     try {
-      channel?.postMessage({ type: "companion-sync", event });
+      channel?.postMessage({ type: "companion-sync", event, ...(through !== undefined ? { through } : {}) });
     } catch {
       /* ignore */
     }
@@ -956,7 +1033,170 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     }
   }
 
-  return {
+  // Keep failures retryable on the next mailbox access. All concurrent
+  // readers share one attempt, including the first cold snapshot.
+  const movingMail = new Map<string, () => Promise<boolean>>();
+  function scheduleMail(to: string, perform: () => Promise<void>) {
+    let pending: Promise<boolean> | undefined;
+    const run = (): Promise<boolean> =>
+      (pending ??= perform().then(
+        () => {
+          if (movingMail.get(to) === run) movingMail.delete(to);
+          return true;
+        },
+        () => {
+          pending = undefined;
+          return false;
+        },
+      ));
+    movingMail.set(to, run);
+    return run();
+  }
+
+  async function mailDatabase(scope: string) {
+    const run = movingMail.get(scope);
+    if (run && !(await run()) && movingMail.get(scope) === run) await run();
+    return getCompanionDb();
+  }
+
+  // Keep the credential out of IDB. Authenticate both the exact old key
+  // and the approved Host/device policy before using a persisted source.
+  const mailIntent = z.object({
+    key: z.string(),
+    scope: z.string(),
+    from: z.string(),
+    target: z.string().nullable(),
+    proof: z.string(),
+  });
+  async function mailProof(approval: MailApproval, from: string, target: string | null) {
+    const encoder = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(approval.token),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const data = encoder.encode(JSON.stringify(["companion-mail-v1", approval.policy, from, target]));
+    return btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.sign("HMAC", key, data))));
+  }
+
+  async function mailDb() {
+    const db = await getCompanionDb();
+    if (!db) throw new Error("Companion mail storage unavailable");
+    return db;
+  }
+
+  // Move only user-authored rows. Never promote a cached transcript, tree or
+  // permission projection. A write already in the destination takes precedence.
+  async function moveStoredMail(
+    from: string,
+    to: string,
+    intent?: z.infer<typeof mailIntent>,
+    current?: () => boolean,
+  ) {
+    const db = await mailDb();
+    const tx = db.transaction([COMPANION_STORE_DRAFTS, COMPANION_STORE_OUTBOX, COMPANION_STORE_SUMMARIES], "readwrite");
+    const done = idbTxDone(tx);
+    const move = async (name: string) => {
+      const store = tx.objectStore(name);
+      const index = store.index("scope");
+      const [rows, keys] = await Promise.all([idbReq(index.getAll(from)), idbReq(index.getAllKeys(to))]);
+      const existing = new Set(keys);
+      for (const row of rows) {
+        const record =
+          name === COMPANION_STORE_DRAFTS
+            ? CachedCompanionDraftRecordSchema.safeParse(row)
+            : CachedCompanionOutboxRecordSchema.safeParse(row);
+        if (!record.success || record.data.scope !== from) continue;
+        const data = record.data;
+        const id = "item" in data ? data.item.commandId : data.draft.companionId;
+        if (
+          data.key !== `${from}|${id}` ||
+          ("item" in data
+            ? data.commandId !== id || data.companionId !== data.item.companionId
+            : data.companionId !== id)
+        )
+          continue;
+        const key = `${to}|${id}`;
+        if (existing.has(key)) continue;
+        store.put({ ...data, key, scope: to });
+        store.delete(data.key);
+      }
+    };
+    try {
+      if (intent) {
+        const journal = tx.objectStore(COMPANION_STORE_SUMMARIES);
+        const latest = await idbReq(journal.get(intent.key));
+        if (latest?.proof !== intent.proof || !current?.()) return;
+        journal.delete(intent.key);
+      }
+      if (from !== to) await Promise.all([move(COMPANION_STORE_DRAFTS), move(COMPANION_STORE_OUTBOX)]);
+      if (current && !current()) tx.abort();
+      await done;
+    } catch (error) {
+      try {
+        tx.abort();
+      } catch {
+        /* already aborted */
+      }
+      throw error;
+    } finally {
+      await done.catch(() => {});
+    }
+  }
+
+  const storage: CompanionCache = {
+    async [stageCompanionMail](approval, from, target) {
+      if (!useIdb) return;
+      const db = await mailDb();
+      const proof = await mailProof(approval, from, target);
+      if (!approval.current()) return;
+      const tx = db.transaction(COMPANION_STORE_SUMMARIES, "readwrite");
+      tx.objectStore(COMPANION_STORE_SUMMARIES).put({
+        key: `mail-approval:${approval.owner}`,
+        scope: approval.owner,
+        from,
+        target,
+        proof,
+      });
+      await idbTxDone(tx);
+    },
+    [resumeCompanionMail](approval, to, generation) {
+      if (!useIdb) return;
+      void scheduleMail(to, async () => {
+        const db = await mailDb();
+        const key = `mail-approval:${approval.owner}`;
+        const store = db.transaction(COMPANION_STORE_SUMMARIES, "readonly").objectStore(COMPANION_STORE_SUMMARIES);
+        const parsed = mailIntent.safeParse(await idbReq(store.get(key)));
+        if (!parsed.success) return;
+        const intent = parsed.data;
+        if (
+          intent.key !== key ||
+          intent.scope !== approval.owner ||
+          (intent.target !== null && intent.target !== generation) ||
+          intent.proof !== (await mailProof(approval, intent.from, intent.target)) ||
+          !approval.current()
+        )
+          return;
+        await moveStoredMail(intent.from, to, intent, approval.current);
+      });
+    },
+    async [moveCompanionMail](from, to) {
+      const move = <T extends { key: string; scope: string }>(map: Map<string, T>) => {
+        for (const [oldKey, value] of map) {
+          if (value.scope !== from) continue;
+          const key = to + oldKey.slice(from.length);
+          if (map.has(key)) continue;
+          map.set(key, { ...value, key, scope: to });
+          map.delete(oldKey);
+        }
+      };
+      move(companionDraftsMem);
+      move(companionOutboxMem);
+      // Directory approvals already registered their durable migration.
+      if (useIdb && !movingMail.has(to)) await scheduleMail(to, () => moveStoredMail(from, to));
+    },
     peekConversation(scope, agentId) {
       const scopeKey = cacheScopeKey(scope);
       const key = `${scopeKey}|${agentId}`;
@@ -988,7 +1228,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
         // Throttle IDB LRU touches to at most once every 5 minutes so reads never rewrite multi-turn blobs.
         if (now - (convIdbTouchedAt.get(key) ?? 0) >= CONV_TOUCH_MIN_INTERVAL_MS) {
           void getConvDb().then((db) => {
-            if (db) touchConversationInIdb(db, mem);
+            if (db && convMem.get(key) === mem) touchConversationInIdb(db, mem);
           });
         }
         return mem;
@@ -1064,7 +1304,10 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       const full = { ...bounded, scope: scopeKey, cachedAt: now, key, lastAccess: now, _v: 2 as const };
       convMem.set(key, full);
       trimConvMem(key);
+      pendingConversationWrites.set(key, full);
       const db = await getConvDb();
+      if (pendingConversationWrites.get(key) !== full) return;
+      pendingConversationWrites.delete(key);
       if (!db) return;
       try {
         const tx = db.transaction("conversations", "readwrite");
@@ -1166,8 +1409,9 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
         const body = rec.snapshot as Partial<Snapshot> | undefined;
         // Older compact snapshots can contain unsent text. Retain the offline
         // tree but invalidate the cached response and its matching validator.
+        const generationKey = typeof rec.generation === "string" ? rec.generation : undefined;
         if (body && Object.hasOwn(body, "syncedDrafts")) {
-          void this.putTree(key, parsed.data, {});
+          void this.putTree(key, parsed.data, generationKey === undefined ? {} : { generation: generationKey });
           return { tree: parsed.data };
         }
         const rawSnap =
@@ -1185,7 +1429,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
             : undefined;
         const entry: TreeMemEntry = {
           key,
-          scope: treeScopeKey(parsed.data),
+          scope: treeScopeKey(parsed.data, generationKey),
           tree: parsed.data,
           ...(rawSnap ? { snapshot: rawSnap, etag: rawEtag, snapshotPath: rawPath } : {}),
           lastAccess: now,
@@ -1210,7 +1454,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
 
     async putTree(key, tree, extra) {
       const now = Date.now();
-      const scope = treeScopeKey(tree);
+      const scope = treeScopeKey(tree, extra?.generation);
       const prev = treeMem.get(key);
       const keepPrevSnap =
         extra === undefined &&
@@ -1239,6 +1483,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
         const store = tx.objectStore("trees");
         store.put({
           ...tree,
+          ...(extra?.generation !== undefined ? { generation: extra.generation } : {}),
           ...(snapshot !== undefined && etag !== undefined ? { snapshot, etag, snapshotPath } : {}),
           key,
           scope,
@@ -1617,57 +1862,26 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       }
     },
 
-    peekCompanionMessages(scope, companionId) {
-      const scopeKey = cacheScopeKey(scope);
-      const fullKey = `${scopeKey}|${companionId}`;
-      const mem = companionMessagesMem.get(fullKey);
-      if (!mem) return null;
-      const now = Date.now();
-      if (now - mem.cachedAt > MAX_COMPANION_AGE_MS) {
-        companionMessagesMem.delete(fullKey);
-        return null;
-      }
-      mem.lastAccess = now;
-      return mem;
-    },
+    peekCompanionMessages,
 
     async getCompanionMessages(scope, companionId) {
+      const generation = readGeneration;
       const scopeKey = cacheScopeKey(scope);
       const fullKey = `${scopeKey}|${companionId}`;
-      const now = Date.now();
-      const mem = companionMessagesMem.get(fullKey);
-      if (mem) {
-        if (now - mem.cachedAt > MAX_COMPANION_AGE_MS) {
-          companionMessagesMem.delete(fullKey);
-          const db = await getCompanionDb();
-          if (db) deleteKeyBestEffort(db, COMPANION_STORE_MESSAGES, fullKey);
-          return null;
-        }
-        mem.lastAccess = now;
-        return mem;
-      }
+      const mem = peekCompanionMessages(scope, companionId);
+      if (mem) return mem;
       const db = await getCompanionDb();
-      if (!db) return null;
+      if (!db || generation !== readGeneration) return null;
       try {
         const tx = db.transaction(COMPANION_STORE_MESSAGES, "readonly");
         const raw = await idbReq(tx.objectStore(COMPANION_STORE_MESSAGES).get(fullKey));
+        if (generation !== readGeneration) return null;
+        if (companionMessagesMem.has(fullKey)) return peekCompanionMessages(scope, companionId);
+        // A blind cleanup in a later transaction could delete another window's
+        // replacement. Invalid rows are misses and replaceable on the next write.
         if (!raw) return null;
-        const parsed = CachedCompanionMessagesSchema.safeParse(raw);
-        if (!parsed.success || parsed.data.scope !== scopeKey || now - parsed.data.cachedAt > MAX_COMPANION_AGE_MS) {
-          deleteKeyBestEffort(db, COMPANION_STORE_MESSAGES, fullKey);
-          return null;
-        }
-        const entry = {
-          scope: parsed.data.scope,
-          companionId: parsed.data.companionId,
-          messages: parsed.data.messages.slice(-MAX_CACHED_COMPANION_MESSAGES),
-          hasMore: parsed.data.hasMore,
-          oldestSeq: parsed.data.oldestSeq,
-          newestSeq: parsed.data.newestSeq,
-          cachedAt: parsed.data.cachedAt,
-          key: fullKey,
-          lastAccess: now,
-        };
+        const entry = readCompanionTail(raw, scopeKey, companionId, Date.now());
+        if (!entry) return null;
         companionMessagesMem.set(fullKey, entry);
         trimCompanionMap(companionMessagesMem);
         return entry;
@@ -1676,7 +1890,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       }
     },
 
-    async putCompanionMessages(scope, record) {
+    async putCompanionMessages(scope, record: CompanionMessageWrite) {
       const scopeKey = cacheScopeKey(scope);
       const fullKey = `${scopeKey}|${record.companionId}`;
       const now = Date.now();
@@ -1690,37 +1904,78 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
         hasMore: truncated ? true : record.hasMore,
         oldestSeq: capped[0]?.seq ?? record.oldestSeq,
         newestSeq: capped.at(-1)?.seq ?? record.newestSeq,
+        hostSeq:
+          typeof record.hostSeq === "number" && Number.isSafeInteger(record.hostSeq) && record.hostSeq >= 0
+            ? record.hostSeq
+            : undefined,
+        matterId: record.matterId ?? null,
         cachedAt: now,
         key: fullKey,
         lastAccess: now,
       };
+      const condition = record[companionWrite];
+      const through = condition?.expireThrough;
+      const previous = peekCompanionMessages(scope, record.companionId);
+      const keep = (prior: z.infer<typeof CompanionTailVersion>) =>
+        prior.hostSeq !== undefined &&
+        (through !== undefined
+          ? (prior.matterId ?? null) !== full.matterId || prior.hostSeq > through
+          : full.hostSeq === undefined || prior.hostSeq > full.hostSeq);
+      if (previous && keep(previous)) return;
       companionMessagesMem.set(fullKey, full);
       trimCompanionMap(companionMessagesMem);
-      broadcastCompanionSync({ kind: "messages", scopeKey, companionId: record.companionId });
+      const event = { kind: "messages", scopeKey, companionId: record.companionId } as const;
+      const current = () => {
+        if (companionMessagesMem.get(fullKey) !== full) return false;
+        if (condition?.isCurrent?.() !== false) return true;
+        companionMessagesMem.delete(fullKey);
+        return false;
+      };
       const db = await getCompanionDb();
-      if (!db) return;
+      if (!current()) return;
+      if (!db) {
+        emitCompanionUpdate(event);
+        return;
+      }
       try {
+        // IndexedDB serializes these transactions across windows. Never copy
+        // a winning cursor onto a losing body, even when the latter arrived last.
         const tx = db.transaction(COMPANION_STORE_MESSAGES, "readwrite");
         const store = tx.objectStore(COMPANION_STORE_MESSAGES);
+        const raw = await idbReq(store.get(fullKey));
+        if (!current()) return;
+        // Decode the complete body only when restoring another window's winner.
+        const parsed = raw ? CompanionTailVersion.safeParse(raw) : null;
+        const version = parsed?.success ? parsed.data : null;
+        const prior =
+          version &&
+          version.scope === scopeKey &&
+          version.companionId === record.companionId &&
+          Date.now() - version.cachedAt <= MAX_COMPANION_AGE_MS
+            ? version
+            : null;
+        if (prior && keep(prior)) {
+          const winner = readCompanionTail(raw, scopeKey, record.companionId, Date.now());
+          if (winner) {
+            companionMessagesMem.set(fullKey, winner);
+            return;
+          }
+        }
+        // A deferred event cannot recreate a purged or expired base. Only
+        // an authorized page can seed a new tail after invalidation.
+        if (
+          (through !== undefined || condition?.deferred) &&
+          (!prior ||
+            (prior.matterId ?? null) !== full.matterId ||
+            (prior.hostSeq === undefined && (through !== undefined || full.hostSeq !== undefined)))
+        ) {
+          companionMessagesMem.delete(fullKey);
+          return;
+        }
         store.put(full);
-        await new Promise<void>((resolve, reject) => {
-          let kept = 0;
-          const req = store.index("lastAccess").openKeyCursor(null, "prev");
-          req.onsuccess = () => {
-            const cursor = req.result;
-            if (!cursor) {
-              resolve();
-              return;
-            }
-            kept++;
-            if (kept > MAX_CACHED_COMPANION_RECORDS && cursor.primaryKey !== fullKey) {
-              store.delete(cursor.primaryKey);
-            }
-            cursor.continue();
-          };
-          req.onerror = () => reject(req.error);
-        });
+        await trimIdbStoreByLastAccess(store, fullKey, MAX_CACHED_COMPANION_RECORDS);
         await idbTxDone(tx);
+        if (current()) broadcastCompanionSync(event, through ?? full.hostSeq);
       } catch {
         /* QuotaExceededError: keep memory cache */
       }
@@ -1921,18 +2176,19 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       if (mem) {
         if (now - mem.cachedAt > MAX_COMPANION_AGE_MS) {
           companionDraftsMem.delete(fullKey);
-          const db = await getCompanionDb();
+          const db = await mailDatabase(scopeKey);
           if (db) deleteKeyBestEffort(db, COMPANION_STORE_DRAFTS, fullKey);
           return null;
         }
         mem.lastAccess = now;
         return mem.draft;
       }
-      const db = await getCompanionDb();
+      const db = await mailDatabase(scopeKey);
       if (!db) return null;
       try {
         const tx = db.transaction(COMPANION_STORE_DRAFTS, "readonly");
         const raw = await idbReq(tx.objectStore(COMPANION_STORE_DRAFTS).get(fullKey));
+        if (scopeKey !== cacheScopeKey(scope)) return this.getCompanionDraft?.(scope, companionId) ?? null;
         if (!raw) return null;
         const parsed = CachedCompanionDraftRecordSchema.safeParse(raw);
         if (!parsed.success || parsed.data.scope !== scopeKey || now - parsed.data.cachedAt > MAX_COMPANION_AGE_MS) {
@@ -1970,7 +2226,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       companionDraftsMem.set(fullKey, rec);
       trimCompanionMap(companionDraftsMem);
       broadcastCompanionSync({ kind: "draft", scopeKey, companionId: normalized.companionId, draft: normalized });
-      const db = await getCompanionDb();
+      const db = await mailDatabase(scopeKey);
       if (!db) return;
       try {
         const tx = db.transaction(COMPANION_STORE_DRAFTS, "readwrite");
@@ -1988,7 +2244,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       const fullKey = `${scopeKey}|${companionId}`;
       companionDraftsMem.delete(fullKey);
       broadcastCompanionSync({ kind: "draft", scopeKey, companionId, draft: null });
-      const db = await getCompanionDb();
+      const db = await mailDatabase(scopeKey);
       if (!db) return;
       try {
         const tx = db.transaction(COMPANION_STORE_DRAFTS, "readwrite");
@@ -2012,12 +2268,14 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
 
     async getCompanionOutbox(scope, companionId) {
       const scopeKey = cacheScopeKey(scope);
-      const db = await getCompanionDb();
+      const db = await mailDatabase(scopeKey);
+      if (scopeKey !== cacheScopeKey(scope)) return this.getCompanionOutbox?.(scope, companionId) ?? [];
       if (db) {
         try {
           const tx = db.transaction(COMPANION_STORE_OUTBOX, "readonly");
           const store = tx.objectStore(COMPANION_STORE_OUTBOX);
           const rows = (await idbReq(store.index("scope").getAll(scopeKey))) as unknown[];
+          if (scopeKey !== cacheScopeKey(scope)) return this.getCompanionOutbox?.(scope, companionId) ?? [];
           const now = Date.now();
           for (const raw of rows) {
             if (!raw) continue;
@@ -2061,11 +2319,12 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       const fullKey = `${scopeKey}|${commandId}`;
       const mem = companionOutboxMem.get(fullKey);
       if (mem) return mem.item;
-      const db = await getCompanionDb();
+      const db = await mailDatabase(scopeKey);
       if (!db) return null;
       try {
         const tx = db.transaction(COMPANION_STORE_OUTBOX, "readonly");
         const raw = await idbReq(tx.objectStore(COMPANION_STORE_OUTBOX).get(fullKey));
+        if (scopeKey !== cacheScopeKey(scope)) return this.getCompanionOutboxItem?.(scope, commandId) ?? null;
         if (!raw) return null;
         const parsed = CachedCompanionOutboxRecordSchema.safeParse(raw);
         if (!parsed.success || parsed.data.scope !== scopeKey || parsed.data.item.status === "accepted") {
@@ -2102,7 +2361,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       companionOutboxMem.set(fullKey, rec);
       trimCompanionMap(companionOutboxMem);
       broadcastCompanionSync({ kind: "outbox", scopeKey, commandId: normalized.commandId, item: normalized });
-      const db = await getCompanionDb();
+      const db = await mailDatabase(scopeKey);
       if (!db) return;
       try {
         const tx = db.transaction(COMPANION_STORE_OUTBOX, "readwrite");
@@ -2120,7 +2379,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       const fullKey = `${scopeKey}|${commandId}`;
       companionOutboxMem.delete(fullKey);
       broadcastCompanionSync({ kind: "outbox", scopeKey, commandId, item: null });
-      const db = await getCompanionDb();
+      const db = await mailDatabase(scopeKey);
       if (!db) return;
       try {
         const tx = db.transaction(COMPANION_STORE_OUTBOX, "readwrite");
@@ -2153,6 +2412,15 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
           await Promise.all(
             storeNames.map(async (storeName) => {
               const store = tx.objectStore(storeName);
+              // A revoked session must also retire an unfinished path approval.
+              if (storeName === COMPANION_STORE_SUMMARIES && scope.grantId && scope.generation !== undefined) {
+                const owner = cacheScopeKey({
+                  hostId: scope.hostId,
+                  dataEpoch: scope.dataEpoch,
+                  grantId: scope.grantId,
+                });
+                store.delete(`mail-approval:${owner}`);
+              }
               const keys = (await idbReq(store.index("scope").getAllKeys(scopeKey))) as IDBValidKey[];
               for (const k of keys) store.delete(k);
             }),
@@ -2178,8 +2446,10 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     },
 
     async purgeAll() {
+      movingMail.clear();
       readGeneration++;
       convMem.clear();
+      pendingConversationWrites.clear();
       convIdbTouchedAt.clear();
       mediaMem.clear();
       pendingMediaWrites.clear();
@@ -2225,6 +2495,8 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     },
 
     async sweepStaleScopes(keepScopeKeys) {
+      for (const [key, entry] of pendingConversationWrites)
+        if (!keepScopeKeys.has(entry.scope)) pendingConversationWrites.delete(key);
       for (const [key, entry] of pendingMediaWrites)
         if (!keepScopeKeys.has(entry.scope)) pendingMediaWrites.delete(key);
       for (const [k, v] of convMem) if (!keepScopeKeys.has(v.scope)) convMem.delete(k);
@@ -2295,6 +2567,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     },
 
     close() {
+      movingMail.clear();
       convIdbTouchedAt.clear();
       pendingMediaWrites.clear();
       channel?.close();
@@ -2318,6 +2591,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       void pDb?.then((db) => db?.close()).catch(() => {});
     },
   };
+  return storage;
 }
 
 export interface ReceiptReader {

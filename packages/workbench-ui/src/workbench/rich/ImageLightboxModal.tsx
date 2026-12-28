@@ -25,9 +25,10 @@ import { motionTime } from "../../ui/gesture-motion.ts";
 import { type MenuItem, useOverlays } from "../../ui/overlays.tsx";
 import { useHoldRepeat } from "../../ui/use-hold-repeat.ts";
 import { CopyActionButton, type PreviewZoom, stepZoom, useCopyFeedback } from "../preview/Controls.tsx";
+import { useStreamHidden } from "../use-now.ts";
 import type { ImageSelection, LightboxImageItem } from "./ImageLightbox.tsx";
 import { ImageStage } from "./ImageStage.tsx";
-import { isUrlDecoded, markUrlDecoded, predecodeImageUrl } from "./image-decode-cache.ts";
+import { isUrlDecoded, markUrlDecoded, predecodeImageUrl, warmAdjacentImage } from "./image-decode-cache.ts";
 import { formatAspectRatio, formatImageBytes, type ImageBackdrop, type ImageSlideDirection } from "./image-format.ts";
 import { imageOriginTransform } from "./image-origin.ts";
 import {
@@ -177,7 +178,6 @@ export function ImageLightboxModal({
     const nextDir: ImageSlideDirection = explicit !== 0 ? explicit : index > prevIdx ? 1 : index < prevIdx ? -1 : 0;
     setSlideDir(nextDir);
   }
-  const galleryItems = useMemo(() => new Set(items), [items]);
   const keyedItems = useMemo(() => {
     const seen = new Map<string, number>();
     return items.map((entry, pos) => {
@@ -367,60 +367,78 @@ export function ImageLightboxModal({
   }, [item, retrySeq]);
 
   // Low-priority P2 prefetch + offscreen pre-decode of adjacent gallery slides (skipped on Save-Data networks).
+  const prefetchHidden = useStreamHidden(items.length > 1);
   useEffect(() => {
     const nav = globalThis.navigator as (Navigator & { connection?: { saveData?: boolean } }) | undefined;
     const neighborIndices = new Set([(index + 1) % items.length, (index - 1 + items.length) % items.length]);
     neighborIndices.delete(index);
-    if (nav?.connection?.saveData) neighborIndices.clear();
+    if (closing || prefetchHidden || nav?.connection?.saveData) neighborIndices.clear();
     const neighbors = new Set(Array.from(neighborIndices, (position) => items[position]));
     for (const [entry, url] of warmLeasesRef.current) {
       if (neighbors.has(entry)) continue;
-      const hasPreview = entry.previewUrl && entry.previewUrl !== url;
-      if (!entry.blob && (!hasPreview || !entry.loadFull) && galleryItems.has(entry)) continue;
+      // The active slide acquires its own lease above. Even a cold slide with no
+      // thumbnail must return to the bounded idle pool once it leaves the pair.
       mediaUrlPool.release(url);
       warmLeasesRef.current.delete(entry);
     }
     if (!neighborIndices.size) return;
     const ac = new AbortController();
 
-    const retainNeighbor = (neighbor: LightboxImageItem, blob: Blob) => {
+    const retainNeighbor = (neighbor: LightboxImageItem, blob: Blob, url: string) => {
       const previous = warmLeasesRef.current.get(neighbor);
-      const url = mediaUrlPool.acquire("lightbox", neighbor.id, blob);
       warmLeasesRef.current.set(neighbor, url);
       if (previous) mediaUrlPool.release(previous);
       loadedBlobsRef.current.set(neighbor, { blob, url });
-      return url;
     };
 
-    const warmNeighborBlob = async (neighbor: LightboxImageItem, rawBlob: Blob) => {
+    const warmNeighborBlob = async (neighbor: LightboxImageItem, blob: Blob) => {
       if (ac.signal.aborted) return;
-      const prepared =
-        getPreparedImageBlobSync(rawBlob) ??
-        (isSvgBlob(rawBlob) ? await prepareImageBlobForImg(rawBlob).catch(() => rawBlob) : rawBlob);
-      if (ac.signal.aborted) return;
-      const nextUrl = retainNeighbor(neighbor, prepared);
-      await predecodeImageUrl(nextUrl, ac.signal);
-      if (!ac.signal.aborted) setWarmThumbSeq((n) => n + 1);
+      // A pending lease belongs to this invocation. Transfer it to the gallery
+      // only after decode, so cleanup cannot release a subsequent retry's lease.
+      const url = mediaUrlPool.acquire("lightbox", neighbor.id, blob);
+      let retained = false;
+      try {
+        await predecodeImageUrl(url, ac.signal);
+        if (ac.signal.aborted || !isUrlDecoded(url) || mediaUrlPool.peekBlob("lightbox", neighbor.id, blob) !== url)
+          return;
+        retainNeighbor(neighbor, blob, url);
+        retained = true;
+        setWarmThumbSeq((n) => n + 1);
+      } finally {
+        if (!retained) mediaUrlPool.release(url, true);
+      }
     };
 
     for (const ni of neighborIndices) {
       const neighbor = items[ni];
       if (!neighbor) continue;
-      if (neighbor.previewUrl) {
-        void predecodeImageUrl(neighbor.previewUrl, ac.signal);
-      }
+      // The filmstrip already loads visible thumbnails. A URL alone gives us
+      // no upper bound on the cost of a second, offscreen decode.
       const cached = loadedBlobsRef.current.get(neighbor);
       if (cached && mediaUrlPool.peekBlob("lightbox", neighbor.id, cached.blob)) {
-        if (warmLeasesRef.current.get(neighbor) !== cached.url) retainNeighbor(neighbor, cached.blob);
+        if (warmLeasesRef.current.get(neighbor) !== cached.url) {
+          retainNeighbor(neighbor, cached.blob, mediaUrlPool.acquire("lightbox", neighbor.id, cached.blob));
+        }
         continue;
       }
+      const warm = (blob: Blob) => warmNeighborBlob(neighbor, blob);
       if (neighbor.blob) {
-        void warmNeighborBlob(neighbor, neighbor.blob);
+        void warmAdjacentImage(neighbor.blob, ac.signal, warm, neighbor.mime ?? undefined);
+      } else if (neighbor.prefetch && neighbor.size != null) {
+        const read = neighbor.prefetch;
+        void warmAdjacentImage(
+          { size: neighbor.size, load: () => read(ac.signal, warm) },
+          ac.signal,
+          warm,
+          neighbor.mime ?? undefined,
+        );
       } else if (neighbor.prefetch) {
-        void Promise.resolve(neighbor.prefetch(ac.signal))
+        // File readers reserve source bytes and pixels around the callback.
+        // Other providers return the original Blob for admission here.
+        void Promise.resolve(neighbor.prefetch(ac.signal, warm))
           .then((maybeBlob) => {
             if (maybeBlob instanceof Blob) {
-              return warmNeighborBlob(neighbor, maybeBlob);
+              return warmAdjacentImage(maybeBlob, ac.signal, warm, neighbor.mime ?? undefined);
             }
             return undefined;
           })
@@ -428,7 +446,7 @@ export function ImageLightboxModal({
       }
     }
     return () => ac.abort();
-  }, [index, items, galleryItems]);
+  }, [closing, index, items, prefetchHidden]);
 
   const step = useCallback(
     (dir: -1 | 1) => {

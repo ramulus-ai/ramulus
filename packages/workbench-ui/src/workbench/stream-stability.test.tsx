@@ -31,6 +31,7 @@ import { createShellApi, type ShellApi } from "../shell/api.ts";
 import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { lastThreadScrollWrite, markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { bumpKeyboardMotionCount } from "../shell/keyboard-anim-state.ts";
+import { beginShellResize } from "../shell/resize-phase.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
@@ -43,7 +44,9 @@ import {
   type ThreadActions,
   type ThreadMeta,
   ThreadView,
+  type ThreadViewHandle,
 } from "./Thread.tsx";
+import { createScrollFrame } from "./thread-scroll.test-support.ts";
 import { setWindowInactive } from "./use-now.ts";
 import {
   advanceThreadFollow,
@@ -2824,6 +2827,53 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(result.prependedIds.has("e5")).toBe(false);
   });
 
+  it("retires live steps without scanning the unchanged thousand-row history on expiry", () => {
+    vi.useFakeTimers();
+    let arrivals!: ReturnType<typeof useThreadArrivals>;
+    function Harness({ ids }: { ids: string[] }) {
+      arrivals = useThreadArrivals("a-expire", true, ids, false, 320);
+      return null;
+    }
+    const history = Array.from({ length: 1000 }, (_, index) => String(index));
+    const { rerender, unmount } = render(<Harness ids={history} />);
+    let reads = 0;
+    const next = new Proxy([...history, "last"], {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    rerender(<Harness ids={next} />);
+    expect(arrivals.freshIds.has("last")).toBe(true);
+    reads = 0;
+    act(() => vi.advanceTimersByTime(321));
+    expect(arrivals.freshIds.size).toBe(0);
+    expect(reads).toBe(0);
+    unmount();
+  });
+
+  it("retires arrivals on schedule while new entries arrive faster than one frame", () => {
+    vi.useFakeTimers();
+    let arrivals!: ReturnType<typeof useThreadArrivals>;
+    function Harness({ ids }: { ids: string[] }) {
+      arrivals = useThreadArrivals("a-burst", true, ids);
+      return null;
+    }
+    const ids = ["base"];
+    const { rerender, unmount } = render(<Harness ids={ids} />);
+    const timers = vi.getTimerCount();
+    for (let i = 0; i < 1000; i++) {
+      ids.push(String(i));
+      rerender(<Harness ids={[...ids]} />);
+      act(() => vi.advanceTimersByTime(8));
+    }
+    expect(arrivals.freshIds.has("999")).toBe(true);
+    expect(arrivals.freshIds.size).toBeLessThanOrEqual(115);
+    expect(vi.getTimerCount()).toBe(timers + 1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(timers);
+  });
+
   it("reveals missed rows, blocks and inline text without replaying their entrances", () => {
     vi.useFakeTimers();
     let arrivals!: ReturnType<typeof useThreadArrivals>;
@@ -2883,11 +2933,12 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
     const scroller = document.createElement("div");
     document.body.append(scroller);
-    mockScrollMetrics(scroller, { clientHeight: 500, scrollHeight: 4000 });
+    const metrics = mockScrollMetrics(scroller, { clientHeight: 500, scrollHeight: 4000 });
     scroller.scrollTo = (arg: ScrollToOptions | number = {}, y?: number) => {
       scroller.scrollTop = typeof arg === "number" ? (y ?? 0) : (arg.top ?? 0);
     };
-    const entries = Array.from({ length: 60 }, (_, i) => ({
+    const handle = { current: null as ThreadViewHandle | null };
+    const entries: Entry[] = Array.from({ length: 60 }, (_, i) => ({
       k: "note" as const,
       id: String(i),
       compaction: withSummary && i === 59 ? { before: null, after: null, summary: "Earlier work" } : null,
@@ -2907,6 +2958,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
       <I18nProvider i18n={createI18n("en")}>
         <ShellContext.Provider value={{ ui, platform: webPlatform() } as ShellApi}>
           <ThreadView
+            ref={handle}
             entries={entries.slice(start)}
             pinned={pinned}
             hasMore={hasMore}
@@ -2930,8 +2982,71 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
         <TabVisibilityContext.Provider value={hidden}>{thread(start, hasMore)}</TabVisibilityContext.Provider>
       </UiContext.Provider>
     );
-    return { scroller, entries, view, ui };
+    return { scroller, entries, view, ui, handle, metrics };
   }
+
+  it("re-estimates unseen find targets once a split settles without moving the reading row", () => {
+    const { scroller, entries, view, handle, metrics } = virtualHistory();
+    metrics.set({ clientWidth: 960, scrollHeight: 10000 });
+    const readText = vi.fn(() => "长文本估高".repeat(56));
+    const item = {
+      kind: "agent_message" as const,
+      id: "long",
+      agentId: "batch",
+      turnId: "t",
+      order: 22,
+      createdAt: 22,
+      get text() {
+        return readText();
+      },
+      streaming: false,
+    };
+    const entry = { k: "prose" as const, id: item.id, item, foot: null };
+    entries[22] = entry;
+    const unit = { kind: "single" as const, key: entry.id, entry };
+    const wide = estimateUnitHeight(unit, 960);
+    const narrow = estimateUnitHeight(unit, 384);
+    expect(narrow).toBeGreaterThan(wide);
+    render(view(0), { container: scroller });
+    Object.defineProperty(scroller.querySelector(".thread-vlist")!, "offsetParent", { value: scroller });
+    const offset = () => handle.current!.offsetForAnchor({ entryId: "45", offset: 0 })!;
+    const before = offset();
+    expect(before).toBe(44 * 56 + wide);
+    const resize = (clientWidth: number) => {
+      metrics.set({ clientWidth });
+      act(() => {
+        for (const observer of MockResizeObserver.instances) {
+          if (observer.targets.has(scroller)) observer.trigger();
+        }
+      });
+    };
+    readText.mockClear();
+    const release = beginShellResize();
+    try {
+      resize(624);
+      resize(384);
+      expect(offset()).toBe(before);
+      expect(readText).not.toHaveBeenCalled();
+    } finally {
+      act(release);
+    }
+    expect(offset()).toBe(before + narrow - wide);
+    expect(readText).toHaveBeenCalledTimes(1);
+    resize(387);
+    expect(readText).toHaveBeenCalledTimes(1);
+    expect(scroller.querySelector('[data-unit-key="long"]')).toBeNull();
+    act(() => {
+      handle.current!.scrollToEntry("45");
+    });
+    expect(scroller.scrollTop).toBe(offset() + 28 - 250);
+    fireEvent.scroll(scroller);
+    const row = scroller.querySelector('[data-unit-key="45"]');
+    expect(row).not.toBeNull();
+    const top = scroller.scrollTop;
+    resize(960);
+    expect(scroller.scrollTop).toBe(top + wide - narrow);
+    expect(scroller.querySelector('[data-unit-key="45"]')).toBe(row);
+  });
 
   it("starts virtualizing when a short cached thread gains a paging cursor, before the first prepend", () => {
     const { scroller, view } = virtualHistory();
@@ -2966,7 +3081,8 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
 
     // A message arriving in the background must still replace the saved range.
     rerender(view(0, true));
-    const last = entries.at(-1)!;
+    const last = entries.at(-1);
+    if (last?.k !== "note") throw new Error("Expected the final history note");
     entries.push({ ...last, id: "60", item: { ...last.item, id: "60", order: 60, text: "New reply" } });
     rerender(view(0, true));
     rerender(view(0));
@@ -2985,6 +3101,75 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(scroller.querySelector('[data-unit-key="0"]')).toBeNull();
   });
 
+  function measureHistoryRows(rows: Element[], blockSize: number) {
+    const observer = MockResizeObserver.instances.find((ro) => rows.every((row) => ro.targets.has(row)));
+    if (!observer) throw new Error("Missing thread row observer");
+    const batch = rows.map(
+      (target): ResizeObserverEntry => ({
+        target,
+        borderBoxSize: [{ blockSize, inlineSize: 780 }],
+        contentBoxSize: [],
+        contentRect: target.getBoundingClientRect(),
+        devicePixelContentBoxSize: [],
+      }),
+    );
+    act(() => observer.cb(batch, observer as unknown as ResizeObserver));
+  }
+
+  it("keeps the landed message in place when a distant scroll replaces every virtual row", () => {
+    vi.useFakeTimers();
+    clearThreadHeightCacheForTests();
+    const { scroller, view, metrics } = virtualHistory();
+    metrics.set({ clientHeight: 226, clientWidth: 844 });
+    render(view(0), { container: scroller });
+    const list = scroller.querySelector<HTMLElement>(".thread-vlist")!;
+    Object.defineProperty(list, "offsetParent", { value: scroller });
+    const scrollTo = vi.spyOn(scroller, "scrollTo");
+    const rows = () => Array.from(list.children);
+    // A 17.25px overestimate across six overscan rows and a partial row
+    // used to subtract 120.75px from an already laid out destination.
+    const actual = 56 - 17.25;
+    for (const top of [42 * 56 + 9, 14 * 56 + 9]) {
+      const previous = rows();
+      scroller.scrollTop = top;
+      fireEvent.scroll(scroller);
+      const incoming = rows();
+      expect(previous.some((row) => incoming.includes(row))).toBe(false);
+      const anchor = incoming[9]!;
+      const position = () =>
+        Number.parseFloat(list.style.paddingTop) + rows().indexOf(anchor) * actual - scroller.scrollTop;
+      const y = position();
+      expect(y).toBeGreaterThanOrEqual(0);
+      expect(y).toBeLessThan(actual);
+      const height = Number.parseFloat(list.style.minHeight);
+      scrollTo.mockClear();
+      // Native momentum can advance again before its next scroll event.
+      scroller.scrollTop -= 4;
+      measureHistoryRows(incoming, actual);
+      expect(Number.parseFloat(list.style.minHeight)).toBeCloseTo(height - incoming.length * 17.25);
+      expect(anchor.isConnected).toBe(true);
+      expect(position()).toBeCloseTo(y + 4);
+      act(() => vi.advanceTimersByTime(180));
+      expect(scroller.scrollTop).toBe(top - 4);
+      expect(scrollTo).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([56, 72])("anchors later growth above a jump after a first measurement of %ipx", (height) => {
+    vi.useFakeTimers();
+    clearThreadHeightCacheForTests();
+    const { scroller, view, metrics } = virtualHistory();
+    metrics.set({ clientWidth: 844 });
+    render(view(0), { container: scroller });
+    scroller.scrollTop = 2249;
+    fireEvent.scroll(scroller);
+    const row = scroller.querySelector<HTMLElement>(".thread-vrow")!;
+    measureHistoryRows([row], height);
+    expect(scroller.scrollTop).toBe(2249);
+    measureHistoryRows([row], height + 24);
+    expect(scroller.scrollTop).toBe(2273);
+  });
+
   it("compensates overscan mounts and late card resizes before paint during ordinary reading", () => {
     vi.useFakeTimers();
     // Conversation passes an empty set between history requests.
@@ -2995,26 +3180,15 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     scroller.scrollTop = 1200;
     fireEvent.scroll(scroller);
     const row = scroller.querySelector<HTMLElement>(".thread-vrow")!;
-    const ro = MockResizeObserver.instances.find((observer) => observer.targets.has(row))!;
-    const measure = (target: HTMLElement, blockSize: number) => {
-      const entry: ResizeObserverEntry = {
-        target,
-        borderBoxSize: [{ blockSize, inlineSize: 780 }],
-        contentBoxSize: [],
-        contentRect: target.getBoundingClientRect(),
-        devicePixelContentBoxSize: [],
-      };
-      act(() => ro.cb([entry], ro as unknown as ResizeObserver));
-    };
     // A note is estimated at 56px. The new row is shorter, then its
     // content loads above the viewport. Neither correction can wait a frame.
-    measure(row, 36);
+    measureHistoryRows([row], 36);
     expect(scroller.scrollTop).toBe(1180);
-    measure(row, 263);
+    measureHistoryRows([row], 263);
     expect(scroller.scrollTop).toBe(1407);
-    measure(row, 36);
+    measureHistoryRows([row], 36);
     expect(scroller.scrollTop).toBe(1180);
-    measure(scroller.querySelector<HTMLElement>('[data-index="24"]')!, 180);
+    measureHistoryRows([scroller.querySelector<HTMLElement>('[data-index="24"]')!], 180);
     act(() => vi.advanceTimersToNextFrame());
     expect(scroller.scrollTop).toBe(1180);
   });
@@ -3071,7 +3245,9 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
   it("releases the virtual height during a history fold only while the mounted rows cover the viewport", () => {
     vi.useFakeTimers();
     const { scroller, entries, view } = virtualHistory();
-    entries[24]!.compaction = { before: null, after: null, summary: "Earlier work" };
+    const note = entries[24];
+    if (note?.k !== "note") throw new Error("Expected a history note");
+    note.compaction = { before: null, after: null, summary: "Earlier work" };
     render(view(0), { container: scroller });
     scroller.scrollTop = 1200;
     fireEvent.scroll(scroller);
@@ -3116,6 +3292,27 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     );
     return buildEntries([turn], items).find((entry) => entry.k === "process")!;
   }
+
+  it.each([100, 1000])("keeps a bookmarked step interactive without idle-mounting all %i tools", (count) => {
+    vi.useFakeTimers();
+    const { scroller, entries, view } = virtualHistory();
+    entries[24] = toolGroup(count, false);
+    render(view(0), { container: scroller });
+    scroller.scrollTop = 1200;
+    fireEvent.scroll(scroller);
+    const entryId = `step${count - 1}`;
+    saveScrollMemory("batch", { pinned: false, scrollTop: scroller.scrollTop, anchor: { entryId, offset: -8 } });
+    fireEvent.click(scroller.querySelector(".work-head")!);
+    const bookmarked = scroller.querySelector(`[data-find-entry="${entryId}"] .tool`)!;
+    expect(bookmarked).toBeTruthy();
+    fireEvent.click(bookmarked);
+    act(() => vi.advanceTimersByTime(1_500));
+    expect(bookmarked.isConnected).toBe(true);
+    expect(bookmarked.getAttribute("aria-expanded")).toBe("true");
+    expect(scroller.querySelector(".proc-body [data-row-spacer]")).toBeTruthy();
+    expect(scroller.querySelectorAll(".proc-body .tool").length).toBeLessThan(count);
+    expect(scroller.querySelector(".proc-pending")).toBeNull();
+  });
 
   it("prioritizes the visible end of a long process without losing open tools or restarting on reversal", () => {
     vi.useFakeTimers();
@@ -3511,6 +3708,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     let paneWidth = 390;
     const prependedIds = new Set(["older"]);
     const checkPrepended = vi.spyOn(prependedIds, "has");
+    const scrollFrame = createScrollFrame();
     function Harness() {
       const overlays = useOverlays();
       const scrollRef = useRef<HTMLDivElement>(null);
@@ -3548,11 +3746,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
                     y: 0,
                     toJSON: () => {},
                   }) as DOMRect;
-                node.scrollTo = ((arg: ScrollToOptions | number, y?: number) => {
-                  const top = typeof arg === "number" ? (y ?? 0) : (arg?.top ?? 0);
-                  node.scrollTop = top;
-                  node.dispatchEvent(new Event("scroll"));
-                }) as typeof node.scrollTo;
+                node.scrollTo = scrollFrame.scrollTo;
               }
             }}
             style={{ width: paneWidth, height: 600, overflow: "auto" }}
@@ -3603,6 +3797,8 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     // unmounts the first few rows. Keep their extent until padding catches up.
     expect(Number.parseFloat(list.style.minHeight)).toBeGreaterThan(Number.parseFloat(list.style.paddingTop));
     expect(list.style.height).toBe("");
+    act(scrollFrame.deliver);
+    expect(container.querySelector('[data-find-entry="p-11"]')?.closest(".thread-vrow")).toBe(reply);
 
     // Rebuilding measurements at another width cannot replace unseen rows
     // with new estimates before a single actual measurement has arrived.
@@ -3629,6 +3825,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
         ro.cb([entry], ro as unknown as ResizeObserver);
         vi.advanceTimersToNextFrame();
       });
+      act(scrollFrame.deliver);
     };
     expect(checkPrepended).toHaveBeenCalled();
     measure(720);
@@ -3919,10 +4116,18 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     rerender(view([...runningTools, appended]));
     expect(container.querySelector('[data-find-entry="tc-new"]')?.getAttribute("data-fresh")).toBe("true");
 
+    const ongoing = [...runningTools, appended];
+    for (let i = 1; i <= 8; i++) {
+      act(() => vi.advanceTimersByTime(50));
+      ongoing.push({ ...appended, id: `tc-live-${i}`, callId: `c-live-${i}`, order: 10 + i });
+      rerender(view([...ongoing]));
+    }
+    expect(container.querySelector('[data-find-entry="tc-new"]')?.getAttribute("data-fresh")).toBeNull();
+    expect(container.querySelector('[data-find-entry="tc-live-8"]')?.getAttribute("data-fresh")).toBe("true");
     act(() => {
       vi.advanceTimersByTime(400);
     });
-    expect(container.querySelector('[data-find-entry="tc-new"]')?.getAttribute("data-fresh")).toBeNull();
+    expect(container.querySelector(".proc-body [data-fresh]")).toBeNull();
 
     store.stop();
     client.dispose();

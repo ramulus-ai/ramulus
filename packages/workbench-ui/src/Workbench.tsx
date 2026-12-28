@@ -1235,6 +1235,25 @@ function Root({
 
   useEffect(() => observeArchivedAgentTabs(store, ui, destinations.workbench.tabs?.fill, api), [store, ui, api]);
 
+  useEffect(
+    () =>
+      ui.observeDraftSave?.((status) => {
+        const dedupeKey = "draft-persistence";
+        if (status === "saved") {
+          overlays.toast(tRef.current("draft.saveRecovered"), { kind: "ok", dedupeKey });
+        } else if (status === "conflict") {
+          overlays.toast(tRef.current("draft.saveConflict"), { kind: "err", dedupeKey });
+        } else {
+          overlays.toast(tRef.current("draft.saveUnconfirmed"), {
+            kind: "err",
+            dedupeKey,
+            action: { label: tRef.current("common.retry"), run: () => ui.retryDraftSave?.() },
+          });
+        }
+      }),
+    [overlays, ui],
+  );
+
   // Drain cold-launch deep links on mount and handle live `ramulus:deep-link`, Desktop events & Web `/pair#` hash changes.
   useEffect(() => {
     const handleDeepLink = (rawDetail: DeepLinkDetail | null | undefined) => {

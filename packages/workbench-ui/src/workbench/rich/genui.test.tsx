@@ -377,38 +377,39 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
     }
   });
 
-  it("pauses and resumes a retained GenUI document without changing its source or iframe", () => {
-    function Card() {
-      const [hidden, setHidden] = useState(false);
-      return (
-        <TabVisibilityContext.Provider value={hidden}>
-          <button type="button" onClick={() => setHidden(!hidden)}>
-            Switch tab
-          </button>
-          <InlineGenui
-            directive={{ id: "gen_motion", title: "Live chart" }}
-            documentOverride={{
-              id: "gen_motion",
-              ownerKind: "agent",
-              ownerId: "a-1",
-              workspaceId: "w-1",
-              turnId: null,
-              title: "Live chart",
-              summary: "",
-              kind: "diagram",
-              libs: [],
-              heightHint: 240,
-              sha256: "test",
-              sizeBytes: 20,
-              createdAt: 1,
-              ref: '::genui{id="gen_motion" title="Live chart"}',
-              html: "<div>Chart</div>",
-            }}
-          />
-        </TabVisibilityContext.Provider>
-      );
-    }
-    const view = renderInWorkbench(<Card />);
+  function MotionCard() {
+    const [hidden, setHidden] = useState(false);
+    return (
+      <TabVisibilityContext.Provider value={hidden}>
+        <button type="button" onClick={() => setHidden(!hidden)}>
+          Switch tab
+        </button>
+        <InlineGenui
+          directive={{ id: "gen_motion", title: "Live chart" }}
+          documentOverride={{
+            id: "gen_motion",
+            ownerKind: "agent",
+            ownerId: "a-1",
+            workspaceId: "w-1",
+            turnId: null,
+            title: "Live chart",
+            summary: "",
+            kind: "diagram",
+            libs: [],
+            heightHint: 240,
+            sha256: "test",
+            sizeBytes: 20,
+            createdAt: 1,
+            ref: '::genui{id="gen_motion" title="Live chart"}',
+            html: "<div>Chart</div>",
+          }}
+        />
+      </TabVisibilityContext.Provider>
+    );
+  }
+
+  it("pauses and resumes a retained GenUI document without changing its source or iframe", async () => {
+    const view = renderInWorkbench(<MotionCard />);
     try {
       const frame = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame")!;
       const doc = frame.getAttribute("srcdoc")!;
@@ -422,7 +423,229 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
         expect(view.container.querySelector("iframe.genui-frame")).toBe(frame);
         expect(frame.getAttribute("srcdoc")).toBe(doc);
       }
+
+      // Measure messages to the retained document independently of the
+      // modal. A posted message alone cannot establish a sandbox frame count.
+      const motion = () =>
+        post.mock.calls.flatMap(([data]) => (data?.__ramulusGenuiMotion && data.nonce === nonce ? [data.hidden] : []));
+      post.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "查看源码" }));
+      await waitFor(() => expect(view.container.querySelector(".genui-view-stage.is-transitioning")).toBeNull());
+      const source = motion();
+      expect(source.at(-1)).toBe(true);
+      post.mockClear();
+      fireEvent.load(frame);
+      const sourceOnLoad = motion().at(-1);
+      expect(sourceOnLoad).toBe(true);
+      fireEvent.click(screen.getByRole("button", { name: "全屏查看" }));
+      const modal = document.querySelector<HTMLIFrameElement>("iframe.genui-modal-frame")!;
+      expect(modal.contentWindow).not.toBe(frame.contentWindow);
+      const modalNonce = /"nonce":"([^"]+)"/.exec(modal.getAttribute("srcdoc") ?? "")?.[1];
+      expect(modalNonce).toBeTruthy();
+      expect(modalNonce).not.toBe(nonce);
+      const modalPost = vi.spyOn(modal.contentWindow!, "postMessage");
+      fireEvent.load(modal);
+      expect(modalPost).toHaveBeenCalledWith({ __ramulusGenuiMotion: true, nonce: modalNonce, hidden: false }, "*");
+      for (const hidden of [true, false]) {
+        fireEvent.click(button);
+        expect(modalPost.mock.calls.filter(([data]) => data?.__ramulusGenuiMotion).at(-1)?.[0]).toEqual({
+          __ramulusGenuiMotion: true,
+          nonce: modalNonce,
+          hidden,
+        });
+      }
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(modal.isConnected).toBe(false);
+      expect(motion()).not.toContain(false);
+      fireEvent.click(screen.getByRole("button", { name: "返回视图" }));
+      expect(motion().at(-1)).toBe(false);
+      expect(view.container.querySelector("iframe.genui-frame")).toBe(frame);
+      expect(frame.getAttribute("srcdoc")).toBe(doc);
+      if (import.meta.env.VITE_RAMULUS_TEST_COUNTS)
+        console.info("GenUI motion commands", { source, sourceOnLoad, inline: motion() });
     } finally {
+      view.dispose();
+    }
+  });
+
+  it("pauses the retained preview synchronously without measuring the stage under reduced motion", () => {
+    const view = renderInWorkbench(<MotionCard />);
+    try {
+      const matchMedia = globalThis.matchMedia.bind(globalThis);
+      vi.spyOn(globalThis, "matchMedia").mockImplementation((query) =>
+        query.includes("prefers-reduced-motion") ? ({ matches: true } as MediaQueryList) : matchMedia(query),
+      );
+      const stage = view.container.querySelector<HTMLElement>(".genui-view-stage")!;
+      const measure = vi.spyOn(stage, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 480, 240));
+      const frame = stage.querySelector<HTMLIFrameElement>("iframe.genui-frame")!;
+      const post = vi.spyOn(frame.contentWindow!, "postMessage");
+      const lastMotion = () => post.mock.calls.filter(([data]) => data?.__ramulusGenuiMotion).at(-1)?.[0];
+      fireEvent.click(screen.getByRole("button", { name: "查看源码" }));
+      expect(stage.classList.contains("is-transitioning")).toBe(false);
+      expect(lastMotion()).toMatchObject({ hidden: true, sourceOnly: true });
+      fireEvent.click(screen.getByRole("button", { name: "返回视图" }));
+      expect(lastMotion()).toMatchObject({ hidden: false });
+      expect(stage.querySelector("iframe.genui-frame")).toBe(frame);
+      expect(measure).not.toHaveBeenCalled();
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("settles source motion on the stage height transition and ignores unrelated or superseded events", () => {
+    const view = renderInWorkbench(<MotionCard />);
+    try {
+      vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout"] });
+      const stage = view.container.querySelector<HTMLElement>(".genui-view-stage")!;
+      vi.spyOn(stage, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 480, 240));
+      const frame = stage.querySelector<HTMLIFrameElement>("iframe.genui-frame")!;
+      const post = vi.spyOn(frame.contentWindow!, "postMessage");
+      const motion = () => post.mock.calls.flatMap(([data]) => (data?.__ramulusGenuiMotion ? [data.hidden] : []));
+      const toggle = () => fireEvent.click(view.container.querySelector(".genui-chrome-pill [aria-pressed]")!);
+      const transition = (type: string, target: Element = stage, propertyName = "height") =>
+        fireEvent(target, Object.assign(new Event(type, { bubbles: true }), { propertyName }));
+
+      toggle();
+      const source = stage.querySelector<HTMLElement>(".genui-source-surface")!;
+      vi.spyOn(source, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 480, 120));
+      act(() => vi.advanceTimersToNextFrame());
+      transition("transitionrun");
+      toggle();
+      toggle();
+      transition("transitionend");
+      act(() => vi.advanceTimersToNextFrame());
+      transition("transitioncancel");
+      transition("transitionrun");
+      transition("transitionend", source);
+      transition("transitionend", stage, "opacity");
+      expect(stage.style.height).toBe("120px");
+      expect(motion()).not.toContain(true);
+      transition("transitionend");
+      expect(stage.classList.contains("is-transitioning")).toBe(false);
+      expect(motion().at(-1)).toBe(true);
+
+      toggle();
+      act(() => vi.advanceTimersToNextFrame());
+      transition("transitionrun");
+      transition("transitioncancel");
+      expect(stage.classList.contains("is-transitioning")).toBe(false);
+      expect(motion().at(-1)).toBe(false);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+      view.dispose();
+    }
+  });
+
+  it("keeps GenUI source motion tied to the latest transition when switching mid-animation", () => {
+    const view = renderInWorkbench(<MotionCard />);
+    try {
+      vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout"] });
+      const stage = view.container.querySelector<HTMLElement>(".genui-view-stage")!;
+      vi.spyOn(stage, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 480, 240));
+      const frame = stage.querySelector<HTMLIFrameElement>("iframe.genui-frame")!;
+      const doc = frame.getAttribute("srcdoc");
+      const post = vi.spyOn(frame.contentWindow!, "postMessage");
+      const motion = () => post.mock.calls.flatMap(([data]) => (data?.__ramulusGenuiMotion ? [data.hidden] : []));
+      const toggle = () => fireEvent.click(view.container.querySelector(".genui-chrome-pill [aria-pressed]")!);
+      const advance = (ms: number) =>
+        act(() => {
+          vi.advanceTimersByTime(ms);
+        });
+
+      toggle();
+      advance(100);
+      toggle();
+      advance(100);
+      toggle();
+      act(() => vi.advanceTimersToNextFrame());
+      // Both superseded deadlines pass during this final transition.
+      advance(219);
+      expect(stage.classList.contains("is-transitioning")).toBe(true);
+      expect(motion()).not.toContain(true);
+      advance(1);
+      expect(stage.classList.contains("is-transitioning")).toBe(false);
+      expect(motion().at(-1)).toBe(true);
+
+      toggle();
+      expect(motion().at(-1)).toBe(false);
+      post.mockClear();
+      // Reverse again before the height measurement frame can even run.
+      toggle();
+      toggle();
+      advance(300);
+      expect(motion()).not.toContain(true);
+      expect(stage.classList.contains("is-transitioning")).toBe(false);
+
+      toggle();
+      advance(32);
+      fireEvent.click(screen.getByRole("button", { name: "全屏查看" }));
+      expect(motion().at(-1)).toBe(true);
+      post.mockClear();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(document.querySelector("iframe.genui-modal-frame")).toBeNull();
+      expect(stage.classList.contains("is-transitioning")).toBe(true);
+      advance(300);
+      expect(motion()).not.toContain(false);
+      toggle();
+      expect(motion().at(-1)).toBe(false);
+      expect(stage.querySelector("iframe.genui-frame")).toBe(frame);
+      expect(frame.getAttribute("srcdoc")).toBe(doc);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+      view.dispose();
+    }
+  });
+
+  it("keeps GenUI source motion separate from user playback and never restarts paused media", async () => {
+    const view = renderInWorkbench(<MotionCard />);
+    const sandbox = new TestWindow();
+    try {
+      const frame = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame")!;
+      const script = /<script>([\s\S]*?)<\/script>/.exec(frame.getAttribute("srcdoc") ?? "")?.[1];
+      if (!script) throw new Error("Expected the GenUI motion bridge");
+      // Relay the component's messages through the generated bridge in an isolated DOM.
+      const root = sandbox.document.documentElement;
+      sandbox.document.body.innerHTML =
+        '<div class="rm-media-stage"><video></video></div><div class="rm-audio-inline"><audio></audio></div>';
+      new Function(
+        "window",
+        "document",
+        "parent",
+        "Event",
+        "setTimeout",
+        "requestAnimationFrame",
+        "MutationObserver",
+        "ResizeObserver",
+        script,
+      )(sandbox, sandbox.document, sandbox, sandbox.Event, vi.fn(), vi.fn(), undefined, undefined);
+      vi.spyOn(frame.contentWindow!, "postMessage").mockImplementation((data) => {
+        if (data?.__ramulusGenuiMotion)
+          sandbox.dispatchEvent(new sandbox.MessageEvent("message", { source: sandbox, data }));
+      });
+      const video = sandbox.document.querySelector("video")!;
+      const audio = sandbox.document.querySelector("audio")!;
+      await video.play();
+      video.pause();
+      await audio.play();
+      const play = vi.spyOn(video, "play");
+      const changes: boolean[] = [];
+      sandbox.addEventListener("ramulus:motionchange", () => changes.push(root.hasAttribute("data-rm-motion-hidden")));
+
+      fireEvent.click(screen.getByRole("button", { name: "查看源码" }));
+      expect(changes).toEqual([true]);
+      expect(audio.paused).toBe(false);
+      fireEvent.click(view.getByText("Switch tab"));
+      expect(audio.paused).toBe(true);
+      fireEvent.click(view.getByText("Switch tab"));
+      expect(changes).toEqual([true]);
+      fireEvent.click(screen.getByRole("button", { name: "返回视图" }));
+      expect(changes).toEqual([true, false]);
+      expect(audio.paused).toBe(true);
+      expect(play).not.toHaveBeenCalled();
+    } finally {
+      sandbox.close();
       view.dispose();
     }
   });
@@ -859,6 +1082,40 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       const shell = view.container.querySelector(".genui-shell") as HTMLElement;
       expect(shell.dataset.genuiKind).toBe("card");
       expect(view.container.querySelector('[data-genui-incomplete="true"]')).toBeNull();
+
+      // Opening source must not force a declarative shell through a scripted cutover.
+      const shellDoc = streamFrame.getAttribute("srcdoc");
+      postSpy.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "查看源码" }));
+      expect(view.container.querySelectorAll("iframe.genui-frame")).toHaveLength(1);
+      expect(postSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ __ramulusGenuiMotion: true, nonce: streamNonce, hidden: true }),
+        "*",
+      );
+      // A resumed stream still delivers both partial and final patches while covered.
+      const resumed = `${streamingMd}\n<p>Updated comparison</p>`;
+      for (const final of [false, true]) {
+        act(() => {
+          setState({ text: final ? `${resumed}</div>\n\`\`\`` : resumed, streaming: !final });
+        });
+        await waitFor(() =>
+          expect(postSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              __ramulusGenuiStreamPatch: true,
+              nonce: streamNonce,
+              final,
+              bodyHtml: expect.stringContaining("Updated comparison"),
+            }),
+            "*",
+          ),
+        );
+        expect(view.container.querySelector("iframe.genui-frame")).toBe(streamFrame);
+      }
+      expect(postSpy.mock.calls.some(([data]) => data.__ramulusGenuiMotion && !data.hidden)).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "返回视图" }));
+      expect(postSpy).toHaveBeenCalledWith({ __ramulusGenuiMotion: true, nonce: streamNonce, hidden: false }, "*");
+      expect(view.container.querySelector("iframe.genui-frame")).toBe(streamFrame);
+      expect(streamFrame.getAttribute("srcdoc")).toBe(shellDoc);
     } finally {
       view.dispose();
     }

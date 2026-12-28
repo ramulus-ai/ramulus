@@ -13,7 +13,7 @@ import type {
   TerminalBuffer,
   TerminalInfo,
 } from "@ramulus/core";
-import type { PtyHolderConfiguredMode, PtyHolderStatus } from "@ramulus/host-service/pty-holder";
+import type { HolderAdoptedTerminal, PtyHolderConfiguredMode, PtyHolderStatus } from "@ramulus/host-service/pty-holder";
 import {
   EXITED_TERMINAL_TTL_MS,
   type TerminalModes,
@@ -106,9 +106,38 @@ export function stripAnsiOutput(raw: string): string {
 }
 
 export type TerminalStreamMessage =
-  { type: "data"; data: string; cursor: number } | { type: "exit"; exitCode: number | null; cursor: number };
+  | { type: "data"; data: string; cursor: number; truncated?: true }
+  | { type: "exit"; exitCode: number | null; cursor: number };
+
+function replayMessage(replay: TerminalReplayResult): Extract<TerminalStreamMessage, { type: "data" }> | null {
+  const data = replay.rehydratePrefix + replay.data;
+  if (!data && !replay.truncated) return null;
+  return { type: "data", data, cursor: replay.cursor, ...(replay.truncated ? { truncated: true as const } : {}) };
+}
 
 type Listener = (m: TerminalStreamMessage) => void;
+
+interface HolderCatchUp {
+  live: TerminalScrollback;
+  exit?: Extract<PtyHolderEvent, { event: "exit" }>;
+}
+
+function mergeHolderReplay(
+  ring: TerminalScrollback,
+  live: TerminalScrollback,
+  fetched: Awaited<ReturnType<PtyHolderClient["readReplay"]>>,
+  modes: TerminalModes | undefined,
+): void {
+  if (fetched && fetched.cursor >= live.startOffset) {
+    // Live output can precede, overlap or follow the RPC's snapshot.
+    const tail = live.sliceSince(fetched.cursor);
+    ring.hydrate(fetched.replay, fetched.cursor, fetched.modes ?? modes);
+    if (tail) ring.append(tail);
+  } else if (ring !== live && live.cursor > ring.cursor) {
+    // Failed or out-of-window replay still exposes a gap at the correct cursor.
+    ring.hydrate(live.text(), live.cursor, live.modes);
+  }
+}
 
 export type TerminalChangeEvent =
   { kind: "upserted"; terminal: TerminalInfo } | { kind: "removed"; terminalId: string };
@@ -196,6 +225,9 @@ export class Terminals {
   private readonly configuredHolderMode: PtyHolderConfiguredMode;
   private holderClient: PtyHolderClient | null = null;
   private holderInitPromise: Promise<PtyHolderStatus> | null = null;
+  private holderRecovery: Promise<PtyHolderStatus> | null = null;
+  private readonly catchingUp = new Map<Term, HolderCatchUp>();
+  private readonly pendingHolderCloses = new Set<string>();
   private holderFallbackReason: string | null = null;
   private adoptedCount = 0;
   private closed = false;
@@ -234,13 +266,21 @@ export class Terminals {
   private handleHolderEvent(event: PtyHolderEvent): void {
     const term = this.terms.get(event.id);
     if (!term || !term.heldByHolder) return;
+    const pending = this.catchingUp.get(term);
+    if (event.event !== "removed" && (!term.info.running || pending?.exit)) return;
     if (event.event === "data") {
-      if (!event.data) return;
-      term.scrollback.append(event.data);
-      const cursor = Math.max(term.scrollback.cursor, event.cursor);
+      const ring = pending?.live ?? term.scrollback;
+      const unseen = event.cursor - ring.cursor;
+      if (!event.data || unseen <= 0) return;
+      // Live frames may overlap the tail of a replay returned in the same read.
+      const data = unseen < event.data.length ? event.data.slice(-unseen) : event.data;
+      if (unseen > data.length) ring.hydrate(data, event.cursor);
+      else ring.append(data);
       term.info.lastActivityAt = event.lastActivityAt;
-      term.info.cursor = cursor;
-      for (const l of term.listeners) l({ type: "data", data: event.data, cursor });
+      if (pending) return;
+      term.info.cursor = ring.cursor;
+      for (const l of term.listeners)
+        l({ type: "data", data, cursor: ring.cursor, ...(unseen > data.length ? { truncated: true as const } : {}) });
       return;
     }
     if (event.event === "meta") {
@@ -254,6 +294,10 @@ export class Terminals {
       return;
     }
     if (event.event === "exit") {
+      if (pending) {
+        pending.exit = event;
+        return;
+      }
       this.clearBackpressure(term);
       term.info = {
         ...term.info,
@@ -288,32 +332,152 @@ export class Terminals {
   }
 
   private handleHolderDisconnect(reason: string): void {
-    if (this.closed) return;
-    const exitTs = this.now();
-    for (const term of this.terms.values()) {
+    if (this.closed || this.holderRecovery || !this.holderClient) return;
+    const held = new Map<string, Term>();
+    for (const [id, term] of this.terms) {
       if (!term.heldByHolder || !term.info.running) continue;
-      term.backpressureTokens.clear();
+      // The Holder releases the old socket's pauses, but the viewers and
+      // their outstanding backpressure tokens still belong to this Host.
       term.paused = false;
-      term.holderPid = null;
-      term.info = {
-        ...term.info,
-        running: false,
-        exitCode: null,
-        exitedAt: exitTs,
-        updatedAt: exitTs,
-        lastActivityAt: exitTs,
-        cursor: term.scrollback.cursor,
-      };
-      if (term.metaTimer) {
-        clearTimeout(term.metaTimer);
-        term.metaTimer = null;
-      }
-      const cursor = term.scrollback.cursor;
-      for (const l of term.listeners) l({ type: "exit", exitCode: null, cursor });
-      term.listeners.clear();
-      this.emitChange({ kind: "upserted", terminal: this.snapshotInfo(term) });
+      held.set(id, term);
     }
-    this.holderFallbackReason = `holder_disconnected:${reason}`;
+    if (!held.size) return;
+    this.holderRecovery = this.recoverHolder(this.holderClient, held)
+      .catch(() => {
+        this.catchingUp.clear();
+        if (this.closed) return;
+        this.holderFallbackReason = `holder_disconnected:${reason}`;
+        for (const term of held.values()) this.finishLostTerminal(term);
+      })
+      .then(() => this.holderStatus())
+      .finally(() => {
+        this.catchingUp.clear();
+        this.pendingHolderCloses.clear();
+        this.holderRecovery = null;
+      });
+    this.holderInitPromise = this.holderRecovery;
+  }
+
+  private finishLostTerminal(term: Term): void {
+    const id = term.info.id;
+    if (this.terms.get(id) !== term || !term.heldByHolder || !term.info.running) return;
+    this.handleHolderEvent({
+      type: "event",
+      event: "exit",
+      id,
+      exitCode: null,
+      exitedAt: this.now(),
+      cursor: term.scrollback.cursor,
+    });
+  }
+
+  private async recoverHolder(client: PtyHolderClient, held: Map<string, Term>): Promise<void> {
+    // A second eviction while fetching deferred replay rejects the in-flight
+    // RPC. Retry that interruption once, never a refused handshake.
+    for (let attempt = 0; ; attempt++) {
+      if (!(await client.connectIfRunning({ resumeOnly: true }))) throw new Error("Holder unavailable");
+      for (const id of this.pendingHolderCloses) client.closeTerminal(id);
+      this.pendingHolderCloses.clear();
+      if (this.closed) return;
+      try {
+        await this.restoreHeldTerminals(client, held);
+        return;
+      } catch (err) {
+        if (this.closed || attempt > 0 || client.isConnected()) throw err;
+        this.catchingUp.clear();
+        for (const term of held.values()) term.paused = false;
+      }
+    }
+  }
+
+  private async restoreHeldTerminals(client: PtyHolderClient, held: Map<string, Term>): Promise<void> {
+    const adopted = await client.adoptAll();
+    if (this.closed) return;
+    const deferred: Array<{ term: Term; item: HolderAdoptedTerminal; pending: HolderCatchUp }> = [];
+    const missing = new Set(held.values());
+    for (const item of adopted) {
+      const { info, cursor, pid, modes } = item.snapshot;
+      const term = held.get(info.id);
+      if (!term || this.terms.get(info.id) !== term || !term.heldByHolder || !term.info.running) continue;
+      if (
+        info.workspaceId !== term.info.workspaceId ||
+        info.agentId !== term.info.agentId ||
+        info.ownerKind !== term.info.ownerKind ||
+        info.createdAt !== term.info.createdAt ||
+        (item.activityToken && item.activityToken !== term.activityToken) ||
+        (info.running && pid !== term.holderPid) ||
+        cursor < term.scrollback.cursor
+      ) {
+        // A reused ID must not turn a later close or resize into a command
+        // against a different terminal.
+        this.finishLostTerminal(term);
+        term.heldByHolder = false;
+        continue;
+      }
+      if (this.holderOptions?.isWorkspaceValid && !this.holderOptions.isWorkspaceValid(info.workspaceId)) {
+        this.close(info.id);
+        continue;
+      }
+      missing.delete(term);
+      term.info = { ...info, running: true, cursor: term.scrollback.cursor };
+      if (info.running && term.backpressureTokens.size && !term.paused) term.paused = client.pause(info.id);
+      if (!item.replayDeferred) {
+        const since = term.scrollback.cursor;
+        term.scrollback.hydrate(item.replay, cursor, modes);
+        this.publishHolderReplay(term, item, since);
+        continue;
+      }
+      // Keep the old cursor visible to new viewers until the gap is filled.
+      // Bound concurrent output by the same window as normal scrollback.
+      const live = new TerminalScrollback();
+      live.hydrate("", cursor, modes);
+      const pending = { live };
+      this.catchingUp.set(term, pending);
+      deferred.push({ term, item, pending });
+    }
+    for (const term of missing) this.finishLostTerminal(term);
+    for (const { term, item, pending } of deferred) {
+      const id = term.info.id;
+      if (this.closed) return;
+      if (this.terms.get(id) !== term) continue;
+      const fetched = await client.readReplay(id).catch((err) => {
+        if (!client.isConnected()) throw err;
+        return null;
+      });
+      this.catchingUp.delete(term);
+      if (this.closed || this.terms.get(id) !== term) continue;
+      const since = term.scrollback.cursor;
+      mergeHolderReplay(term.scrollback, pending.live, fetched, item.snapshot.modes);
+      this.publishHolderReplay(term, item, since, pending.exit);
+    }
+    this.holderFallbackReason = null;
+  }
+
+  private publishHolderReplay(
+    term: Term,
+    item: HolderAdoptedTerminal,
+    since: number,
+    exit?: HolderCatchUp["exit"],
+  ): void {
+    const { info } = item.snapshot;
+    const ring = term.scrollback;
+    term.info.cursor = ring.cursor;
+    if (ring.cursor > since && term.listeners.size) {
+      const message = replayMessage(ring.readReplay(since));
+      if (message) for (const l of term.listeners) l(message);
+    }
+    if (this.terms.get(info.id) !== term) return;
+    if (exit) this.handleHolderEvent(exit);
+    else if (!info.running) {
+      this.handleHolderEvent({
+        type: "event",
+        event: "exit",
+        id: info.id,
+        exitCode: info.exitCode,
+        exitedAt: info.exitedAt ?? this.now(),
+        cursor: ring.cursor,
+      });
+    } else this.emitChange({ kind: "upserted", terminal: this.snapshotInfo(term) });
   }
 
   /**
@@ -334,8 +498,14 @@ export class Terminals {
     if (!client) return this.holderStatus();
     const attached = await client.connectIfRunning();
     if (!attached) return this.holderStatus();
+    if (this.closed) {
+      await client.detach();
+      return this.holderStatus();
+    }
 
     const adopted = await client.adoptAll();
+    if (this.closed) return this.holderStatus();
+    const deferred: Array<{ term: Term; modes: TerminalModes | undefined }> = [];
     this.holderFallbackReason = null;
     for (const item of adopted) {
       const info = item.snapshot.info;
@@ -344,19 +514,10 @@ export class Terminals {
         continue;
       }
       if (this.terms.has(info.id)) continue;
-      let replayText = item.replay;
-      let replayCursor = item.snapshot.cursor;
-      let replayModes = item.snapshot.modes;
-      if (item.replayDeferred) {
-        const fetched = await client.readReplay(info.id).catch(() => null);
-        if (fetched) {
-          replayText = fetched.replay;
-          replayCursor = fetched.cursor;
-          replayModes = fetched.modes ?? replayModes;
-        }
-      }
+      // Register every terminal before yielding for deferred replay. A busy
+      // Holder can send data, metadata or an exit as soon as adoptAll returns.
       const scrollback = new TerminalScrollback();
-      scrollback.hydrate(replayText, replayCursor, replayModes);
+      scrollback.hydrate(item.replay, item.snapshot.cursor, item.snapshot.modes);
       const term: Term = {
         info: { ...info, cursor: scrollback.cursor },
         cwd: info.cwd ?? process.cwd(),
@@ -385,6 +546,16 @@ export class Terminals {
       };
       this.terms.set(info.id, term);
       this.adoptedCount += 1;
+      if (item.replayDeferred) deferred.push({ term, modes: item.snapshot.modes });
+      else this.emitChange({ kind: "upserted", terminal: this.snapshotInfo(term) });
+    }
+    for (const { term, modes } of deferred) {
+      const id = term.info.id;
+      const fetched = await client.readReplay(id).catch(() => null);
+      if (this.terms.get(id) !== term) continue;
+      const ring = term.scrollback;
+      mergeHolderReplay(ring, ring, fetched, modes);
+      term.info.cursor = ring.cursor;
       this.emitChange({ kind: "upserted", terminal: this.snapshotInfo(term) });
     }
     return this.holderStatus();
@@ -721,6 +892,7 @@ export class Terminals {
     signal?: AbortSignal,
   ): Promise<TerminalInfo> {
     signal?.throwIfAborted();
+    if (this.holderRecovery) await this.holderRecovery;
     const normalizedName = normalizeName(options.name);
     if (options.reuse && normalizedName) {
       const existing = this.findByName(workspaceId, normalizedName, { runningOnly: true });
@@ -901,6 +1073,8 @@ export class Terminals {
     id: string,
     options: { cols?: number; rows?: number; command?: string | null } = {},
   ): Promise<TerminalInfo | null> {
+    if (this.holderRecovery) await this.holderRecovery;
+    if (this.closed) return null;
     const term = this.terms.get(id);
     if (!term) return null;
     const cols = options.cols ?? term.info.cols ?? 120;
@@ -1109,7 +1283,7 @@ export class Terminals {
     return {
       info: snap,
       text: sliced.join("\n"),
-      truncated: limit < totalLines,
+      truncated: limit < totalLines || (options.since !== undefined && options.since < term.scrollback.startOffset),
       cursor: snap.cursor,
     };
   }
@@ -1156,8 +1330,8 @@ export class Terminals {
     if (!t) throw new Error("terminal not found");
     this.flushPendingOutput(t);
     const replay = t.scrollback.readReplay(options.since);
-    const combined = replay.rehydratePrefix ? `${replay.rehydratePrefix}${replay.data}` : replay.data;
-    if (combined) l({ type: "data", data: combined, cursor: replay.cursor });
+    const message = replayMessage(replay);
+    if (message) l(message);
     if (t.info.running) t.listeners.add(l);
     else l({ type: "exit", exitCode: t.info.exitCode, cursor: replay.cursor });
     return () => t.listeners.delete(l);
@@ -1251,7 +1425,7 @@ export class Terminals {
     this.clearPendingOutput(t);
     this.clearBackpressure(t);
     if (t.heldByHolder) {
-      this.holderClient?.closeTerminal(id);
+      if (!this.holderClient?.closeTerminal(id) && this.holderRecovery) this.pendingHolderCloses.add(id);
     } else if (t.pty) {
       const pty = t.pty;
       this.closing.add(t);
@@ -1358,6 +1532,7 @@ export class Terminals {
 
   async closeAll(options: { killHolder?: boolean } = {}): Promise<void> {
     this.closed = true;
+    if (this.holderRecovery && !this.holderClient?.isConnected()) await this.holderRecovery;
     const failures: unknown[] = [];
     for (const id of [...this.terms.keys()]) {
       try {

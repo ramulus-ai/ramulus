@@ -7,6 +7,7 @@ import {
   degradeRamulusMarkup,
   extractGenuiDirectives,
   extractGenuiFences,
+  type FileDiff,
   type HistoryMatchField,
   type Item,
 } from "@ramulus/core";
@@ -110,14 +111,31 @@ export interface ExtractedItemDoc {
   aux?: string;
 }
 
+/** Keep the raw candidate check and indexed diff body on the same fallback rules. */
+export function toolDiffText(diff: FileDiff): string {
+  const header = `${diff.changeKind ?? "edit"} ${diff.path}`;
+  const patch = diff.patch?.trim();
+  if (patch) return `${header}\n${patch}`;
+  const parts = [header];
+  if (diff.oldText) parts.push(capChars(diff.oldText, 800));
+  if (diff.newText) parts.push(capChars(diff.newText, 800));
+  return parts.join("\n");
+}
+
 /**
- * Extracts sanitized, bounded FTS5 columns for all 18 `Item` kinds per History & Search Spec §5.2.
+ * History uses bounded FTS5 columns. In-conversation find needs the same
+ * sanitized message bodies before clipping, with identical tool visibility.
  * Streaming items and running `tool_call`s are skipped until finalized.
  */
-export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
+export function extractItemSearchDoc(item: Item, target: "history" | "conversation" = "history"): ExtractedItemDoc {
+  function messageText(raw: string, limit = MESSAGE_MAX_CHARS): string {
+    const text = sanitizeHistoryText(raw);
+    return target === "conversation" ? text : capChars(text, limit);
+  }
+
   switch (item.kind) {
     case "user_message": {
-      const content = capChars(sanitizeHistoryText(item.text), MESSAGE_MAX_CHARS);
+      const content = messageText(item.text);
       const metaParts: string[] = [];
       for (const m of item.mentions) {
         if (m.ref) metaParts.push(m.ref);
@@ -144,7 +162,7 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
       if (item.streaming) return { action: "skip" };
       const fences = item.text.includes("```") || item.text.includes("~~~") ? extractGenuiFences(item.text) : [];
       const rawContent = fences.length > 0 ? degradeRamulusMarkup(item.text, "plain") : item.text;
-      const content = capChars(sanitizeHistoryText(rawContent), MESSAGE_MAX_CHARS);
+      const content = messageText(rawContent);
       const metaParts: string[] = [];
       for (const f of fences) {
         if (f.title) metaParts.push(f.title);
@@ -166,7 +184,7 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
 
     case "reasoning": {
       if (item.streaming) return { action: "skip" };
-      const aux = capChars(sanitizeHistoryText(item.text), REASONING_MAX_CHARS);
+      const aux = messageText(item.text, REASONING_MAX_CHARS);
       if (!aux) return { action: "skip" };
       return {
         action: "upsert",
@@ -192,18 +210,7 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
       const paths = [...pathSet];
       const meta = sanitizeHistoryText(joinParts([item.toolKind, ...paths]));
 
-      const diffParts: string[] = [];
-      for (const diff of item.diffs) {
-        const header = `${diff.changeKind ?? "edit"} ${diff.path}`;
-        if (diff.patch && diff.patch.trim()) {
-          diffParts.push(`${header}\n${diff.patch.trim()}`);
-        } else {
-          const snippetParts: string[] = [header];
-          if (diff.oldText) snippetParts.push(capChars(diff.oldText, 800));
-          if (diff.newText) snippetParts.push(capChars(diff.newText, 800));
-          diffParts.push(snippetParts.join("\n"));
-        }
-      }
+      const diffParts = item.diffs.map(toolDiffText);
       const content =
         diffParts.length > 0 ? capChars(sanitizeHistoryText(diffParts.join("\n\n")), TOOL_DIFF_MAX_CHARS) : "";
       // Skip raw file-content / grep dumps from successful `read`/`search` tools so noisy source dumps
@@ -227,7 +234,7 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
 
     case "error": {
       const meta = sanitizeHistoryText(item.code);
-      const content = capChars(sanitizeHistoryText(item.message), MESSAGE_MAX_CHARS);
+      const content = messageText(item.message);
       if (!meta && !content) return { action: "skip" };
       return {
         action: "upsert",
@@ -253,7 +260,7 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
       }
       if (item.nextAction) contentParts.push(item.nextAction);
       const meta = sanitizeHistoryText(joinParts(metaParts));
-      const content = capChars(sanitizeHistoryText(contentParts.join("\n")), MESSAGE_MAX_CHARS);
+      const content = messageText(contentParts.join("\n"));
       if (!title && !meta && !content) return { action: "skip" };
       return {
         action: "upsert",
@@ -267,7 +274,7 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
     }
 
     case "note": {
-      const content = capChars(sanitizeHistoryText(item.text), MESSAGE_MAX_CHARS);
+      const content = messageText(item.text);
       if (!content) return { action: "skip" };
       return {
         action: "upsert",
@@ -288,7 +295,7 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
         const ans = item.answers?.[q.id];
         if (ans && ans.length > 0) parts.push(ans.join(", "));
       }
-      const content = capChars(sanitizeHistoryText(parts.join("\n")), MESSAGE_MAX_CHARS);
+      const content = messageText(parts.join("\n"));
       if (!content) return { action: "skip" };
       return {
         action: "upsert",
@@ -302,7 +309,7 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
     }
 
     case "cross_question": {
-      const content = capChars(sanitizeHistoryText(joinParts([item.question, item.reply])), MESSAGE_MAX_CHARS);
+      const content = messageText(joinParts([item.question, item.reply]));
       if (!content) return { action: "skip" };
       return {
         action: "upsert",
@@ -316,14 +323,11 @@ export function extractItemSearchDoc(item: Item): ExtractedItemDoc {
     }
 
     case "plan": {
-      const content = capChars(
-        sanitizeHistoryText(
-          item.entries
-            .map((e) => e.text)
-            .filter(Boolean)
-            .join("\n"),
-        ),
-        MESSAGE_MAX_CHARS,
+      const content = messageText(
+        item.entries
+          .map((e) => e.text)
+          .filter(Boolean)
+          .join("\n"),
       );
       if (!content) return { action: "skip" };
       return {

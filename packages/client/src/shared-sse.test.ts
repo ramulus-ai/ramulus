@@ -175,6 +175,59 @@ describe("createSharedSseSession (multi-tab shared SSE)", () => {
     expect(new Set(keys).size).toBe(keys.length);
   });
 
+  it("recovers an older follower that joins while the leader is still opening", async () => {
+    const env = createMockSharedSseBus();
+    const primary = new AbortController();
+    const peer = new AbortController();
+    let start!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const opened = vi.fn();
+    const leader = createSharedSseSession<HostEvent>({
+      key: "slow-open",
+      since: 100,
+      signal: primary.signal,
+      initialFocus: ["a"],
+      async *openDirect(_, signal, open) {
+        await ready;
+        open?.();
+        yield { type: "host.cursor", seq: 101 };
+        if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      },
+      env,
+    })!;
+    const first = leader.stream[Symbol.asyncIterator]();
+    const event = first.next();
+    await vi.waitFor(() => expect(leader.role()).toBe("leader"));
+    const follower = createSharedSseSession<HostEvent>({
+      key: "slow-open",
+      since: 80,
+      signal: peer.signal,
+      initialFocus: ["b"],
+      onOpen: opened,
+      openDirect: () => {
+        throw new Error("unexpected second socket");
+      },
+      env,
+    })!;
+    const second = follower.stream[Symbol.asyncIterator]();
+    const outcome = second.next().catch((error: unknown) => error);
+    try {
+      await vi.waitFor(() => expect(leader.getEffectiveFocus()).toContain("b"));
+      start();
+      await expect(event).resolves.toMatchObject({ value: { seq: 101 } });
+      await expect(outcome).resolves.toBeInstanceOf(SharedSseCatchupError);
+      expect(opened).not.toHaveBeenCalled();
+    } finally {
+      start();
+      peer.abort();
+      primary.abort();
+      await second.return?.();
+      await first.return?.();
+    }
+  });
+
   it("bounds a slow Follower queue and requests snapshot recovery after overflow", async () => {
     const env = createMockSharedSseBus();
     const leaderAbort = new AbortController();

@@ -2431,6 +2431,88 @@ describe("SQLite automatic forward migrations", () => {
     }
   }, 30_000);
 
+  it("builds v35 indexes atomically, retries from v34 and keeps the WAL receipt in the protected backup", () => {
+    const file = join(makeTempDir("ramulus-lookups-"), "host.db");
+    const old = openDb(file, { targetVersion: 34 });
+    const indexes = (db: Database.Database) =>
+      db
+        .prepare(`SELECT name FROM sqlite_schema WHERE type='index' AND name IN
+        ('agents_native_subagent','work_runs_pending_agent','work_runs_pending_schedule') ORDER BY name`)
+        .pluck()
+        .all();
+    const expected = ["agents_native_subagent", "work_runs_pending_agent", "work_runs_pending_schedule"];
+    const verifyData = (db: Database.Database) => {
+      expect(db.prepare("SELECT data FROM receipts WHERE command_id='once'").pluck().get()).toBe('{"ok":true}');
+      expect(db.prepare("SELECT data FROM agents WHERE id='a'").pluck().get()).toBe("{");
+      expect(db.prepare("SELECT data FROM work_runs WHERE id='r'").pluck().get()).toBe("{");
+      expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+    };
+    let backup = "";
+    try {
+      expect(indexes(old)).toEqual([]);
+      old.pragma("wal_autocheckpoint = 0");
+      old.pragma("wal_checkpoint(TRUNCATE)");
+      old.exec(`
+        INSERT INTO projects (id,name,personal,created_at) VALUES ('p','Project',0,1);
+        INSERT INTO workspaces (id,project_id,host_id,name,path,archived,created_at)
+          VALUES ('w','p','host','Work','/repo',0,1);
+        INSERT INTO agents (id,workspace_id,data) VALUES ('a','w','{');
+        INSERT INTO work_runs (id,workspace_id,agent_id,pending,created_at,data) VALUES ('r','w','a',1,2,'{');
+        INSERT INTO receipts (command_id,data) VALUES ('once','{"ok":true}');
+      `);
+      expect(statSync(`${file}-wal`).size).toBeGreaterThan(32);
+      const migrations = MIGRATIONS.map(
+        (step): SchemaMigration =>
+          step.version !== 35
+            ? step
+            : {
+                ...step,
+                up(db) {
+                  step.up(db);
+                  expect(indexes(db)).toEqual(expected);
+                  throw new Error("after lookup builds");
+                },
+              },
+      );
+      expect(() =>
+        openDb(file, {
+          migrations,
+          onMigrationProgress(event) {
+            if (event.phase === "step" && event.backupPath) backup = event.backupPath;
+          },
+        }),
+      ).toThrow(/v34 -> v35 .*rolled back: after lookup builds/);
+      expect(old.pragma("user_version", { simple: true })).toBe(34);
+      expect(listAppliedMigrations(old).map((step) => step.version)).toEqual([34]);
+      expect(indexes(old)).toEqual([]);
+      verifyData(old);
+    } finally {
+      old.close();
+    }
+    expect(backup).toContain("host.db.pre-v34.");
+    const snapshot = new Database(backup, { readonly: true });
+    try {
+      expect(snapshot.pragma("user_version", { simple: true })).toBe(34);
+      expect(indexes(snapshot)).toEqual([]);
+      verifyData(snapshot);
+    } finally {
+      snapshot.close();
+    }
+    for (let pass = 0; pass < 2; ++pass) {
+      const db = openDb(file);
+      try {
+        expect(listAppliedMigrations(db).filter((step) => step.version === 35)).toEqual([
+          expect.objectContaining({ name: "index_native_subagents_and_pending_runs", backupPath: backup }),
+        ]);
+        expect(indexes(db)).toEqual(expected);
+        verifyData(db);
+        if (!pass) db.exec("DROP INDEX work_runs_pending_agent");
+      } finally {
+        db.close();
+      }
+    }
+  });
+
   it("upgrades v33 workspace creators without fabricating links", () => {
     const dbPath = join(makeTempDir("ramulus-links-"), "host.db");
     const old = openDb(dbPath, { targetVersion: 33 });

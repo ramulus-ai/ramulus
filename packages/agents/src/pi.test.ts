@@ -39,6 +39,27 @@ const withoutPiFastExtension = (args: string[]) => {
 };
 
 describe("pi adapter", () => {
+  it("publishes only changed nested lists while preserving text, order and out-of-order failures", async () => {
+    const { fx, session, events } = await open();
+    tempDirs.push(fx.dir);
+    await session.send(text("nested-progress"));
+    await events.waitFor("turn.done", 10000);
+    const updates = events.of("tool.updated");
+    expect(updates).toHaveLength(5);
+    expect(updates.map((u) => u.outputDelta)).toEqual([null, "first", null, null, " second"]);
+    const lists = updates.flatMap((u) => (u.nestedCalls ? [u.nestedCalls] : []));
+    expect(lists).toHaveLength(3);
+    expect(lists[0]).toHaveLength(128);
+    expect(lists[0]?.[0]).toMatchObject({ id: "call-0", status: "running" });
+    expect(lists[1]?.[0]).toMatchObject({ id: "call-127", status: "running" });
+    expect(lists[2]?.[0]).toMatchObject({ id: "call-127", status: "failed", error: "failed to read" });
+    const [done] = events.of("tool.done");
+    expect(done).toMatchObject({ output: "first second", status: "failed" });
+    expect(done?.nestedCalls?.map((c) => c.id)).toEqual(lists[1]?.map((c) => c.id));
+    expect(done?.nestedCalls?.[0]).toEqual(lists[2]?.[0]);
+    expect(done?.nestedCalls?.slice(1).every((c) => c.status === "completed")).toBe(true);
+  });
+
   it("changes thinking on a running prompt with no model or permission write", async () => {
     const { fx, session, events } = await open();
     const current = { model: "prov/m2", effort: "high" };

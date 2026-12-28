@@ -46,7 +46,6 @@ import {
   CloudDevicePollRequest,
   CloudLocalSessionRequest,
   CloudUnbindRequest,
-  Command,
   type CompanionStreamPhase,
   type CompanionTokenPrincipal,
   type CompanionTraceStreamEvent,
@@ -134,6 +133,7 @@ import {
   PushTokenRegistration,
   parseCompanionFsWorkspaceId,
   parseHostFsWorkspaceId,
+  parseHttpCommand,
   parseSpecFsWorkspaceId,
   presetCompanionDefaultsPatch,
   projectAgentReports,
@@ -179,6 +179,7 @@ import {
   TailscaleServeEnableInput,
   TERMINAL_INPUT_MAX_LENGTH,
   TERMINAL_WS_PING_PACKET,
+  TERMINAL_WS_PKT_REPLAY_GAP,
   TERMINAL_WS_PONG_PACKET,
   TerminalActivityState,
   tailscaleRoutePayload,
@@ -205,6 +206,7 @@ import { getCookie, setCookie } from "hono/cookie";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { AccountPoolError } from "./agents/account-pools.ts";
+import type { CommandOutputEvent, CommandOutputSnapshot } from "./agents/command-output-hub.ts";
 import { CustomAgentError } from "./agents/custom-agents.ts";
 import { discoverLocalServices } from "./agents/local-services.ts";
 import { accountCommandEnv, ProfileError, profileLaunchConfig } from "./agents/profiles.ts";
@@ -283,10 +285,12 @@ import { nativeOperations } from "./runtime/native-operations.ts";
 import { SecretVaultError } from "./security/vault.ts";
 import { registerSpecRoutes } from "./spec-routes.ts";
 import { AttachmentError, SAFE_INLINE_IMAGE_MIMES } from "./storage/attachments.ts";
+import { REPLAY_READ_BYTES } from "./storage/conversation-delta.ts";
 import { createWorkspaceLocalAssetResolver, GenuiConflictError, GenuiValidationError } from "./storage/genui.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
 import { studioFor, studioResponse } from "./studio/service.ts";
 import { StudioStore } from "./studio/store.ts";
+import { readStudioUpload } from "./studio/upload.ts";
 import { createStreamingVoiceWsHandler, StreamingVoiceCoordinator } from "./voice/streaming-stt.ts";
 import { VoiceError } from "./voice/stt-manager.ts";
 import {
@@ -313,7 +317,6 @@ import {
   openPreviewRange,
   readImageThumbnail,
   readText,
-  readWorkspaceTree,
   renameEntry,
   writeText,
 } from "./workspace/files.ts";
@@ -403,7 +406,6 @@ async function getCachedStaticCompressed(
 }
 const CURSOR_COLLAPSE_MS = 100;
 const REPLAY_BATCH_SIZE = 500;
-const REPLAY_READ_BYTES = 512 * 1024;
 const NON_LOCAL_REPLAY_MAX_EVENTS = 400;
 const REPLAY_WRITE_CHUNK_BYTES = 24 * 1024;
 const CONSTRAINED_DELTA_WINDOW_MS = 120;
@@ -532,6 +534,7 @@ const isBinaryAvatarUpload = (c: Context) => {
 const isAttachmentUploadPath = (path: string) =>
   /^\/api\/workspaces\/[^/]+\/attachments$/.test(path) || /^\/api\/companions\/[^/]+\/attachments$/.test(path);
 const isCompanionAvatarUploadPath = (path: string) => /^\/api\/companions\/[^/]+\/avatar$/.test(path);
+const isStudioAssetImport = (path: string) => /^\/api\/workspaces\/[^/]+\/studio\/assets$/.test(path);
 const isStudioUpload = (path: string) =>
   /^\/api\/workspaces\/[^/]+\/studio\/(assets|camera(?:\/chunks)?|wallpaper)$/.test(path);
 const isVoiceTranscribePath = (path: string) => path === VoiceRoutes.transcribe;
@@ -2108,7 +2111,10 @@ export function createApp(
       !(
         c.req.method === "POST" &&
         ((isStudioUpload(c.req.path) && c.req.header("content-type") === "application/octet-stream") ||
-          ((isAttachmentUploadPath(c.req.path) || isVoiceTranscribePath(c.req.path)) && isMultipart(c)) ||
+          ((isAttachmentUploadPath(c.req.path) ||
+            isVoiceTranscribePath(c.req.path) ||
+            isStudioAssetImport(c.req.path)) &&
+            isMultipart(c)) ||
           (isCompanionAvatarUploadPath(c.req.path) && (isMultipart(c) || isBinaryAvatarUpload(c))))
       )
     ) {
@@ -5412,10 +5418,73 @@ export function createApp(
     return c.json(located);
   });
 
+  // Only permission-equivalent readers may reuse a tree cursor or changes
+  // projection. Keep bearer tokens and browser cookie material out of keys.
+  const workspaceReadScope = (c: Context<HostEnv>, id: string) => {
+    const access = c.get("access");
+    const grant = access?.grant;
+    const agent = access?.agentPrincipal;
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          host.identity.identity.instanceId,
+          host.identity.identity.dataEpoch,
+          id,
+          access?.actorKind,
+          access?.authorityId,
+          access?.externalPrincipal,
+          grant?.scope,
+          grant?.capabilities,
+          grant?.workspaceIds,
+          grant?.agentDispatchWorkspaceIds,
+          agent?.workspaceId,
+          agent?.permissionMode,
+          agent?.scopeFence,
+          access?.companionPrincipal?.workspaceGrants,
+        ]),
+      )
+      .digest("base64url");
+  };
+
+  const recheckWorkspaceRead = async (c: Context<HostEnv>) => {
+    const access = c.get("access");
+    const denied = () => new FileAccessError(403, "Workspace access changed", { code: "forbidden" });
+    if (!access) throw denied();
+    if (access.externalPrincipal) {
+      const live = await tryExternalAuth(c);
+      if (live.status !== "matched" || live.access.authorityId !== access.authorityId) throw denied();
+      c.set("access", live.access);
+    } else if (access.grant) {
+      const grant = host.devices.liveGrant(access.grant.id);
+      if (!grant || !grant.capabilities.includes("read") || (relay && !grant.paths.includes("relay"))) throw denied();
+      c.set("access", { ...access, grant });
+    } else if (access.agentPrincipal) {
+      const agentPrincipal = host.agentAccess.verifyHeader(c.req.header("authorization"));
+      if (!agentPrincipal || !host.agentAccess.allowsRoute(agentPrincipal, c.req.method, c.req.path)) throw denied();
+      c.set("access", { ...access, agentPrincipal });
+    } else if (access.companionPrincipal) {
+      const companionPrincipal = host.agentAccess.verifyCompanionHeader(c.req.header("authorization"));
+      // A warm session can retain the token while it is rebound to another turn.
+      if (
+        companionPrincipal !== access.companionPrincipal ||
+        !host.agentAccess.allowsCompanionRoute(companionPrincipal, c.req.method, c.req.path)
+      )
+        throw denied();
+      c.set("access", { ...access, companionPrincipal });
+    } else if (access.actorKind === "browser") {
+      const session = c.get("browserSessionId");
+      if (!session || !auth.verifySession(session).ok) throw denied();
+    }
+  };
+
   app.get("/api/workspaces/:id/worktrees", async (c) => {
     const id = c.req.param("id");
     if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
-    return c.json(await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.listWorktrees(id)));
+    const fresh = c.req.query("fresh") === "1" || c.req.query("refresh") === "1";
+    const rows = await withGitAbortSignal(c.req.raw.signal, () => host.worktrees.listWorktrees(id, fresh));
+    await recheckWorkspaceRead(c);
+    if (!allowedWorkspace(c, host, id)) return fail(c, 404, "not_found", "Workspace not found");
+    return c.json(rows);
   });
 
   app.get("/api/workspaces/:id/worktree-bootstrap", async (c) => {
@@ -5498,29 +5567,13 @@ export function createApp(
         targetWorkspaceId: target,
         mode,
         statOnly,
+        includeFirstPatch,
         ...(filePath ? { path: filePath } : {}),
       }),
     );
-    if (includeFirstPatch && !filePath && diffResult.files.length > 0) {
-      const firstPath = diffResult.files[0]?.path;
-      if (firstPath) {
-        const firstPatchResult = await withGitAbortSignal(c.req.raw.signal, () =>
-          host.worktrees.diffWorktrees({
-            baseWorkspaceId: base,
-            targetWorkspaceId: target,
-            mode,
-            statOnly: false,
-            path: firstPath,
-          }),
-        ).catch(() => null);
-        if (firstPatchResult) {
-          return c.json({
-            ...diffResult,
-            firstPatchPath: firstPath,
-            patch: firstPatchResult.patch,
-          });
-        }
-      }
+    await recheckWorkspaceRead(c);
+    if (!allowedWorkspace(c, host, base) || !allowedWorkspace(c, host, target)) {
+      return fail(c, 403, "forbidden", "Worktree is outside current authorization scope");
     }
     return c.json(diffResult);
   });
@@ -6106,82 +6159,77 @@ export function createApp(
       if (!snap) return fail(c, 404, "not_found", "Command output not active");
       return c.json(snap);
     }
+    // Reserve the reader before sending headers. Keep one unsent update and the
+    // real exit separately, even if the hub evicts the command before we drain.
+    const outputs = host.commandOutputs;
+    let pending: CommandOutputSnapshot | CommandOutputEvent | null = null;
+    let completion: CommandOutputEvent | undefined;
+    let wake: (() => void) | undefined;
+    const unsub = outputs.trySubscribe(
+      agentId,
+      toolUseId,
+      (event) => {
+        if (event.completed) {
+          completion = event;
+        } else if (pending) {
+          // Replace all unsent progress at this cursor. A later append may
+          // already be part of the next delta when the writer resumes.
+          pending = outputs.snapshot(agentId, toolUseId);
+        } else {
+          pending = event;
+        }
+        wake?.();
+      },
+      (snapshot) => {
+        pending = snapshot;
+        wake?.();
+      },
+    );
+    if (!unsub) return fail(c, 503, "streams_busy", "Too many open event streams");
+    pending = outputs.snapshot(agentId, toolUseId);
     return streamSSE(c, async (stream) => {
-      if (c.req.raw.signal.aborted) return;
-      await new Promise<void>((resolveStream) => {
-        let done = false;
-        let initialized = false;
-        let snapshotSeq = 0;
-        const buffered: Array<{ type: "delta" | "complete"; seq: number; completed: boolean; payload: string }> = [];
-        let keepalive: ReturnType<typeof setInterval> | null = null;
-        let unwatchGrant: (() => void) | null = null;
-        let unsub: (() => void) | null = null;
-
-        const finish = () => {
-          if (done) return;
-          done = true;
-          if (keepalive !== null) {
-            clearInterval(keepalive);
-            keepalive = null;
+      const signal = c.req.raw.signal;
+      const abort = () => stream.abort();
+      const unwatchGrant = grant ? host.devices.watch(grant, abort) : undefined;
+      // A busy writer needs no ping. Only wake an idle reader.
+      const keepalive = setInterval(() => wake?.(), 15_000);
+      keepalive.unref?.();
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearInterval(keepalive);
+        unwatchGrant?.();
+        unsub();
+        signal.removeEventListener("abort", abort);
+        pending = null;
+        completion = undefined;
+        wake?.();
+      };
+      stream.onAbort(finish);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        if (signal.aborted) return;
+        while (!stream.aborted) {
+          if (!pending && !completion) {
+            await new Promise<void>((resolve) => {
+              wake = resolve;
+            });
+            wake = undefined;
+            if (stream.aborted) break;
           }
-          unwatchGrant?.();
-          unwatchGrant = null;
-          unsub?.();
-          unsub = null;
-          c.req.raw.signal.removeEventListener("abort", finish);
-          resolveStream();
-        };
-
-        const emitEvent = (ev: { type: "delta" | "complete"; seq: number; completed: boolean; payload: string }) => {
-          if (done || ev.seq <= snapshotSeq) return;
-          void stream
-            .writeSSE({ event: ev.type, data: ev.payload })
-            .then(() => {
-              if (ev.completed) finish();
-            })
-            .catch(finish);
-        };
-
-        // Subscribe BEFORE snapshotting so deltas or completion during `writeSSE(snapshot)` are never lost.
-        unsub = host.commandOutputs.subscribe(agentId, toolUseId, (ev) => {
-          const item = { type: ev.type, seq: ev.seq, completed: ev.completed, payload: JSON.stringify(ev) };
-          if (!initialized) {
-            buffered.push(item);
-            return;
+          const frame = pending ?? completion;
+          pending = null;
+          if (!frame) {
+            await stream.writeSSE({ event: "ping", data: "" });
+            continue;
           }
-          emitEvent(item);
-        });
-        if (grant) {
-          unwatchGrant = host.devices.watch(grant, finish);
+          await stream.writeSSE({ event: "type" in frame ? frame.type : "snapshot", data: JSON.stringify(frame) });
+          if (frame.completed) break;
         }
-        stream.onAbort(finish);
-        c.req.raw.signal.addEventListener("abort", finish, { once: true });
-        if (c.req.raw.signal.aborted) {
-          finish();
-          return;
-        }
-        keepalive = setInterval(() => {
-          if (done) return;
-          void stream.writeSSE({ event: "ping", data: "" }).catch(finish);
-        }, 15_000);
-        keepalive.unref?.();
-
-        const initial = host.commandOutputs.snapshot(agentId, toolUseId);
-        void (async () => {
-          if (initial) {
-            snapshotSeq = initial.seq;
-            await stream.writeSSE({ event: "snapshot", data: JSON.stringify(initial) });
-            if (initial.completed || done) {
-              finish();
-              return;
-            }
-          }
-          initialized = true;
-          for (const queued of buffered.splice(0)) {
-            emitEvent(queued);
-          }
-        })().catch(finish);
-      });
+      } finally {
+        finish();
+      }
     });
   });
   app.post(SystemDoctorRoutes.installRuntime, limitBody(CONTROL_BODY_BYTES), async (c) => {
@@ -6381,34 +6429,20 @@ export function createApp(
         Number.isSafeInteger(sinceSeq) &&
         sinceSeq >= 0
       ) {
-        const delta = repo.conversationDeltaSince(id, sinceSeq);
+        const liveItems = host.runtimeLiveItems(id);
+        const delta = repo.conversationDeltaSince(id, sinceSeq, undefined, liveItems);
         if (delta) {
-          const liveItems = host.runtimeLiveItems(id);
-          const itemMap = new Map(host.runtime.overlayLive(delta.items).map((item) => [item.id, item]));
-          const turnMap = new Map(delta.turns.map((turn) => [turn.id, turn]));
-          const removedSet = new Set(delta.removedItemIds);
-          for (const live of liveItems) {
-            removedSet.delete(live.id);
-            itemMap.set(live.id, live);
-            if (!turnMap.has(live.turnId)) {
-              const liveTurn = repo.turn(live.turnId);
-              if (liveTurn && liveTurn.agentId === id) turnMap.set(liveTurn.id, liveTurn);
-            }
-          }
-          if (turnMap.size <= 20 && itemMap.size <= 200) {
-            const turns = [...turnMap.values()].sort((a, b) => a.index - b.index);
-            const items = projectReadItems([...itemMap.values()], { compact });
-            const removedItemIds = [...removedSet];
-            return {
-              agentId: id,
-              turns: scopedAgent ? turns.map(turnWithoutAccounts) : turns,
-              items,
-              ...(removedItemIds.length > 0 ? { removedItemIds } : {}),
-              ...(includeAgent ? { agent } : {}),
-              seq: currentSeq,
-              incremental: true,
-            };
-          }
+          const { turns, removedItemIds } = delta;
+          return {
+            agentId: id,
+            turns: scopedAgent ? turns.map(turnWithoutAccounts) : turns,
+            items: projectReadItems(delta.items, { compact }),
+            ...(removedItemIds.length > 0 ? { removedItemIds } : {}),
+            ...(delta.recreatedItemIds ? { recreatedItemIds: delta.recreatedItemIds } : {}),
+            ...(includeAgent ? { agent } : {}),
+            seq: currentSeq,
+            incremental: true,
+          };
         }
       }
       const hasPagination =
@@ -6815,25 +6849,18 @@ export function createApp(
       return fail(c, 403, "studio_forbidden", "Studio requires a local workspace");
     return c.json({ assets: await studioFor(host).listAssets(c.req.param("id"), workspaceRoot(c)) });
   });
-  app.post("/api/workspaces/:id/studio/assets", limitBody(512 * 1024 * 1024), async (c) => {
+  app.post("/api/workspaces/:id/studio/assets", async (c) => {
     const a = c.get("access");
     if (!a || a.externalPrincipal || a.grant || !["browser", "local-operator"].includes(a.actorKind))
       return fail(c, 403, "studio_forbidden", "Studio asset import requires a local operator");
-    const form = await c.req.formData().catch(() => null);
-    if (!form) return fail(c, 400, "bad_request", "Unable to parse Studio asset upload");
-    const file = form.get("file");
-    if (!(file instanceof Blob)) return fail(c, 400, "bad_request", "Missing Studio asset file");
-    const name = "name" in file && typeof file.name === "string" && file.name ? file.name : "asset";
-    return c.json(
-      await studioFor(host).importAsset(
-        c.req.param("id"),
-        writableWorkspaceRoot(c),
-        name,
-        file.type || "application/octet-stream",
-        await file.arrayBuffer(),
-      ),
-      201,
-    );
+    const root = writableWorkspaceRoot(c);
+    const { name, mime, bytes } = await readStudioUpload(c.req.raw);
+    try {
+      const asset = await studioFor(host).importAsset(c.req.param("id"), root, name, mime, bytes, c.req.raw.signal);
+      return c.json(asset, 201);
+    } finally {
+      await bytes.return();
+    }
   });
   app.delete("/api/workspaces/:id/studio/assets/:assetId", async (c) => {
     const a = c.get("access");
@@ -7044,12 +7071,28 @@ export function createApp(
     const maxDepthRaw = c.req.query("maxDepth");
     const maxFiles = maxFilesRaw ? Math.min(20_000, Math.max(1, Number.parseInt(maxFilesRaw, 10) || 5_000)) : 5_000;
     const maxDepth = maxDepthRaw ? Math.min(20, Math.max(0, Number.parseInt(maxDepthRaw, 10) || 10)) : 10;
-    const key = `${root}\0${maxFiles}:${maxDepth}`;
-    const result = await host.caches.workspaceTree.get(
-      key,
-      (signal) => readWorkspaceTree(root, { maxFiles, maxDepth, signal }),
+    const id = c.req.param("id");
+    const cursor = c.req.query("paged") === "1" ? (c.req.query("cursor") ?? "") : undefined;
+    if (cursor && !/^[\w-]{24}$/.test(cursor)) return fail(c, 400, "bad_request", "Invalid workspace tree cursor");
+    const scope = workspaceReadScope(c, id);
+    const result = await host.caches.workspaceTree.read(
+      root,
+      scope,
+      { maxFiles, maxDepth },
       c.req.raw.signal,
+      cursor,
+      c.req.query("restart") === "1",
     );
+    await recheckWorkspaceRead(c);
+    if (root !== fileSystemRoot(c) || scope !== workspaceReadScope(c, id)) {
+      return fail(c, 403, "forbidden", "Workspace access changed");
+    }
+    // Never revalidate an aggregate against a partial page or cache an expired
+    // continuation in the client. Complete single responses retain ETag reuse.
+    if (cursor || result.tree.nextCursor) {
+      c.header("cache-control", "no-store");
+      return c.json(result.tree);
+    }
     if (etagMatches(c.req.header("if-none-match"), result.etag)) {
       return c.body(null, 304, { etag: result.etag, "cache-control": "private, no-cache" });
     }
@@ -7997,10 +8040,17 @@ export function createApp(
     const root = workspaceRoot(c);
     const fresh = c.req.query("fresh") === "1" || c.req.query("fresh") === "true";
     host.workspaceWatcher.touchWorkspace(wsId);
+    const scope = workspaceReadScope(c, wsId);
     const changes = await readChanges(root, c.req.raw.signal, host.caches.workspaceMutationEpoch(root), {
       fresh,
+      scope,
+      watchVersion: host.workspaceWatcher.readVersion(wsId),
       env: host.runtimeManager.resolveEnv(),
     });
+    await recheckWorkspaceRead(c);
+    if (workspaceRoot(c) !== root || scope !== workspaceReadScope(c, wsId)) {
+      return fail(c, 403, "forbidden", "Workspace access changed");
+    }
     let encoded = changesResponseCache.get(changes);
     if (!encoded) {
       const body = JSON.stringify(changes);
@@ -8215,7 +8265,9 @@ export function createApp(
             }
           : undefined;
       c.header("cache-control", "no-store");
-      return c.json(await host.executors.modelEffortOptions(executor, cwd, model, effortOpts, input.data.refresh));
+      return c.json(
+        await host.executors.modelEffortOptions(executor, cwd, model, effortOpts, input.data.refresh, c.req.raw.signal),
+      );
     } catch (error) {
       if (error instanceof AgentFailure) {
         const status = error.code === "model_unavailable" ? 409 : 503;
@@ -8226,8 +8278,24 @@ export function createApp(
   });
 
   // ── commands ──
+  // Capture only the lookup key. Staging and digest verification can outlive
+  // the grant or browser session that was valid when the request arrived.
+  function relayAccessGuard(c: Context<HostEnv>) {
+    const access = c.get("access");
+    const grantId = access?.grant?.id;
+    const session = access?.actorKind === "browser" ? c.get("browserSessionId") : undefined;
+    const local = access?.actorKind === "local-operator" && !access.externalPrincipal;
+    return () => {
+      if (grantId) {
+        const live = host.devices.liveGrant(grantId);
+        if (live?.capabilities.includes("read") && live.capabilities.includes("operate")) return;
+      } else if (local || (session && auth.verifySession(session).ok)) return;
+      throw new CommandError("forbidden", "Delegation operator access changed");
+    };
+  }
+
   app.post(Routes.commands, limitBody(COMMAND_BODY_BYTES), async (c) => {
-    const parsed = Command.safeParse(await c.req.json().catch(() => null));
+    const parsed = parseHttpCommand(await c.req.json().catch(() => null));
     if (!parsed.success)
       return fail(c, 400, "invalid_command", formatZodIssue(parsed.error, "Invalid command parameters"));
     const access = c.get("access");
@@ -8291,6 +8359,11 @@ export function createApp(
       receipt = await executeCommand(
         {
           ...host,
+          ...((parsed.data.type === "companion.delegate.relayAccept" ||
+            parsed.data.type === "companion.delegate.relayDeliverResult") &&
+          parsed.data.relayUploadId
+            ? { assertRelayAccess: relayAccessGuard(c) }
+            : {}),
           applySettings: async (command) => {
             const actor = settingsActor(c);
             // A user may revoke the originating Agent while the review dialog is open.
@@ -8400,6 +8473,7 @@ export function createApp(
     }
     if (grantOf(c)) await host.executors.refreshRemote();
     else await host.executors.refresh();
+    host.usage.invalidateQuotas();
     host.caches.nativeSessions.clear();
     invalidateSnapshotCache();
     return c.json({ ok: true });
@@ -8412,6 +8486,7 @@ export function createApp(
     if (c.req.query("auto") === "1") await host.executors.refreshForUse(id.data);
     else await host.executors.refreshOne(id.data);
     if (host.executors.info(id.data) !== before) {
+      host.usage.invalidateQuotas();
       host.caches.nativeSessions.clear();
       invalidateSnapshotCache();
     }
@@ -8906,6 +8981,7 @@ export function createApp(
     const run = () => accountChange(repo, host.accountPools, origin, input);
     const impact = "version" in input && input.version ? repo.write(run) : run();
     if (impact.status === "applied") {
+      host.usage.invalidateQuotas();
       host.caches.nativeSessions.clear();
       invalidateBinding(impact.executor, true);
     }
@@ -9000,6 +9076,7 @@ export function createApp(
     action: "switch" | "logout",
     target: Parameters<typeof accountReadback>[1],
   ) {
+    host.usage.invalidateQuotas();
     host.caches.nativeSessions.clear();
     host.runtime.invalidateIdleSessionsForExecutor(executorId);
     const profile = profileId ? host.profiles.get(profileId) : null;
@@ -9007,6 +9084,7 @@ export function createApp(
     const probe = matches ? await host.profiles.probeAfterSignIn(profile.id).catch(() => null) : null;
     const observed = probe && profileId ? host.profiles.get(profileId) : null;
     await host.executors.refreshOne(executorId, { invalidate: true });
+    host.usage.invalidateQuotas();
     const executor = host.executors.info(executorId);
     const liveProfile = profileId ? host.profiles.get(profileId) : null;
     const auth = profileId
@@ -9128,9 +9206,11 @@ export function createApp(
     const profileId = body.data.profileId ?? null;
     let profileRevision: string | number | undefined;
     if (!profileId && host.authService.disconnectMagpie(execId.data, body.data.provider, body.data.accountId)) {
+      host.usage.invalidateQuotas();
       host.caches.nativeSessions.clear();
       host.runtime.invalidateIdleSessionsForExecutor(execId.data);
       await host.executors.refreshOne(execId.data, { invalidate: true });
+      host.usage.invalidateQuotas();
       return c.json({ ok: true, readback: "unknown", executor: host.executors.info(execId.data) });
     }
     if (!adapter?.auth?.logout)
@@ -9314,6 +9394,7 @@ export function createApp(
       if (companionPrincipal) {
         if (!("seq" in event) && event.type !== "companion.phase" && event.type !== "companion.trace.entry")
           return false;
+        if (!host.agentAccess.isActiveCompanionPrincipal(companionPrincipal)) return false;
         if (!host.agentAccess.visibleEventForCompanion(companionPrincipal, event)) return false;
       }
       return true;
@@ -9983,6 +10064,7 @@ export function createApp(
     const grant = grantOf(c);
     c.header("x-ramulus-instance-id", host.identity.identity.instanceId);
     const bpToken = Symbol(`term-sse:${id}`);
+    const gaps = host.terminalWs.replayGaps && c.req.query("replayGaps") === "1";
     return streamEvents(
       c,
       (push, finish, abort) => {
@@ -9990,8 +10072,10 @@ export function createApp(
         const detach = terminals.attach(
           id,
           (m) => {
-            if (m.type === "data") push(frame("data", m.data, m.cursor));
-            else {
+            if (m.type === "data") {
+              if (gaps && m.truncated) push(frame("gap", true));
+              push(frame("data", m.data, m.cursor));
+            } else {
               push(frame("exit", m.exitCode));
               finish();
             }
@@ -10072,8 +10156,11 @@ export function createApp(
         const detach = terminals.attach(
           id,
           (m) => {
-            if (m.type === "data") enqueuePkt(encodeTerminalDataPacket(m.cursor, m.data));
-            else {
+            if (m.type === "data") {
+              if (m.truncated && host.terminalWs.replayGaps && c.req.query("replayGaps") === "1")
+                enqueuePkt(new Uint8Array([TERMINAL_WS_PKT_REPLAY_GAP]));
+              enqueuePkt(encodeTerminalDataPacket(m.cursor, m.data));
+            } else {
               enqueuePkt(encodeTerminalExitPacket(m.exitCode, m.cursor ?? 0));
               closeAll();
             }
@@ -10171,6 +10258,15 @@ export function createApp(
   });
 
   registerSpecRoutes(app, host, {
+    searchScope: (c) => workspaceReadScope(c as Context<HostEnv>, "spec-search"),
+    refreshSearch: async (c) => {
+      try {
+        await recheckWorkspaceRead(c as Context<HostEnv>);
+      } catch (error) {
+        if (error instanceof FileAccessError) throw new CommandError("forbidden", "Spec access changed");
+        throw error;
+      }
+    },
     grantOf: (c) => grantOf(c as Context<HostEnv>),
     agentPrincipalOf: (c) => agentPrincipalOf(c as Context<HostEnv>),
     companionPrincipalOf: (c) => companionPrincipalOf(c as Context<HostEnv>),
@@ -10178,6 +10274,7 @@ export function createApp(
   });
 
   registerHistoryRoutes(app, host, {
+    canDeliverConversation: (c, id) => canDeliverRead(c as Context<HostEnv>, undefined, id),
     grantOf: (c) => grantOf(c as Context<HostEnv>),
     agentPrincipalOf: (c) => agentPrincipalOf(c as Context<HostEnv>),
     companionPrincipalOf: (c) => companionPrincipalOf(c as Context<HostEnv>),
@@ -10193,7 +10290,69 @@ export function createApp(
     await next();
   });
   app.use("/api/hooks/public/*", limitBody(32 * 1024));
+  // Asynchronous reads may outlive a grant, a browser session or
+  // the turn that requested them. Revalidate before releasing private data.
+  async function canDeliverRead(c: Context<HostEnv>, workspaces?: ReadonlySet<string> | null, agentId?: string) {
+    const access = c.get("access");
+    if (!access || c.req.raw.signal.aborted) return false;
+    const header = c.req.header("authorization");
+    let grant = access.grant;
+    if (access.externalPrincipal) {
+      const fresh = await tryExternalAuth(c);
+      if (
+        fresh.status !== "matched" ||
+        fresh.access.authorityId !== access.authorityId ||
+        fresh.access.actorKind !== access.actorKind ||
+        fresh.access.externalPrincipal?.orgId !== access.externalPrincipal.orgId
+      )
+        return false;
+      grant = fresh.access.grant;
+    } else if (grant) {
+      grant = host.devices.check(header ?? "", relay);
+      if (!grant || grant.id !== access.authorityId) return false;
+    } else if (access.agentPrincipal && agentId) {
+      const live = host.agentAccess.verifyHeader(header);
+      return (
+        !!live &&
+        live.agentId === access.agentPrincipal.agentId &&
+        host.agentAccess.allowsRoute(live, c.req.method, c.req.path) &&
+        host.agentAccess.agentVisible(live, agentId)
+      );
+    } else if (access.companionPrincipal) {
+      const live = host.agentAccess.verifyCompanionHeader(header);
+      return (
+        !!live &&
+        live.companionId === access.companionPrincipal.companionId &&
+        live.turnId === access.companionPrincipal.turnId &&
+        (!agentId || host.agentAccess.companionAgentVisible(live, agentId)) &&
+        host.agentAccess.allowsCompanionRoute(live, c.req.method, c.req.path)
+      );
+    } else if (access.actorKind === "browser") {
+      // The scoped cookie may have replaced a legacy cookie during this read.
+      const session = c.get("browserSessionId");
+      return !!session && auth.verifySession(session).ok;
+    }
+    if (!grant) return access.actorKind === "local-operator";
+    if (!grant.capabilities.includes("read")) return false;
+    if (agentId) {
+      const agent = repo.agent(agentId);
+      if (!agent || !visibleWorkspace(host, grant, agent.workspaceId)) return false;
+      if (grant.scope === "selected_workspaces" && !grant.workspaceIds.includes(agent.workspaceId)) return false;
+    }
+    if (workspaces) {
+      for (const id of workspaces) if (!visibleWorkspace(host, grant, id)) return false;
+    }
+    return true;
+  }
   registerCompanionRoutes(app, host.companion, {
+    relayAccessGuard: (c) => relayAccessGuard(c as Context<HostEnv>),
+    transferOwner: (c) => {
+      const access = (c as Context<HostEnv>).get("access");
+      if (!access || access.externalPrincipal || !["local-operator", "browser", "device"].includes(access.actorKind))
+        return null;
+      return access.authorityId;
+    },
+    canDeliverTrace: (c) => canDeliverRead(c as Context<HostEnv>),
     grantOf: (c) => grantOf(c as Context<HostEnv>),
     agentPrincipalOf: (c) => agentPrincipalOf(c as Context<HostEnv>),
     companionPrincipalOf: (c) => companionPrincipalOf(c as Context<HostEnv>),
@@ -10439,7 +10598,9 @@ export function createApp(
   app.get(UsageRoutes.quotas, async (c) => {
     const denied = requireUsageRead(c);
     if (denied) return denied;
-    return c.json(await host.usage.getQuotas(c.req.raw.signal, c.req.query("refresh") === "1"));
+    const quotas = await host.usage.getQuotas(c.req.raw.signal, c.req.query("refresh") === "1");
+    if (!(await canDeliverRead(c))) return fail(c, 403, "forbidden", "Read access has changed");
+    return c.json(quotas);
   });
   app.get(UsageRoutes.summary, async (c) => {
     const denied = requireUsageRead(c);
@@ -10459,16 +10620,16 @@ export function createApp(
             .map((ws) => ws.id),
         )
       : null;
-    return c.json(
-      await host.usage.getSummary(range, {
-        source,
-        includeQuotas: c.req.query("includeQuotas") !== "0",
-        ...(tzOffsetMinutes !== undefined ? { tzOffsetMinutes } : {}),
-        refresh,
-        allowedWorkspaceIds,
-        signal: c.req.raw.signal,
-      }),
-    );
+    const summary = await host.usage.getSummary(range, {
+      source,
+      includeQuotas: c.req.query("includeQuotas") !== "0",
+      ...(tzOffsetMinutes !== undefined ? { tzOffsetMinutes } : {}),
+      refresh,
+      allowedWorkspaceIds,
+      signal: c.req.raw.signal,
+    });
+    if (!(await canDeliverRead(c, allowedWorkspaceIds))) return fail(c, 403, "forbidden", "Read access has changed");
+    return c.json(summary);
   });
   app.get(UsageRoutes.budget, (c) => {
     const accessInfo = c.get("access");

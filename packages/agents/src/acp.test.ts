@@ -70,11 +70,99 @@ function requireAcpAgent(id: string): AcpAgentConfig {
 const text = (t: string) => ({ text: t, mentions: [] });
 
 describe("ACP adapter", () => {
+  it("streams long snapshots and true chunks once, then reconciles rewrites on empty completion", async () => {
+    const { session, events } = await open(opencodeConfig, "auto");
+    await session.send(text("output-semantics"));
+    await events.waitFor("turn.done");
+    const first = `头${"a".repeat(144000)}`;
+    const deltas = (id: string) =>
+      events
+        .of("tool.updated")
+        .filter((ev) => ev.callId === id)
+        .map((ev) => ev.outputDelta);
+    for (const id of ["long", "short", "rewritten"]) expect(deltas(id)).toEqual([first, "Z"]);
+    expect(deltas("chunks")).toEqual(["界", "界", "!"]);
+    expect(events.of("tool.done").map(({ callId, output, exitCode }) => [callId, output, exitCode])).toEqual([
+      ["long", null, 17],
+      ["rewritten", `新${first.slice(1)}Z`, 17],
+      ["short", "short", 17],
+      ["chunks", null, 17],
+    ]);
+  });
+
+  it("replays corrections after a clear before tool or prompt settlement without appending to stale output", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-acp-replay-"));
+    try {
+      const binary = join(dir, "replay.mjs");
+      writeFileSync(
+        binary,
+        `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  if (method === "session/new") send({ id, result: { sessionId: "s" } });
+  if (method !== "session/prompt") return;
+  for (const toolCallId of ["clear", "last-chunk", "no-done"]) {
+    const update = (fields) => send({ method: "session/update", params: { sessionId: "s",
+      update: { sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", ...fields } } });
+    update({ sessionUpdate: "tool_call", title: "Bash", kind: "execute", rawOutput: { outputDelta: "old" } });
+    update({ content: [] });
+    if (toolCallId !== "clear") {
+      for (let i = 0; i < 5; i++) update({ rawOutput: { outputDelta: "界".repeat(64000) } });
+    }
+    if (toolCallId === "clear") update({ status: "completed", content: [] });
+    if (toolCallId === "last-chunk") update({ status: "completed", rawOutput: { outputDelta: "!" } });
+  }
+  send({ id, result: { stopReason: "end_turn" } });
+});
+`,
+        { mode: 0o755 },
+      );
+      const adapter = createAcpAdapter(opencodeConfig, {
+        env: { PATH: process.env.PATH, [binaryOverrideVar("opencode")]: binary },
+      });
+      const session = await adapter.start(startOptions(dir, { permissionMode: "auto" }));
+      sessions.push(session);
+      const events = new EventLog(session);
+      await session.send(text("rewrite"));
+      await events.waitFor("turn.done");
+      const full = "界".repeat(320000);
+      expect(events.of("tool.updated").map((e) => e.outputDelta)).toEqual(["old", "old", "old"]);
+      expect(events.of("tool.done").map((e) => [e.callId, e.output])).toEqual([
+        ["clear", ""],
+        ["last-chunk", `${full}!`],
+        ["no-done", full],
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("reports Goose's native missing-provider response as a setup requirement", async () => {
     const config = additionalAcpAgents.find(({ id }) => id === "goose");
     if (!config) throw new Error("Goose is unavailable in the ACP registry");
     const fx = fixtureEnv("goose", "fake-acp.mjs", { FAKE_GOOSE_CONFIG_REQUIRED: "1", FAKE_ACP_DELETE: "1" });
     expect(await createAcpAdapter(config, { env: fx.env }).probe()).toMatchObject({ status: "needs-login" });
+  });
+
+  it("reaps a stalled effort discovery child on cancellation", async () => {
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_STALL_INIT: "1" });
+    const adapter = createAcpAdapter(opencodeConfig, { env: fx.env });
+    const controller = new AbortController();
+    const options = { env: fx.env, signal: controller.signal };
+    const result = adapter.modelEffortOptions?.(fx.dir, "m2", options);
+    const stopped = expect(result).rejects.toThrow();
+    try {
+      await vi.waitFor(() => expect(fx.log().some((row) => row.stalledPid)).toBe(true), { timeout: 5000 });
+    } finally {
+      controller.abort();
+    }
+    await stopped;
+    const pid = Number(fx.log().find((row) => row.stalledPid)?.stalledPid);
+    expect(pid).toBeGreaterThan(1);
+    expect(() => process.kill(pid, 0)).toThrow();
   });
 
   it("reads the selected OpenCode model's native effort options in the requested workspace without prompting", async () => {

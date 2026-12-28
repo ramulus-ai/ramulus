@@ -28,6 +28,7 @@ import {
 import { resolveRamulusHome } from "@ramulus/host-service/paths";
 import { stripHostInternalChildEnv } from "../util/child-env.ts";
 import { findHeadlessBrowserExecutable } from "./executable.ts";
+import { SessionOpenings } from "./session-openings.ts";
 import { buildBrowserActScript, buildBrowserSnapshotScript, buildBrowserWaitCheckScript } from "./snapshot-script.ts";
 
 export const DESKTOP_BROWSER_BRIDGE_FILE = "browser-bridge.json";
@@ -704,23 +705,12 @@ class CdpConnection {
         // Ignore malformed CDP message.
       }
     });
-    ws.addEventListener("close", () => {
-      this.closed = true;
-      for (const entry of this.pending.values()) entry.reject(new Error("CDP connection closed"));
-      this.pending.clear();
-      for (const fn of [...this.closeListeners]) {
-        try {
-          fn();
-        } catch {
-          // isolate close listener errors
-        }
-      }
-      this.closeListeners.clear();
-    });
+    ws.addEventListener("close", () => this.close());
   }
 
   static connect(wsUrl: string, signal?: AbortSignal): Promise<CdpConnection> {
     return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
       const ws = new WebSocket(wsUrl);
       const onAbort = () => {
         try {
@@ -728,20 +718,20 @@ class CdpConnection {
         } catch {}
         reject(new Error("CDP connection aborted"));
       };
+      const onFailure = () => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error(`Failed to connect CDP WebSocket at ${wsUrl}`));
+      };
       signal?.addEventListener("abort", onAbort, { once: true });
+      ws.addEventListener("close", onFailure, { once: true });
+      ws.addEventListener("error", onFailure, { once: true });
       ws.addEventListener(
         "open",
         () => {
           signal?.removeEventListener("abort", onAbort);
+          ws.removeEventListener("close", onFailure);
+          ws.removeEventListener("error", onFailure);
           resolve(new CdpConnection(ws));
-        },
-        { once: true },
-      );
-      ws.addEventListener(
-        "error",
-        () => {
-          signal?.removeEventListener("abort", onAbort);
-          reject(new Error(`Failed to connect CDP WebSocket at ${wsUrl}`));
         },
         { once: true },
       );
@@ -768,10 +758,12 @@ class CdpConnection {
     cdpSessionId?: string,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("CDP connection closed"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
         if (this.pending.delete(id)) reject(new Error(`CDP call ${method} timed out`));
       }, 20_000);
       timer.unref?.();
@@ -805,13 +797,26 @@ class CdpConnection {
   }
 
   isClosed(): boolean {
-    return this.closed;
+    return this.closed || this.ws.readyState !== WebSocket.OPEN;
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
+    // Child exit can precede the WebSocket close event. Settle pending
+    // page creation and navigation immediately in either order.
+    for (const entry of this.pending.values()) entry.reject(new Error("CDP connection closed"));
+    this.pending.clear();
+    for (const fn of [...this.closeListeners]) {
+      try {
+        fn();
+      } catch {
+        // isolate close listener errors
+      }
+    }
+    this.closeListeners.clear();
     try {
-      this.ws.close();
+      if (this.ws.readyState === WebSocket.OPEN) this.ws.close();
     } catch {}
   }
 }
@@ -987,8 +992,13 @@ export class HeadlessCdpDriver implements BrowserDriver {
   private sessionLauncher: HeadlessProcessLauncher | undefined;
   private readonly browsers = new Map<string, ProfileBrowserProcess>();
   private readonly pages = new Map<string, HeadlessPageHandle>();
+  private readonly openings = new SessionOpenings<BrowserDriverNavResult>();
   private readonly pagesByCdpSessionId = new Map<string, HeadlessPageHandle>();
   private readonly launching = new Map<string, Promise<ProfileBrowserProcess>>();
+  // A request holds its profile across both launch and page creation. Only
+  // processes launched by this driver can enter the retirement path.
+  private readonly creating = new Map<string, number>();
+  private readonly retiring = new Map<string, Promise<void>>();
   private cachedExecutable: string | null | undefined = undefined;
   private shuttingDown = false;
   private readonly shutdownAbort = new AbortController();
@@ -1057,10 +1067,16 @@ export class HeadlessCdpDriver implements BrowserDriver {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
     }
+    const retiring = this.retiring.get(profileId);
+    if (retiring) {
+      await raceAbort(retiring, signal);
+      return this.ensureBrowserForProfile(profileId, signal);
+    }
     const existing = this.browsers.get(profileId);
     if (existing) {
       if (this.isProcessAlive(existing)) return existing;
-      this.cleanupProfileProcess(profileId, existing);
+      void this.retireProfile(existing, "disconnected");
+      return this.ensureBrowserForProfile(profileId, signal);
     }
     const inflight = this.launching.get(profileId);
     if (inflight) return raceAbort(inflight, signal);
@@ -1090,58 +1106,20 @@ export class HeadlessCdpDriver implements BrowserDriver {
             stdio: ["ignore", "ignore", "pipe"],
           });
 
-      const killChildForcefully = () => {
-        if (child.exitCode !== null || child.signalCode !== null) return;
-        try {
-          child.kill("SIGTERM");
-        } catch {}
-        const sigkillTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            try {
-              child.kill("SIGKILL");
-            } catch {}
-          }
-        }, 2_000);
-        sigkillTimer.unref?.();
-      };
-
-      const waitChildExit = () =>
-        child.exitCode !== null || child.signalCode !== null
-          ? Promise.resolve()
-          : new Promise<void>((resolveExit) => {
-              let doneCalled = false;
-              const done = () => {
-                if (doneCalled) return;
-                doneCalled = true;
-                clearTimeout(sigkillTimer);
-                child.off("exit", done);
-                child.off("close", done);
-                child.off("error", done);
-                resolveExit();
-              };
-              const sigkillTimer = setTimeout(() => {
-                if (child.exitCode === null && child.signalCode === null) {
-                  try {
-                    child.kill("SIGKILL");
-                  } catch {}
-                }
-                done();
-              }, 2_000);
-              sigkillTimer.unref?.();
-              child.once("exit", done);
-              child.once("close", done);
-              child.once("error", done);
-            });
-
       let cdp: CdpConnection | null = null;
       let procRef: ProfileBrowserProcess | null = null;
       let exitedPostStartup = false;
+      let childClosed = false;
       const onPostStartupClosed = () => {
         exitedPostStartup = true;
-        if (procRef) {
-          this.cleanupProfileProcess(profileId, procRef);
-        }
+        if (procRef) void this.retireProfile(procRef, "disconnected");
       };
+      // A launcher can report a failed spawn with close(null, null) in the
+      // same turn as error, before the rejected startup promise resumes.
+      child.once("close", () => {
+        childClosed = true;
+        onPostStartupClosed();
+      });
       try {
         const wsUrl = await new Promise<string>((resolve, reject) => {
           let stderrBuf = "";
@@ -1177,7 +1155,6 @@ export class HeadlessCdpDriver implements BrowserDriver {
           };
 
           const timer = setTimeout(() => {
-            killChildForcefully();
             finishReject(
               new Error(`Timed out waiting for headless browser DevTools endpoint (${stderrBuf.trim().slice(-300)})`),
             );
@@ -1194,7 +1171,6 @@ export class HeadlessCdpDriver implements BrowserDriver {
               settled = true;
               child.on("error", onPostStartupClosed);
               child.once("exit", onPostStartupClosed);
-              child.once("close", onPostStartupClosed);
               cleanupStartupListeners();
               child.stderr?.resume();
               resolve(match[1]);
@@ -1241,8 +1217,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
           wsUrl,
           AbortSignal.any([this.shutdownAbort.signal, AbortSignal.timeout(8_000)]),
         );
-        if (this.shuttingDown || exitedPostStartup) {
-          cdp.close();
+        if (this.shuttingDown || exitedPostStartup || cdp.isClosed()) {
           throw new Error(
             this.shuttingDown
               ? "Browser driver shut down during launch"
@@ -1251,17 +1226,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
         }
       } catch (err) {
         cdp?.close();
-        if (this.shuttingDown) {
-          const exitPromise = waitChildExit();
-          if (child.exitCode === null && child.signalCode === null) {
-            try {
-              child.kill("SIGTERM");
-            } catch {}
-          }
-          await exitPromise;
-        } else {
-          killChildForcefully();
-        }
+        if (!childClosed) void this.retireChild(profileId, child);
         throw err;
       }
 
@@ -1401,15 +1366,13 @@ export class HeadlessCdpDriver implements BrowserDriver {
       procRef = proc;
       this.browsers.set(profileId, proc);
       cdp.onClose(() => {
-        this.cleanupProfileProcess(profileId, proc);
+        void this.retireProfile(proc, "disconnected");
       });
-      if (exitedPostStartup || cdp.isClosed()) {
-        this.cleanupProfileProcess(profileId, proc);
-        throw new Error(formatHeadlessEarlyExit(child.exitCode, child.signalCode, ""));
-      }
       return proc;
     })().finally(() => {
       this.launching.delete(profileId);
+      // All waiters can leave before the shared launch settles.
+      void this.retireIdleProfile(profileId);
     });
     // Prevent an unhandled rejection if all callers abort before the shared launch task settles.
     task.catch(() => {});
@@ -1417,18 +1380,42 @@ export class HeadlessCdpDriver implements BrowserDriver {
     return raceAbort(task, signal);
   }
 
-  private cleanupProfileProcess(profileId: string, proc: ProfileBrowserProcess): void {
+  private retireIdleProfile(profileId: string, proc = this.browsers.get(profileId)) {
+    if (!proc || this.browsers.get(profileId) !== proc || this.creating.has(profileId)) return;
+    if ([...this.pages.values()].some((p) => p.profileId === profileId)) return;
+    return this.retireProfile(proc, "idle");
+  }
+
+  private retireProfile(proc: ProfileBrowserProcess, reason: "idle" | "disconnected" | "shutdown") {
+    const { profileId } = proc;
+    if (this.browsers.get(profileId) !== proc) return;
+    this.browsers.delete(profileId);
+    const done = this.retireChild(profileId, proc.child, reason === "disconnected" ? undefined : proc.cdp);
     proc.unsubscribe();
-    proc.cdp.close();
-    if (this.browsers.get(profileId) === proc) {
-      this.browsers.delete(profileId);
+    if (reason === "disconnected") proc.cdp.close();
+    for (const page of this.pages.values()) {
+      if (page.profileId === profileId) this.forgetPage(page);
     }
-    for (const [sid, p] of [...this.pages.entries()]) {
-      if (p.profileId === profileId) {
-        this.pages.delete(sid);
-        this.pagesByCdpSessionId.delete(p.cdpSessionId);
-      }
-    }
+    return done;
+  }
+
+  private retireChild(profileId: string, child: HeadlessProcessHandle, cdp?: CdpConnection) {
+    // Register before signaling. An exit handler may run synchronously.
+    const done = Promise.resolve().then(() => this.terminateBrowserProcess(child, cdp));
+    this.retiring.set(profileId, done);
+    const release = () => {
+      child.off("exit", release);
+      child.off("close", release);
+      if (this.retiring.get(profileId) === done) this.retiring.delete(profileId);
+    };
+    // On timeout, fail new requests for this profile until the old child
+    // actually exits. Never let a late callback release a newer generation.
+    void done.then(release, () => {
+      if (child.exitCode !== null || child.signalCode !== null) return release();
+      child.once("exit", release);
+      child.once("close", release);
+    });
+    return done;
   }
 
   private getPageOrThrow(sessionId: string): { page: HeadlessPageHandle; proc: ProfileBrowserProcess } {
@@ -1457,9 +1444,16 @@ export class HeadlessCdpDriver implements BrowserDriver {
 
   private async readNavState(sessionId: string, signal?: AbortSignal): Promise<BrowserDriverNavResult> {
     const { page, proc } = this.getPageOrThrow(sessionId);
+    // Metadata may be unavailable during navigation. Never treat cancellation
+    // or a disconnected page as a successful session registration.
+    const checkPage = () => {
+      signal?.throwIfAborted();
+      if (this.pages.get(sessionId) !== page || !this.isProcessAlive(proc)) throw new Error("CDP connection closed");
+    };
     const hist = (await proc.cdp
       .send("Page.getNavigationHistory", {}, page.cdpSessionId, signal)
       .catch(() => ({}))) as Record<string, unknown>;
+    checkPage();
     const idx = typeof hist.currentIndex === "number" ? hist.currentIndex : 0;
     const entries = Array.isArray(hist.entries) ? (hist.entries as Array<{ url?: string; title?: string }>) : [];
     const cur = entries[idx];
@@ -1468,6 +1462,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
       `({ url: location.href, title: document.title || "" })`,
       signal,
     ).catch(() => ({ url: cur?.url ?? "", title: cur?.title ?? "" }));
+    checkPage();
     return {
       url: docMeta.url === "about:blank" ? "" : docMeta.url,
       title: docMeta.title,
@@ -1486,60 +1481,99 @@ export class HeadlessCdpDriver implements BrowserDriver {
     },
     signal?: AbortSignal,
   ): Promise<BrowserDriverNavResult> {
+    if (!this.openings.has(sessionId) && this.hasLiveSession(sessionId)) return this.readNavState(sessionId, signal);
+    return this.openings.run(sessionId, signal, (stop) => this.openPage(sessionId, options, stop));
+  }
+
+  private async openPage(
+    sessionId: string,
+    options: Parameters<BrowserDriver["ensureSession"]>[1],
+    signal: AbortSignal,
+  ): Promise<BrowserDriverNavResult> {
     let existing = this.pages.get(sessionId);
     const existingProc = existing ? this.browsers.get(existing.profileId) : undefined;
     let created = false;
     if (!existing || !existingProc || !this.isProcessAlive(existingProc)) {
-      const proc = await this.ensureBrowserForProfile(options.profileId, signal);
-      const createdTarget = await proc.cdp.send("Target.createTarget", { url: "about:blank" }, undefined, signal);
-      const targetId = String(createdTarget.targetId ?? "");
-      let cdpSessionId = "";
+      const { profileId } = options;
+      this.creating.set(profileId, (this.creating.get(profileId) ?? 0) + 1);
       try {
-        const attached = await proc.cdp.send("Target.attachToTarget", { targetId, flatten: true }, undefined, signal);
-        cdpSessionId = String(attached.sessionId ?? "");
-        await Promise.all([
-          proc.cdp.send("Page.enable", {}, cdpSessionId, signal),
-          proc.cdp.send("Runtime.enable", {}, cdpSessionId, signal),
-          proc.cdp.send("Network.enable", {}, cdpSessionId, signal),
-        ]);
-      } catch (err) {
-        if (targetId) {
-          await proc.cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+        const proc = await this.ensureBrowserForProfile(profileId, signal);
+        signal.throwIfAborted();
+        if (this.shuttingDown || this.browsers.get(profileId) !== proc) throw new Error("CDP connection closed");
+        // Cancellation must not lose the target ID. The shared browser may
+        // still belong to another live session when the reply arrives.
+        const creating = proc.cdp.send("Target.createTarget", { url: "about:blank" });
+        let cdpSessionId = "";
+        let targetId = "";
+        try {
+          const createdTarget = await raceAbort(creating, signal);
+          targetId = String(createdTarget.targetId ?? "");
+          signal.throwIfAborted();
+          const attached = await proc.cdp.send("Target.attachToTarget", { targetId, flatten: true }, undefined, signal);
+          cdpSessionId = String(attached.sessionId ?? "");
+          signal.throwIfAborted();
+          await Promise.all([
+            proc.cdp.send("Page.enable", {}, cdpSessionId, signal),
+            proc.cdp.send("Runtime.enable", {}, cdpSessionId, signal),
+            proc.cdp.send("Network.enable", {}, cdpSessionId, signal),
+          ]);
+          signal.throwIfAborted();
+          if (this.browsers.get(profileId) !== proc || !this.isProcessAlive(proc))
+            throw new Error("Browser closed during page creation");
+        } catch (err) {
+          void creating
+            .then(({ targetId }) => {
+              if (targetId && this.isProcessAlive(proc)) return proc.cdp.send("Target.closeTarget", { targetId });
+            })
+            .catch(() => {});
+          throw err;
         }
-        const hasRemaining = [...this.pages.values()].some((p) => p.profileId === proc.profileId);
-        if (!hasRemaining && this.browsers.get(proc.profileId) === proc) {
-          this.browsers.delete(proc.profileId);
-          await this.terminateBrowserProcess(proc).catch(() => {});
+        const initDims = options.viewport ? resolveViewportPixels(options.viewport) : null;
+        existing = {
+          sessionId,
+          profileId: options.profileId,
+          targetId,
+          cdpSessionId,
+          viewportWidth: initDims?.width ?? 1440,
+          viewportHeight: initDims?.height ?? 900,
+          consoleEntries: [],
+          networkEntries: [],
+          networkByReqId: new Map(),
+          screencastListeners: new Set(),
+          screencastActive: false,
+          consoleSeq: 0,
+          networkSeq: 0,
+        };
+        this.pages.set(sessionId, existing);
+        this.pagesByCdpSessionId.set(cdpSessionId, existing);
+        created = true;
+      } finally {
+        const remaining = (this.creating.get(profileId) ?? 1) - 1;
+        if (remaining) this.creating.set(profileId, remaining);
+        else {
+          this.creating.delete(profileId);
+          void this.retireIdleProfile(profileId);
         }
-        throw err;
       }
-      const initDims = options.viewport ? resolveViewportPixels(options.viewport) : null;
-      existing = {
-        sessionId,
-        profileId: options.profileId,
-        targetId,
-        cdpSessionId,
-        viewportWidth: initDims?.width ?? 1440,
-        viewportHeight: initDims?.height ?? 900,
-        consoleEntries: [],
-        networkEntries: [],
-        networkByReqId: new Map(),
-        screencastListeners: new Set(),
-        screencastActive: false,
-        consoleSeq: 0,
-        networkSeq: 0,
-      };
-      this.pages.set(sessionId, existing);
-      this.pagesByCdpSessionId.set(cdpSessionId, existing);
-      created = true;
     }
-    if (created && options.viewport) {
-      await this.setViewport(sessionId, options.viewport, signal);
+    if (!created) return this.readNavState(sessionId, signal);
+    try {
+      if (options.viewport) {
+        await this.setViewport(sessionId, options.viewport, signal);
+        if (this.pages.get(sessionId) !== existing) throw new Error("CDP connection closed");
+      }
+      const nav = options.url
+        ? await this.navigate(sessionId, options.url, signal)
+        : await this.readNavState(sessionId, signal);
+      signal.throwIfAborted();
+      if (this.pages.get(sessionId) !== existing) throw new Error("CDP connection closed");
+      return nav;
+    } catch (err) {
+      // Initial navigation needs a registered page. Roll back only this
+      // attempt, even if the session ID has already been reopened.
+      if (existing && this.pages.get(sessionId) === existing) void this.closePage(existing).catch(() => {});
+      throw err;
     }
-    if (created && options.url) {
-      return this.navigate(sessionId, options.url, signal);
-    }
-    return this.readNavState(sessionId, signal);
   }
 
   async navigate(sessionId: string, url: string, signal?: AbortSignal): Promise<BrowserDriverNavResult> {
@@ -1549,6 +1583,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
     let finishWait = () => {};
     const loadDone = new Promise<void>((resolve) => {
       let timer: NodeJS.Timeout | null = null;
+      let offClose: (() => void) | undefined;
       const onAbort = () => done();
       const off = proc.cdp.onEvent((method, params, sid) => {
         if (sid !== page.cdpSessionId) return;
@@ -1565,6 +1600,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
         if (timer !== null) clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         off();
+        offClose?.();
         resolve();
       };
       finishWait = done;
@@ -1575,6 +1611,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
       signal?.addEventListener("abort", onAbort, { once: true });
       timer = setTimeout(done, 8_000);
       timer.unref?.();
+      offClose = proc.cdp.onClose(done);
     });
     try {
       const navRes = await proc.cdp.send("Page.navigate", { url }, page.cdpSessionId, signal);
@@ -1595,6 +1632,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
       finishWait();
       throw err;
     }
+    if (this.pages.get(sessionId) !== page) throw new Error("CDP connection closed");
     return this.readNavState(sessionId, signal);
   }
 
@@ -1993,62 +2031,74 @@ export class HeadlessCdpDriver implements BrowserDriver {
     return close;
   }
 
-  async closeSession(sessionId: string): Promise<void> {
-    const page = this.pages.get(sessionId);
-    if (!page) return;
+  private forgetPage(page: HeadlessPageHandle): void {
     page.screencastSeed?.cancel();
     page.screencastListeners.clear();
-    this.pages.delete(sessionId);
-    this.pagesByCdpSessionId.delete(page.cdpSessionId);
+    if (this.pages.get(page.sessionId) === page) this.pages.delete(page.sessionId);
+    if (this.pagesByCdpSessionId.get(page.cdpSessionId) === page) this.pagesByCdpSessionId.delete(page.cdpSessionId);
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    const opening = this.openings.cancel(sessionId);
+    const page = this.pages.get(sessionId);
+    if (page) await this.closePage(page);
+    await opening;
+  }
+
+  private async closePage(page: HeadlessPageHandle): Promise<void> {
+    this.forgetPage(page);
     const proc = this.browsers.get(page.profileId);
     if (proc) {
+      // With no other users, start bounded process shutdown immediately.
+      // Waiting for a target acknowledgement can stall for a full CDP timeout.
+      const retiring = this.retireIdleProfile(page.profileId, proc);
+      if (retiring) return retiring;
       if (page.screencastActive) {
         await proc.cdp.send("Page.stopScreencast", {}, page.cdpSessionId).catch(() => {});
       }
       await proc.cdp.send("Target.closeTarget", { targetId: page.targetId }).catch(() => {});
-      const hasRemaining = [...this.pages.values()].some((p) => p.profileId === page.profileId);
-      if (!hasRemaining) {
-        this.browsers.delete(page.profileId);
-        await this.terminateBrowserProcess(proc);
-      }
     }
   }
 
-  private async terminateBrowserProcess(proc: ProfileBrowserProcess): Promise<void> {
-    const waitExit =
-      proc.child.exitCode !== null || proc.child.signalCode !== null
-        ? Promise.resolve()
-        : new Promise<void>((resolve) => {
-            let settled = false;
-            const done = () => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              proc.child.off("exit", done);
-              proc.child.off("close", done);
-              proc.child.off("error", done);
-              resolve();
-            };
-            const timer = setTimeout(() => {
-              try {
-                proc.child.kill("SIGKILL");
-              } catch {}
-              done();
-            }, 2_000);
-            timer.unref?.();
-            proc.child.once("exit", done);
-            proc.child.once("close", done);
-            proc.child.once("error", done);
-          });
-    await proc.cdp.send("Browser.close", {}).catch(() => {});
-    proc.unsubscribe();
-    proc.cdp.close();
-    if (proc.child.exitCode === null && proc.child.signalCode === null && !proc.child.killed) {
+  private async terminateBrowserProcess(child: HeadlessProcessHandle, cdp?: CdpConnection): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      cdp?.close();
+      return;
+    }
+    const waitExit = new Promise<boolean>((resolve) => {
+      const finish = (exited: boolean) => {
+        clearTimeout(timer);
+        child.off("exit", done);
+        child.off("close", done);
+        resolve(exited);
+      };
+      const done = () => finish(true);
+      let timer = setTimeout(() => {
+        // A successful signal delivery does not mean the profile lock has
+        // been released. Allow the final exit notification to arrive.
+        timer = setTimeout(() => finish(false), 500);
+        timer.unref?.();
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }
+      }, 2_000);
+      timer.unref?.();
+      child.once("exit", done);
+      child.once("close", done);
+    });
+    if (cdp) {
+      if (!cdp.isClosed() && !child.killed)
+        await cdp.send("Browser.close", {}, undefined, AbortSignal.timeout(1_500)).catch(() => {});
+      cdp.close();
+    }
+    if (child.exitCode === null && child.signalCode === null && !child.killed) {
       try {
-        proc.child.kill("SIGTERM");
+        child.kill("SIGTERM");
       } catch {}
     }
-    await waitExit;
+    if (!(await waitExit)) throw new Error("Timed out waiting for headless browser to exit");
   }
 
   async shutdown(): Promise<void> {
@@ -2058,10 +2108,9 @@ export class HeadlessCdpDriver implements BrowserDriver {
     if (inflight.length > 0) {
       await Promise.allSettled(inflight);
     }
-    this.pages.clear();
-    this.pagesByCdpSessionId.clear();
-    const procs = [...this.browsers.values()];
-    this.browsers.clear();
-    await Promise.all(procs.map((proc) => this.terminateBrowserProcess(proc)));
+    for (const proc of this.browsers.values()) void this.retireProfile(proc, "shutdown");
+    const results = await Promise.allSettled(this.retiring.values());
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
   }
 }

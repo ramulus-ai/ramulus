@@ -5,7 +5,6 @@ import { historyCopyItems } from "../../model/entity-copy.ts";
 import "./history.css";
 import {
   type HistoryLifecycleFilter,
-  type HistorySearchHit,
   type HistorySessionSummary,
   parseHistoryQuery,
   type Workspace,
@@ -17,6 +16,7 @@ import { ExecLogo, Glyph, Icon } from "../../icons.tsx";
 import { useShell } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { LoadMoreButton } from "../../ui/LoadMoreButton.tsx";
+import { MeasuredRows } from "../../ui/MeasuredRows.tsx";
 import { type MenuItem, useOverlays } from "../../ui/overlays.tsx";
 import { useDelayedPending } from "../../ui/use-delayed-pending.ts";
 import { WizardFooter, WizardHead, WizardStep } from "../../ui/Wizard.tsx";
@@ -24,6 +24,7 @@ import { copyAgentContext, forkAgentWithFeedback, handOffAgentContext } from "..
 import { agentKey } from "../../workbench/keys.ts";
 import { requestConversationJump, requestHistoryFocus } from "../../workbench/model/conversation-jump.ts";
 import { HighlightText } from "./HistoryList.tsx";
+import type { HistoryRow } from "./history-rows.ts";
 import {
   fileBasename,
   formatExactTimestamp,
@@ -37,11 +38,6 @@ import {
 import { useHistoryPages } from "./use-history-pages.ts";
 
 type PickerScope = "workspace" | "project";
-
-interface RenderEntry {
-  session: HistorySessionSummary;
-  hit: HistorySearchHit | null;
-}
 
 const PAGE_LIMIT = 30;
 
@@ -119,8 +115,7 @@ export function WorkspaceHistoryDialog({
   );
   const {
     first,
-    items,
-    hits,
+    entries,
     totalCount,
     nextCursor,
     hint,
@@ -132,22 +127,14 @@ export function WorkspaceHistoryDialog({
   } = useHistoryPages(query, refreshNonce, { picker: true });
   const lifecycleCounts = first?.facets.byLifecycle;
 
-  const entries: RenderEntry[] = useMemo(
-    () =>
-      isSearchMode
-        ? hits.map((h) => ({ session: h.session, hit: h }))
-        : items.map((session) => ({ session, hit: null })),
-    [hits, isSearchMode, items],
-  );
-
   // Keep selectedKey valid when list updates (default to first item if previous selection vanished)
   const selectedEntry = useMemo(() => {
     if (entries.length === 0) return null;
     if (selectedKey) {
-      const exact = entries.find((e) => e.session.key === selectedKey);
+      const exact = entries.get(selectedKey);
       if (exact) return exact;
     }
-    return entries[0] ?? null;
+    return entries.at(0) ?? null;
   }, [entries, selectedKey]);
 
   const highlightNeedles = useMemo(() => {
@@ -284,7 +271,7 @@ export function WorkspaceHistoryDialog({
   );
 
   const openRowMenu = useCallback(
-    (e: MouseEvent<HTMLElement>, entry: RenderEntry, fromPoint: boolean) => {
+    (e: MouseEvent<HTMLElement>, entry: HistoryRow, fromPoint: boolean) => {
       e.preventDefault();
       e.stopPropagation();
       const { session, hit } = entry;
@@ -390,9 +377,9 @@ export function WorkspaceHistoryDialog({
   const moveSelection = useCallback(
     (delta: number) => {
       if (entries.length === 0) return;
-      const curIdx = selectedEntry ? entries.findIndex((e) => e.session.key === selectedEntry.session.key) : -1;
+      const curIdx = selectedEntry ? entries.keys.indexOf(selectedEntry.session.key) : -1;
       const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + entries.length) % entries.length;
-      const target = entries[nextIdx];
+      const target = entries.at(nextIdx);
       if (!target) return;
       setSelectedKey(target.session.key);
       requestAnimationFrame(() => {
@@ -612,158 +599,167 @@ export function WorkspaceHistoryDialog({
         ) : entries.length > 0 ? (
           <div className="whist-scroll">
             <ul ref={listRef} className="whist-list" aria-label={headingTitle}>
-              {entries.map((entry, idx) => {
-                const { session, hit } = entry;
-                const isSelected = selectedEntry?.session.key === session.key;
-                const showStateGlyph = Boolean(session.state && session.state !== "idle");
-                const tokStr = formatTokensCompact(session.inputTokens, session.outputTokens);
-                const firstBodySnip = hit?.snippets.find((sn) => sn.field !== "title") ?? null;
-                const itemJump: HistoryPreviewJump | undefined = isSearchMode
-                  ? {
-                      turnIndex: firstBodySnip?.turnIndex ?? hit?.snippets[0]?.turnIndex ?? null,
-                      itemId: firstBodySnip?.itemId ?? hit?.snippets[0]?.itemId ?? null,
-                      query: submittedQuery,
-                    }
-                  : undefined;
+              <MeasuredRows
+                parent={listRef}
+                items={entries}
+                estimate={102}
+                listItems
+                target={selectedEntry?.session.key}
+                render={(entry, idx) => {
+                  const { session, hit } = entry;
+                  const isSelected = selectedEntry?.session.key === session.key;
+                  const showStateGlyph = Boolean(session.state && session.state !== "idle");
+                  const tokStr = formatTokensCompact(session.inputTokens, session.outputTokens);
+                  const firstBodySnip = hit?.snippets.find((sn) => sn.field !== "title") ?? null;
+                  const itemJump: HistoryPreviewJump | undefined = isSearchMode
+                    ? {
+                        turnIndex: firstBodySnip?.turnIndex ?? hit?.snippets[0]?.turnIndex ?? null,
+                        itemId: firstBodySnip?.itemId ?? hit?.snippets[0]?.itemId ?? null,
+                        query: submittedQuery,
+                      }
+                    : undefined;
 
-                return (
-                  // biome-ignore lint/a11y/useKeyWithClickEvents: keyboard activation lives on the primary .whist-row-open button inside
-                  <li
-                    key={session.key}
-                    data-whist-idx={idx}
-                    className="whist-row"
-                    data-selected={isSelected ? "true" : undefined}
-                    data-archived={session.archived ? "true" : undefined}
-                    onClick={(e) => {
-                      if ((e.target as HTMLElement | null)?.closest("button, a")) return;
-                      setSelectedKey(session.key);
-                    }}
-                    onDoubleClick={(e) => {
-                      if ((e.target as HTMLElement | null)?.closest("button, a")) return;
-                      void openOrRestore(session, itemJump);
-                    }}
-                    onContextMenu={(e) => openRowMenu(e, entry, true)}
-                  >
-                    <div className="whist-row-top">
-                      <span className="whist-tile" aria-hidden="true">
-                        <ExecLogo executor={session.executor} />
-                        {showStateGlyph && session.state ? (
-                          <span className="whist-tile-badge">
-                            <Glyph state={session.state} label={session.state} />
-                          </span>
-                        ) : null}
-                      </span>
-
-                      <div className="whist-row-main">
-                        <div className="whist-title-line">
-                          <button
-                            type="button"
-                            className="whist-row-open"
-                            aria-pressed={isSelected}
-                            onClick={() => setSelectedKey(session.key)}
-                            onDoubleClick={() => void openOrRestore(session, itemJump)}
-                          >
-                            <span className="whist-row-title">
-                              <HighlightText text={session.title} needles={highlightNeedles} />
+                  return (
+                    // biome-ignore lint/a11y/useKeyWithClickEvents: keyboard activation lives on the primary .whist-row-open button inside
+                    <li
+                      key={session.key}
+                      data-whist-idx={idx}
+                      aria-posinset={idx + 1}
+                      aria-setsize={entries.length}
+                      className="whist-row"
+                      data-selected={isSelected ? "true" : undefined}
+                      data-archived={session.archived ? "true" : undefined}
+                      onClick={(e) => {
+                        if ((e.target as HTMLElement | null)?.closest("button, a")) return;
+                        setSelectedKey(session.key);
+                      }}
+                      onDoubleClick={(e) => {
+                        if ((e.target as HTMLElement | null)?.closest("button, a")) return;
+                        void openOrRestore(session, itemJump);
+                      }}
+                      onContextMenu={(e) => openRowMenu(e, entry, true)}
+                    >
+                      <div className="whist-row-top">
+                        <span className="whist-tile" aria-hidden="true">
+                          <ExecLogo executor={session.executor} />
+                          {showStateGlyph && session.state ? (
+                            <span className="whist-tile-badge">
+                              <Glyph state={session.state} label={session.state} />
                             </span>
-                          </button>
+                          ) : null}
+                        </span>
 
-                          <div className="hist-badges">
-                            {session.archived ? (
-                              <span className="tag hist-tag-archived">{t("history.badge.archived")}</span>
-                            ) : null}
-                            {session.cachedOffline ? (
-                              <span className="tag att">{t("history.cachedOffline")}</span>
-                            ) : null}
-                            {session.forkOf ? (
-                              <span className="hist-ic-tag" title={t("history.flag.fork")}>
-                                <Icon name="branch" cls="xs" />
+                        <div className="whist-row-main">
+                          <div className="whist-title-line">
+                            <button
+                              type="button"
+                              className="whist-row-open"
+                              aria-pressed={isSelected}
+                              onClick={() => setSelectedKey(session.key)}
+                              onDoubleClick={() => void openOrRestore(session, itemJump)}
+                            >
+                              <span className="whist-row-title">
+                                <HighlightText text={session.title} needles={highlightNeedles} />
                               </span>
+                            </button>
+
+                            <div className="hist-badges">
+                              {session.archived ? (
+                                <span className="tag hist-tag-archived">{t("history.badge.archived")}</span>
+                              ) : null}
+                              {session.cachedOffline ? (
+                                <span className="tag att">{t("history.cachedOffline")}</span>
+                              ) : null}
+                              {session.forkOf ? (
+                                <span className="hist-ic-tag" title={t("history.flag.fork")}>
+                                  <Icon name="branch" cls="xs" />
+                                </span>
+                              ) : null}
+                              {hit && hit.matchCount > 0 ? (
+                                <span className="tag ok num hist-match-badge">
+                                  {t("history.matchCount", { n: hit.matchCount })}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          <div className="whist-meta">
+                            <time className="num" title={formatExactTimestamp(session.updatedAt, locale)}>
+                              {formatRelativeTime(session.updatedAt, t)}
+                            </time>
+                            <span className="hist-dot" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="num">{t("history.turns", { n: session.turnCount })}</span>
+                            {scope === "project" && session.workspaceName ? (
+                              <>
+                                <span className="hist-dot" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="ell">{session.workspaceName}</span>
+                              </>
                             ) : null}
-                            {hit && hit.matchCount > 0 ? (
-                              <span className="tag ok num hist-match-badge">
-                                {t("history.matchCount", { n: hit.matchCount })}
-                              </span>
+                            {session.branch ? (
+                              <>
+                                <span className="hist-dot" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="mono ell whist-branch">{session.branch}</span>
+                              </>
+                            ) : null}
+                            {tokStr ? (
+                              <>
+                                <span className="hist-dot" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="num">{tokStr}</span>
+                              </>
                             ) : null}
                           </div>
                         </div>
 
-                        <div className="whist-meta">
-                          <time className="num" title={formatExactTimestamp(session.updatedAt, locale)}>
-                            {formatRelativeTime(session.updatedAt, t)}
-                          </time>
-                          <span className="hist-dot" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="num">{t("history.turns", { n: session.turnCount })}</span>
-                          {scope === "project" && session.workspaceName ? (
-                            <>
-                              <span className="hist-dot" aria-hidden="true">
-                                ·
-                              </span>
-                              <span className="ell">{session.workspaceName}</span>
-                            </>
-                          ) : null}
-                          {session.branch ? (
-                            <>
-                              <span className="hist-dot" aria-hidden="true">
-                                ·
-                              </span>
-                              <span className="mono ell whist-branch">{session.branch}</span>
-                            </>
-                          ) : null}
-                          {tokStr ? (
-                            <>
-                              <span className="hist-dot" aria-hidden="true">
-                                ·
-                              </span>
-                              <span className="num">{tokStr}</span>
-                            </>
-                          ) : null}
-                        </div>
+                        <button
+                          type="button"
+                          className="ibtn sm whist-more-btn"
+                          aria-label={t("mob.moreActions")}
+                          onClick={(e) => openRowMenu(e, entry, false)}
+                        >
+                          <Icon name="more" cls="sm" />
+                        </button>
                       </div>
 
-                      <button
-                        type="button"
-                        className="ibtn sm whist-more-btn"
-                        aria-label={t("mob.moreActions")}
-                        onClick={(e) => openRowMenu(e, entry, false)}
-                      >
-                        <Icon name="more" cls="sm" />
-                      </button>
-                    </div>
-
-                    {firstBodySnip ? (
-                      <button
-                        type="button"
-                        className="hist-snippet whist-snippet"
-                        onClick={() =>
-                          void openOrRestore(session, {
-                            turnIndex: firstBodySnip.turnIndex,
-                            itemId: firstBodySnip.itemId,
-                            query: submittedQuery,
-                          })
-                        }
-                      >
-                        <span className="hist-snippet-meta">
-                          {firstBodySnip.turnIndex != null ? (
-                            <span className="hist-turn-pill num">#T{firstBodySnip.turnIndex}</span>
-                          ) : null}
-                          <span className="hist-field-pill">{t(HISTORY_FIELD_LABELS[firstBodySnip.field])}</span>
-                          {firstBodySnip.contextLabel ? (
-                            <span className="hist-ctx-lbl mono ell">{fileBasename(firstBodySnip.contextLabel)}</span>
-                          ) : null}
-                        </span>
-                        <span className="hist-snippet-text">
-                          <HighlightText text={firstBodySnip.text} ranges={firstBodySnip.highlights} />
-                        </span>
-                      </button>
-                    ) : session.preview ? (
-                      <p className="whist-preview clamp2">{session.preview}</p>
-                    ) : null}
-                  </li>
-                );
-              })}
+                      {firstBodySnip ? (
+                        <button
+                          type="button"
+                          className="hist-snippet whist-snippet"
+                          onClick={() =>
+                            void openOrRestore(session, {
+                              turnIndex: firstBodySnip.turnIndex,
+                              itemId: firstBodySnip.itemId,
+                              query: submittedQuery,
+                            })
+                          }
+                        >
+                          <span className="hist-snippet-meta">
+                            {firstBodySnip.turnIndex != null ? (
+                              <span className="hist-turn-pill num">#T{firstBodySnip.turnIndex}</span>
+                            ) : null}
+                            <span className="hist-field-pill">{t(HISTORY_FIELD_LABELS[firstBodySnip.field])}</span>
+                            {firstBodySnip.contextLabel ? (
+                              <span className="hist-ctx-lbl mono ell">{fileBasename(firstBodySnip.contextLabel)}</span>
+                            ) : null}
+                          </span>
+                          <span className="hist-snippet-text">
+                            <HighlightText text={firstBodySnip.text} ranges={firstBodySnip.highlights} />
+                          </span>
+                        </button>
+                      ) : session.preview ? (
+                        <p className="whist-preview clamp2">{session.preview}</p>
+                      ) : null}
+                    </li>
+                  );
+                }}
+              />
             </ul>
 
             {nextCursor ? (

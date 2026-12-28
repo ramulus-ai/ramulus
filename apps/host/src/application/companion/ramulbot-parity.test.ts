@@ -1,12 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command, CompanionRoutes } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHost } from "../../host.ts";
 import { createApp } from "../../server.ts";
 import { createControlledAdapter } from "../../testing/controlled-adapter.ts";
 import { executeCommand } from "../commands.ts";
+import { companionStateDir, companionTracesDir } from "./workspace-sync.ts";
 
 async function waitFor(pred: () => boolean, timeoutMs = 4000, label = "predicate"): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -69,6 +70,199 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
 
     return { dir, adapter, host, app, agentApp, operatorHeaders, cmd };
   }
+
+  it("drains a turn already removed from the active map before releasing storage", async () => {
+    const { host, adapter, cmd } = await setup("drain-finalizer");
+    const created = await cmd("companion.create", { name: "Kuro", isPrimary: true });
+    const companionId = String(created.result?.companionId);
+    const sent = await cmd("companion.send", { companionId, text: "finish during shutdown" });
+    const session = await adapter.waitForSend(1);
+    const close = session.close.bind(session);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const closing = vi.spyOn(session, "close").mockImplementation(async () => {
+      await gate;
+      await close();
+    });
+    session.emit({ type: "turn.done", status: "failed", message: "controlled failure" });
+    await waitFor(() => closing.mock.calls.length > 0);
+    const dispatcher = host.companion.dispatcher;
+    let returned = false;
+    const done = dispatcher.close().then(() => {
+      returned = true;
+    });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(returned).toBe(false);
+      expect(dispatcher.getCapacityCounts().active).toBe(1);
+    } finally {
+      release();
+      await done;
+    }
+    expect(closing).toHaveBeenCalledTimes(1);
+    expect(dispatcher.getCapacityCounts()).toEqual({ active: 0, queued: 0 });
+    expect(host.repo.companionTurn(String(sent.result?.turnId))?.status).toBe("failed");
+  });
+
+  it("leaves a delegation wake pending if its origin starts draining before the batch fires", async () => {
+    const { host, adapter, cmd } = await setup("drain-wake");
+    const origin = host.snapshot().primaryCompanionId!;
+    const created = await cmd("companion.create", { name: "Kuro", slug: "kuro" });
+    const companionId = String(created.result?.companionId);
+    const started = await cmd("companion.delegate.start", {
+      fromCompanionId: origin,
+      toCompanion: { hostId: host.hostId, dataEpoch: host.identity.identity.dataEpoch, companionId },
+      title: "Pending handoff",
+      brief: "finish during shutdown",
+    });
+    const id = String(started.result?.delegationId);
+    await adapter.waitForSend(1);
+    const { delegation, dispatcher } = host.companion;
+    delegation.onDelegateTurnFinished(id, "failed", "controlled failure");
+    const before = host.repo.companionDelegation(id)!;
+    expect(before.wakeDispatchedVersion).toBeLessThan(before.version);
+    const turns = host.repo.companionTurns(origin).map((turn) => turn.turnId);
+    const done = dispatcher.close();
+    // Fire the batch synchronously in the window before the delegation service closes.
+    delegation.flushBatchedPrivateWake(origin);
+    await done;
+    expect(host.repo.companionDelegation(id)?.wakeDispatchedVersion).toBe(before.wakeDispatchedVersion);
+    expect(host.repo.companionTurns(origin).map((turn) => turn.turnId)).toEqual(turns);
+  });
+
+  it.each(["permission", "question"])("drains a stalled %s answer on shutdown", async (kind) => {
+    const { host, adapter, cmd } = await setup("drain-answer");
+    const created = await cmd("companion.create", { name: "Kuro", isPrimary: true });
+    const companionId = String(created.result?.companionId);
+    await cmd("companion.configure", { companionId, patch: { permissionMode: "full" } });
+    const sent = await cmd("companion.send", { companionId, text: "wait for answer" });
+    const session = await adapter.waitForSend(1);
+    const answering = vi.spyOn(session, "answer").mockImplementation(() => new Promise<void>(() => {}));
+    if (kind === "permission") {
+      session.emit({
+        type: "permission.requested",
+        requestId: "tool",
+        title: "test tool",
+        detail: null,
+        toolCallId: null,
+        options: [{ id: "accept", kind: "allow_once", label: "Accept" }],
+      });
+    } else {
+      session.emit({ type: "question.requested", requestId: "q", questions: [] });
+    }
+    await waitFor(() => answering.mock.calls.length > 0);
+    const dispatcher = host.companion.dispatcher;
+    await Promise.all([dispatcher.close(), dispatcher.close()]);
+    expect(dispatcher.getCapacityCounts()).toEqual({ active: 0, queued: 0 });
+    expect(host.repo.companionTurn(String(sent.result?.turnId))?.status).toBe("cancelled");
+    expect(session.cancels).toBe(1);
+    expect(session.closed).toBe(true);
+  });
+
+  it("flushes a queued trace delta exactly once when shutdown interrupts a native question", async () => {
+    const { dir, host, adapter, cmd } = await setup("drain-question-tail");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const sent = await cmd("companion.send", { companionId, text: "ask immediately" });
+    const turnId = String(sent.result?.turnId);
+    const session = await adapter.waitForSend(1);
+    const delta = vi.spyOn(host.repo, "delta");
+    const trace = () => delta.mock.calls.filter(([event]) => event.type === "companion.trace.entry");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await new Promise<void>((started) => {
+        vi.spyOn(session, "answer").mockImplementation(() => {
+          started();
+          return new Promise<void>(() => {});
+        });
+        session.emit({ type: "text.delta", key: "m", delta: "before " });
+        session.emit({ type: "text.delta", key: "m", delta: "question" });
+        session.emit({ type: "question.requested", requestId: "q", questions: [] });
+      });
+      await host.companion.dispatcher.close();
+      const atClose = trace();
+      await vi.advanceTimersByTimeAsync(32);
+      expect(trace()).toEqual(atClose);
+      expect(atClose).toMatchObject([[{ turnId, entry: { kind: "text.delta", summary: "before question" } }]]);
+      expect(host.repo.companionTurn(turnId)?.status).toBe("cancelled");
+      const path = join(companionTracesDir(join(dir, "host"), companionId), `${turnId}.jsonl`);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({
+        type: "text.delta",
+        key: "m",
+        delta: "before question",
+      });
+    } finally {
+      vi.useRealTimers();
+      delta.mockRestore();
+    }
+  });
+
+  it("keeps streamed trace output on null completion and replaces or clears each call independently", async () => {
+    const { dir, host, adapter, cmd } = await setup("trace-output");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const sent = await cmd("companion.send", { companionId, text: "interleaved tool logs" });
+    const turnId = String(sent.result?.turnId);
+    const session = await adapter.waitForSend(1);
+    const large = `头${"尾".repeat(16000)}`;
+    const rewritten = `新${large.slice(1)}`.repeat(2);
+    const calls = [
+      { callId: "inline", delta: "界", output: null },
+      { callId: "inline-clear", delta: "old", output: "" },
+      { callId: "same", delta: large, output: null },
+      { callId: "same", subagentId: "child", delta: large, output: rewritten },
+      { callId: "shorten", delta: large, output: "short" },
+      { callId: "clear", delta: large, output: "" },
+    ];
+    for (const { delta, output: _, ...id } of calls) {
+      session.emit({ type: "tool.started", ...id, toolKind: "execute", title: "run", input: {}, locations: [] });
+      const update = { type: "tool.updated", ...id, title: null, diffs: null, outputDelta: delta } as const;
+      session.emit(update);
+      session.emit(update);
+    }
+    for (const { delta: _, output, ...id } of calls) {
+      session.emit({ type: "tool.done", ...id, status: "completed", output, exitCode: 0, diffs: null });
+    }
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(turnId)?.status === "completed");
+    const page = await host.companion.dispatcher.readTurnTrace(companionId, turnId);
+    const done = (page.entries as { type: string; output: string; spillRelPath?: string }[]).filter(
+      (entry) => entry.type === "tool.done",
+    );
+    const state = companionStateDir(join(dir, "host"), companionId);
+    expect(done.map((e) => (e.spillRelPath ? readFileSync(join(state, e.spillRelPath), "utf8") : e.output))).toEqual([
+      "界界",
+      "",
+      large + large,
+      rewritten,
+      "short",
+      "",
+    ]);
+    expect(done[3]?.output.startsWith("新")).toBe(true);
+    expect(readdirSync(join(state, "traces")).filter((name) => name.endsWith(".log"))).toHaveLength(2);
+  });
+
+  it("bounds the wait for a native close without dropping the interrupted turn record", async () => {
+    const { host, adapter, cmd } = await setup("drain-session");
+    const created = await cmd("companion.create", { name: "Kuro", isPrimary: true });
+    const companionId = String(created.result?.companionId);
+    const sent = await cmd("companion.send", { companionId, text: "stop a quiet session" });
+    const session = await adapter.waitForSend(1);
+    const close = session.close.bind(session);
+    const closing = vi.spyOn(session, "close").mockImplementation(() => new Promise<void>(() => {}));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const done = host.companion.dispatcher.close();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await done;
+      expect(closing).toHaveBeenCalledTimes(1);
+      expect(host.companion.dispatcher.getCapacityCounts().active).toBe(0);
+      expect(host.repo.companionTurn(String(sent.result?.turnId))?.status).toBe("cancelled");
+    } finally {
+      vi.useRealTimers();
+      await close();
+    }
+  });
 
   it("uploads Companion-scoped attachments, persists user artifacts, streams Range 206, and tracks real SQLite unreadCount + companion.markRead", async () => {
     const { adapter, host, app, agentApp, operatorHeaders, cmd } = await setup("attachments-unread");
@@ -614,7 +808,7 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     s1.emit({ type: "turn.done", status: "completed", message: null });
     await waitFor(() => host.repo.companionTurn(turnId)?.status === "completed", 3000, "wiring turn completed");
 
-    const tracePage = host.companion.dispatcher.readTurnTrace(companionId, turnId, { offset: 0, limit: 100 });
+    const tracePage = await host.companion.dispatcher.readTurnTrace(companionId, turnId, { offset: 0, limit: 100 });
     const usageEntry = tracePage.entries.find(
       (e): e is Record<string, unknown> =>
         typeof e === "object" && e !== null && (e as { type?: unknown }).type === "usage",

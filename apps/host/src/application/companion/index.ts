@@ -64,7 +64,7 @@ interface CompanionStage23Hooks {
   onScheduleTriggerFire?: (companionId: string, triggerId: string, scheduledAt: number) => Promise<void> | void;
   handleDirectWebhook?: (c: Context) => Promise<Response> | Response;
   handlePublicWebhookHttp?: (c: Context) => Promise<Response> | Response;
-  listDelegationTargets?: () => Promise<unknown> | unknown;
+  listDelegationTargets?: (waitForPeers?: boolean) => Promise<unknown> | unknown;
   getMemoryOverview?: (companionId: string, query: { tier?: string }) => unknown;
   getMemoryFile?: (companionId: string, relPath: string) => unknown;
   listMemoryRuns?: (companionId: string) => unknown;
@@ -74,12 +74,12 @@ interface CompanionStage23Hooks {
     delegationId: string,
     name: string,
   ) => { bytes: Buffer; mime: string; sha256: string };
-  relayCreateDelegation?: (body: {
-    delegation: CompanionDelegation;
-    attachments?: RelayAttachmentInput[];
-  }) => Promise<unknown>;
+  relayCreateDelegation?: (
+    body: { delegation: CompanionDelegation; attachments?: RelayAttachmentInput[] },
+    owner?: string,
+  ) => Promise<unknown>;
   relayGetDelegation?: (delegationId: string) => unknown;
-  relayCancelDelegation?: (delegationId: string) => Promise<unknown>;
+  relayCancelDelegation?: (delegationId: string, owner?: string) => Promise<unknown>;
   relayReplyDelegation?: (delegationId: string, text: string) => Promise<unknown>;
   relayUploadAttachment?: (delegationId: string, body: RelayAttachmentInput) => Promise<unknown>;
   relayGetArtifact?: (delegationId: string, name: string) => { bytes: Buffer; mime: string; sha256: string };
@@ -120,9 +120,13 @@ export interface CompanionHostService extends CompanionHostModule {
   attachStage23(hooks: CompanionStage23Hooks): void;
   attachStage23Services(services: CompanionStage23ServicesInput): void;
   startStage3(): void;
-  onRemoteCompanionDelegationEvent(peerHostId: string, delegation: CompanionDelegation): Promise<void>;
+  onRemoteCompanionDelegationEvent(peerHostId: string, delegation: CompanionDelegation, scope: object): Promise<void>;
   onRemoteCompanionCatalogChanged(peerHostId: string): void;
   onPeerOnline(peerHostId: string): void;
+}
+
+function relayResult(d: CompanionDelegation) {
+  return { delegationId: d.delegationId, status: d.status, version: String(d.version) };
 }
 
 function stringifyResult(obj: Record<string, unknown> | null): Record<string, string> | null {
@@ -161,6 +165,7 @@ export function createCompanionHostModule(options: {
   fetchImpl?: typeof fetch;
   now?: () => number;
   privateWakeCoalesceMs?: number;
+  relayUploadsEnabled?: () => boolean;
 }): CompanionHostService {
   const avatars = new CompanionAvatarAssetStore(options.dataDir);
   const defaults = new CompanionDefaultsService({
@@ -246,6 +251,7 @@ export function createCompanionHostModule(options: {
     dispatcher,
     getDefaults: () => defaults.get(),
     peers: runtimeServices.peers ?? null,
+    ...(options.relayUploadsEnabled ? { relayUploadsEnabled: options.relayUploadsEnabled } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.privateWakeCoalesceMs !== undefined ? { wakeCoalesceMs: options.privateWakeCoalesceMs } : {}),
   });
@@ -267,7 +273,8 @@ export function createCompanionHostModule(options: {
   });
 
   const buildDefaultStage23Hooks = (): CompanionStage23Hooks => ({
-    handleCommand: async (cmd, ctx) => {
+    handleCommand: async (cmd, ctx: CompanionCommandContext) => {
+      const confirmRelay = (d: CompanionDelegation) => ctx.confirmRelay?.(relayResult(d));
       const principal: CompanionTokenPrincipal | null | undefined = ctx.companionPrincipal;
       const review =
         principal && options.agentAccess.isCompanionMemoryReview(principal.turnId)
@@ -297,7 +304,15 @@ export function createCompanionHostModule(options: {
           };
         }
         case "companion.delegate.cancel": {
-          const d = await delegation.cancel(cmd);
+          // The opaque command ID only separates receipts. The authenticated
+          // owner, never a value supplied by the sender, scopes the tombstone.
+          const scoped = !principal && /^relay-cancel-v2-[0-9a-f]{64}$/.test(cmd.commandId);
+          const relay = scoped || (!principal && cmd.commandId === `relay-cancel-${cmd.delegationId}`);
+          const owner = relay ? (ctx.receiptOwner ?? options.repo.receiptBinding(cmd.commandId)?.authorityId) : null;
+          if (scoped && !owner) throw new CommandError("forbidden", "Missing relay authority");
+          const d = owner
+            ? await delegation.relayCancelDelegation(cmd.delegationId, owner, cmd.companionId)
+            : await delegation.cancel(cmd);
           return { delegationId: d.delegationId, status: d.status };
         }
         case "companion.delegate.reply": {
@@ -309,12 +324,13 @@ export function createCompanionHostModule(options: {
           return { delegationId: d.delegationId, status: d.status, version: String(d.version) };
         }
         case "companion.delegate.relayAccept": {
-          const d = await delegation.relayAccept(cmd);
-          return { delegationId: d.delegationId, status: d.status, version: String(d.version) };
+          const owner = ctx.receiptOwner ?? options.repo.receiptBinding(cmd.commandId)?.authorityId;
+          return relayResult(await delegation.relayAccept(cmd, owner, confirmRelay, ctx.assertRelayAccess));
         }
         case "companion.delegate.relayDeliverResult": {
-          const d = await delegation.relayDeliverResult(cmd);
-          return { delegationId: d.delegationId, status: d.status, version: String(d.version) };
+          return relayResult(
+            await delegation.relayDeliverResult(cmd, ctx.receiptOwner, confirmRelay, ctx.assertRelayAccess),
+          );
         }
         case "companion.trigger.upsert": {
           const t = triggers.upsertTrigger(cmd);
@@ -375,7 +391,7 @@ export function createCompanionHostModule(options: {
       const res = await triggers.handlePublicWebhookHttp(publicHookId, headers, rawBody);
       return c.json(res.body, res.status as 200 | 202 | 401 | 403 | 404 | 413);
     },
-    listDelegationTargets: () => delegation.listTargets(),
+    listDelegationTargets: (waitForPeers) => delegation.listTargets(waitForPeers),
     getMemoryOverview: (companionId, query) =>
       memory.overview(companionId, {
         ...(query.tier === "hot" || query.tier === "warm" || query.tier === "archive" ? { tier: query.tier } : {}),
@@ -385,15 +401,18 @@ export function createCompanionHostModule(options: {
     listDelegations: (companionId) => delegation.listDelegations(companionId),
     getDelegationAttachment: (companionId, delegationId, name) =>
       delegation.getOutboundAttachment(companionId, delegationId, name),
-    relayCreateDelegation: (body) =>
-      delegation.relayAccept({
-        type: "companion.delegate.relayAccept",
-        commandId: `relay-${Date.now()}`,
-        delegation: body.delegation,
-        ...(body.attachments ? { attachments: body.attachments } : {}),
-      }),
+    relayCreateDelegation: (body, owner) =>
+      delegation.relayAccept(
+        {
+          type: "companion.delegate.relayAccept",
+          commandId: `relay-${Date.now()}`,
+          delegation: body.delegation,
+          ...(body.attachments ? { attachments: body.attachments } : {}),
+        },
+        owner,
+      ),
     relayGetDelegation: (delegationId) => delegation.getRelayDelegation(delegationId),
-    relayCancelDelegation: (delegationId) => delegation.relayCancelDelegation(delegationId),
+    relayCancelDelegation: (delegationId, owner) => delegation.relayCancelDelegation(delegationId, owner),
     relayReplyDelegation: (delegationId, text) => {
       const existing = delegation.getRelayDelegation(delegationId);
       return delegation.reply({
@@ -446,8 +465,8 @@ export function createCompanionHostModule(options: {
     onMessagePublished: (msg) => triggers.handleMessagePublished(msg),
   });
 
-  dispatcher.attachDelegateCallback((delegationId, status, error) => {
-    delegation.onDelegateTurnFinished(delegationId, status, error);
+  dispatcher.attachDelegateCallback((delegationId, status, error, version) => {
+    delegation.onDelegateTurnFinished(delegationId, status, error, version);
   });
 
   const service: CompanionHostService = {
@@ -488,6 +507,7 @@ export function createCompanionHostModule(options: {
         dispatcher,
         getDefaults: () => defaults.get(),
         peers: runtimeServices.peers ?? null,
+        ...(options.relayUploadsEnabled ? { relayUploadsEnabled: options.relayUploadsEnabled } : {}),
         ...(options.now ? { now: options.now } : {}),
         ...(options.privateWakeCoalesceMs !== undefined ? { wakeCoalesceMs: options.privateWakeCoalesceMs } : {}),
       });
@@ -508,8 +528,8 @@ export function createCompanionHostModule(options: {
         ...(options.now ? { now: options.now } : {}),
       });
 
-      dispatcher.attachDelegateCallback((delegationId, status, error) => {
-        delegation.onDelegateTurnFinished(delegationId, status, error);
+      dispatcher.attachDelegateCallback((delegationId, status, error, version) => {
+        delegation.onDelegateTurnFinished(delegationId, status, error, version);
       });
 
       service.stage23 = buildDefaultStage23Hooks();
@@ -518,8 +538,8 @@ export function createCompanionHostModule(options: {
       triggers.start();
       delegation.resyncPendingDeliveries();
     },
-    async onRemoteCompanionDelegationEvent(peerHostId, remoteDelegation) {
-      await delegation.onPeerDelegationUpdate(peerHostId, remoteDelegation);
+    async onRemoteCompanionDelegationEvent(peerHostId, remoteDelegation, scope) {
+      await delegation.onPeerDelegationUpdate(peerHostId, remoteDelegation, scope);
     },
     onRemoteCompanionCatalogChanged(peerHostId) {
       delegation.refreshRemoteCatalog(peerHostId);
@@ -532,7 +552,10 @@ export function createCompanionHostModule(options: {
       return registry.bootstrapPrimaryCompanion();
     },
     recover(): void {
-      dispatcher.recover();
+      // Stage 2/3 wiring replaces the initial delegation service. Only the
+      // assembled service may reconcile interrupted relay publications.
+      delegation.recoverRelayUploads();
+      dispatcher.recover((turn) => delegation.recoverRelayTurn(turn));
     },
     snapshotData(): {
       companionDefaults: HostCompanionDefaults;

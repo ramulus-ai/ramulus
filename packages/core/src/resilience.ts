@@ -1004,6 +1004,72 @@ export type ResilientConversationResult =
  * one malformed item never renders an entire thread unreadable.
  */
 export function parseConversationResilient(raw: unknown, now = Date.now()): ResilientConversationResult {
+  return decodeConversation(raw, now);
+}
+
+// Compile just the frequent text variants on demand. Compiling the whole
+// discriminated union can itself stall the first large read. Under a CSP that
+// forbids code generation Zod keeps the original parser.
+function compileTextItem() {
+  return z.compile(
+    z.discriminatedUnion("kind", [
+      z.getDiscriminatedOption(Item, "agent_message"),
+      z.getDiscriminatedOption(Item, "reasoning"),
+    ]),
+  );
+}
+let textItem: ReturnType<typeof compileTextItem> | undefined;
+
+function parsePageItem(row: unknown) {
+  if (isRecord(row) && (row.kind === "agent_message" || row.kind === "reasoning")) {
+    textItem ??= compileTextItem();
+    const parsed = textItem.safeParse(row);
+    if (parsed.success) return parsed;
+  }
+  // Keep the full union as the authority for errors and other item kinds.
+  return Item.safeParse(row);
+}
+
+/** Yield between item batches. Callers own scheduling and publish only the final result. */
+export function* parseConversationBatches(
+  raw: unknown,
+  batchSize: number,
+  now = Date.now(),
+): Generator<void, ResilientConversationResult> {
+  if (!Number.isSafeInteger(batchSize) || batchSize <= 0) throw new RangeError("Invalid conversation batch size");
+  if (!isRecord(raw) || !Array.isArray(raw.items) || !Id.safeParse(raw.agentId).success)
+    return decodeConversation(raw, now);
+  const items: Item[] = [];
+  const issues: ProtocolDecodeIssue[] = [];
+  for (let start = 0; start < raw.items.length; start += batchSize) {
+    if (start) yield;
+    const end = Math.min(raw.items.length, start + batchSize);
+    for (let i = start; i < end; i++) {
+      const row = raw.items[i];
+      const parsed = parsePageItem(row);
+      if (parsed.success) items.push(parsed.data);
+      else if (issues.length < MAX_ISSUES_PER_DECODE) {
+        pushIssues(
+          issues,
+          zodErrorToDecodeIssues(parsed.error, {
+            scope: "conversation",
+            slice: "items",
+            recordId: extractRecordId(row),
+            action: "quarantined_record",
+            now,
+          }),
+        );
+      }
+    }
+  }
+  return decodeConversation(raw, now, { items, issues });
+}
+
+function decodeConversation(
+  raw: unknown,
+  now: number,
+  page?: { items: Item[]; issues: ProtocolDecodeIssue[] },
+): ResilientConversationResult {
   if (!isRecord(raw)) {
     return {
       ok: false,
@@ -1052,6 +1118,7 @@ export function parseConversationResilient(raw: unknown, now = Date.now()): Resi
         now,
       }) ?? [],
     items:
+      page?.items ??
       decodeArraySlice({
         scope,
         slice: "items",
@@ -1061,8 +1128,11 @@ export function parseConversationResilient(raw: unknown, now = Date.now()): Resi
         required: true,
         issues,
         now,
-      }) ?? [],
+      }) ??
+      [],
   };
+  // Keep turn, item and metadata diagnostics in wire order under one cap.
+  if (page) pushIssues(issues, page.issues);
 
   const agent = decodeOptionalField({
     scope,
@@ -1145,17 +1215,10 @@ export function parseConversationResilient(raw: unknown, now = Date.now()): Resi
   });
   if (incremental !== undefined) conversation.incremental = incremental;
 
-  if (raw.removedItemIds !== undefined) {
-    const removedItemIds = decodeArraySlice({
-      scope,
-      slice: "removedItemIds",
-      schema: Id,
-      raw: raw.removedItemIds,
-      required: false,
-      issues,
-      now,
-    });
-    if (removedItemIds && removedItemIds.length > 0) conversation.removedItemIds = removedItemIds;
+  for (const slice of ["removedItemIds", "recreatedItemIds"] as const) {
+    if (raw[slice] === undefined) continue;
+    const ids = decodeArraySlice({ scope, slice, schema: Id, raw: raw[slice], required: false, issues, now });
+    if (ids?.length) conversation[slice] = ids;
   }
 
   return { ok: true, conversation, issues };

@@ -54,17 +54,54 @@ stage_uv() {
   stage_archive "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$UV_TARGET" "$UV_SHA256" uv-tools uv uvx
 }
 
+verify_ripgrep() {
+  if [[ "$RUNNER_OS" == macOS ]]; then
+    otool -L ramulus-runtimes/rg | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print; exit 1}' || return 1
+    if [[ "${RUNTIME_TARGET:-}" == darwin-arm64 && "${MACOSX_DEPLOYMENT_TARGET:-}" == 13.0 ]]; then
+      [[ "$(lipo -archs ramulus-runtimes/rg)" == arm64 ]] || return 1
+      otool -l ramulus-runtimes/rg | awk '$1 == "minos" && $2 ~ /^13\.0(\.0)?$/ {found=1} END {exit !found}' || return 1
+    fi
+  fi
+  ramulus-runtimes/rg --version || return 1
+  printf 'Ramulus\n' | ramulus-runtimes/rg --pcre2 '(?<=Ramu)lus'
+}
+
+if [[ "$RG_TARGET" == source ]]; then
+  # Make Cargo's release default explicit across runners with and without rust-cache.
+  export PCRE2_SYS_STATIC=1 CARGO_PROFILE_RELEASE_STRIP=debuginfo CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+fi
+
 stage_ripgrep() {
   if [[ "$RG_TARGET" == source ]]; then
+    if [[ -n "${RG_PROOF:-}" && "${RUNTIME_TARGET:-}" == darwin-arm64 ]]; then
+      if node "$repo_root/scripts/ci/shared-ripgrep.mjs" restore "$RUNNER_TEMP/shared-rg/rg" ramulus-runtimes/rg &&
+          verify_ripgrep; then
+        echo "Reused verified static ripgrep for $RUNTIME_TARGET"
+        return 0
+      fi
+      echo "Shared ripgrep unavailable or incompatible. Building from pinned source."
+      rm -f ramulus-runtimes/rg
+    fi
+    echo "Compiling pinned ripgrep $RIPGREP_VERSION with static PCRE2"
     fetch_checked "https://static.crates.io/crates/ripgrep/ripgrep-$RIPGREP_VERSION.crate" rg.crate "$RG_SHA256"
     tar -xzf rg.crate
-    PCRE2_SYS_STATIC=1 CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo install \
+    cargo install \
       --locked --features pcre2 --path "ripgrep-$RIPGREP_VERSION" --root "$PWD/rg-build"
     cp rg-build/bin/rg ramulus-runtimes/
   else
     stage_archive "https://github.com/BurntSushi/ripgrep/releases/download/$RIPGREP_VERSION/ripgrep-$RIPGREP_VERSION-$RG_TARGET" "$RG_SHA256" rg-tools rg
   fi
+  verify_ripgrep
 }
+
+if [[ "${1:-}" == --ripgrep-only ]]; then
+  [[ "$RUNTIME_TARGET" == darwin-arm64 && "$RUNNER_OS" == macOS && "$RG_TARGET" == source ]]
+  unset RG_PROOF
+  identity=$(node "$repo_root/scripts/ci/shared-ripgrep.mjs" identify)
+  stage_ripgrep
+  node "$repo_root/scripts/ci/shared-ripgrep.mjs" produce ramulus-runtimes/rg "$identity"
+  exit 0
+fi
 
 # uv and ripgrep are independent pinned inputs. Overlap the download and the
 # optional source build while collecting both statuses before failing.
@@ -78,10 +115,5 @@ wait "$uv_pid" || uv_status=$?
 wait "$rg_pid" || rg_status=$?
 if (( uv_status != 0 )); then exit "$uv_status"; fi
 if (( rg_status != 0 )); then exit "$rg_status"; fi
-if [[ "$RUNNER_OS" == macOS ]]; then
-  otool -L ramulus-runtimes/rg | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print; exit 1}'
-fi
 ramulus-runtimes/uv --version
 ramulus-runtimes/uvx --version
-ramulus-runtimes/rg --version
-printf 'Ramulus\n' | ramulus-runtimes/rg --pcre2 '(?<=Ramu)lus'

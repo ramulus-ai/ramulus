@@ -94,6 +94,8 @@ export interface HistoryUiState {
   /** Persisted recent search queries (up to 6). */
   recentSearches: string[];
 
+  /** Authorization that owns the shared preview, batch selection and known sessions. */
+  sessionScope: string | null;
   /** Shared live facets & hostStates populated by HistoryPage and read by HistorySidebar. */
   facets: HistoryFacets | null;
   hostStates: HistoryHostState[];
@@ -175,6 +177,7 @@ const DEFAULT_DATA = {
   previewExpanded: false,
   selectMode: false,
   selectedKeys: [] as string[],
+  sessionScope: null as string | null,
   facets: null as HistoryFacets | null,
   hostStates: [] as HistoryHostState[],
   knownSessions: {} as Record<string, HistorySessionSummary>,
@@ -233,7 +236,7 @@ export const useHistoryUi = create<HistoryUiState>((set) => ({
   setIncludeAux: (includeAux) => set({ includeAux }),
 
   clearFilters: () =>
-    set((s) => ({
+    set({
       query: "",
       submittedQuery: "",
       bucket: "all",
@@ -245,8 +248,7 @@ export const useHistoryUi = create<HistoryUiState>((set) => ({
       flags: [],
       sort: "updated",
       sortExplicit: false,
-      selectedKeys: s.selectMode ? [] : s.selectedKeys,
-    })),
+    }),
 
   selectPreview: (session, jump) =>
     set({

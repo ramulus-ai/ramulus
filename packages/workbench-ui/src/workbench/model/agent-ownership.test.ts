@@ -1,14 +1,17 @@
 import type { Agent, Assignment, BrowserSession, ComputerSession, TerminalInfo, Workspace } from "@ramulus/core";
+import { getAgentArchiveBlocker } from "@ramulus/core";
 import { describe, expect, it } from "vitest";
 import type { T } from "../../i18n.tsx";
 import {
   buildAgentOwnershipIndex,
   formatWorktreeOwnershipTooltip,
+  mobileArchiveBlockers,
+  mobileSessionOwners,
   resolveAgentById,
   sidebarAgentWorktrees,
   summarizeOwnedSessions,
 } from "./agent-ownership.ts";
-import { collectAgentRuntimeSessions } from "./runtime-sessions.ts";
+import { collectAgentRuntimeSessions, type RuntimeSessionView } from "./runtime-sessions.ts";
 
 const mockT = ((key: string, params?: Record<string, unknown>) =>
   params ? `${key}:${JSON.stringify(params)}` : key) as unknown as T;
@@ -54,6 +57,47 @@ function makeAgent(overrides: Partial<Agent> & Pick<Agent, "id" | "title">): Age
 }
 
 describe("agent-ownership index", () => {
+  it("shares one archive index for 1000 cards and a sheet, refreshing only on snapshot changes", () => {
+    const agents = Array.from({ length: 1000 }, (_, i) => makeAgent({ id: String(i), title: String(i) }));
+    let parentId = "2";
+    for (let i = 0; i < 100; i++) {
+      const id = `child-${i}`;
+      agents.push(makeAgent({ id, title: id, parentId }));
+      parentId = id;
+    }
+    const plan = {
+      id: "plan",
+      enabled: true,
+      title: "Plan",
+      deletedAt: null,
+      target: { kind: "agent" as const, agentId: "unrelated", text: "run" },
+    };
+    const unrelated = [plan];
+    const single = mobileArchiveBlockers(agents, unrelated);
+    for (const agent of agents) {
+      expect(mobileArchiveBlockers(agents, unrelated)).toBe(single);
+      expect(single.has(agent.id)).toBe(false);
+    }
+    for (const enabled of [true, false]) {
+      const schedules = [{ ...plan, enabled, target: { ...plan.target, agentId: parentId } }];
+      for (const archived of [true, false]) {
+        const rows = agents.map((a) => (a.id === parentId ? { ...a, archived } : a));
+        const index = mobileArchiveBlockers(rows, schedules);
+        for (const row of rows) {
+          expect(index.get(row.id) ?? null).toEqual(getAgentArchiveBlocker(row, { agents: rows, schedules }));
+        }
+      }
+    }
+  });
+
+  it("groups scoped sessions once, keeping the strip order and rejecting ambiguous legacy IDs", () => {
+    const agents = ["a~x", "b~x", "a~y"].map((id) => makeAgent({ id, title: id }));
+    const sessions = ["a~x", "x", "b~x", "y", "a~x", null].map((agentId) => ({ agentId }) as RuntimeSessionView);
+    const { byAgent, owners } = mobileSessionOwners(agents, sessions);
+    expect([...owners.values()]).toEqual([agents[0], agents[1], agents[2], agents[0]]);
+    expect(byAgent.get("a~x")).toEqual([sessions[0], sessions[4]]);
+  });
+
   it("shows explicit sibling links without duplicating a conversation or changing its checkout", () => {
     const git = {
       repoKey: "1".repeat(16),

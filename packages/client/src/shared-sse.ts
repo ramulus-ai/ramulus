@@ -347,7 +347,16 @@ export function createSharedSseSession<E extends object = ObservedStreamEvent>(
       // Follower or electing phase: listen for Leader announcements & events.
       if (msg.kind === "open") {
         if (currentRole === "electing") currentRole = "follower";
-        if (currentRole !== "follower") return;
+        if (currentRole !== "follower" || followerDone) return;
+        // A follower can send hello before the leader's socket is ready.
+        // A replayable handshake starts at our cursor. An initial open
+        // beyond it leaves a hole before the very first broadcast event.
+        if (!openedOnce && msg.seq > leaderSeq) {
+          followerError = new SharedSseCatchupError(msg.seq);
+          followerDone = true;
+          notifyQueue();
+          return;
+        }
         activeLeaderId = msg.leaderId;
         if (initialTimer !== null) {
           clearTimeout(initialTimer);
