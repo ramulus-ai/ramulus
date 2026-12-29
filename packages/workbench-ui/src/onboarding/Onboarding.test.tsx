@@ -338,6 +338,9 @@ describe("streamlined full-window onboarding", () => {
         const toggle = () => tour.getByRole<HTMLButtonElement>("switch", { name: "启用伙伴陪伴" });
         open();
         if (mode === "paused") {
+          // The setup receipt can precede its event. A rename during the
+          // activity check correctly cancels a pause for the old identity.
+          await tour.findByDisplayValue(persona.name);
           fireEvent.click(toggle());
           await waitFor(() => expect(toggle().disabled).toBe(false));
           expect(changes()).toEqual(["companion.pause"]);
