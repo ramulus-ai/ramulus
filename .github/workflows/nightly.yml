@@ -78,10 +78,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - id: setup
+        uses: ./.github/actions/setup
       - name: Audit npm dependencies for high/critical advisories
         run: node scripts/ci/audit-npm.mjs
       - name: Audit Cargo lockfile via RustSec/OSV
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: node scripts/ci/audit-cargo.mjs
 
   audit_only:
