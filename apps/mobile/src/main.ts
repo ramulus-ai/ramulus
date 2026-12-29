@@ -2525,10 +2525,12 @@ export async function startMobileWorkbench(
 
   let pushBridgeRef: ReturnType<typeof installMobilePushBridge> | null = null;
   const nativePlatform = Capacitor.getPlatform();
+  const apk = nativePlatform === "android" ? getBridgePlugin("RamulusApkUpdate") : null;
   const mobileUpdates =
     nativePlatform === "android" || nativePlatform === "ios"
       ? createMobileUpdates({
-          apk: nativePlatform === "android" ? getBridgePlugin("RamulusApkUpdate") : null,
+          apk,
+          androidDistribution: apk ? "direct" : "play",
           checkRollout: browserRollout(),
           nightly: MOBILE_DISTRIBUTION === "nightly",
           buildVersion: MOBILE_BUILD_ENV.VITE_RAMULUS_RELEASE_VERSION,

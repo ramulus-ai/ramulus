@@ -183,7 +183,7 @@ run("pnpm", ["exec", "cap", "sync", "android"], mobileDir);
 
 const gradleCmd = resolveGradleCommand();
 const gradleTask = isNightly ? "assembleNightlyRelease" : isRelease ? "assembleRelease" : "assembleDebug";
-const gradleArgs = [gradleTask, "--no-daemon"];
+const gradleArgs = [gradleTask, "--no-daemon", "-PramulusDirectApk=true"];
 if (isNightly) gradleArgs.push("-PramulusDistribution=nightly");
 if (splitAbi) {
   gradleArgs.push("-PsplitAbi=true");

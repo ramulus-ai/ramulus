@@ -11,6 +11,21 @@ const manifest = readMobileFile("android/app/src/main/AndroidManifest.xml");
 const builder = readMobileFile("scripts/build-android.ts");
 const workflow = readFileSync(resolve(mobileDir, "../../.github/workflows/nightly-android.yml"), "utf8");
 
+it("compiles the APK downloader only into direct Android packages", () => {
+  const source = (variant: string, file: string) =>
+    readMobileFile(`android/app/src/${variant}/java/dev/ramulus/mobile/${file}.java`);
+  expect(gradle).toContain(
+    'def directApk = nightlyBuild || providers.gradleProperty("ramulusDirectApk").orNull == "true"',
+  );
+  expect(gradle).toContain("java.srcDir(directApk ? 'src/direct/java' : 'src/play/java')");
+  expect(builder).toContain("-PramulusDirectApk=true");
+  expect(source("main", "MainActivity")).toContain("ApkUpdates.register(this)");
+  expect(source("direct", "ApkUpdates")).toContain("registerPlugin(RamulusApkUpdatePlugin.class)");
+  expect(source("play", "ApkUpdates")).not.toContain("registerPlugin");
+  expect(source("direct", "RamulusApkUpdatePlugin")).toContain('@CapacitorPlugin(name = "RamulusApkUpdate")');
+  expect(readMobileFile("src/main.ts")).toContain('androidDistribution: apk ? "direct" : "play"');
+});
+
 describe("Android Nightly packaging contract", () => {
   it("limits the package installer permission to the sideloaded Nightly flavor", () => {
     const permission = "android.permission.REQUEST_INSTALL_PACKAGES";
