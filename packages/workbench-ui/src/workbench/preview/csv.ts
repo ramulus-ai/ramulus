@@ -1,9 +1,15 @@
 import Papa from "papaparse";
-import { MAX_TABLE_ROWS, type PreviewSheet, previewSheet, type TableCell } from "./table.ts";
+import { MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, type PreviewSheet, previewSheet, type TableCell } from "./table.ts";
+
+export interface CsvIndex {
+  starts: number[];
+  headerEnd: number;
+  delimiter: string;
+}
 
 export interface ParsedCsvResult {
   sheet: PreviewSheet;
-  delimiter: string;
+  index: CsvIndex;
   newline: string;
   records: { start: number; end: number }[];
   hasQuoteWarning: boolean;
@@ -46,9 +52,15 @@ export function estimateColumnWidths(rows: TableCell[][], columns: number): numb
   return widths;
 }
 
-// Keep source ranges for grid edits. Papa's preview limit counts physical blank
-// lines in fast mode, so stop on the first extra visible record instead.
-export function parseCsvSync(text: string, path: string, isTsv: boolean): ParsedCsvResult {
+export function csvPageText(text: string, index: CsvIndex, page: number): string {
+  const start = index.starts[page] ?? 0;
+  const header = start ? text.slice(0, index.headerEnd) : "";
+  return header + text.slice(start, index.starts[page + 1]);
+}
+
+// Index real record boundaries, including quoted line breaks. Retain one page
+// of cells and source ranges, reserving the first row for subsequent headers.
+export function parseCsvSync(text: string, path: string, separator: string): ParsedCsvResult {
   const rows: string[][] = [];
   const records: ParsedCsvResult["records"] = [];
   const bom = text.startsWith("\uFEFF") ? 1 : 0;
@@ -56,29 +68,39 @@ export function parseCsvSync(text: string, path: string, isTsv: boolean): Parsed
   let hasQuoteWarning = false;
   // Ignore blank lines for delimiter detection, but consume them in step so
   // they are never part of another record's editable source range.
-  const delimiter = isTsv ? "\t" : Papa.parse(text, { preview: 10, skipEmptyLines: true }).meta.delimiter || ",";
+  const delimiter =
+    separator || Papa.parse(text, { preview: 10, skipEmptyLines: true, fastMode: false }).meta.delimiter || ",";
+  const index: CsvIndex = { starts: [0], headerEnd: 0, delimiter };
+  let count = 0;
+  let previousEnd = 0;
   let newline = "\n";
-  const parsed = Papa.parse<string[]>(text, {
+  Papa.parse<string[]>(text, {
     delimiter,
-    step({ data, errors, meta }, parser) {
+    fastMode: false,
+    step({ data, errors, meta }) {
       const end = bom + meta.cursor;
-      hasQuoteWarning ||= errors.some((error) => error.type === "Quotes");
       newline = meta.linebreak;
       if (data.length > 1 || data[0] !== "" || text[start] === '"') {
-        rows.push(data);
-        records.push({ start, end });
-        if (rows.length > MAX_TABLE_ROWS) parser.abort();
+        if (!count) index.headerEnd = end;
+        else if (count >= MAX_TABLE_ROWS && (count - 1) % (MAX_TABLE_ROWS - 1) === 0) index.starts.push(previousEnd);
+        if (count < MAX_TABLE_ROWS) {
+          hasQuoteWarning ||= errors.some((error) => error.type === "Quotes");
+          // Reserve one extra cell so previewSheet can detect a clipped column.
+          rows.push(data.length > MAX_TABLE_COLUMNS ? data.slice(0, MAX_TABLE_COLUMNS + 1) : data);
+          records.push({ start, end });
+        }
+        previousEnd = end;
+        count++;
       }
       start = end;
     },
   });
   const sheet = previewSheet(path.split("/").at(-1) ?? "", rows);
-  // Papa may return undefined when step aborts, including in fast mode.
-  sheet.limited ||= !parsed || parsed.meta.aborted || parsed.meta.truncated || start !== text.length;
+  sheet.limited ||= start !== text.length;
   return {
     sheet,
     records,
-    delimiter,
+    index,
     newline,
     hasQuoteWarning,
     searchCorpus: buildSearchCorpus(sheet.rows),
@@ -90,8 +112,9 @@ export type SheetEdit =
   { kind: "add" } | { kind: "delete"; row: number } | { kind: "cell"; row: number; col: number; value: string };
 
 export function editCsv(text: string, parsed: ParsedCsvResult, edit: SheetEdit): string {
-  const { sheet, records, newline, delimiter, hasQuoteWarning } = parsed;
-  if (sheet.limited || hasQuoteWarning) return text;
+  const { sheet, records, newline, index, hasQuoteWarning } = parsed;
+  if (sheet.limited || hasQuoteWarning || index.starts.length > 1) return text;
+  const { delimiter } = index;
   if (edit.kind === "add") {
     if (sheet.rows.length >= MAX_TABLE_ROWS || !sheet.columns) return text;
     const blank = sheet.columns === 1 ? '""' : delimiter.repeat(sheet.columns - 1);

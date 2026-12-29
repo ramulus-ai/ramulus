@@ -40,6 +40,8 @@
 
 工作区文件流式写入磁盘时，下载上限为 4 GiB。通过桌面端 IPC 一次性传输整个文件时，缓冲上限为 100 MiB。各格式的预览上限保持不变。
 
+HTML、Markdown（含 MDX）、SVG、JSON、CSV 和 TSV 预览响应可携带 `FileContent.previewTail`。仅在预览时将它拼接到同一响应的 `text` 末尾。截断的 `text` 仍为只读，缺少后半部分时须另取原文件才能解析或渲染。`MAX_TEXT_PREVIEW_BYTES` 将带版本的文本快照与工作台文档预览限制为 8 MiB。
+
 `Routes.genuiAssetDownloadTicket` 通过 GenUI 卡片和资源键定位音视频原件，沿用工作区文件的下载上限和票据结构。
 
 `HostProofRelayCapabilities.unmeteredReprDigest` 用于声明已配对的非计量 Relay 会话的可选能力。符合条件的区间 GET 使用 `RELAY_RESUME_DIGEST_PREFERENCE` 请求完整内容的 SHA-256 `Repr-Digest`。大小限制按整个文件计算（1 至 5 MiB），需要已收到部分内容且剩余超过四分之一。

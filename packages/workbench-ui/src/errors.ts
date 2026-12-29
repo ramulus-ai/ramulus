@@ -296,6 +296,10 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
 
   if (err instanceof HostRequestError) {
     switch (err.code) {
+      case "file_changed":
+        return { kind: "conflict", message: t("err.conflict"), retryable: true };
+      case "invalid_preview":
+        return { kind: "domain", message: t("file.error"), retryable: true };
       case "studio_invalid_timeline":
         return { kind: "invalid_input", message: t("studio.invalid"), retryable: false };
       case "studio_busy":

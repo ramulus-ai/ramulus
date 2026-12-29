@@ -513,6 +513,7 @@ function CompanionArtifactCard({
   const preview = useSendPreview(companionId, isImage && !skipLocal ? previewKey : undefined);
   const { url, blob, error, retry } = useCompanionArtifactUrl(companionId, artifact.artifactId, {
     variant: "full",
+    expectedSize: artifact.sizeBytes,
     enabled: (inline ? media.enabled : isImage) && !preview && Boolean(artifact.artifactId),
     priority: inline && !media.requested ? 2 : 0,
   });
@@ -534,14 +535,19 @@ function CompanionArtifactCard({
     mime: artifact.mime,
     fallbackBase: isImage ? "image" : "artifact",
   });
+  const companionClient = api.host.client.companion;
+  const loadOriginal =
+    companionClient && artifact.artifactId
+      ? (signal?: AbortSignal) =>
+          companionClient.artifact(companionId, artifact.artifactId, {
+            variant: "full",
+            expectedSize: artifact.sizeBytes,
+            ...(signal ? { signal } : {}),
+          })
+      : undefined;
   const loadFullArtifactBlob = async (signal?: AbortSignal): Promise<Blob | null> => {
     if (blob) return blob;
-    if (artifact.artifactId && api.host.client.companion) {
-      return api.host.client.companion.artifact(companionId, artifact.artifactId, {
-        variant: "full",
-        ...(signal ? { signal } : {}),
-      });
-    }
+    if (loadOriginal) return loadOriginal(signal);
     if (url) {
       const res = await fetch(url, signal ? { signal } : undefined);
       if (res.ok) return res.blob();
@@ -549,7 +555,6 @@ function CompanionArtifactCard({
     return null;
   };
   const buildLightboxItem = (): LightboxImageItem => {
-    const companionClient = api.host.client.companion;
     return {
       id: `companion-art:${companionId}:${artifact.artifactId}`,
       name: artifact.name,
@@ -560,14 +565,7 @@ function CompanionArtifactCard({
       size: artifact.sizeBytes,
       sourcePath: artifact.sourceRelPath ?? null,
       onReveal: revealPath && api.platform.revealPath ? () => api.platform.revealPath?.(revealPath) : undefined,
-      ...(artifact.artifactId && companionClient
-        ? {
-            loadFull: (signal: AbortSignal) =>
-              companionClient.artifact(companionId, artifact.artifactId, { variant: "full", signal }),
-            loadRawFull: (signal: AbortSignal) =>
-              companionClient.artifact(companionId, artifact.artifactId, { variant: "full", signal }),
-          }
-        : {}),
+      ...(loadOriginal ? { loadFull: loadOriginal, loadRawFull: loadOriginal } : {}),
     };
   };
 

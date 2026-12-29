@@ -631,6 +631,8 @@ Host 为每个执行器保存最近一次确认的非空模型目录，以原子
 
 文件预览端点以不透明附件形式流式传输已注册工作区内白名单格式的文件，权限与路径解析规则与文本读取保持一致。大小上限分别为：Office 文档 24 MiB、图片 32 MiB、PDF 48 MiB、音频 64 MiB、视频 128 MiB。携带匹配文件修订 ETag 的已授权条件请求会直接返回 `304` 而不打开文件流；具体解码在 Workbench 侧完成。工作区文本文件（上限 2 MiB）返回确定性内容版本以支持乐观并发控制；已认证本机操作者及拥有 `run` 或 `terminal` 能力的远程设备可在已注册工作区内原子保存、创建、重命名/移动与删除文件或目录，同时严格拦截 `.git` 与路径/符号链接逃逸。
 
+`GET /api/workspaces/:id/file` 支持传入 `preview=text`，一次返回不超过 5 MiB 的 HTML、Markdown（含 MDX）、SVG、JSON、CSV 和 TSV 文档。超过 2 MiB 时，Host 按 UTF-8 字符边界切分，将剩余内容放入 `previewTail`，并为这类响应使用独立的 ETag。更大的文件和普通读取仍只返回最多 2 MiB 的开头。编辑器将截断的开头标为只读，写入上限仍为 2 MiB。获取原件时，可向 `file-preview?download=1` 传入截断文件的 `version` 作为 `expectedVersion`。Host 在打开原件后核对文件标识与时间戳，版本变化时返回 `409 file_changed`。对上述格式不超过 8 MiB 的带版本整份预览，Host 会在读完后再次校验版本，再发送这份快照。普通下载与分段请求仍使用流式传输。
+
 Host 执行层与运行面加固模块（`src/workspace/pty-holder-daemon.ts`、`src/agents/agent-holder-daemon.ts`、`src/workspace/watcher.ts`、`src/workspace/git-limiter.ts`、`src/workspace/service-proxy.ts`、`src/agents/command-output-hub.ts`、`src/runtime/event-loop.ts`、`src/runtime/resource-telemetry.ts`）负责隔离交互式 PTY（含多端尺寸主权仲裁、DEC/Kitty VT 模式重水化、重放期设备查询剥离与 `POST /api/terminals/:id/activity` 可选终端活跃状态钩子）及常驻 stdio Agent 中继（含 `RelayedAgentAckCursor` / `keepFrom` 完整重放），在 Linux 下采用忽略剪枝目录监听、`.git` 金丝雀探针与退避轮询，限制并发 `git` 子进程，提供仅限回环的 `.localhost` Worktree 服务反代（`/api/service-proxy/routes`）与按需节流命令输出旁路流（`GET /api/agents/:id/commands/:toolUseId/output`），并提供 `GET /api/health` 与零空转按需遥测 `GET /api/runtime/telemetry`。详见[Host 执行层架构](../../docs/zh-CN/architecture/host-execution-layer.md)。
 
 - 入口：`src/main.ts`

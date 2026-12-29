@@ -20,7 +20,7 @@ import { CodeBlock } from "./CodeBlock.tsx";
 import { ImageLightboxProvider, type LightboxImageItem, useImageLightbox } from "./ImageLightbox.tsx";
 import { ImageStage } from "./ImageStage.tsx";
 import {
-  applyStaticHtmlCsp,
+  applyPreviewHtmlCsp,
   InlineHtmlCard,
   sanitizeUntrustedSvg,
   shouldDefaultHtmlPreview,
@@ -413,7 +413,7 @@ describe("Step 6 rich rendering primitives", () => {
 
     // Comment-based <head> trick cannot neutralize byte-0 CSP injection
     const trickyHtml = `<!-- <head> --><img src="https://evil.example/track.gif">`;
-    const wrapped = applyStaticHtmlCsp(trickyHtml);
+    const wrapped = applyPreviewHtmlCsp(trickyHtml);
     expect(wrapped.indexOf("Content-Security-Policy")).toBeLessThan(wrapped.indexOf("<!-- <head> -->"));
 
     // Markdown sanitizer strips raw data-file-path and external <img> src

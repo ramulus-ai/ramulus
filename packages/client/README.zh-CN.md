@@ -243,6 +243,8 @@ Host 目录仅在快照与编辑来源一致时复用行级更新。窗口替换
 
 文件读取器为文本与二进制预览均接受中止信号。预览传输层会核验附件类型与声明大小，再按共享格式白名单为 Workbench 本地 Blob 赋予媒体类型。调用方可传入当前预览 Blob 进行条件重校验；匹配 `304` 时 SDK 会复用该 Blob，并将校验器限定在同一客户端与文件作用域内。端点 URL 中不包含任何授权凭据。
 
+调用 `readFile(workspaceId, path, signal, { textPreview: true })` 可请求完整的 HTML、Markdown、MDX、SVG、JSON、CSV 或 TSV 预览。SDK 将其条件请求与普通文本读取分开缓存。如果当前或旧版 Host 只返回了截断的开头，可在预览大小和中继限制内调用 `readFilePreview`，传入 `download: true` 获取原文件。通过 `expectedSize` 传入文件元数据中的大小，可在缓冲响应前拒绝大小已变化的文件。对截断的文件，同时传入 `expectedVersion`。如果 Host 返回 `file_changed`，先刷新文件元数据再重试。旧版 Host 可能忽略版本参数。
+
 待发送跟进消息通过 HTTP 与 SSE 从会话条目投影而来。条目修订号防止重放事件覆盖会话读取中已获得的更新编辑、排序位置或准入状态。
 
 交互式终端会话在直连回环、局域网与 Tailscale 路由上优先使用单次票据鉴权的全双工二进制 WebSocket（`POST /api/terminals/:id/stream-ticket` → `/api/terminals/:id/ws`，子协议 `ramulus-terminal-v1`），在单条连接上传输原生 UTF-8 PTY 输出、输入、窗口尺寸、心跳与信用 ACK 流控帧，不占用 HTTP/1.1 连接池；经由 Relay 或旧版 Host 时平滑回退至 SSE 与串行合批 HTTP 输入队列（`terminalInput`，致命写入失败时会拒绝队列中的后续输入）。

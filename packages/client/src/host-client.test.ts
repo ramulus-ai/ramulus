@@ -742,6 +742,58 @@ describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
     expect(new Headers(fetch.mock.calls[2]?.[1]?.headers).get("range")).toBe(`bytes=${block}-${2 * block - 1}`);
   });
 
+  it("isolates preview ETags from editor prefixes and clears both after a write", async () => {
+    const validators: (string | null)[] = [];
+    const file = { path: "a.json", size: 2, text: "{", truncated: true, version: "one" };
+    const client = clientFor(async (input, init) => {
+      if (init?.method === "PUT") return Response.json({ ...file, text: "{}", truncated: false, version: "two" });
+      const preview = new URL(String(input)).searchParams.get("preview") === "text";
+      const etag = preview ? '"one:preview"' : '"one"';
+      const validator = new Headers(init?.headers).get("if-none-match");
+      validators.push(validator);
+      return validator === etag
+        ? new Response(null, { status: 304, headers: { etag } })
+        : Response.json(preview ? { ...file, previewTail: "}" } : file, { headers: { etag } });
+    });
+    const read = (textPreview: boolean) => client.readFile("w1", "a.json", undefined, { textPreview });
+    for (let i = 0; i < 2; i++) {
+      expect((await read(false)).previewTail).toBeUndefined();
+      expect((await read(true)).previewTail).toBe("}");
+    }
+    await client.writeFile("w1", "a.json", "{}");
+    await read(false);
+    await read(true);
+    expect(validators).toEqual([null, null, '"one"', '"one:preview"', null, null]);
+  });
+
+  it("rejects partial full-asset reads while accepting a decoded compressed body", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response("part", { status: 206 }))
+      .mockResolvedValueOnce(new Response("part", { headers: { "content-range": "bytes 0-3/8" } }))
+      .mockResolvedValueOnce(new Response("part", { headers: { "content-length": "12" } }))
+      .mockResolvedValueOnce(
+        new Response("decoded", { headers: { "content-length": "12", "content-encoding": "gzip" } }),
+      );
+    const client = clientFor(fetch);
+    await expect(client.readAttachment!("att")).rejects.toMatchObject({ code: "invalid_preview" });
+    await expect(client.readFileThumbnail!("w1", "a.png")).rejects.toMatchObject({ code: "invalid_preview" });
+    await expect(client.getGenuiAsset!("g1", "image.png")).rejects.toMatchObject({ code: "invalid_preview" });
+    expect(await (await client.readAttachment!("att")).text()).toBe("decoded");
+  });
+
+  it("rejects a changed original size before buffering the response", async () => {
+    const response = new Response("changed", {
+      headers: { "content-type": "application/octet-stream", "content-length": "7" },
+    });
+    const read = vi.spyOn(response, "blob");
+    const client = clientFor(async () => response);
+    await expect(
+      client.readFilePreview("w1", "a.md", undefined, undefined, { download: true, expectedSize: 2 }),
+    ).rejects.toMatchObject({ code: "file_changed" });
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it("requests original archive bytes only for explicit downloads and rejects partial results", async () => {
     const bytes = new Uint8Array([80, 75, 0, 255]);
     const headers = { "content-type": "application/octet-stream", "content-length": "4" };
@@ -2207,9 +2259,9 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
 
     // Truncated thumbnail response (size !== content-length) fails cleanly instead of returning corrupt image bytes.
     truncatedThumb = true;
-    await expect(client.readFileThumbnail!("w1", "shot.png", { maxEdge: 320 })).rejects.toThrow(
-      /Incomplete thumbnail received/,
-    );
+    await expect(client.readFileThumbnail!("w1", "shot.png", { maxEdge: 320 })).rejects.toMatchObject({
+      code: "invalid_preview",
+    });
   });
 
   it("extends timeout budgets and sets x-ramulus-long-op for clone commands and library Git routes, and decodes git_clone SSE", async () => {

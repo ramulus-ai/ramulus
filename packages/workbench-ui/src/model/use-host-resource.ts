@@ -1,7 +1,7 @@
 // Shared React hook over HostStore.resources (ResourceCache):
 // synchronous frame-0 peek(), single-flight dedupe, silent SWR revalidation,
 // HostEvent invalidation subscriptions, and clean AbortController cancellation.
-import { type HostStore, isTransientHostReadError, type ResourceEntry } from "@ramulus/client";
+import { HostRequestError, type HostStore, isTransientHostReadError, type ResourceEntry } from "@ramulus/client";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { classifyUserError } from "../errors.ts";
 
@@ -22,6 +22,7 @@ export interface HostResourceState<T> {
   /** True when `data` is a retained value from a previous key while the current key is loading. */
   isPreviousData: boolean;
   error: string | null;
+  errorCode?: string;
   retryable?: boolean;
   refresh: (force?: boolean) => Promise<boolean>;
 }
@@ -32,6 +33,7 @@ interface FetchStatus {
   inFlight: boolean;
   refreshing: boolean;
   error: string | null;
+  errorCode?: string;
   retryable?: boolean;
 }
 
@@ -196,6 +198,7 @@ export function useHostResource<T>(
         inFlight: false,
         refreshing: false,
         error: keepCached ? null : problem.message,
+        ...(!keepCached && err instanceof HostRequestError ? { errorCode: err.code } : {}),
         retryable: problem.retryable,
       });
     };
@@ -288,6 +291,7 @@ export function useHostResource<T>(
     refreshing,
     isPreviousData: showingPrevious,
     error,
+    ...(error && status.errorCode ? { errorCode: status.errorCode } : {}),
     retryable: sameKey && status.retryable === true,
     refresh,
   };

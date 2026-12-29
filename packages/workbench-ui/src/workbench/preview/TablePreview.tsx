@@ -12,9 +12,11 @@ import { EmptyState } from "../../ui/EmptyState.tsx";
 import type { MenuItem } from "../../ui/overlays.tsx";
 import { clipTableBody } from "../../ui/table-scroll.ts";
 import { writeClipboardText } from "../actions.tsx";
-import { observeNonZeroElementRect, PreviewSkeleton, triggerBlobDownload } from "./Controls.tsx";
+import { observeNonZeroElementRect, PreviewPager, PreviewSkeleton, triggerBlobDownload } from "./Controls.tsx";
 import {
   buildSearchCorpus,
+  type CsvIndex,
+  csvPageText,
   editCsv,
   estimateColumnWidths,
   type ParsedCsvResult,
@@ -23,7 +25,7 @@ import {
 } from "./csv.ts";
 import { PreviewHeaderControls, usePreviewHeaderMenu } from "./header-slot.tsx";
 import { CSV_WORKER_THRESHOLD, parseCsvInWorker } from "./parse-client.ts";
-import { usePreviewPosition } from "./preview-position.ts";
+import { PreviewFileContext, usePreviewPosition } from "./preview-position.ts";
 import { MAX_TABLE_ROWS, type PreviewSheet, type TableCell } from "./table.ts";
 
 const VIRTUALIZE_THRESHOLD = 60;
@@ -103,7 +105,7 @@ function serializeMarkdownTable(headers: string[], rows: TableCell[][], colCount
   const cols = Array.from({ length: colCount }, (_, i) => esc(headers[i] ?? columnName(i)));
   const sep = cols.map(() => "---");
   const lines = [`| ${cols.join(" | ")} |`, `| ${sep.join(" | ")} |`];
-  for (const row of rows.slice(0, 500)) {
+  for (const row of rows) {
     lines.push(`| ${Array.from({ length: colCount }, (_, i) => esc(cellText(row[i]))).join(" | ")} |`);
   }
   return lines.join("\n");
@@ -113,6 +115,13 @@ interface PrecomputedSheetMetrics {
   sheet: PreviewSheet;
   searchCorpus: string[];
   colWidths: number[];
+}
+
+interface TablePagination {
+  page: number;
+  pages: number;
+  header: boolean | undefined;
+  change(page: number, header: boolean): void;
 }
 
 export function CsvPreview({
@@ -127,15 +136,30 @@ export function CsvPreview({
   onChange?: ((next: string) => void) | undefined;
 }) {
   const t = useT();
-  const isTsv = /\.tsv$/i.test(path);
-  const useSync = text.length <= CSV_WORKER_THRESHOLD || typeof Worker === "undefined";
+  const [navigation, setNavigation] = useState<{
+    path: string;
+    text: string;
+    index: CsvIndex;
+    page: number;
+    header: boolean;
+  } | null>(null);
+  const current = navigation?.path === path && navigation.text === text ? navigation : null;
+  const page = current?.page ?? 0;
+  const input = useMemo(() => (current ? csvPageText(text, current.index, current.page) : text), [current, text]);
+  const separator = current?.index.delimiter ?? (/\.tsv$/i.test(path) ? "\t" : "");
+  const useSync = input.length <= CSV_WORKER_THRESHOLD || typeof Worker === "undefined";
 
   const syncParsed = useMemo<ParsedCsvResult | null>(
-    () => (useSync ? parseCsvSync(text, path, isTsv) : null),
-    [useSync, text, path, isTsv],
+    () => (useSync ? parseCsvSync(input, path, separator) : null),
+    [useSync, input, path, separator],
   );
 
-  const [asyncParsed, setAsyncParsed] = useState<{ path: string; text: string; result: ParsedCsvResult } | null>(null);
+  const [asyncParsed, setAsyncParsed] = useState<{
+    path: string;
+    text: string;
+    paged: boolean;
+    result: ParsedCsvResult;
+  } | null>(null);
   const [parsing, setParsing] = useState(false);
 
   useEffect(() => {
@@ -145,22 +169,28 @@ export function CsvPreview({
     }
     const controller = new AbortController();
     setParsing(true);
-    void parseCsvInWorker(text, path, isTsv, controller.signal)
+    void parseCsvInWorker(input, path, separator, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        setAsyncParsed({ path, text, result: res });
+        setAsyncParsed({ path, text: input, paged: !!current, result: res });
         setParsing(false);
       })
       .catch(() => {
         if (controller.signal.aborted) return;
-        setAsyncParsed({ path, text, result: parseCsvSync(text, path, isTsv) });
+        setAsyncParsed({ path, text: input, paged: !!current, result: parseCsvSync(input, path, separator) });
         setParsing(false);
       });
     return () => controller.abort();
-  }, [useSync, text, path, isTsv]);
+  }, [useSync, input, path, separator, current]);
 
-  const activeParsed = useSync ? syncParsed : asyncParsed && asyncParsed.path === path ? asyncParsed.result : null;
-  const isParsing = !useSync && (parsing || !activeParsed || asyncParsed?.text !== text);
+  const activeParsed = useSync
+    ? syncParsed
+    : asyncParsed?.path === path &&
+        (asyncParsed.text === input ||
+          (editable && !current && !asyncParsed.paged && asyncParsed.result.index.starts.length === 1))
+      ? asyncParsed.result
+      : null;
+  const isParsing = !useSync && (parsing || !activeParsed || asyncParsed?.text !== input);
 
   const precomputed = useMemo<PrecomputedSheetMetrics | undefined>(
     () =>
@@ -183,17 +213,32 @@ export function CsvPreview({
   }
 
   const { sheet, hasQuoteWarning } = activeParsed;
+  const index = current?.index ?? activeParsed.index;
+  const paged = index.starts.length > 1;
   const onEdit =
-    editable && onChange && !sheet.limited && !hasQuoteWarning && !isParsing
+    editable && onChange && !sheet.limited && !paged && !hasQuoteWarning && !isParsing
       ? (edit: SheetEdit) => {
           const next = editCsv(text, activeParsed, edit);
           if (next !== text) onChange(next);
         }
       : undefined;
 
-  return (
+  const table = (
     <TablePreview
+      key={page}
       sheets={[sheet]}
+      pagination={
+        paged
+          ? {
+              page,
+              pages: index.starts.length,
+              header: current?.header,
+              change(next, header) {
+                if (next !== page) setNavigation({ path, text, index, page: next, header });
+              },
+            }
+          : undefined
+      }
       notice={hasQuoteWarning ? t("preview.csvWarning") : undefined}
       onEdit={onEdit}
       exportName={path.split("/").at(-1) ?? "table.csv"}
@@ -201,10 +246,13 @@ export function CsvPreview({
       parsing={isParsing}
     />
   );
+  // A saved scroll position belongs to the first page only.
+  return page ? <PreviewFileContext.Provider value={null}>{table}</PreviewFileContext.Provider> : table;
 }
 
 export function TablePreview({
   sheets,
+  pagination,
   notice,
   onEdit,
   exportName = "sheet.csv",
@@ -212,6 +260,7 @@ export function TablePreview({
   parsing = false,
 }: {
   sheets: PreviewSheet[];
+  pagination?: TablePagination | undefined;
   notice?: string | undefined;
   onEdit?: ((edit: SheetEdit) => void) | undefined;
   exportName?: string;
@@ -259,6 +308,7 @@ export function TablePreview({
         precomputed={precomputed?.sheet === sheet ? precomputed : undefined}
         parsing={parsing}
         sheetTabs={sheetTabsNode}
+        pagination={pagination}
       />
     </div>
   );
@@ -281,6 +331,7 @@ interface VisibleColumn {
 
 const SheetRow = memo(function SheetRow({
   rowIndex,
+  rowOffset,
   origRow,
   cells,
   visibleColumns,
@@ -298,6 +349,7 @@ const SheetRow = memo(function SheetRow({
   onCancelEdit,
 }: {
   rowIndex: number;
+  rowOffset: number;
   origRow: number;
   cells: TableCell[];
   visibleColumns: readonly VisibleColumn[];
@@ -317,7 +369,7 @@ const SheetRow = memo(function SheetRow({
   return (
     <tr className={rowIndex % 2 === 1 ? "is-alt" : undefined}>
       <th scope="row" className="num">
-        {origRow + 1}
+        {rowOffset + origRow + 1}
       </th>
       {hasLeftSpacer ? <td role="presentation" style={COL_SPACER_TD_STYLE} /> : null}
       {visibleColumns.map(({ col, style }) => {
@@ -388,6 +440,7 @@ function SheetGrid({
   precomputed,
   parsing = false,
   sheetTabs,
+  pagination,
 }: {
   sheet: PreviewSheet;
   notice?: string | undefined;
@@ -396,6 +449,7 @@ function SheetGrid({
   precomputed?: PrecomputedSheetMetrics | undefined;
   parsing?: boolean | undefined;
   sheetTabs?: React.ReactNode;
+  pagination?: TablePagination | undefined;
 }) {
   const t = useT();
   const locale = useLocale();
@@ -403,14 +457,16 @@ function SheetGrid({
   const scrollRef = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState("");
   const deferredFilter = useDeferredValue(filter);
-  const [useHeader, setUseHeader] = useState(() => detectHeaderRow(sheet.rows));
+  const rowOffset = (pagination?.page ?? 0) * (MAX_TABLE_ROWS - 1);
+  const [useHeader, setUseHeader] = useState(() => pagination?.header ?? detectHeaderRow(sheet.rows));
   const [sort, setSort] = useState<SortState | null>(null);
   const [selectedCell, setSelectedCell] = useState<{ origRow: number; col: number } | null>(null);
   const [editingCell, setEditingCell] = useState<{ origRow: number; col: number; draft: string } | null>(null);
 
   const needle = deferredFilter.trim().toLowerCase();
   const headerRow = useHeader ? sheet.rows[0] : undefined;
-  const dataStartIndex = useHeader ? 1 : 0;
+  // Subsequent pages repeat the original first record only for header display.
+  const dataStartIndex = useHeader || rowOffset ? 1 : 0;
 
   // Reuse worker-precomputed search corpus & column widths when available; otherwise compute once per sheet revision.
   const searchCorpus = useMemo(
@@ -635,7 +691,7 @@ function SheetGrid({
   };
 
   const activeCellValue = selectedCell ? cellText(sheet.rows[selectedCell.origRow]?.[selectedCell.col]) : "";
-  const activeCellCoord = selectedCell ? `${columnName(selectedCell.col)}${selectedCell.origRow + 1}` : "";
+  const activeCellCoord = selectedCell ? `${columnName(selectedCell.col)}${rowOffset + selectedCell.origRow + 1}` : "";
   const activeCellHeader = selectedCell && headerRow ? cellText(headerRow[selectedCell.col]) : "";
 
   const copyMarkdown = () => {
@@ -685,14 +741,17 @@ function SheetGrid({
     { sep: true },
     {
       label: t("preview.copyMarkdown"),
+      sub: needle
+        ? t("preview.tableFiltered", { shown: indexedRows.length, total: sheet.rows.length - dataStartIndex })
+        : t("preview.tableSize", { rows: indexedRows.length, cols: sheet.columns }),
+      disabled: parsing || !!notice || !indexedRows.length,
       icon: "copy",
       run: copyMarkdown,
     },
-    {
-      label: t("preview.downloadCsv"),
-      icon: "download",
-      run: exportCsv,
-    },
+    // The FileView download always saves the original. Never export a partial page as the entire file.
+    ...(!pagination && !sheet.limited && !parsing && !notice
+      ? [{ label: t("preview.downloadCsv"), icon: "download" as const, run: exportCsv }]
+      : []),
   ];
 
   usePreviewHeaderMenu("table", hasGridData ? buildTableMenu : null);
@@ -954,6 +1013,7 @@ function SheetGrid({
                         key={row.origRow}
                         rowIndex={vRow.index}
                         origRow={row.origRow}
+                        rowOffset={rowOffset}
                         cells={row.cells}
                         visibleColumns={visibleColumns}
                         hasLeftSpacer={leftColPad > 0}
@@ -989,6 +1049,7 @@ function SheetGrid({
                       key={origRow}
                       rowIndex={idx}
                       origRow={origRow}
+                      rowOffset={rowOffset}
                       cells={cells}
                       visibleColumns={visibleColumns}
                       hasLeftSpacer={leftColPad > 0}
@@ -1013,11 +1074,18 @@ function SheetGrid({
       </div>
 
       <div className="table-status" role="status" aria-live="off">
+        {pagination ? (
+          <PreviewPager
+            page={pagination.page + 1}
+            pages={pagination.pages}
+            onChange={(next) => pagination.change(next - 1, useHeader)}
+          />
+        ) : null}
         {sheetTabs}
         <span className="num table-status-size">
           {needle
             ? t("preview.tableFiltered", { shown: indexedRows.length, total: sheet.rows.length - dataStartIndex })
-            : t("preview.tableSize", { rows: sheet.rows.length, cols: sheet.columns })}
+            : t("preview.tableSize", { rows: sheet.rows.length - (rowOffset ? 1 : 0), cols: sheet.columns })}
         </span>
         {columnStats ? (
           <>

@@ -7283,8 +7283,10 @@ export function createApp(
   });
   app.get("/api/workspaces/:id/file", async (c) => {
     const reqPath = c.req.query("path") ?? "";
-    const content = await readText(fileSystemRoot(c, reqPath), reqPath);
-    const etag = `"${content.version}"`;
+    const content = await readText(fileSystemRoot(c, reqPath), reqPath, {
+      textPreview: c.req.query("preview") === "text",
+    });
+    const etag = `"${content.version}${content.previewTail === undefined ? "" : ":preview"}"`;
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return c.body(null, 304, { etag });
     }
@@ -8080,7 +8082,9 @@ export function createApp(
       const denied = resumeDenied(c);
       if (denied) return denied;
     }
+    const expectedVersion = download ? c.req.query("expectedVersion") : undefined;
     const result = await openPreviewRange(root, rel, c.req.raw.signal, {
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
       wantReprDigest,
       rangeHeader,
       ifNoneMatch,

@@ -2524,6 +2524,7 @@ export class MediaFetchScheduler {
   async load(params: {
     scope: CacheScope | null;
     key: string;
+    expectedSize?: number;
     priority: MediaPriority;
     fetcher: (signal: AbortSignal) => Promise<Blob>;
     signal?: AbortSignal;
@@ -2534,7 +2535,7 @@ export class MediaFetchScheduler {
     let task = this.byKey.get(fullKey);
     if (!task && scope) {
       const cached = await this.cache.getMedia(scope, key);
-      if (cached) return cached;
+      if (cached && (params.expectedSize === undefined || cached.size === params.expectedSize)) return cached;
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       task = this.byKey.get(fullKey);
     }
