@@ -2136,6 +2136,9 @@ export const de: Record<keyof typeof zhCN, string> = {
   "file.giveToAgent": "An Agent senden",
   "file.actions": "Dateiaktionen",
   "file.loading": "Wird gelesen…",
+  "file.browserNeedsPreview": "Lade zuerst die vollständige Vorschau.",
+  "file.openBrowserFailed":
+    "Die Datei konnte nicht im Browser geöffnet werden. Versuche es erneut oder lade die Datei herunter.",
   "file.error": "Diese Datei konnte nicht gelesen werden",
   "editor.redo": "Wiederholen",
   "editor.findReplace": "Suchen & ersetzen",

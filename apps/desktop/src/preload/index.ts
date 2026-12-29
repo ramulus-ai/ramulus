@@ -44,6 +44,7 @@ import type {
   DetectedLocalBrowser,
   ForwardedShortcutEvent,
   LocalNetworkTestResult,
+  OpenHtmlFileInput,
   ResolvedWindowAppearance,
   SaveClientFileMode,
   SaveClientFileResult,
@@ -193,6 +194,7 @@ export interface RamulusDesktopBridge {
   pickFolder(): Promise<string | null>;
   pickFolders(opts?: { defaultPath?: string }): Promise<string[]>;
   openExternal(url: string): Promise<void>;
+  openHtmlFile(input: OpenHtmlFileInput): Promise<boolean>;
   magpieApp(action: "check" | "open"): Promise<boolean>;
   openSystemPrivacySettings(pane: SystemPrivacyPane): Promise<boolean>;
   systemPermissions: WorkbenchSystemPermissionsAdapter;
@@ -360,6 +362,7 @@ const bridge: RamulusDesktopBridge = {
   pickFolder: () => ipcRenderer.invoke("ramulus:pick-folder"),
   pickFolders: (opts) => ipcRenderer.invoke("ramulus:pick-folders", opts),
   openExternal: (url) => ipcRenderer.invoke("ramulus:open-external", url),
+  openHtmlFile: (input) => ipcRenderer.invoke("ramulus:open-html-file", input),
   magpieApp: (action) => ipcRenderer.invoke("ramulus:magpie-app", action),
   openSystemPrivacySettings: (pane) => ipcRenderer.invoke("ramulus:open-system-privacy", pane),
   systemPermissions: {

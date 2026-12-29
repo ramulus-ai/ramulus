@@ -1111,6 +1111,10 @@ export interface WorkbenchComputerLiveAdapter {
   onEmergencyStop(listener: (event: ComputerLiveEmergencyStopPayload) => void): () => void;
 }
 
+/** Only a saved file on the Desktop's own Host can be opened in place. */
+export type OpenHtmlFileInput =
+  { kind: "local"; hostId: string; workspaceId: string; path: string } | { kind: "snapshot"; html: string };
+
 export interface WorkbenchPlatform {
   kind: PlatformKind;
   /** Build channel for isolated Nightly installations. Stable and Beta retain their existing update preferences. */
@@ -1127,6 +1131,8 @@ export interface WorkbenchPlatform {
   pickFolders?: (opts?: { defaultPath?: string }) => Promise<string[]>;
   /** Opens a URL outside the Workbench (system browser). Absent → a new browser tab where possible. */
   openExternal?: (url: string) => void;
+  /** Desktop-only HTML handoff. Never pass file URLs to the web-link bridge. */
+  openHtmlFile?: (input: OpenHtmlFileInput) => Promise<boolean>;
   magpieApp?: (action: "check" | "open") => Promise<boolean>;
   /** Opens a local OS privacy permission pane (e.g. macOS Accessibility or Screen Recording). Absent → unavailable. */
   openSystemPrivacySettings?: (pane: SystemPrivacyPane) => Promise<boolean>;

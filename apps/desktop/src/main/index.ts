@@ -1,12 +1,14 @@
 // Electron main process: window, navigation lockdown, narrow IPC capabilities, local Host,
 // system tray residency, Quick Entry companion, deep links, screen snap, updater, and diagnostics.
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { rename, stat, writeFile } from "node:fs/promises";
 import { homedir, release } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { createDesktopHostClient } from "@ramulus/client/desktop-main";
-import { parseRamulusUri, RAMULUS_URLS, RELEASE_POLICY_PUBLIC_KEY } from "@ramulus/core";
+import { companionFsWorkspaceId, parseRamulusUri, RAMULUS_URLS, RELEASE_POLICY_PUBLIC_KEY } from "@ramulus/core";
 import type { LocalHostOperation, LocalHostStatus } from "@ramulus/host-service";
 import { createLocalHostControl } from "@ramulus/host-service/client";
 import { installHangWatchdog } from "@ramulus/host-service/hang-watchdog";
@@ -1565,6 +1567,16 @@ handle(LIVE_CAPSULE_RENDERER_CHANNELS.update, (win, rawPatch: unknown) => {
 const fileIo = createDesktopFileIoController({
   desktopData,
   getDownloadsDir: () => app.getPath("downloads"),
+  openHtmlInBrowser: async (path) => {
+    if (process.platform === "darwin") {
+      // The default .html editor may differ from the user's browser.
+      const browser = await app.getApplicationInfoForProtocol("https:");
+      if (!isAbsolute(browser.path) || !browser.path.endsWith(".app")) throw new Error("Browser unavailable");
+      await promisify(execFile)("/usr/bin/open", ["-a", browser.path, path], { timeout: 10000 });
+      return;
+    }
+    await shell.openExternal(pathToFileURL(path).href);
+  },
   getLocalHostContext: async (): Promise<LocalHostFileContext | null> => {
     const [connection, status] = await Promise.all([localHost.connection(), localHost.status()]);
     if (!connection.token) return null;
@@ -1572,17 +1584,17 @@ const fileIo = createDesktopFileIoController({
     const client = createDesktopHostClient(connection);
     const snapshot = await client.snapshot(AbortSignal.any([shutdown.signal, AbortSignal.timeout(3000)]));
     if (snapshot.host.id !== status.instance.hostId || snapshot.host.instanceId !== status.instance.id) return null;
-    const workspacePaths = (snapshot.workspaces ?? [])
-      .filter((workspace) => workspace.hostId === snapshot.host.id && typeof workspace.path === "string")
-      .map((workspace) => workspace.path);
-    const companionWorkspacePaths = (snapshot.companions ?? [])
-      .filter(
-        (companion) =>
-          (!companion.hostId || companion.hostId === snapshot.host.id) &&
-          typeof companion.workspacePath === "string" &&
-          companion.workspacePath.length > 0,
-      )
-      .map((companion) => companion.workspacePath as string);
+    const workspaceRoots = new Map<string, string>();
+    for (const workspace of snapshot.workspaces ?? []) {
+      if (workspace.hostId === snapshot.host.id && typeof workspace.path === "string") {
+        workspaceRoots.set(workspace.id, workspace.path);
+      }
+    }
+    for (const companion of snapshot.companions ?? []) {
+      if ((!companion.hostId || companion.hostId === snapshot.host.id) && companion.workspacePath) {
+        workspaceRoots.set(companionFsWorkspaceId(companion.companionId), companion.workspacePath);
+      }
+    }
     const profileDirs = (snapshot.agentProfiles ?? [])
       .map((profile) => profile.directory)
       .filter((dir): dir is string => typeof dir === "string" && dir.length > 0);
@@ -1594,8 +1606,7 @@ const fileIo = createDesktopFileIoController({
     return {
       hostId: snapshot.host.id,
       baseUrl: connection.baseUrl,
-      workspacePaths,
-      companionWorkspacePaths,
+      workspaceRoots,
       profileDirs,
       agentConfigPaths,
     };
@@ -1646,6 +1657,8 @@ const fileIo = createDesktopFileIoController({
 handle("ramulus:reveal-path", async (win, path: unknown) => {
   await fileIo.revealPath(win, path);
 });
+
+handle("ramulus:open-html-file", (win, input: unknown) => fileIo.openHtmlFile(win, input));
 
 handle("ramulus:save-file", async (win, payload: unknown) => fileIo.saveFile(win, payload));
 

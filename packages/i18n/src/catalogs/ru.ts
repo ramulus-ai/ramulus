@@ -2165,6 +2165,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "file.giveToAgent": "Отправить агенту",
   "file.actions": "Действия с файлом",
   "file.loading": "Чтение…",
+  "file.browserNeedsPreview": "Сначала загрузите полный предпросмотр.",
+  "file.openBrowserFailed": "Не удалось открыть файл в браузере. Повторите попытку или скачайте файл.",
   "file.error": "Не удалось прочитать этот файл",
   "editor.redo": "Повторить",
   "editor.findReplace": "Найти и заменить",

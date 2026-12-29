@@ -2072,6 +2072,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "file.giveToAgent": "傳送給 Agent",
   "file.actions": "檔案操作",
   "file.loading": "正在讀取…",
+  "file.browserNeedsPreview": "請先載入完整預覽。",
+  "file.openBrowserFailed": "無法在瀏覽器中開啟。請再試一次或下載檔案。",
   "file.error": "無法讀取此檔案",
   "editor.redo": "重做",
   "editor.findReplace": "尋找與取代",
