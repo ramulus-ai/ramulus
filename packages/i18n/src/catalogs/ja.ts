@@ -2110,6 +2110,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "file.giveToAgent": "Agent に送る",
   "file.actions": "ファイル操作",
   "file.loading": "読み込み中…",
+  "file.browserNeedsPreview": "先にプレビュー全体を読み込んでください。",
   "file.openBrowserFailed": "ブラウザーで開けませんでした。もう一度試すか、ファイルをダウンロードしてください。",
   "file.error": "このファイルを読み込めませんでした",
   "editor.redo": "やり直す",

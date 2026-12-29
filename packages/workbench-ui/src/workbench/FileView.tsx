@@ -1630,8 +1630,7 @@ export function FileView({
               key={`open-html:${targetKey}`}
               ws={ws}
               path={path}
-              text={activeText}
-              truncated={read.content.truncated}
+              text={previewText}
               useDraft={Boolean(useDraft)}
             />
           ) : null}

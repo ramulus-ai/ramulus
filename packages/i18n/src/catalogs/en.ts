@@ -2252,6 +2252,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "file.giveToAgent": "Send to Agent",
   "file.actions": "File actions",
   "file.loading": "Reading…",
+  "file.browserNeedsPreview": "Load the full preview first.",
   "file.openBrowserFailed": "Couldn’t open the file in your browser. Try again or download the file.",
   "file.error": "This file could not be read",
   "editor.redo": "Redo",

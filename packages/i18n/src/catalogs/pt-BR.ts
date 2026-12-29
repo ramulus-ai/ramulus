@@ -2124,6 +2124,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "file.giveToAgent": "Enviar para o Agente",
   "file.actions": "Ações do arquivo",
   "file.loading": "Lendo…",
+  "file.browserNeedsPreview": "Carregue a prévia completa primeiro.",
   "file.openBrowserFailed": "Não foi possível abrir o arquivo no navegador. Tente novamente ou baixe o arquivo.",
   "file.error": "Não foi possível ler este arquivo",
   "editor.redo": "Refazer",

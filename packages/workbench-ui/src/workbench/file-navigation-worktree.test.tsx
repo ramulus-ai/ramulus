@@ -398,11 +398,25 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
       ctx.client.dispose();
     });
 
-    async function showHtml(kind: "desktop" | "web", local: boolean, truncated = false) {
+    async function showHtml(
+      kind: "desktop" | "web",
+      local: boolean,
+      preview: "small" | "complete" | "relay" = "small",
+    ) {
       const openHtmlFile = vi.fn(async () => true);
-      const readFilePreview = vi.fn(async () => new Blob(["<!doctype html><p>complete report</p>"]));
+      const blob = new Blob(["<p>complete report</p>"]);
+      const readFilePreview = vi.fn(async () => blob);
+      if (preview === "relay")
+        readFilePreview.mockRejectedValueOnce(new HostRequestError(413, "relay_large_media", "Relay"));
       ctx = makeTestShell({
-        readFile: async () => ({ path, text: "<p>disk", size: 7, truncated, version: "v1" }),
+        readFile: async () => ({
+          path,
+          text: preview === "small" ? "<p>disk" : "<p>complete",
+          size: preview === "small" ? 7 : blob.size,
+          truncated: preview !== "small",
+          ...(preview === "complete" ? { previewTail: " report</p>" } : {}),
+          version: "v1",
+        }),
       });
       Object.assign(ctx.api.platform, { kind, ...(kind === "desktop" ? { openHtmlFile } : {}) });
       Object.assign(ctx.store, { isLocalResource: () => local });
@@ -450,43 +464,37 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
       expect(ctx.api.platform.openExternal).not.toHaveBeenCalled();
     });
 
-    it("reads the full remote HTML only on demand, and can retry after a failed read", async () => {
-      const { ws, button, openHtmlFile, readFilePreview } = await showHtml("desktop", false, true);
-      expect(readFilePreview).not.toHaveBeenCalled();
-      readFilePreview.mockRejectedValueOnce(new Error("disconnected"));
+    it("reuses a complete remote preview and can retry a failed browser launch without downloading it", async () => {
+      const { button, openHtmlFile, readFilePreview } = await showHtml("desktop", false, "complete");
+      openHtmlFile.mockResolvedValueOnce(false);
       fireEvent.click(button);
       await waitFor(() =>
         expect(ctx.toast).toHaveBeenCalledWith(ctx.i18n.t("file.openBrowserFailed"), { kind: "err" }),
       );
-      expect(openHtmlFile).not.toHaveBeenCalled();
       fireEvent.click(button);
-      expect(readFilePreview).toHaveBeenLastCalledWith(ws, path, undefined, undefined, {
-        download: true,
-        allowLarge: true,
+      expect(openHtmlFile).toHaveBeenCalledTimes(2);
+      expect(openHtmlFile).toHaveBeenLastCalledWith({
+        kind: "snapshot",
+        html: expect.stringMatching(/Content-Security-Policy.*<p>complete report<\/p>$/),
       });
-      await waitFor(() =>
-        expect(openHtmlFile).toHaveBeenCalledExactlyOnceWith({
-          kind: "snapshot",
-          html: expect.stringMatching(/Content-Security-Policy.*<p>complete report<\/p>$/),
-        }),
-      );
+      expect(readFilePreview).not.toHaveBeenCalled();
     });
 
-    it("closes only the reserved blank tab when loading fails", async () => {
-      const { button, readFilePreview } = await showHtml("web", false, true);
-      const tab = { document: document.implementation.createHTMLDocument(), opener: window, close: vi.fn() };
-      const open = vi.spyOn(globalThis, "open").mockReturnValue(tab as unknown as Window);
-      try {
-        readFilePreview.mockRejectedValue(new Error("disconnected"));
-        fireEvent.click(button);
-        await waitFor(() => expect(tab.close).toHaveBeenCalledTimes(1));
-        fireEvent.click(button);
-        tab.document = document.implementation.createHTMLDocument("Another page");
-        await waitFor(() => expect(ctx.toast).toHaveBeenCalledTimes(2));
-        expect(tab.close).toHaveBeenCalledTimes(1);
-      } finally {
-        open.mockRestore();
-      }
+    it("waits for Relay consent and opens the verified revision without another read", async () => {
+      const { button, openHtmlFile, readFilePreview } = await showHtml("desktop", false, "relay");
+      const consent = await screen.findByRole("button", { name: ctx.i18n.t("preview.relayLargeMediaLoad") });
+      expect(button.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(button);
+      expect(openHtmlFile).not.toHaveBeenCalled();
+      expect(readFilePreview).toHaveBeenCalledTimes(1);
+      fireEvent.click(consent);
+      await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+      fireEvent.click(button);
+      expect(openHtmlFile).toHaveBeenCalledExactlyOnceWith({
+        kind: "snapshot",
+        html: expect.stringContaining("<p>complete report</p>"),
+      });
+      expect(readFilePreview).toHaveBeenCalledTimes(2);
     });
 
     it("reports blocked popups and opens complete text in an isolated browser tab without another read", async () => {

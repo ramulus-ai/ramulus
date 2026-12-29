@@ -2094,6 +2094,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "file.giveToAgent": "Agent에게 보내기",
   "file.actions": "파일 작업",
   "file.loading": "읽는 중…",
+  "file.browserNeedsPreview": "먼저 전체 미리보기를 불러오세요.",
   "file.openBrowserFailed": "브라우저에서 열 수 없습니다. 다시 시도하거나 파일을 다운로드하세요.",
   "file.error": "이 파일을 읽을 수 없습니다",
   "editor.redo": "다시 실행",
