@@ -207,12 +207,13 @@ mod tests {
         }
     }
 
-    /// A shell that runs `setup`, then waits about 10 s to be signalled.
-    /// Returns once `setup` has taken effect.
+    /// Keep the shell waiting in a builtin so killing it cannot orphan a
+    /// subprocess. Dropping the child handle also closes the input pipe.
     fn waiting_shell(setup: &str) -> Child {
-        let script = format!("{setup} echo ready; for _ in $(seq 100); do sleep 0.1; done");
+        let script = format!("{setup} echo ready; read -r line");
         let mut child = Command::new("/bin/sh")
             .args(["-c", &script])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
