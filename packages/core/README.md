@@ -54,7 +54,15 @@ Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer
 
 `BrowserCursorEvent` describes an Agent action at normalized viewport coordinates for one session and control lease. `agentCursorLabel` prefers an explicit task title and excludes default prompt-derived Agent titles. `ComputerCursorSettings.idle` is optional. Omission means 30 seconds, `short` means 15 seconds and `control` keeps the cursor visible until control ends.
 
+A completed Companion Plan run records handoff to the Companion. Chat publication is tracked by `CompanionTurn.publicDelivery`. The optional fields `CompanionTriggerRun.quietAction` and `WorkRun.companionQuietAction` distinguish silence from a deferred digest. A digest can link its original trigger receipts through `CompanionTriggerRun.digestOf`. Older records may omit these fields.
+
+An optional `CompanionMemoryRun.restoreScope` of `archive_entry` means rollback restores only one forgotten note and preserves other notes in the same archive. The Host uses the private snapshot manifest to apply the restore. Older records keep the file-level warning.
+
 The optional `CompanionWorkerSession.originMessageId` identifies the public message at dispatch on a chat or CLI Main turn. Legacy records, manually started Workers and background launches can omit it.
+
+`companion.send` accepts an optional `expectedTurnId` for steering. A supporting Host queues a new turn if the target has changed. A withdrawal succeeds only when the accepted `companion.turn.cancel` receipt names the requested turn and reports `withdrawn` as `"true"`.
+
+For an unknown outcome, `companion.turn.check` can return `checkedCompanionId` for an eligible user request or `retryTurnId` for an existing retry. After explicit consent, send the check command ID as `confirmedCheckId` on `companion.turn.retry` under the same authority. Ordinary failed turns do not require this optional field. Older Hosts can ignore these fields. Upgrade the Host before relying on the new checks.
 
 `companion.matter.update` accepts an optional `expectedVersion` from a complete Companion file read. A supporting Host rejects a stale edit with `conflict`. Existing callers may omit the field. The `notes` field contains the Markdown body only.
 
@@ -233,6 +241,10 @@ Archive controls can query a single Agent or build one schedule-blocker index fo
 GenUI contracts (`genui.ts`, `genui-stream.ts`) define Host-owned inline visual surface metadata, limits (`512 KiB`, max 8 surfaces per message), offline library IDs (`chart`, `d3`, `katex`, `marked`, `react`, `three`), `::genui{...}` directive formatting and parsing, linear streaming HTML/CSS/SVG stabilization (`stabilizeStreamingHtml`, `stabilizeStreamingSvg`, `extractCompleteCssPrefix`), and structural completeness validation (`checkGenuiCompleteness`).
 
 Workspace, project, coordination, terminal, browser, computer, Spec, plan and run URIs preserve an explicit `hostId` in the `host` query parameter. Links without a Host keep their original form. A copied resource ID is local to its Host. Directory epochs and grant IDs stay out of shared links.
+
+Terminal replay cursors count UTF-16 units in the original PTY output, including filtered device queries and excluding mode restoration sequences. A successful process restart keeps the terminal ID and increments `TerminalInfo.generation`. Clients discard prior cursors when this value changes. Older Hosts can omit the field, so clients also reset on a successful local restart. A Host advertises exact per-frame cursors with `TerminalStreamTicket.rawReplayCursors`. For older direct connections the Client uses the single SSE replay event and HTTP input so a disconnect cannot persist an estimated intermediate cursor.
+
+`ToolOutputChunk.offset` and `nextOffset` are byte positions in the original UTF-8 output. Continue from the exclusive `nextOffset` when `hasMore` is true. The field is optional for compatibility with older Hosts.
 
 File and diff links preserve the workspace and optional Host. A file fragment such as `#L18C7-L26` carries the starting line and column and the last line. Artifact links preserve the Companion ID. Encoded spaces, parentheses and non-ASCII characters round-trip as path data.
 

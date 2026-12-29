@@ -1,8 +1,9 @@
-export type JsonValidation = { valid: true; value: unknown } | { valid: false; error: string; line?: number };
+export type JsonValidation =
+  { valid: true; value: unknown; source: string } | { valid: false; error: string; line?: number };
 
 export function validateJson(text: string): JsonValidation {
   try {
-    return { valid: true, value: JSON.parse(text) };
+    return { valid: true, value: JSON.parse(text), source: text };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const lineColumn = /\bline (\d+) column\b/i.exec(message);
@@ -18,9 +19,26 @@ export function validateJson(text: string): JsonValidation {
 
 export function formatParsedJson(parsed: JsonValidation, minify = false): string | null {
   if (!parsed.valid) return null;
-  try {
-    return `${JSON.stringify(parsed.value, null, minify ? undefined : 2)}\n`;
-  } catch {
-    return null;
+  // The validated object has already lost duplicate keys, numeric precision and
+  // original escape sequences. Only rewrite whitespace between source tokens.
+  const newline = parsed.source.match(/\r\n?|\n/)?.[0] ?? "\n";
+  let output = "";
+  let previous = "";
+  let depth = 0;
+  for (const [token] of parsed.source.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\],:]|[^\s{}[\],:"]+/g)) {
+    if (!minify) {
+      const close = token === "}" || token === "]";
+      const afterOpen = previous === "{" || previous === "[";
+      if (close) depth--;
+      if (previous === ":") output += " ";
+      else if (previous === "," || close !== afterOpen) {
+        // Bound indentation growth for deeply nested input.
+        output += newline + "  ".repeat(Math.min(depth, 64));
+      }
+      if (token === "{" || token === "[") depth++;
+    }
+    output += token;
+    previous = token;
   }
+  return output + newline;
 }

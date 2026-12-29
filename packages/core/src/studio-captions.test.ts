@@ -1,6 +1,11 @@
 import { expect, it } from "vitest";
 import { type StudioClip, StudioSpeech, StudioTimeline, studioDuration } from "./studio.ts";
-import { studioCaptionAlignment, studioCaptionPages, studioCaptionPosition } from "./studio-captions.ts";
+import {
+  studioCaptionAlignment,
+  studioCaptionForRange,
+  studioCaptionPages,
+  studioCaptionPosition,
+} from "./studio-captions.ts";
 import { studioProtectionReduced } from "./studio-effects.ts";
 import { studioApplyStyle, studioStyleFrom } from "./studio-style.ts";
 import { studioCutSentence, studioReviewTranscript, studioTranscriptSuggestions } from "./studio-transcript.ts";
@@ -68,7 +73,7 @@ it("maps verified mixed-language words through source trim and rate, leaving rea
   expect(studioCaptionPages({ ...clip, startMs: 1300 }, input.speech, style, 30, 36)[0]?.runs[0]).toMatchObject({
     from: 0,
     to: 3,
-    mark: { offset: 5 },
+    mark: { offset: 0 },
   });
   for (const words of [
     [
@@ -86,6 +91,32 @@ it("maps verified mixed-language words through source trim and rate, leaving rea
   expect(studioCaptionAlignment({ ...clip, caption: "Open 3" }, input.speech)).toBeUndefined();
   expect(studioCaptionPages(clip, [], style, 30, 60)[0]?.runs).toEqual([{ from: 0, to: 60 }]);
   expect(studioCaptionPages(clip, input.speech, undefined, 30, 60)[0]?.runs).toEqual([{ from: 0, to: 60 }]);
+});
+
+it("slices the source text and marks together for a saved trim, with or without word emphasis", () => {
+  const right = { ...clip, startMs: 1100 };
+  for (const emphasis of [true, false]) {
+    const pages = studioCaptionPages(right, input.speech, { emphasis }, 30, 42);
+    expect(pages.map((p) => p.lines)).toEqual([["um 保存。"]]);
+    expect(pages.flatMap((p) => p.runs.flatMap((r) => r.mark?.offset ?? []))).toEqual(emphasis ? [0, 3] : []);
+  }
+  expect(studioCaptionPages({ ...right, endMs: 1200 }, input.speech, style, 30, 3)).toEqual([]);
+  expect(studioCaptionForRange({ ...right, caption: "um 保存。" }, input.speech, clip)?.text).toBe(sentence.text);
+  expect(studioCaptionForRange(clip, input.speech, { startMs: 1100, endMs: 1400 })?.text).toBe("um");
+  expect(studioCaptionPages({ ...right, caption: "My correction" }, input.speech, style, 30, 42)).toEqual([
+    { from: 0, to: 42, lines: ["My correction"], runs: [{ from: 0, to: 42 }] },
+  ]);
+  for (const cues of [
+    [],
+    [{ ...sentence, words: undefined }],
+    [{ ...sentence, take: "another" }],
+    [{ ...sentence, words: sentence.words?.slice(1) }],
+    [sentence, sentence],
+  ]) {
+    expect(studioCaptionPages(right, cues, style, 30, 42)).toEqual([
+      { from: 0, to: 42, lines: [sentence.text], runs: [{ from: 0, to: 42 }] },
+    ]);
+  }
 });
 
 it("keeps rejected items dismissed after serialization and trims only the timed filler on acceptance", () => {

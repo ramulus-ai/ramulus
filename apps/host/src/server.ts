@@ -5971,7 +5971,7 @@ export function createApp(
     const agent = agentPrincipalOf(c);
     const companion = companionPrincipalOf(c);
     if (companion)
-      return c.json(visibleReports(reports, (id) => host.agentAccess.companionAgentVisible(companion, id)));
+      return c.json(reports.filter((report) => host.agentAccess.companionReportVisible(companion, report)));
     if (device) return c.json(visibleReports(reports, (id) => visibleAgent(host, device, id)));
     if (agent)
       return c.json(visibleReports(reports, (id) => host.agentAccess.agentVisible(agent, id), agent.rootAgentId));

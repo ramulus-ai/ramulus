@@ -24,11 +24,13 @@ export function CompanionExecutorSettings({
   executors,
   workspaceId,
   disabled,
+  mainOnly = false,
   onSave,
 }: {
   hostId: string;
   defaults: HostCompanionDefaults | null;
-  config: CompanionInstanceConfig | null;
+  config: Pick<CompanionInstanceConfig, "mainExec" | "workerExec"> | null;
+  mainOnly?: boolean;
   executors: readonly ExecutorInfo[];
   workspaceId: string;
   disabled: boolean;
@@ -39,7 +41,8 @@ export function CompanionExecutorSettings({
   const { target, memory, preferences, supported } = useCompanionModelPreferences(hostId);
   // A model pick can be followed by several effort changes in the same open popover.
   const pending = useRef(Promise.resolve());
-  return (["main", "worker"] as const).map((role) => {
+  const roles: readonly ("main" | "worker")[] = mainOnly ? ["main"] : ["main", "worker"];
+  return roles.map((role) => {
     const main = role === "main";
     const spec = main ? config?.mainExec : config?.workerExec;
     const overridden = spec?.mode === "override";

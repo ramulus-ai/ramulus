@@ -1,0 +1,419 @@
+// @vitest-environment happy-dom
+import { createHostStore, HostRequestError } from "@ramulus/client";
+import { CompanionPublicMessage, NotificationRecord } from "@ramulus/core";
+import { createI18n, translate } from "@ramulus/i18n";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { afterEach, expect, it, vi } from "vitest";
+import { companionDestination } from "../destinations/companion.tsx";
+import { CompanionTabRender, CompanionTopActions } from "../destinations/companion-views.tsx";
+import { createFixtureClient } from "../fixtures/index.ts";
+import { HostProvider } from "../host.tsx";
+import { I18nProvider } from "../i18n.tsx";
+import { webPlatform } from "../platform.ts";
+import { createShellApi, type ShellApi } from "../shell/api.ts";
+import { type FormTier, ShellContext, TabVisibilityContext, useSyncShellFormTier } from "../shell/context.ts";
+import { createGroup } from "../state/layout.ts";
+import { createUiStore, UiContext } from "../state/ui-store.ts";
+import { type MenuItem, OverlayProvider, type Overlays } from "../ui/overlays.tsx";
+import { normalizeDeepLink } from "../Workbench.tsx";
+import { createWorkbenchActions } from "../workbench/actions.tsx";
+import { CompanionList } from "./CompanionList.tsx";
+import { CompanionTalkView } from "./CompanionTalkView.tsx";
+import { toCompanionRef } from "./companion-ref.ts";
+import { companionTalkKey, companionTurnKey, openCompanionNotification, openCompanionViewTab } from "./keys.ts";
+import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
+import { useCompanionDelegations, useCompanionMatters, useCompanionVoice } from "./use-companion.ts";
+
+const owner = "companion-ramulus";
+const other = "companion-owl";
+const disposers: (() => void)[] = [];
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  while (disposers.length) disposers.pop()?.();
+  localStorage.clear();
+});
+
+async function setup(tier: FormTier = "wide", locale: "en" | "zh-CN" = "en") {
+  const client = createFixtureClient({ latencyMs: 0, script: false });
+  const host = createHostStore(client, { treeCacheKey: null });
+  const ui = createUiStore(null);
+  disposers.push(() => {
+    host.stop();
+    client.dispose();
+    ui.dispose();
+  });
+  host.start();
+  await waitFor(() => expect(host.getState().connection).toBe("live"));
+  const companion = host.getState().companions.find((c) => c.companionId === owner)!;
+  const i18n = createI18n(locale);
+  ui.getState().set(() => ({
+    companionPreviewAccepted: true,
+    selectedCompanionRef: toCompanionRef(companion),
+    dest: "companion",
+    companionView: "talk",
+    right: false,
+    mobileView: "detail",
+  }));
+  const menu = vi.fn<Overlays["menu"]>(() => () => {});
+  const api = createShellApi({
+    host,
+    ui,
+    dests: { companion: companionDestination } as ShellApi["dests"],
+    t: (key, values) => translate(i18n, key, values),
+    platform: webPlatform(),
+    actions: createWorkbenchActions,
+    overlays: { menu, hasOverlay: () => false, toast: vi.fn() } as unknown as Overlays,
+  });
+  function Wrapper({ children }: { children: ReactNode }) {
+    useSyncShellFormTier(api, tier);
+    return (
+      <I18nProvider i18n={i18n}>
+        <HostProvider store={host}>
+          <UiContext.Provider value={ui}>
+            <OverlayProvider>
+              <ShellContext.Provider value={api}>{children}</ShellContext.Provider>
+            </OverlayProvider>
+          </UiContext.Provider>
+        </HostProvider>
+      </I18nProvider>
+    );
+  }
+  return {
+    api,
+    host,
+    ui,
+    menu,
+    companion,
+    client: client.companion!,
+    mount: (child: ReactNode) => render(child, { wrapper: Wrapper }),
+  };
+}
+
+it("reuses a fresh delegation list between panels but rechecks on explicit refresh", async () => {
+  const { client, mount, host } = await setup("mobile");
+  const read = vi.spyOn(client, "delegations").mockResolvedValue([]);
+  function Reader() {
+    const { refresh } = useCompanionDelegations(owner);
+    return (
+      <button type="button" onClick={() => void refresh()}>
+        Refresh
+      </button>
+    );
+  }
+  const result = mount(<Reader />);
+  await waitFor(() => expect(host.getState().companionDelegations?.[owner]).toEqual([]));
+  result.rerender(<Reader key="work" />);
+  await act(async () => {});
+  expect(read).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+});
+
+function MatterReader({ id = owner }: { id?: string }) {
+  const { matters, hasData, loading, error, refresh } = useCompanionMatters(id);
+  return (
+    <button type="button" onClick={() => void refresh()}>
+      {hasData ? matters.map((m) => m.status).join(",") || "empty" : loading ? "loading" : "idle"}
+      {error ? " failed" : ""}
+    </button>
+  );
+}
+
+it.each(["mobile", "medium-sheet"] as const)(
+  "loads Work on first %s reveal and shares reads with Talk",
+  async (tier) => {
+    const { api, ui, client, mount } = await setup(tier);
+    const read = vi.spyOn(client, "matters");
+    const ctx = mount(
+      <>
+        <MatterReader />
+        <MatterReader />
+      </>,
+    );
+    expect(screen.getAllByText("idle")).toHaveLength(2);
+    expect(read).not.toHaveBeenCalled();
+    act(() => api.setRtab("work"));
+    expect(ui.getState()).toMatchObject({ right: false, rightSheet: true });
+    expect(screen.getAllByText("loading")).toHaveLength(2);
+    expect(await screen.findAllByText(/blocked/)).toHaveLength(2);
+    expect(read).toHaveBeenCalledExactlyOnceWith(owner);
+    ctx.rerender(
+      <TabVisibilityContext.Provider value={true}>
+        <MatterReader id={other} />
+      </TabVisibilityContext.Provider>,
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+    ctx.rerender(<MatterReader id={other} />);
+    expect(await screen.findByText("empty")).toBeTruthy();
+    expect(read).toHaveBeenLastCalledWith(other);
+  },
+);
+
+it("offers a retry on a failed first read and keeps cached matters through a reconnect", async () => {
+  const { api, host, client, mount } = await setup("medium-sheet");
+  const read = vi.spyOn(client, "matters").mockRejectedValueOnce(new Error("Failed to fetch"));
+  const ctx = mount(<MatterReader />);
+  act(() => api.setRtab("work"));
+  fireEvent.click(await screen.findByText("idle failed"));
+  expect(await screen.findByText(/blocked/)).toBeTruthy();
+  const offline = vi.spyOn(host, "getState").mockReturnValue({ ...host.getState(), connection: "reconnecting" });
+  ctx.rerender(<MatterReader />);
+  expect(screen.getByText(/blocked.*failed/)).toBeTruthy();
+  offline.mockRestore();
+  read.mockResolvedValueOnce([]);
+  ctx.rerender(<MatterReader />);
+  expect(await screen.findByText("empty")).toBeTruthy();
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
+function submenu(item: MenuItem) {
+  return typeof item.submenu === "function" ? item.submenu() : (item.submenu ?? []);
+}
+
+it.each(["wide", "medium-dock", "mobile"] as const)("keeps one primary Memory destination on %s", async (tier) => {
+  const { api, menu, mount, companion } = await setup(tier, "zh-CN");
+  function Phone() {
+    const voice = useCompanionVoice();
+    return (
+      <MobileCompanionHeader
+        companion={companion}
+        turns={[]}
+        phase={null}
+        hostState={{ connection: "live" }}
+        pendingPermissions={0}
+        quiet={false}
+        voice={voice}
+        messages={[]}
+        onBack={vi.fn()}
+        onSearch={vi.fn()}
+      />
+    );
+  }
+  const phone = tier === "mobile";
+  const ctx = mount(phone ? <Phone /> : <CompanionTopActions tabKey={companionTalkKey(owner)} />);
+  fireEvent.click(ctx.container.querySelector(phone ? ".companion-mobile-identity" : '[aria-haspopup="menu"]')!);
+  const items = menu.mock.calls[0]![1];
+  expect(items.slice(0, 3).map((item) => item.label)).toEqual(["事项", "提醒", "记忆"]);
+  expect(items.filter((item) => item.label === "记忆")).toHaveLength(1);
+  expect(items.every((item) => !item.preview)).toBe(true);
+  const copies = submenu(items.find((item) => item.label === "复制信息")!);
+  expect(copies.some((item) => item.preview === companion.workspacePath)).toBe(true);
+  expect(copies.some((item) => item.preview?.startsWith("ramulus://"))).toBe(true);
+  act(() => items[2]!.run?.());
+  expect(api.activeKey()).toBe(`companion-memory:${owner}`);
+  if (!phone) {
+    const summaries = submenu(items.find((item) => item.label === "工作区与详情")!);
+    act(() => summaries.find((item) => item.label === "记忆摘要")!.run?.());
+    expect(api.ui.getState().rtab.companion).toBe("memory");
+    expect(api.activeKey()).toBe(`companion-memory:${owner}`);
+  }
+});
+
+it("dismisses the navigation sheet for both rows and pins, preserving each group and draft", async () => {
+  const { ui, api, mount } = await setup("medium-sheet");
+  const groups = {
+    [`companion@${owner}`]: createGroup([companionTalkKey(owner), `companion-memory:${owner}`]),
+    [`companion@${other}`]: createGroup([companionTalkKey(other), `companion-settings:${other}`]),
+  };
+  const drafts = { [`companion-main:${owner}`]: "A", [`companion-main:${other}`]: "B" };
+  ui.getState().set(() => ({ sheet: true, browsing: "companion", groups, drafts, left: true }));
+  const focus = vi.spyOn(api, "focusComposer");
+  const { container } = mount(
+    <>
+      <CompanionList />
+      <input className="composer-editor" />
+    </>,
+  );
+  const owl = container.querySelector<HTMLButtonElement>(".companion-row[aria-label^='Owl']")!;
+  fireEvent.click(owl);
+  expect(ui.getState()).toMatchObject({
+    sheet: false,
+    browsing: null,
+    left: true,
+    selectedCompanionRef: { companionId: other },
+  });
+  await waitFor(() => expect(document.activeElement).toBe(container.querySelector(".composer-editor")));
+  act(() => ui.getState().set(() => ({ sheet: true })));
+  fireEvent.click(container.querySelector(".companion-pin-tile")!);
+  await waitFor(() => expect(focus).toHaveBeenCalledTimes(2));
+  expect(ui.getState()).toMatchObject({ sheet: false, groups, drafts, selectedCompanionRef: { companionId: owner } });
+  fireEvent.click(owl);
+  expect(ui.getState().left).toBe(true);
+  expect(focus).toHaveBeenCalledTimes(2);
+});
+
+function mockTranscriptSize() {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 390, 600));
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(120);
+}
+
+it("switches the transcript and reply to the notification target without losing previews or other drafts", async () => {
+  const { api, ui, companion, host, mount } = await setup("medium-sheet");
+  mockTranscriptSize();
+  const preview = { [owner]: "bilingual-docs-sync" };
+  ui.getState().set(() => ({
+    matterPreview: preview,
+    companionTalkTargets: { [owner]: "release-readiness", [other]: "another" },
+  }));
+  const send = vi.spyOn(host, "sendCompanionOutbox");
+  const ctx = mount(<CompanionTalkView />);
+  const conversation = () => host.getState().companionConversations?.[owner];
+  await waitFor(() => expect(conversation()?.matterId).toBe("mat-release"));
+  act(() => openCompanionNotification(api, companion, {}));
+  await waitFor(() => expect(conversation()?.messages.some((msg) => msg.matterId === null)).toBe(true));
+  expect(ctx.container.querySelector(".companion-matter-banner")).toBeNull();
+  expect(ui.getState()).toMatchObject({
+    companionTalkTargets: { [owner]: null, [other]: "another" },
+    matterPreview: preview,
+  });
+  const editor = ctx.container.querySelector(".composer-editor")!;
+  fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Main reply" }));
+  await waitFor(() => expect(editor.textContent).toBe("Main reply"));
+  fireEvent.click(ctx.container.querySelector(".composer .send.morph")!);
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(send.mock.calls[0]![1].matterId).toBeUndefined();
+  const url = `ramulus://matter/mat-tablet?companion=${owner}&host=local`;
+  expect(normalizeDeepLink({ url })).toEqual({ url });
+  const notification = normalizeDeepLink({ url, notificationId: "tablet-alert" });
+  expect(notification).toMatchObject({ hostId: "local", companionId: owner });
+  act(() => openCompanionNotification(api, companion, notification));
+  await waitFor(() => expect(conversation()?.matterId).toBe("mat-tablet"));
+  expect(ctx.container.querySelector(".companion-matter-banner")?.textContent).toContain("tablet-e2e-timeout");
+  act(() => openCompanionViewTab(api, "matters", { companionId: owner, matterSlug: "release-readiness" }));
+  expect(ui.getState().companionTalkTargets[owner]).toBe("mat-tablet");
+});
+
+it("matches a legacy message notification only within the owning Companion and Host", async () => {
+  const { api, host, ui, companion } = await setup();
+  await host.loadCompanionMessages!(owner);
+  const conversation = host.getCompanionConversation!(owner)!;
+  const message = conversation.messages.find((m) => m.matterId === "mat-tablet")!;
+  const record = NotificationRecord.parse({
+    id: "alert",
+    kind: "companion.message",
+    priority: "normal",
+    title: companion.name,
+    hostId: companion.hostId,
+    companionId: owner,
+    deepLink: `ramulus://companion/${companion.hostId}/${owner}`,
+    groupKey: `companion.message:${owner}:${message.messageId}`,
+    createdAt: message.createdAt,
+    updatedAt: message.createdAt,
+  });
+  const state = host.getState();
+  const snapshot = vi.spyOn(host, "getState").mockReturnValue({ ...state, notifications: [record] });
+  openCompanionNotification(api, companion, { notificationId: record.id });
+  expect(ui.getState().companionTalkTargets[owner]).toBe(message.matterId);
+  snapshot.mockRestore();
+  await host.loadCompanionMessages!(owner, { matterId: "mat-release" });
+  expect(host.getCompanionConversation!(owner)!.messages).not.toContainEqual(message);
+  const scope = { hostId: companion.hostId, dataEpoch: companion.dataEpoch, grantId: "grant-1" };
+  const currentScope = vi.spyOn(host, "scopeForResource").mockReturnValue(scope);
+  await host.cache!.putCompanionMessages!(scope, { ...conversation, companionId: owner });
+  const filtered = host.getState();
+  const alerts = vi.spyOn(host, "getState").mockReturnValue({ ...filtered, notifications: [record] });
+  openCompanionNotification(api, companion, { matterId: "mat-release" });
+  openCompanionNotification(api, companion, { notificationId: record.id });
+  expect(ui.getState().companionTalkTargets[owner]).toBe(message.matterId);
+  currentScope.mockReturnValue({ ...scope, grantId: "grant-2" });
+  openCompanionNotification(api, companion, { notificationId: record.id });
+  expect(ui.getState().companionTalkTargets[owner]).toBeNull();
+  currentScope.mockReturnValue(scope);
+  alerts.mockReturnValue({ ...filtered, notifications: [{ ...record, hostId: "another-host" }] });
+  openCompanionNotification(api, companion, { notificationId: record.id });
+  expect(ui.getState().companionTalkTargets[owner]).toBeNull();
+  openCompanionNotification(api, companion, { matterSlug: "release-readiness" });
+  expect(ui.getState().companionTalkTargets[owner]).toBe("release-readiness");
+  openCompanionNotification(api, companion, { deepLink: `ramulus://matter/mat-tablet?companion=${other}` });
+  expect(ui.getState().companionTalkTargets[owner]).toBeNull();
+});
+
+it("reads the 41st turn directly, refreshes its trace, and recovers from an unavailable log", async () => {
+  const { client, host, mount } = await setup();
+  const [sample] = await client.turns(owner);
+  const history = Array.from({ length: 41 }, (_, i) => ({ ...sample!, turnId: `run-${41 - i}` }));
+  const list = vi
+    .spyOn(client, "turns")
+    .mockImplementation(async (_, opts) => history.slice(0, opts && "limit" in opts ? opts.limit : 40));
+  const trace = vi.spyOn(client, "turnTrace").mockResolvedValue({
+    turnId: "run-1",
+    total: 1,
+    hasMore: false,
+    entries: [{ type: "text.done", key: "a", text: "An older result", ts: 100 }],
+  });
+  const tabKey = companionTurnKey(owner, "run-1");
+  const ctx = mount(<CompanionTabRender tabKey={tabKey} paneId="p1" hidden />);
+  expect(trace).not.toHaveBeenCalled();
+  expect(list).not.toHaveBeenCalled();
+  ctx.rerender(<CompanionTabRender tabKey={tabKey} paneId="p1" />);
+  const region = await screen.findByRole("region", { name: "Execution trace" });
+  await waitFor(() => expect(region.textContent).toContain("An older result"));
+  expect(host.getState().companionTurns?.[owner]).toHaveLength(40);
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  const refresh = screen.getByRole("button", { name: "Refresh" });
+  trace.mockRejectedValueOnce(new HostRequestError(404, "not_found", "missing"));
+  fireEvent.click(refresh);
+  expect((await screen.findByRole("alert")).textContent).toContain("couldn’t be found");
+  expect(region.textContent).toContain("An older result");
+  trace.mockResolvedValueOnce({ turnId: "run-1", total: 0, hasMore: false, entries: [] });
+  fireEvent.click(refresh);
+  expect(await screen.findByText("No activity was recorded for this turn.")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(refresh);
+  await waitFor(() => expect(region.textContent).toContain("An older result"));
+  expect(trace.mock.calls.map(([id, turn, opts]) => [id, turn, opts?.offset])).toEqual(
+    Array(4).fill([owner, "run-1", 0]),
+  );
+  expect(list).toHaveBeenCalledOnce();
+});
+
+it("exposes plain replies to keyboard activation and returns focus on Escape", async () => {
+  const { api, client, mount } = await setup("medium-sheet");
+  mockTranscriptSize();
+  const message = CompanionPublicMessage.parse({
+    messageId: "plain",
+    seq: 1,
+    companionId: owner,
+    hostId: "local",
+    turnId: "older",
+    role: "companion",
+    intent: "answer",
+    text: "Keyboard reply",
+    sourceKind: "chat",
+    sourceLabel: null,
+    matterId: null,
+    createdAt: Date.now(),
+  });
+  vi.spyOn(client, "messages").mockResolvedValue({
+    messages: [message],
+    hasMore: false,
+    hasNewer: false,
+    oldestSeq: 1,
+    newestSeq: 1,
+  });
+  const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  const ctx = mount(<CompanionTalkView />);
+  const toggle = await screen.findByRole("button", { name: "Message actions" });
+  const controls = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+  expect(toggle.tabIndex).toBe(0);
+  expect(controls.hidden).toBe(true);
+  toggle.focus();
+  fireEvent.click(toggle, { detail: 0 });
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  const actions = within(controls);
+  const copyButton = actions.getByRole("button", { name: "Copy" });
+  copyButton.focus();
+  fireEvent.click(copyButton);
+  expect(copy).toHaveBeenCalledWith(message.text);
+  fireEvent.keyDown(copyButton, { key: "Escape" });
+  expect(document.activeElement).toBe(toggle);
+  expect(controls.hidden).toBe(true);
+  fireEvent.click(toggle, { detail: 0 });
+  fireEvent.click(actions.getByRole("button", { name: "Quote reply" }));
+  expect(ctx.container.querySelector(".companion-quote-bar")?.textContent).toContain(message.text);
+  fireEvent.click(actions.getByRole("button", { name: "View activity log" }));
+  expect(api.activeKey()).toBe(companionTurnKey(owner, "older"));
+});

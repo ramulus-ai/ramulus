@@ -15,9 +15,11 @@ import {
   UsageRoutes,
 } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
+import { projectRows, withRow } from "./conversation-rows.ts";
 import { createHostClient } from "./host-client.ts";
 import { createHostDirectoryStore } from "./host-directory.ts";
 import * as remoteHost from "./remote-host.ts";
+import { conversationLayout } from "./store.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -50,6 +52,152 @@ it("forwards explicit quota rechecks through the primary Host without forcing or
   await store.client.getUsageQuotas!();
   await store.client.getUsageQuotas!(undefined, true);
   expect(queries).toEqual(["", "?refresh=1"]);
+});
+
+it("projects only a single edited row from the exact previous array, checking all positions after skipped edits", () => {
+  const rows = Array.from({ length: 50_000 }, (_, index) => ({ index }));
+  const project = vi.fn((row: { index: number }) => ({ ...row }));
+  const previous = rows.map((row) => ({ ...row }));
+  const first = withRow(rows, 1, { index: -1 });
+  const last = withRow(first, rows.length - 1, { index: -2 });
+  const prefix = rows[0];
+  const readPrefix = vi.fn(() => prefix);
+  Object.defineProperty(rows, 0, { get: readPrefix });
+  const result = projectRows(first, rows, previous, project);
+  expect(readPrefix).not.toHaveBeenCalled();
+  expect(project).toHaveBeenCalledTimes(1);
+  expect(result[0]).toBe(previous[0]);
+  expect(result[1]).toEqual({ index: -1 });
+  expect(result.at(-1)).toBe(previous.at(-1));
+  const skipped = projectRows(last, rows, previous, project);
+  expect(skipped[1]).toEqual({ index: -1 });
+  expect(skipped.at(-1)).toEqual({ index: -2 });
+  expect(skipped[2]).toBe(previous[2]);
+});
+
+it("projects every tool in a delta batch and every message when jumping to an equally sized search window", async () => {
+  const local = source("history");
+  local.cached.tree.agents = [
+    {
+      id: "a",
+      workspaceId: "same-workspace",
+      title: "History",
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "ask",
+      parentId: null,
+      forkOf: null,
+      state: "running",
+      attention: null,
+      unread: false,
+      archived: false,
+      pinned: false,
+      nativeRef: null,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  const page = (start: number) => {
+    const turns = Array.from({ length: 30 }, (_, i) => ({
+      id: `turn-${start + i}`,
+      index: start + i,
+      agentId: "a",
+      status: start + i === 60 ? "running" : "completed",
+      startedAt: start + i,
+      endedAt: start + i === 60 ? null : start + i + 1,
+      message: null,
+    }));
+    const items = turns.flatMap((turn) =>
+      [0, 1].map((order) => ({
+        id: `${turn.id}-${order}`,
+        turnId: turn.id,
+        agentId: "a",
+        order,
+        createdAt: turn.index * 2 + order,
+        ...(turn.index === 60
+          ? {
+              kind: "tool_call",
+              callId: `call-${order}`,
+              toolKind: "execute",
+              title: "command",
+              input: {},
+              output: "",
+              status: "running",
+              exitCode: null,
+              locations: [],
+              diffs: [],
+            }
+          : order === 0
+            ? { kind: "user_message", text: `question ${turn.index}`, mentions: [] }
+            : { kind: "agent_message", text: `answer ${turn.index}`, streaming: false }),
+      })),
+    );
+    return { agentId: "a", seq: 1, turns, items, hasMore: start > 1, hasNewer: start === 1 };
+  };
+  let events!: ReadableStreamDefaultController<Uint8Array>;
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1:4317",
+    token: "local",
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/snapshot") return Response.json({ ...local.cached.tree, seq: 1, library: [] });
+      if (url.pathname === "/api/events") {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              events = controller;
+            },
+          }),
+          {
+            headers: { "content-type": "text/event-stream" },
+          },
+        );
+      }
+      if (url.pathname === "/api/agents/a/conversation") {
+        return Response.json(page(url.searchParams.get("aroundTurn") === "15" ? 1 : 31));
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  const store = createHostDirectoryStore(client, () => async () => new Response(null, { status: 404 }));
+  cleanup.push(() => {
+    events?.close();
+    store.dispose?.();
+  });
+  store.start();
+  await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+  const agentId = store.getState().agents[0]!.id;
+  const current = () => store.getConversation!(agentId)!;
+  await store.loadConversation(agentId);
+  const tail = current();
+  expect(tail.items).toHaveLength(60);
+  const deltas = ["first", "second"].map((delta, i) => ({
+    type: "item.delta",
+    agentId: "a",
+    itemId: `turn-60-${i}`,
+    field: "output",
+    offset: 0,
+    delta,
+  }));
+  events.enqueue(
+    new TextEncoder().encode(`event: deltas\ndata: ${JSON.stringify({ type: "item.deltas", deltas })}\n\n`),
+  );
+  await vi.waitFor(() => expect(current().items.slice(-2)).toMatchObject([{ output: "first" }, { output: "second" }]));
+  expect(current().items[0]).toBe(tail.items[0]);
+  expect(conversationLayout(current())).toBe(conversationLayout(tail));
+  await store.loadConversationAroundTurn!(agentId, 15);
+  const history = current();
+  expect(history.items.map((item) => item.id)).toEqual(page(1).items.map((item) => item.id));
+  expect(history.items.filter((item) => item.turnId === "turn-15")).toMatchObject([
+    { text: "question 15" },
+    { text: "answer 15" },
+  ]);
+  expect(history.items.every((item) => item.agentId === agentId)).toBe(true);
+  expect(history.turns.map((turn) => turn.id)).toEqual(page(1).turns.map((turn) => turn.id));
+  expect(conversationLayout(history)).toBe(history);
+  await store.returnToLatestTurns!(agentId);
+  expect(current().items.map((item) => item.id)).toEqual(page(31).items.map((item) => item.id));
 });
 
 it("preserves scoped Companion message prefixes across incremental tail projection", async () => {
@@ -102,6 +250,41 @@ it("preserves scoped Companion message prefixes across incremental tail projecti
   expect(secondProjected?.messages).toHaveLength(2);
   expect(secondProjected?.messages[0]).toBe(firstProjectedMessage);
   expect(secondProjected?.messages[1]?.companionId).toContain("c1");
+
+  // An unchanged former tail doesn't imply that the rest of the prefix is intact.
+  const third = makeProjectionMessage(3);
+  const messages = vi.spyOn(client.companion!, "messages");
+  messages.mockResolvedValueOnce({
+    messages: [{ ...first, text: "edited" }, third],
+    incremental: true,
+    hasMore: false,
+    hasNewer: false,
+    oldestSeq: 1,
+    newestSeq: 3,
+    seq: 3,
+  });
+  await store.loadCompanionMessages!(scopedCompanionId);
+  const extended = store.getCompanionConversation!(scopedCompanionId)!.messages;
+  expect(extended.map((m) => m.text)).toEqual(["edited", appended.text, third.text]);
+  expect(extended[1]).toBe(secondProjected?.messages[1]);
+
+  messages.mockResolvedValueOnce({
+    messages: [
+      { ...first, text: "first" },
+      { ...third, text: "last" },
+    ],
+    incremental: true,
+    hasMore: false,
+    hasNewer: false,
+    oldestSeq: 1,
+    newestSeq: 3,
+    seq: 4,
+  });
+  await store.loadCompanionMessages!(scopedCompanionId);
+  const changed = store.getCompanionConversation!(scopedCompanionId)!.messages;
+  expect(changed.map((m) => m.text)).toEqual(["first", appended.text, "last"]);
+  expect(changed[1]).toBe(extended[1]);
+  expect(changed.every((m) => m.companionId === scopedCompanionId)).toBe(true);
 });
 
 it("keeps local workspace availability stable during a silent Host reconnect", async () => {

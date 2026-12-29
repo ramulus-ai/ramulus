@@ -7,10 +7,13 @@ export interface PptxMediaAsset {
   blob: Blob;
 }
 
+/** Keep a name, but no bytes, for images excluded by the extraction limits. */
+export type PptxMedia = Record<string, PptxMediaAsset | null>;
+
 export type OfficeResult =
   | { kind: "docx"; html: string }
   | { kind: "xlsx"; sheets: PreviewSheet[] }
-  | { kind: "pptx"; parts: Record<string, string>; media: Record<string, PptxMediaAsset>; limited: boolean }
+  | { kind: "pptx"; parts: Record<string, string>; media: PptxMedia; limited: boolean }
   | { kind: "error"; tooLarge: boolean };
 
 export interface OfficeWorkerRequest {

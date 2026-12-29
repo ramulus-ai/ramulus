@@ -75,6 +75,7 @@ import { type MemoryPressureLevel, resolveWarmIdleSessionPolicy } from "../../ru
 import type { AttachmentStore } from "../../storage/attachments.ts";
 import {
   INLINE_TOOL_OUTPUT_MAX_BYTES,
+  readInlineToolOutput,
   ToolOutputSpill,
   type ToolOutputStore,
   truncateToolOutput,
@@ -685,17 +686,7 @@ export class AgentRuntime {
     if (this.toolOutputs && (item.completedAt == null || item.outputTruncated || activeSpill)) {
       return this.toolOutputs.readPageAsync(agentId, itemId, offset, limit, item.output);
     }
-    const buf = Buffer.from(item.output, "utf8");
-    const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
-    const safeLimit = Math.min(131_072, Math.max(1, Math.trunc(Number.isFinite(limit) ? limit : 65_536)));
-    const slice = safeOffset >= buf.length ? Buffer.alloc(0) : buf.subarray(safeOffset, safeOffset + safeLimit);
-    return {
-      itemId,
-      offset: safeOffset,
-      totalBytes: buf.length,
-      text: slice.toString("utf8"),
-      hasMore: safeOffset + slice.length < buf.length,
-    };
+    return readInlineToolOutput(itemId, item.output, offset, limit);
   }
 
   isActive(agentId: string): boolean {

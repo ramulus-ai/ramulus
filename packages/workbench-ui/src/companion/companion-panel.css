@@ -850,12 +850,25 @@ button.companion-orow-main:focus-visible {
 }
 
 @media (hover: none), (pointer: coarse) {
-  .companion-orow[data-has-actions="true"] .companion-orow-main {
-    padding-right: 60px;
-  }
+  /* Reserve the actual width of the visible controls, including on narrow sheets. */
   .companion-orow-acts {
+    position: static;
+    transform: none;
+    flex: none;
     background: none;
     padding-left: 0;
+  }
+  .companion-orow-acts .ibtn.sm {
+    width: 44px;
+    height: 44px;
+  }
+  /* These circles already occupy a full touch target. Extra hit padding
+     would overlap the adjacent action and intercept the wrong tap. */
+  :root .companion-orow-acts .ibtn.sm::after {
+    inset: 0;
+  }
+  .companion-orow-main {
+    min-height: 44px;
   }
 }
 

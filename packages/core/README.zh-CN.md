@@ -54,7 +54,15 @@
 
 `BrowserCursorEvent` 用归一化视口坐标表示单个会话和控制租约中的 Agent 动作。`agentCursorLabel` 优先采用显式任务标题，排除从提示词截取的默认 Agent 标题。`ComputerCursorSettings.idle` 为可选项，缺省时停留 30 秒，`short` 为 15 秒，`control` 表示显示至控制结束。
 
+伙伴计划运行完成表示任务已交给伙伴。对话发布状态由 `CompanionTurn.publicDelivery` 记录。可选字段 `CompanionTriggerRun.quietAction` 和 `WorkRun.companionQuietAction` 区分静默跳过和延后汇总。摘要可用 `CompanionTriggerRun.digestOf` 关联原始触发回执。旧记录可以缺少这些字段。
+
+当可选字段 `CompanionMemoryRun.restoreScope` 为 `archive_entry` 时，回滚仅恢复一条已遗忘的记忆，保留同一归档中的其他内容。Host 根据私有快照清单执行恢复。旧记录保留文件级恢复警告。
+
 `CompanionWorkerSession.originMessageId` 可选，由 Host 记录聊天或 CLI 主轮次派发任务时对应的公开消息。旧记录、手动启动的 Worker 和后台任务可省略此字段。
+
+`companion.send` 可用 `expectedTurnId` 指定追问的目标回合。支持该字段的 Host 在目标变化时会将消息作为新回合排队。撤回仅在 `companion.turn.cancel` 回执已接受、回合标识匹配且 `withdrawn` 为 `"true"` 时成功。
+
+结果未知时，`companion.turn.check` 对可重试的用户请求返回 `checkedCompanionId`，对已经重试的请求返回 `retryTurnId`。用户明确确认后，用同一授权身份调用 `companion.turn.retry`，将核对命令的 ID 填入 `confirmedCheckId`。普通失败回合无需该可选字段。旧版 Host 可能忽略这些字段，依赖上述检查前请先升级 Host。
 
 `companion.matter.update` 支持可选字段 `expectedVersion`，取自完整读取伙伴文件时返回的版本。支持该字段的 Host 会以 `conflict` 拒绝过期编辑。旧调用方可以省略此字段。`notes` 只包含 Markdown 正文。
 
@@ -233,6 +241,10 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可视化界面元数据、限额（`512 KiB`，每条消息最多 8 个界面）、离线运行库 ID（`chart`、`d3`、`katex`、`marked`、`react`、`three`）、`::genui{...}` 指令的格式化与解析，以及线性流式 HTML/CSS/SVG 稳定化（`stabilizeStreamingHtml`、`stabilizeStreamingSvg`、`extractCompleteCssPrefix`）与结构完整性校验（`checkGenuiCompleteness`）。
 
 工作区、项目、编排、终端、浏览器、电脑会话、Spec、计划和运行记录的 URI 通过 `host` 查询参数保留显式指定的 `hostId`。未指定 Host 的链接格式不变。复制的资源 ID 属于对应 Host，共享链接不包含目录的数据版本或授权 ID。
+
+终端回放游标按原始 PTY 输出的 UTF-16 代码单元计数，包含已过滤的设备查询，不包含为恢复模式而添加的序列。进程重启成功后终端 ID 保持不变，`TerminalInfo.generation` 加一。客户端在该值变化时丢弃旧游标。旧版 Host 可能省略此字段，因此客户端发起的重启成功后也会重置游标。 Host 通过 `TerminalStreamTicket.rawReplayCursors` 声明每帧游标准确。直连旧版 Host 时，客户端改用单条 SSE 事件接收回放并通过 HTTP 发送输入，避免中途断线时保存估算的游标。
+
+`ToolOutputChunk.offset` 和 `nextOffset` 都是原始 UTF-8 输出中的字节位置。`hasMore` 为真时，从 `nextOffset` 指示的下一字节继续读取。为兼容旧版 Host，该字段可省略。
 
 文件和差异链接保留工作区和可选的 Host。文件链接中的 `#L18C7-L26` 表示从第 18 行第 7 列到第 26 行。交付物链接保留 Companion ID。路径中的空格、括号和非 ASCII 字符经过编码后可还原。
 

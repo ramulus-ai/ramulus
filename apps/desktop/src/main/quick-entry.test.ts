@@ -1,6 +1,7 @@
-import { type HTMLButtonElement, type HTMLInputElement, Window } from "happy-dom";
+import { type HTMLButtonElement, type HTMLElement, type HTMLInputElement, Window } from "happy-dom";
 import { describe, expect, it, vi } from "vitest";
 
+const app = vi.hoisted(() => ({ on: vi.fn(), removeListener: vi.fn() }));
 const state = vi.hoisted(() => {
   const ipcHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
   const sessionProtocolHandlers = new Map<string, (req: Request) => Response | Promise<Response>>();
@@ -57,6 +58,7 @@ const state = vi.hoisted(() => {
 
   return {
     ipcHandlers,
+    isLoading: vi.fn(() => false),
     sessionProtocolHandlers,
     sessionUnHandle,
     permRequestHandlers,
@@ -96,7 +98,7 @@ vi.mock("electron", () => {
         once: vi.fn(),
         on: vi.fn(),
         setWindowOpenHandler: vi.fn(),
-        isLoading: () => false,
+        isLoading: state.isLoading,
         session: {
           protocol: {
             handle: vi.fn((scheme: string, fn: (req: Request) => Response | Promise<Response>) => {
@@ -121,6 +123,7 @@ vi.mock("electron", () => {
   }
 
   return {
+    app,
     BrowserWindow: FakeBrowserWindow,
     globalShortcut: { register: vi.fn(() => true), unregister: vi.fn() },
     ipcMain: {
@@ -191,6 +194,7 @@ describe("Desktop Quick Entry controller: vibrancy, secure mic protocol, and voi
         model: null,
       };
       const submit = vi.fn(async () => false);
+      const close = vi.fn();
       let show!: () => void;
       Object.assign(win, {
         ramulusQuickEntry: {
@@ -199,6 +203,7 @@ describe("Desktop Quick Entry controller: vibrancy, secure mic protocol, and voi
             show = fn;
           },
           submit,
+          close,
         },
       });
       new Function("window", "document", "ResizeObserver", script.textContent)(win, document, win.ResizeObserver);
@@ -217,6 +222,16 @@ describe("Desktop Quick Entry controller: vibrancy, secure mic protocol, and voi
       show();
       await Promise.resolve();
       prompt.value = "Keep this";
+      await click("pick-agent");
+      const choices = document.querySelector<HTMLElement>("#choices")!;
+      filter.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true }));
+      expect(choices.inert).toBe(false);
+      document.querySelector(".toolbar")!.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true }));
+      expect(choices.inert).toBe(true);
+      expect(close).not.toHaveBeenCalled();
+      expect(prompt.value).toBe("Keep this");
+      document.body.dispatchEvent(new win.PointerEvent("pointerdown", { bubbles: true }));
+      expect(close).toHaveBeenCalledOnce();
       await click("pick-agent");
       filter.value = "zzz";
       filter.dispatchEvent(new win.Event("input"));
@@ -378,7 +393,7 @@ describe("Desktop Quick Entry controller: vibrancy, secure mic protocol, and voi
     }
   });
 
-  function setupQuickEntry() {
+  function setupQuickEntry(platform: NodeJS.Platform = "darwin") {
     state.ipcHandlers.clear();
     state.sessionProtocolHandlers.clear();
     state.permRequestHandlers.length = 0;
@@ -403,7 +418,7 @@ describe("Desktop Quick Entry controller: vibrancy, secure mic protocol, and voi
     }));
     const ctrl = createQuickEntryController({
       preloadPath: "/preload.mjs",
-      platform: "darwin",
+      platform,
       initialLocale: "zh-CN",
       isQuitting: () => false,
       captureScreen: vi.fn(async () => null),
@@ -462,6 +477,77 @@ describe("Desktop Quick Entry controller: vibrancy, secure mic protocol, and voi
       const companionRef = { companionId: "owl", hostId: "h", dataEpoch: "e" };
       await expect(submit?.(event, { ...draft, target: "companion", companionRef })).resolves.toBe(true);
       expect(onSubmit).toHaveBeenLastCalledWith({ text: "Hello", target: "companion", companionRef });
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it("survives the tray returning focus to the Workbench while Quick Entry loads", () => {
+    const { ctrl } = setupQuickEntry();
+    try {
+      state.isLoading.mockReturnValueOnce(true);
+      ctrl.open();
+      const win = state.createdWindows[0]!;
+      const focus = app.on.mock.calls.findLast(([event]) => event === "browser-window-focus")![1];
+      const ready = win.once.mock.calls.find(([event]) => event === "ready-to-show")![1];
+      const workbench = { isFocused: vi.fn(() => true) };
+      focus({}, workbench);
+      expect(win.show).not.toHaveBeenCalled();
+      ready();
+      expect(win.show).toHaveBeenCalledOnce();
+      workbench.isFocused.mockReturnValueOnce(false);
+      focus({}, workbench);
+      expect(win.hide).not.toHaveBeenCalled();
+      focus({}, workbench);
+      expect(win.hide).toHaveBeenCalledOnce();
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it("keeps transparent corners when changing the palette without native clipping", async () => {
+    const { ctrl } = setupQuickEntry("linux");
+    try {
+      ctrl.open();
+      const win = state.createdWindows[0]!;
+      expect(win.options).toMatchObject({ transparent: true, backgroundColor: "#00000000" });
+      const serve = state.sessionProtocolHandlers.get(QUICK_ENTRY_SCHEME)!;
+      const page = await serve(new Request(`${QUICK_ENTRY_SCHEME}://app/index.html`));
+      expect(await page.text()).toContain('data-floating="true"');
+      ctrl.updateState({ theme: "ramulus", glass: 0 });
+      expect(win.setBackgroundColor).not.toHaveBeenCalled();
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it("dismisses on app deactivation, except while asking for microphone permission", async () => {
+    const { ctrl } = setupQuickEntry();
+    try {
+      ctrl.open();
+      const win = state.createdWindows[0]!;
+      const resign = app.on.mock.calls.findLast(([event]) => event === "did-resign-active")![1];
+      const blur = win.on.mock.calls.find(([event]) => event === "blur")![1];
+      state.systemPreferences.getMediaAccessStatus.mockReturnValueOnce("not-determined");
+      const permission = vi.fn();
+      state.permRequestHandlers[0]!(win.webContents, "media", permission, {
+        isMainFrame: true,
+        requestingUrl: win.webContents.mainFrame.url,
+        mediaTypes: ["audio"],
+      });
+      resign();
+      blur();
+      expect(win.hide).not.toHaveBeenCalled();
+      await Promise.resolve();
+      expect(permission).toHaveBeenCalledWith(true);
+      resign();
+      blur();
+      expect(win.hide).toHaveBeenCalledOnce();
+      expect(app.removeListener).toHaveBeenCalledWith("did-resign-active", resign);
+      ctrl.open();
+      blur();
+      expect(win.hide).toHaveBeenCalledTimes(2);
+      expect(state.createdWindows).toHaveLength(1);
     } finally {
       ctrl.dispose();
     }

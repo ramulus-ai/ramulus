@@ -121,6 +121,7 @@ import {
   toWorkspaceCandidates,
 } from "./model/file-navigation.ts";
 import type { ThreadTasks } from "./model/native-tasks.ts";
+import { toolOutputPage } from "./model/tool-output.ts";
 import { PlanChecklist } from "./PlanDock.tsx";
 import { hasRichUserMarkdown, UserMessageContent } from "./UserMessageContent.tsx";
 import { useItemDetailHydration } from "./use-item-detail-hydration.ts";
@@ -159,6 +160,7 @@ import { CompletedWorkMotion } from "./CompletedWorkMotion.tsx";
 import { formatQuestionAnswerValue } from "./model/question-format.ts";
 import { hasAnsiCodes, parseAnsiSegments, stripAnsiCodes } from "./rich/ansi.ts";
 import { FileActions } from "./rich/FileActions.tsx";
+import type { OpenDiffHandler } from "./rich/InlineGenui.tsx";
 import { ImageGallery, type InlineImageSource } from "./rich/InlineImage.tsx";
 import { formatImageBytes } from "./rich/image-format.ts";
 import { buildAttachmentMediaPreviewRequest, useMediaPreview } from "./rich/MediaPreviewOverlay.tsx";
@@ -216,7 +218,7 @@ export interface ThreadActions {
   agent: ThreadAgentIdentity;
   openFile: (path: string, line?: number, opts?: FileOpenTargetOptions) => void;
   focusPin?: (att: AttachmentRef) => void;
-  openDiff: (path: string, workspaceId?: string) => void;
+  openDiff: OpenDiffHandler;
   workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
   answerPermission: (item: ItemOf<"permission_request">, optionId: string) => void;
   /** Host-wide Full autopilot or a conversation-level Auto fallback. */
@@ -256,7 +258,7 @@ export interface ThreadActions {
   copy: (text: string) => void;
   copyRich?: (markdown: string) => void;
   quoteMessage?: (text: string) => void;
-  onLink: (href: string) => void;
+  onLink: (href: string, workspaceId?: string) => void;
   openAgent?: (agentId: string) => void;
   openGraph?: (coordinationId: string) => void;
   openWorkspace?: (workspaceId: string) => void;
@@ -1733,10 +1735,11 @@ const ToolRowBody = memo(function ToolRowBody({
     try {
       const chunk = await actions.readToolOutput(item.id, nextOffset, 65_536, ac.signal);
       if (ac.signal.aborted || !mountedRef.current) return;
+      const page = toolOutputPage(chunk);
       setFullOut((prev) => ({
-        text: (prev?.text ?? "") + chunk.text,
-        offset: nextOffset + new TextEncoder().encode(chunk.text).length,
-        hasMore: chunk.hasMore,
+        text: (prev?.text ?? "") + page.text,
+        offset: page.offset,
+        hasMore: page.hasMore,
         loading: false,
       }));
     } catch (err) {

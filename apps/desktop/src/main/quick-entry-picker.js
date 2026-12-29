@@ -591,6 +591,10 @@ function mountQuickEntryPicker(api, copy, prompt, changed) {
   };
 
   document.addEventListener("pointerdown", (event) => {
+    if (event.target === document.documentElement || event.target === document.body) {
+      void api?.close();
+      return;
+    }
     if (menu && !panel.contains(event.target) && !event.target.closest(".pick, #retry")) close(false);
   });
 

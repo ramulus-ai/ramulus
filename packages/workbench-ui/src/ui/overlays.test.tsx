@@ -786,7 +786,14 @@ describe("Popover scrolling and placement", () => {
       );
 
       act(() => {
-        api.dialog(() => <div data-testid="mob-dlg-body">Dialog body</div>, { title: "Mobile Sheet" });
+        api.dialog(
+          () => (
+            <div className="nested-list" data-testid="mob-dlg-body">
+              Dialog body
+            </div>
+          ),
+          { title: "Mobile Sheet" },
+        );
       });
       const dlg = screen.getByRole("dialog", { name: "Mobile Sheet" });
       Object.defineProperty(dlg, "offsetHeight", { configurable: true, value: 360 });
@@ -810,6 +817,9 @@ describe("Popover scrolling and placement", () => {
 
       // 2. Scroll-top body handoff past dismiss threshold removes real dialog synchronously AND animates detached exit clone
       Object.defineProperty(body, "scrollTop", { configurable: true, value: 0 });
+      const nested = screen.getByTestId("mob-dlg-body");
+      nested.scrollTop = 124;
+      nested.scrollLeft = 23;
       animHandles.length = 0;
       fireEvent.pointerDown(body, { pointerId: 2, pointerType: "touch", isPrimary: true, clientX: 180, clientY: 520 });
       fireEvent.pointerMove(body, { pointerId: 2, pointerType: "touch", isPrimary: true, clientX: 180, clientY: 536 });
@@ -825,6 +835,8 @@ describe("Popover scrolling and placement", () => {
       const exitClone = document.querySelector<HTMLElement>('[data-overlay-exit="true"]');
       expect(exitClone).not.toBeNull();
       expect(exitClone?.getAttribute("aria-hidden")).toBe("true");
+      expect(exitClone?.querySelector(".nested-list")?.scrollTop).toBe(124);
+      expect(exitClone?.querySelector(".nested-list")?.scrollLeft).toBe(23);
 
       const exitBoxAnim = animHandles.find((h) => h.el.classList.contains("dlg"));
       expect(exitBoxAnim).toBeTruthy();

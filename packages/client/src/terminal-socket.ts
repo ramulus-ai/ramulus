@@ -118,14 +118,7 @@ export function connectTerminalSession(
   let pendingResize: { cols: number; rows: number; claim: boolean } | null = null;
   let lastActivityAt = Date.now();
   let lastCursor = options.since;
-  let closeNotified = false;
   let duplexUnsupported = false;
-
-  const notifyClose = (error?: unknown) => {
-    if (closeNotified || closed || exited) return;
-    closeNotified = true;
-    callbacks.onClose?.(error);
-  };
 
   const clearTimers = () => {
     if (openTimer !== null) {
@@ -218,6 +211,13 @@ export function connectTerminalSession(
     pendingResize = null;
     teardownActiveTransport("closed");
     lifetime.abort();
+  };
+
+  const notifyClose = (error?: unknown) => {
+    if (closed || exited) return;
+    // Retire route listeners before the owner can start a replacement connection.
+    close();
+    callbacks.onClose?.(error);
   };
 
   const onParentAbort = () => close();
@@ -371,6 +371,13 @@ export function connectTerminalSession(
       return;
     }
     if (closed || generation !== gen || attemptSignal.aborted) return;
+
+    // Earlier Hosts sliced sanitized replay into frames and guessed the intermediate
+    // cursors. SSE sends the entire replay with its correct final PTY cursor.
+    if (!ticket.rawReplayCursors) {
+      startSseFallback(gen, attemptSignal);
+      return;
+    }
 
     let wsUrl: URL;
     try {

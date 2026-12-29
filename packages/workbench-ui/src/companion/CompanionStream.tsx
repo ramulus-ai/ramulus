@@ -32,17 +32,20 @@ import {
 } from "@tanstack/react-virtual";
 import {
   type CSSProperties,
+  type KeyboardEvent,
   memo,
   type PointerEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { formatUserError } from "../errors.ts";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
@@ -105,7 +108,7 @@ import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
 import { InlinePreview, inlineKind, MediaPending, mediaTarget, useInlineMedia } from "./CompanionInlineMedia.tsx";
 import { useCompanionStatus } from "./CompanionList.tsx";
 import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
-import { CompanionPermissionCard } from "./CompanionPermissionCard.tsx";
+import { CompanionPermissionCard, type CompanionPermissionCardProps } from "./CompanionPermissionCard.tsx";
 import { CompanionWorkerCard } from "./CompanionWorkerCard.tsx";
 import {
   type CompanionSavedScrollAnchor,
@@ -200,6 +203,15 @@ function isOutboxItemSettled(item: CompanionOutboxItem, keys: CompanionMessageSe
   );
 }
 
+// A batch may replace earlier messages and the tail together. Reuse the
+// virtual rows and derived indexes only if every preceding row is unchanged.
+function sameMessagePrefix(previous: readonly CompanionPublicMessage[], messages: readonly CompanionPublicMessage[]) {
+  for (let i = messages.length - 2; i >= 0; i--) {
+    if (previous[i] !== messages[i]) return false;
+  }
+  return true;
+}
+
 function updateMessageSettlementKeys(
   cache: VisibleOutboxCache | null,
   messages: readonly CompanionPublicMessage[],
@@ -210,7 +222,7 @@ function updateMessageSettlementKeys(
   const previousTail = previous.at(-1);
   const nextTail = messages.at(-1);
   if (previous.length > 0 && previousTail && nextTail) {
-    if (messages.length === previous.length + 1 && messages[previous.length - 1] === previousTail) {
+    if (messages.length === previous.length + 1 && sameMessagePrefix(previous, messages)) {
       const keys = cache.keys;
       addMessageSettlementKeys(keys, nextTail);
       return keys;
@@ -218,7 +230,7 @@ function updateMessageSettlementKeys(
     if (
       messages.length === previous.length &&
       previous.length > 1 &&
-      previous[previous.length - 2] === messages[messages.length - 2] &&
+      sameMessagePrefix(previous, messages) &&
       !hasRemovedMessageSettlementKey(previousTail, nextTail, cache.keys)
     ) {
       const keys = cache.keys;
@@ -867,7 +879,8 @@ function CompanionFailureSystemCard({
   const view = buildCompanionFailureView({
     turn,
     errorText: parsedNotice.rawError ?? msg.text,
-    status: turn?.status ?? (parsedNotice.isMissingReply ? "failed" : null),
+    // The turn can be outside the recent page. Missing context is not a confirmed failure.
+    status: turn?.status ?? (msg.turnId ? "unknown" : null),
     publicDelivery: turn?.publicDelivery ?? msg.execSummary?.publicDelivery ?? null,
   });
 
@@ -964,7 +977,7 @@ function CompanionFailureSystemCard({
             <span>{retryWaitSec > 0 ? t("companion.failure.retryIn", { s: retryWaitSec }) : t("common.retry")}</span>
           </button>
         ) : null}
-        {promptToEdit && onEditPrompt ? (
+        {!view.canCheck && promptToEdit && onEditPrompt ? (
           <button
             type="button"
             className="btn xs"
@@ -1148,7 +1161,7 @@ function patchTailMessage(
   const nextTail = messages[lastIndex];
   if (!previousTail || !nextTail || previousTail === nextTail || previousTail.messageId !== nextTail.messageId)
     return null;
-  if (lastIndex > 0 && cache.messages[lastIndex - 1] !== messages[lastIndex - 1]) return null;
+  if (!sameMessagePrefix(cache.messages, messages)) return null;
   if (dayKey(previousTail.createdAt) !== dayKey(nextTail.createdAt)) return null;
   const itemIndex = cache.messageItemIndexes[lastIndex];
   if (itemIndex === undefined) return null;
@@ -1172,7 +1185,7 @@ function appendTailMessage(
   if (messages.length !== cache.messages.length + 1 || cache.messages.length === 0) return null;
   const previousTail = cache.messages.at(-1);
   const nextTail = messages.at(-1);
-  if (!previousTail || !nextTail || messages[cache.messages.length - 1] !== previousTail) return null;
+  if (!previousTail || !nextTail || !sameMessagePrefix(cache.messages, messages)) return null;
   if (nextTail.seq <= previousTail.seq) return null;
   const nextItems = cache.items.slice();
   const previousItemIndex = cache.messageItemIndexes[cache.messages.length - 1];
@@ -1296,6 +1309,7 @@ export interface CompanionStreamProps {
   tone?: string | null;
   /** Public messages in Host sequence order, including progress. */
   messages: readonly CompanionPublicMessage[];
+  matterTitles?: ReadonlyMap<string, string>;
   turns?: readonly CompanionTurn[];
   permissions?: readonly CompanionPendingPermission[];
   status: string;
@@ -1317,13 +1331,10 @@ export interface CompanionStreamProps {
   disconnectNoticeVisible: boolean;
   voice: ReturnType<typeof useCompanionVoice>;
   onAnswerChoice: (messageId: string, choiceId: string, note?: string) => Promise<unknown>;
-  onAnswerPermission?:
-    | ((turnId: string, requestId: string, decision: "allow" | "allow_always" | "deny") => Promise<unknown>)
-    | undefined;
-  onUpgradePermissionAndApprove?: ((turnId: string, requestId: string) => Promise<unknown>) | undefined;
+  onAnswerPermission?: CompanionPermissionCardProps["onAnswer"] | undefined;
   onRetryTurn?: ((turnId: string) => Promise<unknown>) | undefined;
   onCheckTurn?: ((turnId: string) => Promise<unknown>) | undefined;
-  onWithdrawQueued?: ((turnId: string, restoreText: string) => Promise<unknown>) | undefined;
+  onWithdrawQueued?: ((turnId: string, restoreText: string, matterId: string | null) => Promise<unknown>) | undefined;
   onMarkRead?: ((lastReadSeq: number) => Promise<unknown>) | undefined;
   onQuoteReply?: ((quote: CompanionReplyQuote) => void) | undefined;
   onOpenProviders?: (() => void) | undefined;
@@ -1346,6 +1357,7 @@ export const CompanionStream = memo(function CompanionStream({
   greeting,
   tone,
   messages,
+  matterTitles,
   turns = [],
   permissions = [],
   status,
@@ -1367,7 +1379,6 @@ export const CompanionStream = memo(function CompanionStream({
   voice,
   onAnswerChoice,
   onAnswerPermission,
-  onUpgradePermissionAndApprove,
   onRetryTurn,
   onCheckTurn,
   onWithdrawQueued,
@@ -1387,7 +1398,7 @@ export const CompanionStream = memo(function CompanionStream({
   const api = useShell();
   const t = useT();
   const locale = useLocale();
-  const { peekRun, openFile } = useCompanionActions();
+  const { peekRun, openFile, confirmUnknownRetry } = useCompanionActions();
   const { workers, sendWorker, stopWorker } = useCompanionWorkers(messages.length ? companion.companionId : null);
   const workersByMessageId = useMemo(() => {
     const grouped = new Map<string, CompanionWorkerSession[]>();
@@ -1416,7 +1427,7 @@ export const CompanionStream = memo(function CompanionStream({
         delegationMessageIdsRef.current = { messages, ids: previous.ids };
         return previous.ids;
       }
-      if (changedIndex === messages.length - 1) {
+      if (changedIndex === messages.length - 1 && sameMessagePrefix(previous.messages, messages)) {
         const previousTail = previous.messages[changedIndex];
         const nextTail = messages[changedIndex];
         const previousHasRef = previousTail ? messageHasDelegationRef(previousTail) : false;
@@ -2474,7 +2485,7 @@ export const CompanionStream = memo(function CompanionStream({
           menuItems.push({
             label: t("companion.stream.withdrawQueued"),
             icon: "undo",
-            run: () => void onWithdrawQueued(linkedTurn.turnId, cleanBody),
+            run: () => void onWithdrawQueued(linkedTurn.turnId, cleanBody, msg.matterId),
           });
         }
       }
@@ -2766,6 +2777,7 @@ export const CompanionStream = memo(function CompanionStream({
                     isSearchCurrent={activeSearchMsgId === msg.messageId}
                     answeringChoiceId={answeringChoiceId}
                     linkedTurn={linkedTurn}
+                    matterTitle={msg.matterId ? matterTitles?.get(msg.matterId) : undefined}
                     originMsg={originMsg}
                     ttsEnabled={voice.ttsEnabled}
                     isSpeaking={voice.speakingMessageId === msg.messageId}
@@ -2895,7 +2907,9 @@ export const CompanionStream = memo(function CompanionStream({
                         <div className="companion-outbox-recovery-copy">
                           <Icon name="info" cls="xs" />
                           <b>{t(`companion.outbox.${item.status}`)}</b>
-                          {item.errorMessage ? <span className="ell">{item.errorMessage}</span> : null}
+                          {item.status !== "unconfirmed" && item.errorMessage ? (
+                            <span className="ell">{item.errorMessage}</span>
+                          ) : null}
                         </div>
                         <div className="companion-outbox-recovery-acts">
                           {item.status === "unconfirmed" ? (
@@ -2907,14 +2921,25 @@ export const CompanionStream = memo(function CompanionStream({
                               {t("companion.outbox.reconcile")}
                             </button>
                           ) : null}
-                          {item.canExplicitRetry ||
+                          {(item.canExplicitRetry && (item.status !== "unconfirmed" || item.reconciledAt !== null)) ||
                           (item.commandType === "companion.send" &&
                             item.status === "rejected" &&
                             item.errorCode !== "outcome_unknown") ? (
                             <button
                               type="button"
                               className="btn xs primary"
-                              onClick={() => void onRetryOutbox(item.commandId)}
+                              onClick={async () => {
+                                if (
+                                  item.status === "unconfirmed" &&
+                                  !(await confirmUnknownRetry(t("companion.outbox.retry")))
+                                )
+                                  return;
+                                try {
+                                  await onRetryOutbox(item.commandId);
+                                } catch (error) {
+                                  api.overlays.toast(formatUserError(error, t), { kind: "err" });
+                                }
+                              }}
                             >
                               {t("companion.outbox.retry")}
                             </button>
@@ -2958,10 +2983,9 @@ export const CompanionStream = memo(function CompanionStream({
             <div className="companion-perm-stack" aria-live="polite">
               {permissions.map((perm) => (
                 <CompanionPermissionCard
-                  key={perm.requestId}
+                  key={JSON.stringify([perm.companionId, perm.turnId, perm.requestId])}
                   permission={perm}
                   onAnswer={onAnswerPermission}
-                  onUpgradeAndApprove={onUpgradePermissionAndApprove}
                 />
               ))}
             </div>
@@ -3022,6 +3046,7 @@ interface CompanionMessageRowProps {
   isSearchCurrent: boolean;
   answeringChoiceId: string | null;
   linkedTurn: CompanionTurn | null;
+  matterTitle?: string | undefined;
   originMsg: CompanionPublicMessage | null;
   ttsEnabled: boolean;
   isSpeaking: boolean;
@@ -3054,7 +3079,7 @@ interface CompanionMessageRowProps {
   onUsePrompt: (text: string) => void;
   onRetryTurn?: ((turnId: string) => Promise<unknown>) | undefined;
   onCheckTurn?: ((turnId: string) => Promise<unknown>) | undefined;
-  onWithdrawQueued?: ((turnId: string, restoreText: string) => Promise<unknown>) | undefined;
+  onWithdrawQueued?: ((turnId: string, restoreText: string, matterId: string | null) => Promise<unknown>) | undefined;
   onOpenProviders?: (() => void) | undefined;
   onOpenSettings?: (() => void) | undefined;
 }
@@ -3086,6 +3111,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   isSearchCurrent,
   answeringChoiceId,
   linkedTurn,
+  matterTitle,
   originMsg,
   ttsEnabled,
   isSpeaking,
@@ -3121,6 +3147,31 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   const onPointerUp = (event: PointerEvent<HTMLElement>) => {
     if (event.pointerType === "touch") tap.onRelease(event);
   };
+  const actionsId = useId();
+  const actionsButton = useRef<HTMLButtonElement>(null);
+  const closeActions = (event: KeyboardEvent<HTMLElement>) => {
+    if (!isRevealed || event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onToggleTouchMeta(msg.messageId);
+    actionsButton.current?.focus({ preventScroll: true });
+  };
+  // A native button gives non-hovering devices a Tab stop and Enter/Space
+  // activation without turning rich message content into a nested button.
+  const actionsToggle = (
+    <button
+      type="button"
+      ref={actionsButton}
+      className="btn xs ghost companion-msg-actions-toggle"
+      aria-expanded={isRevealed}
+      aria-controls={actionsId}
+      onClick={() => onToggleTouchMeta(msg.messageId)}
+      onKeyDown={closeActions}
+    >
+      <Icon name="more" cls="xs" />
+      {t("msg.actions")}
+    </button>
+  );
 
   const handleLink = useCallback(
     (href: string) => onMarkdownLink(href, msg.artifacts),
@@ -3203,6 +3254,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   const isQueuedUserMsg = msg.role === "user" && linkedTurn?.status === "queued";
   const isFailureNotice =
     msg.role === "system" &&
+    !(linkedTurn?.status === "completed" && linkedTurn.publicDelivery !== "missing") &&
     (msg.intent === "alert" ||
       extractRawErrorFromNotice(msg.text).isMissingReply ||
       linkedTurn?.status === "failed" ||
@@ -3268,7 +3320,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                       className="companion-msg-icon-btn"
                       aria-label={t("companion.stream.withdrawQueued")}
                       data-tip={t("companion.stream.withdrawQueued")}
-                      onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text)}
+                      onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text, msg.matterId)}
                     >
                       <Icon name="undo" cls="xs" />
                     </button>
@@ -3338,7 +3390,14 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               </div>
             ) : null}
           </div>
-          <div className="companion-msg-touch-meta is-user" aria-hidden={!isRevealed || undefined}>
+          {actionsToggle}
+          <fieldset
+            id={actionsId}
+            className="companion-msg-touch-meta is-user"
+            aria-label={t("msg.actions")}
+            hidden={!isRevealed}
+            onKeyDown={closeActions}
+          >
             <span className="companion-msg-touch-pill">
               <span className="companion-msg-touch-time">{formatShortTime(msg.createdAt, locale)}</span>
               {onQuoteReply ? (
@@ -3368,7 +3427,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                 <span>{isCopied ? t("msg.copied") : t("common.copy")}</span>
               </button>
             </span>
-          </div>
+          </fieldset>
           {msg.refs.length > 0 ? (
             <div className="companion-refs-row is-user">
               {withOccurrenceKeys(visibleRefs, refIdentity).map(({ item: ref, key }) => (
@@ -3388,15 +3447,19 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               ) : null}
             </div>
           ) : null}
-          {isQueuedUserMsg && isRevealed && linkedTurn ? (
+          {isQueuedUserMsg && linkedTurn ? (
             <div className="companion-msg-delivered is-queued">
               <Icon name="clock" cls="xs" />
-              <span>{t("companion.turn.status.queued")}</span>
-              {onWithdrawQueued ? (
+              <span className="ell">
+                {matterTitle
+                  ? t("companion.stream.queuedMatter", { title: matterTitle })
+                  : t("companion.turn.status.queued")}
+              </span>
+              {isRevealed && onWithdrawQueued ? (
                 <button
                   type="button"
                   className="companion-msg-inline-link"
-                  onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text)}
+                  onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text, msg.matterId)}
                 >
                   {t("companion.stream.withdrawQueued")}
                 </button>
@@ -3422,7 +3485,11 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
           ) : (
             <div className="companion-msg-system-line">
               <Icon name="info" cls="xs" />
-              <span>{msg.text}</span>
+              <span>
+                {linkedTurn?.status === "completed" && extractRawErrorFromNotice(msg.text).isMissingReply
+                  ? t("companion.turn.status.completed")
+                  : msg.text}
+              </span>
               <span className="companion-msg-time">{formatShortTime(msg.createdAt, locale)}</span>
               {msg.turnId ? (
                 <button type="button" className="companion-msg-system-link" onClick={() => onPeekRun(msg.turnId)}>
@@ -3632,7 +3699,14 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               </div>
             ) : null}
 
-            <div className="companion-msg-touch-meta is-companion" aria-hidden={!isRevealed || undefined}>
+            {actionsToggle}
+            <fieldset
+              id={actionsId}
+              className="companion-msg-touch-meta is-companion"
+              aria-label={t("msg.actions")}
+              hidden={!isRevealed}
+              onKeyDown={closeActions}
+            >
               <span className="companion-msg-touch-pill">
                 <span className="companion-msg-touch-time">{formatShortTime(msg.createdAt, locale)}</span>
                 {msg.turnId ? (
@@ -3686,7 +3760,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                   </button>
                 ) : null}
               </span>
-            </div>
+            </fieldset>
           </div>
         </article>
       )}

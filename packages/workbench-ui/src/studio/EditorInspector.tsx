@@ -19,7 +19,7 @@ import { Backdrop, type BackdropProps } from "./EditorBackdrop.tsx";
 import { Slider, Tool } from "./EditorTools.tsx";
 import { CoverReview, EffectInspector } from "./EffectInspector.tsx";
 import { type ExportCheck, StudioExport } from "./StudioExport.tsx";
-import { defaultCamera, duration, trim } from "./timeline.ts";
+import { defaultCamera, duration } from "./timeline.ts";
 import type { EffectEditor } from "./use-effect-editor.ts";
 import "./pointer.css";
 
@@ -58,6 +58,7 @@ type Props = BackdropProps & {
   panel: Panel;
   effects?: EffectEditor | undefined;
   editClip?: (action: "earlier" | "later" | "duplicate") => void;
+  trimClip: (start: number, end: number, rate?: number) => void;
   timelineV2?: boolean;
   transcript?: TranscriptControls;
   fps120: boolean;
@@ -282,7 +283,7 @@ export function EditorInspector(props: Props) {
               max={clip.endMs - 1}
               step={1}
               change={(v) => {
-                replace(trimWithZoom(clip, v, clip.endMs));
+                props.trimClip(v, clip.endMs);
                 seek(v);
               }}
             />
@@ -295,7 +296,7 @@ export function EditorInspector(props: Props) {
               max={take.durationMs}
               step={1}
               change={(v) => {
-                replace(trimWithZoom(clip, clip.startMs, v));
+                props.trimClip(clip.startMs, v);
                 seek(v);
               }}
             />
@@ -306,7 +307,7 @@ export function EditorInspector(props: Props) {
               step={0.25}
               unit="rate"
               value={clip.rate}
-              change={(rate) => replace(trimWithZoom(clip, clip.startMs, clip.endMs, rate))}
+              change={(rate) => props.trimClip(clip.startMs, clip.endMs, rate)}
             />
             <div className="vse-rates">
               {[0.5, 1, 1.5, 2, 4].map((rate) => (
@@ -315,7 +316,7 @@ export function EditorInspector(props: Props) {
                   type="button"
                   key={rate}
                   aria-pressed={clip.rate === rate}
-                  onClick={() => replace(trimWithZoom(clip, clip.startMs, clip.endMs, rate))}
+                  onClick={() => props.trimClip(clip.startMs, clip.endMs, rate)}
                 >
                   {rate.toLocaleString(locale)}×
                 </button>
@@ -597,11 +598,6 @@ export function EditorInspector(props: Props) {
       </fieldset>
     </>
   );
-}
-
-function trimWithZoom(c: StudioClip, start: number, end: number, rate = c.rate) {
-  const next = trim(c, start, end, rate);
-  return { ...next, zoom: next.zoom };
 }
 
 function PointerControls({ pointerEditing, hasShapes, take, clip, project, timeline, index, change, replace }: Props) {

@@ -250,6 +250,8 @@ export type Conversation = z.infer<typeof Conversation>;
 export const ToolOutputChunk = z.object({
   itemId: Id,
   offset: z.number().int().nonnegative(),
+  /** Exclusive byte cursor in the original output. Older Hosts omit this field. */
+  nextOffset: z.number().int().nonnegative().optional(),
   text: z.string(),
   totalBytes: z.number().int().nonnegative(),
   hasMore: z.boolean(),
@@ -705,6 +707,8 @@ export const TerminalInfo = z.object({
   exitCode: z.number().int().nullable(),
   cols: z.number().int().positive().optional(),
   rows: z.number().int().positive().optional(),
+  /** PTY restart count. A replay cursor is valid only within the same terminal generation. */
+  generation: z.number().int().nonnegative().optional(),
   cursor: z.number().int().nonnegative().optional(),
   activity: TerminalActivity.nullable().optional(),
   createdAt: z.number().int().optional(),
@@ -723,6 +727,8 @@ export const TerminalBuffer = z.object({
 export type TerminalBuffer = z.infer<typeof TerminalBuffer>;
 
 export const TerminalStreamTicket = z.object({
+  /** Every replay frame carries an exact cursor into the raw PTY stream. */
+  rawReplayCursors: z.boolean().optional(),
   ticket: z.string(),
   expiresAt: z.number(),
   wsPath: z.string(),

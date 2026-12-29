@@ -32,29 +32,41 @@ import { EntityIdChip } from "../workbench/EntityIdChip.tsx";
 import { agentKey, keyArg, keyType } from "../workbench/keys.ts";
 import { effortLabel } from "../workbench/ModelPicker.tsx";
 import { MobileDestToolbar, RightEmpty, Section, StaticRow } from "./common.tsx";
-import { PlanEditor, scheduleKey, scheduleTime, weekName } from "./plans-editor.tsx";
+import { cadenceText, scheduleKey, scheduleTime } from "./plan-time.ts";
+import { PlanEditor } from "./plans-editor.tsx";
 import { canManagePlansWorkspace, type PlanInput, PlanMutationStatus, usePlanMutation } from "./plans-mutation.tsx";
 
 const overviewKey = "plans:overview";
 const runKey = (id: string) => `run:${id}`;
-const pad = (time: number) => String(time).padStart(2, "0");
-
-function cadenceText(schedule: Schedule, t: T, locale: string) {
-  const { cadence } = schedule;
-  if (cadence.kind === "hourly") return t("plans.cadence.hourlyTime", { minute: pad(cadence.minute) });
-  const time = `${pad(cadence.hour)}:${pad(cadence.minute)}`;
-  return cadence.kind === "weekly"
-    ? t("plans.cadence.weeklyTime", { time, day: weekName(cadence.weekday, locale) })
-    : t(`plans.cadence.${cadence.kind}Time`, { time });
+function companionDispatchLabel(run: WorkRun, t: T) {
+  if (!run.companionId || !run.triggerId) return null;
+  if (run.status === "completed") return t("companion.trigger.outcome.accepted");
+  if (run.status !== "skipped") return null;
+  // Legacy dispatch receipts predate structured quiet actions.
+  if (run.companionQuietAction === "silence" || run.reason?.endsWith("quietHours (silence)")) {
+    return t("companion.trigger.outcome.silenced");
+  }
+  if (run.companionQuietAction === "defer_digest" || run.reason?.endsWith("quietHours (defer_digest)")) {
+    return t("companion.trigger.outcome.quiet_deferred");
+  }
+  return null;
 }
 
 function runReason(run: WorkRun, t: T) {
+  if (companionDispatchLabel(run, t)) {
+    return run.status === "completed" ? t("plans.companionHandoff") : null;
+  }
   return run.reason === SCHEDULE_ACCOUNT_REVIEW ? t("accountChoice.scheduleReview") : run.reason;
+}
+
+function nextRunAt(schedule: Schedule) {
+  return schedule.enabled && schedule.executionAuthorized ? schedule.nextAt : null;
 }
 
 function planState(schedule: Schedule, last?: WorkRun) {
   if (!schedule.executionAuthorized) return "revoked";
   if (!schedule.enabled) return "paused";
+  if (schedule.target.kind === "companion_trigger" && schedule.nextAt === null) return "unscheduled";
   if (last?.status === "rejected") return "failed";
   return "enabled";
 }
@@ -63,6 +75,7 @@ const planGlyph: Record<ReturnType<typeof planState>, Agent["state"]> = {
   enabled: "idle",
   paused: "paused",
   revoked: "waiting",
+  unscheduled: "waiting",
   failed: "failed",
 };
 const runGlyph: Record<WorkRun["status"], Agent["state"]> = {
@@ -356,12 +369,13 @@ function PlansBody() {
 
   const renderScheduleRow = (schedule: Schedule, si: number) => {
     const state = planState(schedule);
+    const nextAt = nextRunAt(schedule);
     const when =
-      schedule.nextAt === null ? t(`plans.state.${state}`) : scheduleTime(schedule.nextAt, schedule.timeZone, locale);
-    const compactWhen =
-      schedule.nextAt === null
+      nextAt === null
         ? t(`plans.state.${state}`)
-        : formatSidebarPlanTime(locale, schedule.timeZone, schedule.nextAt);
+        : `${scheduleTime(nextAt, schedule.timeZone, locale)} · ${schedule.timeZone}`;
+    const compactWhen =
+      nextAt === null ? t(`plans.state.${state}`) : formatSidebarPlanTime(locale, schedule.timeZone, nextAt);
     const key = scheduleKey(schedule.id);
     return (
       <TreeRow
@@ -461,10 +475,9 @@ function ScheduleRow({ schedule, recent }: { schedule: Schedule; recent?: WorkRu
     },
   );
   const editable = manage && !mutation.locked;
+  const nextAt = nextRunAt(schedule);
   const when =
-    schedule.nextAt === null
-      ? label
-      : t("plans.nextAt", { time: formatCompactPlanDate(locale, schedule.timeZone, schedule.nextAt) });
+    nextAt === null ? label : t("plans.nextAt", { time: formatCompactPlanDate(locale, schedule.timeZone, nextAt) });
   return (
     <div className="drow">
       <span className="dtile">
@@ -499,7 +512,7 @@ function ScheduleRow({ schedule, recent }: { schedule: Schedule; recent?: WorkRu
         </button>
         <div className="ddesc">
           {state === "failed" && <span className="err">{label} · </span>}
-          {[cadenceText(schedule, t, locale), where].filter(Boolean).join(" · ")}
+          {[cadenceText(schedule, t, locale), isCompanion && schedule.timeZone, where].filter(Boolean).join(" · ")}
         </div>
       </div>
       <div className="dtrail num plans-schedule-trail">
@@ -546,8 +559,9 @@ function RunRow({
   const live = useHostTree((s) => (host.connectionForWorkspace?.(run.workspaceId ?? "") ?? s.connection) === "live");
   const [rowBusy, setRowBusy] = useState(false);
   const unknownActions = useUnknownRunActions(run);
-  const label = t(`plans.status.${run.status}`);
+  const label = companionDispatchLabel(run, t) ?? t(`plans.status.${run.status}`);
   const unresolvedUnknown = run.status === "unknown" && run.releasedAt === null;
+  const reason = runReason(run, t);
   const resumable = showQueueActions && run.status === "held";
   const cancellable = showQueueActions && (run.status === "queued" || run.status === "held");
   const busy = rowBusy || unknownActions.busy;
@@ -604,8 +618,8 @@ function RunRow({
         >
           <span className="dtitle">{showTitle ? run.title : [label, agent?.title].filter(Boolean).join(" · ")}</span>
         </button>
-        {(showTitle || run.reason) && (
-          <div className="ddesc">{[showTitle && label, runReason(run, t)].filter(Boolean).join(" · ")}</div>
+        {(showTitle || reason) && (
+          <div className="ddesc">{[showTitle && label, reason].filter(Boolean).join(" · ")}</div>
         )}
       </div>
       <div className="dtrail">
@@ -891,7 +905,7 @@ function Overview() {
     if (statusFilter === "all") return byScope;
     return byScope.filter((s) => {
       const st = planState(s, latest.get(s.id));
-      if (statusFilter === "failed") return st === "failed" || st === "revoked";
+      if (statusFilter === "failed") return st === "failed" || st === "revoked" || st === "unscheduled";
       return st === statusFilter;
     });
   }, [latest, matchesSourceAndHost, schedules, statusFilter]);
@@ -1228,6 +1242,7 @@ function ScheduleFacts({ schedule }: { schedule: Schedule }) {
   const t = useT();
   const locale = useLocale();
   const target = schedule.target;
+  const nextAt = nextRunAt(schedule);
   const targetAgent = useHostTree((s) =>
     target.kind === "agent" ? s.agents.find((agent) => agent.id === target.agentId) : undefined,
   );
@@ -1247,9 +1262,9 @@ function ScheduleFacts({ schedule }: { schedule: Schedule }) {
         <dd>
           {cadenceText(schedule, t, locale)}
           <small>
-            {schedule.nextAt !== null
+            {nextAt !== null
               ? t("plans.nextAt", {
-                  time: formatCompactPlanDate(locale, schedule.timeZone, schedule.nextAt),
+                  time: `${formatCompactPlanDate(locale, schedule.timeZone, nextAt)} · ${schedule.timeZone}`,
                 })
               : schedule.timeZone}
           </small>
@@ -1270,11 +1285,8 @@ function ScheduleFacts({ schedule }: { schedule: Schedule }) {
             <button
               className="link-btn"
               type="button"
-              onClick={() => {
-                openCompanionViewTab(api, "triggers", {
-                  ...(targetCompanion ? { companionId: targetCompanion.companionId } : {}),
-                });
-              }}
+              disabled={!targetCompanion}
+              onClick={() => openCompanionViewTab(api, "triggers", { companionId: target.companionId })}
             >
               {targetCompanion ? `${targetCompanion.name} · ` : ""}
               {t("plans.target.companion_trigger")}
@@ -1376,7 +1388,13 @@ function ScheduleDetail({ schedule }: { schedule: Schedule }) {
           <button
             type="button"
             className="btn sm"
-            disabled={mutation.locked || !canRun || !schedule.enabled || !schedule.executionAuthorized}
+            disabled={
+              mutation.locked ||
+              !canRun ||
+              !schedule.enabled ||
+              !schedule.executionAuthorized ||
+              state === "unscheduled"
+            }
             title={canRun ? undefined : t("plans.runScope")}
             onClick={() => void mutation.submit({ type: "schedule.run", ...base })}
           >
@@ -1386,12 +1404,10 @@ function ScheduleDetail({ schedule }: { schedule: Schedule }) {
           <button
             type="button"
             className="btn sm"
-            disabled={!editable}
+            disabled={!editable || (schedule.target.kind === "companion_trigger" && !targetCompanion)}
             onClick={() => {
               if (schedule.target.kind === "companion_trigger") {
-                openCompanionViewTab(api, "triggers", {
-                  ...(targetCompanion ? { companionId: targetCompanion.companionId } : {}),
-                });
+                openCompanionViewTab(api, "triggers", { companionId: schedule.target.companionId });
               } else {
                 editor({ existing: schedule });
               }
@@ -1505,7 +1521,8 @@ function RunDetail({ run }: { run: WorkRun }) {
       await mutation.submit({ type: "workRun.release", runId: target.id, revision: target.revision });
     },
   });
-  const label = t(`plans.status.${run.status}`);
+  const label = companionDispatchLabel(run, t) ?? t(`plans.status.${run.status}`);
+  const reason = runReason(run, t);
   const resumable = run.status === "held";
   const cancellable = run.status === "queued" || resumable || run.status === "starting" || run.status === "running";
   const unresolvedUnknown = run.status === "unknown" && run.releasedAt === null;
@@ -1605,7 +1622,7 @@ function RunDetail({ run }: { run: WorkRun }) {
           )}
         </div>
       </div>
-      {run.reason && <p className="lead">{runReason(run, t)}</p>}
+      {reason && <p className="lead">{reason}</p>}
       {unresolvedUnknown && !manage && <p className="notice">{t("plans.releaseScope")}</p>}
       {run.releasedAt !== null && <p className="notice">{t("plans.released")}</p>}
       {!mutation.live && <p className="empty-note">{t("plans.unavailable")}</p>}

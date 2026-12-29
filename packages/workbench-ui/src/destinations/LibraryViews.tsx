@@ -2892,6 +2892,31 @@ function CompanionDirectoryPage() {
   );
 }
 
+function ReturnToCompanion() {
+  const api = useShell();
+  const t = useT();
+  const id = useUi((s) => s.filter["library:returnCompanion"]);
+  const companion = useHostTree((s) =>
+    id ? (s.allCompanions ?? s.companions)?.find((item) => item.companionId === id) : null,
+  );
+  if (!companion) return null;
+  return (
+    <div className="acts">
+      <button
+        type="button"
+        className="btn sm"
+        onClick={() => {
+          api.ui.getState().set((state) => ({ filter: { ...state.filter, "library:returnCompanion": "" } }));
+          openCompanionViewTab(api, "capabilities", { companionId: companion.companionId, beside: false });
+        }}
+      >
+        <Icon name="back" cls="xs" />
+        {t("companion.cfg.returnTo", { name: companion.name })}
+      </button>
+    </div>
+  );
+}
+
 export function LibraryPage() {
   useEnsureDeferredSnapshot(true, "library", "accounts");
   const api = useShell();
@@ -3227,12 +3252,14 @@ export function LibraryPage() {
   if (!scope.isGlobal && !scope.workspace)
     return (
       <section className="doc library-page">
+        <ReturnToCompanion />
         <p role="alert">{t("library.agents.scopeMissing")}</p>
         <LibraryScopeButton scope={scope} />
       </section>
     );
   return (
     <>
+      <ReturnToCompanion />
       <span ref={bindScrollAnchor} aria-hidden="true" className="lib-scroll-anchor" />
       {tier === "mobile" ? <LibraryMobileToolbar counts={sectionCounts} /> : null}
       <KeepAlivePanels

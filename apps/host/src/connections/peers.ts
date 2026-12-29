@@ -169,6 +169,7 @@ export interface PeerHostManagerOptions {
   onRemoteReportEvent?: (peerHostId: string, report: AgentReport) => void;
   onRemoteCompanionDelegationEvent?: (peerHostId: string, delegation: CompanionDelegation) => void;
   onRemoteCompanionCatalogChanged?: (peerHostId: string) => void;
+  onPeerOnline?: (peerHostId: string) => void;
   now?: () => number;
   capacityRefreshMs?: number;
   routeFetch?: RouteFetch;
@@ -331,6 +332,7 @@ export class PeerHostManager {
   private readonly onRemoteReportEvent?: (peerHostId: string, report: AgentReport) => void;
   private readonly onRemoteCompanionDelegationEvent?: (peerHostId: string, delegation: CompanionDelegation) => void;
   private readonly onRemoteCompanionCatalogChanged?: (peerHostId: string) => void;
+  private readonly onPeerOnline?: (peerHostId: string) => void;
   private readonly now: () => number;
   private readonly capacityRefreshMs: number;
   private readonly peers = new Map<string, ActivePeerRuntime>();
@@ -351,6 +353,7 @@ export class PeerHostManager {
     if (options.onRemoteReportEvent) this.onRemoteReportEvent = options.onRemoteReportEvent;
     if (options.onRemoteCompanionDelegationEvent)
       this.onRemoteCompanionDelegationEvent = options.onRemoteCompanionDelegationEvent;
+    if (options.onPeerOnline) this.onPeerOnline = options.onPeerOnline;
     if (options.onRemoteCompanionCatalogChanged)
       this.onRemoteCompanionCatalogChanged = options.onRemoteCompanionCatalogChanged;
     this.now = options.now ?? Date.now;
@@ -425,8 +428,8 @@ export class PeerHostManager {
       dataEpoch: p.binding.dataEpoch,
       name: p.binding.name,
       enabled: p.enabled,
-      ...(this.paired.has(p.binding.hostId) && {
-        paired: true,
+      ...(this.paired.has(p.binding.hostId) && { paired: true }),
+      ...((this.paired.has(p.binding.hostId) || p.grant.agentDispatchWorkspaceIds?.length) && {
         delegationWorkspaceIds: p.grant.agentDispatchWorkspaceIds ?? [],
       }),
       connection: p.enabled ? p.status : "disabled",
@@ -502,9 +505,22 @@ export class PeerHostManager {
       while (!signal.aborted && peer.enabled && this.peers.get(peer.binding.hostId) === peer) {
         let capacityTimer: ReturnType<typeof setInterval> | null = null;
         try {
-          if (this.paired.has(peer.binding.hostId)) {
-            const grant = await this.readPairedGrant(peer, signal);
-            if (!grantAllowsDispatch(grant)) {
+          const managed = this.paired.has(peer.binding.hostId);
+          // The remote Host closes the event stream on grant changes. Manually
+          // invited dispatch peers must not retain their original workspace scope.
+          if (
+            managed ||
+            grantAllowsDispatch(peer.binding.grant) ||
+            peer.binding.grant.capabilities.includes("operate")
+          ) {
+            const grant = await this.readPairedGrant(peer, signal).catch((error) => {
+              // Older manually invited Hosts can still serve their snapshot.
+              // Never authorize Companion assignments with an unverified dispatch scope.
+              if (managed || !(error instanceof HostRequestError) || error.status !== 404) throw error;
+              peer.grant = { ...peer.grant, capabilities: peer.grant.capabilities.filter((cap) => cap !== "dispatch") };
+              return peer.grant;
+            });
+            if (managed && !grantAllowsDispatch(grant)) {
               if (peer.status !== "live" || peer.capacity) {
                 peer.capacity = null;
                 peer.status = "live";
@@ -525,6 +541,8 @@ export class PeerHostManager {
           peer.error = null;
           attempt = 0;
           this.persistSummary(peer);
+          // A fresh snapshot advances the cursor past delegation events missed while offline.
+          this.onPeerOnline?.(peer.binding.hostId);
           for (const agent of snap.agents) {
             if (agent.assignmentId) {
               this.onRemoteAssignmentEvent?.(peer.binding.hostId, agent.id, agent.state, agent.attention);
@@ -1047,11 +1065,15 @@ export class PeerHostManager {
     return (await peer.connection.client.agentById?.(agentId, AbortSignal.timeout(5_000))) ?? null;
   }
 
-  hasCompanionCapability(hostId: string): boolean {
+  hasCompanionCapability(hostId: string, dataEpoch?: string): boolean {
     const peer = this.peers.get(hostId);
     return Boolean(
       peer &&
         peer.enabled &&
+        (!dataEpoch || (peer.binding.dataEpoch === dataEpoch && peer.status === "live")) &&
+        !peer.grant.revokedAt &&
+        peer.grant.expiresAt > this.now() &&
+        peer.grant.capabilities.includes("read") &&
         peer.grant.capabilities.includes("operate") &&
         (!this.paired.has(hostId) || grantAllowsDispatch(peer.grant)),
     );
@@ -1166,7 +1188,17 @@ export class PeerHostManager {
     return (await res.json()) as CompanionDelegation;
   }
 
-  async cancelPeerDelegation(hostId: string, delegationId: string): Promise<CompanionDelegation> {
+  async cancelPeerDelegation(
+    hostId: string,
+    delegationId: string,
+  ): Promise<
+    | CompanionDelegation
+    | {
+        delegationId: string;
+        status: "cancelled";
+        cancelRequested: true;
+      }
+  > {
     const res = await this.peerFetch(
       hostId,
       `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}/cancel`,
@@ -1182,7 +1214,7 @@ export class PeerHostManager {
         errBody?.error?.message ?? `Peer delegation cancel failed (${res.status})`,
       );
     }
-    return (await res.json()) as CompanionDelegation;
+    return await res.json();
   }
 
   async replyPeerDelegation(hostId: string, delegationId: string, text: string): Promise<CompanionDelegation> {

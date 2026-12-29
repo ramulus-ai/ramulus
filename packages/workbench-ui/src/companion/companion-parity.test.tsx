@@ -60,7 +60,7 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
 
     const unknownView = buildCompanionFailureView({ status: "unknown", errorText: "Host restarted" });
     expect(unknownView.canCheck).toBe(true);
-    expect(unknownView.canRetry).toBe(true);
+    expect(unknownView.canRetry).toBe(false);
   });
 
   it("finds in-conversation search matches across text, artifacts, and refs", () => {

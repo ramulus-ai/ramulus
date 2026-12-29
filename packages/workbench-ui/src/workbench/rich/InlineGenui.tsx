@@ -7,6 +7,7 @@
 // - Nonce-authenticated `window.ramulus` interactive bridge (openFile, openDiff, fillComposer, copy, toast, haptic, lightbox, Design, icon, mermaid)
 import { type CacheScope, cacheScopeKey, type FilePlayback, HostRequestError } from "@ramulus/client";
 import {
+  type ChangeArea,
   checkGenuiCompleteness,
   type GenuiCompletenessResult,
   type GenuiDirective,
@@ -50,7 +51,12 @@ import {
   subscribeRamulusVisualTheme,
 } from "./genui-kit.ts";
 import { loadOfflineGenuiLibs } from "./genui-libs.ts";
-import { type GenuiStatePatch, patchGenuiSurfaceState, readGenuiSurfaceState } from "./genui-state.ts";
+import {
+  type GenuiStatePatch,
+  mergeGenuiStatePatch,
+  patchGenuiSurfaceState,
+  readGenuiSurfaceState,
+} from "./genui-state.ts";
 import { type LightboxImageItem, useImageLightbox } from "./ImageLightbox.tsx";
 import { sanitizeUntrustedSvg } from "./InlineHtmlCard.tsx";
 import { prewarmMermaid, renderMermaidSvgForGenui } from "./InlineMermaid.tsx";
@@ -166,22 +172,23 @@ function formatGenuiSubmitText(payload: Record<string, unknown>, fallbackTitle?:
       : typeof payload.title === "string" && payload.title.trim()
         ? payload.title.trim()
         : fallbackTitle?.trim() || "";
-  if (heading) lines.push(heading);
   if (Array.isArray(payload.choices) && payload.choices.length > 0) {
     for (const item of payload.choices.slice(0, 40)) {
       const s = typeof item === "string" ? item.trim() : String(item ?? "").trim();
       if (s) lines.push(`- ${s}`);
     }
   }
-  if (typeof payload.note === "string" && payload.note.trim()) {
-    lines.push(payload.note.trim());
-  }
+  // A title or note can accompany either decision. Only explicit choices replace the data.
   if (payload.data !== undefined && lines.length === 0) {
     try {
       lines.push(JSON.stringify(payload.data, null, 2));
     } catch {
       // Ignore non-serializable data
     }
+  }
+  if (heading) lines.unshift(heading);
+  if (typeof payload.note === "string" && payload.note.trim()) {
+    lines.push(payload.note.trim());
   }
   return lines.join("\n").slice(0, 16_000);
 }
@@ -384,6 +391,8 @@ function decodeLightboxSource(rawSrc: string, rawName: unknown, fallbackTitle: s
   return null;
 }
 
+export type OpenDiffHandler = (path: string, workspaceId?: string, area?: ChangeArea) => void;
+
 export interface InlineGenuiProps {
   directive: GenuiDirective;
   agentId?: string | undefined;
@@ -395,7 +404,7 @@ export interface InlineGenuiProps {
   workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
   knownFiles?: ReadonlySet<string> | null | undefined;
   onOpenFile?: ((path: string, line?: number, opts?: { endLine?: number; workspaceId?: string }) => void) | undefined;
-  onOpenDiff?: ((path: string) => void) | undefined;
+  onOpenDiff?: OpenDiffHandler | undefined;
   onFillComposer?: ((text: string, opts?: { append?: boolean }) => void) | undefined;
   onSendComposer?: ((text: string) => void) | undefined;
   onOpenRamulusUri?: ((uri: string) => void) | undefined;
@@ -528,6 +537,14 @@ export const InlineGenui = memo(function InlineGenui({
   const latestStreamPatchRef = useRef<Omit<GenuiStreamPatchPayload, "seq"> | null>(null);
   const streamingRef = useRef(streaming);
   streamingRef.current = streaming;
+  // Streaming fences have a temporary, position-based ID. Persist table interactions
+  // only once the final document supplies its content-based ID.
+  const pendingTables = useRef<Record<string, string> | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (streaming || !doc || !pendingTables.current) return;
+    patchGenuiSurfaceState(surfaceStateKey, { set: pendingTables.current });
+    pendingTables.current = undefined;
+  }, [streaming, doc, surfaceStateKey]);
   const mermaidSvgsRef = useRef<Map<string, string>>(new Map());
   const resolvedImagesRef = useRef<Map<string, { url: string; maxEdge: number }>>(new Map());
   const loadedMediaKeysRef = useRef<Set<string>>(new Set());
@@ -1098,32 +1115,28 @@ export const InlineGenui = memo(function InlineGenui({
     [api, workspaceId, workspacePath, workspaces],
   );
 
-  const readWorkspaceDiffForGenui = useCallback(
-    async (
-      rawPath: string,
-      areaRaw?: unknown,
-    ): Promise<{ path: string; area: "unstaged" | "staged"; patch: string; truncated: boolean }> => {
-      const trimmed = rawPath.trim();
-      if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) {
-        throw new Error("Invalid diff path");
-      }
+  const resolveDiffTarget = useCallback(
+    (rawPath: unknown, areaRaw: unknown) => {
+      const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
+      if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) return null;
       const resolved = resolveFileTarget({
         href: trimmed,
         activeWorkspaceId: workspaceId,
         activeWorkspacePath: workspacePath,
         workspaces,
       });
-      const targetWsId = resolved.kind === "workspace" ? resolved.workspaceId : workspaceId;
-      const targetPath =
-        resolved.kind === "workspace" && resolved.path
-          ? resolved.path
-          : !trimmed.includes("..") && !trimmed.startsWith("/")
-            ? trimmed.replace(/^\.\//, "")
-            : null;
-      if (!targetWsId || !targetPath) {
-        throw new Error("Diff path must be inside the active workspace");
-      }
-      const area: "unstaged" | "staged" = areaRaw === "staged" ? "staged" : "unstaged";
+      if (resolved.kind !== "workspace" || !resolved.path || /[\r\n\0]/.test(resolved.path)) return null;
+      const area: ChangeArea = areaRaw === "staged" ? "staged" : "unstaged";
+      return { workspaceId: resolved.workspaceId, path: resolved.path, area };
+    },
+    [workspaceId, workspacePath, workspaces],
+  );
+
+  const readWorkspaceDiffForGenui = useCallback(
+    async (rawPath: string, areaRaw?: unknown) => {
+      const target = resolveDiffTarget(rawPath, areaRaw);
+      if (!target) throw new Error("Diff path must be inside a workspace");
+      const { workspaceId: targetWsId, path: targetPath, area } = target;
       const client = api?.host.client;
       if (!client?.workspaceDiff) throw new Error("Host diff read unavailable");
       const diffResKey = `diff:${targetWsId}:${area}:${targetPath}`;
@@ -1137,13 +1150,12 @@ export const InlineGenui = memo(function InlineGenui({
       const rawPatch = diff.patch ?? "";
       const truncated = rawPatch.length > MAX_GENUI_RPC_TEXT_BYTES;
       return {
-        path: targetPath,
-        area,
+        ...target,
         patch: truncated ? rawPatch.slice(0, MAX_GENUI_RPC_TEXT_BYTES) : rawPatch,
         truncated,
       };
     },
-    [api, workspaceId, workspacePath, workspaces],
+    [api, resolveDiffTarget],
   );
 
   const exportResolvedImageMap = useCallback((): Record<string, string> => {
@@ -1564,11 +1576,12 @@ export const InlineGenui = memo(function InlineGenui({
   // Build canonical srcDoc once per loaded document + libs (NEVER rebuilt on theme changes — theme syncs live via postMessage!).
   const srcDoc = useMemo(() => {
     if (!readyToRender || useStreamShellAsFinal) return null;
+    const saved = readGenuiSurfaceState(surfaceStateKey);
     return buildGenuiSrcDoc(effectiveDocHtml, {
       inline: true,
       nonce,
       snapshot: latestSnapshotRef.current,
-      initialState: readGenuiSurfaceState(surfaceStateKey),
+      initialState: pendingTables.current ? mergeGenuiStatePatch(saved, { set: pendingTables.current }) : saved,
       labels: kitLabels,
       libs: effectiveLibs,
       libScripts,
@@ -1855,23 +1868,13 @@ export const InlineGenui = memo(function InlineGenui({
         }
         case "openDiff": {
           if (!onOpenDiff) return;
-          const rawPath = typeof payload.path === "string" ? payload.path.trim() : "";
-          if (!rawPath || rawPath.length > 512 || /[\r\n\0]/.test(rawPath)) return;
-          const resolved = resolveFileTarget({
-            href: rawPath,
-            activeWorkspaceId: workspaceId,
-            activeWorkspacePath: workspacePath,
-            workspaces,
-          });
-          const diffPath =
-            resolved.kind === "workspace" && resolved.path
-              ? resolved.path
-              : !rawPath.includes("..") && !rawPath.startsWith("/")
-                ? rawPath.replace(/^\.\//, "")
-                : null;
-          if (!diffPath) return;
+          // Recheck the original href. A sandbox-supplied workspace ID can only
+          // confirm the read target, never select a different workspace.
+          const target = resolveDiffTarget(payload.sourcePath ?? payload.path, payload.area);
+          if (!target || (payload.workspaceId !== undefined && payload.workspaceId !== target.workspaceId)) return;
+          if (payload.sourcePath !== undefined && payload.path !== target.path) return;
           haptics?.impact("light");
-          onOpenDiff(diffPath);
+          onOpenDiff(target.path, target.workspaceId, target.area);
           return;
         }
         case "openUri": {
@@ -2361,6 +2364,7 @@ export const InlineGenui = memo(function InlineGenui({
       onOpenRamulusUri,
       onSendComposer,
       readFullGenuiImageBlob,
+      resolveDiffTarget,
       resolveGenuiImageRef,
       t,
       workspaceId,
@@ -2500,7 +2504,13 @@ export const InlineGenui = memo(function InlineGenui({
         return;
       }
       if (data.__ramulusGenuiState && data.patch && typeof data.patch === "object") {
-        if (streamingRef.current && fromStream) return;
+        if (streamingRef.current && fromStream) {
+          const tables = Object.entries(data.patch.set ?? {}).filter(([key]) => key.startsWith("__rm_tbl_"));
+          if (tables.length) {
+            pendingTables.current = mergeGenuiStatePatch(pendingTables.current, { set: Object.fromEntries(tables) });
+          }
+          return;
+        }
         const nextState = patchGenuiSurfaceState(b.surfaceStateKey, data.patch);
         const siblingFrame = fromModal
           ? b.useStreamShellAsFinal

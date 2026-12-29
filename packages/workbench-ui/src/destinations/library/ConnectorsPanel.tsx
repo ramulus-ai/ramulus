@@ -11,7 +11,8 @@ import type {
   LibraryTarget,
   NativeSyncStatus,
 } from "@ramulus/core";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isCompanionLibraryEntryEnabled } from "@ramulus/core";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { runCommand, useHostStore, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
@@ -21,7 +22,6 @@ import { useShell } from "../../shell/context.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
-import { useOverlays } from "../../ui/overlays.tsx";
 import { ServiceBrandIcon } from "../../ui/ServiceBrandIcon.tsx";
 import { useDelayedPending } from "../../ui/use-delayed-pending.ts";
 import { WizardDone, WizardHead, WizardStep } from "../../ui/Wizard.tsx";
@@ -70,6 +70,7 @@ export function ComposioLoginWizard({
   initialShowApiKey,
   autoStartOAuth = false,
   onConnected,
+  onBrowseApps,
   close,
 }: {
   scope: ConnectorsScope;
@@ -77,6 +78,7 @@ export function ComposioLoginWizard({
   initialShowApiKey?: boolean | undefined;
   autoStartOAuth?: boolean | undefined;
   onConnected: (status: ComposioStatus, triggerToolkit?: string | null) => void;
+  onBrowseApps?: () => void;
   close: () => void;
 }) {
   const t = useT();
@@ -171,7 +173,12 @@ export function ComposioLoginWizard({
         oauthSeq > startSeqRef.current && oauthEvent?.entryId === login.entryId ? oauthEvent.status : undefined;
       if (manual) setBusy(true);
       try {
-        const result = await readConnectorLogin(host.client, login, event);
+        const result = await readConnectorLogin(
+          host.client,
+          login,
+          event,
+          scope.kind === "companion" ? scope.companionId : undefined,
+        );
         if (!mounted.current || activeLogin.current !== login) return;
         if (result === "waiting") {
           if (manual) api.overlays.toast(t("library.connectors.stillWaiting"), { kind: "info" });
@@ -197,7 +204,7 @@ export function ComposioLoginWizard({
         if (manual && mounted.current) setBusy(false);
       }
     },
-    [api.overlays, host.client, login, oauthEvent, oauthSeq, t],
+    [api.overlays, host.client, login, oauthEvent, oauthSeq, scope, t],
   );
 
   useEffect(() => {
@@ -518,7 +525,14 @@ export function ComposioLoginWizard({
               </div>
             }
             actions={
-              <button type="button" className="btn primary" onClick={close}>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  close();
+                  onBrowseApps?.();
+                }}
+              >
                 <span>{t("library.connectors.browseApps")}</span>
               </button>
             }
@@ -535,11 +549,15 @@ export function ComposioLoginWizard({
 export function ConnectorsPanel({
   scope,
   compact = false,
+  companionStatus,
+  onStatusChange,
   onChanged,
   onOpenTalk,
 }: {
   scope: ConnectorsScope;
   compact?: boolean | undefined;
+  companionStatus?: ComposioStatus;
+  onStatusChange?: (next: ComposioStatus) => void;
   onChanged?: (() => void) | undefined;
   onOpenTalk?: (() => void) | undefined;
 }) {
@@ -547,14 +565,25 @@ export function ConnectorsPanel({
   const locale = useLocale();
   const api = useShell();
   const host = useHostStore();
-  const overlays = useOverlays();
+  const overlays = api.overlays;
+  const companionId = scope.kind === "companion" ? scope.companionId : null;
+  const route = useMemo(() => (companionId ? { companionId } : {}), [companionId]);
+  const closeLogin = useRef<(() => void) | null>(null);
+  const active = useRef(true);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      if (companionId) closeLogin.current?.();
+    };
+  }, [companionId]);
   const oauthSeq = useHostTree((s) => s.mcpOAuthSeq ?? 0);
   const companionDefaults = useHostTree((s) => s.companionDefaults);
   const companionConfigs = useHostTree((s) => s.companionConfigs);
 
   const statusRes = useHostResource<ComposioStatus>(
     host,
-    host.client.libraryComposioStatus ? "library:composioStatus" : null,
+    !companionId && host.client.libraryComposioStatus ? "library:composioStatus" : null,
     (signal) =>
       host.client.libraryComposioStatus
         ? host.client.libraryComposioStatus({ refresh: false, signal })
@@ -563,14 +592,21 @@ export function ConnectorsPanel({
   );
   const [statusOverride, setStatusOverride] = useState<ComposioStatus | null>(null);
   const [manualLoadError, setManualLoadError] = useState<string | null>(null);
-  const status = statusOverride ?? statusRes.data;
+  const status = companionId ? companionStatus : (statusOverride ?? statusRes.data);
+  const statusCallback = useRef(onStatusChange);
+  statusCallback.current = onStatusChange;
   const setStatus = useCallback(
     (next: ComposioStatus) => {
-      setStatusOverride(next);
+      if (!active.current) return;
       setManualLoadError(null);
+      if (companionId) {
+        statusCallback.current?.(next);
+        return;
+      }
+      setStatusOverride(next);
       host.resources?.prime("library:composioStatus", next, { staleTimeMs: 30_000, tags: ["library:composioStatus"] });
     },
-    [host.resources],
+    [companionId, host.resources],
   );
   const loadError = manualLoadError ?? statusRes.error ?? null;
   const loading = Boolean(host.client.libraryComposioStatus && !status && statusRes.loading);
@@ -592,7 +628,7 @@ export function ConnectorsPanel({
       if (refresh) setRefreshing(true);
       setManualLoadError(null);
       try {
-        const next = await host.client.libraryComposioStatus({ refresh });
+        const next = await host.client.libraryComposioStatus({ ...route, refresh });
         setStatus(next);
         if (refresh) host.resources?.invalidate("library:composioStatus", { exact: true });
       } catch (err) {
@@ -605,15 +641,15 @@ export function ConnectorsPanel({
         setRefreshing(false);
       }
     },
-    [api.overlays, host.client, host.resources, setStatus],
+    [api.overlays, host.client, host.resources, route, setStatus],
   );
 
   const prevOauthSeqRef = useRef(oauthSeq);
   useEffect(() => {
-    if (prevOauthSeqRef.current === oauthSeq) return;
+    if (companionId || prevOauthSeqRef.current === oauthSeq) return;
     prevOauthSeqRef.current = oauthSeq;
     void loadStatus(true);
-  }, [loadStatus, oauthSeq]);
+  }, [companionId, loadStatus, oauthSeq]);
 
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
@@ -626,7 +662,7 @@ export function ConnectorsPanel({
       if (inFlight) return;
       inFlight = true;
       void host.client
-        .libraryComposioAppRefresh?.({ toolkits: [activeConnectLink.slug] })
+        .libraryComposioAppRefresh?.({ ...route, toolkits: [activeConnectLink.slug] })
         .then((next) => {
           if (!active) return;
           setStatus(next);
@@ -650,17 +686,14 @@ export function ConnectorsPanel({
       active = false;
       window.removeEventListener("focus", onFocus);
     };
-  }, [activeConnectLink, api.overlays, host.client, host.resources, setStatus, t]);
+  }, [activeConnectLink, api.overlays, host.client, host.resources, route, setStatus, t]);
 
   // Check if Composio is already bound to the active Companion (when in Companion scope)
   const isBoundForCompanion = useMemo(() => {
     if (scope.kind !== "companion" || !status?.entryId) return true;
     const shared = companionDefaults?.libraryBindings ?? [];
     const scoped = companionConfigs?.[scope.companionId]?.libraryBindings ?? [];
-    const merged = new Map<string, "enable" | "disable">();
-    for (const b of shared) merged.set(b.entryId, b.mode);
-    for (const b of scoped) merged.set(b.entryId, b.mode);
-    return merged.get(status.entryId) === "enable";
+    return isCompanionLibraryEntryEnabled(shared, scoped, status.entryId);
   }, [companionConfigs, companionDefaults?.libraryBindings, scope, status?.entryId]);
 
   const enableForCompanionNow = async () => {
@@ -676,7 +709,9 @@ export function ConnectorsPanel({
         ];
         await runCommand(host, "companion.defaults.update", { patch: { libraryBindings: next } });
       } else {
-        const cur = companionConfigs?.[scope.companionId]?.libraryBindings ?? [];
+        const config = companionConfigs?.[scope.companionId];
+        if (!config) return;
+        const cur = config.libraryBindings;
         const next = [
           ...cur.filter((b) => b.entryId !== entryId),
           { entryId, mode: "enable" as const, pinnedRevision: null },
@@ -705,31 +740,9 @@ export function ConnectorsPanel({
       if (!host.client.libraryComposioAppConnect) return;
       setConnectingSlug(slug);
       try {
-        // If user is in Companion scope and Composio wasn't bound to this Companion yet, auto-bind silently so it just works!
-        if (scope.kind === "companion" && !isBoundForCompanion && status?.entryId) {
-          const entryId = status.entryId;
-          if (scope.companionTarget === "host_shared") {
-            const cur = companionDefaults?.libraryBindings ?? [];
-            const next = [
-              ...cur.filter((b) => b.entryId !== entryId),
-              { entryId, mode: "enable" as const, pinnedRevision: null },
-            ];
-            await runCommand(host, "companion.defaults.update", { patch: { libraryBindings: next } }).catch(
-              () => undefined,
-            );
-          } else {
-            const cur = companionConfigs?.[scope.companionId]?.libraryBindings ?? [];
-            const next = [
-              ...cur.filter((b) => b.entryId !== entryId),
-              { entryId, mode: "enable" as const, pinnedRevision: null },
-            ];
-            await runCommand(host, "companion.configure", {
-              companionId: scope.companionId,
-              patch: { libraryBindings: next },
-            }).catch(() => undefined);
-          }
-        }
-        const res = await host.client.libraryComposioAppConnect({ toolkit: slug });
+        // An app login must never undo an explicit per-Companion opt-out.
+        const res = await host.client.libraryComposioAppConnect({ ...route, toolkit: slug });
+        if (!active.current) return;
         if (res.status === "connected") {
           api.overlays.toast(t("library.connectors.appConnectedToast", { app: displayName }), { kind: "ok" });
           await loadStatus(false);
@@ -750,25 +763,13 @@ export function ConnectorsPanel({
         setConnectingSlug(null);
       }
     },
-    [
-      api.overlays,
-      api.platform,
-      companionConfigs,
-      companionDefaults?.libraryBindings,
-      host,
-      isBoundForCompanion,
-      loadStatus,
-      onChanged,
-      scope,
-      status?.entryId,
-      t,
-    ],
+    [api.overlays, api.platform, host, loadStatus, onChanged, route, t],
   );
 
   const openLoginWizard = useCallback(
     (opts?: { pendingApp?: { slug: string; name: string } | null; showApiKey?: boolean; autoStart?: boolean }) => {
       const autoStart = scope.kind === "companion" && (opts?.autoStart ?? !opts?.showApiKey);
-      overlays.dialog(
+      closeLogin.current = overlays.dialog(
         (close) => (
           <ComposioLoginWizard
             scope={scope}
@@ -776,6 +777,7 @@ export function ConnectorsPanel({
             initialShowApiKey={opts?.showApiKey}
             autoStartOAuth={autoStart}
             onConnected={(nextStatus, triggerToolkit) => {
+              if (!active.current) return;
               setStatus(nextStatus);
               host.resources?.invalidate("library:composioStatus", { exact: true });
               onChanged?.();
@@ -824,7 +826,7 @@ export function ConnectorsPanel({
     }
     setRefreshing(true);
     try {
-      const next = await host.client.libraryComposioAppRefresh(toolkits?.length ? { toolkits } : {});
+      const next = await host.client.libraryComposioAppRefresh(toolkits?.length ? { ...route, toolkits } : route);
       setStatus(next);
       host.resources?.invalidate("library:composioStatus", { exact: true });
       if (activeConnectLink) {
@@ -901,9 +903,9 @@ export function ConnectorsPanel({
                   <span className="conn-status-dot" aria-hidden="true" />
                   <span>{t("library.connectors.connected")}</span>
                 </span>
-              ) : (
+              ) : !compact ? (
                 <span className="conn-status-pill">{t("library.connectors.zeroKeyBadge")}</span>
-              )}
+              ) : null}
             </div>
             <p className="conn-hero-desc">
               {connected
@@ -915,7 +917,7 @@ export function ConnectorsPanel({
             {scope.kind === "library" ? (
               <p className="conn-gateway-relation">{t("library.connectors.gatewayRelation")}</p>
             ) : null}
-            {connected ? (
+            {connected && !compact ? (
               <div className="conn-hero-meta">
                 <span className="orch-chip">
                   {status?.mode === "api_key" ? t("library.connectors.modeApiKey") : "OAuth 2.1"}
@@ -944,14 +946,14 @@ export function ConnectorsPanel({
                   </button>
                 ) : null}
               </div>
-            ) : (
+            ) : !compact ? (
               <div className="conn-hero-preview" aria-hidden="true">
                 {HERO_PREVIEW_BRANDS.map((brand) => (
                   <ServiceBrandIcon key={brand} name={brand} size={24} className="conn-mini-tile" />
                 ))}
                 <span className="conn-hero-more">+1,000</span>
               </div>
-            )}
+            ) : null}
           </div>
         </div>
 
@@ -1024,12 +1026,20 @@ export function ConnectorsPanel({
                   {refreshing ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
                   <span>{t("library.connectors.refresh")}</span>
                 </button>
-                <button type="button" className="btn sm ghost" onClick={() => openLoginWizard({ autoStart: false })}>
-                  <span>{t("library.connectors.reconnect")}</span>
-                </button>
-                <button type="button" className="btn sm ghost" onClick={() => void handleDisconnect()}>
-                  <span>{t("library.connectors.disconnect")}</span>
-                </button>
+                {scope.kind === "library" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn sm ghost"
+                      onClick={() => openLoginWizard({ autoStart: false })}
+                    >
+                      <span>{t("library.connectors.reconnect")}</span>
+                    </button>
+                    <button type="button" className="btn sm ghost" onClick={() => void handleDisconnect()}>
+                      <span>{t("library.connectors.disconnect")}</span>
+                    </button>
+                  </>
+                ) : null}
               </>
             )}
           </div>

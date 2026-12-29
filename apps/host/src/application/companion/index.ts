@@ -36,6 +36,7 @@ import type { Scheduler } from "../scheduling/scheduler.ts";
 import { CompanionAvatarAssetStore } from "./avatar-store.ts";
 import { CompanionDefaultsService } from "./defaults.ts";
 import { CompanionDelegationService, type RelayAttachmentInput } from "./delegation.ts";
+import type { CompanionDelivery } from "./delivery.ts";
 import { CompanionDispatcher } from "./dispatcher.ts";
 import { CompanionMemoryService } from "./memory.ts";
 import { CompanionPublicationService } from "./publication.ts";
@@ -75,11 +76,12 @@ interface CompanionStage23Hooks {
     name: string,
   ) => { bytes: Buffer; mime: string; sha256: string };
   relayCreateDelegation?: (body: {
+    authorityId: string | null;
     delegation: CompanionDelegation;
     attachments?: RelayAttachmentInput[];
   }) => Promise<unknown>;
   relayGetDelegation?: (delegationId: string) => unknown;
-  relayCancelDelegation?: (delegationId: string) => Promise<unknown>;
+  relayCancelDelegation?: (delegationId: string, authorityId: string | null) => Promise<unknown>;
   relayReplyDelegation?: (delegationId: string, text: string) => Promise<unknown>;
   relayUploadAttachment?: (delegationId: string, body: RelayAttachmentInput) => Promise<unknown>;
   relayGetArtifact?: (delegationId: string, name: string) => { bytes: Buffer; mime: string; sha256: string };
@@ -104,7 +106,7 @@ interface CompanionStage23ServicesInput {
   fetchImpl?: typeof fetch;
 }
 
-export interface CompanionHostService extends CompanionHostModule {
+export interface CompanionHostService extends CompanionHostModule, CompanionDelivery {
   readonly repo: CommandStore;
   readonly attachments: AttachmentStore | undefined;
   readonly avatars: CompanionAvatarAssetStore;
@@ -275,13 +277,13 @@ export function createCompanionHostModule(options: {
           : undefined;
       switch (cmd.type) {
         case "companion.memory.write":
-          return memory.write(cmd, review);
+          return memory.write(cmd, review, principal?.turnId);
         case "companion.memory.pin":
-          return memory.pin(cmd);
+          return memory.pin(cmd, principal?.turnId);
         case "companion.memory.archive":
-          return memory.archive(cmd, review);
+          return memory.archive(cmd, review, principal?.turnId);
         case "companion.memory.delete":
-          return memory.deleteFile(cmd);
+          return memory.deleteFile(cmd, principal?.turnId);
         case "companion.memory.organize":
           return memory.organize(cmd);
         case "companion.memory.rollback":
@@ -297,7 +299,10 @@ export function createCompanionHostModule(options: {
           };
         }
         case "companion.delegate.cancel": {
-          const d = await delegation.cancel(cmd);
+          const d =
+            !principal && cmd.commandId === `relay-cancel-${cmd.delegationId}`
+              ? await delegation.relayCancelDelegation(cmd.delegationId, ctx.authorityId, cmd.companionId)
+              : await delegation.cancel(cmd);
           return { delegationId: d.delegationId, status: d.status };
         }
         case "companion.delegate.reply": {
@@ -309,7 +314,7 @@ export function createCompanionHostModule(options: {
           return { delegationId: d.delegationId, status: d.status, version: String(d.version) };
         }
         case "companion.delegate.relayAccept": {
-          const d = await delegation.relayAccept(cmd);
+          const d = await delegation.relayAccept(cmd, ctx.authorityId);
           return { delegationId: d.delegationId, status: d.status, version: String(d.version) };
         }
         case "companion.delegate.relayDeliverResult": {
@@ -386,14 +391,17 @@ export function createCompanionHostModule(options: {
     getDelegationAttachment: (companionId, delegationId, name) =>
       delegation.getOutboundAttachment(companionId, delegationId, name),
     relayCreateDelegation: (body) =>
-      delegation.relayAccept({
-        type: "companion.delegate.relayAccept",
-        commandId: `relay-${Date.now()}`,
-        delegation: body.delegation,
-        ...(body.attachments ? { attachments: body.attachments } : {}),
-      }),
+      delegation.relayAccept(
+        {
+          type: "companion.delegate.relayAccept",
+          commandId: `relay-${Date.now()}`,
+          delegation: body.delegation,
+          ...(body.attachments ? { attachments: body.attachments } : {}),
+        },
+        body.authorityId,
+      ),
     relayGetDelegation: (delegationId) => delegation.getRelayDelegation(delegationId),
-    relayCancelDelegation: (delegationId) => delegation.relayCancelDelegation(delegationId),
+    relayCancelDelegation: (delegationId, authorityId) => delegation.relayCancelDelegation(delegationId, authorityId),
     relayReplyDelegation: (delegationId, text) => {
       const existing = delegation.getRelayDelegation(delegationId);
       return delegation.reply({
@@ -417,32 +425,24 @@ export function createCompanionHostModule(options: {
   });
 
   dispatcher.attachMemoryIdleCallback((companionId) => memory.onIdle(companionId));
+  dispatcher.attachFallbackCallback((message) => triggers.handleMessagePublished(message));
 
   registry.attachLifecycleCallbacks({
     onCompanionSessionInvalidate: (companionId, reason) => dispatcher.invalidateCompanionSession(companionId, reason),
-    onCompanionTeardown: (companionId) => {
+    onCompanionTeardown: (companionId, teardown) => {
       memory.clearIdleCheck(companionId);
       dispatcher.teardownCompanion(companionId);
-      triggers.cleanupCompanionTriggers(companionId);
+      if (teardown.action === "archive") triggers.suspendCompanionTriggers(companionId);
+      else triggers.cleanupCompanionTriggers(companionId, teardown.deleteFiles);
       delegation.cleanupCompanionDelegations(companionId);
     },
+    onCompanionRestored: (companionId) => triggers.resumeCompanionTriggers(companionId),
   });
 
   publication.attachCallbacks({
     hasWorkerFollowUp: (workerId) => dispatcher.hasWorkerFollowUp(workerId),
     onWorkerReported: (worker, status, turnId) => dispatcher.workerReported(worker, status, turnId),
-    onChoiceAnswered: async (companionId, label, matterId) => {
-      const companion = registry.getCompanion(companionId);
-      if (!companion || companion.status !== "active") return;
-      await dispatcher.sendUserMessage({
-        type: "companion.send",
-        commandId: `choice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        companionId,
-        text: label,
-        matterId,
-        mode: "queue",
-      });
-    },
+    enqueueChoice: (send) => dispatcher.queueUserMessage(send),
     onMessagePublished: (msg) => triggers.handleMessagePublished(msg),
   });
 
@@ -561,6 +561,7 @@ export function createCompanionHostModule(options: {
     getCompanion(companionId: string): CompanionInstanceConfig | null {
       return registry.getCompanion(companionId);
     },
+    answerChoice: (cmd) => publication.answerChoice(cmd),
     async handleCommand(cmd: Command, ctx: CompanionCommandContext): Promise<Record<string, string> | null> {
       const principal: CompanionTokenPrincipal | null | undefined = ctx.companionPrincipal;
       switch (cmd.type) {
@@ -629,7 +630,7 @@ export function createCompanionHostModule(options: {
         case "companion.publish":
           return publication.publish(cmd, principal);
         case "companion.choice.answer":
-          return publication.answerChoice(cmd);
+          return service.answerChoice(cmd);
         case "companion.worker.start": {
           const worker = dispatcher.startWorker(
             cmd,

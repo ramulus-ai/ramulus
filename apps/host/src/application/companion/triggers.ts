@@ -7,6 +7,10 @@ import { existsSync, type FSWatcher, realpathSync, rmSync, watch } from "node:fs
 import { relative, resolve, sep } from "node:path";
 import {
   buildTriggerRuleFromInput,
+  COMPANION_EVENT_PRESETS,
+  companionEventPreset,
+  companionNotificationPolicy,
+  companionPlanState,
   evaluateTriggerFilter,
   extractWhitelistedFields,
   renderTriggerYaml,
@@ -22,9 +26,8 @@ import type {
   CompanionTriggerRule,
   CompanionTriggerRun,
   CompanionTriggerRunOutcome,
-  HostEvent,
 } from "@ramulus/core";
-import { CompanionTriggerRuleInput, resolveCompanionWorkspaceAccess } from "@ramulus/core";
+import { CompanionTriggerRuleInput, HostEvent, resolveCompanionWorkspaceAccess } from "@ramulus/core";
 import type { PushNotificationService } from "../../connections/push.ts";
 import type { SecretVault } from "../../security/vault.ts";
 import { newId } from "../../util/ids.ts";
@@ -32,7 +35,7 @@ import { CommandError } from "../command-error.ts";
 import type { McpOAuthService } from "../library/mcp-oauth.ts";
 import type { McpRouterService, McpServerEvent } from "../library/mcp-router.ts";
 import type { CommandStore, RelayWebhookPayload, RelayWebhookResult } from "../ports.ts";
-import type { Scheduler } from "../scheduling/scheduler.ts";
+import { companionScheduleEventId, type Scheduler } from "../scheduling/scheduler.ts";
 import { type CompanionDefaultsService, companionQuietMode } from "./defaults.ts";
 import type { CompanionDispatcher } from "./dispatcher.ts";
 import type { CompanionRegistryService } from "./registry.ts";
@@ -67,10 +70,69 @@ export interface CompanionTriggerServiceDeps {
   now?: () => number;
 }
 
+const subscribableEvents = new Set<string>([
+  ...COMPANION_EVENT_PRESETS,
+  ...HostEvent.options.map((option) => option.shape.type.value),
+]);
+// Internal trigger bookkeeping must not feed back into the trigger pipeline.
+for (const type of [
+  "host.cursor",
+  "companion.trigger.upserted",
+  "companion.triggerRun.created",
+  "companion.notification.delivered",
+  "companion.turn.upserted",
+])
+  subscribableEvents.delete(type);
+
+function eventScope(
+  event: HostEvent,
+  repo: CommandStore,
+): { workspaceId?: string | null | undefined; projectId?: string | null } {
+  switch (event.type) {
+    case "notification.upserted":
+      return {
+        workspaceId:
+          event.notification.workspaceId ??
+          (event.notification.agentId ? repo.agent(event.notification.agentId)?.workspaceId : null),
+      };
+    case "worktreeOp.upserted":
+      return event.operation;
+    case "run.upserted":
+      return { workspaceId: event.run.workspaceId };
+    case "item.upserted":
+      return { workspaceId: repo.agent(event.item.agentId)?.workspaceId };
+    case "agent.upserted":
+      return { workspaceId: event.agent.workspaceId };
+    case "workspace.upserted":
+      return { workspaceId: event.workspace.id, projectId: event.workspace.projectId };
+    case "workspace.deleted":
+      return { workspaceId: event.workspaceId };
+    case "project.upserted":
+      return { projectId: event.project.id };
+    case "project.deleted":
+      return { projectId: event.projectId };
+    default:
+      return {};
+  }
+}
+
+interface DeferredDigestItem {
+  runId?: string;
+  triggerId: string;
+  updatedAt: number;
+  payload: Record<string, unknown>;
+  scheduleRevision?: number;
+}
+
+function digestKey(companionId: string): string {
+  return `companion.quietDigest.v1.${companionId}`;
+}
+
 interface PendingCoalescedEntry {
   trigger: CompanionTriggerRule;
   payload: Record<string, unknown>;
   delayedDelivery: boolean;
+  scheduleRevision?: number;
 }
 
 interface PendingDebounceWaiter {
@@ -148,8 +210,9 @@ export class CompanionTriggerService {
   readonly #coalesceFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #pendingCoalescedPayloads = new Map<string, PendingCoalescedEntry[]>();
   readonly #debounceWaiters = new Map<string, PendingDebounceWaiter>();
-  readonly #deferredQuietBatches = new Map<string, PendingCoalescedEntry[]>();
+  readonly #deferredQuietBatches = new Map<string, DeferredDigestItem[]>();
   readonly #inflightEventIds = new Set<string>();
+  readonly #webhookTests = new Map<string, symbol>();
   #quietFlushTimer: ReturnType<typeof setTimeout> | null = null;
   #unsubscribeRepo: (() => void) | null = null;
   #unsubscribeMcp: (() => void) | null = null;
@@ -180,21 +243,46 @@ export class CompanionTriggerService {
       });
     }
 
+    // Rebind watchers without rewriting Plans. A past nextAt belongs to the scheduler's catch-up policy.
     for (const companion of this.#deps.repo.companions()) {
-      if (companion.status === "archived") {
-        this.#archivedCompanionIds.add(companion.companionId);
-        continue;
-      }
-      for (const trigger of this.#deps.repo.companionTriggers(companion.companionId)) {
+      const { companionId } = companion;
+      if (companion.status === "archived") this.#archivedCompanionIds.add(companionId);
+      const deferred = this.#deps.repo.getKv?.<DeferredDigestItem[]>(digestKey(companionId));
+      if (Array.isArray(deferred) && deferred.length > 0) this.#deferredQuietBatches.set(companionId, deferred);
+      for (const trigger of this.#deps.repo.companionTriggers(companionId)) {
         this.armTriggerRuntime(trigger);
       }
+    }
+    this.scheduleQuietFlush("now");
+    // Also suspend orphan clocks left by older versions which reused an implicit slug.
+    for (const plan of this.#deps.scheduler?.schedules() ?? []) {
+      if (plan.target.kind === "companion_trigger") this.#deps.scheduler?.syncCompanionTriggerClock(plan.id);
     }
   }
 
   listTriggers(companionId: string): CompanionTriggerRule[] {
     const companion = this.#deps.registry.getCompanion(companionId);
     if (!companion) throw new CommandError("not_found", `Companion not found: ${companionId}`);
-    return this.#deps.repo.companionTriggers(companionId);
+    return this.#deps.repo
+      .companionTriggers(companionId)
+      .map((rule) => this.withPlanStatus(rule, companion.status === "active"));
+  }
+
+  // Query the Plan for reads and command receipts without persisting a snapshot in the rule or its YAML.
+  private withPlanStatus(rule: CompanionTriggerRule, active: boolean): CompanionTriggerRule {
+    if (rule.source.type !== "schedule") return rule;
+    if (!rule.enabled) return { ...rule, health: "disabled", nextRunAt: null };
+    const plan = rule.source.scheduleId ? this.#deps.scheduler?.schedule(rule.source.scheduleId) : null;
+    const state = companionPlanState(rule, plan);
+    if (state === "ready" && active) {
+      return { ...rule, health: "ready", healthReason: null, nextRunAt: plan?.nextAt ?? null };
+    }
+    return {
+      ...rule,
+      health: state === "paused" || !active ? "disabled" : "needs_setup",
+      healthReason: active ? `Plan is ${state}` : "Companion is inactive",
+      nextRunAt: null,
+    };
   }
 
   listTriggerRuns(companionId: string, opts?: { triggerId?: string; limit?: number }): CompanionTriggerRun[] {
@@ -206,7 +294,7 @@ export class CompanionTriggerService {
   listNotificationRules(companionId: string): CompanionNotificationRule[] {
     const companion = this.#deps.registry.getCompanion(companionId);
     if (!companion) throw new CommandError("not_found", `Companion not found: ${companionId}`);
-    return this.#deps.repo.companionNotificationRules(companionId);
+    return this.#deps.registry.listNotificationRules(companionId);
   }
 
   listNotificationDeliveries(companionId: string, opts?: { limit?: number }): CompanionNotificationDelivery[] {
@@ -219,7 +307,7 @@ export class CompanionTriggerService {
     if (!this.#deps.defaults.get().allowRelayWebhooks) return [];
     const out: Array<{ publicHookId: string; offlinePolicy: "reject_503" | "relay_buffer" }> = [];
     for (const companion of this.#deps.repo.companions()) {
-      if (companion.status === "archived") continue;
+      if (companion.status === "archived" || this.#archivedCompanionIds.has(companion.companionId)) continue;
       for (const trig of this.#deps.repo.companionTriggers(companion.companionId)) {
         if (!trig.enabled || trig.source.type !== "webhook" || !trig.source.relayPublicHookId) continue;
         out.push({
@@ -287,8 +375,14 @@ export class CompanionTriggerService {
         }
         return { health: "ready", reason: null };
       }
+      case "ramulus_event": {
+        const unknown = rule.source.eventTypes.filter((type) => !subscribableEvents.has(type));
+        if (unknown.length > 0) {
+          return { health: "needs_setup", reason: `Unsupported event types: ${unknown.join(", ")}` };
+        }
+        return { health: "ready", reason: null };
+      }
       case "schedule":
-      case "ramulus_event":
         return { health: "ready", reason: null };
     }
   }
@@ -336,35 +430,16 @@ export class CompanionTriggerService {
   }
 
   private armTriggerRuntime(rule: CompanionTriggerRule): void {
-    this.disarmTriggerRuntime(rule.triggerId, rule.companionId);
-    if (!rule.enabled) return;
-
-    if (rule.source.type === "schedule" && this.#deps.scheduler) {
-      const schedule = this.#deps.scheduler.upsertCompanionTriggerSchedule({
-        scheduleId: rule.source.scheduleId,
-        companionId: rule.companionId,
-        triggerId: rule.triggerId,
-        title: `${rule.title} (${rule.slug})`,
-        cadence: rule.source.cadence,
-        timeZone: rule.source.timeZone,
-        missedPolicy: rule.source.missedPolicy,
-        enabled: rule.enabled,
-      });
-      if (rule.source.scheduleId !== schedule.id) {
-        const updated: CompanionTriggerRule = {
-          ...rule,
-          source: { ...rule.source, scheduleId: schedule.id },
-        };
-        this.writeTriggerYaml(updated);
-        this.#deps.repo.write(() => this.#deps.repo.saveCompanionTrigger(updated));
-      }
-      return;
-    }
+    this.disarmTriggerRuntime(rule.triggerId);
+    if (!rule.enabled || this.#archivedCompanionIds.has(rule.companionId)) return;
 
     if (rule.source.type === "ramulus_event") {
-      if (!this.#archivedCompanionIds.has(rule.companionId)) {
-        this.indexRamulusEventTrigger(rule);
+      // Reassess subscriptions created before the Host knew the wizard's semantic event names.
+      const { health, reason } = this.assessTriggerHealth(rule);
+      if (rule.health !== health || rule.healthReason !== reason) {
+        this.#deps.repo.write(() => this.#deps.repo.saveCompanionTrigger({ ...rule, health, healthReason: reason }));
       }
+      this.indexRamulusEventTrigger(rule);
       return;
     }
 
@@ -443,7 +518,7 @@ export class CompanionTriggerService {
   private indexRamulusEventTrigger(rule: CompanionTriggerRule): void {
     this.unindexRamulusEventTrigger(rule.triggerId);
     if (!rule.enabled || rule.source.type !== "ramulus_event") return;
-    const types = rule.source.eventTypes;
+    const types = rule.source.eventTypes.filter((type) => subscribableEvents.has(type));
     if (types.length === 0) return;
     this.#ramulusTriggerEvents.set(rule.triggerId, types);
     for (const eventType of types) {
@@ -468,7 +543,7 @@ export class CompanionTriggerService {
     }
   }
 
-  private disarmTriggerRuntime(triggerId: string, companionId: string): void {
+  private disarmTriggerRuntime(triggerId: string): void {
     this.unindexRamulusEventTrigger(triggerId);
     const watcher = this.#fsWatchers.get(triggerId);
     if (watcher) {
@@ -502,11 +577,53 @@ export class CompanionTriggerService {
       });
       pendingDebounce.resolve(cancelledRun);
     }
-    const existing = this.#deps.repo.companionTrigger(triggerId);
-    if (existing?.source.type === "schedule" && existing.source.scheduleId && this.#deps.scheduler) {
-      this.#deps.scheduler.removeCompanionTriggerSchedule(existing.source.scheduleId);
-    } else {
-      void companionId;
+    this.#pendingCoalescedPayloads.delete(triggerId);
+    this.#lastAcceptedAt.delete(triggerId);
+    this.#coalesceWindowStartAt.delete(triggerId);
+  }
+
+  private persistTrigger(rule: CompanionTriggerRule, existing: CompanionTriggerRule | null): CompanionTriggerRule {
+    const { repo, scheduler } = this.#deps;
+    const oldScheduleId = existing?.source.type === "schedule" ? existing.source.scheduleId : null;
+    const saved = repo.write(() => {
+      if (rule.source.type === "schedule") {
+        if (rule.source.scheduleId && rule.source.scheduleId !== oldScheduleId) {
+          throw new CommandError("invalid_schedule_target", "A schedule cannot be reassigned to another trigger");
+        }
+        if (scheduler && (oldScheduleId || rule.enabled)) {
+          const plan = scheduler.upsertCompanionTriggerSchedule({
+            scheduleId: oldScheduleId,
+            companionId: rule.companionId,
+            triggerId: rule.triggerId,
+            title: `${rule.title} (${rule.slug})`,
+            cadence: rule.source.cadence,
+            timeZone: rule.source.timeZone,
+            missedPolicy: rule.source.missedPolicy,
+            enabled: rule.enabled,
+          });
+          rule = { ...rule, source: { ...rule.source, scheduleId: plan.id } };
+        }
+      } else if (oldScheduleId) {
+        this.removeLinkedSchedule(existing);
+      }
+      this.writeTriggerYaml(rule);
+      repo.saveCompanionTrigger(rule);
+      return rule;
+    });
+    this.armTriggerRuntime(saved);
+    return saved;
+  }
+
+  private removeLinkedSchedule(trigger: CompanionTriggerRule | null): void {
+    if (trigger?.source.type !== "schedule" || !trigger.source.scheduleId) return;
+    const scheduler = this.#deps.scheduler;
+    const target = scheduler?.schedule(trigger.source.scheduleId)?.target;
+    if (
+      target?.kind === "companion_trigger" &&
+      target.triggerId === trigger.triggerId &&
+      target.companionId === trigger.companionId
+    ) {
+      scheduler?.removeCompanionTriggerSchedule(trigger.source.scheduleId);
     }
   }
 
@@ -517,20 +634,39 @@ export class CompanionTriggerService {
     }
 
     const parsedTriggerInput = CompanionTriggerRuleInput.parse(cmd.trigger);
-    const resolvedSlug = sanitizeCompanionSlug(parsedTriggerInput.slug ?? parsedTriggerInput.title, "trigger");
-    const existingBySlug = this.#deps.repo.companionTriggerBySlug(cmd.companionId, resolvedSlug);
-    if (parsedTriggerInput.triggerId && existingBySlug && existingBySlug.triggerId !== parsedTriggerInput.triggerId) {
-      throw new CommandError(
-        "conflict",
-        `Trigger slug '${resolvedSlug}' already exists on Companion ${cmd.companionId}`,
-      );
+    const repo = this.#deps.repo;
+    const byId = parsedTriggerInput.triggerId ? repo.companionTrigger(parsedTriggerInput.triggerId) : null;
+    if (byId && byId.companionId !== cmd.companionId) {
+      throw new CommandError("conflict", "Trigger belongs to another Companion");
     }
-    const triggerId = parsedTriggerInput.triggerId ?? existingBySlug?.triggerId ?? newId("trig");
-    const existing = this.#deps.repo.companionTrigger(triggerId) ?? existingBySlug;
+    // Truncation can leave a trailing dash which the YAML rule builder would strip on its second pass.
+    const base = sanitizeCompanionSlug(
+      parsedTriggerInput.slug ?? byId?.slug ?? parsedTriggerInput.title,
+      "trigger",
+    ).replace(/-+$/, "");
+    let slug = base;
+    if (!parsedTriggerInput.slug && !byId) {
+      // Implicit creation must never replace a managed rule or a user-authored YAML file.
+      for (
+        let suffix = 2;
+        repo.companionTriggerBySlug(cmd.companionId, slug) ||
+        existsSync(resolve(companion.workspacePath, "triggers", `${slug}.yaml`));
+        suffix++
+      ) {
+        const tail = `-${suffix}`;
+        slug = base.slice(0, 64 - tail.length).replace(/-+$/, "") + tail;
+      }
+    }
+    const existingBySlug = repo.companionTriggerBySlug(cmd.companionId, slug);
+    if (parsedTriggerInput.triggerId && existingBySlug && existingBySlug.triggerId !== parsedTriggerInput.triggerId) {
+      throw new CommandError("conflict", `Trigger slug '${slug}' already exists on Companion ${cmd.companionId}`);
+    }
+    const existing = byId ?? existingBySlug;
+    const triggerId = parsedTriggerInput.triggerId ?? existing?.triggerId ?? newId("trig");
     const baseRule = buildTriggerRuleFromInput({
       triggerId,
       companionId: cmd.companionId,
-      data: parsedTriggerInput,
+      data: { ...parsedTriggerInput, slug },
       now: this.#now(),
     });
     const healthInfo = this.assessTriggerHealth(baseRule);
@@ -540,16 +676,14 @@ export class CompanionTriggerService {
       healthReason: healthInfo.reason,
     };
 
+    const saved = this.persistTrigger(rule, existing);
     if (existing && existing.yamlRelPath !== rule.yamlRelPath) {
       const oldCheck = assertCompanionPathContained(companion.workspacePath, existing.yamlRelPath, {
         allowMissing: true,
       });
       if (existsSync(oldCheck.absPath)) rmSync(oldCheck.absPath, { force: true });
     }
-    this.writeTriggerYaml(rule);
-    this.#deps.repo.write(() => this.#deps.repo.saveCompanionTrigger(rule));
-    this.armTriggerRuntime(rule);
-    return this.#deps.repo.companionTrigger(triggerId) ?? rule;
+    return this.withPlanStatus(saved, companion.status === "active");
   }
 
   enableTrigger(cmd: CommandOf<"companion.trigger.enable">): CompanionTriggerRule {
@@ -568,14 +702,11 @@ export class CompanionTriggerService {
       health: healthInfo.health,
       healthReason: healthInfo.reason,
     };
-    this.writeTriggerYaml(updated);
-    this.#deps.repo.write(() => this.#deps.repo.saveCompanionTrigger(updated));
-    if (updated.enabled) {
-      this.armTriggerRuntime(updated);
-    } else {
-      this.disarmTriggerRuntime(updated.triggerId, updated.companionId);
+    if (this.#archivedCompanionIds.has(cmd.companionId)) {
+      throw new CommandError("invalid_state", "Companion is archived");
     }
-    return updated;
+    const saved = this.persistTrigger(updated, existing);
+    return this.withPlanStatus(saved, this.#deps.registry.getCompanion(cmd.companionId)?.status === "active");
   }
 
   removeTrigger(cmd: CommandOf<"companion.trigger.remove">): void {
@@ -584,7 +715,8 @@ export class CompanionTriggerService {
       throw new CommandError("not_found", `Trigger not found: ${cmd.triggerId}`);
     }
     const companion = this.#deps.registry.getCompanion(cmd.companionId);
-    this.disarmTriggerRuntime(existing.triggerId, existing.companionId);
+    this.disarmTriggerRuntime(existing.triggerId);
+    this.removeLinkedSchedule(existing);
     if (companion) {
       const absCheck = assertCompanionPathContained(companion.workspacePath, existing.yamlRelPath, {
         allowMissing: true,
@@ -645,14 +777,26 @@ export class CompanionTriggerService {
 
     let wouldOutcome: CompanionTriggerRunOutcome = "accepted";
     let reason: string | null = null;
-    if (!trigger.enabled) {
+    if (
+      trigger.source.type === "ramulus_event" &&
+      !trigger.source.eventTypes.some((type) => subscribableEvents.has(type))
+    ) {
+      wouldOutcome = "filtered";
+      reason = trigger.healthReason;
+    } else if (!trigger.enabled) {
       wouldOutcome = "filtered";
       reason = "Trigger is disabled";
+    } else if (companion.status !== "active") {
+      wouldOutcome = "filtered";
+      reason = "Companion is inactive";
+    } else if (trigger.source.type === "schedule" && this.activeScheduleRevision(trigger) === undefined) {
+      wouldOutcome = "filtered";
+      reason = "Inactive schedule";
     } else if (!filterMatched) {
       wouldOutcome = "filtered";
       reason = "Filter predicate did not match";
     } else if (inQuietHours && trigger.quietHoursPolicy !== "urgent_breakthrough") {
-      wouldOutcome = "quiet_deferred";
+      wouldOutcome = trigger.quietHoursPolicy === "silence" ? "filtered" : "quiet_deferred";
       reason = `In quiet hours (${trigger.quietHoursPolicy})`;
     }
 
@@ -675,7 +819,12 @@ export class CompanionTriggerService {
     if (!trigger || trigger.companionId !== cmd.companionId) {
       throw new CommandError("not_found", `Trigger not found: ${cmd.triggerId}`);
     }
+    const revision = this.activeScheduleRevision(trigger);
+    if (trigger.source.type === "schedule" && revision === undefined) {
+      throw new CommandError("invalid_state", "Inactive schedule");
+    }
     return await this.dispatchPipeline(trigger, cmd.payload ?? { test: true }, {
+      ...(revision === undefined ? {} : { scheduleRevision: revision }),
       eventId: `test:${newId("ev")}`,
       skipAuth: true,
     });
@@ -683,11 +832,13 @@ export class CompanionTriggerService {
 
   async onScheduleTriggerFire(companionId: string, triggerId: string, scheduledAt: number): Promise<void> {
     const trigger = this.#deps.repo.companionTrigger(triggerId);
-    if (!trigger || trigger.companionId !== companionId || !trigger.enabled) return;
+    if (!trigger || trigger.companionId !== companionId || trigger.source.type !== "schedule") return;
+    const revision = this.activeScheduleRevision(trigger);
+    if (revision === undefined) return;
     await this.dispatchPipeline(
       trigger,
       { scheduledAt, triggerId, slug: trigger.slug },
-      { eventId: `sched:${triggerId}:${scheduledAt}`, skipAuth: true },
+      { eventId: companionScheduleEventId(triggerId, scheduledAt), skipAuth: true, scheduleRevision: revision },
     );
   }
 
@@ -763,23 +914,34 @@ export class CompanionTriggerService {
       }
       return;
     }
+    if (
+      event.type === "schedule.upserted" &&
+      event.schedule.nextAt === null &&
+      event.schedule.target.kind === "companion_trigger"
+    ) {
+      // The dispatcher may have admitted a scheduled turn behind a busy Main session.
+      const { companionId, triggerId } = event.schedule.target;
+      const trigger = this.#deps.repo.companionTrigger(triggerId);
+      if (trigger?.source.type === "schedule" && trigger.source.scheduleId === event.schedule.id) {
+        for (const turn of this.#deps.repo.runningCompanionTurns(companionId)) {
+          if (turn.status !== "queued" || turn.triggerId !== triggerId || turn.sourceKind !== "schedule") continue;
+          void this.#deps.dispatcher
+            .cancelTurn({
+              type: "companion.turn.cancel",
+              commandId: newId("cmd"),
+              companionId,
+              turnId: turn.turnId,
+            })
+            .catch((err) => console.error("[companion:triggers] scheduled turn cancellation failed:", err));
+        }
+      }
+    }
     if (event.type === "companion.defaults.updated") {
       this.scheduleQuietFlush("now");
     } else if (event.type === "companion.upserted") {
+      // Registry lifecycle callbacks own archive transitions. Replaying them
+      // on every companion update would race the transactional clock changes.
       if (this.#deferredQuietBatches.has(event.companion.companionId)) this.scheduleQuietFlush("now");
-      if (event.companion.status === "archived") {
-        this.#archivedCompanionIds.add(event.companion.companionId);
-        for (const [triggerId, types] of [...this.#ramulusTriggerEvents.entries()]) {
-          const first = types[0] ? this.#ramulusEventTriggers.get(types[0])?.get(triggerId) : undefined;
-          if (first?.companionId === event.companion.companionId) this.unindexRamulusEventTrigger(triggerId);
-        }
-      } else if (this.#archivedCompanionIds.delete(event.companion.companionId)) {
-        for (const trig of this.#deps.repo.companionTriggers(event.companion.companionId)) {
-          if (trig.enabled && trig.source.type === "ramulus_event") {
-            this.indexRamulusEventTrigger(trig);
-          }
-        }
-      }
     } else if (event.type === "companion.removed") {
       this.discardQuietBatch(event.companionId);
       this.#archivedCompanionIds.delete(event.companionId);
@@ -803,50 +965,66 @@ export class CompanionTriggerService {
       return;
     }
 
-    const candidates = this.#ramulusEventTriggers.get(event.type);
-    if (!candidates || candidates.size === 0) return;
-
+    const preset = companionEventPreset(event);
+    const semantic = preset && this.#ramulusEventTriggers.get(preset.name);
+    const raw = this.#ramulusEventTriggers.get(event.type);
+    if (!semantic && !raw) return;
+    const candidates = semantic && raw ? new Map([...raw, ...semantic]) : semantic || raw;
+    if (!candidates) return;
     const payloadObj = event as unknown as Record<string, unknown>;
-    const derivedProjectId =
-      typeof payloadObj.projectId === "string"
-        ? payloadObj.projectId
-        : typeof (payloadObj.agent as Record<string, unknown> | undefined)?.projectId === "string"
-          ? ((payloadObj.agent as Record<string, unknown>).projectId as string)
-          : undefined;
-    const derivedWorkspaceId =
-      typeof payloadObj.workspaceId === "string"
-        ? payloadObj.workspaceId
-        : typeof (payloadObj.agent as Record<string, unknown> | undefined)?.workspaceId === "string"
-          ? ((payloadObj.agent as Record<string, unknown>).workspaceId as string)
-          : typeof (payloadObj.workRun as Record<string, unknown> | undefined)?.workspaceId === "string"
-            ? ((payloadObj.workRun as Record<string, unknown>).workspaceId as string)
-            : undefined;
+    const { workspaceId, projectId } = eventScope(event, this.#deps.repo);
+    // A grouped notification can be reused by later turns. Re-saving one turn must not replay it.
+    const turnId =
+      semantic &&
+      event.type === "notification.upserted" &&
+      event.notification.agentId &&
+      (preset?.name === "agent.failed" || preset?.name === "agent.completed")
+        ? this.#deps.repo.latestTurn(event.notification.agentId)?.id
+        : null;
 
     for (const trig of candidates.values()) {
       if (!trig.enabled || trig.source.type !== "ramulus_event") continue;
       if (this.#archivedCompanionIds.has(trig.companionId)) continue;
-      if (trig.source.projectIds?.length && (!derivedProjectId || !trig.source.projectIds.includes(derivedProjectId))) {
-        continue;
+      if (trig.source.projectIds?.length) {
+        const owner = projectId ?? (workspaceId ? this.#deps.repo.workspace(workspaceId)?.projectId : null);
+        if (!owner || !trig.source.projectIds.includes(owner)) continue;
       }
-      if (
-        trig.source.workspaceIds?.length &&
-        (!derivedWorkspaceId || !trig.source.workspaceIds.includes(derivedWorkspaceId))
-      ) {
+      if (trig.source.workspaceIds?.length && (!workspaceId || !trig.source.workspaceIds.includes(workspaceId)))
         continue;
-      }
       if (trig.source.tags?.length) {
         const evTags = Array.isArray(payloadObj.tags) ? payloadObj.tags.map(String) : [];
         if (!trig.source.tags.some((tag) => evTags.includes(tag))) continue;
       }
-      const evId = `repo:${event.type}:${event.seq}`;
-      void this.dispatchPipeline(
-        trig,
-        { eventType: event.type, ...payloadObj },
-        {
-          eventId: evId,
-          skipAuth: true,
-        },
-      );
+      const match = semantic?.has(trig.triggerId) ? preset : null;
+      if (match) {
+        // Semantic alerts can carry object references. Never expose another Companion's run
+        // or a restricted workspace through a subscription with no explicit scope filter.
+        const owner =
+          event.type === "run.upserted"
+            ? event.run.companionId
+            : event.type === "notification.upserted"
+              ? event.notification.companionId
+              : null;
+        if (owner && owner !== trig.companionId) continue;
+        if (!owner && !workspaceId) continue;
+        const companion = this.#deps.registry.getCompanion(trig.companionId);
+        if (!companion) continue;
+        if (workspaceId) {
+          const project = projectId ?? this.#deps.repo.workspace(workspaceId)?.projectId ?? null;
+          const access = resolveCompanionWorkspaceAccess(
+            companion.workspaceGrants,
+            { workspaceId, projectId: project },
+            this.#deps.defaults.get().defaultWorkspacePolicy,
+          );
+          if (access === "none") continue;
+        }
+      }
+      const eventType = match?.name ?? event.type;
+      const evId = `repo:${eventType}:${match ? (turnId ?? match.occurrence) : event.seq}`;
+      if (match && this.#deps.repo.companionTriggerRunByEvent(trig.companionId, trig.triggerId, evId)) continue;
+      void this.dispatchPipeline(trig, { eventType, ...payloadObj }, { eventId: evId, skipAuth: true }).catch((err) => {
+        console.error(`[companion:triggers] event dispatch failed (${trig.triggerId}):`, err);
+      });
     }
   }
 
@@ -1035,9 +1213,12 @@ export class CompanionTriggerService {
 
   // ── 5-Stage Anti-Storm Pipeline ───────────────────────────────────────────────
 
-  private recordTriggerRun(input: Omit<CompanionTriggerRun, "runId" | "createdAt">): CompanionTriggerRun {
+  private recordTriggerRun(
+    input: Omit<CompanionTriggerRun, "runId" | "createdAt">,
+    runId = newId("trun"),
+  ): CompanionTriggerRun {
     const run: CompanionTriggerRun = {
-      runId: newId("trun"),
+      runId,
       createdAt: this.#now(),
       ...input,
     };
@@ -1063,9 +1244,8 @@ export class CompanionTriggerService {
   private async flushCoalescedTrigger(triggerId: string): Promise<void> {
     if (this.#closed) return;
     if (this.#deps.dispatcher.hasActiveTurnForTrigger(triggerId)) return;
-    const pending = this.#pendingCoalescedPayloads.get(triggerId);
-    if (!pending || pending.length === 0) return;
-    this.#pendingCoalescedPayloads.delete(triggerId);
+    const pending = this.takeCoalesced(triggerId);
+    if (pending.length === 0) return;
 
     const trigger = this.#deps.repo.companionTrigger(triggerId);
     if (!trigger || !trigger.enabled) return;
@@ -1077,12 +1257,10 @@ export class CompanionTriggerService {
     const quietMode = companionQuietMode(defaults, companion, ts);
     if (quietMode && trigger.quietHoursPolicy !== "urgent_breakthrough") {
       if (trigger.quietHoursPolicy === "defer_digest") {
-        const deferred = this.#deferredQuietBatches.get(trigger.companionId) ?? [];
-        for (const item of pending) {
-          if (deferred.length >= 200) deferred.shift();
-          deferred.push(item);
-        }
-        this.#deferredQuietBatches.set(trigger.companionId, deferred);
+        this.deferDigest(
+          trigger,
+          pending.map((item) => item.payload),
+        );
         if (quietMode === "scheduled") this.scheduleQuietFlush("minute");
       }
       return;
@@ -1096,12 +1274,65 @@ export class CompanionTriggerService {
     });
   }
 
-  private discardQuietBatch(companionId: string): void {
-    this.#deferredQuietBatches.delete(companionId);
-    if (this.#deferredQuietBatches.size === 0 && this.#quietFlushTimer) {
-      clearTimeout(this.#quietFlushTimer);
-      this.#quietFlushTimer = null;
+  private activeScheduleRevision(trigger: CompanionTriggerRule): number | undefined {
+    if (trigger.source.type !== "schedule" || !trigger.source.scheduleId) return;
+    const plan = this.#deps.scheduler?.schedule(trigger.source.scheduleId);
+    if (
+      plan?.target.kind === "companion_trigger" &&
+      plan.target.triggerId === trigger.triggerId &&
+      plan.target.companionId === trigger.companionId &&
+      plan.deletedAt === null &&
+      plan.enabled &&
+      plan.executionAuthorized
+    ) {
+      return plan.revision;
     }
+  }
+
+  private scheduleStillAllowed(trigger: CompanionTriggerRule, revision?: number): boolean {
+    return revision === undefined || this.activeScheduleRevision(trigger) === revision;
+  }
+
+  private takeCoalesced(triggerId: string): PendingCoalescedEntry[] {
+    const pending = this.#pendingCoalescedPayloads.get(triggerId) ?? [];
+    this.#pendingCoalescedPayloads.delete(triggerId);
+    return pending.filter((item) => this.scheduleStillAllowed(item.trigger, item.scheduleRevision));
+  }
+
+  private saveQuietBatch(companionId: string, batch: DeferredDigestItem[]): void {
+    const { repo } = this.#deps;
+    repo.write(() => {
+      repo.setKv?.(digestKey(companionId), batch, this.#now());
+      repo.afterCommit(() => {
+        if (batch.length > 0) this.#deferredQuietBatches.set(companionId, batch);
+        else this.#deferredQuietBatches.delete(companionId);
+        if (this.#deferredQuietBatches.size === 0 && this.#quietFlushTimer) {
+          clearTimeout(this.#quietFlushTimer);
+          this.#quietFlushTimer = null;
+        }
+      });
+    });
+  }
+
+  private deferDigest(trigger: CompanionTriggerRule, payloads: Record<string, unknown>[], runId?: string): void {
+    const { companionId, triggerId, updatedAt, source } = trigger;
+    const revision =
+      source.type === "schedule" && source.scheduleId
+        ? this.#deps.scheduler?.schedule(source.scheduleId)?.revision
+        : undefined;
+    const batch = this.#deferredQuietBatches.get(companionId) ?? [];
+    const items = payloads.map((payload) => ({
+      ...(runId ? { runId } : {}),
+      triggerId,
+      updatedAt,
+      payload,
+      ...(revision !== undefined ? { scheduleRevision: revision } : {}),
+    }));
+    this.saveQuietBatch(companionId, [...batch, ...items]);
+  }
+
+  private discardQuietBatch(companionId: string): void {
+    if (this.#deferredQuietBatches.has(companionId)) this.saveQuietBatch(companionId, []);
   }
 
   private scheduleQuietFlush(when: "now" | "minute"): void {
@@ -1129,49 +1360,70 @@ export class CompanionTriggerService {
     const now = this.#now();
     for (const [companionId, batch] of [...this.#deferredQuietBatches.entries()]) {
       const companion = this.#deps.registry.getCompanion(companionId);
-      if (!companion || companion.status === "archived") {
-        this.#deferredQuietBatches.delete(companionId);
-        continue;
-      }
+      if (!companion || companion.status !== "active" || this.#archivedCompanionIds.has(companionId)) continue;
       const quietMode = companionQuietMode(defaults, companion, now);
       if (quietMode) {
         if (quietMode === "scheduled") this.scheduleQuietFlush("minute");
         continue;
       }
-      this.#deferredQuietBatches.delete(companionId);
-      const firstBatchItem = batch[0];
-      if (!firstBatchItem) continue;
-
-      const lead = firstBatchItem.trigger;
+      const triggers = new Map(this.#deps.repo.companionTriggers(companionId).map((rule) => [rule.triggerId, rule]));
+      // Bound each digest, keeping later items durable until their own turn is admitted.
+      const pending = batch.slice(200);
+      const eligible = batch.slice(0, 200).flatMap((item) => {
+        const trigger = triggers.get(item.triggerId);
+        if (
+          !trigger?.enabled ||
+          trigger.updatedAt !== item.updatedAt ||
+          trigger.quietHoursPolicy !== "defer_digest" ||
+          !this.scheduleStillAllowed(trigger, item.scheduleRevision)
+        )
+          return [];
+        return [{ trigger, payload: item.payload, runId: item.runId }];
+      });
+      const lead = eligible[0]?.trigger;
+      if (!lead) {
+        this.saveQuietBatch(companionId, pending);
+        if (pending.length) this.scheduleQuietFlush("now");
+        continue;
+      }
       const runId = newId("trun");
-      const payloads = batch.map((b) => ({ trigger: b.trigger.slug, ...b.payload }));
-      const untrusted = batch.some((b) => b.trigger.untrustedSource);
-      const grantCap = batch.every((b) => b.trigger.grantCap === "readonly_triage") ? "readonly_triage" : "standard";
+      const payloads = eligible.map((b) => ({ trigger: b.trigger.slug, ...b.payload }));
+      const untrusted = eligible.some((b) => b.trigger.untrustedSource);
+      const grantCap = eligible.some((b) => b.trigger.grantCap === "readonly_triage") ? "readonly_triage" : "standard";
       const promptLines = [
-        `Deferred quiet-hours digest (${batch.length} events): ${JSON.stringify(payloads)}`,
+        `Deferred quiet-hours digest (${eligible.length} events): ${JSON.stringify(payloads)}`,
         `[TRIGGER DIGEST | grantCap=${grantCap}] Evaluate the deferred events and publish a concise summary if useful, or call companion.turn.silence if no action is needed.`,
       ];
-      const turn = this.#deps.dispatcher.enqueueMainTurn({
-        companionId,
-        priority: "P3",
-        sourceKind: lead.source.type,
-        triggerId: lead.triggerId,
-        triggerRunId: runId,
-        untrustedSource: untrusted,
-        grantCap,
-        promptText: promptLines.join("\n"),
-        triggerPayload: { batch: payloads },
+      // The turn, digest audit and consumption must either all commit, or leave the batch retryable.
+      this.#deps.repo.write(() => {
+        const turn = this.#deps.dispatcher.enqueueMainTurn({
+          companionId,
+          priority: "P3",
+          sourceKind: lead.source.type,
+          triggerId: lead.triggerId,
+          triggerRunId: runId,
+          untrustedSource: untrusted,
+          grantCap,
+          promptText: promptLines.join("\n"),
+          triggerPayload: { batch: payloads },
+        });
+        this.recordTriggerRun(
+          {
+            triggerId: lead.triggerId,
+            companionId,
+            eventId: null,
+            outcome: "accepted",
+            turnId: turn.turnId,
+            extractedPayload: { batch: payloads },
+            digestOf: eligible.flatMap((item) => (item.runId ? [item.runId] : [])),
+            reason: "Quiet-hours digest queued",
+            delayedDelivery: true,
+          },
+          runId,
+        );
+        this.saveQuietBatch(companionId, pending);
       });
-      this.recordTriggerRun({
-        triggerId: lead.triggerId,
-        companionId,
-        eventId: null,
-        outcome: "accepted",
-        turnId: turn.turnId,
-        extractedPayload: { batch: payloads },
-        reason: "Quiet-hours digest delivered",
-        delayedDelivery: true,
-      });
+      if (pending.length) this.scheduleQuietFlush("now");
     }
   }
 
@@ -1230,7 +1482,7 @@ export class CompanionTriggerService {
   private executeTriggerStages3to5(
     trigger: CompanionTriggerRule,
     extractedPayload: Record<string, unknown>,
-    opts: { eventId?: string; delayedDelivery?: boolean },
+    opts: { eventId?: string; delayedDelivery?: boolean; scheduleRevision?: number },
   ): CompanionTriggerRun {
     const delayed = Boolean(opts.delayedDelivery);
     const ts = this.#now();
@@ -1250,7 +1502,12 @@ export class CompanionTriggerService {
       }
       if (trigger.overlap === "merge") {
         const list = this.#pendingCoalescedPayloads.get(trigger.triggerId) ?? [];
-        list.push({ trigger, payload: extractedPayload, delayedDelivery: delayed });
+        list.push({
+          trigger,
+          payload: extractedPayload,
+          delayedDelivery: delayed,
+          ...(opts.scheduleRevision !== undefined ? { scheduleRevision: opts.scheduleRevision } : {}),
+        });
         this.#pendingCoalescedPayloads.set(trigger.triggerId, list);
         return this.recordTriggerRun({
           triggerId: trigger.triggerId,
@@ -1270,7 +1527,12 @@ export class CompanionTriggerService {
       const elapsed = winStart !== undefined ? ts - winStart : Number.POSITIVE_INFINITY;
       if (winStart !== undefined && elapsed < trigger.coalesceWindowSec * 1000) {
         const list = this.#pendingCoalescedPayloads.get(trigger.triggerId) ?? [];
-        list.push({ trigger, payload: extractedPayload, delayedDelivery: delayed });
+        list.push({
+          trigger,
+          payload: extractedPayload,
+          delayedDelivery: delayed,
+          ...(opts.scheduleRevision !== undefined ? { scheduleRevision: opts.scheduleRevision } : {}),
+        });
         this.#pendingCoalescedPayloads.set(trigger.triggerId, list);
         this.scheduleCoalesceFlush(trigger.triggerId, trigger.coalesceWindowSec * 1000 - elapsed);
         return this.recordTriggerRun({
@@ -1322,38 +1584,44 @@ export class CompanionTriggerService {
     const defaults = this.#deps.defaults.get();
     const quietMode = companionQuietMode(defaults, companion, ts);
     if (quietMode && trigger.quietHoursPolicy !== "urgent_breakthrough") {
-      if (trigger.quietHoursPolicy === "defer_digest") {
-        const deferred = this.#deferredQuietBatches.get(trigger.companionId) ?? [];
-        deferred.push({ trigger, payload: extractedPayload, delayedDelivery: true });
-        this.#deferredQuietBatches.set(trigger.companionId, deferred);
-        if (quietMode === "scheduled") this.scheduleQuietFlush("minute");
-      }
-      return this.recordTriggerRun({
-        triggerId: trigger.triggerId,
-        companionId: trigger.companionId,
-        eventId: opts.eventId ?? null,
-        outcome: "quiet_deferred",
-        turnId: null,
-        extractedPayload,
-        reason: `Deferred due to Companion quietHours (${trigger.quietHoursPolicy})`,
-        delayedDelivery: trigger.quietHoursPolicy === "defer_digest" || delayed,
+      // Keep terminal silence distinct from a durable digest. Older clients understand "filtered".
+      const quietAction = trigger.quietHoursPolicy;
+      const deferred = quietAction === "defer_digest";
+      const run = this.#deps.repo.write(() => {
+        const receipt = this.recordTriggerRun({
+          triggerId: trigger.triggerId,
+          companionId: trigger.companionId,
+          eventId: opts.eventId ?? null,
+          outcome: deferred ? "quiet_deferred" : "filtered",
+          quietAction,
+          turnId: null,
+          extractedPayload,
+          reason: deferred ? "Queued for a quiet-hours digest" : "Silenced during quiet hours (no digest)",
+          delayedDelivery: deferred || delayed,
+        });
+        if (deferred) this.deferDigest(trigger, [extractedPayload], receipt.runId);
+        return receipt;
       });
+      if (deferred && quietMode === "scheduled") this.scheduleQuietFlush("minute");
+      return run;
     }
 
     // Stage 5: Audit + Main Turn dispatch
-    const coalescedExtras = (this.#pendingCoalescedPayloads.get(trigger.triggerId) ?? []).map((item) => item.payload);
-    this.#pendingCoalescedPayloads.delete(trigger.triggerId);
+    const coalescedExtras = this.takeCoalesced(trigger.triggerId).map((item) => item.payload);
     return this.dispatchAcceptedTriggerTurn(trigger, extractedPayload, coalescedExtras, opts);
   }
 
   async dispatchPipeline(
     trigger: CompanionTriggerRule,
     rawPayload: Record<string, unknown>,
-    opts: { eventId?: string; skipAuth?: boolean; delayedDelivery?: boolean },
+    opts: { eventId?: string; skipAuth?: boolean; delayedDelivery?: boolean; scheduleRevision?: number },
   ): Promise<CompanionTriggerRun> {
     const delayed = Boolean(opts.delayedDelivery);
     // Stage 1: Enablement & eventId deduplication
-    if (!trigger.enabled) {
+    const unsupported =
+      trigger.source.type === "ramulus_event" &&
+      !trigger.source.eventTypes.some((type) => subscribableEvents.has(type));
+    if (!trigger.enabled || unsupported || this.#archivedCompanionIds.has(trigger.companionId)) {
       return this.recordTriggerRun({
         triggerId: trigger.triggerId,
         companionId: trigger.companionId,
@@ -1361,7 +1629,7 @@ export class CompanionTriggerService {
         outcome: "filtered",
         turnId: null,
         extractedPayload: null,
-        reason: "Trigger is disabled",
+        reason: !trigger.enabled ? "Trigger is disabled" : unsupported ? trigger.healthReason : "Companion is archived",
         delayedDelivery: delayed,
       });
     }
@@ -1431,8 +1699,8 @@ export class CompanionTriggerService {
           const timer = setTimeout(() => {
             this.#debounceWaiters.delete(trigger.triggerId);
             try {
-              const latest = this.#deps.repo.companionTrigger(trigger.triggerId) ?? trigger;
-              if (!latest.enabled || this.#closed) {
+              const latest = this.#deps.repo.companionTrigger(trigger.triggerId);
+              if (!latest?.enabled || this.#closed || !this.scheduleStillAllowed(latest, opts.scheduleRevision)) {
                 resolve(
                   this.recordTriggerRun({
                     triggerId: trigger.triggerId,
@@ -1441,7 +1709,7 @@ export class CompanionTriggerService {
                     outcome: "filtered",
                     turnId: null,
                     extractedPayload,
-                    reason: "Trigger disabled before debounce completed",
+                    reason: "Trigger or schedule changed before debounce completed",
                     delayedDelivery: delayed,
                   }),
                 );
@@ -1496,11 +1764,16 @@ export class CompanionTriggerService {
           ? cmd.outboundWebhookCredentialId
           : (existing?.outboundWebhookCredentialId ?? null),
       outboundWebhookVerified:
-        cmd.outboundWebhookUrl !== undefined && cmd.outboundWebhookUrl !== existing?.outboundWebhookUrl
+        (cmd.outboundWebhookUrl !== undefined && cmd.outboundWebhookUrl !== existing?.outboundWebhookUrl) ||
+        (cmd.outboundWebhookCredentialId !== undefined &&
+          cmd.outboundWebhookCredentialId !== existing?.outboundWebhookCredentialId)
           ? false
           : (existing?.outboundWebhookVerified ?? false),
     };
-    this.#deps.repo.write(() => this.#deps.repo.saveCompanionNotificationRule(rule));
+    this.#deps.repo.write(() => {
+      this.#deps.repo.saveCompanionNotificationRule(rule);
+      this.#deps.repo.afterCommit(() => this.#webhookTests.delete(rule.ruleId));
+    });
     return rule;
   }
 
@@ -1512,44 +1785,71 @@ export class CompanionTriggerService {
     const rule = cmd.ruleId
       ? this.#deps.repo.companionNotificationRule(cmd.ruleId)
       : this.#deps.repo.companionNotificationRuleForCompanion(cmd.companionId);
+    if (cmd.companionId && !this.#deps.repo.companion(cmd.companionId)) {
+      throw new CommandError("not_found", "Companion not found");
+    }
+    if (cmd.ruleId && (!rule || rule.companionId !== cmd.companionId)) {
+      throw new CommandError("not_found", "Notification rule not found for this Companion");
+    }
     const targetUrl = cmd.url ?? rule?.outboundWebhookUrl ?? null;
-    if (!targetUrl) {
-      throw new CommandError("invalid_input", "No outbound webhook URL specified");
+    if (!targetUrl) throw new CommandError("invalid_input", "No outbound webhook URL specified");
+    const url = new URL(targetUrl);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      throw new CommandError("invalid_input", "An HTTP(S) webhook URL without embedded credentials is required");
     }
-    const credId = cmd.credentialId !== undefined ? cmd.credentialId : (rule?.outboundWebhookCredentialId ?? null);
-    const delivery = await this.sendOutboundWebhook(targetUrl, credId, {
-      event: "companion.notify.test",
-      hostId: this.#deps.hostId,
-      companionId: cmd.companionId,
-      timestamp: this.#now(),
-    });
-    if (delivery.ok && rule) {
-      const verifiedRule = { ...rule, outboundWebhookVerified: true };
-      this.#deps.repo.write(() => this.#deps.repo.saveCompanionNotificationRule(verifiedRule));
+    // A draft URL must never inherit a saved target's credentials or verification.
+    const sameUrl = targetUrl === rule?.outboundWebhookUrl;
+    const credId =
+      cmd.credentialId !== undefined ? cmd.credentialId : sameUrl ? (rule?.outboundWebhookCredentialId ?? null) : null;
+    const matches = sameUrl && credId === rule?.outboundWebhookCredentialId;
+    if (cmd.ruleId && !matches) {
+      throw new CommandError("conflict", "Webhook target differs from the saved notification rule");
     }
-    return {
-      ok: delivery.ok,
-      statusCode: delivery.statusCode,
-      detail: delivery.detail,
-    };
+    const test = Symbol();
+    if (rule && matches) this.#webhookTests.set(rule.ruleId, test);
+    try {
+      const delivery = await this.sendOutboundWebhook(targetUrl, credId, {
+        event: "companion.notify.test",
+        hostId: this.#deps.hostId,
+        companionId: cmd.companionId,
+        timestamp: this.#now(),
+      });
+      if (delivery.ok && rule && !this.#closed && this.#webhookTests.get(rule.ruleId) === test) {
+        this.#deps.repo.write(() => {
+          const current = this.#deps.repo.companionNotificationRule(rule.ruleId);
+          if (
+            current &&
+            current.companionId === cmd.companionId &&
+            current.outboundWebhookUrl === targetUrl &&
+            current.outboundWebhookCredentialId === credId
+          ) {
+            this.#deps.repo.saveCompanionNotificationRule({ ...current, outboundWebhookVerified: true });
+          }
+        });
+      }
+      return delivery;
+    } finally {
+      if (rule && this.#webhookTests.get(rule.ruleId) === test) this.#webhookTests.delete(rule.ruleId);
+    }
   }
 
   private resolveEffectiveNotificationRule(companionId: string): CompanionNotificationRule {
-    const companionRule = this.#deps.repo.companionNotificationRuleForCompanion(companionId);
-    const hostDefault = this.#deps.repo.companionNotificationRuleForCompanion(null);
-    if (companionRule && companionRule.mode !== "inherit") return companionRule;
-    if (hostDefault && hostDefault.mode !== "inherit") return hostDefault;
-    return {
-      ruleId: companionRule?.ruleId ?? hostDefault?.ruleId ?? "default",
+    const { effective } = companionNotificationPolicy(
       companionId,
-      mode: "custom",
-      desktopLocal: companionRule?.desktopLocal ?? hostDefault?.desktopLocal ?? true,
-      mobileRedactedPush: companionRule?.mobileRedactedPush ?? hostDefault?.mobileRedactedPush ?? true,
-      outboundWebhookUrl: companionRule?.outboundWebhookUrl ?? hostDefault?.outboundWebhookUrl ?? null,
-      outboundWebhookCredentialId:
-        companionRule?.outboundWebhookCredentialId ?? hostDefault?.outboundWebhookCredentialId ?? null,
-      outboundWebhookVerified: companionRule?.outboundWebhookVerified ?? hostDefault?.outboundWebhookVerified ?? false,
-    };
+      this.#deps.registry.listNotificationRules(companionId),
+    );
+    return (
+      effective ?? {
+        ruleId: "default",
+        companionId,
+        mode: "inherit",
+        desktopLocal: true,
+        mobileRedactedPush: true,
+        outboundWebhookUrl: null,
+        outboundWebhookCredentialId: null,
+        outboundWebhookVerified: false,
+      }
+    );
   }
 
   private recordDelivery(
@@ -1573,16 +1873,17 @@ export class CompanionTriggerService {
     const headers: Record<string, string> = {
       "content-type": "application/json",
     };
-    if (credentialId && this.#deps.vault) {
-      const secret = extractVaultSecretValue(this.#deps.vault.readSecrets(credentialId));
-      if (secret) {
-        const sig = createHmac("sha256", secret).update(bodyText, "utf8").digest("hex");
-        headers["x-ramulus-signature"] = `sha256=${sig}`;
-      }
+    if (credentialId) {
+      const secret = extractVaultSecretValue(this.#deps.vault?.readSecrets(credentialId) ?? null);
+      if (!secret) return { ok: false, statusCode: null, detail: "Webhook credential unavailable" };
+
+      const sig = createHmac("sha256", secret).update(bodyText, "utf8").digest("hex");
+      headers["x-ramulus-signature"] = `sha256=${sig}`;
     }
     try {
       const res = await this.#fetchImpl(url, {
         method: "POST",
+        redirect: "error",
         headers,
         body: bodyText,
         signal: AbortSignal.timeout(10_000),
@@ -1662,12 +1963,35 @@ export class CompanionTriggerService {
     });
   }
 
-  cleanupCompanionTriggers(companionId: string): void {
+  suspendCompanionTriggers(companionId: string): void {
+    if (this.#archivedCompanionIds.has(companionId)) return;
+    this.#archivedCompanionIds.add(companionId);
+    for (const trigger of this.#deps.repo.companionTriggers(companionId)) {
+      this.disarmTriggerRuntime(trigger.triggerId);
+      if (trigger.source.type === "schedule" && trigger.source.scheduleId) {
+        this.#deps.scheduler?.syncCompanionTriggerClock(trigger.source.scheduleId, true);
+      }
+    }
+  }
+
+  resumeCompanionTriggers(companionId: string): void {
+    const companion = this.#deps.repo.companion(companionId);
+    if (!companion || companion.status === "archived" || !this.#archivedCompanionIds.delete(companionId)) return;
+    for (const trigger of this.#deps.repo.companionTriggers(companionId)) {
+      this.armTriggerRuntime(trigger);
+      if (trigger.source.type === "schedule" && trigger.source.scheduleId) {
+        this.#deps.scheduler?.syncCompanionTriggerClock(trigger.source.scheduleId);
+      }
+    }
+    this.scheduleQuietFlush("now");
+  }
+
+  cleanupCompanionTriggers(companionId: string, deleteFiles = true): void {
     const companion = this.#deps.registry.getCompanion(companionId);
     const triggers = this.#deps.repo.companionTriggers(companionId);
     for (const trig of triggers) {
-      this.disarmTriggerRuntime(trig.triggerId, companionId);
-      if (companion) {
+      this.disarmTriggerRuntime(trig.triggerId);
+      if (deleteFiles && companion) {
         const absCheck = assertCompanionPathContained(companion.workspacePath, trig.yamlRelPath, {
           allowMissing: true,
         });
@@ -1675,9 +1999,6 @@ export class CompanionTriggerService {
           rmSync(absCheck.absPath, { force: true });
         }
       }
-      this.#lastAcceptedAt.delete(trig.triggerId);
-      this.#coalesceWindowStartAt.delete(trig.triggerId);
-      this.#pendingCoalescedPayloads.delete(trig.triggerId);
       this.#deps.repo.write(() => this.#deps.repo.deleteCompanionTrigger(trig.triggerId));
     }
     this.discardQuietBatch(companionId);
@@ -1691,6 +2012,7 @@ export class CompanionTriggerService {
     this.#unsubscribeMcp?.();
     this.#unsubscribeMcp = null;
     this.#deferredQuietBatches.clear();
+    this.#webhookTests.clear();
     if (this.#quietFlushTimer) {
       clearTimeout(this.#quietFlushTimer);
       this.#quietFlushTimer = null;

@@ -4,13 +4,14 @@
 import { createHostDirectoryStore, createHostStore } from "@ramulus/client";
 import type { Assignment, Item, Turn } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
 import { chooseDestinationMenuItem } from "../shell/navigation.test-support.ts";
+import { beginShellResize } from "../shell/resize-phase.ts";
 import { Workbench } from "../Workbench.tsx";
 import { buildEntries, sameEntry } from "./model/entries.ts";
 import { AgentReportCard, DelegationCard, SubagentCard } from "./OrchestrationCards.tsx";
@@ -514,6 +515,10 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
       const standbyBtn = screen.getByRole("button", { name: /Standby Coordinator/ });
       expect(finishedBtn.className).not.toContain("is-dim");
       expect(standbyBtn.className).toContain("is-dim");
+      fireEvent.click(finishedBtn);
+      const panel = screen.getByRole("complementary", { name: "节点详情" });
+      expect(within(panel).getByText("Committed implementation")).toBeTruthy();
+      expect(panel.querySelector(".orch-findings")).toBeNull();
     } finally {
       store.stop();
       client.dispose();
@@ -687,11 +692,186 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
       // Clicking file:line routes to the reporting worker's workspace (cross-worktree/cross-workspace safe)
       fireEvent.click(screen.getByRole("button", { name: "src/app.ts:42" }));
       expect(openFile).toHaveBeenCalledWith("src/app.ts", 42, { workspaceId: "w-main" });
+      const findings = screen.getByRole("button", { name: "1 条发现" });
+      expect(findings.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(findings);
+      expect(findings.getAttribute("aria-expanded")).toBe("false");
+      expect(findings.textContent).toContain("错误 ×1");
+      fireEvent.click(findings);
+      expect(findings.textContent).toBe("1 条发现");
     } finally {
       store.stop();
       client.dispose();
     }
   });
+
+  it("renders report Markdown, keeps links in the reporting workspace and handles each artifact kind", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    const openFile = vi.fn();
+    const openDiff = vi.fn();
+    const openWorkspace = vi.fn();
+    const copy = vi.fn();
+    const onLink = vi.fn();
+    const actions = {
+      agent: { id: "a-wiki", workspaceId: "w-renderer" },
+      openFile,
+      openDiff,
+      openWorkspace,
+      copy,
+      onLink,
+    } as unknown as ThreadActions;
+    try {
+      store.start();
+      await waitFor(() => expect(store.getState().assignments?.some((a) => a.id === "asgn-zh")).toBe(true));
+      const item = {
+        id: "i-report",
+        agentId: "a-wiki",
+        turnId: "turn",
+        order: 0,
+        createdAt: 1000,
+        kind: "agent_report",
+        reportId: "r-1",
+        assignmentId: "asgn-zh",
+        status: "partial",
+        summary: "**Review**\n\n- Fix `scope`\n- [Guide](docs/guide.md#L18)\n\n[Unsafe](javascript:alert(1))",
+        findings: [
+          { severity: "warn", title: "Check `api`", detail: "Use **both** guards", location: "src/api.ts:24:7" },
+        ],
+        artifacts: [
+          { kind: "file", label: "Source", ref: "src/code.ts#L3-L6" },
+          { kind: "diff", label: "Patch", ref: "src/code.ts" },
+          { kind: "branch", label: "Branch", ref: "w-renderer" },
+          { kind: "commit", label: "Revision", ref: "e3ac7c1" },
+          { kind: "command", label: "Test", ref: "pnpm test" },
+          { kind: "link", label: "Docs", ref: "https://example.test/docs" },
+        ],
+        nextAction: "Run `pnpm test`",
+      } satisfies Extract<Item, { kind: "agent_report" }>;
+      const view = render(
+        <HostProvider store={store}>
+          <I18nProvider i18n={createI18n("en")}>
+            <AgentReportCard item={item} actions={actions} fresh={false} />
+          </I18nProvider>
+        </HostProvider>,
+      );
+      const { container } = view;
+      expect(container.querySelector(".orch-report-summary strong")?.textContent).toBe("Review");
+      expect(container.querySelectorAll(".orch-report-summary li")).toHaveLength(2);
+      expect(container.querySelector('.orch-report a[href^="javascript:"]')).toBeNull();
+      expect(container.querySelector(".orch-next code")?.textContent).toBe("pnpm test");
+      fireEvent.click(screen.getByRole("link", { name: "Guide" }));
+      expect(onLink).toHaveBeenCalledWith("docs/guide.md#L18", "w-main");
+      const toggle = screen.getByRole("button", { name: "1 finding" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(toggle);
+      expect(container.querySelector(".orch-finding-title code")?.textContent).toBe("api");
+      expect(container.querySelector(".orch-finding-detail strong")?.textContent).toBe("both");
+      expect(screen.getByText("Warning")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "src/api.ts:24:7" }));
+      expect(openFile).toHaveBeenCalledWith("src/api.ts", 24, { workspaceId: "w-main", col: 7 });
+      for (const art of item.artifacts) fireEvent.click(screen.getByRole("button", { name: art.label }));
+      expect(openFile).toHaveBeenCalledWith("src/code.ts", 3, { workspaceId: "w-main", endLine: 6 });
+      expect(openDiff).toHaveBeenCalledWith("src/code.ts", "w-main");
+      expect(openWorkspace).toHaveBeenCalledWith("w-renderer");
+      expect(copy.mock.calls).toEqual([["e3ac7c1"], ["pnpm test"]]);
+      expect(onLink).toHaveBeenCalledWith("https://example.test/docs", "w-main");
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it.each(["failed", "partial"] as const)(
+    "shows the failed report once alongside the %s task in the inspector",
+    async (taskStatus) => {
+      const client = createFixtureClient({ latencyMs: 0, script: false });
+      const snapshot = client.snapshot.bind(client);
+      client.snapshot = async () => {
+        const state = await snapshot();
+        const report = state.reports?.find((r) => r.id === "rep-zh-1");
+        const task = state.assignments?.find((a) => a.id === "asgn-zh");
+        if (!task || !report) throw new Error("Missing bilingual report fixture");
+        report.summary = `**Missing anchor** in \`docs\`\n\n${"Check the link. ".repeat(20)}`;
+        report.status = "failed";
+        task.status = taskStatus;
+        task.reason = report.summary.slice(0, 200);
+        return state;
+      };
+      const store = createHostStore(client);
+      try {
+        render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+        fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+        fireEvent.click(await screen.findByRole("button", { name: "查看图谱" }));
+        const node = await waitFor(() => {
+          const n = document.querySelector<HTMLElement>(".graph-node .is-report");
+          if (!n) throw new Error("Waiting for report");
+          return n;
+        });
+        expect(node.textContent).toBe("Missing anchor in docs");
+        expect(node.querySelector('[data-ic="x"]')).toBeTruthy();
+        fireEvent.click(node);
+        const panel = screen.getByRole("complementary", { name: "节点详情" });
+        const details = within(panel).queryByRole("button", { name: "详情", expanded: false });
+        if (details) fireEvent.click(details);
+        expect(
+          await within(panel).findByText("Missing anchor", { selector: ".orch-report-summary strong" }),
+        ).toBeTruthy();
+        expect(panel.querySelector(".graph-ins-reason")).toBeNull();
+        expect(within(panel).getAllByText("失败")).toHaveLength(1);
+        expect(within(panel).queryByText("部分完成") !== null).toBe(taskStatus === "partial");
+        expect(panel.querySelectorAll(".orch-finding")).toHaveLength(2);
+        expect(within(panel).getByText("警告")).toBeTruthy();
+      } finally {
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
+  it("keeps manual zoom and pan through split resizing and inspector dismissal until explicit Fit", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      fireEvent.click(await screen.findByRole("button", { name: "查看图谱" }));
+      await waitFor(() => expect(document.querySelector(".graph-hud")).toBeTruthy());
+      const stage = document.querySelector<HTMLElement>(".graph-stage")!;
+      const viewport = stage.querySelector<HTMLElement>(".graph-canvas-viewport")!;
+      const canvas = stage.querySelector<HTMLElement>(".graph-canvas")!;
+      const resize = (width: number) => {
+        const end = beginShellResize();
+        for (const el of [stage, viewport]) {
+          Object.defineProperty(el, "clientWidth", { value: width, configurable: true });
+          Object.defineProperty(el, "clientHeight", { value: 762, configurable: true });
+        }
+        act(() => end());
+      };
+      resize(1239);
+      const initial = canvas.style.transform;
+      fireEvent.click(within(stage).getByRole("button", { name: "放大" }));
+      const zoomed = canvas.style.transform;
+      expect(zoomed).not.toBe(initial);
+      resize(1240);
+      expect(canvas.style.transform).toBe(zoomed);
+      fireEvent.click(within(stage).getByRole("button", { name: /源码引用校验/ }));
+      const panel = within(stage).getByRole("complementary");
+      fireEvent.wheel(viewport, { deltaX: 170 });
+      const panned = canvas.style.transform;
+      expect(panned).not.toBe(zoomed);
+      fireEvent.click(within(panel).getByRole("button", { name: "关闭" }));
+      expect(canvas.style.transform).toBe(panned);
+      fireEvent.click(stage.querySelector(".graph-hud-pct")!);
+      expect(canvas.style.transform).not.toBe(panned);
+      const fitted = canvas.style.transform;
+      resize(1000);
+      expect(canvas.style.transform).not.toBe(fitted);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  }, 20_000);
 
   it("supports GraphView LR/TB layout switch, critical-path spotlight, minimap toggle, and inline CrossAgentQuestion reply inside Inspector", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
@@ -874,7 +1054,14 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
     ];
 
     const entries = buildEntries([turn], items);
-    // tc1 + tc2 merged into one tools entry, d1 + d2 coalesced into one delegation batch BEFORE note, d3 kept separate AFTER note
+    // Adding a sibling grows the existing card without moving it past tc2 or merging the tools across it.
+    const workIds = (stream: Item[]) =>
+      buildEntries([turn], stream)
+        .filter((e) => e.k === "tool" || e.k === "process" || e.k === "delegation")
+        .map((e) => e.id);
+    expect(workIds(items.slice(0, 4))).toEqual(["tc1", "d1", "tc2"]);
+    expect(workIds(items.slice(0, 5))).toEqual(["tc1", "d1", "tc2"]);
+    expect(workIds(items)).toEqual(["tc1", "d1", "tc2", "d3"]);
     const delegEntries = entries.filter((e) => e.k === "delegation");
     expect(delegEntries).toHaveLength(2);
     expect(delegEntries[0]?.k === "delegation" && delegEntries[0].items.map((x) => x.assignmentId)).toEqual([
@@ -882,9 +1069,6 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
       "asgn-2",
     ]);
     expect(delegEntries[1]?.k === "delegation" && delegEntries[1].items.map((x) => x.assignmentId)).toEqual(["asgn-3"]);
-    const procEntries = entries.filter((e) => e.k === "process");
-    expect(procEntries).toHaveLength(1);
-    expect(procEntries[0]?.k === "process" && procEntries[0].steps).toHaveLength(2);
 
     // Render the 2-task batch card: verifies model+effort chips on batch rows AND "全部中止" cancels all running tasks
     const client = createFixtureClient({ latencyMs: 0, script: false });

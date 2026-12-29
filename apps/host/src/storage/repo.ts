@@ -86,6 +86,7 @@ import {
   type WorktreeDiscoveryStreamEvent,
   type WorktreeOperation,
 } from "@ramulus/core";
+import { COMPANION_DELIVERIES_KEPT, COMPANION_DELIVERY_KEY } from "../application/companion/delivery.ts";
 import type {
   AgentRuntimeStore,
   CommandStore,
@@ -105,6 +106,15 @@ import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeP
 const HOST_AUTO_RESUME_KV_KEY = "host.auto_resume";
 const HOST_PERMISSION_SETTINGS_KV_KEY = "host.permission_settings";
 const HOST_WORKTREE_DISCOVERY_KV_KEY = "host.worktree_discovery";
+const ASSIGNMENT_ORIGIN_KEY = "companion.assignmentOrigin.";
+type AssignmentOrigin = { companionId: string; turnId: string };
+type StoredAssignmentOrigin = { coordinationId: string; origin: AssignmentOrigin | null };
+
+function combineOrigins(previous: AssignmentOrigin | null | undefined, next: AssignmentOrigin) {
+  return previous === undefined || (previous?.companionId === next.companionId && previous.turnId === next.turnId)
+    ? next
+    : null;
+}
 
 // Host-authoritative policy (`autoResume`) and device-local UI/hardware/notification keys must never
 // persist into cross-device portable `user_preferences`, even if submitted by an older client.
@@ -1678,12 +1688,14 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   private buildCompanionSummary(config: CompanionInstanceConfig): CompanionSummary {
-    const activeWorkerCount =
-      this.db
-        .stmt<[string], { n: number }>(
-          "SELECT count(*) AS n FROM companion_workers WHERE companion_id = ? AND status IN ('queued', 'running')",
-        )
-        .get(config.companionId)?.n ?? 0;
+    const counts = this.db
+      .stmt<[string, string], { workers: number; blocked: number }>(
+        `SELECT
+          (SELECT count(*) FROM companion_workers WHERE companion_id = ? AND status IN ('queued', 'running')) AS workers,
+          (SELECT count(*) FROM companion_matters WHERE companion_id = ? AND status = 'blocked') AS blocked`,
+      )
+      .get(config.companionId, config.companionId);
+    const activeWorkerCount = counts?.workers ?? 0;
     const delegationCounts = this.db
       .stmt<[string, string], { active: number | null; needs: number | null }>(
         `SELECT
@@ -1731,7 +1743,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       activeWorkerCount,
       activeDelegationCount,
       unreadCount,
-      blockingCount: needsInputDelegations + pendingQuestions,
+      blockingCount: needsInputDelegations + pendingQuestions + (counts?.blocked ?? 0),
       latestActivityAt,
       latestMessage,
     });
@@ -2408,6 +2420,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   saveCompanionMatter(matter: CompanionMatter) {
+    const wasBlocked =
+      this.db
+        .stmt<[string], { status: string }>("SELECT status FROM companion_matters WHERE matter_id = ?")
+        .get(matter.matterId)?.status === "blocked";
     this.db
       .stmt<[string, string, string, string, number, string]>(
         `INSERT INTO companion_matters (matter_id, companion_id, slug, status, updated_at, data)
@@ -2420,6 +2436,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       )
       .run(matter.matterId, matter.companionId, matter.slug, matter.status, matter.updatedAt, JSON.stringify(matter));
     this.emit({ type: "companion.matter.upserted", matter });
+    if (wasBlocked !== (matter.status === "blocked")) {
+      const companion = this.companionSummary(matter.companionId);
+      if (companion) this.emit({ type: "companion.upserted", companion });
+    }
   }
 
   recordCompanionMemoryAccess(companionId: string, relPath: string, accessedAt: number) {
@@ -3539,12 +3559,37 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number], { rowid: number }>("SELECT rowid FROM receipts ORDER BY rowid DESC LIMIT 1 OFFSET ?")
         .get(keep);
       if (!cutoff) return 0;
+      this.retainAssignmentOrigins(cutoff.rowid);
+      // Adopt pre-upgrade sends only while their original bindings and results
+      // still exist. A visible clientCommandId alone cannot prove ownership.
       this.db
-        .stmt<[number]>(
-          "DELETE FROM receipt_bindings WHERE command_id IN (SELECT command_id FROM receipts WHERE rowid <= ?)",
+        .stmt<[string, number, string]>(
+          `INSERT OR IGNORE INTO host_kv (key, value, updated_at)
+           SELECT ? || r.command_id, 'true', m.created_at
+           FROM receipts r JOIN receipt_bindings b ON b.command_id = r.command_id
+           JOIN companion_messages m ON m.message_id = json_extract(iif(json_valid(r.data), r.data, NULL), '$.result.messageId')
+           WHERE r.rowid <= ? AND NOT EXISTS (SELECT 1 FROM host_kv WHERE key = ? || r.command_id)
+             AND m.role = 'user' AND json_extract(iif(json_valid(m.data), m.data, NULL), '$.clientCommandId') = r.command_id`,
         )
-        .run(cutoff.rowid);
-      return this.db.stmt<[number]>("DELETE FROM receipts WHERE rowid <= ?").run(cutoff.rowid).changes;
+        .run(COMPANION_DELIVERY_KEY, cutoff.rowid, COMPANION_DELIVERY_KEY);
+      // Keep one additional bounded window of Companion outbox deliveries.
+      // Use receipt order so identical timestamps and clock changes are harmless.
+      this.db
+        .stmt<[string, number, number]>(
+          `DELETE FROM host_kv WHERE key IN (
+            SELECT k.key FROM receipts r JOIN host_kv k ON k.key = ? || r.command_id
+            WHERE r.rowid <= ? ORDER BY r.rowid DESC LIMIT -1 OFFSET ?
+          )`,
+        )
+        .run(COMPANION_DELIVERY_KEY, cutoff.rowid, COMPANION_DELIVERIES_KEPT);
+      const expired = `SELECT r.command_id FROM receipts r WHERE r.rowid <= ?
+        AND NOT EXISTS (SELECT 1 FROM host_kv WHERE key = ? || r.command_id)`;
+      this.db
+        .stmt<[number, string]>(`DELETE FROM receipt_bindings WHERE command_id IN (${expired})`)
+        .run(cutoff.rowid, COMPANION_DELIVERY_KEY);
+      return this.db
+        .stmt<[number, string]>(`DELETE FROM receipts WHERE command_id IN (${expired})`)
+        .run(cutoff.rowid, COMPANION_DELIVERY_KEY).changes;
     })();
   }
 
@@ -3612,19 +3657,18 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.assignmentOrigins(new Map([[assignment.id, assignment]])).get(assignment.id) ?? null;
   }
 
-  private assignmentOrigins(assignments: Map<string, Assignment>) {
+  private *assignmentReceiptOrigins(through: number) {
     const rows = this.db
-      .stmt<[], { authority_id: string; data: string }>(
+      .stmt<[number], { authority_id: string; data: string }>(
         "SELECT b.authority_id, r.data FROM receipt_bindings b JOIN receipts r ON b.command_id=r.command_id " +
-          "WHERE b.authority_id GLOB 'companion:*:*' AND json_valid(r.data) AND json_extract(r.data,'$.status')='accepted' " +
+          "WHERE r.rowid <= ? AND b.authority_id GLOB 'companion:*:*' AND json_valid(r.data) AND json_extract(r.data,'$.status')='accepted' " +
           "AND json_extract(r.data,'$.result.coordinationId') IS NOT NULL",
       )
-      .all();
-    const sources = new Map<string, { companionId: string; turnId: string } | null>();
+      .all(through);
     for (const row of rows) {
       const [, id, turnId] = /^companion:([^:]+):([^:]+)$/.exec(row.authority_id) ?? [];
       const result = (JSON.parse(row.data) as Receipt).result;
-      if (!id || !turnId || !result) continue;
+      if (!id || !turnId || !result?.coordinationId) continue;
       const ids =
         result.assignmentId && result.status
           ? [result.assignmentId]
@@ -3632,15 +3676,45 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
             ? result.assignmentIds.split(",")
             : [];
       for (const key of ids) {
-        const assignment = assignments.get(key);
-        if (!assignment || assignment.coordinationId !== result.coordinationId) continue;
-        const prev = sources.get(key);
-        sources.set(
-          key,
-          prev === undefined || (prev?.companionId === id && prev.turnId === turnId)
-            ? { companionId: id, turnId }
-            : null,
-        );
+        yield { key, coordinationId: result.coordinationId, origin: { companionId: id, turnId } };
+      }
+    }
+  }
+
+  // A live assignment and its reports can outlast the general receipt window.
+  // Retain only the bound creation identity, never a replayable command or grant.
+  private retainAssignmentOrigins(through: number): void {
+    for (const { key, coordinationId, origin } of this.assignmentReceiptOrigins(through)) {
+      if (this.assignment(key)?.coordinationId !== coordinationId) continue;
+      const name = ASSIGNMENT_ORIGIN_KEY + key;
+      const prior = this.getKv<StoredAssignmentOrigin>(name);
+      this.setKv(name, {
+        coordinationId,
+        origin: combineOrigins(prior?.coordinationId === coordinationId ? prior.origin : undefined, origin),
+      });
+    }
+    this.db
+      .stmt<[string, number]>(
+        "DELETE FROM host_kv WHERE key GLOB ? AND NOT EXISTS (SELECT 1 FROM assignments WHERE id = substr(host_kv.key, ?))",
+      )
+      .run(`${ASSIGNMENT_ORIGIN_KEY}*`, ASSIGNMENT_ORIGIN_KEY.length + 1);
+  }
+
+  assignmentOrigins(assignments: ReadonlyMap<string, Assignment>) {
+    const sources = new Map<string, AssignmentOrigin | null>();
+    if (!assignments.size) return sources;
+    const stored = this.db
+      .stmt<[string, string], { id: string; value: string }>(
+        "SELECT ids.value AS id, k.value FROM json_each(?) ids JOIN host_kv k ON k.key = ? || ids.value WHERE json_valid(k.value)",
+      )
+      .all(JSON.stringify([...assignments.keys()]), ASSIGNMENT_ORIGIN_KEY);
+    for (const row of stored) {
+      const record = JSON.parse(row.value) as StoredAssignmentOrigin;
+      if (record?.coordinationId === assignments.get(row.id)?.coordinationId) sources.set(row.id, record.origin);
+    }
+    for (const { key, coordinationId, origin } of this.assignmentReceiptOrigins(Number.MAX_SAFE_INTEGER)) {
+      if (assignments.get(key)?.coordinationId === coordinationId) {
+        sources.set(key, combineOrigins(sources.get(key), origin));
       }
     }
     return sources;

@@ -2,14 +2,14 @@ import {
   type CompanionInstanceConfig,
   type CompanionLibraryBinding,
   type CompanionRef,
-  type ComposioStatus,
   type HostCompanionDefaults,
   isCompanionLibraryEntryEnabled,
   type LibraryEntry,
   type McpHealthReport,
+  splitHostScope,
 } from "@ramulus/core";
-import { useEffect, useMemo, useState } from "react";
-import { ComposioLoginWizard } from "../destinations/library/ConnectorsPanel.tsx";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ComposioLoginWizard, ConnectorsPanel } from "../destinations/library/ConnectorsPanel.tsx";
 import { LibraryItemIcon, libraryEntryIconProps } from "../destinations/library/LibraryItemIcon.tsx";
 import { formatUserError } from "../errors.ts";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
@@ -17,7 +17,7 @@ import { useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.ts
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { openExternalUrl } from "../platform-io.ts";
-import { useFormTier, useShell } from "../shell/context.ts";
+import { useShell } from "../shell/context.ts";
 import { ServiceBrandIcon } from "../ui/ServiceBrandIcon.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { openCompanionViewTab } from "./keys.ts";
@@ -29,10 +29,13 @@ import {
   useCompanionsDirectory,
   useSelectedCompanionConfig,
 } from "./use-companion.ts";
+import { useCompanionComposio } from "./use-companion-composio.ts";
 
 export interface CompanionCapabilitiesViewProps {
   companionRef?: CompanionRef | null;
 }
+
+const EMPTY_LIBRARY: readonly LibraryEntry[] = [];
 
 type CapabilityKind = "skill" | "mcp";
 
@@ -61,7 +64,6 @@ function bindingFor(bindings: readonly CompanionLibraryBinding[], entryId: strin
 
 export function CompanionCapabilitiesView({ companionRef }: CompanionCapabilitiesViewProps) {
   const api = useShell();
-  const phone = useFormTier() === "mobile";
   const t = useT();
   const conn = useConnectionOverview();
   const { allCompanions, primaryCompanion } = useCompanionsDirectory();
@@ -71,32 +73,35 @@ export function CompanionCapabilitiesView({ companionRef }: CompanionCapabilitie
     resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ??
     null;
   const companionId = companion?.companionId ?? (companionRef ? rawCompanionId(companionRef.companionId) : null);
-  const { config, error: configError, refresh } = useSelectedCompanionConfig(companionId);
+  const { config, hostDefaults, error: configError, refresh } = useSelectedCompanionConfig(companionId);
   const { configure } = useCompanionActions();
   const directory = api.host.directory;
   const source = useHostTree((s) => s.hostSources?.find((item) => item.host?.id === companion?.hostId));
-  const hostDefaults = useHostTree((s) =>
-    source && directory?.hostState ? (directory.hostState(source.key)?.companionDefaults ?? null) : s.companionDefaults,
-  );
   useEnsureDeferredSnapshot(true, "library");
   const library = useHostTree((s) =>
-    source && directory?.hostState ? (directory.hostState(source.key)?.library ?? s.library) : s.library,
+    source && directory?.hostState ? (directory.hostState(source.key)?.library ?? EMPTY_LIBRARY) : s.library,
   );
 
   if (!companion) return null;
 
   const openLibrary = () => {
     api.ui.getState().set((state) => ({
-      filter: { ...state.filter, "library:sec": "companions" },
+      filter: {
+        ...state.filter,
+        "library:sec": "market",
+        "library:marketKind": "skills",
+        "library:returnCompanion": companion.companionId,
+      },
     }));
     api.go("library");
   };
   const hostId = source?.host?.id ?? companion.hostId;
+  const online = source ? source.enabled && source.connection === "live" : conn.online;
 
   return (
     <div className="companion-doc-scroll">
       <div className="companion-doc companion-cfg-page companion-capabilities-page">
-        {!conn.online ? (
+        {!online ? (
           <CompanionOfflineBanner message={conn.tipText || conn.statusText || t("companion.hostOfflineBanner")} />
         ) : null}
 
@@ -109,26 +114,9 @@ export function CompanionCapabilitiesView({ companionRef }: CompanionCapabilitie
           </div>
         ) : null}
 
-        {phone ? (
-          <nav className="companion-capabilities-path" aria-label={t("companion.view.capabilities")}>
-            <button type="button" onClick={openLibrary}>
-              <Icon name="folder" cls="xs" />
-              <span>{t("rail.library")}</span>
-            </button>
-            <Icon name="chev" cls="xs" />
-            <button type="button" onClick={openLibrary}>
-              <Icon name="companion" cls="xs" />
-              <span>{t("library.section.companions")}</span>
-            </button>
-            <Icon name="chev" cls="xs" />
-            <span className="is-current">{companion.name}</span>
-          </nav>
-        ) : null}
-
         <header className="companion-page-head">
           <div>
-            <h1 className={phone ? "sr-only" : undefined}>{t("companion.view.capabilities")}</h1>
-            <p className={phone ? "sr-only" : "lead"}>{t("companion.settings.libraryBoundLead")}</p>
+            <h1>{t("companion.cfg.capabilitiesFor", { name: companion.name })}</h1>
           </div>
           <button
             type="button"
@@ -142,12 +130,14 @@ export function CompanionCapabilitiesView({ companionRef }: CompanionCapabilitie
 
         {config ? (
           <CompanionCapabilitiesSection
+            key={JSON.stringify([companion.hostId, companion.dataEpoch, companion.companionId])}
             companionName={companion.name}
+            companionRef={companionRef ?? companion}
             config={config}
             defaults={hostDefaults}
             library={library}
             hostId={hostId}
-            disabled={!conn.online}
+            disabled={!online}
             onOpenLibrary={openLibrary}
             onConfigure={configure}
           />
@@ -159,6 +149,7 @@ export function CompanionCapabilitiesView({ companionRef }: CompanionCapabilitie
 
 export function CompanionCapabilitiesSection({
   companionName,
+  companionRef,
   config,
   defaults,
   library,
@@ -168,6 +159,7 @@ export function CompanionCapabilitiesSection({
   onConfigure,
 }: {
   companionName: string;
+  companionRef?: CompanionRef;
   config: CompanionInstanceConfig | null;
   defaults: HostCompanionDefaults | null;
   library: readonly LibraryEntry[];
@@ -184,7 +176,22 @@ export function CompanionCapabilitiesSection({
   const t = useT();
   const hostStore = useHostStore();
   const mcpOAuthSeq = useHostTree((s) => s.mcpOAuthSeq ?? 0);
-  const [composio, setComposio] = useState<ComposioStatus | null>(null);
+  const {
+    owner,
+    status: composio,
+    reason,
+    onConnected,
+  } = useCompanionComposio(config?.hostId === hostId ? config : null, companionRef);
+  const [showApps, setShowApps] = useState(false);
+  const closeLogin = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    if (!owner || reason) return;
+    return () => {
+      setShowApps(false);
+      closeLogin.current?.();
+      closeLogin.current = null;
+    };
+  }, [owner, reason]);
   const [healthById, setHealthById] = useState<Map<string, McpHealthReport>>(() => new Map());
   const [savingId, setSavingId] = useState<string | null>(null);
   const [signingInId, setSigningInId] = useState<string | null>(null);
@@ -193,26 +200,26 @@ export function CompanionCapabilitiesSection({
   useEffect(() => {
     void mcpOAuthSeq;
     let alive = true;
-    if (hostStore.client.libraryComposioStatus) {
-      void hostStore.client
-        .libraryComposioStatus({ refresh: false })
-        .then((status) => {
-          if (alive) setComposio(status);
-        })
-        .catch(() => undefined);
-    }
-    if (hostStore.client.libraryMcpHealth) {
+    if (owner && library.some((entry) => entry.resource.kind === "mcp") && hostStore.client.libraryMcpHealth) {
       void hostStore.client
         .libraryMcpHealth()
         .then((list) => {
-          if (alive) setHealthById(new Map(list.map((report) => [report.entryId, report])));
+          if (alive)
+            setHealthById(
+              new Map(
+                list.flatMap((report) => {
+                  const { scope, rawId } = splitHostScope(report.entryId);
+                  return !scope || scope === splitHostScope(owner.companionId).scope ? [[rawId, report] as const] : [];
+                }),
+              ),
+            );
         })
         .catch(() => undefined);
     }
     return () => {
       alive = false;
     };
-  }, [hostStore.client, mcpOAuthSeq]);
+  }, [hostStore.client, library, mcpOAuthSeq, owner]);
 
   const resources = useMemo(
     () =>
@@ -250,17 +257,23 @@ export function CompanionCapabilitiesSection({
   };
 
   const openQuickComposioConnect = () => {
-    api.overlays.dialog(
+    if (!owner || !composio || disabled) return;
+    if (composio.connected) {
+      setShowApps(true);
+      return;
+    }
+    closeLogin.current = api.overlays.dialog(
       (close) => (
         <ComposioLoginWizard
           scope={{
             kind: "companion",
-            companionId: config?.companionId ?? "",
+            companionId: owner.companionId,
             companionName,
             companionTarget: "companion_scoped",
           }}
           autoStartOAuth
-          onConnected={(nextStatus) => setComposio(nextStatus)}
+          onConnected={onConnected}
+          onBrowseApps={() => setShowApps(true)}
           close={close}
         />
       ),
@@ -275,7 +288,7 @@ export function CompanionCapabilitiesSection({
     if (!hostStore.client.libraryMcpOAuthStart) return;
     setSigningInId(entryId);
     try {
-      const flow = await hostStore.client.libraryMcpOAuthStart(entryId);
+      const flow = await hostStore.client.libraryMcpOAuthStart(healthById.get(entryId)?.entryId ?? entryId);
       openExternalUrl(flow.authUrl, api.platform);
       api.overlays.toast(t("library.connectors.waitingTitle"), { kind: "info" });
     } catch (err) {
@@ -285,6 +298,42 @@ export function CompanionCapabilitiesSection({
     }
   };
 
+  if (showApps && owner && composio && !disabled) {
+    return (
+      <>
+        <div className="companion-section-head">
+          <button type="button" className="btn sm" onClick={() => setShowApps(false)}>
+            <Icon name="back" cls="xs" />
+            {t("companion.cfg.backToCapabilities")}
+          </button>
+          <button
+            type="button"
+            className="btn sm ghost"
+            onClick={() => {
+              setShowApps(false);
+              onOpenLibrary();
+            }}
+          >
+            <Icon name="globe" cls="xs" />
+            {t("companion.cfg.browseSkills")}
+          </button>
+        </div>
+        <ConnectorsPanel
+          compact
+          scope={{
+            kind: "companion",
+            companionId: owner.companionId,
+            companionName,
+            companionTarget: "companion_scoped",
+          }}
+          companionStatus={composio}
+          onStatusChange={onConnected}
+        />
+      </>
+    );
+  }
+  const canManage = !!owner && !disabled;
+  const addCapabilities = () => (composio ? setShowApps(true) : onOpenLibrary());
   return (
     <>
       <section className="companion-card companion-cfg-section companion-capability-selection">
@@ -294,16 +343,15 @@ export function CompanionCapabilitiesSection({
               <Icon name="link" cls="xs" />
             </span>
             <div>
-              <h2>{t("companion.view.capabilities")}</h2>
-              <span className="companion-capability-section-sub">
-                {t("companion.scope.targetThisCompanion", { name: companionName })}
-              </span>
+              <h2>{t("companion.cfg.skillsAndTools")}</h2>
             </div>
           </div>
-          <button type="button" className="btn xs ghost" onClick={onOpenLibrary}>
-            <Icon name="companion" cls="xs" />
-            <span>{t("library.section.companions")}</span>
-          </button>
+          {resources.length > 0 && canManage ? (
+            <button type="button" className="btn sm ghost" onClick={addCapabilities}>
+              <Icon name="plus" cls="xs" />
+              {t(composio ? "companion.cfg.addCapabilities" : "companion.cfg.browseSkills")}
+            </button>
+          ) : null}
         </div>
 
         {error ? (
@@ -315,10 +363,21 @@ export function CompanionCapabilitiesSection({
         {resources.length === 0 ? (
           <div className="companion-capability-empty">
             <Icon name="link" cls="sm" />
-            <span>{t("companion.cfg.noCompanionCaps", { companion: companionName })}</span>
-            <button type="button" className="btn xs primary" onClick={onOpenLibrary}>
-              {t("library.section.companions")}
-            </button>
+            <span>
+              {t(
+                reason === "common.loading"
+                  ? reason
+                  : canManage
+                    ? "companion.cfg.noCompanionCaps"
+                    : "companion.cfg.manageLocally",
+              )}
+            </span>
+            {canManage && reason !== "common.loading" ? (
+              <button type="button" className="btn sm primary" onClick={addCapabilities}>
+                <Icon name="plus" cls="xs" />
+                {t(composio ? "companion.cfg.addCapabilities" : "companion.cfg.browseSkills")}
+              </button>
+            ) : null}
           </div>
         ) : (
           <div className="companion-capability-list">
@@ -328,7 +387,7 @@ export function CompanionCapabilitiesSection({
               const own = bindingFor(companionBindings, entry.id);
               const enabled = isCompanionLibraryEntryEnabled(sharedBindings, companionBindings, entry.id);
               const isOverridden = own !== null;
-              const saving = savingId === entry.id;
+
               const health = kind === "mcp" ? healthById.get(entry.id) : undefined;
               const needsAuth = health?.status === "needs_auth";
               const sourceLabel = own
@@ -354,7 +413,7 @@ export function CompanionCapabilitiesSection({
                     <button
                       type="button"
                       className="btn xs ghost companion-capability-reset"
-                      disabled={disabled || saving}
+                      disabled={disabled || !!savingId}
                       onClick={() => void resetResource(entry.id)}
                     >
                       <Icon name="reset" cls="xs" />
@@ -365,7 +424,7 @@ export function CompanionCapabilitiesSection({
                     <button
                       type="button"
                       className="btn xs ghost"
-                      disabled={signingInId === entry.id}
+                      disabled={disabled || !!signingInId}
                       onClick={() => void handleOAuthSignIn(entry.id)}
                     >
                       {signingInId === entry.id ? <span className="spin" /> : <Icon name="externalLink" cls="xs" />}
@@ -378,7 +437,7 @@ export function CompanionCapabilitiesSection({
                     className="switch"
                     aria-checked={enabled}
                     aria-label={entry.resource.name}
-                    disabled={disabled || saving}
+                    disabled={disabled || !!savingId}
                     onClick={() => void saveResource(entry, !enabled)}
                   />
                 </div>
@@ -394,9 +453,11 @@ export function CompanionCapabilitiesSection({
           <div className="companion-capability-item-copy">
             <strong>{t("library.connectors.composioTitle")}</strong>
             <span>
-              {composio?.connected
-                ? t("library.connectors.connected")
-                : t("companion.cfg.composioDisconnected", { companion: companionName })}
+              {reason
+                ? t(reason)
+                : composio?.connected
+                  ? t("library.connectors.connected")
+                  : t("companion.cfg.composioDisconnected")}
             </span>
             {composio?.connected && linkedApps.length > 0 ? (
               <div className="companion-cap-app-chips">
@@ -409,12 +470,19 @@ export function CompanionCapabilitiesSection({
               </div>
             ) : null}
           </div>
-          <button type="button" className="btn xs primary" disabled={disabled} onClick={openQuickComposioConnect}>
-            <Icon name="link" cls="xs" />
-            <span>
-              {composio?.connected ? t("library.connectors.openConnectors") : t("library.connectors.connectCta")}
-            </span>
-          </button>
+          {composio ? (
+            <button
+              type="button"
+              className={resources.length || composio.connected ? "btn sm primary" : "btn sm ghost"}
+              disabled={disabled}
+              onClick={openQuickComposioConnect}
+            >
+              <Icon name="link" cls="xs" />
+              <span>
+                {composio.connected ? t("library.connectors.openConnectors") : t("library.connectors.connectCta")}
+              </span>
+            </button>
+          ) : null}
         </div>
       </section>
     </>

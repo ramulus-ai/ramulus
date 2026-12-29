@@ -68,7 +68,7 @@ import { openLinkProjectDialog } from "./LinkProjectDialog.tsx";
 import { buildAgentAuthMenuItems, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
 import { agentContainerKey, promoteIdInOrder } from "./model/sidebar-order.ts";
-import { displayTerminalTitle, getTerminalRuntime } from "./model/terminal.ts";
+import { displayTerminalTitle, getTerminalRuntime, notifyTerminalRestart } from "./model/terminal.ts";
 import { browserLocation } from "./model/web-links.ts";
 
 // Per-entity in-flight guards prevent duplicate menu/shortcut mutations on high-RTT remote links.
@@ -610,17 +610,20 @@ async function exportAgentConversation(api: ShellApi, agent: Agent, format: Chat
   const t = api.t;
   try {
     let hostState = api.host.getState();
-    let conv = hostState.conversations[agent.id];
-    if (!conv || conv.status !== "ready") {
+    let loaded = hostState.conversations[agent.id];
+    if (!loaded || loaded.status !== "ready") {
       await api.host.loadConversation(agent.id);
       hostState = api.host.getState();
-      conv = hostState.conversations[agent.id];
+      loaded = hostState.conversations[agent.id];
     }
-    if (!conv || conv.status !== "ready") {
-      const msg = conv?.error ?? t("error.generic");
+    if (!loaded || loaded.status !== "ready") {
+      const msg = loaded?.error ?? t("error.generic");
       api.overlays.toast(t("chat.exportFailed", { message: msg }), { kind: "err" });
       return false;
     }
+    const { exportConversation, readConversationForExport } = await import("./export-chat.ts");
+    const locale = resolveLocalePreference(api.ui.getState().prefs.locale);
+    const conv = await readConversationForExport(api.host.client, agent.id, loaded, locale);
     const latestAgent = hostState.agents.find((x) => x.id === agent.id) ?? agent;
     const ws = hostState.workspaces.find((w) => w.id === latestAgent.workspaceId);
     const genuiDocs = new Map<string, GenuiSurfaceDocument>();
@@ -651,18 +654,18 @@ async function exportAgentConversation(api: ShellApi, agent: Agent, format: Chat
         );
       }
     }
-    const { exportConversation } = await import("./export-chat.ts");
     const { file } = await exportConversation(format, {
       agent: latestAgent,
       workspaceName: ws?.name ?? null,
       turns: conv.turns,
       items: conv.items,
-      locale: resolveLocalePreference(api.ui.getState().prefs.locale),
+      locale,
       ...(genuiDocs.size > 0 ? { genuiDocs } : {}),
     });
     api.overlays.toast(t("chat.exportDone", { file }), { kind: "ok" });
     return true;
   } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return false;
     api.overlays.toast(t("chat.exportFailed", { message: formatUserError(err, t) }), { kind: "err" });
     return false;
   }
@@ -1982,8 +1985,7 @@ function resolveTerminalRecord(
 } {
   const tab = api.ui.getState().terms[localId];
   const hostTerms = api.host.getState().terminals ?? [];
-  const hostTerm =
-    hostTerms.find((x) => x.id === (tab?.terminalId ?? localId)) ?? hostTerms.find((x) => x.id === localId);
+  const hostTerm = hostTerms.find((x) => x.id === (tab ? tab.terminalId : localId));
   const terminalId = tab?.terminalId ?? hostTerm?.id ?? null;
   const workspaceId = tab?.workspaceId ?? hostTerm?.workspaceId ?? null;
   return { tab, hostTerm, terminalId, workspaceId };
@@ -2026,7 +2028,7 @@ export function renameTerminal(api: ShellApi, localId: string) {
   });
 }
 
-function splitNewTerminal(api: ShellApi, workspaceId?: string | null) {
+function splitNewTerminal(api: ShellApi, workspaceId?: string | null, paneId?: string) {
   const target = workspaceId ?? currentWs(api);
   if (!target) {
     api.actions.addWorkspace();
@@ -2041,34 +2043,43 @@ function splitNewTerminal(api: ShellApi, workspaceId?: string | null) {
   api.ui
     .getState()
     .set((s) => ({ terms: { ...s.terms, [id]: { workspaceId: target, title: null, terminalId: null } } }));
-  api.openTab(`term:${id}`, { dest: "workbench", split: "right" });
+  api.openTab(`term:${id}`, { dest: "workbench", split: "right", ...(paneId ? { paneId } : {}) });
 }
 
-export function restartTerminalTab(api: ShellApi, localId: string) {
-  const { tab, terminalId } = resolveTerminalRecord(api, localId);
+const restartingTerminals = new WeakMap<ShellApi["ui"], Set<string>>();
+
+export async function restartTerminalTab(api: ShellApi, localId: string) {
+  const { terminalId, hostTerm, tab } = resolveTerminalRecord(api, localId);
   if (terminalId && api.host.client.restartTerminal) {
-    void api.host.client
-      .restartTerminal(terminalId)
-      .then(() => {
-        if (tab) {
-          api.ui.getState().set((s) => {
-            const cur = s.terms[localId];
-            return cur
-              ? { terms: { ...s.terms, [localId]: { ...cur, oscTitle: null, generation: (cur.generation ?? 0) + 1 } } }
-              : {};
-          });
-        }
-      })
-      .catch((err) => {
-        api.overlays.toast(formatUserError(err, api.t), { kind: "err" });
-      });
+    const pending = restartingTerminals.get(api.ui) ?? new Set<string>();
+    if (pending.has(terminalId)) return;
+    restartingTerminals.set(api.ui, pending);
+    pending.add(terminalId);
+    try {
+      const info = await api.host.client.restartTerminal(terminalId);
+      notifyTerminalRestart(api.ui, terminalId, info.generation);
+      if (tab?.oscTitle && api.ui.getState().terms[localId] === tab) {
+        api.ui.getState().set((s) => ({ terms: { ...s.terms, [localId]: { ...tab, oscTitle: null } } }));
+      }
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, api.t), { kind: "err" });
+    } finally {
+      pending.delete(terminalId);
+    }
     return;
   }
   if (terminalId) {
     void api.host.client.closeTerminal(terminalId).catch(() => {});
   }
   api.ui.getState().set((s) => {
-    const cur = s.terms[localId];
+    const cur =
+      s.terms[localId] ??
+      (hostTerm && {
+        workspaceId: hostTerm.workspaceId,
+        title: hostTerm.title,
+        customTitle: hostTerm.customTitle ?? null,
+        generation: 0,
+      });
     return cur
       ? {
           terms: {
@@ -2163,7 +2174,7 @@ export function terminalMenuItems(
   const t = api.t;
   const surface = opts?.surface ?? "canvas";
   const { tab, hostTerm, terminalId, workspaceId } = resolveTerminalRecord(api, localId);
-  const runtime = getTerminalRuntime(localId);
+  const runtime = getTerminalRuntime(localId, opts?.paneId);
   const ws = workspaceId ? api.host.getState().workspaces.find((w) => w.id === workspaceId) : undefined;
   const ctrl = runtime.controller;
   const running = ctrl ? runtime.status.kind === "running" : Boolean(hostTerm?.running);
@@ -2221,14 +2232,14 @@ export function terminalMenuItems(
           label: t("term.splitNew"),
           icon: splitCap.allowRow ? "splitR" : "splitD",
           disabled: !workspaceId || !!ws?.unavailable,
-          run: () => splitNewTerminal(api, workspaceId),
+          run: () => splitNewTerminal(api, workspaceId, opts?.paneId),
         }
       : null;
   const restartItem: MenuItem = {
     label: t("term.restartSession"),
     icon: "play",
     disabled: !tab && !hostTerm,
-    run: () => (ctrl ? ctrl.restart() : restartTerminalTab(api, localId)),
+    run: () => (ctrl ? ctrl.restart() : void restartTerminalTab(api, localId)),
   };
   const killItem: MenuItem = {
     label: t("sessions.endSession"),

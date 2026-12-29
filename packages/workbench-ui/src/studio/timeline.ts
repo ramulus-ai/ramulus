@@ -1,4 +1,4 @@
-import type { StudioClip, StudioSpeech, StudioTimeline } from "@ramulus/core";
+import { type StudioClip, type StudioSpeech, type StudioTimeline, studioCaptionForRange } from "@ramulus/core";
 
 // Mirror the high-rate Studio screen clock. Skip one fully missed slot
 // on short delays, then rejoin the nearest slot after a longer pause.
@@ -65,11 +65,54 @@ export function segments(clips: StudioClip[]) {
   return { spans, total };
 }
 
+// A trim can land entirely in a gap between words. Recover its cue only
+// while the draft history still proves a timed trim emptied this clip.
+// An explicit deletion at the same bounds or a new clip stops the search.
+export function captionBeforeGap(
+  clip: StudioClip | undefined,
+  past: StudioTimeline[],
+  speech: readonly StudioSpeech[],
+) {
+  if (!clip || clip.caption !== undefined || !speech.length) return;
+  let gap = clip;
+  for (let i = past.length - 1; i >= 0; i--) {
+    const prior = past[i]?.clips.find((c) => c.id === clip.id);
+    if (!prior || prior.take !== clip.take) return;
+    if (prior.caption !== undefined) {
+      if (
+        prior.startMs > gap.startMs ||
+        prior.endMs < gap.endMs ||
+        (prior.startMs === gap.startMs && prior.endMs === gap.endMs)
+      )
+        return;
+      if (studioCaptionForRange(prior, speech, gap)?.text === "" && studioCaptionForRange(prior, speech)?.text)
+        return prior;
+      return;
+    }
+    gap = prior;
+  }
+}
+
 // Keep effects anchored to source frames when trimming and retiming. The
 // renderer interprets zoom offsets in the local output clock of each clip.
-export function trim(clip: StudioClip, startMs: number, endMs: number, rate = clip.rate): StudioClip {
+export function trim(
+  clip: StudioClip,
+  startMs: number,
+  endMs: number,
+  rate = clip.rate,
+  speech?: readonly StudioSpeech[],
+  captionSource?: StudioClip,
+): StudioClip {
   const { zoom, ...base } = clip;
   const next = { ...base, startMs, endMs, rate };
+  if (speech && (startMs !== clip.startMs || endMs !== clip.endMs)) {
+    const source =
+      clip.caption === undefined && captionSource?.id === clip.id && captionSource.take === clip.take
+        ? captionSource
+        : clip;
+    const caption = studioCaptionForRange(source, speech, next);
+    if (caption) next.caption = caption.text || undefined;
+  }
   if (!zoom) return next;
   const map = (ms: number) => Math.round((ms * clip.rate + clip.startMs - startMs) / rate);
   const from = Math.max(0, map(zoom.startMs ?? 0));
@@ -97,10 +140,19 @@ export function cutSpeech(clips: StudioClip[], index: number, speech: StudioSpee
   );
 }
 
-export function splitClip(clips: StudioClip[], index: number, sourceMs: number, id: string) {
+export function splitClip(
+  clips: StudioClip[],
+  index: number,
+  sourceMs: number,
+  id: string,
+  speech?: readonly StudioSpeech[],
+) {
   const clip = clips[index];
   if (!clip || clip.locked || sourceMs <= clip.startMs || sourceMs >= clip.endMs) return clips;
-  return clips.toSpliced(index, 1, trim(clip, clip.startMs, sourceMs), { ...trim(clip, sourceMs, clip.endMs), id });
+  return clips.toSpliced(index, 1, trim(clip, clip.startMs, sourceMs, clip.rate, speech), {
+    ...trim(clip, sourceMs, clip.endMs, clip.rate, speech),
+    id,
+  });
 }
 
 export type StudioHistory = { past: StudioTimeline[]; present: StudioTimeline; future: StudioTimeline[] };
@@ -162,13 +214,17 @@ export function dragTrim(
   edge: "left" | "right",
   delta: number,
   fps: StudioTimeline["fps"],
+  speech?: readonly StudioSpeech[],
+  captionSource?: StudioClip,
 ) {
   const minimum = Math.min(clip.endMs - clip.startMs, Math.ceil((1000 / fps) * clip.rate));
   const d = Math.round(delta * clip.rate);
   if (clip.locked || !d) return clip;
   const left = edge === "left" ? Math.max(0, Math.min(clip.endMs - minimum, clip.startMs + d)) : clip.startMs;
   const right = edge === "right" ? Math.min(limit, Math.max(clip.startMs + minimum, clip.endMs + d)) : clip.endMs;
-  return left === clip.startMs && right === clip.endMs ? clip : trim(clip, left, right);
+  return left === clip.startMs && right === clip.endMs
+    ? clip
+    : trim(clip, left, right, clip.rate, speech, captionSource);
 }
 
 export function dragZoom(clip: StudioClip, part: "left" | "right" | "move", delta: number) {

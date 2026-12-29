@@ -7,6 +7,20 @@ const scope = "workbench@demo";
 const other = createGroup(["file:other:notes.md"]);
 const saved = { kind: "pane", id: "saved", tabs: ["agent:a", "agent:b"], act: 1 };
 
+it("restores the chat owned by a Companion group without moving borrowed tabs or drafts", () => {
+  const owner = "companion@local~new";
+  const drafts = { "companion-main:local~original": "private" };
+  const state = { groups: { [owner]: createGroup(["companion-talk:local~original", "agent:a"]) }, drafts };
+  localStorage.setItem(key, JSON.stringify({ state, version: 1 }));
+  const store = createUiStore(key);
+  try {
+    expect(store.getState().groups[owner]).toEqual(createGroup(["companion-talk:local~new", "agent:a"]));
+    expect(store.getState().drafts).toEqual(drafts);
+  } finally {
+    store.dispose();
+  }
+});
+
 function restore(root: unknown, focus = "saved") {
   const state = {
     ws: "demo",

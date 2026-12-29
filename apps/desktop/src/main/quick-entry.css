@@ -1,7 +1,5 @@
 :root {
   --radius-nav: 12px;
-  --radius-mark: 8px;
-  --radius-menu: 18px;
   --motion-overlay: 220ms;
   --motion-sheet: 300ms;
   --ease-spring: cubic-bezier(0.22, 1.25, 0.36, 1);
@@ -81,14 +79,17 @@ body {
   -webkit-font-smoothing: antialiased;
   user-select: none;
 }
-body {
+/* AppKit clips the tint and material together. Only transparent canvases
+   need a CSS outline, otherwise the two curves meet at different angles. */
+.card {
+  display: flex;
+  flex-direction: column;
   background: var(--sheen), var(--sheet);
-  box-shadow:
-    inset 0 1px var(--rim),
-    inset 0 -1px var(--edge),
-    inset 0 0 0 1px var(--edge);
-  border-radius: var(--radius-control);
-  min-height: 100vh;
+}
+:root[data-floating="true"] .card {
+  overflow: clip;
+  border-radius: var(--radius-dialog);
+  box-shadow: inset 0 0 0 1px var(--hairline);
 }
 button,
 textarea,
@@ -130,9 +131,8 @@ svg {
 .num {
   font-variant-numeric: tabular-nums;
 }
-.card {
-  display: flex;
-  flex-direction: column;
+/* Native drag regions consume pointerdown, including outside the open picker. */
+.card:has(.choices[inert]) {
   -webkit-app-region: drag;
 }
 .location {
@@ -251,8 +251,8 @@ textarea::placeholder {
   margin-top: 4px;
   font-size: 12px;
   color: var(--p-secondary);
-  box-shadow: inset 0 0 0 1px var(--hairline);
-  border-radius: var(--radius-mark);
+  background: var(--control);
+  border-radius: var(--radius-pill);
 }
 .location:not([inert]) + .input-row .dismiss {
   top: 9px;
@@ -268,7 +268,7 @@ textarea::placeholder {
   align-items: center;
   height: 50px;
   gap: 5px;
-  padding: 3px 14px 13px;
+  padding: 6px 12px 12px;
 }
 .seg {
   position: relative;
@@ -278,9 +278,7 @@ textarea::placeholder {
   margin-right: 4px;
   border-radius: var(--radius-pill);
   background: var(--seg-bg);
-  box-shadow:
-    inset 0 1px 2px var(--shadow),
-    0 1px 0 var(--edge);
+  box-shadow: inset 0 1px 2px var(--control);
   flex: none;
   -webkit-app-region: no-drag;
 }
@@ -293,9 +291,7 @@ textarea::placeholder {
   width: calc(50% - 3px);
   border-radius: inherit;
   background: var(--sheen), color-mix(in oklab, var(--p-raised) 85%, transparent);
-  box-shadow:
-    var(--bevel),
-    0 2px 6px var(--shadow);
+  box-shadow: 0 1px 3px var(--shadow);
   transition:
     transform var(--motion-sheet) var(--ease-spring),
     scale var(--motion-surface) var(--ease-standard);
@@ -484,13 +480,9 @@ textarea::placeholder {
 }
 .picker {
   position: relative;
-  margin: 0 10px 10px;
-  padding: 8px;
-  border-radius: var(--radius-menu);
-  background: var(--sheen), var(--lift);
-  box-shadow:
-    var(--bevel),
-    0 3px 8px var(--control);
+  padding: 10px 12px 12px;
+  background: var(--lift);
+  box-shadow: inset 0 1px var(--hairline);
   transform-origin: var(--anchor, 50%) top;
   transition:
     opacity var(--motion-overlay) var(--ease-standard),
@@ -698,11 +690,7 @@ textarea::placeholder {
   background-color: var(--control);
 }
 .choice[aria-selected="true"] {
-  background: var(--sheen), var(--selection);
-  box-shadow:
-    inset 0 0 0 1px color-mix(in oklab, var(--p-accent) 20%, transparent),
-    inset 0 1px var(--rim),
-    0 1px 3px var(--control);
+  background: var(--selection);
   color: var(--p-accent);
 }
 .choice[aria-disabled="false"]:active {

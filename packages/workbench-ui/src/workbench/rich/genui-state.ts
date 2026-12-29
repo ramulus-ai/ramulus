@@ -161,11 +161,11 @@ export function readGenuiSurfaceState(surfaceKey: string): Record<string, string
   return { ...hit.entries };
 }
 
-/** Applies an atomic patch to `surfaceKey` (enforcing per-surface byte cap) and returns the resulting snapshot. */
-export function patchGenuiSurfaceState(surfaceKey: string, patch: GenuiStatePatch): Record<string, string> {
-  if (!isSafeStateKey(surfaceKey)) return {};
-  const bag = readStorageBag();
-  const prev = bag.surfaces[surfaceKey]?.entries;
+/** Apply the same key and size limits to in-flight and persisted surface state. */
+export function mergeGenuiStatePatch(
+  prev: Record<string, string> | undefined,
+  patch: GenuiStatePatch,
+): Record<string, string> {
   const next = new Map<string, string>(patch.clear || !prev ? [] : Object.entries(prev));
   for (const key of patch.remove ?? []) next.delete(key);
 
@@ -182,8 +182,15 @@ export function patchGenuiSurfaceState(surfaceKey: string, patch: GenuiStatePatc
     bytes = size;
   }
 
-  const entries = Object.fromEntries(next);
-  if (next.size === 0) {
+  return Object.fromEntries(next);
+}
+
+/** Applies an atomic patch to `surfaceKey` and returns the resulting snapshot. */
+export function patchGenuiSurfaceState(surfaceKey: string, patch: GenuiStatePatch): Record<string, string> {
+  if (!isSafeStateKey(surfaceKey)) return {};
+  const bag = readStorageBag();
+  const entries = mergeGenuiStatePatch(bag.surfaces[surfaceKey]?.entries, patch);
+  if (Object.keys(entries).length === 0) {
     delete bag.surfaces[surfaceKey];
   } else {
     bag.surfaces[surfaceKey] = { updatedAt: Date.now(), entries };

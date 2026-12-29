@@ -61,16 +61,23 @@ const number = (name: string, value: string) => {
   fireEvent.change(input, { target: { value } });
   fireEvent.keyDown(input, { key: "Enter" });
 };
-function mount(effects?: StudioEffect[], language: "en" | "zh-CN" = "en", pictures = false, recorded = false) {
+function mount(
+  effects?: StudioEffect[],
+  language: "en" | "zh-CN" = "en",
+  pictures = false,
+  recorded = false,
+  base = fixture,
+) {
   const request = vi.fn(async (_req: StudioRequest) => {});
   const confirm = vi.fn(async (_input: { body: string }) => false);
   const client = {
+    readFilePreview: vi.fn(async () => new Blob()),
     createFileStreamTicket: vi.fn(async () => ({ url: "blob:sample" })),
     studio: vi.fn(async (): Promise<Pick<StudioResult, "projects" | "pictureWindows">> => ({ projects: [fixture] })),
   };
   const source = recorded
-    ? { ...fixture, takes: [{ ...fixture.takes[0]!, events: "cursor.jsonl", cursorEmbedded: false }] }
-    : fixture;
+    ? { ...base, takes: [{ ...base.takes[0]!, events: "cursor.jsonl", cursorEmbedded: false }] }
+    : base;
   const project = effects
     ? { ...source, timeline: { ...source.timeline, schemaVersion: 2 as const, effects } }
     : source;
@@ -112,6 +119,54 @@ function mount(effects?: StudioEffect[], language: "en" | "zh-CN" = "en", pictur
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+it("carries one ripple across the camera switches and keeps the lens covered over a masked press", async () => {
+  const camera = { layout: "split" as const, size: 0.2, x: 1, y: 1 };
+  const switched = { ...clip, cameraCues: [{ id: "swap", fromMs: 1000, toMs: 1100, camera }] };
+  const { client, get, all, seek } = mount(
+    [
+      { ...zoom, parts: [{ clipId: clip.id, fromMs: 0, toMs: 4000 }] },
+      { ...cover, parts: [{ clipId: clip.id, fromMs: 1001, toMs: 1070 }] },
+    ],
+    "en",
+    true,
+    true,
+    {
+      ...fixture,
+      takes: [{ ...fixture.takes[0]!, camera: "face.mp4" }],
+      timeline: { ...fixture.timeline, clips: [switched], clickEffect: "ripple" },
+    },
+  );
+  const events = [
+    { ms: 990, kind: "down" },
+    { ms: 1010, kind: "up" },
+    { ms: 1050, kind: "down" },
+  ];
+  client.readFilePreview.mockResolvedValue(
+    new Blob([events.map((e) => JSON.stringify({ ...e, x: 0.3, y: 0.3 })).join("\n")]),
+  );
+  client.studio.mockResolvedValue({
+    projects: [],
+    pictureWindows: [1001, 1070].map((ms) => ({ ms, before: ms, after: ms })),
+  });
+  await waitFor(() => expect(get(".vse-mask.cover")).toBeNull());
+  seek(980);
+  expect(all(".vse-pointer-track > circle")).toHaveLength(0);
+  seek(1000);
+  expect(get(".vse-camera").style.width).toBe("34%");
+  expect(all(".vse-pointer-track > circle")).toHaveLength(2);
+  const mask = get(".vse-lens .vse-pointer-track > path:last-child");
+  expect(mask.getAttribute("fill")).toBe("black");
+  expect(mask.getAttribute("d")).toBe("M319 179H641V361H319Z");
+  seek(1100);
+  expect(get(".vse-camera").style.width).not.toBe("34%");
+  expect(get(".vse-lens .vse-pointer-track > path")).toBeNull();
+  expect(all(".vse-pointer-track > circle")).toHaveLength(2);
+  expect(Number(get(".vse-lens circle").getAttribute("opacity"))).toBeCloseTo(0.90625);
+  seek(1400);
+  expect(all(".vse-pointer-track > circle")).toHaveLength(0);
+  expect(client.readFilePreview).toHaveBeenCalledOnce();
 });
 
 it("adds two independent zooms to one clip, keeps 4100 ms and edits only the second focus and endpoint", async () => {

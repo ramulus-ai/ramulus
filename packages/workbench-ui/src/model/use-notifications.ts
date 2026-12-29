@@ -6,7 +6,6 @@
 // - Syncs per-device push preferences (`mutedKinds`, `mutedEvents`, `locale`, `dndUntil`, `quietHours`)
 // - Auto-dismisses OS banners and auto-marks notifications read when viewing the target in foreground
 import {
-  type CompanionSummary,
   isActiveNotification,
   isNotificationSuppressedByDnd,
   isUnreadNotification,
@@ -282,7 +281,7 @@ export function useAgentNotifications(
   platform: WorkbenchPlatform,
   ui: UiStore,
   onOpenAgent: (agentId: string, hostId?: string) => void,
-  onOpenCompanion?: (companion: CompanionSummary | { companionId?: string; hostId?: string }) => void,
+  onOpenCompanion?: (target: NotificationOpenTarget) => void,
   onOpenPlans?: (scheduleId?: string) => void,
   onOpenHost?: (hostId?: string) => void,
   onOpenUri?: (url: string) => void,
@@ -329,10 +328,7 @@ export function useAgentNotifications(
     }
     if (target.agentId) onOpenRef.current(target.agentId, target.hostId);
     else if (target.companionId) {
-      onOpenCompanionRef.current?.({
-        companionId: target.companionId,
-        ...(target.hostId ? { hostId: target.hostId } : {}),
-      });
+      onOpenCompanionRef.current?.(target);
     } else if (target.scheduleId) onOpenPlansRef.current?.(target.scheduleId);
     else if (target.deepLink && onOpenUriRef.current) onOpenUriRef.current(target.deepLink);
     else if (target.hostId) onOpenHostRef.current?.(target.hostId);

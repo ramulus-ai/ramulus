@@ -70,6 +70,8 @@ On Linux with both `PROOT_LOADER` and `PROOT_TMP_DIR`, emulated hard links can e
 
 `@ramulus/host-service/pty-holder` and `@ramulus/host-service/pty-vt` define the versioned local IPC protocol, per-home `0o600` HMAC-SHA256 mutual authentication, `(hostId, dataEpoch)` timeline binding, pure-Node VT mode tracking/rehydration, and replay device-query sanitization for the independent PTY Execution Holder.
 
+`TerminalScrollback.replayChunks` tracks each frame in the original PTY stream. Restored modes contribute no cursor units. A filtered device query still advances the cursor so a reconnect between frames resumes at the correct character. After a PTY restart, a replay cursor beyond the new buffer resets the terminal modes and replays the retained output. A cursor equal to the end still yields no data.
+
 `@ramulus/host-service/agent-relay` defines the Phase 2 Agent Process Relay wire protocol and `RelayedAgentAckCursor` / `JsonLineItemAckFloor` so detached stdio Agent processes survive Host restarts and replay open streamed items whole from `keepFrom`.
 
 `@ramulus/host-service/hang-watchdog` runs an inline `worker_threads` + `SharedArrayBuffer` heartbeat watchdog with blocking-call breadcrumbs for Host and Electron Main, and `@ramulus/host-service/terminal-hooks` provides opt-in marker-managed terminal activity hooks for Claude Code, Codex, and OpenCode ([Execution layer](../../docs/en/architecture/host-execution-layer.md)).

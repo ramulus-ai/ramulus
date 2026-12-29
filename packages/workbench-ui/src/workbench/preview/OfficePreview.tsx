@@ -11,7 +11,7 @@ import { useWheelSwipe } from "../../ui/use-wheel-swipe.ts";
 import { PreviewPager, PreviewStatus, triggerBlobDownload } from "./Controls.tsx";
 import DocumentPreview from "./DocumentPreview.tsx";
 import { PreviewHeaderControls, usePreviewHeaderMenu, usePreviewHeaderState } from "./header-slot.tsx";
-import type { OfficeKind, OfficeResult, OfficeWorkerRequest, OfficeWorkerResponse, PptxMediaAsset } from "./office.ts";
+import type { OfficeKind, OfficeResult, OfficeWorkerRequest, OfficeWorkerResponse, PptxMedia } from "./office.ts";
 import { TablePreview } from "./TablePreview.tsx";
 import { usePreviewKeyboard } from "./use-preview-keyboard.ts";
 
@@ -251,6 +251,7 @@ interface ParsedSlide {
   title: string;
   paragraphs: SlideParagraph[];
   images: SlideImageRef[];
+  omittedMedia: boolean;
   tables: SlideTable[];
   notes: SlideNote[];
 }
@@ -304,11 +305,11 @@ function extractParagraphText(node: Element): string {
     .trim();
 }
 
-function readSlides(parts: Record<string, string>, mediaKeys: readonly string[]): ParsedSlide[] {
+function readSlides(parts: Record<string, string>, media: PptxMedia): ParsedSlide[] {
   const presentation = readXml(parts["ppt/presentation.xml"]);
   const relations = readXml(parts["ppt/_rels/presentation.xml.rels"]);
   const mediaKeyByLower = new Map<string, string>();
-  for (const key of mediaKeys) mediaKeyByLower.set(key.toLowerCase(), key);
+  for (const key of Object.keys(media)) mediaKeyByLower.set(key.toLowerCase(), key);
   const order = Array.from(presentation?.getElementsByTagNameNS("*", "sldId") ?? []).map(
     (slide) =>
       Array.from(slide.attributes).find((attribute) => attribute.localName === "id" && !!attribute.namespaceURI)
@@ -408,30 +409,30 @@ function readSlides(parts: Record<string, string>, mediaKeys: readonly string[])
       }
     }
 
+    // A relationship alone can be unused. Check actual embedded references,
+    // including fills outside picture shapes, before reporting missing media.
+    let omittedMedia = false;
     if (imageTargetsByRelId.size > 0) {
       const seenMedia = new Set<string>();
-      for (const pic of Array.from(doc?.getElementsByTagNameNS("*", "pic") ?? [])) {
-        const cNvPr = pic.getElementsByTagNameNS("*", "cNvPr")[0];
+      for (const blip of Array.from(doc?.getElementsByTagNameNS("*", "blip") ?? [])) {
+        const rId =
+          Array.from(blip.attributes).find((attr) => attr.localName === "embed" && !!attr.namespaceURI)?.value ?? "";
+        const mediaKey = imageTargetsByRelId.get(rId);
+        if (!mediaKey || seenMedia.has(mediaKey)) continue;
+        seenMedia.add(mediaKey);
+        if (media[mediaKey] === null) {
+          omittedMedia = true;
+          continue;
+        }
+        let pic = blip.parentElement;
+        while (pic && pic.localName !== "pic") pic = pic.parentElement;
+        const cNvPr = pic?.getElementsByTagNameNS("*", "cNvPr")[0];
         const alt = (cNvPr?.getAttribute("descr") || cNvPr?.getAttribute("name") || "").trim();
-        for (const blip of Array.from(pic.getElementsByTagNameNS("*", "blip"))) {
-          const rId =
-            Array.from(blip.attributes).find((attr) => attr.localName === "embed" && !!attr.namespaceURI)?.value ?? "";
-          const mediaKey = imageTargetsByRelId.get(rId);
-          if (mediaKey && !seenMedia.has(mediaKey)) {
-            seenMedia.add(mediaKey);
-            images.push({ key: mediaKey, alt });
-          }
-        }
-      }
-      for (const mediaKey of imageTargetsByRelId.values()) {
-        if (!seenMedia.has(mediaKey)) {
-          seenMedia.add(mediaKey);
-          images.push({ key: mediaKey, alt: "" });
-        }
+        images.push({ key: mediaKey, alt });
       }
     }
 
-    return { number: slideNum, title, paragraphs, images, tables, notes };
+    return { number: slideNum, title, paragraphs, images, omittedMedia, tables, notes };
   });
 }
 
@@ -459,6 +460,11 @@ function SlideCard({
           {slide.number} / {total}
         </div>
         {slide.title ? <h2 className="preview-slide-title">{slide.title}</h2> : null}
+        {slide.omittedMedia ? (
+          <p className="preview-notice" role="status">
+            {t("preview.slideMediaLimited")}
+          </p>
+        ) : null}
         {bodyItems.length ? (
           <div className="preview-slide-body">
             {bodyItems.map((item) => (
@@ -471,7 +477,7 @@ function SlideCard({
               </p>
             ))}
           </div>
-        ) : !slide.title && !slide.tables.length && !resolvedImages.length ? (
+        ) : !slide.title && !slide.tables.length && !slide.images.length && !slide.omittedMedia ? (
           <p className="preview-meta">{t("preview.slideEmpty")}</p>
         ) : null}
         {resolvedImages.length > 0 ? (
@@ -526,7 +532,7 @@ function Slides({
   keyboardActive,
 }: {
   parts: Record<string, string>;
-  media: Record<string, PptxMediaAsset>;
+  media: PptxMedia;
   limited: boolean;
   file: Blob;
   name: string;
@@ -535,8 +541,7 @@ function Slides({
   const t = useT();
   const shell = useContext(ShellContext);
   const tabHidden = useTabHidden();
-  const mediaKeys = useMemo(() => Object.keys(media), [media]);
-  const slides = useMemo(() => readSlides(parts, mediaKeys), [parts, mediaKeys]);
+  const slides = useMemo(() => readSlides(parts, media), [parts, media]);
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
   const [page, setPage] = useState(1);
   const [mode, setMode] = useState<"deck" | "all">("deck");
@@ -636,6 +641,7 @@ function Slides({
     }
     const created: Record<string, string> = {};
     for (const [key, asset] of Object.entries(media)) {
+      if (!asset) continue;
       created[key] = URL.createObjectURL(asset.blob);
     }
     setMediaUrls(created);
@@ -730,7 +736,9 @@ function Slides({
                     >
                       <span className="slide-strip-mini">
                         <span className="slide-strip-num num">{item.number}</span>
-                        <span className="slide-strip-title">{item.title || t("preview.slideEmpty")}</span>
+                        <span className="slide-strip-title">
+                          {item.title || t(item.omittedMedia ? "genui.kit.mediaUnavailable" : "preview.slideEmpty")}
+                        </span>
                         {excerpt.length ? (
                           <span className="slide-strip-lines">
                             {excerpt.map((p) => (

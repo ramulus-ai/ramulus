@@ -31,15 +31,15 @@ import { useLongPress } from "../ui/use-long-press.ts";
 import { killTerminalTab, openAgentDraftWithContext, restartTerminalTab, terminalMenuItems } from "./actions.tsx";
 import {
   buildTerminalTheme,
-  clearTerminalRuntime,
   displayTerminalTitle,
   ensureTerminal,
   formatOscTitle,
+  registerTerminalRuntime,
   searchDecorations,
   TERMINAL_FONT_FAMILY,
   type TerminalStatus,
   terminalDisconnectStatus,
-  updateTerminalRuntime,
+  useTerminalGeneration,
 } from "./model/terminal.ts";
 import { terminalBacklog } from "./model/terminal-backlog.ts";
 import { findTerminalMatch, TERMINAL_HIGHLIGHT_LIMIT, terminalMatchLabel } from "./model/terminal-search.ts";
@@ -154,16 +154,15 @@ function fenced(text: string): string {
   return `${fence}\n${text}\n${fence}`;
 }
 
-export default function TerminalView({ localId, paneId }: { localId: string; paneId?: string }) {
+export default function TerminalView({ localId, paneId }: { localId: string; paneId: string }) {
   const api = useShell();
   const t = useT();
   const uiMeta = useUi((s) => s.terms[localId]);
-  const hostTerm = useHostTree((s) => s.terminals?.find((tm) => tm.id === localId));
+  const hostTerm = useHostTree((s) => s.terminals?.find((tm) => tm.id === (uiMeta ? uiMeta.terminalId : localId)));
   const meta: TerminalTab | undefined = uiMeta
     ? hostTerm
       ? {
           ...uiMeta,
-          terminalId: uiMeta.terminalId ?? hostTerm.id,
           title: hostTerm.title || uiMeta.title,
           customTitle: hostTerm.customTitle !== undefined ? hostTerm.customTitle : (uiMeta.customTitle ?? null),
           oscTitle: hostTerm.oscTitle !== undefined ? hostTerm.oscTitle : (uiMeta.oscTitle ?? null),
@@ -178,11 +177,19 @@ export default function TerminalView({ localId, paneId }: { localId: string; pan
           terminalId: hostTerm.id,
         }
       : undefined;
+  const generation = useTerminalGeneration(api.ui, meta?.terminalId ?? null, hostTerm?.generation);
   const unauthorized = useHostTree(
     (s) => !!meta && (api.host.connectionForWorkspace?.(meta.workspaceId) ?? s.connection) === "unauthorized",
   );
   if (meta && !unauthorized)
-    return <TerminalSession key={meta.generation ?? 0} localId={localId} meta={meta} paneId={paneId} />;
+    return (
+      <TerminalSession
+        key={`${localId}:${meta.generation ?? 0}:${generation}`}
+        localId={localId}
+        meta={meta}
+        paneId={paneId}
+      />
+    );
   return (
     <div className="stage-empty">
       <EmptyState
@@ -205,15 +212,7 @@ export default function TerminalView({ localId, paneId }: { localId: string; pan
   );
 }
 
-function TerminalSession({
-  localId,
-  meta,
-  paneId,
-}: {
-  localId: string;
-  meta: TerminalTab;
-  paneId?: string | undefined;
-}) {
+function TerminalSession({ localId, meta, paneId }: { localId: string; meta: TerminalTab; paneId: string }) {
   const api = useShell();
   const tier = useFormTier();
   const isMobileTier = tier === "mobile";
@@ -394,7 +393,7 @@ function TerminalSession({
     if (!isVirtualKbRef.current) termRef.current?.focus();
   }, []);
 
-  const restart = useCallback(() => restartTerminalTab(api, localId), [api, localId]);
+  const restart = useCallback(() => void restartTerminalTab(api, localId), [api, localId]);
   const kill = useCallback(() => killTerminalTab(api, localId), [api, localId]);
 
   // Keep refs to callbacks used inside xterm's imperative handlers.
@@ -407,7 +406,7 @@ function TerminalSession({
 
   // Publish live controller and status to the Workbench runtime registry.
   useEffect(() => {
-    updateTerminalRuntime(localId, {
+    return registerTerminalRuntime(localId, paneId, {
       status,
       hasOutput,
       hasSelection,
@@ -431,14 +430,19 @@ function TerminalSession({
         focus: () => termRef.current?.focus(),
       },
     });
-  }, [localId, status, hasOutput, hasSelection, giveToAgent, openSearch, copySelection, pasteClipboard, restart, kill]);
-
-  useEffect(
-    () => () => {
-      clearTerminalRuntime(localId);
-    },
-    [localId],
-  );
+  }, [
+    localId,
+    paneId,
+    status,
+    hasOutput,
+    hasSelection,
+    giveToAgent,
+    openSearch,
+    copySelection,
+    pasteClipboard,
+    restart,
+    kill,
+  ]);
 
   // Drive SearchAddon incrementally when search query/options/theme change.
   const runSearch = useCallback(
@@ -1521,6 +1525,7 @@ function TerminalSession({
               api.overlays.menu(
                 e.currentTarget,
                 terminalMenuItems(api, localId, {
+                  paneId,
                   includeClipboard: true,
                   surface: "topbar",
                   hideGive: true,
@@ -1556,7 +1561,7 @@ function TerminalSession({
           e.preventDefault();
           api.overlays.menu(
             e.currentTarget,
-            terminalMenuItems(api, localId, { includeClipboard: true, surface: "canvas" }),
+            terminalMenuItems(api, localId, { paneId, includeClipboard: true, surface: "canvas" }),
             {
               point: { x: e.clientX, y: e.clientY },
             },

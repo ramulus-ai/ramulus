@@ -144,44 +144,4 @@ export function resolveCompanionExecution(input: {
   };
 }
 
-function parseHhMm(value: string): number {
-  const [hStr, mStr] = value.split(":");
-  const h = Number.parseInt(hStr ?? "0", 10);
-  const m = Number.parseInt(mStr ?? "0", 10);
-  return (
-    Math.max(0, Math.min(23, Number.isFinite(h) ? h : 0)) * 60 + Math.max(0, Math.min(59, Number.isFinite(m) ? m : 0))
-  );
-}
-
-function minutesOfDayInZone(nowMs: number, timeZone: string): number {
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hour12: false,
-      hour: "2-digit",
-      minute: "2-digit",
-    }).formatToParts(new Date(nowMs));
-    const hourRaw = Number.parseInt(parts.find((p) => p.type === "hour")?.value ?? "0", 10);
-    const minuteRaw = Number.parseInt(parts.find((p) => p.type === "minute")?.value ?? "0", 10);
-    const hour = hourRaw === 24 ? 0 : hourRaw;
-    return hour * 60 + minuteRaw;
-  } catch {
-    const d = new Date(nowMs);
-    return d.getUTCHours() * 60 + d.getUTCMinutes();
-  }
-}
-
-export function companionQuietMode(
-  defaults: HostCompanionDefaults,
-  companion: CompanionInstanceConfig,
-  nowMs = Date.now(),
-): "manual" | "scheduled" | null {
-  if (companion.quiet || companion.quietHoursOverride === "on") return "manual";
-  if (companion.quietHoursOverride === "off" || !defaults.quietHours.enabled) return null;
-  const start = parseHhMm(defaults.quietHours.start);
-  const end = parseHhMm(defaults.quietHours.end);
-  if (start === end) return null;
-  const current = minutesOfDayInZone(nowMs, defaults.quietHours.timeZone);
-  const scheduled = start < end ? current >= start && current < end : current >= start || current < end;
-  return scheduled ? "scheduled" : null;
-}
+export { companionQuietMode } from "@ramulus/companion";

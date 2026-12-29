@@ -8,7 +8,7 @@ import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Window as TestWindow } from "happy-dom";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createFixtureClient } from "../../fixtures/fixture-client.ts";
 import { HostProvider } from "../../host.tsx";
 import { I18nProvider } from "../../i18n.tsx";
@@ -102,6 +102,72 @@ function renderInWorkbench(
       store.stop();
       client.dispose();
     },
+  };
+}
+
+function interactiveCard(html: string): GenuiSurfaceDocument {
+  return {
+    id: "gen_interactions",
+    ownerKind: "agent",
+    ownerId: "a-1",
+    workspaceId: "w-a",
+    turnId: null,
+    title: "Choice",
+    summary: null,
+    kind: "interactive",
+    libs: [],
+    heightHint: 260,
+    sha256: "abc",
+    sizeBytes: html.length,
+    createdAt: 0,
+    ref: "",
+    html,
+  };
+}
+
+// happy-dom doesn't run srcdoc scripts. Run the generated bridge in its own DOM
+// and connect both message directions to the mounted InlineGenui listener.
+function runGenuiFrame(frame: HTMLIFrameElement) {
+  const src = frame.getAttribute("srcdoc")!;
+  const script = /<script(?: nonce="[^"]*")?>([\s\S]*?)<\/script>/i.exec(src)!;
+  const win = new TestWindow();
+  onTestFinished(() => win.close());
+  Object.defineProperty(win.document, "readyState", { value: "complete" });
+  win.document.body.innerHTML = /<body>([\s\S]*)<\/body>/i.exec(src)?.[1] ?? src.slice(script.index + script[0].length);
+  const sendToParent = (data: unknown) => {
+    window.dispatchEvent(new MessageEvent("message", { data, source: frame.contentWindow }));
+  };
+  const sendToFrame = (data: unknown) => {
+    win.dispatchEvent(new win.MessageEvent("message", { data, source: win }));
+  };
+  Object.defineProperty(frame, "contentWindow", { configurable: true, value: { postMessage: sendToFrame } });
+  Object.defineProperty(win, "postMessage", { value: sendToParent });
+  const run = new Function(
+    "window",
+    "document",
+    "parent",
+    "requestAnimationFrame",
+    "ResizeObserver",
+    "MutationObserver",
+    "setTimeout",
+    script[1]!,
+  );
+  act(() =>
+    run(
+      win,
+      win.document,
+      win,
+      () => 0,
+      undefined,
+      undefined,
+      () => 0,
+    ),
+  );
+  return win as unknown as Window & {
+    ramulus: {
+      submit(payload: Record<string, unknown>): void;
+      openDiff(path: string, opts?: { area?: string; workspaceId?: string }): void;
+    };
   };
 }
 
@@ -562,6 +628,100 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
     }
   });
 
+  it.each([true, false])("keeps structured decisions distinct through submit with send=%s", (send) => {
+    const doc = interactiveCard("<div>Choose</div>");
+    const onSendComposer = vi.fn();
+    const onFillComposer = vi.fn();
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: doc.id }}
+        documentOverride={doc}
+        onSendComposer={onSendComposer}
+        onFillComposer={onFillComposer}
+      />,
+    );
+    onTestFinished(view.dispose);
+    const frame = runGenuiFrame(view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame")!);
+    const submit = (payload: Record<string, unknown>, expected: string) => {
+      act(() => frame.ramulus.submit({ ...payload, send, append: true }));
+      if (send) {
+        expect(onSendComposer).toHaveBeenLastCalledWith(expected);
+        expect(onFillComposer).not.toHaveBeenCalled();
+      } else {
+        expect(onFillComposer).toHaveBeenLastCalledWith(expected, { append: true });
+        expect(onSendComposer).not.toHaveBeenCalled();
+      }
+    };
+    for (const approved of [true, false]) {
+      submit({ data: { approved } }, `Choice\n{\n  "approved": ${approved}\n}`);
+    }
+    submit({ title: "Answer", data: false, choices: [" ", null], note: "Checked" }, "Answer\nfalse\nChecked");
+    submit({ summary: "Outcome", data: 0 }, "Outcome\n0");
+    submit(
+      { summary: "Outcome", choices: ["OK"], note: "Details", data: { approved: true } },
+      "Outcome\n- OK\nDetails",
+    );
+    submit({ text: "Explicit", data: false }, "Explicit");
+  });
+
+  it("opens the exact diff shown by the title and action, including staged changes in another worktree", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const read = vi.spyOn(client, "workspaceDiff").mockImplementation(async (ws, path, area) => ({
+      patch: `@@ -1 +1 @@\n-old\n+${ws} ${area} ${path}\n`,
+    }));
+    const onOpenDiff = vi.fn();
+    const doc = interactiveCard(
+      [
+        '<div data-rm-diff data-path="../b/src/x.ts" data-area="staged"></div>',
+        '<div data-rm-diff data-path="src/x.ts" data-area="unstaged"></div>',
+        '<div data-rm-diff data-path="src/x.ts" data-area="staged"></div>',
+        '<div data-rm-diff data-path="/tmp/repo/b/src/x.ts" data-area="staged">+inline</div>',
+      ].join(""),
+    );
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: doc.id }}
+        documentOverride={doc}
+        workspaceId="w-a"
+        workspaces={[
+          { id: "w-a", hostId: "h", path: "/tmp/repo/a", repoKey: "repo" },
+          { id: "w-b", hostId: "h", path: "/tmp/repo/b", repoKey: "repo" },
+          { id: "w-peer", hostId: "peer", path: "/tmp/repo/peer", repoKey: "repo" },
+        ]}
+        onOpenDiff={onOpenDiff}
+      />,
+      client,
+    );
+    onTestFinished(view.dispose);
+    const frame = runGenuiFrame(view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame")!);
+    await waitFor(() => expect(frame.document.querySelectorAll(".rm-diff-acts button")).toHaveLength(4));
+    const cards = frame.document.querySelectorAll(".rm-diff-card");
+    const targets = [
+      ["w-b", "staged"],
+      ["w-a", "unstaged"],
+      ["w-a", "staged"],
+      ["w-b", "staged"],
+    ] as const;
+    expect(read).toHaveBeenCalledTimes(3);
+    targets.forEach(([workspace, area], index) => {
+      const card = cards[index]!;
+      expect(card.querySelector(".rm-diff-row.is-add")?.textContent).toContain(
+        index === 3 ? "inline" : `${workspace} ${area} src/x.ts`,
+      );
+      for (const selector of [".rm-diff-file", ".rm-diff-acts button"]) {
+        onOpenDiff.mockClear();
+        card.querySelector<HTMLElement>(selector)!.click();
+        expect(onOpenDiff).toHaveBeenCalledExactlyOnceWith("src/x.ts", workspace, area);
+      }
+    });
+    onOpenDiff.mockClear();
+    frame.ramulus.openDiff("../peer/src/x.ts", { area: "staged" });
+    frame.ramulus.openDiff("src/x.ts", { area: "staged", workspaceId: "w-b" });
+    expect(onOpenDiff).not.toHaveBeenCalled();
+    frame.ramulus.openDiff("../b/src/x.ts");
+    expect(onOpenDiff).toHaveBeenCalledExactlyOnceWith("src/x.ts", "w-b", "unstaged");
+  });
+
   it("authenticates window.ramulus bridge messages by nonce + source window and dispatches native actions", async () => {
     const onOpenFile = vi.fn();
     const onOpenDiff = vi.fn();
@@ -684,7 +844,7 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
           },
         }),
       );
-      expect(onOpenDiff).toHaveBeenCalledWith("src/app.ts");
+      expect(onOpenDiff).toHaveBeenCalledWith("src/app.ts", "w-1", "unstaged");
 
       // Height update adjusts iframe height cleanly
       window.dispatchEvent(
@@ -2099,6 +2259,89 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
     expect(exported).toContain('data-rm-img="/Volumes/Data/shots/desktop.png"');
     expect(exported).not.toContain('src="/Volumes/Data/shots/desktop.png"');
   });
+
+  it.each([false, true])(
+    "keeps filters and sorting on their streamed tables across fullscreen and remount (explicit keys: %s)",
+    async (keyed) => {
+      resetGenuiSurfaceStateStoreForTests();
+      onTestFinished(resetGenuiSurfaceStateStoreForTests);
+      const table = (name: string, rows: string[]) =>
+        `<table data-rm-table data-searchable="true"${keyed ? ` data-state-key="${name}"` : ""}><thead><tr><th>Item</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${row}</td></tr>`).join("")}</tbody></table>`;
+      const a = table("a", ["A2", "other", "A1"]);
+      const b = table("b", ["B2", "other", "B1"]);
+      const updatedA = table("a", ["A2", "other", "A1", "A3"]);
+      const doc = interactiveCard(updatedA + b);
+      let update!: (html: string | null) => void;
+      let remount!: () => void;
+      function Harness() {
+        const [html, setHtml] = useState<string | null>(a);
+        const [generation, setGeneration] = useState(0);
+        update = setHtml;
+        remount = () => setGeneration((prev) => prev + 1);
+        return (
+          <InlineGenui
+            key={generation}
+            directive={{ id: html === null ? doc.id : "inline_genui_stream_0" }}
+            streaming={html !== null}
+            streamingHtml={html ?? undefined}
+            documentOverride={html === null ? doc : undefined}
+          />
+        );
+      }
+      const view = renderInWorkbench(<Harness />);
+      onTestFinished(view.dispose);
+      const inlineFrame = () => view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame")!;
+      const iframe = inlineFrame();
+      const live = runGenuiFrame(iframe);
+      const filters = (frame: Window) => [...frame.document.querySelectorAll<HTMLInputElement>(".rm-tbl-search")];
+      const rows = (frame: Window) =>
+        [...frame.document.querySelectorAll(".rm-tbl-wrap tbody")].map((body) => body.textContent);
+      const search = (frame: Window, index: number, value: string) => {
+        const input = filters(frame)[index]!;
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      const original = filters(live)[0]!;
+      expect(original).toBeTruthy();
+      act(() => update(a + b.slice(0, b.indexOf("</tbody>"))));
+      await waitFor(() => expect(live.document.querySelectorAll("table")).toHaveLength(2));
+      expect(filters(live)).toHaveLength(1);
+      expect(filters(live)[0]).toBe(original);
+      act(() => update(a + b));
+      await waitFor(() => expect(filters(live)).toHaveLength(2));
+      expect(filters(live)[0]).toBe(original);
+
+      // A correction to the rows rebuilds just that table. Preserve its state under the same key.
+      search(live, 0, "A");
+      live.document.querySelector<HTMLButtonElement>(".rm-tbl-sort-btn")!.click();
+      expect(rows(live)).toEqual(["A1A2", "B2otherB1"]);
+      const second = filters(live)[1]!;
+      act(() => update(updatedA + b));
+      await waitFor(() => expect(rows(live)).toEqual(["A1A2A3", "B2otherB1"]));
+      const first = filters(live)[0]!;
+      act(() => update(null));
+      await waitFor(() => expect(iframe.classList.contains("is-streaming-frame")).toBe(false));
+      expect(inlineFrame()).toBe(iframe);
+      expect(filters(live)[0]).toBe(first);
+      expect(filters(live)[1]).toBe(second);
+
+      fireEvent.click(screen.getByRole("button", { name: "全屏查看" }));
+      const modal = runGenuiFrame(document.querySelector<HTMLIFrameElement>("iframe.genui-modal-frame")!);
+      expect(filters(modal).map((input) => input.value)).toEqual(["A", ""]);
+      expect(rows(modal)).toEqual(["A1A2A3", "B2otherB1"]);
+      search(modal, 1, "B");
+      expect(rows(live)).toEqual(["A1A2A3", "B2B1"]);
+      fireEvent.keyDown(window, { key: "Escape" });
+      search(live, 0, "A2");
+      act(remount);
+      expect(inlineFrame()).not.toBe(iframe);
+      const restored = runGenuiFrame(inlineFrame());
+      expect(filters(restored).map((input) => input.value)).toEqual(["A2", "B"]);
+      expect(rows(restored)).toEqual(["A2", "B2B1"]);
+      search(restored, 0, "A");
+      expect(rows(restored)).toEqual(["A1A2A3", "B2B1"]);
+    },
+  );
 
   it("unifies [data-rm-table], base table/list/code styling, .rm-list, dual-chevron sorting, numeric alignment, and standalone export hydration", () => {
     const snap = readRamulusVisualSnapshot();

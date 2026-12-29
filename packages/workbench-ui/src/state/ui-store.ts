@@ -60,7 +60,7 @@ import {
   readDraftAccount,
   type StashedNewDraft,
 } from "./draft-store.ts";
-import { createGroup, type Group, restoreGroup } from "./layout.ts";
+import { createGroup, type Group, panes, replaceKey, restoreGroup } from "./layout.ts";
 import {
   defaultShortcutPrefs,
   primaryChord,
@@ -2096,7 +2096,17 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   const groups = Object.fromEntries(
     Object.entries(rawGroups).flatMap(([scope, raw]) => {
       if (scope === "goals" || scope === "wiki") return [];
-      const group = restoreGroup(raw);
+      let group = restoreGroup(raw);
+      // Older clients could seed a new Companion's group with the primary
+      // thread before its catalog update arrived. Preserve panes and drafts.
+      if (group && scope.startsWith("companion@") && scope !== "companion@-") {
+        const owner = `companion-talk:${scope.slice("companion@".length)}`;
+        for (const pane of panes(group.root)) {
+          for (const tab of pane.tabs) {
+            if (tab.startsWith("companion-talk:") && tab !== owner) group = replaceKey(group, tab, owner);
+          }
+        }
+      }
       return group ? [[scope, group] as const] : [];
     }),
   );

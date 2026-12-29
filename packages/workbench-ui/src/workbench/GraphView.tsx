@@ -41,7 +41,7 @@ import { useHostResource } from "../model/use-host-resource.ts";
 import { usePrefersReducedMotion } from "../model/use-resolved-theme.ts";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { getInputModality } from "../shell/environment.ts";
-import { isShellResizing } from "../shell/resize-phase.ts";
+import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
 import { Collapsible } from "../ui/Collapsible.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { useViewportZoomPan, type ViewportTransform } from "../ui/use-viewport-zoom-pan.ts";
@@ -467,7 +467,9 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
   const tappedNodeIdRef = useRef<string | null>(null);
   const suppressNextNodeClickRef = useRef(false);
   const animTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const didInitialFitRef = useRef<string | null>(null);
+  const fitRef = useRef<{ graph: string; bounds: string } | null>(null);
+  const followFit = useRef(true);
+  const revealedSpace = useRef<{ id: string; width: number; height: number } | null>(null);
   const autoPan = useRef<{ before: ViewportTransform; after: ViewportTransform } | null>(null);
   const connectCleanupRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef(true);
@@ -904,10 +906,16 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
     const stageEl = stageRef.current;
     const vpEl = viewportRef.current;
     if ((!stageEl && !vpEl) || typeof ResizeObserver === "undefined") return;
-    if (stageEl && stageEl.clientWidth > 0) setStageWidth(stageEl.clientWidth);
-    if (vpEl && vpEl.clientWidth > 0 && vpEl.clientHeight > 0) {
-      setViewportSize({ w: vpEl.clientWidth, h: vpEl.clientHeight });
-    }
+    const measure = () => {
+      if (stageEl && stageEl.clientWidth > 0) setStageWidth(stageEl.clientWidth);
+      if (vpEl && vpEl.clientWidth > 0 && vpEl.clientHeight > 0) {
+        setViewportSize({ w: vpEl.clientWidth, h: vpEl.clientHeight });
+      }
+    };
+    measure();
+    const unsubscribe = subscribeShellResizing((resizing) => {
+      if (!resizing) measure();
+    });
     const ro = new ResizeObserver((entries) => {
       if (isShellResizing()) return;
       for (const entry of entries) {
@@ -923,7 +931,10 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
     });
     if (stageEl) ro.observe(stageEl);
     if (vpEl) ro.observe(vpEl);
-    return () => ro.disconnect();
+    return () => {
+      unsubscribe();
+      ro.disconnect();
+    };
   }, [hasDag, effectiveMode]);
 
   const layout = useMemo(
@@ -962,6 +973,10 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
     // A second tap on a selected phone card opens its details, even on a fast double tap.
     ...(mobile && inspectorOpen ? { doubleTapMs: 0 } : {}),
     allowPanAtBase: true,
+    // Includes pointer gestures, double taps, the wheel and explicit navigation via setTransform.
+    onChange: () => {
+      followFit.current = false;
+    },
     onSingleTap: () => {
       const hit = tappedNodeIdRef.current;
       tappedNodeIdRef.current = null;
@@ -1084,6 +1099,7 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
         }
       }
       triggerCameraGlide(next, animate);
+      followFit.current = true;
     },
     [
       layout,
@@ -1131,13 +1147,16 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
     ],
   );
 
-  // Auto-fit synchronously before paint on initial DAG load, orientation change, or significant viewport aspect flip
+  // Follow the graph bounds until the user navigates. A new graph or layout direction starts a new view.
   useLayoutEffect(() => {
     if (effectiveMode !== "canvas" || !layout || viewportSize.w <= 0 || viewportSize.h <= 0 || isShellResizing())
       return;
-    const fitKey = `${coordinationId}:${orientation}:${layout.cardW}:${layout.nodes.length}:${Math.round(viewportSize.w / 80)}:${Math.round(viewportSize.h / 80)}`;
-    if (didInitialFitRef.current !== fitKey) {
-      didInitialFitRef.current = fitKey;
+    const graph = `${coordinationId}:${orientation}:${layout.cardW}`;
+    const bounds = `${layout.width}:${layout.height}:${viewportSize.w}:${viewportSize.h}`;
+    const previous = fitRef.current;
+    fitRef.current = { graph, bounds };
+    if (previous?.graph !== graph || (followFit.current && previous.bounds !== bounds)) {
+      revealedSpace.current = null;
       fitToView(false);
     }
   }, [effectiveMode, layout, viewportSize.w, viewportSize.h, coordinationId, orientation, fitToView]);
@@ -1158,13 +1177,14 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
     if (last && (last.after.x !== current.x || last.after.y !== current.y || last.after.scale !== current.scale)) {
       autoPan.current = null;
     }
-    if (!inspectedId && autoPan.current) {
-      if (mobile) triggerCameraGlide(autoPan.current.before);
+    if (!inspectedId) {
+      revealedSpace.current = null;
+      if (mobile && autoPan.current) triggerCameraGlide(autoPan.current.before);
       autoPan.current = null;
+      return;
     }
     // Reading details temporarily covers the graph. Keep the preview position for collapse.
-    if (!inspectedId || (mobile && !wideInspectorMode && drawerExpanded) || typeof ResizeObserver === "undefined")
-      return;
+    if ((mobile && !wideInspectorMode && drawerExpanded) || typeof ResizeObserver === "undefined") return;
     const panel = stageRef.current?.querySelector<HTMLElement>(".graph-inspector");
     if (!panel || viewportSize.w <= 0 || viewportSize.h <= 0) return;
     const observer = new ResizeObserver(() => {
@@ -1174,13 +1194,22 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
       const { scale, x, y } = transformRef.current;
       const width = wideInspectorMode ? panel.offsetLeft : viewportSize.w;
       const height = wideInspectorMode ? viewportSize.h : panel.offsetTop;
-      const reveal = (offset: number, size: number, space: number) => {
+      const previous = revealedSpace.current;
+      revealedSpace.current = { id: inspectedId, width, height };
+      const reveal = (offset: number, size: number, space: number, oldSpace: number | undefined) => {
         const pad = 12;
+        // After selection, only correct a newly covered edge. Respect an intentional pan off canvas.
+        if (
+          previous?.id === inspectedId &&
+          oldSpace !== undefined &&
+          (space >= oldSpace || offset < 0 || offset + size > oldSpace)
+        )
+          return 0;
         if (space < size + 2 * pad) return (space - size) / 2 - offset;
         return Math.min(space - pad - size, Math.max(pad, offset)) - offset;
       };
-      const dx = reveal(pos.x * scale + x, pos.w * scale, width);
-      const dy = reveal(pos.y * scale + y, pos.h * scale, height);
+      const dx = reveal(pos.x * scale + x, pos.w * scale, width, previous?.width);
+      const dy = reveal(pos.y * scale + y, pos.h * scale, height, previous?.height);
       if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
         const after = { scale, x: Math.round(x + dx), y: Math.round(y + dy) };
         if (mobile) autoPan.current = { before: autoPan.current?.before ?? transformRef.current, after };
@@ -1651,8 +1680,9 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
         const dest = api.ui.getState().dest === "companion" ? "companion" : "workbench";
         api.openTab(agentKey(agentId), { dest, beside: paneId ? { paneId } : true });
       },
-      onOpenFile: (targetWs, path, line) => {
+      onOpenFile: (targetWs, path, line, location) => {
         openWorkspaceFile(api, {
+          ...location,
           workspaceId: targetWs,
           path,
           ...(line !== undefined ? { line } : {}),
@@ -1678,8 +1708,13 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
       onOpenWorkspace: (targetWsId) => {
         api.ui.getState().set(() => ({ ws: targetWsId }));
       },
-      onOpenLink: (url) => {
-        openWorkspaceFileLink(api, { href: url, beside: paneId ? { paneId } : true });
+      onOpenLink: (url, workspaceId) => {
+        openWorkspaceFileLink(api, {
+          href: url,
+          activeWorkspaceId: workspaceId,
+          activeWorkspacePath: api.host.getState().workspaces.find((w) => w.id === workspaceId)?.path,
+          beside: paneId ? { paneId } : true,
+        });
       },
       onApproveGate: approveGate,
       onReconcile: reconcileTask,
@@ -2568,13 +2603,25 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
 
                     {/* Band 3: Grounded actionable whisper */}
                     {!mobile && insightCopy ? (
-                      <div className={`graph-node-foot is-${item.insightKind ?? "muted"}`}>
+                      <div
+                        className={`graph-node-foot is-${item.insightKind ?? "muted"}`}
+                        data-report-status={node.latestReportStatus ?? undefined}
+                      >
                         {item.insightKind === "question" ? (
                           <Icon name="comment" cls="xs" />
                         ) : item.insightKind === "blocker" || item.insightKind === "offline" ? (
                           <Icon name="shield" cls="xs" />
                         ) : item.insightKind === "report" ? (
-                          <Icon name="check" cls="xs" />
+                          <Icon
+                            name={
+                              node.latestReportStatus === "done"
+                                ? "check"
+                                : node.latestReportStatus === "failed"
+                                  ? "x"
+                                  : "info"
+                            }
+                            cls="xs"
+                          />
                         ) : null}
                         <span className="ell">{insightCopy}</span>
                       </div>
@@ -2898,7 +2945,6 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
               setInspectorOpen(false);
               setDrawerExpanded(false);
               setSelectedId(null);
-              if (wideInspectorMode && !mobile) fitToView(true, false);
             }}
             actions={inspectorActions}
           />

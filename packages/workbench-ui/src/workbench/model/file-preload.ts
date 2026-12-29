@@ -49,6 +49,7 @@ interface PrefetchedStreamTicket {
   url: string;
   size: number;
   mime: string;
+  etag?: string;
   expiresAt?: number;
 }
 

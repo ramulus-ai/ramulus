@@ -16,6 +16,14 @@ function context(canvas: HTMLCanvasElement) {
   return ctx;
 }
 
+export function coverBounds(mask: Masks[number], w: number, h: number) {
+  const left = Math.floor(mask.x * w) - 1,
+    top = Math.floor(mask.y * h) - 1;
+  const right = Math.ceil((mask.x + mask.width) * w) + 1,
+    bottom = Math.ceil((mask.y + mask.height) * h) + 1;
+  return { left, top, right, bottom };
+}
+
 // Only the private scratch buffer receives unprotected pixels. Paint at decoded
 // resolution, rounding outwards with a resampling margin before scaling or cropping.
 export function protectScreen(video: HTMLVideoElement, buffer: HTMLCanvasElement, masks: Masks) {
@@ -31,10 +39,7 @@ export function protectScreen(video: HTMLVideoElement, buffer: HTMLCanvasElement
   ctx.fillStyle = "black";
   for (const mask of masks) {
     if (mask.kind !== "cover") continue;
-    const left = Math.floor(mask.x * w) - 1,
-      top = Math.floor(mask.y * h) - 1;
-    const right = Math.ceil((mask.x + mask.width) * w) + 1,
-      bottom = Math.ceil((mask.y + mask.height) * h) + 1;
+    const { left, top, right, bottom } = coverBounds(mask, w, h);
     if (!(right > left && bottom > top)) throw Error("studio_preview_unavailable");
     ctx.fillRect(left, top, right - left, bottom - top);
   }

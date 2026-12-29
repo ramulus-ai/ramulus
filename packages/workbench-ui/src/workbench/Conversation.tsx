@@ -3008,8 +3008,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 paneId,
               });
             },
-            openDiff: (path, targetWsId) =>
-              api.openTab(diffKey(targetWsId ?? wsId, "unstaged", path), {
+            openDiff: (path, targetWsId, area = "unstaged") =>
+              api.openTab(diffKey(targetWsId ?? wsId, area, path), {
                 dest: linkedDestination(api),
                 beside: { paneId },
               }),
@@ -3258,11 +3258,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
               );
             },
-            onLink: (href) => {
+            onLink: (href, targetWs = wsId) => {
               openWorkspaceFileLink(api, {
                 href,
-                activeWorkspaceId: wsId,
-                activeWorkspacePath: agentIdentityWsPath,
+                activeWorkspaceId: targetWs,
+                activeWorkspacePath:
+                  targetWs === wsId ? agentIdentityWsPath : workspaceCandidates?.find((w) => w.id === targetWs)?.path,
                 paneId,
               });
             },

@@ -3068,21 +3068,24 @@ export class OrchestrationService {
         latest.toAgent?.agentId !== toAgent.agentId
       )
         return;
-      const origin = this.repo.assignmentCompanionOrigin(latest);
+      const origin =
+        toAgent.hostId === this.hostId
+          ? this.repo.assignmentCompanionOrigin(latest)
+          : this.agentAccess.remoteCompanionOrigin(latest);
       if (!origin || (latest.fromCompanionId && latest.fromCompanionId !== origin.companionId)) return;
-      const source = this.repo.companionTurn(origin.turnId);
-      const pet = this.repo.companion(origin.companionId);
-      if (
-        !pet ||
-        pet.status !== "active" ||
-        source?.companionId !== pet.companionId ||
-        source.sourceKind === "internal_wake" ||
-        source.untrustedSource ||
-        source.grantCap === "readonly_triage"
-      )
-        return;
-      const defaults = this.repo.companionDefaults();
       if (toAgent.hostId === this.hostId) {
+        const source = this.repo.companionTurn(origin.turnId);
+        const pet = this.repo.companion(origin.companionId);
+        if (
+          !pet ||
+          pet.status !== "active" ||
+          source?.companionId !== pet.companionId ||
+          source.sourceKind === "internal_wake" ||
+          source.untrustedSource ||
+          source.grantCap === "readonly_triage"
+        )
+          return;
+        const defaults = this.repo.companionDefaults();
         const child = this.repo.agent(toAgent.agentId);
         const ws = this.repo.workspace(toAgent.workspaceId);
         if (
@@ -3097,25 +3100,6 @@ export class OrchestrationService {
           ) === "none"
         )
           return;
-      } else {
-        const peer = this.repo.peerHost(toAgent.hostId);
-        if (
-          !defaults?.allowCrossHostDelegation ||
-          !peer?.enabled ||
-          peer.dataEpoch !== toAgent.dataEpoch ||
-          peer.paired === false ||
-          peer.expiresAt <= this.now() ||
-          peer.connection === "unauthorized" ||
-          peer.connection === "disabled" ||
-          !peer.capabilities.includes("dispatch")
-        )
-          return;
-        const scope = peer.delegationWorkspaceIds?.length
-          ? peer.delegationWorkspaceIds
-          : peer.scope === "selected_workspaces"
-            ? peer.allowedWorkspaceIds
-            : null;
-        if (scope && !scope.includes(toAgent.workspaceId)) return;
       }
       // Only send references. Report prose and artifacts stay behind the
       // existing scoped report reader, out of the prompt preview and chat.
@@ -3132,7 +3116,7 @@ export class OrchestrationService {
         }),
       ].join("\n");
       try {
-        this.wakeCompanion?.(pet.companionId, prompt);
+        this.wakeCompanion?.(origin.companionId, prompt);
       } catch {
         // The report is already committed. An unavailable Main must not turn
         // its receipt into a failure and cause the child to resubmit.
@@ -4159,12 +4143,19 @@ export class OrchestrationService {
   /** Syncs remote Assignment status from PeerHostManager SSE observer. */
   /** Mirrors a structured `AgentReport` emitted by a remote peer Agent onto its parent Assignment & thread. */
   onRemoteReport(peerHostId: string, remoteReport: AgentReport): void {
-    const matching =
-      this.repo.assignmentForTarget(peerHostId, remoteReport.agentId) ??
-      (remoteReport.assignmentId ? this.repo.assignment(remoteReport.assignmentId) : null);
-    if (!matching || matching.targetHostId !== peerHostId) return;
+    const matching = this.repo.assignmentForTarget(peerHostId, remoteReport.agentId);
+    if (
+      !matching ||
+      matching.status === "cancelled" ||
+      matching.targetHostId !== peerHostId ||
+      matching.toAgent?.dataEpoch !== this.repo.peerHost(peerHostId)?.dataEpoch ||
+      matching.toAgent?.workspaceId !== matching.targetWorkspaceId ||
+      (remoteReport.assignmentId && remoteReport.assignmentId !== matching.id) ||
+      (remoteReport.coordinationId && remoteReport.coordinationId !== matching.coordinationId)
+    )
+      return;
     const mirroredId = `rep-r-${peerHostId.slice(0, 8)}-${remoteReport.id}`;
-    const alreadyExists = Boolean(this.repo.report(mirroredId));
+    if (this.repo.report(mirroredId)) return;
     const mirrored: AgentReport = {
       ...remoteReport,
       id: mirroredId,
@@ -4182,7 +4173,7 @@ export class OrchestrationService {
     const now = this.now();
     this.repo.write(() => {
       this.repo.saveReport(mirrored);
-      if (!alreadyExists && matching.fromAgent.hostId === this.hostId && matching.fromAgent.agentId !== "operator") {
+      if (matching.fromAgent.hostId === this.hostId && matching.fromAgent.agentId !== "operator") {
         this.appendConversationItem(matching.fromAgent.agentId, {
           kind: "agent_report",
           reportId: mirrored.id,
@@ -4211,10 +4202,10 @@ export class OrchestrationService {
         updatedAt: now,
         completedAt: nextStatus === "completed" || nextStatus === "failed" ? (cur.completedAt ?? now) : null,
       };
-      if (!alreadyExists && matching.toAgent?.agentId === mirrored.agentId) this.parentWakes.mark(updated);
+      this.parentWakes.mark(updated);
       this.repo.saveAssignment(updated);
       this.upsertDelegationItem(updated);
-      if (!alreadyExists && matching.toAgent?.hostId === peerHostId) this.notifyCompanion(updated, mirrored);
+      this.notifyCompanion(updated, mirrored);
       if (nextStatus === "completed" || nextStatus === "failed" || nextStatus === "partial") {
         this.clearTimeoutTimer(updated.id);
       }
@@ -4232,7 +4223,12 @@ export class OrchestrationService {
 
   onRemoteAgentState(peerHostId: string, remoteAgentId: string, state: string, attention: string | null): void {
     const matching = this.repo.assignmentForTarget(peerHostId, remoteAgentId);
-    if (!matching || ["completed", "failed", "cancelled"].includes(matching.status)) return;
+    if (
+      !matching ||
+      matching.toAgent?.dataEpoch !== this.repo.peerHost(peerHostId)?.dataEpoch ||
+      ["completed", "failed", "cancelled"].includes(matching.status)
+    )
+      return;
     const nextStatus: Assignment["status"] | null =
       state === "idle" || state === "done"
         ? "completed"

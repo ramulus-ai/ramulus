@@ -1004,12 +1004,16 @@ export const MICRO_REACT_RUNTIME_JS = `
   };
   var Fragment = Symbol.for("ramulus.react.fragment");
 
-  function flattenChildren(list, out) {
+  // Empty expressions still occupy a sibling slot. A nested list has its own
+  // sibling positions and key space, just like a fragment.
+  function normalizeChildren(list) {
+    var out = [];
     for (var i = 0; i < list.length; i++) {
       var c = list[i];
-      if (c === null || c === undefined || typeof c === "boolean") continue;
-      if (Array.isArray(c)) {
-        flattenChildren(c, out);
+      if (c === null || c === undefined || typeof c === "boolean" || c === "") {
+        out.push(null);
+      } else if (Array.isArray(c)) {
+        out.push(createElement(Fragment, { children: c }));
       } else if (typeof c === "object" && c && c.$$vnode) {
         out.push(c);
       } else {
@@ -1023,13 +1027,8 @@ export const MICRO_REACT_RUNTIME_JS = `
     var rawChildren = [];
     for (var i = 2; i < arguments.length; i++) rawChildren.push(arguments[i]);
     var nextProps = props ? Object.assign({}, props) : {};
-    if (rawChildren.length > 0) {
-      nextProps.children = flattenChildren(rawChildren, []);
-    } else if (nextProps.children !== undefined) {
-      nextProps.children = flattenChildren(Array.isArray(nextProps.children) ? nextProps.children : [nextProps.children], []);
-    } else {
-      nextProps.children = [];
-    }
+    var children = rawChildren.length === 0 ? nextProps.children : rawChildren.length === 1 ? rawChildren[0] : rawChildren;
+    nextProps.children = children === undefined ? [] : normalizeChildren(Array.isArray(children) ? children : [children]);
     var key = nextProps.key !== undefined ? nextProps.key : null;
     delete nextProps.key;
     return { $$vnode: true, type: type, props: nextProps, key: key };
@@ -1334,7 +1333,7 @@ export const MICRO_REACT_RUNTIME_JS = `
     }
   }
 
-  function reconcile(parentDom, prevInst, vnode, root, isSvg, anchor) {
+  function reconcile(parentDom, prevInst, vnode, root, isSvg) {
     if (vnode === null || vnode === undefined || typeof vnode === "boolean") {
       if (prevInst) {
         cleanupInstance(prevInst);
@@ -1360,18 +1359,19 @@ export const MICRO_REACT_RUNTIME_JS = `
         removeInstanceDom(prevInst);
       }
       var tn = parentDom.ownerDocument.createTextNode(vnode.props.nodeValue);
-      parentDom.insertBefore(tn, anchor || null);
+      parentDom.appendChild(tn);
       return { type: "#text", dom: tn, key: vnode.key };
     }
 
     // Fragment
     if (vnode.type === Fragment) {
-      var prevList = prevInst && prevInst.type === Fragment ? prevInst.children : [];
-      if (prevInst && prevInst.type !== Fragment) {
+      var sameFragment = prevInst && prevInst.type === Fragment && prevInst.key === vnode.key;
+      var prevList = sameFragment ? prevInst.children : [];
+      if (prevInst && !sameFragment) {
         cleanupInstance(prevInst);
         removeInstanceDom(prevInst);
       }
-      var nextChildren = reconcileChildren(parentDom, prevList, vnode.props.children || [], root, isSvg, anchor);
+      var nextChildren = reconcileChildren(parentDom, prevList, vnode.props.children || [], root, isSvg);
       return { type: Fragment, children: nextChildren, key: vnode.key };
     }
 
@@ -1399,7 +1399,7 @@ export const MICRO_REACT_RUNTIME_JS = `
       if (Array.isArray(rendered)) {
         rendered = createElement(Fragment, null, rendered);
       }
-      inst.childInst = reconcile(parentDom, inst.childInst, rendered, root, isSvg, anchor);
+      inst.childInst = reconcile(parentDom, inst.childInst, rendered, root, isSvg);
       return inst;
     }
 
@@ -1420,11 +1420,12 @@ export const MICRO_REACT_RUNTIME_JS = `
       }
       var doc = parentDom.ownerDocument;
       el = nextSvg ? doc.createElementNS(SVG_NS, vnode.type) : doc.createElement(vnode.type);
-      parentDom.insertBefore(el, anchor || null);
+      parentDom.appendChild(el);
     }
 
     applyProps(el, prevProps, vnode.props, nextSvg);
-    var childInstances = reconcileChildren(el, prevDomChildren, vnode.props.children || [], root, nextSvg, null);
+    var childInstances = reconcileChildren(el, prevDomChildren, vnode.props.children || [], root, nextSvg);
+    orderDomChildren(el, childInstances);
     if (el.tagName === "SELECT" && vnode.props && vnode.props.value !== undefined && vnode.props.value !== null) {
       var selectVal = String(vnode.props.value);
       if (el.value !== selectVal) el.value = selectVal;
@@ -1432,7 +1433,7 @@ export const MICRO_REACT_RUNTIME_JS = `
     return { type: vnode.type, key: vnode.key, dom: el, props: vnode.props, children: childInstances };
   }
 
-  function reconcileChildren(parentDom, prevList, nextVnodes, root, isSvg, tailAnchor) {
+  function reconcileChildren(parentDom, prevList, nextVnodes, root, isSvg) {
     var nextInsts = [];
     var matchedPrev = new Set();
     var prevByKey = new Map();
@@ -1446,15 +1447,14 @@ export const MICRO_REACT_RUNTIME_JS = `
     for (var j = 0; j < nextVnodes.length; j++) {
       var vn = nextVnodes[j];
       var match = null;
-      if (vn && vn.key !== null && vn.key !== undefined && prevByKey.has(vn.key)) {
-        match = prevByKey.get(vn.key);
-        matchedPrev.add(match);
-      } else if (prevList[j] && (prevList[j].key === null || prevList[j].key === undefined) && !matchedPrev.has(prevList[j])) {
+      if (vn && vn.key !== null && vn.key !== undefined) {
+        match = prevByKey.get(vn.key) || null;
+        prevByKey.delete(vn.key);
+      } else if (prevList[j] && (prevList[j].key === null || prevList[j].key === undefined)) {
         match = prevList[j];
-        matchedPrev.add(match);
       }
-      var inst = reconcile(parentDom, match, vn, root, isSvg, tailAnchor);
-      if (inst) nextInsts.push(inst);
+      if (match) matchedPrev.add(match);
+      nextInsts.push(reconcile(parentDom, match, vn, root, isSvg));
     }
 
     for (var k = 0; k < prevList.length; k++) {
@@ -1464,19 +1464,20 @@ export const MICRO_REACT_RUNTIME_JS = `
       }
     }
 
-    // Ensure DOM order matches nextInsts without unnecessarily moving unchanged elements (preserves input focus).
+    return nextInsts;
+  }
+
+  // Order once per DOM parent. Fragments share that parent with their siblings.
+  // Move new nodes before the current one so inserting a field leaves focus and selection intact.
+  function orderDomChildren(parentDom, nextInsts) {
     var desiredNodes = [];
     for (var m = 0; m < nextInsts.length; m++) collectDomNodes(nextInsts[m], desiredNodes);
-    var refNode = tailAnchor || null;
-    for (var r = desiredNodes.length - 1; r >= 0; r--) {
+    var refNode = parentDom.firstChild;
+    for (var r = 0; r < desiredNodes.length; r++) {
       var node = desiredNodes[r];
-      if (node.parentNode !== parentDom || node.nextSibling !== refNode) {
-        parentDom.insertBefore(node, refNode);
-      }
-      refNode = node;
+      if (node === refNode) refNode = refNode.nextSibling;
+      else parentDom.insertBefore(node, refNode);
     }
-
-    return nextInsts;
   }
 
   function flushEffects() {
@@ -1513,7 +1514,8 @@ export const MICRO_REACT_RUNTIME_JS = `
         lastVnode = vnode;
         activeRoot = root;
         try {
-          rootInst = reconcile(container, rootInst, vnode, root, false, null);
+          rootInst = reconcile(container, rootInst, vnode, root, false);
+          orderDomChildren(container, [rootInst]);
           flushEffects();
         } catch (err) {
           if (typeof onError === "function") onError(err);

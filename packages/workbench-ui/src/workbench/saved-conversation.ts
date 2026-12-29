@@ -11,17 +11,31 @@ function savedTab(storageKey: string): unknown {
 
   // Match ShellApi's scope before considering unscoped layouts from older clients.
   const companionId = state.selectedCompanionRef?.companionId;
+  let talkOwner = companionId;
   let group = dest === "companion" ? groups[`companion@${companionId ?? "-"}`] : groups[`workbench@${ws ?? "-"}`];
   if (!group) {
     const [first, second] = Object.keys(groups).filter((scope) => scope.startsWith(`${dest}@`));
     if (!first) group = groups[dest];
-    else if (dest === "companion" && !companionId && !second) group = groups[first];
-    else if (dest === "workbench" || !companionId) return null;
+    else if (dest === "companion" && !companionId && !second) {
+      group = groups[first];
+      talkOwner = first.slice("companion@".length);
+    } else if (dest === "workbench" || !companionId) return null;
   }
   if (group) {
     if (!group.root || typeof group.focus !== "string") return null;
     const pane = findPane(group, group.focus);
-    return pane && Array.isArray(pane.tabs) ? pane.tabs[pane.act ?? 0] : null;
+    const tab = pane && Array.isArray(pane.tabs) ? pane.tabs[pane.act ?? 0] : null;
+    // Match hydration even when a stale primary Talk key was persisted before the new owner arrived.
+    if (
+      dest === "companion" &&
+      talkOwner &&
+      talkOwner !== "-" &&
+      typeof tab === "string" &&
+      tab.startsWith("companion-talk:")
+    ) {
+      return `companion-talk:${talkOwner}`;
+    }
+    return tab;
   }
   if (dest === "companion" && typeof companionId === "string") {
     return !state.companionView || state.companionView === "talk" ? `companion-talk:${companionId}` : null;

@@ -1308,15 +1308,23 @@ export interface HostClient {
     signal?: AbortSignal,
     options?: { view?: McpMarketView | undefined; cursor?: string | undefined },
   ): Promise<MarketMcpPage>;
-  libraryComposioStatus?(options?: { refresh?: boolean; signal?: AbortSignal }): Promise<ComposioStatus>;
+  /** companionId selects the owning Host in the SDK only. The Host returns its operator's account. */
+  libraryComposioStatus?(options?: {
+    companionId?: string | null;
+    refresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<ComposioStatus>;
   libraryComposioConnectOAuth?(input?: ComposioOAuthInput, signal?: AbortSignal): Promise<ComposioConnectOAuthResult>;
   libraryComposioConnectApiKey?(input: ComposioApiKeyInput, signal?: AbortSignal): Promise<ComposioStatus>;
   libraryComposioDisconnect?(input?: { removeEntry?: boolean }, signal?: AbortSignal): Promise<ComposioStatus>;
   libraryComposioAppConnect?(
-    input: { toolkit: string; callbackUrl?: string },
+    input: { toolkit: string; callbackUrl?: string; companionId?: string },
     signal?: AbortSignal,
   ): Promise<ComposioConnectAppResult>;
-  libraryComposioAppRefresh?(input?: { toolkits?: string[] }, signal?: AbortSignal): Promise<ComposioStatus>;
+  libraryComposioAppRefresh?(
+    input?: { toolkits?: string[]; companionId?: string },
+    signal?: AbortSignal,
+  ): Promise<ComposioStatus>;
   libraryMcpRouterStatus?(signal?: AbortSignal): Promise<McpRouterStatus>;
   libraryMcpRouterConnect?(signal?: AbortSignal): Promise<McpRouterConnectInfo>;
   libraryMcpPreinstall?(
@@ -4245,7 +4253,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         body: JSON.stringify(input ?? {}),
         signal: signal ?? null,
       }),
-    libraryComposioAppConnect: (input, signal) =>
+    libraryComposioAppConnect: ({ companionId: _owner, ...input }, signal) =>
       json(ComposioConnectAppResult, Routes.libraryComposioAppConnect, {
         method: "POST",
         body: JSON.stringify(input),
@@ -4254,7 +4262,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     libraryComposioAppRefresh: (input, signal) =>
       json(ComposioStatus, Routes.libraryComposioAppRefresh, {
         method: "POST",
-        body: JSON.stringify(input ?? {}),
+        body: JSON.stringify({ toolkits: input?.toolkits }),
         signal: signal ?? null,
       }),
     libraryMcpRouterStatus: (signal) =>

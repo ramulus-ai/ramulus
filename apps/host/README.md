@@ -334,6 +334,8 @@ Once the WAL checkpoint worker opens its own connection, the Host disables autom
 
 The Host scans spilled tool logs at startup. Its ten-minute retention check skips an idle directory until the earliest known expiry or the hourly filesystem reconciliation. New writes and copies invalidate that result. Explicit maintenance scans immediately, and active streams remain protected throughout cleanup.
 
+Both inline and spilled tool output pages end on UTF-8 character boundaries. A request shorter than one character can return that whole character. The Host returns the byte cursor for the next read in `nextOffset`.
+
 Conversation pages accept an optional `maxBytes` target for stored JSON rows. They keep a contiguous range of whole turns starting nearest the requested boundary or centered turn. A single oversized anchor turn, live updates, and pending follow-ups can exceed the target. The response cursors cover the returned range.
 
 For direct connections, the Host echoes the signed process ID in `x-ramulus-instance-id` on the credential-free identity challenge. Authorized device conversation pages also carry this header, including conditional `304` responses. This lets a client verify that a concurrent cold read came from the process selected by the authenticated proof. Each request still checks its own grant and Workspace visibility.
@@ -362,7 +364,9 @@ When Main starts a Worker in chat or CLI, the Host uses the turn bound to the to
 
 Queued and running Workers occupy concurrency slots. A partial report keeps the slot until a final report or the end of the turn. Idle Workers can receive follow-ups subject to the same limit. Stopping a Worker settles its queued turns. A late checkpoint cannot reclaim a released slot. Reports that arrive while a private wake is queued travel together in arrival order. Main receives the evidence and current capacity when it starts processing the wake. Turn previews omit private report bodies. Main verifies new findings and explicitly publishes user-facing updates. A later silence cannot undo an explicit publication. Background text stays private.
 
-Companion sends use the running native turn for steering only after it accepts a chat or CLI prompt and while it is still receiving events. A follow-up arriving during setup, background work or teardown enters the regular queue. Cancelling a quiet session releases its slot after teardown without waiting for a new event. A post-turn skill inventory refresh can finish in the background. Its result is discarded if the session was replaced, reused or closed.
+Companion Auto waits for high-risk tool approvals. Every mode waits for native requests that require user input. One-time decisions require matching one-time native options.
+
+Companion sends can steer a running turn only while it accepts follow-ups to a chat or CLI prompt from the same Companion and matter. The main conversation has no matter. The Host checks the target before and after native acknowledgement. Withdrawal applies only to an original user message still in the queue. Stopping a started turn requires a separate command. A follow-up arriving during setup, background work or teardown enters the regular queue. Cancelling a quiet session releases its slot after teardown without waiting for a new event. A post-turn skill inventory refresh can finish in the background. Its result is discarded if the session was replaced, reused or closed.
 
 The Host waits for native steering acknowledgement before recording the follow-up. An explicit unsupported result starts a new queued turn. A lost acknowledgement leaves the original command outcome unknown and never triggers automatic replay.
 
@@ -412,6 +416,8 @@ At startup the Host checks older Codex conversations for duplicate child cards. 
 The Host stays available when idle. After 30 seconds without activity, the next five-second window pauses event loop sampling if no Agent, Companion or live diagnostics session needs it. Authenticated API work, scheduled runs and new turns resume sampling. Health probes leave it paused. The independent watchdog stays active.
 
 An empty PTY or Agent Holder can retire while the Host stays online. Retained terminals, replay records and children still exiting keep it alive. The next launch reconnects on demand.
+
+Terminal stream tickets include the optional `rawReplayCursors` capability. The Host sets it to `true` when intermediate WebSocket replay cursors account for removed terminal queries and mode sequences. The final cursor matches the PTY buffer. Older clients can ignore the additional field. The Host also tracks the PTY generation privately with each ticket. If the terminal restarts before the socket opens, the Host sends the new replay from the beginning.
 
 The MCP Router checks only pooled backends and stops its cleanup timer when the pool empties. Native Sync checks each distinct linked instruction file asynchronously every 30 seconds while enabled. With no active links it waits for Library changes. Deferred Companion digests recheck scheduled quiet hours at minute boundaries in the configured time zone. Manual quiet mode waits for a settings change.
 

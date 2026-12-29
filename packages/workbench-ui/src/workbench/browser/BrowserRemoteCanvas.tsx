@@ -24,6 +24,7 @@ import { formatUserError } from "../../errors.ts";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useShell } from "../../shell/context.ts";
+import { isMacPlatform } from "../../state/shortcuts.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { ViewerPanSurface, ViewerZoom } from "../../ui/ViewerZoom.tsx";
 import { boundViewerPan, MAX_VIEWER_ZOOM, stepViewerZoom, type ZoomStep } from "../../ui/viewer-zoom.ts";
@@ -31,7 +32,7 @@ import { useVoiceDictation } from "../use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "../VoiceDictationBar.tsx";
 
 import { BrowserAgentCursor } from "./BrowserAgentCursor.tsx";
-import { remoteInputQueue } from "./remote-input.ts";
+import { remoteFrameDeadline, remoteInputQueue } from "./remote-input.ts";
 
 function base64ToBlob(dataBase64: string, mime: string): Blob {
   const bin = atob(dataBase64);
@@ -82,6 +83,28 @@ import { ViewerRefresh } from "../../viewer-refresh.ts";
 
 type PaintedMode = BrowserStreamMode | "webrtc";
 
+type PointerButton = Extract<BrowserRawInputAction, { kind: "pointer_down" }>["button"];
+type BrowserPress = {
+  clientX: number;
+  clientY: number;
+  clicks: number;
+  button: PointerButton;
+  pointerId: number;
+  moved: boolean;
+};
+type BrowserClick = Pick<BrowserPress, "clientX" | "clientY" | "clicks"> & { at: number; source: "pointer" | "touch" };
+
+// PointerEvent.detail is usually zero. Match the Computer viewer's multi-click
+// window so the count is known before the browser emits a local dblclick.
+function clickCount(previous: BrowserClick | null, source: BrowserClick["source"], x: number, y: number, detail = 0) {
+  if (detail > 0) return Math.min(detail, 3);
+  return previous?.source === source &&
+    performance.now() - previous.at <= 360 &&
+    Math.hypot(x - previous.clientX, y - previous.clientY) <= 6
+    ? Math.min(previous.clicks + 1, 3)
+    : 1;
+}
+
 export interface BrowserViewportHandle {
   zoom(): number;
   step(direction: ZoomStep): void;
@@ -115,13 +138,14 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     ctx: CanvasRenderingContext2D;
   } | null>(null);
   const inputRef = useRef<ReturnType<typeof remoteInputQueue> | null>(null);
+  const frameDeadline = useRef<ReturnType<typeof remoteFrameDeadline> | null>(null);
   const inputFactoryRef = useRef<(() => ReturnType<typeof remoteInputQueue>) | null>(null);
   const reportError = useRef((reason: unknown) => api.overlays.toast(formatUserError(reason, t), { kind: "err" }));
   reportError.current = (reason) => api.overlays.toast(formatUserError(reason, t), { kind: "err" });
   const cachedRectRef = useRef<DOMRect | null>(null);
-  const pointerDownRef = useRef<{ x: number; y: number; button: "left" | "right" | "middle"; moved: boolean } | null>(
-    null,
-  );
+  const pointerDownRef = useRef<BrowserPress | null>(null);
+  const lastClick = useRef<BrowserClick | null>(null);
+  const menuSource = useRef<"pointer" | "keyboard" | null>(null);
   const touchStateRef = useRef<{
     mode: "none" | "single" | "scroll" | "pinch";
     lastX: number;
@@ -144,6 +168,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     cssViewportW?: number | undefined;
     cssViewportH?: number | undefined;
     gen: number;
+    inputExpiresAt?: number | undefined;
     onPainted?: (() => void) | undefined;
   } | null>(null);
   const backlog = useRef(new ViewerBacklog());
@@ -277,7 +302,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   useImperativeHandle(viewportRef, () => ({ zoom: () => zoomRef.current, step: stepZoom }), [stepZoom]);
 
   const paint = useCallback((ready: NonNullable<typeof readyPaintRef.current>) => {
-    if (decodeGenRef.current !== ready.gen) {
+    if (decodeGenRef.current !== ready.gen || frameDeadline.current?.expired()) {
       ready.onPainted?.();
       return;
     }
@@ -306,6 +331,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       const ctx = surfaceRef.current?.ctx;
       if (!ctx) return;
       ctx.drawImage(ready.source, 0, 0, w, h);
+      frameDeadline.current?.painted(ready.inputExpiresAt);
     } finally {
       ready.onPainted?.();
     }
@@ -360,10 +386,11 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       cssViewportW?: number,
       cssViewportH?: number,
       onPainted?: () => void,
+      inputExpiresAt?: number,
     ) => {
       const readyAt = performance.now();
       refresh.current.sample();
-      const ready = { source, readyAt, mode, srcW, srcH, cssViewportW, cssViewportH, gen, onPainted };
+      const ready = { source, readyAt, mode, srcW, srcH, cssViewportW, cssViewportH, gen, onPainted, inputExpiresAt };
       // JPEGs can finish either side of a vsync. Keep a second, adjacent frame
       // for the following refresh, but replace stale frames after a stall.
       const first = readyPaintRef.current;
@@ -509,10 +536,20 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     };
 
     const commitDrawable = (source: CanvasImageSource | null, srcW: number, srcH: number, release?: () => void) => {
-      commitSharedDrawable(source, "still_jpeg", srcW, srcH, gen, cssViewportW, cssViewportH, () => {
-        release?.();
-        if (decodeGenRef.current === gen && !decodingRef.current && pendingFrameRef.current) drainNextFrame();
-      });
+      commitSharedDrawable(
+        source,
+        "still_jpeg",
+        srcW,
+        srcH,
+        gen,
+        cssViewportW,
+        cssViewportH,
+        () => {
+          release?.();
+          if (decodeGenRef.current === gen && !decodingRef.current && pendingFrameRef.current) drainNextFrame();
+        },
+        "inputExpiresAt" in next ? next.inputExpiresAt : undefined,
+      );
       finish();
     };
 
@@ -647,6 +684,8 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     movePendingRef.current = null;
     wheelPendingRef.current = null;
     pointerDownRef.current = null;
+    lastClick.current = null;
+    menuSource.current = null;
     if (streamModeRef.current !== "still_jpeg") {
       streamModeRef.current = "still_jpeg";
       setStreamMode("still_jpeg");
@@ -769,9 +808,13 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     let disposed = false;
     const browser = api.host.client.browser;
     const suspend = () => {
+      frameDeadline.current?.clear();
       pauseStreamDecoding();
       connectedRef.current = false;
       setConnected(false);
+      imeComposingRef.current = false;
+      setImeText("");
+      setImeOpen(false);
       // Drop unfinished gestures and queued input at this connection boundary.
       pointerDownRef.current = null;
       if (touchStateRef.current.didTransform || transformRafRef.current !== null) commitViewport();
@@ -788,6 +831,8 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         stageRef.current.removeAttribute("aria-busy");
       }
     };
+    const deadline = remoteFrameDeadline(suspend);
+    frameDeadline.current = deadline;
     let videoFailed = false;
     const fallbackToJpeg = () => {
       if (disposed || videoFailed) return;
@@ -814,6 +859,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
           try {
             if (!started) {
               started = true;
+              deadline.expired();
               cancelJpeg();
               readyPaintRef.current?.onPainted?.();
               readyPaintRef.current = null;
@@ -855,9 +901,21 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       onReconnecting: () => {
         if (!disposed) suspend();
       },
+      onReady: (info) => {
+        // A failed push stream can leave a static picture with no polling deadline.
+        if (!disposed && info?.backend === "http_fallback") suspend();
+      },
       onFrame: (next) => {
         if (disposed) return;
         clearAutoReconnect();
+        if ("inputExpiresAt" in next && next.inputExpiresAt !== undefined) {
+          deadline.expired();
+          deadline.received(next.inputExpiresAt);
+        } else if (deadline.polling()) {
+          // A static socket may send just one frame. Retire a stalled screenshot
+          // decoder immediately so it cannot hold or overwrite that frame.
+          suspend();
+        }
         if ("h264" in next && next.h264) {
           if (videoFailed) return;
           if (next.isKeyframe && (decodingRef.current || readyPaintRef.current?.mode === "still_jpeg")) {
@@ -905,6 +963,8 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       callbacks.onClose?.();
       return () => {
         disposed = true;
+        deadline.clear();
+        frameDeadline.current = null;
         clearAutoReconnect();
       };
     }
@@ -919,7 +979,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       remoteInputQueue({
         take: () => browser.takeControl(session.id),
         release: (id) => browser.releaseControl(session.id, id),
-        send: (action) => conn.sendInput(action),
+        send: (action) => (deadline.expired() ? Promise.resolve() : conn.sendInput(action)),
         waiting: (active) => {
           if (stageRef.current) {
             stageRef.current.style.cursor = active ? "progress" : "";
@@ -928,6 +988,8 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         },
         error: (reason) => {
           pointerDownRef.current = null;
+          lastClick.current = null;
+          menuSource.current = null;
           reportError.current(reason);
         },
       });
@@ -936,6 +998,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       clearAutoReconnect();
       inputFactoryRef.current = null;
       suspend();
+      frameDeadline.current = null;
       conn.close();
     };
   }, [
@@ -956,7 +1019,8 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   ]);
 
   const sendRawInput = useCallback((action: BrowserRawInputAction) => {
-    if (!connectedRef.current || document.hidden || !inputFactoryRef.current) return;
+    if (!connectedRef.current || document.hidden || !inputFactoryRef.current || frameDeadline.current?.expired())
+      return;
     inputRef.current ??= inputFactoryRef.current();
     inputRef.current.send(action);
   }, []);
@@ -1025,7 +1089,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   );
 
   const voice = useVoiceDictation({
-    targetKey: `browser-remote:${session.id}`,
+    targetKey: `browser-remote:${session.id}:${connected}`,
     workspaceId: session.workspaceId ?? undefined,
     disabled: isHibernated || hidden || !connected,
     onCommitText: (committed) => {
@@ -1078,6 +1142,10 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType === "touch") return; // Handled by touch gesture handler for pinch/scroll disambiguation
+      if (pointerDownRef.current || e.button < 0 || e.button > 2) return;
+      menuSource.current = null;
+      const previous = lastClick.current;
+      lastClick.current = null;
       const canvas = canvasRef.current;
       cachedRectRef.current = canvas ? canvas.getBoundingClientRect() : null;
       const pt = toNorm(e.clientX, e.clientY, true);
@@ -1085,21 +1153,24 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       e.currentTarget.setPointerCapture?.(e.pointerId);
       stageRef.current?.focus();
 
-      const button: "left" | "right" | "middle" = e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
-      pointerDownRef.current = { x: pt.nx, y: pt.ny, button, moved: false };
-      sendRawInput({ kind: "pointer_down", nx: pt.nx, ny: pt.ny, button, clicks: 1 });
+      const { clientX, clientY, pointerId } = e;
+      const right = e.button === 2 || (e.button === 0 && e.ctrlKey && isMacPlatform());
+      const button = right ? "right" : e.button === 1 ? "middle" : "left";
+      const clicks = button === "left" ? clickCount(previous, "pointer", clientX, clientY, e.detail) : 1;
+      if (right) menuSource.current = "pointer";
+      pointerDownRef.current = { clientX, clientY, pointerId, button, clicks, moved: false };
+      sendRawInput({ kind: "pointer_down", ...pt, button, clicks });
     },
     [sendRawInput, toNorm],
   );
 
   const handlePointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.pointerType === "touch" || !pointerDownRef.current) return;
+      const down = pointerDownRef.current;
+      if (e.pointerType === "touch" || !down || down.pointerId !== e.pointerId) return;
       const pt = toNorm(e.clientX, e.clientY, true, true);
       if (!pt) return;
-      if (Math.hypot(pt.nx - pointerDownRef.current.x, pt.ny - pointerDownRef.current.y) > 0.004) {
-        pointerDownRef.current.moved = true;
-      }
+      if (Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) > 5) down.moved = true;
       movePendingRef.current = pt;
       scheduleMoveFlush();
     },
@@ -1110,33 +1181,44 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType === "touch") return;
       const down = pointerDownRef.current;
+      if (!down || down.pointerId !== e.pointerId) return;
       pointerDownRef.current = null;
       flushPendingMove();
       const pt = toNorm(e.clientX, e.clientY, true, true);
       cachedRectRef.current = null;
-      if (!pt || !down) return;
-      sendRawInput({ kind: "pointer_up", nx: pt.nx, ny: pt.ny, button: down.button, clicks: 1 });
+      if (!pt) return;
+      if (
+        e.type === "pointerup" &&
+        down.button === "left" &&
+        !down.moved &&
+        Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) <= 5
+      ) {
+        lastClick.current = {
+          source: "pointer",
+          clientX: down.clientX,
+          clientY: down.clientY,
+          at: performance.now(),
+          clicks: down.clicks,
+        };
+      }
+      sendRawInput({ kind: "pointer_up", ...pt, button: down.button, clicks: down.clicks });
     },
     [flushPendingMove, sendRawInput, toNorm],
-  );
-
-  const handleDoubleClick = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      const pt = toNorm(e.clientX, e.clientY);
-      if (!pt) return;
-
-      sendRawInput({ kind: "click", nx: pt.nx, ny: pt.ny, button: "left", clicks: 2 });
-    },
-    [sendRawInput, toNorm],
   );
 
   const handleContextMenu = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       e.preventDefault();
-      const pt = toNorm(e.clientX, e.clientY);
-      if (!pt) return;
-
-      sendRawInput({ kind: "click", nx: pt.nx, ny: pt.ny, button: "right", clicks: 1 });
+      // Browsers fire contextmenu either before or after the right-button release.
+      const source = menuSource.current;
+      menuSource.current = null;
+      if (source === "pointer") return;
+      lastClick.current = null;
+      if (touchStateRef.current.mode === "single") touchStateRef.current.mode = "none";
+      // Keyboard/assistive menus may have no pointer coordinates.
+      const pt =
+        source === "keyboard" || (!e.clientX && !e.clientY) ? { nx: 0.5, ny: 0.5 } : toNorm(e.clientX, e.clientY);
+      if (pt) sendRawInput({ kind: "click", ...pt, button: "right", clicks: 1 });
     },
     [sendRawInput, toNorm],
   );
@@ -1144,6 +1226,8 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   const handleTouchStart = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
       if (!connectedRef.current) return;
+      menuSource.current = null;
+      if (e.touches.length !== 1) lastClick.current = null;
       const canvas = canvasRef.current;
       cachedRectRef.current = canvas ? canvas.getBoundingClientRect() : null;
       if (e.touches.length === 2 || zoomRef.current > 1) measureViewport();
@@ -1222,12 +1306,17 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   const handleTouchEnd = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
       const st = touchStateRef.current;
+      const previous = lastClick.current;
+      lastClick.current = null;
       if (e.type === "touchend" && !e.touches.length && st.mode === "single" && e.changedTouches.length === 1) {
         const a = e.changedTouches[0];
         if (a && Math.hypot(a.clientX - st.lastX, a.clientY - st.lastY) <= 8) {
           const pt = toNorm(a.clientX, a.clientY, true);
           if (pt) {
-            sendRawInput({ kind: "click", nx: pt.nx, ny: pt.ny, button: "left", clicks: 1 });
+            const { clientX, clientY } = a;
+            const clicks = clickCount(previous, "touch", clientX, clientY);
+            lastClick.current = { source: "touch", clientX, clientY, clicks, at: performance.now() };
+            sendRawInput({ kind: "click", ...pt, button: "left", clicks });
           }
         }
       }
@@ -1248,6 +1337,11 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (!connectedRef.current || e.target !== e.currentTarget || e.nativeEvent.isComposing || e.keyCode === 229)
         return;
+      // Let the local menu key produce a single contextmenu, without an extra key press.
+      if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+        menuSource.current = "keyboard";
+        return;
+      }
       const modifiers: ("meta" | "ctrl" | "alt" | "shift")[] = [];
       if (e.metaKey) modifiers.push("meta");
       if (e.ctrlKey) modifiers.push("ctrl");
@@ -1438,7 +1532,6 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
-          onDoubleClick={handleDoubleClick}
           onContextMenu={handleContextMenu}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}

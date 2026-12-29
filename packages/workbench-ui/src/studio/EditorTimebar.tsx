@@ -3,6 +3,7 @@ import {
   type StudioClip,
   type StudioEffectSpan,
   type StudioFrameRate,
+  type StudioSpeech,
   type StudioTake,
   studioCameraRange,
 } from "@ramulus/core";
@@ -93,6 +94,8 @@ interface Props {
   spans: Span[];
   total: number;
   takes: StudioTake[];
+  speech: readonly StudioSpeech[];
+  captionSource: StudioClip | undefined;
   active: number;
   panel: string;
   clock: Playhead;
@@ -233,6 +236,8 @@ export function EditorTimebar({
   spans,
   total,
   takes,
+  speech,
+  captionSource,
   active,
   panel,
   clock,
@@ -444,7 +449,7 @@ export function EditorTimebar({
     const clip =
       lane === "zoom"
         ? dragZoom(original, part, delta)
-        : dragTrim(original, limit, part === "left" ? "left" : "right", delta, fps);
+        : dragTrim(original, limit, part === "left" ? "left" : "right", delta, fps, speech, captionSource);
     const left = lane === "zoom" ? (clip.zoom?.startMs ?? 0) : (clip.startMs - original.startMs) / original.rate;
     const right =
       lane === "zoom" ? (clip.zoom?.endMs ?? duration(clip)) : (clip.endMs - original.startMs) / original.rate;

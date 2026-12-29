@@ -22,6 +22,7 @@ import {
 import { BrowserWindow, globalShortcut, ipcMain, nativeTheme, screen, systemPreferences } from "electron";
 import { DEFAULT_WINDOW_GLASS } from "../shared/floating-theme.ts";
 import { FLOATING_PALETTES } from "./floating-palettes.ts";
+import { bindFloatingPanel } from "./floating-panel.ts";
 import { normalizeDesktopLocale, QUICK_ENTRY_COPY } from "./i18n.ts";
 import { validateQuickEntryShortcut } from "./preferences.ts";
 import quickEntryStyles from "./quick-entry.css?raw";
@@ -233,7 +234,6 @@ export function buildQuickEntryHtml(options: {
 <style>
   :root {
     --radius-dialog: 28px;
-    --radius-control: 16px;
     --radius-pill: 999px;
     --radius-round: 50%;
     --motion-feedback: 120ms;
@@ -1420,6 +1420,7 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
   const platform = options.platform ?? process.platform;
   const isMac = platform === "darwin";
   let quickEntryWin: BrowserWindow | null = null;
+  let panel: ReturnType<typeof bindFloatingPanel> | null = null;
   let registeredAccelerator: string | null = null;
   let themeState: QuickEntryThemeState = {
     locale: normalizeDesktopLocale(options.initialLocale),
@@ -1441,35 +1442,27 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
   };
 
   const syncWindowMaterial = (targetWin: BrowserWindow): void => {
-    if (!targetWin || targetWin.isDestroyed?.()) return;
+    if (!isMac || targetWin.isDestroyed()) return;
     const dark = Boolean(nativeTheme?.shouldUseDarkColors);
-    if (isMac) {
-      const wantVibrancy = shouldUseNativeVibrancy();
-      if (wantVibrancy) {
-        if (activeVibrancy !== true) {
-          targetWin.setVibrancy?.("popover");
-          targetWin.setBackgroundColor?.("#00000000");
-          activeVibrancy = true;
-          activeOpaqueBg = null;
-        }
-      } else {
-        const bg = resolveOpaqueBg(themeState, dark);
-        if (activeVibrancy !== false) {
-          targetWin.setBackgroundColor?.(bg);
-          targetWin.setVibrancy?.(null);
-          activeVibrancy = false;
-          activeOpaqueBg = bg;
-        } else if (activeOpaqueBg !== bg) {
-          targetWin.setBackgroundColor?.(bg);
-          activeOpaqueBg = bg;
-        }
+    const wantVibrancy = shouldUseNativeVibrancy();
+    if (wantVibrancy) {
+      if (activeVibrancy !== true) {
+        targetWin.setVibrancy?.("popover");
+        targetWin.setBackgroundColor?.("#00000000");
+        activeVibrancy = true;
+        activeOpaqueBg = null;
       }
-      return;
-    }
-    const bg = resolveOpaqueBg(themeState, dark);
-    if (activeOpaqueBg !== bg) {
-      targetWin.setBackgroundColor?.(bg);
-      activeOpaqueBg = bg;
+    } else {
+      const bg = resolveOpaqueBg(themeState, dark);
+      if (activeVibrancy !== false) {
+        targetWin.setBackgroundColor?.(bg);
+        targetWin.setVibrancy?.(null);
+        activeVibrancy = false;
+        activeOpaqueBg = bg;
+      } else if (activeOpaqueBg !== bg) {
+        targetWin.setBackgroundColor?.(bg);
+        activeOpaqueBg = bg;
+      }
     }
   };
 
@@ -1563,7 +1556,7 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
         return await options.captureScreen();
       } finally {
         capturing = false;
-        if (wasVisible && quickEntryWin && !quickEntryWin.isDestroyed?.() && !options.isQuitting()) {
+        if (wasVisible && panel?.isOpen() && quickEntryWin && !quickEntryWin.isDestroyed?.() && !options.isQuitting()) {
           quickEntryWin.show?.();
           quickEntryWin.focus?.();
         }
@@ -1617,20 +1610,20 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
     }
   }
 
-  function ensureWindow(): BrowserWindow | null {
+  function ensureWindow() {
     if (disposed || options.isQuitting()) return null;
-    if (quickEntryWin && !quickEntryWin.isDestroyed?.()) return quickEntryWin;
+    if (quickEntryWin && !quickEntryWin.isDestroyed?.()) return panel;
 
     const dark = Boolean(nativeTheme?.shouldUseDarkColors);
     const useVibrancy = shouldUseNativeVibrancy();
-    const initialBg = useVibrancy ? "#00000000" : resolveOpaqueBg(themeState, dark);
+    const initialBg = !isMac || useVibrancy ? "#00000000" : resolveOpaqueBg(themeState, dark);
     const win = new BrowserWindow({
       width: QUICK_ENTRY_WIDTH,
       height: QUICK_ENTRY_HEIGHT,
       title: QUICK_ENTRY_COPY[themeState.locale].title,
       frame: false,
-      transparent: false,
-      roundedCorners: true,
+      transparent: !isMac,
+      roundedCorners: isMac,
       backgroundColor: initialBg,
       ...(useVibrancy ? { vibrancy: "popover" as const, visualEffectState: "active" as const } : {}),
       alwaysOnTop: true,
@@ -1671,7 +1664,7 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
     activeHtml = buildQuickEntryHtml({
       dark,
       nonce: activeNonce,
-      transparent: false,
+      transparent: !isMac,
       nativeVibrancy: useVibrancy,
       theme: resolveActivePalette(themeState, dark),
       locale: themeState.locale,
@@ -1753,7 +1746,13 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
               .then((granted) => {
                 requestingMic = false;
                 cb(Boolean(granted));
-                if (!disposed && !options.isQuitting() && quickEntryWin === win && !win.isDestroyed?.()) {
+                if (
+                  panel?.isOpen() &&
+                  !disposed &&
+                  !options.isQuitting() &&
+                  quickEntryWin === win &&
+                  !win.isDestroyed?.()
+                ) {
                   win.show?.();
                   win.focus?.();
                 }
@@ -1777,69 +1776,23 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
       return isMicOnlyPermission(permission, det);
     });
 
-    win.on?.("blur", () => {
-      if (!capturing && !requestingMic && !win.isDestroyed?.()) {
-        win.hide?.();
-        scheduleIdleDestroy();
-      }
+    panel = bindFloatingPanel(win, {
+      platform,
+      isQuitting: options.isQuitting,
+      reveal: revealQuickEntry,
+      canDismiss: () => !capturing && !requestingMic,
     });
-    win.on?.("close", (e) => {
-      if (!options.isQuitting() && !disposed) {
-        e?.preventDefault?.();
-        win.hide?.();
-        scheduleIdleDestroy();
-      }
-    });
-    win.on?.("closed", () => {
-      clearIdleDestroy();
+    win.on("closed", () => {
       if (quickEntryWin === win) {
         quickEntryWin = null;
-        quickEntryReady = false;
+        panel = null;
         activeVibrancy = null;
         activeOpaqueBg = null;
       }
     });
 
-    quickEntryReady = false;
-    const markReady = () => {
-      if (quickEntryWin === win) quickEntryReady = true;
-    };
-    win.once?.("ready-to-show", markReady);
-    win.webContents.once?.("did-finish-load", markReady);
-
     void Promise.resolve(win.loadURL?.(loadUrl)).catch(() => {});
-    return win;
-  }
-
-  let quickEntryReady = false;
-  let idleDestroyTimer: ReturnType<typeof setTimeout> | null = null;
-  const IDLE_DESTROY_MS = 5 * 60_000;
-
-  function clearIdleDestroy(): void {
-    if (idleDestroyTimer !== null) {
-      clearTimeout(idleDestroyTimer);
-      idleDestroyTimer = null;
-    }
-  }
-
-  function scheduleIdleDestroy(): void {
-    clearIdleDestroy();
-    if (disposed || options.isQuitting()) return;
-    idleDestroyTimer = setTimeout(() => {
-      idleDestroyTimer = null;
-      if (disposed || capturing || requestingMic || !quickEntryWin || quickEntryWin.isDestroyed?.()) return;
-      if (typeof quickEntryWin.isVisible === "function" && quickEntryWin.isVisible()) return;
-      try {
-        quickEntryWin.destroy?.();
-      } catch {
-        // Ignore teardown errors.
-      }
-      quickEntryWin = null;
-      quickEntryReady = false;
-      activeVibrancy = null;
-      activeOpaqueBg = null;
-    }, IDLE_DESTROY_MS);
-    idleDestroyTimer.unref?.();
+    return panel;
   }
 
   function revealQuickEntry(win: BrowserWindow): void {
@@ -1855,18 +1808,7 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
   }
 
   function open(): void {
-    clearIdleDestroy();
-    const win = ensureWindow();
-    if (!win || win.isDestroyed?.()) return;
-    const isLoading =
-      !quickEntryReady && typeof win.webContents?.isLoading === "function" && win.webContents.isLoading();
-    if (isLoading && typeof win.once === "function") {
-      win.once("ready-to-show", () => {
-        if (quickEntryWin === win) revealQuickEntry(win);
-      });
-      return;
-    }
-    revealQuickEntry(win);
+    ensureWindow()?.open();
   }
 
   function setLocale(locale: Locale): void {
@@ -1892,13 +1834,11 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
   }
 
   function hide(): void {
-    if (!quickEntryWin || quickEntryWin.isDestroyed?.()) return;
-    quickEntryWin.hide?.();
-    scheduleIdleDestroy();
+    panel?.hide();
   }
 
   function toggle(): void {
-    if (quickEntryWin && !quickEntryWin.isDestroyed?.() && quickEntryWin.isVisible?.()) {
+    if (panel?.isOpen()) {
       hide();
       return;
     }
@@ -1968,7 +1908,7 @@ export function createQuickEntryController(options: QuickEntryControllerOptions)
   function dispose(): void {
     if (disposed) return;
     disposed = true;
-    clearIdleDestroy();
+    panel?.dispose();
     unregisterShortcut();
     nativeTheme?.removeListener?.("updated", onThemeUpdated);
     if (typeof ipcMain?.removeHandler === "function") {

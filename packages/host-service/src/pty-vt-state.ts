@@ -109,15 +109,6 @@ export function buildTerminalRehydrateSequences(modes: TerminalModes): string {
   return seqs.join("");
 }
 
-/**
- * Strips terminal device-query escape sequences (DA1/DA2/DA3, DSR/CPR, DECRQM, XTVERSION,
- * Kitty keyboard query, XTWINOPS report queries, OSC color/clipboard `?` queries, and
- * DCS XTGETTCAP/DECRQSS queries) from retained scrollback replay.
- *
- * Live output is never modified so active interactive TUI apps still receive real responses;
- * stripping queries only during replay prevents reconnecting xterm instances from emitting
- * stale reply strings (e.g. `^[[?1;2c`) directly into the live shell prompt.
- */
 /** Reset sequence emitted on truncated reconnect so stale TUI modes never linger on an existing xterm. */
 export const TERMINAL_MODE_RESET_PREFIX =
   "\x1b[0m\x1b[?1049l\x1b[?2004l\x1b[?1l\x1b[?1004l\x1b[?25h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1016l\x1b[>4;0m\x1b[<99u";
@@ -138,9 +129,15 @@ const OSC_DEVICE_QUERY_RE = new RegExp(
 // Excludes both ESC and BEL from payload so BEL-terminated DCS never swallows subsequent normal output.
 const DCS_DEVICE_QUERY_RE = new RegExp(`${ESC}P[+$]q[^${ESC}${BEL}]*(?:${ESC}\\\\|${BEL})`, "g");
 
+// Match against the original PTY string so every removed query has a raw UTF-16 offset.
+const DEVICE_QUERY_RE = new RegExp(
+  [CSI_DEVICE_QUERY_RE, OSC_DEVICE_QUERY_RE, DCS_DEVICE_QUERY_RE].map((re) => re.source).join("|"),
+  "g",
+);
+
+/** Suppress stale device replies during replay. Live TUI output must still reach the client verbatim. */
 export function stripTerminalDeviceQueries(raw: string): string {
-  if (!raw || !raw.includes("\x1b")) return raw;
-  return raw.replace(CSI_DEVICE_QUERY_RE, "").replace(OSC_DEVICE_QUERY_RE, "").replace(DCS_DEVICE_QUERY_RE, "");
+  return raw.includes(ESC) ? raw.replace(DEVICE_QUERY_RE, "") : raw;
 }
 
 /**
@@ -497,6 +494,33 @@ export interface TerminalReplayResult {
   modes: TerminalModes;
 }
 
+/** Live output passes through unchanged. During replay, only raw PTY text advances the cursor. */
+export function* chunkTerminalData(raw: string, cursor: number, limit: number, replayPrefix?: string) {
+  let pending = replayPrefix ?? "";
+  // A synthetic prefix cannot be resumed partway through. Leave room for at least one code point.
+  if (limit < pending.length + 2) throw new RangeError("Terminal frame too small");
+  const queries = replayPrefix !== undefined && raw.includes(ESC) ? raw.matchAll(DEVICE_QUERY_RE) : undefined;
+  const start = cursor - raw.length;
+  let offset = 0;
+  for (;;) {
+    const query = queries?.next().value;
+    const boundary = query?.index ?? raw.length;
+    // Keep the last frame until we know whether it also covers trailing queries.
+    while (pending.length + boundary - offset > limit) {
+      let end = offset + limit - pending.length;
+      const code = raw.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end--;
+      yield { data: pending + raw.slice(offset, end), cursor: start + end };
+      pending = "";
+      offset = end;
+    }
+    pending += raw.slice(offset, boundary);
+    if (!query) break;
+    offset = boundary + query[0].length;
+  }
+  if (pending) yield { data: pending, cursor };
+}
+
 /** Keeps prior output in small blocks with a monotonic UTF-16 offset cursor and tracked VT modes. */
 export class TerminalScrollback {
   private blocks: string[] = [];
@@ -591,16 +615,14 @@ export class TerminalScrollback {
     return parts.join("");
   }
 
-  /**
-   * Builds a safe client replay payload starting from `sinceCursor`:
-   * - Strips terminal device queries so replaying history cannot inject junk replies into the shell.
-   * - On full attach or truncated catch-up, emits deterministic DEC/xterm/kitty mode rehydration sequences
-   *   and compacts active alternate-screen TUIs to their current alt-screen frame.
-   */
-  readReplay(sinceCursor?: number): TerminalReplayResult {
+  /** Select raw history, compacting alternate screens and restoring modes on fresh or truncated reads. */
+  private replaySource(sinceCursor?: number): TerminalReplayResult {
     const modes = this.modeTracker.snapshot();
     const isFreshAttach = sinceCursor === undefined || !Number.isFinite(sinceCursor) || sinceCursor <= 0;
-    const truncated = !isFreshAttach && sinceCursor < this.startOffset;
+    // A restarted PTY can reuse the terminal ID with a shorter history.
+    // A cursor past its end belongs to a different history, just like one
+    // before the retained window. Equality still means fully caught up.
+    const truncated = !isFreshAttach && (sinceCursor < this.startOffset || sinceCursor > this.totalWritten);
 
     if (isFreshAttach || truncated) {
       const modeSeq = hasNonDefaultTerminalModes(modes) ? buildTerminalRehydrateSequences(modes) : "";
@@ -614,7 +636,7 @@ export class TerminalScrollback {
         raw = this.text();
       }
       return {
-        data: stripTerminalDeviceQueries(raw),
+        data: raw,
         rehydratePrefix,
         cursor: this.totalWritten,
         truncated: truncated || this.startOffset > 0,
@@ -624,12 +646,23 @@ export class TerminalScrollback {
 
     const raw = this.sliceSince(sinceCursor);
     return {
-      data: stripTerminalDeviceQueries(raw),
+      data: raw,
       rehydratePrefix: "",
       cursor: this.totalWritten,
       truncated: false,
       modes,
     };
+  }
+
+  readReplay(sinceCursor?: number): TerminalReplayResult {
+    const source = this.replaySource(sinceCursor);
+    return { ...source, data: stripTerminalDeviceQueries(source.data) };
+  }
+
+  /** Pack sanitized replay into bounded frames, each independently resumable from its raw PTY cursor. */
+  *replayChunks(limit: number, sinceCursor?: number) {
+    const { data: raw, cursor, rehydratePrefix } = this.replaySource(sinceCursor);
+    yield* chunkTerminalData(raw, cursor, limit, rehydratePrefix);
   }
 
   reset(): void {

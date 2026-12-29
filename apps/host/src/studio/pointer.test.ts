@@ -1,4 +1,11 @@
-import { type StudioClip, StudioCursorStyle, type StudioTimeline } from "@ramulus/core";
+import {
+  type StudioClip,
+  StudioCursorStyle,
+  type StudioTimeline,
+  studioClickFrames,
+  studioCursorMotion,
+  studioRipple,
+} from "@ramulus/core";
 import { expect, it } from "vitest";
 import { clipPointer, cursorAtlas, cursorImage, type Point, pointerLayers } from "./pointer.ts";
 
@@ -10,19 +17,11 @@ const pointerCommands = (
   w: number,
   h: number,
   settings: Partial<StudioTimeline> = {},
-) =>
-  pointerLayers(
-    track,
-    clip,
-    fps,
-    frames,
-    w,
-    h,
-    { clips: [clip], aspect: "source", fps, ...settings },
-    track.events,
-    0,
-    48,
-  ).positions;
+) => {
+  const timeline = { clips: [clip], aspect: "source" as const, fps, ...settings };
+  const sample = studioCursorMotion(track.events, track, clip, timeline, w, h, 0);
+  return pointerLayers(track, clip, timeline, sample, 0, frames, 48).positions;
+};
 
 const clip: StudioClip = { id: "clip", take: "take", startMs: 1000, endMs: 3000, rate: 1 };
 const move = (ms: number, x: number, kind: Point["kind"] = "move"): Point => ({ ms, x, y: 0.25, kind });
@@ -86,6 +85,55 @@ it("maps event time through clip retiming and rejects outside-camera sentinel mo
       "0.700000 overlay@cursor x -4096,overlay@cursor y -4096;",
     ].join("\n"),
   );
+});
+
+it("samples the same retimed click in a preview frame and each successive camera section", () => {
+  const fast = { ...clip, rate: 2 };
+  const timeline: StudioTimeline = { clips: [fast], aspect: "source", fps: 60, clickEffect: "circle" };
+  const down = move(1999, 0.5, "down");
+  const track = clipPointer([down, move(2005, 0.51, "up")], fast);
+  const visible = (offset: number, frames: number) => studioClickFrames(track, fast, timeline, offset, frames);
+  expect(visible(0, 30)).toEqual([]);
+  expect(visible(30, 7)).toMatchObject([{ click: down, from: 0, to: 7 }]);
+  expect(visible(37, 23)).toMatchObject([{ click: down, from: 0, to: 17 }]);
+  for (let frame = 0; frame < 60; frame++) {
+    const active = visible(frame, 1);
+    if (frame >= 30 && frame < 54) expect(active[0]?.age).toBeCloseTo(frame / 60 - 0.4995);
+    else expect(active).toEqual([]);
+  }
+  expect(studioClickFrames(track, { ...fast, cursorHidden: true }, timeline, 30, 1)).toEqual([]);
+  const many = clipPointer(
+    [...Array.from({ length: studioRipple.limit }, (_, i) => move(1000 + i, 0.1, "down")), down],
+    fast,
+  );
+  expect(studioClickFrames(many, fast, timeline, 30, 1)).toEqual([]);
+});
+
+it("keeps movement history and the loop target on the authored clock while writing section-local commands", () => {
+  const timeline: StudioTimeline = {
+    clips: [clip],
+    aspect: "source",
+    fps: 30,
+    cursorHideIdle: false,
+    cursorSmooth: false,
+    cursorEffects: { ending: "loop", rotate: true, blur: 1 },
+  };
+  const events: Point[] = [
+    { ...move(1000, 0.1), shape: "text" },
+    move(1933, 0.35),
+    move(1966, 0.4),
+    move(2000, 0.45),
+    move(2033, 0.5),
+  ];
+  const track = clipPointer(events, clip);
+  const sample = studioCursorMotion(events, track, clip, timeline, 1001, 1001, 0);
+  const section = pointerLayers(track, clip, timeline, sample, 30, 30, 48);
+  const angle = sample(30)!.angle;
+  expect(angle).toBeGreaterThan(0);
+  expect(section.positions).toMatch(/^0\.000000 overlay@cursor x 450-w\*0\.5,/);
+  expect(section.transforms.split("\n")[0]).toContain(`rotate@tilt angle ${((angle * Math.PI) / 180).toFixed(4)}`);
+  expect(section.positions.split("\n").at(-1)).toContain("0.966666 overlay@cursor x 100-w*0.5,");
+  expect(section.slots).toEqual(["arrow", "text"]);
 });
 
 it("redraws five distinct textures and places each dot about its hotspot", () => {

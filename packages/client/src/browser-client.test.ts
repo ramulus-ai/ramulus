@@ -438,6 +438,55 @@ it.each([
   }
 });
 
+it("signals a polling interruption once per outage, tolerates jitter and rejects late screenshots", async () => {
+  vi.useFakeTimers();
+  const shot = () => Response.json({ base64: "shot", mime: "image/jpeg" });
+  const request = vi.fn(async () => shot());
+  const unavailable = new HostRequestError(503, "unavailable", "Unavailable");
+  const onFrame = vi.fn();
+  const onReconnecting = vi.fn();
+  const onError = vi.fn();
+  const client = createBrowserClient({ getRouteKind: () => "relay", request });
+  const start = Date.now();
+  const stream = client.connectStream!("s", { onFrame, onReconnecting, onError });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onFrame.mock.lastCall?.[0]).toMatchObject({ inputExpiresAt: start + 6_000 });
+    request.mockRejectedValueOnce(unavailable);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(onFrame).toHaveBeenCalledTimes(2);
+    request.mockRejectedValue(unavailable);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(onReconnecting).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(57_500);
+    expect(onReconnecting).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onFrame).toHaveBeenCalledTimes(2);
+
+    let finish!: (value: Response) => void;
+    const delayed = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    request.mockImplementationOnce(() => delayed).mockImplementationOnce(async () => shot());
+    await vi.advanceTimersByTimeAsync(9_000);
+    finish(shot());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onFrame).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(onFrame).toHaveBeenCalledTimes(3);
+    request.mockResolvedValueOnce(Response.json({ base64: "", mime: "image/jpeg" }));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(onReconnecting).toHaveBeenCalledTimes(2);
+    request.mockRejectedValueOnce(new HostRequestError(403, "forbidden", "Denied"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 403 }));
+    expect(onFrame).toHaveBeenCalledTimes(3);
+  } finally {
+    stream.close();
+    vi.useRealTimers();
+  }
+});
+
 it("upgrades once after the first authenticated screenshot confirms an unmetered route", async () => {
   vi.useFakeTimers();
   let metered = true;

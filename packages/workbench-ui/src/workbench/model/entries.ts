@@ -9,6 +9,7 @@ import {
   type Assignment,
   type AttachmentRef,
   approvalCommandSummary,
+  extractInlineRamulusReport,
   type FileDiff,
   type Item,
   type ItemOf,
@@ -20,6 +21,7 @@ import {
   type Turn,
   type TurnOrigin,
 } from "@ramulus/core";
+import { lexer } from "marked";
 import { stripMarkdownLine } from "../../markdown-extensions.ts";
 import { workbenchPerfEnd, workbenchPerfStart } from "../../perf-instrumentation.ts";
 import { effectiveSubagentStatus, resolveDelegationStatus } from "./child-status.ts";
@@ -750,6 +752,52 @@ export function collapseCompletedWork(entries: readonly Entry[], activity: WorkA
   return result;
 }
 
+/** A worker's final answer and the Host's structured report arrive as separate items.
+ * Only remove content reproduced by the adjacent card. Never consume an example in
+ * the middle of a reply, an unfinished stream, or a different report. */
+function proseBeforeReport(
+  message: ItemOf<"agent_message">,
+  report: ItemOf<"agent_report">,
+): ItemOf<"agent_message"> | null {
+  const { text } = message;
+  if (
+    message.streaming ||
+    message.subagentId ||
+    message.computerLiveInputId ||
+    !report.assignmentId ||
+    message.turnId !== report.turnId ||
+    message.agentId !== report.agentId
+  )
+    return message;
+  const trimmed = text.trimEnd();
+  if (!/```ramulus-report\b/i.test(trimmed)) {
+    // Read-only workers can have their entire reply promoted to a summary by the Host.
+    return report.status === "done" &&
+      !report.findings.length &&
+      !report.artifacts.length &&
+      !report.nextAction &&
+      trimmed.trimStart() === report.summary
+      ? null
+      : message;
+  }
+  if (!trimmed.endsWith("```")) return message;
+  const normalized = trimmed.replace(/\r\n?/g, "\n");
+  const block = lexer(normalized).at(-1);
+  if (block?.type !== "code" || block.lang?.toLowerCase() !== "ramulus-report") return message;
+  const inline = extractInlineRamulusReport(block.raw);
+  if (
+    !inline ||
+    inline.status !== report.status ||
+    inline.summary !== report.summary ||
+    inline.nextAction !== report.nextAction ||
+    JSON.stringify(inline.findings) !== JSON.stringify(report.findings) ||
+    JSON.stringify(inline.artifacts) !== JSON.stringify(report.artifacts)
+  )
+    return message;
+  const prose = normalized.slice(0, -block.raw.length).trimEnd();
+  return prose ? { ...message, text: prose } : null;
+}
+
 export function buildTurnEntries(
   turn: Turn,
   items: Item[],
@@ -802,10 +850,13 @@ export function buildTurnEntries(
         });
         break;
       }
-      case "agent_message":
+      case "agent_message": {
         firstStepSeen = true;
-        raw.push({ k: "prose", id: it.id, item: it, foot: null });
+        const next = items[i + 1];
+        const item = turn.status === "completed" && next?.kind === "agent_report" ? proseBeforeReport(it, next) : it;
+        if (item) raw.push({ k: "prose", id: it.id, item, foot: null });
         break;
+      }
       case "reasoning": {
         const boundary = nextAgentBoundary(items, i);
         const endAt = boundary.at ?? (!it.streaming && !boundary.blockedBySteer ? turn.endedAt : null);
@@ -868,25 +919,21 @@ export function buildTurnEntries(
         // Coalesce sibling delegations of the same coordinationId within a turn even when
         // separated by silent work steps (tool/think/worktreeOp), while never merging across
         // prose, notes (e.g. Context compacted), reports, questions, approvals, or errors.
-        let matchIdx = -1;
+        // Grow the first card in place so later siblings never reorder earlier work.
+        let batch: Extract<Entry, { k: "delegation" }> | undefined;
         for (let j = raw.length - 1; j >= 0; j--) {
           const candidate = raw[j];
           if (!candidate) continue;
           if (candidate.k === "delegation" && candidate.items[0]?.coordinationId === it.coordinationId) {
-            matchIdx = j;
+            batch = candidate;
             break;
           }
           if (candidate.k !== "tool" && candidate.k !== "think" && candidate.k !== "worktreeOp") {
             break;
           }
         }
-        if (matchIdx >= 0) {
-          const existing = raw[matchIdx] as Extract<Entry, { k: "delegation" }>;
-          existing.items.push(it);
-          if (matchIdx < raw.length - 1) {
-            raw.splice(matchIdx, 1);
-            raw.push(existing);
-          }
+        if (batch) {
+          batch.items.push(it);
         } else {
           raw.push({ k: "delegation", id: it.id, items: [it] });
         }

@@ -305,6 +305,16 @@
   flex: 1 1 200px;
 }
 
+.companion-trigger-title,
+.companion-trigger-meta {
+  overflow-wrap: anywhere;
+}
+
+.companion-trigger-title .tag {
+  max-width: 100%;
+  white-space: normal;
+}
+
 .companion-trigger-meta {
   display: flex;
   flex-wrap: wrap;
