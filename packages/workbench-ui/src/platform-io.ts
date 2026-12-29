@@ -36,6 +36,44 @@ export function openExternalUrl(url: string, platform?: Pick<WorkbenchPlatform, 
   globalThis.open?.(target, "_blank", "noopener,noreferrer");
 }
 
+/** Reserve a tab during the click, before a large file may need another read.
+ * The surrounding document belongs to the app. Only the opaque frame gets file content. */
+export async function openHtmlPreviewTab(name: string, loading: string, load: () => Promise<string>): Promise<boolean> {
+  const tab = globalThis.open?.("about:blank", "_blank");
+  if (!tab) return false;
+  const doc = tab.document;
+  const stillLoading = () => {
+    try {
+      return !tab.closed && tab.document === doc;
+    } catch {
+      // The user may have navigated to a different origin during the read.
+      return false;
+    }
+  };
+  try {
+    tab.opener = null;
+    doc.title = name;
+    doc.body.textContent = loading;
+    const viewport = doc.createElement("meta");
+    viewport.name = "viewport";
+    viewport.content = "width=device-width, initial-scale=1";
+    doc.head.append(viewport);
+    const html = await load();
+    if (!stillLoading()) return false;
+    const frame = doc.createElement("iframe");
+    frame.title = name;
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.referrerPolicy = "no-referrer";
+    frame.style.cssText = "position:fixed;inset:0;width:100%;height:100%;border:0";
+    frame.srcdoc = html;
+    doc.body.replaceChildren(frame);
+    return true;
+  } catch (err) {
+    if (stillLoading()) tab.close();
+    throw err;
+  }
+}
+
 /** Clipboard bridge baked into a standalone HTML export running outside the Workbench. */
 export const standaloneClipboardCopy =
   "async function(text){try{await navigator.clipboard.writeText(text);return true}catch{return false}}";

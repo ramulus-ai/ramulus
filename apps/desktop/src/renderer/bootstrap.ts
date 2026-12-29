@@ -346,6 +346,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     pickFolder: bridge.pickFolder,
     pickFolders: bridge.pickFolders,
     openExternal: (url) => void bridge.openExternal(url).catch(console.error),
+    ...(bridge.openHtmlFile ? { openHtmlFile: bridge.openHtmlFile } : {}),
     ...(bridge.platform === "darwin" && bridge.magpieApp ? { magpieApp: bridge.magpieApp } : {}),
     ...(bridge.platform === "darwin"
       ? { openSystemPrivacySettings: (pane) => bridge.openSystemPrivacySettings(pane) }

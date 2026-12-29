@@ -384,6 +384,128 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
     return { client, store, ui, api, i18n, openTab, replaceKey, confirm, toast, menu };
   }
 
+  describe("HTML file toolbar", () => {
+    const path = "reports/Review.HTM";
+    let ctx: ReturnType<typeof makeTestShell>;
+    afterEach(() => {
+      ctx.store.stop();
+      ctx.client.dispose();
+    });
+
+    async function showHtml(kind: "desktop" | "web", local: boolean, truncated = false) {
+      const openHtmlFile = vi.fn(async () => true);
+      const readFilePreview = vi.fn(async () => new Blob(["<!doctype html><p>complete report</p>"]));
+      ctx = makeTestShell({
+        readFile: async () => ({ path, text: "<p>disk", size: 7, truncated, version: "v1" }),
+      });
+      Object.assign(ctx.api.platform, { kind, ...(kind === "desktop" ? { openHtmlFile } : {}) });
+      Object.assign(ctx.store, { isLocalResource: () => local });
+      Object.assign(ctx.client, { readFilePreview });
+      ctx.store.start();
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const ws = local ? "hostfs_root" : ctx.store.getState().workspaces[0]!.id;
+      render(
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <FileView ws={ws} path={path} />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>,
+      );
+      const name = ctx.i18n.t(kind === "web" ? "links.newTab" : "browser.openExternal");
+      const button = await screen.findByRole("button", { name });
+      return { ws, button, openHtmlFile, readFilePreview };
+    }
+
+    it("opens a saved Host file in place, then opens the unsaved source without writing it to disk", async () => {
+      const { ws, button, openHtmlFile, readFilePreview } = await showHtml("desktop", true);
+      fireEvent.click(button);
+      expect(openHtmlFile).toHaveBeenCalledExactlyOnceWith({
+        kind: "local",
+        hostId: ctx.store.getState().host!.id,
+        workspaceId: ws,
+        path,
+      });
+      await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+      fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("file.source") }));
+      act(() => setFileDraft(ws, path, "<p>new draft</p>"));
+      fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("browser.openExternal") }));
+      await waitFor(() =>
+        expect(openHtmlFile).toHaveBeenLastCalledWith({
+          kind: "snapshot",
+          html: expect.stringContaining("<p>new draft</p>"),
+        }),
+      );
+      expect(getFileSession(ws, path)?.dirty).toBe(true);
+      expect(readFilePreview).not.toHaveBeenCalled();
+      expect(ctx.api.platform.openExternal).not.toHaveBeenCalled();
+    });
+
+    it("reads the full remote HTML only on demand, and can retry after a failed read", async () => {
+      const { ws, button, openHtmlFile, readFilePreview } = await showHtml("desktop", false, true);
+      expect(readFilePreview).not.toHaveBeenCalled();
+      readFilePreview.mockRejectedValueOnce(new Error("disconnected"));
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(ctx.toast).toHaveBeenCalledWith(ctx.i18n.t("file.openBrowserFailed"), { kind: "err" }),
+      );
+      expect(openHtmlFile).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      expect(readFilePreview).toHaveBeenLastCalledWith(ws, path, undefined, undefined, {
+        download: true,
+        allowLarge: true,
+      });
+      await waitFor(() =>
+        expect(openHtmlFile).toHaveBeenCalledExactlyOnceWith({
+          kind: "snapshot",
+          html: expect.stringMatching(/Content-Security-Policy.*<p>complete report<\/p>$/),
+        }),
+      );
+    });
+
+    it("closes only the reserved blank tab when loading fails", async () => {
+      const { button, readFilePreview } = await showHtml("web", false, true);
+      const tab = { document: document.implementation.createHTMLDocument(), opener: window, close: vi.fn() };
+      const open = vi.spyOn(globalThis, "open").mockReturnValue(tab as unknown as Window);
+      try {
+        readFilePreview.mockRejectedValue(new Error("disconnected"));
+        fireEvent.click(button);
+        await waitFor(() => expect(tab.close).toHaveBeenCalledTimes(1));
+        fireEvent.click(button);
+        tab.document = document.implementation.createHTMLDocument("Another page");
+        await waitFor(() => expect(ctx.toast).toHaveBeenCalledTimes(2));
+        expect(tab.close).toHaveBeenCalledTimes(1);
+      } finally {
+        open.mockRestore();
+      }
+    });
+
+    it("reports blocked popups and opens complete text in an isolated browser tab without another read", async () => {
+      const { button, readFilePreview } = await showHtml("web", true);
+      const tab = { document: document.implementation.createHTMLDocument(), opener: window, close: vi.fn() };
+      const open = vi
+        .spyOn(globalThis, "open")
+        .mockReturnValueOnce(null)
+        .mockReturnValue(tab as unknown as Window);
+      try {
+        fireEvent.click(button);
+        await waitFor(() => expect(ctx.toast).toHaveBeenCalledTimes(1));
+        fireEvent.click(button);
+        expect(open).toHaveBeenLastCalledWith("about:blank", "_blank");
+        expect(tab.opener).toBeNull();
+        await waitFor(() => expect(tab.document.querySelector("iframe")?.srcdoc).toContain("<p>disk"));
+        expect(tab.document.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+        expect(tab.document.title).toBe("Review.HTM");
+        expect(readFilePreview).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
+      }
+    });
+  });
+
   it("reveals the scoped Companion source from the file header, its menu and a Markdown link", async () => {
     const path = "exports/video.mp4";
     const owner = "local~companion-ramulus";
@@ -477,7 +599,7 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
       const ticket = vi.fn(async () => null);
       const raw = new Blob([new Uint8Array([0, 255, 1])]);
       const readFilePreview = vi.fn(async () => raw);
-      Object.assign(ctx.api.platform, { kind: "desktop", device: { saveFile } });
+      Object.assign(ctx.api.platform, { kind: "desktop", device: { saveFile }, openHtmlFile: vi.fn() });
       Object.assign(ctx.store, { isLocalResource: () => local, isLocalWorkspace: () => local });
       Object.assign(ctx.client, { createFileStreamTicket: ticket, readFilePreview });
       ctx.store.start();
@@ -496,6 +618,7 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
           </I18nProvider>,
         );
         const download = await screen.findByRole("button", { name: ctx.i18n.t("preview.download") });
+        expect(screen.queryByRole("button", { name: ctx.i18n.t("browser.openExternal") })).toBeNull();
         expect(ticket).not.toHaveBeenCalled();
         expect(readFilePreview).not.toHaveBeenCalled();
         fireEvent.click(download, { altKey: true });

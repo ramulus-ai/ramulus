@@ -2640,6 +2640,7 @@ export const zhCN = {
   "file.giveToAgent": "交给 Agent",
   "file.actions": "文件操作",
   "file.loading": "正在读取…",
+  "file.openBrowserFailed": "未能在浏览器中打开。请重试或下载文件。",
   "file.error": "没有读到这个文件",
   "editor.redo": "重做",
   "editor.findReplace": "查找与替换",

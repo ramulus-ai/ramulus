@@ -109,6 +109,7 @@ import {
 import type { MediaSiblingImage } from "./preview/MediaPreview.tsx";
 import { parseMarkdownDocument, toggleMarkdownTask } from "./preview/markdown-doc.ts";
 import { playbackSource } from "./preview/media-playback.ts";
+import { OpenHtmlButton } from "./preview/OpenHtmlButton.tsx";
 import { PreviewFileContext } from "./preview/preview-position.ts";
 import { buildSelectionTargetMenuItems } from "./preview/SelectionHandoffBar.tsx";
 import type { SourceSelection } from "./preview/SourcePreview.tsx";
@@ -1614,6 +1615,16 @@ export function FileView({
           ) : null}
 
           <div className="fv-slot" ref={headerHost.slotRef} />
+          {markup && read?.kind === "text" && activeText !== null ? (
+            <OpenHtmlButton
+              key={`open-html:${targetKey}`}
+              ws={ws}
+              path={path}
+              text={activeText}
+              truncated={read.content.truncated}
+              useDraft={Boolean(useDraft)}
+            />
+          ) : null}
           {embedded?.navigation ? (
             embedded.navigation.controls
           ) : !noPreview && !unauthorized ? (
