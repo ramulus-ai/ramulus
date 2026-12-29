@@ -18,6 +18,7 @@ import {
 } from "@ramulus/workbench-ui/tray-icons";
 import { BrowserWindow, ipcMain, nativeTheme, type Rectangle, screen } from "electron";
 import { DEFAULT_WINDOW_GLASS } from "../shared/floating-theme.ts";
+import { bindFloatingPanel } from "./floating-panel.ts";
 import { normalizeDesktopLocale, TRAY_PANEL_COPY } from "./i18n.ts";
 
 const TRAY_PANEL_WIDTH = 368;
@@ -177,7 +178,6 @@ export function buildTrayPanelHtml(options: {
   const isNativeVibrancy = Boolean(options.nativeVibrancy);
   const productName = escapeHtml(options.productName ?? "Ramulus");
   const isFloatingCard = options.transparent && !isNativeVibrancy;
-  const pad = isFloatingCard ? "8px" : "0px";
   const csp = [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
@@ -198,9 +198,8 @@ export function buildTrayPanelHtml(options: {
 <title>${productName}</title>
 <style>
   :root {
-    --radius-dialog: 24px;
-    --radius-control: 15px;
-    --radius-nav: 10px;
+    --radius-dialog: 28px;
+    --radius-control: 16px;
     --radius-pill: 999px;
     --radius-round: 50%;
     --motion-feedback: 120ms;
@@ -238,13 +237,9 @@ export function buildTrayPanelHtml(options: {
     --row-hover: color-mix(in srgb, var(--p-text) 5%, transparent);
     --row-hover-border: color-mix(in srgb, var(--p-border) 78%, transparent);
     --border-hairline: color-mix(in srgb, var(--p-border) 82%, transparent);
-    --divider: color-mix(in srgb, var(--p-border) 68%, transparent);
     --chip-bg: color-mix(in srgb, var(--p-text) 5.5%, transparent);
     --chip-border: color-mix(in srgb, var(--p-text) 7%, transparent);
-    --rim: rgba(255, 255, 255, 0.72);
-    --rim-bottom: rgba(22, 35, 43, 0.05);
     --focus-glow: 0 0 0 3px color-mix(in srgb, var(--p-accent) 18%, transparent);
-    --shadow: 0 2px 10px rgba(22, 35, 43, 0.08), 0 16px 36px -8px rgba(22, 35, 43, 0.2);
 
     --running-soft: color-mix(in srgb, var(--status-running) 12%, transparent);
     --ok-soft: color-mix(in srgb, var(--status-ok) 13%, transparent);
@@ -309,14 +304,10 @@ export function buildTrayPanelHtml(options: {
     --row-hover: color-mix(in srgb, #ffffff 6%, transparent);
     --row-hover-border: color-mix(in srgb, #ffffff 9%, transparent);
     --border-hairline: color-mix(in srgb, #ffffff 10%, transparent);
-    --divider: color-mix(in srgb, #ffffff 8.5%, transparent);
     --chip-bg: color-mix(in srgb, #ffffff 6.5%, transparent);
     --chip-border: color-mix(in srgb, #ffffff 7.5%, transparent);
-    --rim: rgba(255, 255, 255, 0.12);
-    --rim-bottom: rgba(0, 0, 0, 0.22);
     --att-row: color-mix(in srgb, var(--status-att) 8%, transparent);
     --att-border: color-mix(in srgb, var(--status-att) 28%, transparent);
-    --shadow: 0 2px 12px rgba(0, 0, 0, 0.38), 0 18px 40px -6px rgba(0, 0, 0, 0.65);
     --scrollbar-thumb: color-mix(in srgb, #ffffff 18%, transparent);
     --scrollbar-thumb-hover: color-mix(in srgb, #ffffff 32%, transparent);
   }
@@ -382,7 +373,6 @@ export function buildTrayPanelHtml(options: {
       --surface-sheen: none !important;
       --card-bg: var(--p-raised) !important;
       --inset-bg: var(--p-inset) !important;
-      --rim: transparent !important;
     }
   }
 
@@ -414,17 +404,16 @@ export function buildTrayPanelHtml(options: {
   }
 
   .shell {
-    padding: ${pad};
     max-height: 100vh;
     display: flex;
     flex-direction: column;
   }
   .panel {
     background: var(--surface-sheen), var(--surface-bg);
-    padding: 14px 14px 10px;
+    padding: 14px 12px 12px;
     display: flex;
     flex-direction: column;
-    gap: 11px;
+    gap: 10px;
     position: relative;
     max-height: 100%;
     min-height: 0;
@@ -432,16 +421,10 @@ export function buildTrayPanelHtml(options: {
   .head, .dnd-strip, .update-bar, .quick-row, .sec-head, .foot {
     flex-shrink: 0;
   }
-  :root[data-native-vibrancy="true"] .panel {
-    box-shadow: inset 0 1px 0 var(--rim);
-  }
   :root[data-floating="true"] .panel {
+    overflow: clip;
     border-radius: var(--radius-dialog);
-    border: 1px solid var(--border-hairline);
-    box-shadow:
-      inset 0 1px 0 var(--rim),
-      inset 0 -1px 0 var(--rim-bottom),
-      var(--shadow);
+    box-shadow: inset 0 0 0 1px var(--border-hairline);
   }
 
   /* ── Header ── */
@@ -450,7 +433,7 @@ export function buildTrayPanelHtml(options: {
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 1px 2px;
+    padding: 1px 4px;
   }
   .brand {
     display: flex;
@@ -527,8 +510,8 @@ export function buildTrayPanelHtml(options: {
   }
 
   .dnd-btn {
-    border: 1px solid var(--border-hairline);
-    background: var(--card-bg);
+    border: 1px solid transparent;
+    background: var(--chip-bg);
     color: var(--p-secondary);
     border-radius: var(--radius-pill);
     height: 30px;
@@ -571,7 +554,6 @@ export function buildTrayPanelHtml(options: {
     padding: 10px 11px;
     border-radius: var(--radius-control);
     background: var(--inset-bg);
-    border: 1px solid var(--border-hairline);
     animation: surface-in var(--motion-surface) var(--ease-expo);
   }
   .dnd-strip.open { display: flex; }
@@ -671,16 +653,25 @@ export function buildTrayPanelHtml(options: {
     gap: 6px;
     padding-top: 2px;
   }
-  #btn-quick { grid-column: 1 / -1; }
+  #btn-quick {
+    grid-column: 1 / -1;
+    justify-content: space-between;
+    height: 36px;
+    padding: 0 12px;
+    background: var(--accent-soft);
+    color: var(--p-accent);
+    font-weight: 600;
+  }
+  #btn-quick:hover { background: color-mix(in srgb, var(--p-accent) 16%, transparent); }
   .act-btn [id^="lbl-"] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .act-btn {
-    border: 1px solid var(--border-hairline);
-    background: transparent;
+    border: none;
+    background: var(--chip-bg);
     color: var(--p-secondary);
     border-radius: var(--radius-pill);
-    height: 28px;
+    height: 32px;
     padding: 0 10px;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     display: inline-flex;
@@ -695,8 +686,7 @@ export function buildTrayPanelHtml(options: {
       transform var(--motion-feedback) var(--ease-standard);
   }
   .act-btn:hover {
-    background: var(--row-hover);
-    border-color: var(--row-hover-border);
+    background: var(--accent-soft);
     color: var(--p-text);
   }
   .act-btn:active { transform: scale(0.98); }
@@ -709,7 +699,6 @@ export function buildTrayPanelHtml(options: {
   }
   .act-btn svg { width: 12.5px; height: 12.5px; flex-shrink: 0; opacity: 0.78; }
   .act-btn:hover svg { opacity: 1; }
-  .act-btn.has-kbd { padding-right: 7px; }
   .kbd {
     font-size: 10px;
     font-weight: 500;
@@ -1022,10 +1011,9 @@ export function buildTrayPanelHtml(options: {
 
   /* ── Empty State ── */
   .empty {
-    padding: 24px 16px;
+    padding: 20px 16px;
     border-radius: var(--radius-control);
-    background: var(--inset-bg);
-    border: 1px solid var(--border-hairline);
+    background: color-mix(in srgb, var(--inset-bg) 60%, transparent);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1058,8 +1046,7 @@ export function buildTrayPanelHtml(options: {
     align-items: center;
     justify-content: space-between;
     gap: 4px;
-    padding-top: 9px;
-    border-top: 1px solid var(--divider);
+    padding-top: 2px;
   }
   .foot-group {
     display: flex;
@@ -1408,14 +1395,10 @@ export function buildTrayPanelHtml(options: {
       function syncHeight() {
         requestAnimationFrame(() => {
           updateScrollFade();
-          const shell = document.querySelector(".shell");
-          if (!shell) return;
-          const shellStyle = getComputedStyle(shell);
-          const padY = (parseFloat(shellStyle.paddingTop) || 0) + (parseFloat(shellStyle.paddingBottom) || 0);
           const panelRect = el.panel.getBoundingClientRect();
           const listRect = el.itemList.getBoundingClientRect();
           const listWant = Math.min(274, el.itemList.scrollHeight);
-          const desired = Math.ceil(panelRect.height - listRect.height + listWant + padY);
+          const desired = Math.ceil(panelRect.height - listRect.height + listWant);
           if (desired > 0 && desired !== lastDesiredHeight) {
             lastDesiredHeight = desired;
             void api?.resize(desired);
@@ -1490,7 +1473,6 @@ export function buildTrayPanelHtml(options: {
         const formattedKbd = formatShortcut(tray.quickEntryShortcut || "", isMac);
         el.kbdQuick.textContent = formattedKbd;
         el.kbdQuick.style.display = formattedKbd ? "" : "none";
-        el.btnQuick.classList.toggle("has-kbd", Boolean(formattedKbd));
         el.lblNew.textContent = c.newAgent;
         el.lblStudio.textContent = c.studio;
         el.secSummary.textContent = c.activity;
@@ -1606,20 +1588,28 @@ export function buildTrayPanelHtml(options: {
       el.itemList.addEventListener("scroll", updateScrollFade, { passive: true });
       window.addEventListener("resize", updateScrollFade, { passive: true });
 
-      el.dndToggle.addEventListener("click", () => {
-        dndOpen = !dndOpen;
-        el.dndToggle.setAttribute("aria-expanded", String(dndOpen));
-        el.dndStrip.classList.toggle("open", dndOpen);
+      function setDndOpen(open) {
+        if (dndOpen === open) return;
+        dndOpen = open;
+        el.dndToggle.setAttribute("aria-expanded", String(open));
+        el.dndStrip.classList.toggle("open", open);
         syncHeight();
+      }
+
+      el.dndToggle.addEventListener("click", () => setDndOpen(!dndOpen));
+      document.addEventListener("click", (event) => {
+        if (!el.panel.contains(event.target)) {
+          void api?.close();
+        } else if (!el.dndToggle.contains(event.target) && !el.dndStrip.contains(event.target)) {
+          setDndOpen(false);
+        }
       });
 
       for (const btn of el.dndStrip.querySelectorAll("button[data-dnd]")) {
         btn.addEventListener("click", () => {
           const preset = btn.getAttribute("data-dnd");
           if (!preset) return;
-          dndOpen = false;
-          el.dndToggle.setAttribute("aria-expanded", "false");
-          el.dndStrip.classList.remove("open");
+          setDndOpen(false);
           void api?.dispatch({ kind: "set-dnd", preset });
         });
       }
@@ -1637,10 +1627,8 @@ export function buildTrayPanelHtml(options: {
         if (event.key === "Escape") {
           event.preventDefault();
           if (dndOpen) {
-            dndOpen = false;
-            el.dndToggle.setAttribute("aria-expanded", "false");
-            el.dndStrip.classList.remove("open");
-            syncHeight();
+            setDndOpen(false);
+            el.dndToggle.focus();
           } else {
             void api?.close();
           }
@@ -1663,6 +1651,7 @@ export function buildTrayPanelHtml(options: {
 
       const syncPageHidden = () => {
         if (document.visibilityState === "hidden") {
+          setDndOpen(false);
           document.documentElement.dataset.pageHidden = "true";
         } else {
           delete document.documentElement.dataset.pageHidden;
@@ -1703,6 +1692,7 @@ export function createTrayPanelController(options: TrayPanelControllerOptions): 
   const platform = options.platform ?? process.platform;
   const isMac = platform === "darwin";
   let win: BrowserWindow | null = null;
+  let panel: ReturnType<typeof bindFloatingPanel> | null = null;
   let disposed = false;
   let lastAnchor: Rectangle | null = null;
   let currentHeight = 320;
@@ -1727,35 +1717,27 @@ export function createTrayPanelController(options: TrayPanelControllerOptions): 
   };
 
   const syncWindowMaterial = (targetWin: BrowserWindow): void => {
-    if (!targetWin || targetWin.isDestroyed?.()) return;
+    if (!isMac || targetWin.isDestroyed()) return;
     const dark = Boolean(nativeTheme?.shouldUseDarkColors);
-    if (isMac) {
-      const wantVibrancy = shouldUseNativeVibrancy();
-      if (wantVibrancy) {
-        if (activeVibrancy !== true) {
-          targetWin.setVibrancy?.("under-window");
-          targetWin.setBackgroundColor?.("#00000000");
-          activeVibrancy = true;
-          activeOpaqueBg = null;
-        }
-      } else {
-        const bg = resolveOpaqueBg(trayState, dark);
-        if (activeVibrancy !== false) {
-          targetWin.setBackgroundColor?.(bg);
-          targetWin.setVibrancy?.(null);
-          activeVibrancy = false;
-          activeOpaqueBg = bg;
-        } else if (activeOpaqueBg !== bg) {
-          targetWin.setBackgroundColor?.(bg);
-          activeOpaqueBg = bg;
-        }
+    const wantVibrancy = shouldUseNativeVibrancy();
+    if (wantVibrancy) {
+      if (activeVibrancy !== true) {
+        targetWin.setVibrancy?.("under-window");
+        targetWin.setBackgroundColor?.("#00000000");
+        activeVibrancy = true;
+        activeOpaqueBg = null;
       }
-      return;
-    }
-    const bg = resolveOpaqueBg(trayState, dark);
-    if (activeOpaqueBg !== bg) {
-      targetWin.setBackgroundColor?.(bg);
-      activeOpaqueBg = bg;
+    } else {
+      const bg = resolveOpaqueBg(trayState, dark);
+      if (activeVibrancy !== false) {
+        targetWin.setBackgroundColor?.(bg);
+        targetWin.setVibrancy?.(null);
+        activeVibrancy = false;
+        activeOpaqueBg = bg;
+      } else if (activeOpaqueBg !== bg) {
+        targetWin.setBackgroundColor?.(bg);
+        activeOpaqueBg = bg;
+      }
     }
   };
 
@@ -1842,20 +1824,20 @@ export function createTrayPanelController(options: TrayPanelControllerOptions): 
   };
   nativeTheme?.on?.("updated", onThemeUpdated);
 
-  function ensureWindow(): BrowserWindow | null {
+  function ensureWindow() {
     if (disposed || options.isQuitting()) return null;
-    if (win && !win.isDestroyed?.()) return win;
+    if (win && !win.isDestroyed?.()) return panel;
 
     const dark = Boolean(nativeTheme?.shouldUseDarkColors);
     const useVibrancy = shouldUseNativeVibrancy();
-    const initialBg = useVibrancy ? "#00000000" : resolveOpaqueBg(trayState, dark);
+    const initialBg = !isMac || useVibrancy ? "#00000000" : resolveOpaqueBg(trayState, dark);
     const created = new BrowserWindow({
       width: TRAY_PANEL_WIDTH,
       height: currentHeight,
       title: options.productName ?? "Ramulus",
       frame: false,
-      transparent: isMac,
-      roundedCorners: true,
+      transparent: true,
+      roundedCorners: isMac,
       backgroundColor: initialBg,
       ...(useVibrancy ? { vibrancy: "under-window" as const, visualEffectState: "followWindow" as const } : {}),
       alwaysOnTop: true,
@@ -1896,7 +1878,7 @@ export function createTrayPanelController(options: TrayPanelControllerOptions): 
     const html = buildTrayPanelHtml({
       dark,
       nonce,
-      transparent: false,
+      transparent: !isMac,
       ...(options.productName ? { productName: options.productName } : {}),
       nativeVibrancy: useVibrancy,
       theme: resolveActivePalette(trayState, dark),
@@ -1915,70 +1897,25 @@ export function createTrayPanelController(options: TrayPanelControllerOptions): 
     created.webContents.session?.setPermissionRequestHandler?.((_wc, _permission, cb) => cb(false));
     created.webContents.session?.setPermissionCheckHandler?.(() => false);
 
-    created.on?.("blur", () => {
-      lastBlurAt = Date.now();
-      if (!created.isDestroyed?.()) {
-        created.hide?.();
-        scheduleIdleDestroy();
-      }
+    panel = bindFloatingPanel(created, {
+      platform,
+      isQuitting: options.isQuitting,
+      reveal: revealWindow,
+      onBlur: () => {
+        lastBlurAt = Date.now();
+      },
     });
-    created.on?.("close", (e) => {
-      if (!options.isQuitting() && !disposed) {
-        e?.preventDefault?.();
-        created.hide?.();
-        scheduleIdleDestroy();
-      }
-    });
-    created.on?.("closed", () => {
-      clearIdleDestroy();
+    created.on("closed", () => {
       if (win === created) {
         win = null;
-        winReady = false;
+        panel = null;
         activeVibrancy = null;
         activeOpaqueBg = null;
       }
     });
 
-    winReady = false;
-    const markReady = () => {
-      if (win === created) winReady = true;
-    };
-    created.once?.("ready-to-show", markReady);
-    created.webContents.once?.("did-finish-load", markReady);
-
     void Promise.resolve(created.loadURL?.(dataUrl)).catch(() => {});
-    return created;
-  }
-
-  let winReady = false;
-  let idleDestroyTimer: ReturnType<typeof setTimeout> | null = null;
-  const IDLE_DESTROY_MS = 5 * 60_000;
-
-  function clearIdleDestroy(): void {
-    if (idleDestroyTimer !== null) {
-      clearTimeout(idleDestroyTimer);
-      idleDestroyTimer = null;
-    }
-  }
-
-  function scheduleIdleDestroy(): void {
-    clearIdleDestroy();
-    if (disposed || options.isQuitting()) return;
-    idleDestroyTimer = setTimeout(() => {
-      idleDestroyTimer = null;
-      if (disposed || !win || win.isDestroyed?.()) return;
-      if (typeof win.isVisible === "function" && win.isVisible()) return;
-      try {
-        win.destroy?.();
-      } catch {
-        // Ignore teardown errors.
-      }
-      win = null;
-      winReady = false;
-      activeVibrancy = null;
-      activeOpaqueBg = null;
-    }, IDLE_DESTROY_MS);
-    idleDestroyTimer.unref?.();
+    return panel;
   }
 
   function revealWindow(target: BrowserWindow): void {
@@ -1992,28 +1929,15 @@ export function createTrayPanelController(options: TrayPanelControllerOptions): 
 
   function open(anchorBounds?: Rectangle | null): void {
     if (anchorBounds) lastAnchor = anchorBounds;
-    clearIdleDestroy();
-    const target = ensureWindow();
-    if (!target || target.isDestroyed?.()) return;
-    const isLoading =
-      !winReady && typeof target.webContents?.isLoading === "function" && target.webContents.isLoading();
-    if (isLoading && typeof target.once === "function") {
-      target.once("ready-to-show", () => {
-        if (win === target) revealWindow(target);
-      });
-      return;
-    }
-    revealWindow(target);
+    ensureWindow()?.open();
   }
 
   function hide(): void {
-    if (!win || win.isDestroyed?.()) return;
-    win.hide?.();
-    scheduleIdleDestroy();
+    panel?.hide();
   }
 
   function toggle(anchorBounds?: Rectangle | null): void {
-    if (win && !win.isDestroyed?.() && win.isVisible?.()) {
+    if (panel?.isOpen()) {
       hide();
       return;
     }
@@ -2037,7 +1961,7 @@ export function createTrayPanelController(options: TrayPanelControllerOptions): 
   function dispose(): void {
     if (disposed) return;
     disposed = true;
-    clearIdleDestroy();
+    panel?.dispose();
     nativeTheme?.removeListener?.("updated", onThemeUpdated);
     if (typeof ipcMain?.removeHandler === "function") {
       ipcMain.removeHandler(TRAY_PANEL_CHANNELS.getState);
