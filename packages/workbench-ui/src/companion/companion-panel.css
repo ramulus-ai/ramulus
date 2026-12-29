@@ -1296,8 +1296,14 @@ button.companion-worker-ref {
   color: var(--brand-accent);
 }
 
-button.companion-worker-ref:is(:hover, :focus-visible) {
+button.companion-worker-ref:focus-visible {
   background: var(--chrome-selection);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button.companion-worker-ref:hover {
+    background: var(--chrome-selection);
+  }
 }
 
 .companion-related-row {
