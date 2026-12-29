@@ -223,7 +223,7 @@ function PickerSheet({
                           {via}
                         </span>
                       ) : null}
-                      {hint ? <span>{hint}</span> : null}
+                      {hint ? <span>{hint.replaceAll(" · ", "\u00a0· ")}</span> : null}
                       {problem ? <span className="lib-pick-problem">{problem}</span> : null}
                     </span>
                     <span className="switch lib-pick-switch" aria-hidden="true" />

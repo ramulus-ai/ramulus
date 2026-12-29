@@ -248,11 +248,13 @@ export function BulkSelection(props: Props) {
           type="button"
           className="btn sm"
           aria-haspopup="menu"
+          aria-label={t("common.more")}
+          title={t("common.more")}
           disabled={!ids.size}
           onClick={(e) => options(e.currentTarget)}
         >
           <Icon name="more" cls="xs" />
-          {t("common.more")}
+          <span>{t("common.more")}</span>
         </button>
       </div>
     </section>

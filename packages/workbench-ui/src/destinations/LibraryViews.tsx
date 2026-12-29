@@ -2645,7 +2645,7 @@ const ResourcePage = memo(function ResourcePage({
                           <span className={`lib-chev${!collapsed ? " is-open" : ""}`} aria-hidden="true">
                             <Icon name="chev" cls="xs" />
                           </span>
-                          <strong className="mono">{groupName}</strong>
+                          <strong>{groupName}</strong>
                           <span className="orch-pill is-muted num">{groupItems.length}</span>
                         </button>
                         {groupItems.length > 1 || collapsed ? (

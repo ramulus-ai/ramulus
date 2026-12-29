@@ -232,6 +232,7 @@
   font-size: var(--text-caption);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .lib-pick-controls .lib-pick-all {
   min-width: 44px;
@@ -260,6 +261,37 @@
     padding-inline: 4px;
   }
 }
+/* The whole row toggles. Slot the separate copy and reset buttons between
+   the label and switch so the switch never moves when an action appears. */
+@supports (grid-template-columns: subgrid) {
+  .lib-pick-list > .wiz-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  }
+  .lib-pick-list .lib-pick-choice {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
+    grid-row: 1;
+    column-gap: 0;
+  }
+  .lib-pick-mark {
+    margin-inline-end: 10px;
+  }
+  .lib-pick-switch {
+    grid-column: -2;
+    margin-inline-start: 8px;
+  }
+  .lib-pick-list .wiz-row > .ibtn {
+    grid-column: 3;
+    grid-row: 1;
+    z-index: 1;
+    margin-inline-end: 0;
+  }
+  .lib-pick-list .wiz-row > .ibtn + .ibtn {
+    grid-column: 4;
+  }
+}
 .lib-pick-list .wiz-row {
   padding: 0;
   gap: 0;
@@ -285,6 +317,25 @@
 }
 .lib-pick-choice .wiz-row-t {
   overflow-wrap: anywhere;
+}
+.lib-pick-choice .wiz-row-t > span {
+  word-break: keep-all;
+  text-wrap: balance;
+}
+.lib-pick-dialog .lib-pick-controls .lib-pick-all {
+  min-height: 36px;
+}
+@media (pointer: coarse), (hover: none), (max-width: 720px) {
+  .lib-pick-dialog .lib-pick-controls :is(.lib-pick-all, .lib-pick-search .input),
+  .lib-pick-list .wiz-row > .ibtn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+@media (max-width: 480px) {
+  .lib-pick-choice {
+    padding-inline: 10px;
+  }
 }
 .lib-pick-choice .wiz-row-t .lib-pick-problem {
   color: var(--status-attention);
@@ -423,9 +474,15 @@
       border-style: dashed;
       border-color: var(--brand-accent);
     }
-    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary:not(.has-problem) {
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary {
       width: 56px;
+      justify-content: flex-end;
     }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary.has-problem {
+      padding-inline: 6px;
+      justify-content: center;
+    }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary.has-problem .lib-pick-description,
     .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary:has(.lib-pick-zero) .lib-pick-description {
       display: none;
     }
@@ -495,7 +552,7 @@
       .lib-pick-summary .lib-pick-icon {
         display: inline-flex;
       }
-      .lib-pick-summary:not(.has-problem) {
+      .lib-pick-summary {
         width: auto;
       }
       .lib-pick-short {
@@ -504,6 +561,7 @@
       .lib-pick-summary .lib-pick-zero {
         display: none;
       }
+      .lib-pick-summary.has-problem .lib-pick-description,
       .lib-pick-summary:has(.lib-pick-zero) .lib-pick-description {
         display: inline;
       }

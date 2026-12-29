@@ -316,11 +316,13 @@ export function ByAgentView({
             const list = grouped.get(kind);
             if (!list?.length) return null;
             return (
-              <section key={kind} className="lib-agent-kind">
-                <div className="lib-subhead">
-                  <h3>{t(labelKey)}</h3>
-                  <span className="orch-pill is-muted num">{list.length}</span>
-                </div>
+              <section key={kind} className="lib-agent-kind" aria-label={t(labelKey)}>
+                {kindFilter === "all" ? (
+                  <div className="lib-subhead">
+                    <h3>{t(labelKey)}</h3>
+                    <span className="orch-pill is-muted num">{list.length}</span>
+                  </div>
+                ) : null}
                 <ul className="library-rows">
                   {list.map((entry) => {
                     const target = selectedAgent
