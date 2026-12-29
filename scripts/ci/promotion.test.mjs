@@ -211,6 +211,44 @@ test("unified release workflows enforce Draft -> Publish OIDC flow, SLSA attesta
   assert.doesNotMatch(mobile, /<<'JS'\n[ \t]+[\s\S]*?\n[ \t]+JS\b/);
 });
 
+test("iOS releases check both signed targets before export and use the same Xcode for TestFlight", {
+  skip: process.platform === "win32",
+}, () => {
+  const { parse } = createRequire(new URL("../../apps/desktop/package.json", import.meta.url))("yaml");
+  const { ios, testflight } = parse(
+    readFileSync(new URL("../../.github/workflows/release-mobile.yml", import.meta.url), "utf8"),
+  ).jobs;
+  assert.match(ios.env.DEVELOPER_DIR, /^\/Applications\/Xcode_26\.3\.app\/Contents\/Developer$/);
+  assert.equal(testflight.env.DEVELOPER_DIR, ios.env.DEVELOPER_DIR);
+  const check = ios.steps.find((step) => step.run?.includes("plutil -extract DTSDKName"));
+  assert.equal(check.if, "env.IOS_SIGNING_READY == 'true'");
+  assert.ok(ios.steps.indexOf(check) < ios.steps.findIndex((step) => step.id === "export"));
+  const probe = `
+    plutil() {
+      case "$6" in
+        */ShareExtension.appex/Info.plist) echo "$EXTENSION_SDK" ;;
+        */App.app/Info.plist) echo "$APP_SDK" ;;
+        *) return 2 ;;
+      esac
+    }
+  `;
+  for (const [app, extension, expected] of [
+    ["iphoneos26.2", "iphoneos26.0", 0],
+    ["iphoneos27.0", "iphoneos27.0", 0],
+    ["iphoneos18.5", "iphoneos26.2", 1],
+    ["iphoneos26.2", "iphoneos18.5", 1],
+    ["iphoneos26.2", "iphonesimulator26.2", 1],
+    ["", "iphoneos26.2", 1],
+  ]) {
+    const result = spawnSync("bash", ["-c", probe + check.run], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, RUNNER_TEMP: tmpdir(), APP_SDK: app, EXTENSION_SDK: extension },
+    });
+    assert.equal(result.status, expected, `${app} / ${extension}\n${result.stdout}${result.stderr}`);
+    if (expected) assert.match(result.stdout, /::error::/);
+  }
+});
+
 test("post-release waits for both independent checks and reports skipped or failed channels", {
   skip: process.platform === "win32",
 }, (t) => {
