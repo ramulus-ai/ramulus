@@ -417,8 +417,6 @@ export function downsamplePcm16kTo8k(pcm: Buffer): Buffer {
   return output;
 }
 
-export const downsamplePcm16To8k = downsamplePcm16kTo8k;
-
 function messageType(message: SocketMessage): string {
   if (typeof message.type === "string") return message.type;
   const header = message.header && typeof message.header === "object" ? (message.header as SocketMessage) : null;

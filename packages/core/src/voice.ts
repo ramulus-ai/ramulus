@@ -42,9 +42,6 @@ export type CloudSttProtocol = z.infer<typeof CloudSttProtocol>;
 /** Wire-level protocol families used by DashScope realtime speech models. */
 export const DashScopeModelProtocol = z.enum(["qwen_asr_session", "run_task_binary"]);
 export type DashScopeModelProtocol = z.infer<typeof DashScopeModelProtocol>;
-/** Backwards-friendly name for callers that group metadata with the STT catalog. */
-export const DashScopeSttModelProtocol = DashScopeModelProtocol;
-export type DashScopeSttModelProtocol = DashScopeModelProtocol;
 
 export const DashScopeModelTransport = z.enum(["json_base64", "binary_pcm"]);
 export type DashScopeModelTransport = z.infer<typeof DashScopeModelTransport>;
@@ -173,15 +170,10 @@ export const DASHSCOPE_REALTIME_MODELS = [
   },
 ] as const satisfies readonly DashScopeRealtimeModelDefinition[];
 
-/** Alias used by settings/catalog consumers. */
-export const DASHSCOPE_STT_MODELS = DASHSCOPE_REALTIME_MODELS;
-
 export function getDashScopeRealtimeModel(model: string): DashScopeRealtimeModelDefinition | undefined {
   const normalized = model.trim().toLowerCase();
   return DASHSCOPE_REALTIME_MODELS.find((entry) => entry.id.toLowerCase() === normalized);
 }
-
-export const getDashScopeSttModel = getDashScopeRealtimeModel;
 
 export interface CloudSttPresetDef {
   readonly id: CloudSttPresetId;
