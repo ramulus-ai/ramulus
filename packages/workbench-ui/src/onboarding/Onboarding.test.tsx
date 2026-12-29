@@ -299,6 +299,95 @@ describe("streamlined full-window onboarding", () => {
     }
   });
 
+  it.each(["paused", "missing"] as const)(
+    "keeps a %s Companion preview local until the user explicitly enables it",
+    async (mode) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const store = createHostStore(client);
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+      try {
+        setViewport(1280, 820);
+        render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic autoOnboard />);
+        const dialog = await screen.findByRole("dialog", { name: "Ramulus 新手引导" });
+        const tour = within(dialog);
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        const companionId = "companion-ramulus";
+        const persona = { name: "周报助手", tone: "精简", greeting: "本周有新进展吗？", rules: [] };
+        await act(async () => {
+          if (mode === "missing") {
+            for (const item of store.getState().companions) {
+              const receipt = await store.command("companion.delete", {
+                companionId: item.companionId,
+                deleteFiles: false,
+              });
+              expect(receipt.status).toBe("accepted");
+            }
+          } else {
+            await store.command("companion.configure", {
+              companionId,
+              patch: { persona, appearance: { customCoatColor: "#458473" } },
+            });
+          }
+        });
+        if (mode === "missing") await waitFor(() => expect(store.getState().companions.map((c) => c.name)).toEqual([]));
+        const command = vi.spyOn(store, "command");
+        const changes = () =>
+          command.mock.calls.filter(([type]) => type.startsWith("companion.")).map(([type]) => type);
+        const open = () => fireEvent.click(tour.getByRole("tab", { name: "外观与伙伴" }));
+        const toggle = () => tour.getByRole<HTMLButtonElement>("switch", { name: "启用伙伴陪伴" });
+        open();
+        if (mode === "paused") {
+          fireEvent.click(toggle());
+          await waitFor(() => expect(toggle().disabled).toBe(false));
+          expect(changes()).toEqual(["companion.pause"]);
+          expect(store.getState().companionConfigs?.[companionId]?.appearance.customCoatColor).toBe("#458473");
+          command.mockClear();
+        }
+        expect(toggle().getAttribute("aria-checked")).toBe("false");
+        expect(tour.getByText(/当前仅预览/)).toBeTruthy();
+        fireEvent.click(tour.getByRole("button", { name: /小柴|Shiba/ }));
+        const swatch = dialog.querySelector<HTMLButtonElement>('.ob-swatch[aria-pressed="false"]');
+        if (!swatch) throw new Error("Missing swatch");
+        fireEvent.click(swatch);
+        expect(swatch.getAttribute("aria-pressed")).toBe("true");
+        const name = tour.getByLabelText<HTMLInputElement>("给它起个名字");
+        if (mode === "paused") expect(name.value).toBe(persona.name);
+        fireEvent.change(name, { target: { value: "新名字" } });
+        fireEvent.blur(name);
+        fireEvent.click(tour.getByRole("tab", { name: "导航布局" }));
+        open();
+        expect(toggle().getAttribute("aria-checked")).toBe("false");
+        expect(tour.getByDisplayValue("新名字")).toBeTruthy();
+        expect(changes()).toEqual([]);
+        fireEvent.click(toggle());
+        await waitFor(() => expect(toggle().disabled).toBe(false));
+        expect(toggle().getAttribute("aria-checked")).toBe("true");
+        expect(tour.queryByText(/当前仅预览/)).toBeNull();
+        if (mode === "paused") {
+          expect(changes()).toEqual(["companion.configure", "companion.resume"]);
+          const config = store.getState().companionConfigs?.[companionId];
+          expect(config?.appearance.speciesId).toBe("shiba");
+          expect(config?.persona).toEqual({ ...persona, name: "新名字" });
+          command.mockClear();
+          fireEvent.click(tour.getByRole("button", { name: /Ramulus/ }));
+          await waitFor(() =>
+            expect(store.getState().companionConfigs?.[companionId]?.appearance.speciesId).toBe("ramulus"),
+          );
+          expect(changes()).toEqual(["companion.configure"]);
+          expect(command.mock.calls[0]?.[1]).not.toHaveProperty("patch.persona");
+        } else {
+          expect(changes()).toEqual(["companion.create"]);
+          expect(store.getState().companions[0]).toMatchObject({ name: "新名字", appearance: { speciesId: "shiba" } });
+        }
+      } finally {
+        setViewport(width, height);
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("carries a pending view across screen sizes and discards it on Escape", async () => {
     const width = window.innerWidth;
     const height = window.innerHeight;

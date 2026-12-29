@@ -6,14 +6,14 @@ import {
   CompanionWorkspaceAccess,
   defaultCompanionComputerScope,
 } from "./agent-access.ts";
-import type { ExecutorInfo } from "./agent-protocol.ts";
+import { AttachmentKind, type ExecutorInfo } from "./agent-protocol.ts";
 import { ApprovalRiskView } from "./approval.ts";
 import { ComputerScope } from "./computer.ts";
 import { degradeRamulusMarkup } from "./identifiers.ts";
 import { ExecutorId, Id, NativeRef, PermissionMode, RuntimeModel } from "./model.ts";
 import { type ModelPreferences, preferredModelSelection } from "./model-selection.ts";
 import { rawExecutorKey } from "./permission-settings.ts";
-import { ScheduleCadence } from "./scheduling.ts";
+import { CompanionQuietAction, ScheduleCadence } from "./scheduling.ts";
 import { boundedNonEmptyString, boundedString, boundedTrimmedNullableString } from "./text-bounds.ts";
 
 // ── Appearance, Persona & Library Binding ──────────────────────────────────────
@@ -824,6 +824,8 @@ export type CompanionMessageRef = z.infer<typeof CompanionMessageRef>;
 
 export const CompanionArtifact = z.object({
   artifactId: Id,
+  /** Original user upload kind. Older artifacts only recorded their media type. */
+  attachmentKind: AttachmentKind.optional(),
   companionId: Id,
   turnId: Id,
   messageId: Id,
@@ -947,6 +949,8 @@ export type CompanionSessionContinuity = z.infer<typeof CompanionSessionContinui
 
 export const CompanionPendingPermission = z.object({
   requestId: Id,
+  /** One-shot native confirmation. It cannot grant a persistent permission. */
+  confirmation: z.boolean().optional(),
   companionId: Id,
   turnId: Id,
   action: boundedNonEmptyString(240, "Permission required"),
@@ -1180,6 +1184,8 @@ export const CompanionMemoryRun = z.object({
   runId: Id,
   companionId: Id,
   kind: z.enum(["silent_extract", "expiry_sweep", "manual_organize", "write", "archive", "rollback"]),
+  // Describe recovery without retaining a forgotten note in the version list.
+  restoreScope: z.literal("archive_entry").optional(),
   status: z.enum(["applied", "needs_confirmation", "rolled_back", "blocked_secret", "noop"]),
   summary: z.string(),
   changedFiles: z.array(z.string()).default([]),
@@ -1321,6 +1327,9 @@ export const CompanionTriggerRun = z.object({
   companionId: Id,
   eventId: z.string().nullable(),
   outcome: CompanionTriggerRunOutcome,
+  quietAction: CompanionQuietAction.optional(),
+  /** Original trigger receipts grouped into this digest, without copying private event data. */
+  digestOf: z.array(Id).max(200).optional(),
   turnId: Id.nullable(),
   extractedPayload: z.record(z.string(), z.unknown()).nullable(),
   reason: z.string().nullable(),

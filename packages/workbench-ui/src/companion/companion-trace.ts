@@ -629,7 +629,8 @@ export function matchesTraceQuery(step: NormalizedTraceStep, query: string): boo
 
 /** Keep Companion-specific trace interpretation here. Workbench owns the timeline. */
 export function buildCompanionTurnThreadEntries(input: {
-  turn: CompanionTurn;
+  // Historical traces remain readable after their summary leaves the recent list.
+  turn: Pick<CompanionTurn, "turnId"> & Partial<CompanionTurn>;
   steps: readonly NormalizedTraceStep[];
   usage?: NormalizedTraceUsage | null;
   companionWorkspacePath?: string | null;
@@ -639,7 +640,7 @@ export function buildCompanionTurnThreadEntries(input: {
   const { turn, steps, usage, companionWorkspacePath, filterKind = "all", query = "" } = input;
   const agentId = `companion-turn:${turn.turnId}`;
   const turnId = turn.turnId;
-  const baseTs = turn.startedAt ?? turn.queuedAt;
+  const baseTs = turn.startedAt ?? turn.queuedAt ?? steps[0]?.ts ?? 0;
   const isLive = turn.status === "running" || turn.status === "queued";
   const items: Item[] = [];
   const base = (id: string, createdAt = baseTs) => ({
@@ -709,7 +710,8 @@ export function buildCompanionTurnThreadEntries(input: {
     message: turn.error ?? null,
     executor: turn.executor ?? null,
     model: turn.model ?? null,
-    status: turn.status === "cancelled" ? "interrupted" : turn.status === "queued" ? "running" : turn.status,
+    status:
+      turn.status === "cancelled" ? "interrupted" : turn.status === "queued" ? "running" : (turn.status ?? "unknown"),
     usage: usage
       ? {
           turnId,

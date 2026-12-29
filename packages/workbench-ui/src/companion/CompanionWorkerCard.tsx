@@ -9,6 +9,7 @@ import { useDeviceEnvironment } from "../shell/environment.ts";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
 import { useCompanionSlice } from "./companion-ref.ts";
 import { workerDisplayStatus } from "./display-status.ts";
+import { companionWorkError } from "./use-companion.ts";
 
 interface WorkerCardProps {
   companion: CompanionSummary;
@@ -56,7 +57,7 @@ function WorkerActions({ companion, worker, onSend, onStop, close }: WorkerCardP
     const target = mobile || keyboardAware ? form.current : form.current?.querySelector("input");
     target?.focus({ preventScroll: true });
   }, [mobile, keyboardAware]);
-  const pending = useRef<{ text: string; commandId: string } | null>(null);
+  const [pendingId, setPendingId] = useState<string | null>(null);
   const canSend = current && status !== "archived" && status !== "stopped";
   const submit = async (action: "send" | "stop") => {
     const text = draft.trim();
@@ -64,12 +65,16 @@ function WorkerActions({ companion, worker, onSend, onStop, close }: WorkerCardP
     setBusy(action);
     setError(null);
     // Preserve the operation ID if the user resubmits after a lost receipt.
-    const commandId = pending.current?.text === text ? pending.current.commandId : newCommandId();
+    const commandId = pendingId ?? newCommandId();
     const result = action === "send" ? await onSend(workerId, text, commandId) : await onStop(workerId);
-    if (action === "send") pending.current = result.transportUnknown ? { text, commandId } : null;
-    if (result.error) {
+    if (action === "send") {
+      const unknown = result.transportUnknown || result.receipt?.error?.code === "outcome_unknown";
+      setPendingId(unknown ? commandId : null);
+    }
+    const message = companionWorkError(t, result);
+    if (message) {
       setBusy(null);
-      setError(result.error);
+      setError(message);
       return;
     }
     close();
@@ -127,11 +132,16 @@ function WorkerActions({ companion, worker, onSend, onStop, close }: WorkerCardP
               setDraft(e.target.value);
               setError(null);
             }}
-            readOnly={!!busy}
+            readOnly={!!busy || !!pendingId}
             autoComplete="off"
             maxLength={16000}
           />
-          <button type="submit" className="ibtn" aria-label={t("common.send")} disabled={!!busy || !draft.trim()}>
+          <button
+            type="submit"
+            className="ibtn"
+            aria-label={t(pendingId ? "common.retry" : "common.send")}
+            disabled={!!busy || !draft.trim()}
+          >
             {busy === "send" ? <span className="spin" /> : <Icon name="arrowUp" />}
           </button>
         </div>
@@ -142,6 +152,36 @@ function WorkerActions({ companion, worker, onSend, onStop, close }: WorkerCardP
         </div>
       ) : null}
     </form>
+  );
+}
+
+/** A manual task can have no chat card. All three entry points address the same Worker. */
+export function WorkerActionsButton({ variant, ...props }: WorkerCardProps & { variant: "chat" | "panel" | "matter" }) {
+  const api = useShell();
+  const t = useT();
+  const status = props.worker.status;
+  if (status === "archived" || status === "stopped") return null;
+  const label = t(variant === "chat" ? "common.more" : "companion.matters.addRequirement");
+  return (
+    <button
+      type="button"
+      className={variant === "chat" ? "ibtn companion-worker-more" : variant === "panel" ? "ibtn sm" : "btn xs"}
+      aria-haspopup="dialog"
+      aria-label={label}
+      data-tip={variant === "matter" ? undefined : label}
+      onClick={(event) =>
+        api.overlays.popover(event.currentTarget, (close) => <WorkerActions {...props} close={close} />, {
+          cls: "companion-worker-pop",
+          side: "bottom",
+          align: "end",
+          toggle: true,
+          focus: false,
+        })
+      }
+    >
+      <Icon name={variant === "chat" ? "more" : "reply"} cls={variant === "chat" ? "sm" : "xs"} />
+      {variant === "matter" ? label : null}
+    </button>
   );
 }
 
@@ -183,24 +223,7 @@ export function CompanionWorkerCard(props: WorkerCardProps) {
       >
         {label}
       </button>
-      <button
-        type="button"
-        className="ibtn companion-worker-more"
-        aria-haspopup="dialog"
-        aria-label={t("common.more")}
-        data-tip={t("common.more")}
-        onClick={(e) =>
-          api.overlays.popover(e.currentTarget, (close) => <WorkerActions {...props} close={close} />, {
-            cls: "companion-worker-pop",
-            side: "bottom",
-            align: "end",
-            toggle: true,
-            focus: false,
-          })
-        }
-      >
-        <Icon name="more" cls="sm" />
-      </button>
+      <WorkerActionsButton {...props} variant="chat" />
     </fieldset>
   );
 }

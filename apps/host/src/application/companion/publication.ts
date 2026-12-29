@@ -82,7 +82,7 @@ export interface PublicationCallbacks {
     turnId: string,
   ) => void;
   hasWorkerFollowUp?: (workerId: string) => boolean;
-  onChoiceAnswered?: (companionId: string, text: string, matterId: string | null) => Promise<void> | void;
+  enqueueChoice?: (send: CommandOf<"companion.send"> & { mode: "queue" }) => { turnId: string };
   onMessagePublished?: (message: CompanionPublicMessage) => Promise<void> | void;
 }
 
@@ -427,34 +427,33 @@ export class CompanionPublicationService {
   }
 
   answerChoice(cmd: CommandOf<"companion.choice.answer">): { messageId: string; choiceId: string } {
-    this.registry.requireCompanion(cmd.companionId);
-    const msg = this.repo.companionMessage(cmd.messageId);
-    if (!msg || msg.companionId !== cmd.companionId) {
-      throw new CommandError("not_found", `Companion message not found: ${cmd.messageId}`);
-    }
-    const targetChoice = msg.choices.find((c) => c.id === cmd.choiceId);
-    if (!targetChoice) {
-      throw new CommandError("not_found", `Choice not found: ${cmd.choiceId}`);
-    }
-
-    const updatedMsg: CompanionPublicMessage = {
-      ...msg,
-      choices: msg.choices.map((c) => ({ ...c, chosen: c.id === cmd.choiceId })),
-    };
-
-    this.repo.write(() => {
-      this.repo.saveCompanionMessage(updatedMsg);
+    const enqueue = this.callbacks.enqueueChoice;
+    if (!enqueue) throw new CommandError("invalid_state", "Companion dispatcher unavailable");
+    return this.repo.write(() => {
+      this.registry.requireCompanion(cmd.companionId);
+      const msg = this.repo.companionMessage(cmd.messageId);
+      if (!msg || msg.companionId !== cmd.companionId) {
+        throw new CommandError("not_found", `Companion message not found: ${cmd.messageId}`);
+      }
+      const selected = msg.choices.find((choice) => choice.id === cmd.choiceId);
+      if (!selected) throw new CommandError("not_found", `Choice not found: ${cmd.choiceId}`);
+      if (msg.choices.some((choice) => choice.chosen)) {
+        throw new CommandError("conflict", "This question was already answered");
+      }
+      this.repo.saveCompanionMessage({
+        ...msg,
+        choices: msg.choices.map((choice) => ({ ...choice, chosen: choice === selected })),
+      });
+      enqueue({
+        type: "companion.send",
+        commandId: cmd.commandId,
+        companionId: cmd.companionId,
+        text: selected.label,
+        matterId: msg.matterId,
+        mode: "queue",
+      });
+      return { messageId: msg.messageId, choiceId: selected.id };
     });
-
-    if (this.callbacks.onChoiceAnswered) {
-      void Promise.resolve(this.callbacks.onChoiceAnswered(cmd.companionId, targetChoice.label, msg.matterId)).catch(
-        (err) => {
-          console.error("[companion-publication] choice answer dispatch failed:", err);
-        },
-      );
-    }
-
-    return { messageId: msg.messageId, choiceId: targetChoice.id };
   }
 
   getPublishReceipt(companionId: string, opId: string) {
@@ -501,19 +500,22 @@ export class CompanionPublicationService {
 
   createMatter(cmd: CommandOf<"companion.matter.create">): CompanionMatter {
     const companion = this.registry.checkAvailability(cmd.companionId, { throwIfUnavailable: true });
-    const baseSlug = sanitizeCompanionSlug(cmd.slug ?? cmd.title, "matter");
+    // Truncation can leave a separator at the end. Keep the generated slug valid
+    // and never write a new matter over an existing record or a recovered note.
+    const baseSlug = sanitizeCompanionSlug(cmd.slug ?? cmd.title, "matter").replace(/-$/, "");
     let slug = baseSlug;
-    if (this.repo.companionMatterBySlug(companion.companionId, slug)) {
-      if (cmd.slug) {
+    for (let suffix = 2; ; suffix++) {
+      const taken = this.repo.companionMatterBySlug(companion.companionId, slug);
+      if (!taken) {
+        const target = assertCompanionPathContained(companion.workspacePath, `matters/${slug}/MATTER.md`, {
+          allowMissing: true,
+        });
+        if (!existsSync(target.absPath)) break;
+      }
+      if (cmd.slug || suffix >= 1000) {
         throw new CommandError("conflict", `Matter slug "${slug}" already exists`);
       }
-      for (let i = 2; i < 1000; i++) {
-        const candidate = `${baseSlug.slice(0, Math.max(1, 80 - String(i).length - 1))}-${i}`;
-        if (!this.repo.companionMatterBySlug(companion.companionId, candidate)) {
-          slug = candidate;
-          break;
-        }
-      }
+      slug = `${baseSlug}-${suffix}`;
     }
 
     const ts = this.now();

@@ -2978,7 +2978,9 @@ function SplitPaneStart({ dest, paneId, focused }: { dest: DestDef; paneId: stri
     if (items.length) items.push({ sep: true });
     items.push({ label: t("shell.openContent"), icon: "search", run: () => api.openPalette("content", { paneId }) });
   } else if (!items.length) {
-    const key = dest.tabs?.seed(api.host.getState(), api.ui.getState().ws)[0];
+    const ui = api.ui.getState();
+    const target = dest.id === "companion" ? (ui.selectedCompanionRef?.companionId ?? null) : ui.ws;
+    const key = dest.tabs?.seed(api.host.getState(), target)[0];
     if (key) {
       items.push({
         label: t("shell.openDest", { name: t(dest.label) }),

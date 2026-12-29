@@ -140,13 +140,15 @@ const COMPANION_VIEW_NAV = [
 }>;
 
 function resolveCompanionIdForGroup(host: HostState, targetCompanionId: string | null): string | null {
+  // A create receipt can precede its catalog event. A scoped group must never
+  // persist the primary Companion's chat while its own summary is loading.
+  if (targetCompanionId) return targetCompanionId;
   const list = host.allCompanions ?? host.companions ?? [];
-  if (targetCompanionId && list.some((p) => p.companionId === targetCompanionId)) return targetCompanionId;
   const primary =
     list.find((p) => p.companionId === host.primaryCompanionId && p.status !== "archived") ??
     list.find((p) => p.status !== "archived") ??
     list[0];
-  return primary?.companionId ?? targetCompanionId ?? null;
+  return primary?.companionId ?? null;
 }
 
 function seedCompanionGroup(host: HostState, targetCompanionId: string | null): string[] {

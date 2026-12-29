@@ -49,6 +49,7 @@ import type { OrchestrationService } from "./agents/orchestration.ts";
 import { expireMessageQuestions, messageReplyText, resolveQuestion, sameQuestionSession } from "./agents/questions.ts";
 import { type AgentRuntime, RuntimeError, type TurnStartMeta } from "./agents/runtime.ts";
 import { CommandError } from "./command-error.ts";
+import { COMPANION_DELIVERY_KEY, type CompanionDelivery } from "./companion/delivery.ts";
 import type { LibraryCatalogService } from "./library/catalog.ts";
 import { changeLibrary } from "./library.ts";
 import type { NotificationService } from "./notifications.ts";
@@ -71,7 +72,7 @@ export interface CommandContext {
   toolOutputs?: ToolOutputStore;
   hostId: string;
   hostName?: string;
-  companion?: CompanionHostModule;
+  companion?: CompanionHostModule & CompanionDelivery;
   specs?: SpecService;
   worktrees?: WorktreeService;
   worktreeDiscovery?: WorktreeDiscoveryService;
@@ -135,6 +136,10 @@ function sameBinding(a: Binding, b: Binding): boolean {
   return a.authorityId === b.authorityId && a.digest === b.digest;
 }
 
+function isCompanionDelivery(cmd: Command): boolean {
+  return cmd.type === "companion.send" || cmd.type === "companion.choice.answer";
+}
+
 function conflict(commandId: string, at: number): Receipt {
   return {
     commandId,
@@ -149,6 +154,23 @@ function conflict(commandId: string, at: number): Receipt {
 }
 
 export function executeCommand(ctx: CommandContext, cmd: Command): Promise<Receipt> {
+  // A device may lose operate access while a delivery is pending or retained.
+  const actor = ctx.authority;
+  if (
+    isCompanionDelivery(cmd) &&
+    (actor?.deviceGrant || actor?.workspaceIds || actor?.capabilities) &&
+    !actor.agentPrincipal &&
+    !actor.companionPrincipal &&
+    !(actor.deviceGrant?.capabilities ?? actor.capabilities)?.includes("operate")
+  ) {
+    return Promise.resolve({
+      commandId: cmd.commandId,
+      status: "rejected",
+      result: null,
+      error: { code: "forbidden", message: "Device grant is missing operate capability" },
+      at: (ctx.now ?? Date.now)(),
+    });
+  }
   let pending = inFlight.get(ctx.repo);
   if (!pending) {
     pending = new Map();
@@ -348,6 +370,10 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
   const { commandId } = cmd;
   const now = ctx.now ?? Date.now;
   const accept = (result: Result): Receipt => ({ commandId, status: "accepted", result, error: null, at: now() });
+  const bind = () => {
+    repo.bindReceipt(commandId, binding.authorityId, binding.digest);
+    if (isCompanionDelivery(cmd)) repo.setKv?.(COMPANION_DELIVERY_KEY + commandId, true, now());
+  };
   let reserved = false;
   try {
     const live =
@@ -363,7 +389,7 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
           ? (repo.receipt(commandId) ?? conflict(commandId, now()))
           : conflict(commandId, now());
       }
-      repo.bindReceipt(commandId, binding.authorityId, binding.digest);
+      bind();
       live?.check();
       const result = apply(ctx, live?.input ?? cmd, now, live ? { protectedInput: live.protectedInput } : undefined);
       if (typeof result === "function") {
@@ -415,7 +441,7 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
     if (reserved) repo.finishReceipt(receipt);
     else
       repo.write(() => {
-        repo.bindReceipt(commandId, binding.authorityId, binding.digest);
+        bind();
         repo.saveReceipt(receipt);
       });
     return receipt;
@@ -617,6 +643,11 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
       if (cmd.type === "companion.permission.answer" && (ctx.authority?.agentPrincipal || companionPrincipal)) {
         throw new CommandError("forbidden", "Native permission approvals require a human operator");
       }
+      if (cmd.type === "companion.choice.answer") {
+        const result = companion.answerChoice(cmd);
+        ctx.notifications?.markAllRead({ companionId: cmd.companionId });
+        return result;
+      }
       return async () => {
         const result = await companion.handleCommand(cmd, {
           authorityId,
@@ -627,7 +658,6 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           cmd.type === "companion.markRead" ||
           cmd.type === "companion.send" ||
           cmd.type === "companion.permission.answer" ||
-          cmd.type === "companion.choice.answer" ||
           cmd.type === "companion.archive"
         ) {
           ctx.notifications?.markAllRead({ companionId: cmd.companionId });

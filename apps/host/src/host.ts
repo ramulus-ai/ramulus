@@ -1243,6 +1243,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const agentAccess = new AgentAccessService({
     repo,
     hostId,
+    dataEpoch,
     hostName: config.hostName,
     hostOrigin,
     agentSocketPath: () => agentSocketPath,
@@ -1886,9 +1887,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         companion.onRemoteCompanionDelegationEvent(peerHostId, delegation),
       );
     },
-    onRemoteCompanionCatalogChanged: (peerHostId) => {
-      companion.onPeerOnline(peerHostId);
-    },
+    onRemoteCompanionCatalogChanged: (peerHostId) => companion.onRemoteCompanionCatalogChanged(peerHostId),
+    onPeerOnline: (peerHostId) => companion.onPeerOnline(peerHostId),
     ...(options.peerRouteFetch ? { routeFetch: options.peerRouteFetch } : {}),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });

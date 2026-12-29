@@ -288,6 +288,31 @@ function makeCompanionMatter(
   };
 }
 
+function makeRelayDelegation(delegationId: string, overrides?: Partial<CompanionDelegation>): CompanionDelegation {
+  return {
+    delegationId,
+    coordinationId: null,
+    fromCompanion: { hostId: "host-a", dataEpoch: "ep-a", companionId: "companion-a" },
+    toCompanion: { hostId: "host-b", dataEpoch: "ep-b", companionId: "companion-b" },
+    transportMode: "client_relay",
+    title: "Check",
+    brief: "Do check",
+    matterId: null,
+    attachments: [],
+    status: "pending_delivery",
+    version: 1,
+    cancelRequested: false,
+    resultSummary: null,
+    needsInputPrompt: null,
+    resultArtifacts: [],
+    wakeDispatchedVersion: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+    endedAt: null,
+    ...overrides,
+  };
+}
+
 function makeSnapshot(
   hostId: string,
   opts?: {
@@ -1026,31 +1051,6 @@ describe("Gate 2 Regression: HostDirectory client_relay edge cases", () => {
     return { dir, cmdsA, cmdsB, cmdsC, ctrlA: () => ctrlA, ctrlB: () => ctrlB, ctrlC: () => ctrlC };
   }
 
-  function makeRelayDelegation(delegationId: string, overrides?: Partial<CompanionDelegation>): CompanionDelegation {
-    return {
-      delegationId,
-      coordinationId: null,
-      fromCompanion: { hostId: "host-a", dataEpoch: "ep-a", companionId: "companion-a" },
-      toCompanion: { hostId: "host-b", dataEpoch: "ep-b", companionId: "companion-b" },
-      transportMode: "client_relay",
-      title: "Check",
-      brief: "Do check",
-      matterId: null,
-      attachments: [],
-      status: "pending_delivery",
-      version: 1,
-      cancelRequested: false,
-      resultSummary: null,
-      needsInputPrompt: null,
-      resultArtifacts: [],
-      wakeDispatchedVersion: 0,
-      createdAt: 1000,
-      updatedAt: 1000,
-      endedAt: null,
-      ...overrides,
-    };
-  }
-
   it("classifies local vs client_relay accurately from a secondary originHostId in delegationTargets(originHostId)", async () => {
     const ctx = await setupThreeHosts({ allowCrossA: true, allowCrossB: true });
     const fromB = await ctx.dir.client.companion!.delegationTargets("host-b");
@@ -1185,6 +1185,10 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
     const delayed = new Promise<void>((resolve) => {
       release = resolve;
     });
+    let finishLists!: () => void;
+    const delayedLists = new Promise<void>((resolve) => {
+      finishLists = resolve;
+    });
     const reads: string[] = [];
     const fetchMock: typeof globalThis.fetch = async (input) => {
       const path = new URL(String(input)).pathname;
@@ -1199,10 +1203,10 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
           }),
           { headers: { "content-type": "text/event-stream" } },
         );
-      if (path.endsWith("/workers")) {
+      if (path.endsWith("/workers") || path.endsWith("/delegations") || path.endsWith("/matters")) {
         reads.push(path);
-        await delayed;
-        return Response.json([]);
+        await (path.endsWith("/workers") ? delayed : delayedLists);
+        return Response.json(path.endsWith("/matters") ? [makeCompanionMatter(companionId, "m1")] : []);
       }
       if (path.endsWith("/turns") || path.endsWith("/permissions")) {
         reads.push(path);
@@ -1279,20 +1283,47 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
       await vi.waitFor(() => expect(store.getState().seq).toBe(16));
       release();
       await loads;
+      // Keep each batch below the HTTP read limit so every response can be delayed independently.
+      const lists = Promise.all([
+        store.loadCompanionMatters!(companionId),
+        store.loadCompanionMatters!(companionId),
+        store.loadCompanionDelegations!(companionId),
+        store.loadCompanionDelegations!(companionId),
+        store.loadCompanionDelegations!("other"),
+      ]);
+      await vi.waitFor(() => expect(reads.length).toBe(6));
+      emit({ seq: 17, type: "companion.matter.upserted", matter: makeCompanionMatter(companionId, "m1", "blocked") });
+      emit({
+        seq: 18,
+        type: "companion.delegation.upserted",
+        delegation: makeRelayDelegation("reply", {
+          fromCompanion: { hostId, companionId, dataEpoch: "ep" },
+          status: "needs_input",
+        }),
+      });
+      await vi.waitFor(() => expect(store.getState().seq).toBe(18));
+      finishLists();
+      await lists;
       const state = store.getState();
-      expect(reads).toHaveLength(3);
+      expect(reads).toHaveLength(6);
+      expect(state.companionMatters?.[companionId]).toMatchObject([{ matterId: "m1", status: "blocked" }]);
+      expect(state.companionDelegations?.[companionId]).toMatchObject([
+        { delegationId: "reply", status: "needs_input" },
+      ]);
+      expect(state.companionDelegations?.other).toEqual([]);
       expect(state.companionWorkers?.[companionId]).toMatchObject([
         { workerId: "w1", originMessageId: "m1", status: "stopped" },
       ]);
       expect(state.companionTurns?.[companionId]?.find((r) => r.turnId === turn.turnId)?.status).toBe("running");
       expect(state.companionPhases?.[companionId]?.turnId).toBe("running");
       expect(state.companionPermissions?.[companionId]).toEqual([]);
-      emit({ seq: 17, type: "companion.turn.upserted", turn: { ...turn, status: "completed", endedAt: 1100 } });
+      emit({ seq: 19, type: "companion.turn.upserted", turn: { ...turn, status: "completed", endedAt: 1100 } });
       emit({ ...waiting, phase: "thinking" });
-      await vi.waitFor(() => expect(store.getState().seq).toBe(17));
+      await vi.waitFor(() => expect(store.getState().seq).toBe(19));
       expect(store.getState().companionPhases?.[companionId]).toBeUndefined();
     } finally {
       release();
+      finishLists();
       store.dispose!();
     }
   });

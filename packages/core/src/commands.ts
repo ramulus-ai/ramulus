@@ -700,9 +700,16 @@ export const Command = z
       refs: z.array(CompanionMessageRef).max(32).optional(),
       matterId: Id.nullable().optional(),
       mode: z.enum(["queue", "steer"]).default("queue"),
+      /** Queue instead if this turn is no longer accepting follow-ups. */
+      expectedTurnId: Id.optional(),
     }),
     cmd("companion.turn.cancel", { companionId: Id, turnId: Id, withdrawMessage: z.boolean().optional() }),
-    cmd("companion.turn.retry", { companionId: Id, turnId: Id }),
+    cmd("companion.turn.retry", {
+      companionId: Id,
+      turnId: Id,
+      /** Explicit consent to repeat an unresolved action after this operator's status check. */
+      confirmedCheckId: z.string().min(8).optional(),
+    }),
     cmd("companion.turn.check", { companionId: Id, turnId: Id }),
     cmd("companion.permission.answer", {
       companionId: Id,

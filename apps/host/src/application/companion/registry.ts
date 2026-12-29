@@ -1,10 +1,11 @@
 // Multi-Companion registry: first-run Default Companion bootstrap, CRUD, Default Companion transfer/succession,
 // safe delete (allowing 0 Companions across restarts), open custom directory bind/unbind with collision guards,
 // workspace_unavailable protection, workspace grants, library bindings, and CompanionNotificationRule persistence.
-import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
+  COMPANION_MANAGED_BEGIN,
   getCompanionAccessory,
   getCompanionColorway,
   getCompanionSpecies,
@@ -25,7 +26,12 @@ import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { CommandStore } from "../ports.ts";
 import type { CompanionDefaultsService } from "./defaults.ts";
-import { type CompanionWorkspaceSyncService, companionStateDir } from "./workspace-sync.ts";
+import {
+  assertCompanionPathContained,
+  type CompanionWorkspaceSyncService,
+  companionDirectoryId,
+  companionStateDir,
+} from "./workspace-sync.ts";
 
 function canonicalizeConstraintPath(raw: string): string {
   const abs = resolve(raw);
@@ -85,9 +91,14 @@ function canonicalizeTargetDirectory(rawPath: string, initializeIfMissing: boole
 
 const COMPANION_BOOTSTRAPPED_KV_KEY = "companion.bootstrapped";
 
+type DirectoryOwner = { companionId: string; managed: boolean };
+
+type Teardown = { action: "archive" } | { action: "delete"; deleteFiles: boolean };
+
 export interface CompanionLifecycleCallbacks {
   onCompanionSessionInvalidate?: (companionId: string, reason: string) => void;
-  onCompanionTeardown?: (companionId: string) => void;
+  onCompanionTeardown?: (companionId: string, teardown: Teardown) => void;
+  onCompanionRestored?: (companionId: string) => void;
 }
 
 export class CompanionRegistryService {
@@ -123,6 +134,104 @@ export class CompanionRegistryService {
 
   attachLifecycleCallbacks(callbacks: CompanionLifecycleCallbacks): void {
     this.callbacks = callbacks;
+  }
+
+  private requireSlot(defaults: HostCompanionDefaults): void {
+    const activeCount = this.repo.companions().filter((p) => p.status !== "archived").length;
+    if (activeCount >= defaults.maxHostCompanionSlots) {
+      throw new CommandError(
+        "slot_limit",
+        `Host Companion slot limit reached (${defaults.maxHostCompanionSlots}); archive or delete an unused Companion first`,
+      );
+    }
+  }
+
+  private availableStatus(companion: CompanionInstanceConfig): "active" | "paused" {
+    return companion.status === "paused" || this.repo.getKv?.(`companion.paused.${companion.companionId}`) === true
+      ? "paused"
+      : "active";
+  }
+
+  /** A return to an earlier directory starts a new binding, even on the same filesystem. */
+  memoryScope(companion: CompanionInstanceConfig): string {
+    const binding = this.repo.getKv?.<string>(`companion.binding.${companion.companionId}`) ?? "initial";
+    return companionDirectoryId(companion.workspacePath, binding);
+  }
+
+  private directoryOwner(path: string): DirectoryOwner | null {
+    const key = `companion.directory.${companionDirectoryId(path)}`;
+    return this.repo.getKv?.<DirectoryOwner>(key) ?? null;
+  }
+
+  /** Retain ownership when files outlive their registry row. Never write an identity into user files. */
+  private rememberDirectory(companion: CompanionInstanceConfig, rebound = false): void {
+    const ownerKey = `companion.directory.${companionDirectoryId(companion.workspacePath)}`;
+    const prior = this.repo.getKv?.<DirectoryOwner>(ownerKey);
+    if (prior && prior.companionId !== companion.companionId) {
+      throw new CommandError("path_collision", "Directory belongs to another Companion");
+    }
+    if (!prior) {
+      this.repo.setKv?.(ownerKey, { companionId: companion.companionId, managed: !companion.isCustomDirectory });
+    }
+    const key = `companion.binding.${companion.companionId}`;
+    if (rebound || !this.repo.getKv?.(key)) this.repo.setKv?.(key, newId("binding"));
+  }
+
+  private workspaceIssue(companion: CompanionInstanceConfig): string | null {
+    try {
+      const owner = this.directoryOwner(companion.workspacePath);
+      if (owner && owner.companionId !== companion.companionId) return "Directory belongs to another Companion";
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : "Companion directory is unavailable";
+    }
+  }
+
+  private customDirectory(path: string, initializeIfMissing: boolean, current?: CompanionInstanceConfig): string {
+    const target = canonicalizeTargetDirectory(path, initializeIfMissing);
+    this.validateDirectoryCandidate(target, current?.companionId);
+    if (!existsSync(target)) return target;
+    const owner = this.directoryOwner(target);
+    if (owner && owner.companionId !== current?.companionId) {
+      throw new CommandError("path_collision", "Directory belongs to another Companion");
+    }
+    if (owner || target === current?.workspacePath) return target;
+    // Explicit binding still accepts user-authored files. A legacy managed block without
+    // a matching Host record is ambiguous and requires a separate recovery decision.
+    const agents = assertCompanionPathContained(target, "AGENTS.md", { allowMissing: true });
+    if (existsSync(agents.absPath) && readFileSync(agents.absPath, "utf8").includes(COMPANION_MANAGED_BEGIN)) {
+      throw new CommandError("path_collision", "Cannot verify the owner of this Companion workspace");
+    }
+    return target;
+  }
+
+  private managedDirectory(slug: string, companionId: string, restoring = false): string {
+    mkdirSync(this.companionsDir, { recursive: true });
+    const root = realpathSync(this.companionsDir);
+    const candidates = [join(root, slug), join(root, `${slug}-${companionId}`)];
+    if (restoring) {
+      for (const path of candidates) {
+        if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) continue;
+        const owner = this.directoryOwner(path);
+        if (owner?.managed && owner.companionId === companionId) {
+          this.validateDirectoryCandidate(path, companionId);
+          return path;
+        }
+      }
+    }
+    // Keep the customary slug on first use. Exclusive creation also skips orphaned
+    // workspaces, unrelated folders and symlinks left at the old location.
+    for (const path of candidates) {
+      if (lstatSync(path, { throwIfNoEntry: false })) continue;
+      this.validateDirectoryCandidate(path, companionId);
+      try {
+        mkdirSync(path, { mode: 0o700 });
+        return path;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
+    }
+    throw new CommandError("path_collision", "No unused managed Companion directory available");
   }
 
   private validateDirectoryCandidate(canonicalPath: string, excludeCompanionId?: string): void {
@@ -177,6 +286,14 @@ export class CompanionRegistryService {
       const existingPrimary = this.repo.primaryCompanion();
       this.repo.write(() => {
         this.defaults.ensureInitialized();
+        // Preserve existing registrations on upgrade. Never adopt an unregistered
+        // directory by slug or re-claim a replacement directory on a later boot.
+        for (const companion of existingCompanions) {
+          if (companion.status === "paused") this.repo.setKv?.(`companion.paused.${companion.companionId}`, true);
+          if (!this.repo.getKv?.(`companion.binding.${companion.companionId}`) && !this.workspaceIssue(companion)) {
+            this.rememberDirectory(companion);
+          }
+        }
         this.repo.setKv?.(COMPANION_BOOTSTRAPPED_KV_KEY, true, ts);
       });
       if (existingPrimary && existingPrimary.status !== "archived") {
@@ -208,20 +325,19 @@ export class CompanionRegistryService {
 
     // Only the first bootstrap chooses the new mode. Reconstructing missing settings must preserve Ask.
     const defaults = this.repo.write(() => this.defaults.ensureInitialized(DEFAULT_COMPANION_PERMISSION_MODE));
-    const managedDir = resolve(this.companionsDir, "ramulus");
-    let canonicalDir = managedDir;
+    const companionId = newId("companion");
+    let canonicalDir = resolve(this.companionsDir, `ramulus-${companionId}`);
     let status: CompanionInstanceConfig["status"] = "active";
     let unavailableReason: string | null = null;
     try {
-      mkdirSync(managedDir, { recursive: true });
-      canonicalDir = realpathSync(managedDir);
+      canonicalDir = this.managedDirectory("ramulus", companionId);
     } catch (err) {
       status = "workspace_unavailable";
       unavailableReason = `Default Companion directory unavailable: ${err instanceof Error ? err.message : String(err)}`;
     }
 
     let companion = createDefaultCompanionInstanceConfig({
-      companionId: newId("companion"),
+      companionId,
       hostId: this.hostId,
       dataEpoch: this.dataEpoch,
       workspacePath: canonicalDir,
@@ -256,6 +372,7 @@ export class CompanionRegistryService {
     }
 
     this.repo.write(() => {
+      if (companion.status === "active") this.rememberDirectory(companion);
       this.repo.saveCompanion(companion, { emit: false });
       this.repo.setKv?.(COMPANION_BOOTSTRAPPED_KV_KEY, true, ts);
     });
@@ -296,19 +413,8 @@ export class CompanionRegistryService {
       return companion;
     }
 
-    let available = false;
-    let reason: string | null = null;
-    try {
-      if (existsSync(companion.workspacePath) && statSync(companion.workspacePath).isDirectory()) {
-        available = true;
-      } else {
-        reason = "Companion directory is missing or unmounted";
-      }
-    } catch (err) {
-      reason = err instanceof Error ? err.message : "Companion directory is unavailable";
-    }
-
-    if (!available) {
+    const reason = this.workspaceIssue(companion);
+    if (reason) {
       if (companion.status !== "workspace_unavailable" || companion.workspaceUnavailableReason !== reason) {
         const updated: CompanionInstanceConfig = {
           ...companion,
@@ -319,24 +425,17 @@ export class CompanionRegistryService {
         };
         this.repo.write(() => this.repo.saveCompanion(updated));
         this.callbacks.onCompanionSessionInvalidate?.(companion.companionId, "workspace_unavailable");
-        if (opts.throwIfUnavailable) {
-          throw new CommandError("workspace_unavailable", reason ?? "Companion workspace is unavailable");
-        }
+        if (opts.throwIfUnavailable) throw new CommandError("workspace_unavailable", reason);
         return updated;
       }
-      if (opts.throwIfUnavailable) {
-        throw new CommandError(
-          "workspace_unavailable",
-          companion.workspaceUnavailableReason ?? "Companion workspace is unavailable",
-        );
-      }
+      if (opts.throwIfUnavailable) throw new CommandError("workspace_unavailable", reason);
       return companion;
     }
 
     if (companion.status === "workspace_unavailable") {
       const restored: CompanionInstanceConfig = {
         ...companion,
-        status: "active",
+        status: this.availableStatus(companion),
         workspaceUnavailableReason: null,
         updatedAt: this.now(),
       };
@@ -349,13 +448,7 @@ export class CompanionRegistryService {
 
   createCompanion(cmd: CommandOf<"companion.create">): { companionId: string; slug: string; workspacePath: string } {
     const defaults = this.defaults.get();
-    const activeCount = this.repo.companions().filter((p) => p.status !== "archived").length;
-    if (activeCount >= defaults.maxHostCompanionSlots) {
-      throw new CommandError(
-        "slot_limit",
-        `Host Companion slot limit reached (${defaults.maxHostCompanionSlots}); archive or delete an unused Companion first`,
-      );
-    }
+    this.requireSlot(defaults);
 
     let slug: string;
     if (cmd.slug) {
@@ -369,12 +462,12 @@ export class CompanionRegistryService {
 
     const customWorkspacePath = cmd.workspacePath?.trim();
     const isCustomDirectory = Boolean(customWorkspacePath);
-    const rawTargetDir = customWorkspacePath || resolve(this.companionsDir, slug);
-    const canonicalPath = canonicalizeTargetDirectory(rawTargetDir, true);
-    this.validateDirectoryCandidate(canonicalPath);
+    const companionId = newId("companion");
+    const canonicalPath = customWorkspacePath
+      ? this.customDirectory(customWorkspacePath, true)
+      : this.managedDirectory(slug, companionId);
 
     const ts = this.now();
-    const companionId = newId("companion");
     const hasActivePrimary = this.repo.companions().some((p) => p.isPrimary && p.status !== "archived");
     const shouldBePrimary = cmd.isPrimary === true || !hasActivePrimary;
     const base = createDefaultCompanionInstanceConfig({
@@ -435,6 +528,8 @@ export class CompanionRegistryService {
     next = { ...next, runtimeRevision: synced.runtimeRevision, memoryRevision: synced.memoryRevision };
 
     this.repo.write(() => {
+      this.requireSlot(this.defaults.get());
+      this.rememberDirectory(next);
       if (next.isPrimary) {
         for (const existing of this.repo.companions()) {
           if (existing.isPrimary) {
@@ -556,7 +651,7 @@ export class CompanionRegistryService {
       updatedAt: this.now(),
     };
 
-    if (existsSync(next.workspacePath)) {
+    if (!this.workspaceIssue(next)) {
       const synced = this.sync.syncWorkspace(next, defaults, {
         updateSoulFromPersona: Boolean(patch.persona),
       });
@@ -565,7 +660,7 @@ export class CompanionRegistryService {
         runtimeRevision: synced.runtimeRevision,
         memoryRevision: synced.memoryRevision,
         ...(next.status === "workspace_unavailable"
-          ? { status: "active" as const, workspaceUnavailableReason: null }
+          ? { status: this.availableStatus(next), workspaceUnavailableReason: null }
           : {}),
       };
     }
@@ -647,7 +742,10 @@ export class CompanionRegistryService {
       nativeSessionState: "dormant",
       updatedAt: this.now(),
     };
-    this.repo.write(() => this.repo.saveCompanion(next));
+    this.repo.write(() => {
+      this.repo.setKv?.(`companion.paused.${companionId}`, true);
+      this.repo.saveCompanion(next);
+    });
     return { companionId, status: next.status };
   }
 
@@ -656,23 +754,17 @@ export class CompanionRegistryService {
     if (companion.status === "archived") {
       throw new CommandError("invalid_state", "Unarchive the Companion before resuming");
     }
-    if (!existsSync(companion.workspacePath) || !statSync(companion.workspacePath).isDirectory()) {
-      const unavailable: CompanionInstanceConfig = {
-        ...companion,
-        status: "workspace_unavailable",
-        workspaceUnavailableReason: "Companion directory is missing or unmounted",
-        updatedAt: this.now(),
-      };
-      this.repo.write(() => this.repo.saveCompanion(unavailable));
-      throw new CommandError("workspace_unavailable", "Companion directory is unavailable");
-    }
+    this.checkAvailability(companionId, { throwIfUnavailable: true });
     const next: CompanionInstanceConfig = {
       ...companion,
       status: "active",
       workspaceUnavailableReason: null,
       updatedAt: this.now(),
     };
-    this.repo.write(() => this.repo.saveCompanion(next));
+    this.repo.write(() => {
+      this.repo.setKv?.(`companion.paused.${companionId}`, false);
+      this.repo.saveCompanion(next);
+    });
     return { companionId, status: next.status };
   }
 
@@ -681,24 +773,23 @@ export class CompanionRegistryService {
     archived: boolean,
   ): { companionId: string; status: string; nextPrimaryCompanionId: string | null } {
     const companion = this.requireCompanion(companionId);
-    if (archived) {
-      this.callbacks.onCompanionTeardown?.(companionId);
+    if (archived === (companion.status === "archived")) {
+      return { companionId, status: companion.status, nextPrimaryCompanionId: null };
     }
     const ts = this.now();
-    const nextStatus: CompanionInstanceConfig["status"] = archived
-      ? "archived"
-      : existsSync(companion.workspacePath)
-        ? "active"
-        : "workspace_unavailable";
+    const reason = archived ? null : this.workspaceIssue(companion);
+    const nextStatus = archived ? "archived" : reason ? "workspace_unavailable" : this.availableStatus(companion);
 
     let nextPrimaryCompanionId: string | null = null;
     this.repo.write(() => {
+      if (!archived) this.requireSlot(this.defaults.get());
       const hasOtherActivePrimary = this.repo
         .companions()
         .some((p) => p.companionId !== companionId && p.isPrimary && p.status !== "archived");
       const next: CompanionInstanceConfig = {
         ...companion,
         status: nextStatus,
+        workspaceUnavailableReason: reason,
         isPrimary: archived ? false : companion.isPrimary || !hasOtherActivePrimary,
         nativeSessionState: archived ? "dormant" : companion.nativeSessionState,
         ...(archived ? { nativeRef: null, nativeSessionConfigHash: null } : {}),
@@ -714,6 +805,8 @@ export class CompanionRegistryService {
       } else if (!archived && next.isPrimary) {
         nextPrimaryCompanionId = next.companionId;
       }
+      if (archived) this.callbacks.onCompanionTeardown?.(companionId, { action: "archive" });
+      else this.callbacks.onCompanionRestored?.(companionId);
     });
     return { companionId, status: nextStatus, nextPrimaryCompanionId };
   }
@@ -729,7 +822,14 @@ export class CompanionRegistryService {
     }
 
     // 1. Tear down live sessions / workers / tokens
-    this.callbacks.onCompanionTeardown?.(companionId);
+    const shouldDeleteDir =
+      !companion.isCustomDirectory &&
+      deleteFiles &&
+      authorityId === null &&
+      lstatSync(companion.workspacePath, { throwIfNoEntry: false })?.isDirectory() === true &&
+      dirname(realpathSync(companion.workspacePath)) === canonicalizeConstraintPath(this.companionsDir) &&
+      this.directoryOwner(companion.workspacePath)?.companionId === companionId;
+    this.callbacks.onCompanionTeardown?.(companionId, { action: "delete", deleteFiles: shouldDeleteDir });
 
     // 2-3. Cancel active delegations, delete SQLite rows (cascades child Companion tables + schedules/work_runs),
     // and auto-transfer Default Companion status to the next active Companion if any remains.
@@ -768,95 +868,57 @@ export class CompanionRegistryService {
     }
 
     // 5. Delete <companionDir> ONLY when managed (!isCustomDirectory) and explicitly requested by local operator
-    const shouldDeleteDir = !companion.isCustomDirectory && deleteFiles && authorityId === null;
-    if (shouldDeleteDir && existsSync(companion.workspacePath)) {
-      const managedRoot = canonicalizeConstraintPath(this.companionsDir);
-      const targetReal = canonicalizeConstraintPath(companion.workspacePath);
-      if (targetReal.startsWith(`${managedRoot}${sep}`) && targetReal !== managedRoot) {
-        rmSync(targetReal, { recursive: true, force: true });
-      }
+    if (shouldDeleteDir) {
+      rmSync(companion.workspacePath, { recursive: true, force: true });
     }
 
     return { deletedCompanionId: companionId, deletedFiles: shouldDeleteDir, nextPrimaryCompanionId };
   }
 
-  bindDirectory(cmd: CommandOf<"companion.bindDirectory">): {
-    companionId: string;
-    workspacePath: string;
-    runtimeRevision: string | null;
-    memoryRevision: string | null;
-  } {
+  bindDirectory(cmd: CommandOf<"companion.bindDirectory">) {
     const companion = this.requireCompanion(cmd.companionId);
-    const canonicalPath = canonicalizeTargetDirectory(cmd.path, cmd.initializeIfMissing);
-    this.validateDirectoryCandidate(canonicalPath, companion.companionId);
-
-    this.callbacks.onCompanionSessionInvalidate?.(companion.companionId, "directory_rebound");
-    const defaults = this.defaults.get();
-
-    let next: CompanionInstanceConfig = {
-      ...companion,
-      workspacePath: canonicalPath,
-      isCustomDirectory: true,
-      status: companion.status === "workspace_unavailable" ? "active" : companion.status,
-      workspaceUnavailableReason: null,
-      nativeSessionState: "dormant",
-      nativeRef: null,
-      nativeSessionConfigHash: null,
-      updatedAt: this.now(),
-    };
-
-    const synced = this.sync.syncWorkspace(next, defaults, { initializeIfMissing: cmd.initializeIfMissing });
-    next = { ...next, runtimeRevision: synced.runtimeRevision, memoryRevision: synced.memoryRevision };
-
-    this.repo.write(() => this.repo.saveCompanion(next));
-    this.sync.writeManifest(next);
-    return {
-      companionId: next.companionId,
-      workspacePath: next.workspacePath,
-      runtimeRevision: next.runtimeRevision,
-      memoryRevision: next.memoryRevision,
-    };
+    const path = this.customDirectory(cmd.path, cmd.initializeIfMissing, companion);
+    return this.replaceDirectory(companion, path, true, cmd.initializeIfMissing);
   }
 
-  unbindDirectory(companionId: string): {
-    companionId: string;
-    workspacePath: string;
-    runtimeRevision: string | null;
-    memoryRevision: string | null;
-  } {
+  unbindDirectory(companionId: string) {
     const companion = this.requireCompanion(companionId);
-    this.callbacks.onCompanionSessionInvalidate?.(companion.companionId, "directory_unbound");
+    const path = this.managedDirectory(companion.slug, companionId, true);
+    return this.replaceDirectory(companion, path, false, true);
+  }
 
-    const defaultManagedPath = resolve(this.companionsDir, companion.slug);
-    const canonicalManaged = canonicalizeTargetDirectory(defaultManagedPath, true);
-    this.validateDirectoryCandidate(canonicalManaged, companion.companionId);
-
-    const defaults = this.defaults.get();
-    let next: CompanionInstanceConfig = {
+  private replaceDirectory(
+    companion: CompanionInstanceConfig,
+    workspacePath: string,
+    isCustomDirectory: boolean,
+    initializeIfMissing: boolean,
+  ) {
+    const { companionId } = companion;
+    const next: CompanionInstanceConfig = {
       ...companion,
-      workspacePath: canonicalManaged,
-      isCustomDirectory: false,
-      status: companion.status === "workspace_unavailable" ? "active" : companion.status,
+      workspacePath,
+      isCustomDirectory,
+      status: companion.status === "workspace_unavailable" ? this.availableStatus(companion) : companion.status,
       workspaceUnavailableReason: null,
       nativeSessionState: "dormant",
       nativeRef: null,
       nativeSessionConfigHash: null,
       updatedAt: this.now(),
     };
-
-    // Non-destructive: old custom directory is left completely untouched on disk;
-    // managed directory is initialized cleanly.
-    const synced = this.sync.syncWorkspace(next, defaults, { initializeIfMissing: true });
-    next = { ...next, runtimeRevision: synced.runtimeRevision, memoryRevision: synced.memoryRevision };
-
-    this.repo.write(() => this.repo.saveCompanion(next));
-    this.sync.writeManifest(next);
-    return {
-      companionId: next.companionId,
-      workspacePath: next.workspacePath,
-      runtimeRevision: next.runtimeRevision,
-      memoryRevision: next.memoryRevision,
-    };
+    const { runtimeRevision, memoryRevision } = this.sync.syncWorkspace(next, this.defaults.get(), {
+      initializeIfMissing,
+    });
+    const synced = { ...next, runtimeRevision, memoryRevision };
+    this.callbacks.onCompanionSessionInvalidate?.(
+      companionId,
+      isCustomDirectory ? "directory_rebound" : "directory_unbound",
+    );
+    this.repo.write(() => {
+      this.rememberDirectory(synced, companion.workspacePath !== workspacePath);
+      this.repo.saveCompanion(synced);
+    });
+    this.sync.writeManifest(synced);
+    return { companionId, workspacePath, runtimeRevision, memoryRevision };
   }
 
   grantWorkspace(cmd: CommandOf<"companion.grant.workspace">, grantedBy: string): { companionId: string } {
@@ -941,7 +1003,7 @@ export class CompanionRegistryService {
         libraryBindings: upsert(defaults.libraryBindings),
       });
       for (const p of this.repo.companions()) {
-        if (p.status !== "archived" && existsSync(p.workspacePath)) {
+        if (p.status !== "archived" && !this.workspaceIssue(p)) {
           this.sync.syncWorkspace(p, this.defaults.get());
         }
       }

@@ -1877,6 +1877,8 @@ describe("ACP adapter", () => {
       await session.send({ text: "compact-now", mentions: [] });
       await waitTurn(2);
       expect(log.of("context.compacted")).toHaveLength(1);
+      // A trusted Companion can change memory after compaction, before its next send.
+      library.l0Bootstrap = "L0: Workspace demo (git:next). Read ramulus-env when needed.";
       await session.send({ text: "after compact", mentions: [] });
       await waitTurn(3);
       await session.send({ text: "after reminder", mentions: [] });
@@ -1897,7 +1899,8 @@ describe("ACP adapter", () => {
       expect(prompts[1]).toBe("compact-now");
       // Turn 3 (post-compaction): compact <ramulus-env-reminder> using l0Bootstrap + 1-line ramulus-env
       expect(prompts[2]).toContain("<ramulus-env-reminder>");
-      expect(prompts[2]).toContain("L0: Workspace demo (git:main). Read ramulus-env when needed.");
+      expect(prompts[2]).toContain("L0: Workspace demo (git:next). Read ramulus-env when needed.");
+      expect(prompts[2]).not.toContain("git:main");
       expect(prompts[2]).not.toContain("Detailed workspace rules.");
       expect(prompts[2]).toContain(
         `- **ramulus-env** (2 built-in Ramulus skills: ramulus-core, ramulus-spec): Read \`${join(libDir, "skills", "ramulus-env", "SKILL.md")}\``,
@@ -3495,6 +3498,14 @@ rl.on("line", (line) => {
         upd(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RES:" + JSON.stringify(res) } });
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       });
+    } else if (promptText === "url-answer" || promptText === "empty-form") {
+      const input = promptText === "url-answer"
+        ? {mode: "url", url: "https://example.invalid/confirm", elicitationId: "confirm-url"}
+        : {mode: "form", requestedSchema: {type: "object", properties: {}}};
+      req("elicitation/create", { sessionId: sid, message: "Confirm", ...input }, (res) => {
+        upd(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RES:" + JSON.stringify(res) } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      });
     } else if (promptText === "url-complete") {
       req("elicitation/create", {
         sessionId: sid,
@@ -3553,6 +3564,19 @@ rl.on("line", (line) => {
       const cancelled = await log.waitFor("request.cancelled");
       expect(cancelled).toEqual({ type: "request.cancelled", requestId: urlReqId });
       await EventLog.until(() => log.of("turn.done").length === 3);
+      for (const prompt of ["url-answer", "empty-form"]) {
+        for (const action of ["accept", "decline"]) {
+          const count = log.of("question.requested").length + 1;
+          await session.send(text(prompt));
+          await EventLog.until(() => log.of("question.requested").length === count);
+          const request = log.of("question.requested").at(-1)!;
+          expect(request.questions[0]?.id).toBe("confirm");
+          await session.answer(request.requestId, { kind: "question", answers: { confirm: [action] } });
+          await EventLog.until(() => log.of("turn.done").length === count);
+          const expected = action === "accept" && prompt === "empty-form" ? { action, content: {} } : { action };
+          expect(log.of("text.done").at(-1)?.text).toBe(`RES:${JSON.stringify(expected)}`);
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

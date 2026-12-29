@@ -1,17 +1,27 @@
 // Guided Companion Trigger Creation / Edit Wizard (.dlg.wiz):
 // supports schedule, ramulus_event, filesystem, webhook, and MCP server event sources,
 // debounce/coalesce/cooldown/overlap, quietHoursPolicy, grantCap, filter/fields, and instructionBrief.
+import {
+  COMPANION_ALERT_EVENTS,
+  COMPANION_ALERT_FIELDS,
+  COMPANION_EVENT_PRESETS,
+  companionNotificationPolicy,
+  companionQuietPreview,
+} from "@ramulus/companion";
 import type {
+  CompanionInstanceConfig,
   CompanionTriggerRule,
   CompanionTriggerRuleInput,
   CompanionTriggerSource,
+  HostCompanionDefaults,
   LibraryEntry,
-  ScheduleCadence,
   Workspace,
 } from "@ramulus/core";
+import { canonicalScheduleTimeZone, nextOccurrence, ScheduleCadence } from "@ramulus/core";
 import { useState } from "react";
+import { weekName } from "../destinations/plan-time.ts";
 import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
-import { useT } from "../i18n.tsx";
+import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
@@ -28,7 +38,8 @@ import {
   WizardToggleList,
   WizardToggleRow,
 } from "../ui/Wizard.tsx";
-import { useCompanionTriggers } from "./use-companion.ts";
+import { reminderEventLabel, reminderSourceLabel, reminderState } from "./reminder-status.ts";
+import { useCompanionNotifications, useCompanionTriggers, useSelectedCompanionConfig } from "./use-companion.ts";
 
 type SourceType = CompanionTriggerSource["type"];
 
@@ -94,18 +105,62 @@ const TRIGGER_STARTERS: ReadonlyArray<{
   },
 ];
 
-const RAMULUS_EVENT_PRESETS = [
-  "agent.failed",
-  "agent.completed",
-  "agent.needs_approval",
-  "approval.requested",
-  "schedule.missed",
-  "worktree.conflict",
-];
-
 function defaultCadence(trigger?: CompanionTriggerRule | null): ScheduleCadence {
   if (trigger?.source.type === "schedule") return trigger.source.cadence;
   return { kind: "daily", hour: 9, minute: 0 };
+}
+
+function QuietSummary({
+  source,
+  policy,
+  defaults,
+  config,
+}: {
+  source: CompanionTriggerSource;
+  policy: CompanionTriggerRule["quietHoursPolicy"];
+  defaults: HostCompanionDefaults | null;
+  config: CompanionInstanceConfig | null;
+}) {
+  const t = useT();
+  if (!config || !defaults || config.hostId !== defaults.hostId) {
+    return <p className="muted">{t("companion.trigger.quietUnknown")}</p>;
+  }
+  const scheduled = source.type === "schedule";
+  const at = scheduled ? nextOccurrence(source.cadence, source.timeZone, Date.now()) : Date.now();
+  const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const preview = companionQuietPreview(defaults, config, at, localZone);
+  if (!preview) return <p className="muted">{t("companion.trigger.quietOff")}</p>;
+  if (preview === "manual") {
+    return (
+      <div className="notice" role="status">
+        <span>
+          {t("companion.trigger.quietManual")} {t(`companion.trigger.policyHint.${policy}`)}
+        </span>
+      </div>
+    );
+  }
+  const { time, start, end, timeZone, conflict } = preview;
+  const hours = defaults.quietHours;
+  return (
+    <>
+      <div className="muted">
+        {start && end ? t("companion.trigger.localHours", { start, end, zone: localZone }) : null}
+        {timeZone !== localZone || !start || !end ? (
+          <div>{t("companion.cfg.quietHostSummary", { start: hours.start, end: hours.end, tz: timeZone })}</div>
+        ) : null}
+      </div>
+      {scheduled && conflict ? (
+        <div className="notice" role="status">
+          <Icon name="info" cls="sm" />
+          <span>
+            {policy === "defer_digest" && end
+              ? t("companion.trigger.quietConflict", { time, end })
+              : `${t("companion.trigger.quietAt", { time })} ${t(`companion.trigger.policyHint.${policy}`)}`}
+          </span>
+        </div>
+      ) : null}
+    </>
+  );
 }
 
 interface CompanionTriggerWizardProps {
@@ -118,22 +173,51 @@ interface CompanionTriggerWizardProps {
 function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved }: CompanionTriggerWizardProps) {
   const api = useShell();
   const t = useT();
-  const { upsertTrigger } = useCompanionTriggers(companionId);
+  const locale = useLocale();
+  const { upsertTrigger } = useCompanionTriggers(companionId, false);
+  const { config, error: configError, refresh: reloadConfig } = useSelectedCompanionConfig(companionId);
+  const defaults = useHostTree((s) => {
+    const source =
+      config &&
+      s.hostSources?.find((item) => item.host?.id === config.hostId && item.host.dataEpoch === config.dataEpoch);
+    return source && api.host.directory?.hostState
+      ? (api.host.directory.hostState(source.key)?.companionDefaults ?? null)
+      : s.companionDefaults?.hostId === config?.hostId
+        ? s.companionDefaults
+        : null;
+  });
+  useEnsureDeferredSnapshot(initialTrigger?.source.type === "schedule", "activity");
+  const schedules = useHostTree((s) => s.schedules);
+  const existingState =
+    initialTrigger && config ? reminderState(initialTrigger, schedules, config.status, t, locale) : null;
 
   const workspaces = Object.values(api.host.getState().workspaces ?? {}) as Workspace[];
-  useEnsureDeferredSnapshot(true, "library");
+
   const mcpEntries = useHostTree((state) => state.library).filter(
     (entry): entry is LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> } =>
       entry.resource.kind === "mcp",
   );
 
   const [step, setStep] = useState(0);
+  const notifications = useCompanionNotifications(step >= 2 ? companionId : null, false);
+  const policy = companionNotificationPolicy(companionId, notifications.rules);
+  const delivery = notifications.loading
+    ? t("common.loading")
+    : notifications.error || !config || !defaults || configError
+      ? t("companion.notify.unknown")
+      : policy.muted
+        ? t("companion.notify.chatOnly")
+        : (config.paceOverride ?? defaults.defaultPace) === "urgent"
+          ? t("companion.notify.urgentOnly")
+          : t("companion.notify.chatAndAlerts");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [title, setTitle] = useState(initialTrigger?.title ?? "");
   const [enabled, setEnabled] = useState(initialTrigger?.enabled ?? true);
   const [sourceType, setSourceType] = useState<SourceType>(initialTrigger?.source.type ?? "ramulus_event");
+
+  useEnsureDeferredSnapshot(sourceType === "mcp", "library");
 
   // Schedule state
   const initCadence = defaultCadence(initialTrigger);
@@ -151,6 +235,10 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
   );
 
   // Ramulus event state
+  const eventOptions = new Set<string>(COMPANION_EVENT_PRESETS);
+  if (initialTrigger?.source.type === "ramulus_event") {
+    for (const type of initialTrigger.source.eventTypes) eventOptions.add(type);
+  }
   const [ramulusEvents, setRamulusEvents] = useState<string[]>(
     initialTrigger?.source.type === "ramulus_event" ? initialTrigger.source.eventTypes : ["agent.failed"],
   );
@@ -194,7 +282,10 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
   const [filterJsonText, setFilterJsonText] = useState(
     initialTrigger?.filter ? JSON.stringify(initialTrigger.filter, null, 2) : "",
   );
-  const [fieldsText, setFieldsText] = useState((initialTrigger?.fields ?? []).join(", "));
+  const [customFields, setCustomFields] = useState<string | null>(
+    initialTrigger ? initialTrigger.fields.join(", ") : null,
+  );
+  const fieldsText = customFields ?? (sourceType === "ramulus_event" ? COMPANION_ALERT_FIELDS.join(", ") : "");
 
   // Anti-storm & Policy
   const [debounceMs, setDebounceMs] = useState(initialTrigger?.debounceMs ?? 1000);
@@ -243,8 +334,9 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
         };
       case "ramulus_event":
         return {
+          ...(initialTrigger?.source.type === "ramulus_event" ? initialTrigger.source : {}),
           type: "ramulus_event",
-          eventTypes: ramulusEvents.length > 0 ? ramulusEvents : ["agent.failed"],
+          eventTypes: ramulusEvents,
         };
       case "filesystem":
         return {
@@ -277,6 +369,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
     }
   };
 
+  const source = buildSource();
   const goStep = (next: number) => {
     setError(null);
     if (next > 0 && !title.trim()) {
@@ -284,6 +377,25 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
       return;
     }
     if (next > 1) {
+      if (sourceType === "schedule") {
+        try {
+          if (!timeZone.trim()) throw new RangeError();
+          canonicalScheduleTimeZone(timeZone.trim());
+          ScheduleCadence.parse({
+            kind: cadenceKind,
+            hour: cadenceHour,
+            minute: cadenceMinute,
+            weekday: cadenceWeekday,
+          });
+        } catch {
+          setError(t("plans.invalidTime"));
+          return;
+        }
+      }
+      if (sourceType === "ramulus_event" && ramulusEvents.length === 0) {
+        setError(t("companion.trigger.selectEvent"));
+        return;
+      }
       if (sourceType === "filesystem" && !fsGlobsText.trim()) {
         setError(t("companion.trigger.errGlobsRequired"));
         return;
@@ -323,7 +435,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
       ...(initialTrigger?.triggerId ? { triggerId: initialTrigger.triggerId } : {}),
       title: title.trim(),
       enabled,
-      source: buildSource(),
+      source,
       ...(parsedFilter ? { filter: parsedFilter } : {}),
       fields,
       debounceMs: Math.max(0, Number(debounceMs) || 0),
@@ -331,7 +443,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
       cooldownSec: Math.max(0, Number(cooldownSec) || 0),
       overlap,
       quietHoursPolicy,
-      untrustedSource: sourceType === "webhook" || sourceType === "mcp",
+      untrustedSource: sourceType === "webhook" || sourceType === "mcp" || Boolean(initialTrigger?.untrustedSource),
       grantCap,
       notificationMode: initialTrigger?.notificationMode ?? "inherit",
       instructionBrief: instructionBrief.trim(),
@@ -351,14 +463,12 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
   };
 
   const toggleRamulusEvent = (ev: string) => {
-    setRamulusEvents((prev) =>
-      prev.includes(ev) ? (prev.length > 1 ? prev.filter((x) => x !== ev) : prev) : [...prev, ev],
-    );
+    setRamulusEvents((prev) => (prev.includes(ev) ? prev.filter((x) => x !== ev) : [...prev, ev]));
   };
 
   return (
     <div className="companion-wiz-shell">
-      <WizardRail steps={steps} current={step} />
+      <WizardRail steps={steps} current={step} onSelect={goStep} disabled={saving} />
 
       <WizardStep stepKey={step}>
         {step === 0 && (
@@ -377,6 +487,8 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                       selected={sourceType === st.sourceType && title === t(st.titleKey)}
                       onSelect={() => {
                         setSourceType(st.sourceType);
+                        setCustomFields(null);
+                        setGrantCap("readonly_triage");
                         setTitle(t(st.titleKey));
                         if (st.id === "digest") {
                           setCadenceKind("daily");
@@ -385,16 +497,15 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                           setQuietHoursPolicy("defer_digest");
                           setInstructionBrief(t("companion.triggers.starter.digest.desc"));
                         } else if (st.id === "agentAlert") {
-                          setRamulusEvents(["agent.failed", "agent.needs_approval", "worktree.conflict"]);
+                          setRamulusEvents([...COMPANION_ALERT_EVENTS]);
                           setQuietHoursPolicy("urgent_breakthrough");
-                          setInstructionBrief(t("companion.triggers.starter.agentAlert.desc"));
+                          setInstructionBrief(t("companion.triggers.starter.agentAlert.brief"));
                         } else if (st.id === "fileWatch") {
                           setFsGlobsText("docs/**/*.md, README*.md");
                           setQuietHoursPolicy("defer_digest");
                           setInstructionBrief(t("companion.triggers.starter.fileWatch.desc"));
                         } else {
                           setQuietHoursPolicy("defer_digest");
-                          setGrantCap("readonly_triage");
                           setInstructionBrief(t("companion.triggers.starter.webhook.desc"));
                         }
                       }}
@@ -414,7 +525,11 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                 onChange={(e) => setTitle(e.target.value)}
               />
             </WizardSection>
-            <WizardSection title={t("companion.cfg.sources")}>
+            <Disclosure
+              summary={t("companion.cfg.sources")}
+              trailing={t(`companion.trigger.channel.${sourceType}`)}
+              open={!!initialTrigger}
+            >
               <WizardOptionGroup label={t("companion.cfg.sources")}>
                 {SOURCE_TYPES.map((opt) => (
                   <WizardOptionCard
@@ -427,7 +542,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                   />
                 ))}
               </WizardOptionGroup>
-            </WizardSection>
+            </Disclosure>
           </>
         )}
 
@@ -454,6 +569,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                         type="number"
                         min={0}
                         max={23}
+                        aria-label={t("companion.trigger.hour")}
                         value={cadenceHour}
                         onChange={(e) => setCadenceHour(Number(e.target.value))}
                       />
@@ -465,25 +581,35 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                       type="number"
                       min={0}
                       max={59}
+                      aria-label={t("companion.trigger.minute")}
                       value={cadenceMinute}
                       onChange={(e) => setCadenceMinute(Number(e.target.value))}
                     />
                   </WizardSection>
                   {cadenceKind === "weekly" ? (
                     <WizardSection title={t("companion.trigger.weekday")}>
-                      <input
-                        className="input num"
-                        type="number"
-                        min={0}
-                        max={6}
+                      <select
+                        className="input"
                         value={cadenceWeekday}
+                        aria-label={t("companion.trigger.weekday")}
                         onChange={(e) => setCadenceWeekday(Number(e.target.value))}
-                      />
+                      >
+                        {[1, 2, 3, 4, 5, 6, 0].map((day) => (
+                          <option key={day} value={day}>
+                            {weekName(day, locale)}
+                          </option>
+                        ))}
+                      </select>
                     </WizardSection>
                   ) : null}
                 </div>
                 <WizardSection title={t("companion.trigger.timeZone")}>
-                  <input className="input mono" value={timeZone} onChange={(e) => setTimeZone(e.target.value)} />
+                  <input
+                    className="input mono"
+                    aria-label={t("companion.trigger.timeZone")}
+                    value={timeZone}
+                    onChange={(e) => setTimeZone(e.target.value)}
+                  />
                 </WizardSection>
                 <WizardSection title={t("companion.trigger.missedPolicy")}>
                   <div className="seg">
@@ -509,10 +635,15 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
             {sourceType === "ramulus_event" && (
               <WizardSection title={t("companion.trigger.channel.ramulus_event")}>
                 <WizardToggleList>
-                  {RAMULUS_EVENT_PRESETS.map((ev) => (
+                  {[...eventOptions].map((ev) => (
                     <WizardToggleRow
                       key={ev}
-                      title={<span className="mono">{ev}</span>}
+                      title={reminderEventLabel(ev, t)}
+                      description={
+                        ev === "agent.needs_approval" || ev === "approval.requested"
+                          ? t(`companion.trigger.eventHint.${ev}`)
+                          : undefined
+                      }
                       checked={ramulusEvents.includes(ev)}
                       onChange={() => toggleRamulusEvent(ev)}
                     />
@@ -654,12 +785,13 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
 
             <Disclosure summary={t("companion.triggers.advancedSettings")}>
               <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 8 }}>
+                {sourceType === "ramulus_event" ? <span className="muted mono">{ramulusEvents.join(", ")}</span> : null}
                 <WizardSection title={t("companion.trigger.fields")}>
                   <input
                     className="input mono"
                     value={fieldsText}
                     placeholder="repository.full_name, pull_request.title, sender.login"
-                    onChange={(e) => setFieldsText(e.target.value)}
+                    onChange={(e) => setCustomFields(e.target.value)}
                   />
                 </WizardSection>
                 <WizardSection title={t("companion.trigger.filterJson")}>
@@ -678,21 +810,30 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
 
         {step === 2 && (
           <>
-            <WizardHead title={t("companion.cfg.quietHours")} sub={t(`companion.trigger.channel.${sourceType}`)} />
-            <WizardSection title={t("companion.cfg.quietHours")}>
-              <div className="seg">
-                {(["defer_digest", "silence", "urgent_breakthrough"] as const).map((qp) => (
-                  <button
-                    key={qp}
-                    type="button"
-                    aria-pressed={quietHoursPolicy === qp}
-                    onClick={() => setQuietHoursPolicy(qp)}
-                  >
-                    {t(`companion.trigger.quietPolicy.${qp}`)}
-                  </button>
-                ))}
-              </div>
-            </WizardSection>
+            <WizardHead title={t("companion.cfg.quietHours")} sub={reminderSourceLabel(source, t, locale)} />
+            <QuietSummary
+              source={source}
+              policy={quietHoursPolicy}
+              defaults={defaults}
+              config={configError ? null : config}
+            />
+            {configError ? (
+              <button type="button" className="btn sm" onClick={() => void reloadConfig()}>
+                {t("common.retry")}
+              </button>
+            ) : null}
+            <WizardOptionGroup label={t("companion.cfg.quietHours")}>
+              {(["defer_digest", "silence", "urgent_breakthrough"] as const).map((qp) => (
+                <WizardOptionCard
+                  key={qp}
+                  compact
+                  title={t(`companion.trigger.quietPolicy.${qp}`)}
+                  selected={quietHoursPolicy === qp}
+                  description={t(`companion.trigger.policyHint.${qp}`)}
+                  onSelect={() => setQuietHoursPolicy(qp)}
+                />
+              ))}
+            </WizardOptionGroup>
             <WizardSection title={t("companion.trigger.instructionBrief")}>
               <textarea
                 className="input"
@@ -765,25 +906,44 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
         {step === 3 && (
           <>
             <WizardHead title={t("companion.create.stepReview")} sub={title} />
-            <WizardSection title={t("companion.trigger.instructionBrief")}>
-              <textarea
-                className="input"
-                rows={4}
-                value={instructionBrief}
-                onChange={(e) => setInstructionBrief(e.target.value)}
-              />
-            </WizardSection>
-            <WizardToggleList>
-              <WizardToggleRow title={t("companion.trigger.enable")} checked={enabled} onChange={setEnabled} />
-            </WizardToggleList>
             <WizardFacts
               items={[
-                { label: t("common.name"), value: title.trim() || "-" },
-                { label: t("companion.cfg.sources"), value: t(`companion.trigger.channel.${sourceType}`) },
+                { label: t("companion.cfg.sources"), value: reminderSourceLabel(source, t, locale) },
+                { label: t("companion.notify.title"), value: delivery },
+                ...(!policy.muted && policy.effective?.outboundWebhookUrl
+                  ? [
+                      {
+                        label: t("companion.notify.webhookTitle"),
+                        value: new URL(policy.effective.outboundWebhookUrl).hostname,
+                      },
+                    ]
+                  : []),
+                { label: t("companion.cfg.quietHours"), value: t(`companion.trigger.quietPolicy.${quietHoursPolicy}`) },
                 { label: t("companion.cfg.grants"), value: t(`companion.trigger.grantCap.${grantCap}`) },
-                { label: t("companion.trigger.overlap"), value: t(`companion.trigger.overlap.${overlap}`) },
               ]}
             />
+            {notifications.error ? (
+              <button type="button" className="btn sm" onClick={() => void notifications.refresh()}>
+                {t("common.retry")}
+              </button>
+            ) : null}
+            {instructionBrief.trim() ? <p>{instructionBrief.trim()}</p> : null}
+            {enabled && !(source.type === "schedule" && existingState?.blocked) ? (
+              <QuietSummary
+                source={source}
+                policy={quietHoursPolicy}
+                defaults={defaults}
+                config={configError ? null : config}
+              />
+            ) : null}
+            <WizardToggleList>
+              <WizardToggleRow
+                title={t("companion.trigger.enable")}
+                checked={enabled}
+                onChange={setEnabled}
+                description={source.type === "schedule" && existingState?.blocked ? existingState.label : undefined}
+              />
+            </WizardToggleList>
           </>
         )}
 
@@ -805,7 +965,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
         primaryType="button"
         primaryLabel={step < steps.length - 1 ? t("companion.wizard.next") : t("common.save")}
         primaryArrow={step < steps.length - 1}
-        primaryDisabled={saving}
+        primaryDisabled={saving || (step === 3 && notifications.loading)}
         onPrimary={step < steps.length - 1 ? () => goStep(step + 1) : () => void handleSave()}
       />
     </div>

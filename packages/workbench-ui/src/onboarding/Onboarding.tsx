@@ -1,5 +1,5 @@
 // Full-window studio onboarding across desktop, tablet, and phone.
-// Every setting writes directly to persisted UI preferences or authoritative Host commands.
+// Paused Companions can be previewed locally until explicitly enabled.
 import "./onboarding.css";
 import "../workbench/new-agent-orchestration.css";
 import { type HostSourceSummary, newCommandId } from "@ramulus/client";
@@ -8,6 +8,7 @@ import {
   type CapabilityRoutingSettings,
   type CloudUser,
   type CompanionAppearance,
+  type CompanionConfigurePatch,
   DEFAULT_LIBRARY_SETTINGS,
   type DiscoveredLocalService,
   type ExecutorId,
@@ -30,12 +31,7 @@ import {
   useState,
 } from "react";
 import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
-import {
-  useCompanionActions,
-  useCompanionSummary,
-  usePatReaction,
-  useSelectedCompanionConfig,
-} from "../companion/use-companion.ts";
+import { useCompanionActions, useCompanionSummary, usePatReaction } from "../companion/use-companion.ts";
 import { extractPairingCode } from "../connection.tsx";
 import { EXECUTOR_NAMES } from "../destinations/library/shared.tsx";
 import { formatUserError } from "../errors.ts";
@@ -268,12 +264,8 @@ export function Onboarding() {
   const resolvedLocale = useLocale();
   const systemLocale = useSystemLocale();
   const companionSummary = useCompanionSummary(null);
-  const { config: loadedCompanionConfig } = useSelectedCompanionConfig(
-    companionSummary.primaryCompanion?.companionId ?? null,
-  );
-  const companionPersona = loadedCompanionConfig?.persona ?? companionSummary.config?.persona;
+  const targetCompanionId = companionSummary.primaryCompanion?.companionId;
   const { configure, createCompanion, pauseCompanion, resumeCompanion } = useCompanionActions();
-  const creatingCompanionRef = useRef(false);
 
   const initialStepPref = useUi((s) => s.onboardingStep);
   const resolvedInitialStep: StepId =
@@ -295,16 +287,15 @@ export function Onboarding() {
   const [pairError, setPairError] = useState<string | null>(null);
   const [pairSuccess, setPairSuccess] = useState<string | null>(null);
 
-  // Local companion customization draft synced to Host via `companion.configure`
-  const [companionConfiguredInFlow, setCompanionConfiguredInFlow] = useState(companionSummary.configured);
-  const [companionEnabled, setCompanionEnabled] = useState(companionSummary.enabled);
-  const [speciesId, setSpeciesId] = useState(companionSummary.appearance.speciesId);
-  const [colorwayId, setColorwayId] = useState(companionSummary.appearance.colorwayId);
-  const [companionName, setCompanionName] = useState(companionSummary.name);
+  const [pendingEnabled, setPendingEnabled] = useState<boolean | null>(null);
+  const companionEnabled = pendingEnabled ?? companionSummary.enabled;
+  const [lookDraft, setLookDraft] = useState<Partial<CompanionAppearance> | null>(null);
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const companionSaveSeq = useRef(0);
   const [showAllSpecies, setShowAllSpecies] = useState(false);
   const [companionSyncState, setCompanionSyncState] = useState<"idle" | "saving" | "saved">("idle");
   const [refreshingExec, setRefreshingExec] = useState(false);
-  const companionReady = companionSummary.configured || companionConfiguredInFlow;
+  const companionReady = companionSummary.configured;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -313,24 +304,14 @@ export function Onboarding() {
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
-  const companionDirtyRef = useRef(false);
   const commitCompanionDefaultsRef = useRef<() => void>(() => {});
 
-  useEffect(() => {
-    if (companionSummary.configured) setCompanionConfiguredInFlow(true);
-    if (companionDirtyRef.current) return;
-    setCompanionEnabled(companionSummary.enabled);
-    setSpeciesId(companionSummary.appearance.speciesId);
-    setColorwayId(companionSummary.appearance.colorwayId);
-    setCompanionName(companionPersona?.name ?? companionSummary.name);
-  }, [
-    companionSummary.configured,
-    companionSummary.enabled,
-    companionSummary.appearance.speciesId,
-    companionSummary.appearance.colorwayId,
-    companionSummary.name,
-    companionPersona?.name,
-  ]);
+  const [draftOwner, setDraftOwner] = useState(targetCompanionId);
+  if (draftOwner !== targetCompanionId) {
+    setDraftOwner(targetCompanionId);
+    setNameDraft(null);
+    setLookDraft(null);
+  }
 
   const foundStepIndex = steps.findIndex((s) => s.id === activeStepId);
   // Keep the original id while narrowing on Layout, so widening can resume it.
@@ -339,27 +320,15 @@ export function Onboarding() {
   const step = steps[stepIndex] ?? (steps[0] as StepDef);
   const lastIndex = steps.length - 1;
 
-  const selectedSpecies = getCompanionSpecies(speciesId);
   const previewAppearance: CompanionAppearance = useMemo(
-    () => ({
-      ...companionSummary.appearance,
-      speciesId: selectedSpecies.id,
-      colorwayId,
-      accessoryId:
-        selectedSpecies.id === companionSummary.appearance.speciesId
-          ? companionSummary.appearance.accessoryId
-          : selectedSpecies.defaultAccessoryId,
-      customCoatColor: null,
-      customImage:
-        selectedSpecies.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
-      customImageKind:
-        selectedSpecies.id === companionSummary.appearance.speciesId
-          ? companionSummary.appearance.customImageKind
-          : null,
-    }),
-    [colorwayId, companionSummary.appearance, selectedSpecies],
+    () => ({ ...companionSummary.appearance, ...lookDraft }),
+    [companionSummary.appearance, lookDraft],
   );
-  const resolvedCompanionName = companionName.trim() || selectedSpecies.defaultPersona[companionSummary.locale].name;
+  const { speciesId, colorwayId } = previewAppearance;
+  const selectedSpecies = getCompanionSpecies(speciesId);
+  const defaultName = selectedSpecies.defaultPersona[companionSummary.locale].name;
+  const companionName = nameDraft ?? (targetCompanionId ? companionSummary.name : defaultName);
+  const resolvedCompanionName = companionName.trim() || defaultName;
   const { patted, bubble, pat } = usePatReaction(selectedSpecies.id, companionSummary.locale);
 
   const activeWorkspaces = useMemo(() => workspaces.filter((w) => !w.archived && w.role !== "companion"), [workspaces]);
@@ -546,165 +515,110 @@ export function Onboarding() {
     return () => window.removeEventListener("ramulus:deep-link", onDeepLink);
   }, [goToStep, isTouchProfile]);
 
-  const syncCompanion = useCallback(
-    async (next: { enabled: boolean; species: string; colorway: string; name: string }) => {
-      if (!connected) return;
-      const sp = getCompanionSpecies(next.species);
-      const basePersona = defaultPersonaForSpecies(sp.id, companionSummary.locale);
-      const cleanName = next.name.trim() || basePersona.name;
-      const targetCompanionId =
-        companionSummary.primaryCompanion?.companionId ?? companionSummary.companion?.companionId;
+  // Only the switch may create or resume a Companion. Other edits stay local
+  // while paused and never replace existing greetings, tone or rules.
+  const syncCompanion = async (patch: CompanionConfigurePatch, enable?: boolean) => {
+    if (!connected || pendingEnabled !== null) return;
+    if (enable === undefined && (!targetCompanionId || !companionSummary.enabled)) return;
+    const seq = ++companionSaveSeq.current;
+    if (enable !== undefined) setPendingEnabled(enable);
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    setCompanionSyncState("saving");
+    let saved = false;
+    try {
       if (!targetCompanionId) {
-        if (!next.enabled || creatingCompanionRef.current) return;
-        creatingCompanionRef.current = true;
-        setCompanionSyncState("saving");
-        try {
-          const created = await createCompanion(
-            {
-              name: cleanName,
-              isPrimary: true,
-              pinned: true,
-              appearance: {
-                speciesId: sp.id,
-                colorwayId: next.colorway,
-                accessoryId: sp.defaultAccessoryId,
-                customCoatColor: null,
-                customImage: null,
-                customImageKind: null,
-              },
-              persona: {
-                name: cleanName,
-                tone: basePersona.tone,
-                greeting: basePersona.greeting.replace(basePersona.name, cleanName),
-                rules: basePersona.rules,
-              },
-            },
-            { silent: true },
-          );
-          if (!mountedRef.current) return;
-          if (!created.error) {
-            setCompanionSyncState("saved");
-            if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-            savedTimerRef.current = setTimeout(() => {
-              savedTimerRef.current = null;
-              if (mountedRef.current) setCompanionSyncState("idle");
-            }, 1800);
-          } else {
-            setCompanionSyncState("idle");
-          }
-        } finally {
-          creatingCompanionRef.current = false;
-        }
-        return;
-      }
-      setCompanionSyncState("saving");
-      const outcome = await configure(targetCompanionId, {
-        configured: true,
-        appearance: {
-          speciesId: sp.id,
-          colorwayId: next.colorway,
-          accessoryId:
-            sp.id === companionSummary.appearance.speciesId
-              ? companionSummary.appearance.accessoryId
-              : sp.defaultAccessoryId,
-          customCoatColor: null,
-          customImage: sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
-          customImageKind:
-            sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImageKind : null,
-        },
-        persona: {
-          name: cleanName,
-          tone: companionPersona?.tone || basePersona.tone,
-          greeting: basePersona.greeting.replace(basePersona.name, cleanName),
-          rules: companionPersona?.rules.length ? companionPersona.rules : basePersona.rules,
-        },
-      });
-      if (!outcome.error && next.enabled !== companionSummary.enabled) {
-        await (next.enabled ? resumeCompanion(targetCompanionId) : pauseCompanion(targetCompanionId));
-      }
-      if (!mountedRef.current) return;
-      if (!outcome.error) {
-        setCompanionSyncState("saved");
-        if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-        savedTimerRef.current = setTimeout(() => {
-          savedTimerRef.current = null;
-          if (mountedRef.current) setCompanionSyncState("idle");
-        }, 1800);
+        if (!enable) return;
+        const persona = defaultPersonaForSpecies(speciesId, companionSummary.locale);
+        const outcome = await createCompanion({
+          name: resolvedCompanionName,
+          isPrimary: true,
+          pinned: true,
+          appearance: previewAppearance,
+          persona: {
+            ...persona,
+            name: resolvedCompanionName,
+            greeting: persona.greeting.replace(persona.name, resolvedCompanionName),
+          },
+        });
+        saved = outcome.receipt?.status === "accepted";
+      } else if (enable === false) {
+        saved = (await pauseCompanion(targetCompanionId))?.receipt?.status === "accepted";
       } else {
-        setCompanionSyncState("idle");
+        if (patch.appearance || patch.persona || !companionReady) {
+          const outcome = await configure(targetCompanionId, { configured: true, ...patch });
+          if (outcome.receipt?.status !== "accepted") return;
+        }
+        saved = !enable || (await resumeCompanion(targetCompanionId)).receipt?.status === "accepted";
       }
-    },
-    [
-      configure,
-      connected,
-      createCompanion,
-      pauseCompanion,
-      companionPersona,
-      companionSummary.appearance,
-      companionSummary.enabled,
-      companionSummary.locale,
-      companionSummary.companion?.companionId,
-      companionSummary.primaryCompanion?.companionId,
-      resumeCompanion,
-    ],
-  );
-
-  commitCompanionDefaultsRef.current = () => {
-    if (!companionEnabled) return;
-    setCompanionConfiguredInFlow(true);
-    if (!companionSummary.configured && !companionDirtyRef.current) {
-      companionDirtyRef.current = true;
-      void syncCompanion({ enabled: companionEnabled, species: speciesId, colorway: colorwayId, name: companionName });
+    } finally {
+      if (mountedRef.current && seq === companionSaveSeq.current) {
+        if (enable !== undefined) setPendingEnabled(null);
+        const showSaved = saved && enable !== false;
+        setCompanionSyncState(showSaved ? "saved" : "idle");
+        if (showSaved) {
+          if (patch.appearance) setLookDraft((current) => (current === patch.appearance ? null : current));
+          if (patch.persona) setNameDraft((current) => (current === nameDraft ? null : current));
+          savedTimerRef.current = setTimeout(() => {
+            savedTimerRef.current = null;
+            if (mountedRef.current) setCompanionSyncState("idle");
+          }, 1800);
+        }
+      }
     }
   };
 
-  const selectSpecies = (nextSpeciesId: string) => {
-    if (nextSpeciesId === speciesId && companionEnabled && companionReady) return;
-    companionDirtyRef.current = true;
-    setCompanionConfiguredInFlow(true);
+  commitCompanionDefaultsRef.current = () => {
+    if (companionEnabled && !companionReady && companionSyncState === "idle") void syncCompanion({});
+  };
+
+  const previewLook = (appearance: Partial<CompanionAppearance>) => {
     hapticSelection();
+    setLookDraft(appearance);
+    if (companionEnabled) void syncCompanion({ appearance });
+  };
+
+  const selectSpecies = (nextSpeciesId: string) => {
+    if (nextSpeciesId === speciesId) return;
     const sp = getCompanionSpecies(nextSpeciesId);
-    const nextColorway = sp.defaultColorwayId;
-    const prevDefault = getCompanionSpecies(speciesId).defaultPersona[companionSummary.locale].name;
-    const nextName =
-      !companionName.trim() || companionName.trim() === prevDefault
-        ? sp.defaultPersona[companionSummary.locale].name
-        : companionName;
-    setSpeciesId(sp.id);
-    setColorwayId(nextColorway);
-    setCompanionName(nextName);
-    setCompanionEnabled(true);
-    void syncCompanion({ enabled: true, species: sp.id, colorway: nextColorway, name: nextName });
+    previewLook({
+      speciesId: sp.id,
+      colorwayId: sp.defaultColorwayId,
+      accessoryId: sp.defaultAccessoryId,
+      accessoryIds: sp.defaultAccessoryId === "none" ? [] : [sp.defaultAccessoryId],
+      customCoatColor: null,
+      customAvatar: null,
+      customImage: null,
+      customImageKind: null,
+    });
   };
 
   const selectColorway = (nextColorwayId: string) => {
-    if (nextColorwayId === colorwayId && companionEnabled && companionReady) return;
-    companionDirtyRef.current = true;
-    setCompanionConfiguredInFlow(true);
-    hapticSelection();
-    setColorwayId(nextColorwayId);
-    setCompanionEnabled(true);
-    void syncCompanion({ enabled: true, species: speciesId, colorway: nextColorwayId, name: companionName });
+    if (nextColorwayId === colorwayId) return;
+    previewLook({
+      ...lookDraft,
+      colorwayId: nextColorwayId,
+      customCoatColor: null,
+      customAvatar: null,
+      customImage: null,
+      customImageKind: null,
+    });
   };
 
+  const nameChanged = nameDraft !== null && resolvedCompanionName !== companionSummary.name;
   const toggleCompanionEnabled = () => {
-    companionDirtyRef.current = true;
     hapticSelection();
-    const next = !companionEnabled;
-    if (next) setCompanionConfiguredInFlow(true);
-    setCompanionEnabled(next);
-    void syncCompanion({ enabled: next, species: speciesId, colorway: colorwayId, name: companionName });
-  };
-
-  const handleCompanionNameChange = (value: string) => {
-    companionDirtyRef.current = true;
-    setCompanionName(value);
+    void syncCompanion(
+      {
+        ...(lookDraft ? { appearance: lookDraft } : {}),
+        ...(nameChanged ? { persona: { name: resolvedCompanionName } } : {}),
+      },
+      !companionEnabled,
+    );
   };
 
   const commitCompanionName = () => {
-    companionDirtyRef.current = true;
-    setCompanionConfiguredInFlow(true);
-    void syncCompanion({ enabled: companionEnabled, species: speciesId, colorway: colorwayId, name: companionName });
+    if (!companionEnabled || !nameChanged) return;
+    void syncCompanion({ persona: { name: resolvedCompanionName } });
   };
 
   const refreshExecutors = async () => {
@@ -1077,6 +991,7 @@ export function Onboarding() {
                   companionName={companionName}
                   resolvedCompanionName={resolvedCompanionName}
                   companionEnabled={companionEnabled}
+                  switchingCompanion={pendingEnabled !== null}
                   showAllSpecies={showAllSpecies}
                   syncState={companionSyncState}
                   connected={connected}
@@ -1094,7 +1009,7 @@ export function Onboarding() {
                   onToggleShowAll={() => setShowAllSpecies((v) => !v)}
                   onSelectSpecies={selectSpecies}
                   onSelectColorway={selectColorway}
-                  onNameChange={handleCompanionNameChange}
+                  onNameChange={setNameDraft}
                   onNameCommit={commitCompanionName}
                   onToggleEnabled={toggleCompanionEnabled}
                   onJumpToConnect={hasConnectStep ? () => goToStep("connect", { openPairForm: true }) : undefined}
@@ -1708,6 +1623,7 @@ function LookAndCompanionStep({
   companionName,
   resolvedCompanionName,
   companionEnabled,
+  switchingCompanion,
   showAllSpecies,
   syncState,
   connected,
@@ -1737,6 +1653,7 @@ function LookAndCompanionStep({
   companionName: string;
   resolvedCompanionName: string;
   companionEnabled: boolean;
+  switchingCompanion: boolean;
   showAllSpecies: boolean;
   syncState: "idle" | "saving" | "saved";
   connected: boolean;
@@ -1981,6 +1898,7 @@ function LookAndCompanionStep({
                 role="switch"
                 aria-checked={companionEnabled}
                 aria-label={t("ob.companion.enable")}
+                disabled={!connected || switchingCompanion}
                 onClick={onToggleEnabled}
               />
             </div>
@@ -1997,6 +1915,8 @@ function LookAndCompanionStep({
                 </button>
               ) : null}
             </div>
+          ) : !companionEnabled ? (
+            <p className="ob-plat-note">{t("ob.companion.previewOnly")}</p>
           ) : null}
 
           {compact ? (
@@ -2012,7 +1932,7 @@ function LookAndCompanionStep({
             />
           ) : null}
 
-          <fieldset className="ob-species-grid" aria-label={t("ob.companion.species")}>
+          <fieldset disabled={switchingCompanion} className="ob-species-grid" aria-label={t("ob.companion.species")}>
             {visibleSpecies.map((sp) => {
               const active = sp.id === speciesId;
               return (
@@ -2050,6 +1970,7 @@ function LookAndCompanionStep({
                 id={nameId}
                 className="input ob-name-input"
                 value={companionName}
+                disabled={switchingCompanion}
                 maxLength={32}
                 placeholder={t("ob.companion.namePlaceholder")}
                 onChange={(e) => onNameChange(e.target.value)}
@@ -2064,7 +1985,7 @@ function LookAndCompanionStep({
 
             <div className="ob-field">
               <span className="ob-label">{t("ob.companion.colorway")}</span>
-              <fieldset className="ob-swatches" aria-label={t("ob.companion.colorway")}>
+              <fieldset disabled={switchingCompanion} className="ob-swatches" aria-label={t("ob.companion.colorway")}>
                 {currentSpecies.colorways.map((cw) => (
                   <button
                     key={cw.id}

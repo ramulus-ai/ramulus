@@ -1030,8 +1030,9 @@ function projectCompanionMessage(
 ): CompanionConversationState {
   if (current.status !== "ready" || (current.seq !== undefined && event.seq <= current.seq)) return current;
   let messages: CompanionPublicMessage[];
-  if (event.type === "companion.message.removed") {
-    messages = current.messages.filter((m) => m.messageId !== event.messageId);
+  if (event.type === "companion.message.removed" || (current.matterId && current.matterId !== event.message.matterId)) {
+    const id = event.type === "companion.message.removed" ? event.messageId : event.message.messageId;
+    messages = current.messages.filter((m) => m.messageId !== id);
     if (messages.length === current.messages.length) return current;
   } else {
     const msg = event.message;
@@ -2883,6 +2884,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     {
       controller: AbortController;
       done: Promise<void>;
+      matterId: string | null;
       updates: CompanionMessageEvent[];
       coverThrough?: number;
     }
@@ -2901,10 +2903,43 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       updates: Map<string, CompanionTurn>;
     }
   >();
-  const companionWorkerReads = new Map<
-    string,
-    { done: Promise<CompanionWorkerSession[]>; updates: Map<string, CompanionWorkerSession> }
-  >();
+  type ListReads<T> = Map<string, { done: Promise<T[]>; updates: Map<string, T> }>;
+  const companionWorkerReads: ListReads<CompanionWorkerSession> = new Map();
+  const companionMatterReads: ListReads<CompanionMatter> = new Map();
+  const companionDelegationReads: ListReads<CompanionDelegation> = new Map();
+
+  // A snapshot can complete after a newer durable event. Share the in-flight
+  // read and keep only events that arrived during this specific request.
+  function loadCompanionList<T extends { updatedAt: number }>(
+    reads: ListReads<T>,
+    companionId: string,
+    load: () => Promise<T[]>,
+    key: (row: T) => string,
+    publish: (rows: T[]) => void,
+  ): Promise<T[]> {
+    if (disposed) return Promise.resolve([]);
+    const pending = reads.get(companionId);
+    if (pending) return pending.done;
+    const updates = new Map<string, T>();
+    const done = load()
+      .then((rows) => {
+        if (disposed || reads.get(companionId)?.updates !== updates) return rows;
+        const merged =
+          updates.size === 0
+            ? rows
+            : [...updates.values(), ...rows.filter((row) => !updates.has(key(row)))].sort(
+                (a, b) => b.updatedAt - a.updatedAt,
+              );
+        publish(merged);
+        return merged;
+      })
+      .finally(() => {
+        if (reads.get(companionId)?.updates === updates) reads.delete(companionId);
+      });
+    reads.set(companionId, { done, updates });
+    return done;
+  }
+
   const companionPermissionReads = new Map<
     string,
     {
@@ -4585,6 +4620,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     if (typeof globalThis.window !== "undefined" && typeof globalThis.window.addEventListener === "function") {
       const onOnline = () => {
         resetAllCatchUpRetries();
+        if (state.connection === "live") flushQueuedCompanionOutbox();
         catchUpVisibleConversations();
         watchActiveTails();
         if (lastSentFocusKey === null && !isBrowserOffline()) syncFocus();
@@ -4814,6 +4850,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     uploads.clear();
     companionTurnReads.clear();
     companionWorkerReads.clear();
+    companionMatterReads.clear();
+    companionDelegationReads.clear();
     companionPermissionReads.clear();
     for (const r of companionLoading.values()) r.controller.abort();
     companionLoading.clear();
@@ -5301,7 +5339,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   const persistCompanionMessagesSnapshot = (companionId: string, conv: CompanionConversationState) => {
     const scope = currentScope();
-    if (!scope || conv.status !== "ready" || conv.hasNewer) return;
+    // The durable tail belongs to the whole conversation.
+    if (!scope || conv.status !== "ready" || conv.hasNewer || conv.matterId) return;
     void cache.putCompanionMessages?.(scope, {
       companionId,
       messages: conv.messages,
@@ -5395,40 +5434,81 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     );
   };
 
-  let flushingCompanionOutbox = false;
   const inFlightCompanionOutboxIds = new Set<string>();
-  async function flushQueuedCompanionOutbox() {
-    if (flushingCompanionOutbox || disposed || state.connection !== "live" || isBrowserOffline()) return;
-    const scope = currentScope();
-    if (!scope) return;
-    flushingCompanionOutbox = true;
+  let outboxScan: Promise<void> | undefined;
+
+  function reserveSend({ companionId, commandId }: CompanionOutboxItem) {
+    const previous = sendTails.get(companionId);
+    const tail = new Promise<void>((resolve) => {
+      releaseSend.set(commandId, () => {
+        releaseSend.delete(commandId);
+        if (sendTails.get(companionId) === tail) sendTails.delete(companionId);
+        resolve();
+      });
+    });
+    sendTails.set(companionId, tail);
+    return previous;
+  }
+
+  function canRecoverOutbox(scope: CacheScope) {
+    const active = currentScope();
+    return (
+      !disposed &&
+      state.connection === "live" &&
+      !isBrowserOffline() &&
+      active !== null &&
+      cacheScopeKey(active) === cacheScopeKey(scope) &&
+      options.isCurrentCacheScope?.() !== false
+    );
+  }
+
+  function needsRecovery(item: CompanionOutboxItem) {
+    return (
+      !releaseSend.has(item.commandId) &&
+      !inFlightCompanionOutboxIds.has(item.commandId) &&
+      (item.status === "queued_offline" ||
+        item.status === "sending" ||
+        (item.status === "unconfirmed" && !item.reconciledAt))
+    );
+  }
+
+  async function recoverOutboxItem(scope: CacheScope, item: CompanionOutboxItem) {
+    const previous = reserveSend(item);
     try {
-      const items = (await cache.getCompanionOutbox?.(scope)) ?? [];
-      // Reconcile unconfirmed and crash-interrupted `sending` items read-only via GET /api/receipts/:id
-      // (NEVER silently re-send `unconfirmed` or orphaned `sending` items!).
-      for (const item of items) {
-        if (disposed || state.connection !== "live") break;
-        const needsUnconfirmedReconcile = item.status === "unconfirmed" && !item.reconciledAt;
-        const needsCrashedSendingReconcile =
-          item.status === "sending" && !inFlightCompanionOutboxIds.has(item.commandId);
-        if (needsUnconfirmedReconcile || needsCrashedSendingReconcile) {
-          try {
-            const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, item.commandId);
-            if (reconciled) setCompanionOutboxInState(reconciled.companionId, reconciled);
-          } catch {
-            /* keep unconfirmed/sending until receipt lookup succeeds */
-          }
-        }
+      if (previous) await previous;
+      if (!canRecoverOutbox(scope)) return;
+      if (item.status === "queued_offline") {
+        // A queued row may have been dismissed or settled while waiting for an earlier send.
+        const current = cache.getCompanionOutboxItem ? await cache.getCompanionOutboxItem(scope, item.commandId) : item;
+        if (current?.status === "queued_offline" && current.companionId === item.companionId && canRecoverOutbox(scope))
+          await executeOutboxItem(scope, current);
+      } else {
+        // An interrupted POST may already have committed. Only query its original receipt.
+        const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, item.commandId);
+        if (reconciled && canRecoverOutbox(scope)) setCompanionOutboxInState(reconciled.companionId, reconciled);
       }
-      // Auto-send ONLY items in `queued_offline`.
-      for (const item of items) {
-        if (disposed || state.connection !== "live" || isBrowserOffline()) break;
-        if (item.status !== "queued_offline") continue;
-        await executeOutboxItem(scope, item);
-      }
+    } catch {
+      // Keep the durable row for the next recovery.
     } finally {
-      flushingCompanionOutbox = false;
+      releaseSend.get(item.commandId)?.();
     }
+  }
+
+  function flushQueuedCompanionOutbox() {
+    const scope = currentScope();
+    if (!scope || outboxScan || disposed || isBrowserOffline()) return;
+    // Reserve positions in cache order before new sends join their respective conversations.
+    // Do not hold up other Companions while a slow command or user review finishes.
+    outboxScan = cache
+      .getCompanionOutbox?.(scope)
+      .then((items) => {
+        if (!canRecoverOutbox(scope)) return;
+        for (const item of items) if (needsRecovery(item)) void recoverOutboxItem(scope, item);
+      })
+      .catch(() => {})
+      .finally(() => {
+        outboxScan = undefined;
+      });
   }
 
   async function executeOutboxItem(scope: CacheScope, item: CompanionOutboxItem): Promise<CompanionOutboxItem> {
@@ -6173,6 +6253,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             graceTracker.markConnected();
             const needsPostReconnectRefresh = state.connection === "reconnecting" || resumedWithoutSnapshot;
             resumedWithoutSnapshot = false;
+            // Subscribers may send immediately when they see the live connection.
+            flushQueuedCompanionOutbox();
             set({
               ...state,
               connection: "live",
@@ -6181,7 +6263,6 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               disconnectNoticeVisible: false,
             });
             settleAttemptWaiters();
-            void flushQueuedCompanionOutbox();
             revalidateObservedCompanionMessages();
             if (signal.aborted || (!needsPostReconnectRefresh && !dirtyConversations.size)) return;
             if (needsPostReconnectRefresh) {
@@ -6292,6 +6373,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 companionTurnReads.get(e.turn.companionId)?.updates.set(e.turn.turnId, e.turn);
               } else if (e.type === "companion.worker.upserted") {
                 companionWorkerReads.get(e.worker.companionId)?.updates.set(e.worker.workerId, e.worker);
+              } else if (e.type === "companion.matter.upserted") {
+                companionMatterReads.get(e.matter.companionId)?.updates.set(e.matter.matterId, e.matter);
               } else if (e.type === "companion.permission.upserted") {
                 companionPermissionReads
                   .get(e.permission.companionId)
@@ -6301,6 +6384,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               }
               const prevState = state;
               const next = applyEvent(state, e);
+              if (e.type === "companion.delegation.upserted") {
+                // Mirror only the local endpoint projections selected by applyEvent.
+                for (const [id, read] of companionDelegationReads) {
+                  if (next.companionDelegations?.[id] !== state.companionDelegations?.[id]) {
+                    read.updates.set(e.delegation.delegationId, e.delegation);
+                  }
+                }
+              }
               if (e.type === "executors.updated") executorMutationSeq = e.seq;
               if (next.library !== state.library) deferredMutationSeq.library = e.seq;
               if (
@@ -6525,6 +6616,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                   companionMemoryReads.delete(e.companionId);
                   companionTurnReads.delete(e.companionId);
                   companionWorkerReads.delete(e.companionId);
+                  companionMatterReads.delete(e.companionId);
+                  // Removing an endpoint also drops its delegations from its peers.
+                  companionDelegationReads.clear();
                   companionPermissionReads.delete(e.companionId);
                 }
                 const scope = currentScope();
@@ -7516,12 +7610,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const forceTail = loadOptions?.forceTail ?? false;
     const matterId = loadOptions?.matterId;
     const limit = loadOptions?.limit ?? 50;
-    if (!forceTail) {
-      const pending = companionLoading.get(companionId);
-      if (pending) return pending.done;
-    } else {
-      cancelCompanionReads(companionId);
-    }
+    const pending = companionLoading.get(companionId);
+    if (!forceTail && pending && pending.matterId === (matterId ?? null)) return pending.done;
+    const prior = state.companionConversations?.[companionId];
+    const switching = prior && (prior.matterId ?? null) !== (matterId ?? null);
+    if (forceTail || pending || switching) cancelCompanionReads(companionId);
+    if (switching) companionScrollAnchors.delete(companionId);
     const silent = loadOptions?.silent ?? false;
     const controller = new AbortController();
     const { signal } = controller;
@@ -7536,9 +7630,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         options.isCurrentCacheScope?.() === false ||
         cached.companionId !== companionId ||
         cached.scope !== cacheScopeKey(active) ||
-        state.companionConversations?.[companionId]?.status === "ready"
+        (!switching && state.companionConversations?.[companionId]?.status === "ready")
       )
         return;
+      const messages = matterId ? cached.messages.filter((m) => m.matterId === matterId) : cached.messages;
       set(
         {
           ...state,
@@ -7546,16 +7641,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             ...(state.companionConversations ?? {}),
             [companionId]: {
               status: "ready",
-              messages: cached.messages,
+              messages,
               hasMore: cached.hasMore,
               hasNewer: false,
-              oldestSeq: cached.oldestSeq,
-              newestSeq: cached.newestSeq,
+              oldestSeq: messages[0]?.seq ?? null,
+              newestSeq: messages.at(-1)?.seq ?? null,
               loadingOlder: false,
               loadingNewer: false,
               cached: true,
               error: null,
-              ...(cached.hostSeq !== undefined ? { seq: cached.hostSeq } : {}),
+              ...(!matterId && cached.hostSeq !== undefined ? { seq: cached.hostSeq } : {}),
               ...(matterId !== undefined ? { matterId } : {}),
             },
           },
@@ -7563,11 +7658,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         { companionIds: [companionId], treeChanged: false },
       );
     };
-    if (!forceTail && state.companionConversations?.[companionId]?.status !== "ready") {
-      const memCached = scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
+    if (switching || (!forceTail && prior?.status !== "ready")) {
+      const memCached = !forceTail && scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
       if (memCached) {
         hydrateTail(memCached);
-      } else if (!silent) {
+      } else if (!silent || switching) {
         set(
           {
             ...state,
@@ -7713,7 +7808,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
           const freshFirstMsg = freshMessages[0];
           const curLastMsg = cur?.status === "ready" ? cur.messages.at(-1) : undefined;
-          if (!forceTail && cur?.status === "ready" && !cur.hasNewer && curLastMsg && freshFirstMsg) {
+          if (!forceTail && !switching && cur?.status === "ready" && !cur.hasNewer && curLastMsg && freshFirstMsg) {
             const freshOldest = freshFirstMsg.seq;
             const curNewest = curLastMsg.seq;
             if (curNewest >= freshOldest - 1) {
@@ -7843,7 +7938,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
       }
     });
-    companionLoading.set(companionId, { controller, done, updates: [] });
+    companionLoading.set(companionId, { controller, done, matterId: matterId ?? null, updates: [] });
     return done;
   }
 
@@ -8592,17 +8687,18 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       reconciledAt: null,
       canExplicitRetry: false,
     };
-    const previous = sendTails.get(companionId);
-    const tail = new Promise<void>((resolve) => {
-      releaseSend.set(commandId, () => {
-        releaseSend.delete(commandId);
-        if (sendTails.get(companionId) === tail) sendTails.delete(companionId);
-        resolve();
-      });
-    });
-    sendTails.set(companionId, tail);
+    const pending = state.companionOutbox?.[companionId];
+    const existing = pending?.find((row) => row.commandId === commandId);
+    if (existing) return existing;
     if (upload) uploads.set(commandId, upload);
-    if (upload || previous || offline) setCompanionOutboxInState(companionId, baseItem);
+    if (!offline && !outboxScan && pending?.some(needsRecovery)) flushQueuedCompanionOutbox();
+    const scan = outboxScan;
+    if (scan) {
+      setCompanionOutboxInState(companionId, baseItem);
+      await scan;
+    }
+    const previous = reserveSend(baseItem);
+    if (!scan && (upload || previous || offline)) setCompanionOutboxInState(companionId, baseItem);
     try {
       if (upload) {
         try {
@@ -8628,7 +8724,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         const queued = { ...baseItem, status: "queued_offline" as const };
         setCompanionOutboxInState(companionId, queued);
         await cache.putCompanionOutboxItem?.(scope, queued);
-        return queued;
+        // An online event can arrive before the offline write becomes visible to a scan.
+        if (!canRecoverOutbox(scope)) return queued;
       }
       return await executeOutboxItem(scope, baseItem);
     } finally {
@@ -8744,15 +8841,22 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return cfg;
     },
     async loadCompanionMatters(companionId) {
-      if (!client.companion) return [];
-      const matters = await client.companion.matters(companionId);
-      const scope = currentScope();
-      if (scope) void cache.putCompanionMatters?.(scope, companionId, matters);
-      set(
-        { ...state, companionMatters: { ...(state.companionMatters ?? {}), [companionId]: matters } },
-        { companionIds: [companionId], treeChanged: false },
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionMatterReads,
+        companionId,
+        () => api.matters(companionId),
+        (row) => row.matterId,
+        (matters) => {
+          const scope = currentScope();
+          if (scope) void cache.putCompanionMatters?.(scope, companionId, matters);
+          set(
+            { ...state, companionMatters: { ...state.companionMatters, [companionId]: matters } },
+            { companionIds: [companionId], treeChanged: false },
+          );
+        },
       );
-      return matters;
     },
     loadCompanionHotMemory(companionId) {
       const api = client.companion;
@@ -8814,40 +8918,36 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return done;
     },
     async loadCompanionDelegations(companionId) {
-      if (!client.companion) return [];
-      const delegations = await client.companion.delegations(companionId);
-      set(
-        { ...state, companionDelegations: { ...(state.companionDelegations ?? {}), [companionId]: delegations } },
-        { companionIds: [companionId], treeChanged: false },
-      );
-      return delegations;
-    },
-    async loadCompanionWorkers(companionId) {
-      if (!client.companion) return [];
-      const pending = companionWorkerReads.get(companionId);
-      if (pending) return pending.done;
-      const updates = new Map<string, CompanionWorkerSession>();
-      const done = client.companion
-        .workers(companionId)
-        .then((rows) => {
-          if (disposed || companionWorkerReads.get(companionId)?.updates !== updates) return rows;
-          const workers =
-            updates.size === 0
-              ? rows
-              : [...updates.values(), ...rows.filter((row) => !updates.has(row.workerId))].sort(
-                  (a, b) => b.updatedAt - a.updatedAt,
-                );
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionDelegationReads,
+        companionId,
+        () => api.delegations(companionId),
+        (row) => row.delegationId,
+        (delegations) => {
           set(
-            { ...state, companionWorkers: { ...(state.companionWorkers ?? {}), [companionId]: workers } },
+            { ...state, companionDelegations: { ...state.companionDelegations, [companionId]: delegations } },
             { companionIds: [companionId], treeChanged: false },
           );
-          return workers;
-        })
-        .finally(() => {
-          if (companionWorkerReads.get(companionId)?.updates === updates) companionWorkerReads.delete(companionId);
-        });
-      companionWorkerReads.set(companionId, { done, updates });
-      return done;
+        },
+      );
+    },
+    async loadCompanionWorkers(companionId) {
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionWorkerReads,
+        companionId,
+        () => api.workers(companionId),
+        (row) => row.workerId,
+        (workers) => {
+          set(
+            { ...state, companionWorkers: { ...state.companionWorkers, [companionId]: workers } },
+            { companionIds: [companionId], treeChanged: false },
+          );
+        },
+      );
     },
     async loadCompanionTurns(companionId, limit) {
       if (!client.companion) return [];
@@ -9013,7 +9113,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         throw new HostRequestError(404, "outbox_item_not_found", `Outbox item not found: ${commandId}`);
       }
       if (item.status === "accepted") return item;
-      if (item.status === "unconfirmed" || (item.status === "sending" && !inFlightCompanionOutboxIds.has(commandId))) {
+      if (releaseSend.has(commandId) || inFlightCompanionOutboxIds.has(commandId)) return item;
+      if (item.status === "unconfirmed" || item.status === "sending") {
         // Must reconcile via GET /api/receipts/:id before permitting explicit user-confirmed retry.
         const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, commandId);
         if (!reconciled) {
@@ -9142,6 +9243,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         return;
       }
       if (state.connection === "live") {
+        if (Object.values(state.companionOutbox ?? {}).some((rows) => rows.some(needsRecovery)))
+          flushQueuedCompanionOutbox();
         if (
           Date.now() - lastEventAt >
           (client.getRouteKind?.() === "relay" ? RELAY_STALE_IDLE_MS : RECHECK_STALE_IDLE_MS)

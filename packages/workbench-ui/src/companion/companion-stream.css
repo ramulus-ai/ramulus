@@ -1311,11 +1311,30 @@ div.companion-worker-card .companion-worker-name {
   }
 }
 
-.companion-msg-touch-meta {
+.companion-msg-touch-meta,
+.btn.companion-msg-actions-toggle {
   display: none;
 }
 
-@media (hover: none) {
+.btn.companion-msg-actions-toggle:focus-visible {
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.companion-msg-actions-toggle:not(:focus-visible) {
+  position: absolute;
+  width: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .btn.companion-msg-actions-toggle {
+    display: inline-flex;
+  }
   .companion-msg-side-tools,
   .companion-msg-side-meta {
     display: none;
@@ -1351,6 +1370,10 @@ div.companion-worker-card .companion-worker-name {
     padding-right: 4px;
     opacity: 0.85;
   }
+}
+
+:root[data-pointer="coarse"] .companion-msg-actions-toggle {
+  display: inline-flex;
 }
 
 :root[data-pointer="coarse"] .companion-msg-side-tools,
@@ -1393,6 +1416,18 @@ div.companion-worker-card .companion-worker-name {
   font-variant-numeric: tabular-nums;
   padding-right: 4px;
   opacity: 0.85;
+}
+
+.companion-msg-touch-pill {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.companion-msg-touch-pill .companion-msg-foot-btn {
+  min-height: 44px;
+  min-width: min(44px, 100%);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* Center one line in 36px at the default type size. Keep at least 5px of
@@ -2271,6 +2306,20 @@ div.companion-worker-card .companion-worker-name {
 }
 
 /* ── 7. Shared Workbench Composer Dock (top fade + recovery notices) ──────── */
+.companion-access-summary {
+  align-self: center;
+  max-width: 100%;
+  margin-block-end: 6px;
+  white-space: normal;
+  line-height: 1.4;
+  text-wrap: balance;
+}
+
+.companion-access-summary > span:last-child {
+  color: var(--brand-accent);
+  white-space: nowrap;
+}
+
 .companion-composer-notices {
   display: flex;
   flex-direction: column;
@@ -2845,6 +2894,21 @@ div.companion-worker-card .companion-worker-name {
   flex-direction: column;
   gap: 10px;
   margin: 12px 0 4px;
+}
+
+.companion-confirmation :is(h5, p) {
+  -webkit-user-select: text;
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.companion-confirmation p {
+  margin: 8px 0 0;
+  font-size: var(--text-nav);
+  line-height: 1.5;
+}
+.companion-confirmation .approval-acts {
+  margin-inline-start: 0;
 }
 
 .companion-failure-card {

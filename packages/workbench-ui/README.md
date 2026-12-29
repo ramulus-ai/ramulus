@@ -168,6 +168,12 @@ Original image and attachment download/copy actions share one unified pipeline (
 
 Use the download button in the file header, Files row, file link preview or attachment to save the original. Local files also offer **Show in Finder** on macOS or **Reveal in file manager** on other desktops. A file without a preview shows its name, size and actions. Downloading an edited text file saves the draft. A truncated preview never supplies the download. When there is no direct URL, a download over 100 MiB requires a streaming destination such as a browser save picker or the mobile Filesystem bridge.
 
+Creating a Companion takes two steps. Choose a name, purpose and permissions, then review the effective access and workspace scope. Executor inheritance keeps a separate permission preference. Appearance previews leave activation and standing rules unchanged.
+
+**Save matter** records instructions. **Assign to Companion** also starts a linked background task. The work panel shows blocked matters and lets you send follow-up instructions to an idle worker. Reminder previews use the schedule time zone and the Host’s quiet hours. A handoff to the Companion and a notification delivery have separate statuses.
+
+Memory search checks the text of current and archived notes on demand. File selection stays local until you send. Forgetting an archived note affects one version-checked entry. Deleting a Companion keeps its directory and removes its recovery history.
+
 Companion settings use the Workbench Agent and model pickers for the main conversation and new matters. Both roles show their effective executor, model and reasoning effort. Companion-specific selections can return to inheritance, and the Host-shared tab edits the owning Host’s defaults.
 
 Dictation and read-aloud share pending voice status reads on the same Host client. They keep their respective 20-second and 15-second freshness limits. A settings update supersedes older reads.
@@ -206,7 +212,7 @@ In short conversation panes, the reply composer folds to one line when idle. Eac
 
 In Chat and Companion, opening the composer keeps your place in earlier messages. The caret moves to the end of a folded draft. Sending a message or choosing Jump to latest resumes following the conversation. While you read earlier messages, the button shows the reply status or the number of new messages. A pulsing dot indicates an ongoing reply. Pending approvals take priority.
 
-Companion chat asks the Host to steer an active turn for both keyboard and button sends. The activity log projects trace events through the Workbench thread renderer while preserving the original JSON. A delegation badge opens a Companion chat only when its source identity matches a single visible Companion.
+Companion chat steers only a matching online turn for both keyboard and button sends. Other messages queue separately. A confirmed withdrawal offers to restore the text in an empty draft for the same conversation or copy it. Approval cards answer a single request. Both the chat and turn details check an unknown outcome before asking for consent to repeat the action. The activity log projects trace events through the Workbench thread renderer while preserving the original JSON. A delegation badge opens a Companion chat only when its source identity matches a single visible Companion.
 
 Companion replies expand standalone links to attached images, videos and Mermaid diagrams in place. Unlinked media follows the text. Click an image or diagram to zoom. Videos over 5 MiB, videos of unknown size and playback over Relay or in data-saving mode wait for Play before fetching the file. The original remains available from the file row. Mermaid files (`.mmd` and `.mermaid`) up to 50,000 bytes use the same preview and source controls as Mermaid code blocks.
 

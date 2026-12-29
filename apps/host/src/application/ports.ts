@@ -194,6 +194,7 @@ interface CompanionStore extends UnitOfWork {
   saveCompanionDefaults(defaults: HostCompanionDefaults): void;
   getKv?<T = unknown>(key: string): T | null;
   setKv?(key: string, value: unknown, now?: number): void;
+  deleteKv?(key: string): void;
   companions(): CompanionInstanceConfig[];
   companion(companionId: string): CompanionInstanceConfig | null;
   companionBySlug(slug: string): CompanionInstanceConfig | null;
@@ -398,6 +399,9 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   assignmentsByCoordination(coordinationId: string): Assignment[];
   assignment(id: string): Assignment | null;
   assignmentCompanionOrigin(assignment: Assignment): { companionId: string; turnId: string } | null;
+  assignmentOrigins(
+    assignments: ReadonlyMap<string, Assignment>,
+  ): ReadonlyMap<string, { companionId: string; turnId: string } | null>;
   saveAssignment(assignment: Assignment): void;
   reports(): AgentReport[];
   reportsByCoordination(coordinationId: string): AgentReport[];

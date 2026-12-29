@@ -1867,7 +1867,7 @@ class AcpSession implements AgentSession {
   /** Wake command discovery only after a non-empty snapshot for the new session. */
   #commandsListener: ((sessionId: string) => void) | null = null;
   /** First-turn compact instructions + staged skills fallback (and post-compaction reminder) for ACP agents without native config flags. */
-  #pendingPromptContext: string | null = null;
+  #pendingPromptContext: (() => string | null) | null = null;
   /** True when the session uses native systemPrompt injection (ACP `systemPrompt`, agy `_meta`, grok `_meta.rules`, or CLI `--append-system-prompt`). */
   #usesNativeSystemPrompt = false;
   /** Suppresses premature intermediate `session.mode` / `session.model` notifications pushed while Ramulus is applying a multi-step config sequence (e.g. model + effort). */
@@ -2788,15 +2788,13 @@ class AcpSession implements AgentSession {
         !usesCliNativeLibrary &&
         this.#options.library
       ) {
-        if (this.#config.id === "copilot") {
-          const instr = this.#options.library.instructions.trim();
-          this.#pendingPromptContext = instr ? `<ramulus-library-context>\n${instr}\n</ramulus-library-context>` : null;
-        } else {
-          this.#pendingPromptContext = buildGenericAcpPromptContext(
-            this.#options.library,
-            join(this.#options.library.directory, "skills"),
-          );
-        }
+        const library = this.#options.library;
+        this.#pendingPromptContext = () => {
+          if (this.#config.id !== "copilot")
+            return buildGenericAcpPromptContext(library, join(library.directory, "skills"));
+          const instr = library.instructions.trim();
+          return instr ? `<ramulus-library-context>\n${instr}\n</ramulus-library-context>` : null;
+        };
       } else {
         this.#pendingPromptContext = null;
       }
@@ -3554,7 +3552,7 @@ class AcpSession implements AgentSession {
       const normalized = normalizePromptComparisonText(baseText);
       if (normalized) this.#firstUserPrompt = normalized;
     }
-    const pendingContext = isCommand ? null : this.#pendingPromptContext;
+    const pendingContext = isCommand ? null : this.#pendingPromptContext?.();
     if (!isCommand) this.#pendingPromptContext = null;
     // Place user text ahead of fallback `<ramulus-library-context>` / `<ramulus-env-reminder>` so
     // ACP agents that derive titles from the opening of Turn 1 never surface injected guidance.
@@ -4863,10 +4861,10 @@ class AcpSession implements AgentSession {
       this.executor !== "codebuddy" &&
       this.#options.library
     ) {
-      this.#pendingPromptContext = buildGenericAcpCompactionReminder(
-        this.#options.library,
-        join(this.#options.library.directory, "skills"),
-      );
+      // The Host can refresh trusted Companion guidance between compaction
+      // and the next non-command prompt. Do not capture an obsolete snapshot.
+      const library = this.#options.library;
+      this.#pendingPromptContext = () => buildGenericAcpCompactionReminder(library, join(library.directory, "skills"));
     }
     this.#core.emit({ type: "context.compacted", summary, tokensBefore, tokensAfter });
   }
