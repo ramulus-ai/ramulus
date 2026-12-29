@@ -1,7 +1,7 @@
 // Regression & integration tests for file link parsing, Markdown rendering, FileView jumps,
 // cross-worktree file navigation/images/tool-locations, and WorktreeDiffView.
 // @vitest-environment happy-dom
-import { createHostStore } from "@ramulus/client";
+import { createHostStore, HostRequestError } from "@ramulus/client";
 import { companionFsWorkspaceId, type FileContent, type Workspace, type WorktreeDiffResult } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -19,7 +19,13 @@ import { OverlayLayer, OverlayProvider } from "../ui/overlays.tsx";
 import { FileView } from "./FileView.tsx";
 import { workbenchDest } from "./index.tsx";
 import { openWorkspaceFileLink, resolveToolPathTarget, toWorkspaceCandidates } from "./model/file-navigation.ts";
-import { getFileSession, resetFileSessionsForTest, setFileDraft, takePreloadLine } from "./model/file-sessions.ts";
+import {
+  getFileSession,
+  resetFileSessionsForTest,
+  saveFileSession,
+  setFileDraft,
+  takePreloadLine,
+} from "./model/file-sessions.ts";
 import DocumentPreview from "./preview/DocumentPreview.tsx";
 import {
   isNonFileUriScheme,
@@ -697,6 +703,293 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
     }
   });
 
+  it.each([
+    ["notes.mdx", "# Start\n\n## Fin", "al", "Final"],
+    ["rows.csv", 'id,name\n1,"a', 'b"\n2,Final', "Final"],
+    ["rows.tsv", 'id\tname\n1\t"a', 'b"\n2\tFinal', "Final"],
+    ["data.json", '{"result":"Fi', 'nal"}', "Final"],
+  ])("renders %s from a complete revision and keeps its prefix read-only", async (path, text, previewTail, end) => {
+    const readFile = vi.fn(async () => ({ path, text, previewTail, truncated: true, size: 3_000_000, version: "v1" }));
+    const ctx = makeTestShell({ readFile });
+    const write = vi.spyOn(ctx.client, "writeFile");
+    const original = vi.spyOn(ctx.client, "readFilePreview");
+    ctx.store.start();
+    try {
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const ws = ctx.store.getState().workspaces[0]!.id;
+      const { container } = render(
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <FileView ws={ws} path={path} />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>,
+      );
+      if (path.endsWith(".json")) {
+        await waitFor(() => expect(container.querySelector(".preview-source")).toBeTruthy());
+        expect(container.querySelector(".preview-json-pill")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("preview.tree") }));
+      }
+      await waitFor(() => expect(container.textContent).toContain(end));
+      expect(container.textContent).not.toContain(ctx.i18n.t("preview.csvWarning"));
+      expect(original).not.toHaveBeenCalled();
+      expect(readFile).toHaveBeenCalledOnce();
+      act(() => setFileDraft(ws, path, "must not replace original"));
+      expect(getFileSession(ws, path)).toMatchObject({ truncated: true, dirty: false, draftText: text });
+      expect((await saveFileSession(ctx.store, ws, path, { force: true })).ok).toBe(false);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      ctx.store.stop();
+      ctx.client.dispose();
+    }
+  });
+
+  it.each([false, true])(
+    "defers a source-only JSON read until Tree opens and enforces the size cap (over limit %s)",
+    async (overLimit) => {
+      const path = "older.json";
+      const blob = new Blob(['{"result":"Finished"}']);
+      const file = {
+        path,
+        text: '{"result":"',
+        truncated: true,
+        size: overLimit ? 8 * 1024 * 1024 + 1 : blob.size,
+        version: "v1",
+      };
+      const ctx = makeTestShell({ readFile: async () => file });
+      const original = vi.spyOn(ctx.client, "readFilePreview").mockResolvedValue(blob);
+      ctx.store.start();
+      try {
+        await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+        const ws = ctx.store.getState().workspaces[0]!.id;
+        const { container } = render(
+          <I18nProvider i18n={ctx.i18n}>
+            <UiContext.Provider value={ctx.ui}>
+              <HostProvider store={ctx.store}>
+                <ShellContext.Provider value={ctx.api}>
+                  <FileView ws={ws} path={path} />
+                </ShellContext.Provider>
+              </HostProvider>
+            </UiContext.Provider>
+          </I18nProvider>,
+        );
+        await waitFor(() => expect(container.querySelector(".preview-source")).toBeTruthy());
+        expect(container.querySelector(".preview-json-pill")).toBeNull();
+        expect(original).not.toHaveBeenCalled();
+        const tree = () => fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("preview.tree") }));
+        tree();
+        if (overLimit) {
+          await screen.findByText(ctx.i18n.t("preview.fileLimit", { size: "8.0 MB" }));
+          expect(original).not.toHaveBeenCalled();
+        } else {
+          await waitFor(() => expect(container.textContent).toContain("Finished"));
+          fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("file.source") }));
+          tree();
+          await waitFor(() => expect(container.textContent).toContain("Finished"));
+          expect(original).toHaveBeenCalledOnce();
+        }
+        expect(getFileSession(ws, path)?.draftText).toBe(file.text);
+      } finally {
+        ctx.store.stop();
+        ctx.client.dispose();
+      }
+    },
+  );
+
+  it("runs complete HTML in an isolated preview and preserves the overflow menu's static setting on updates", async () => {
+    const path = "slides.html";
+    const file = {
+      path,
+      text: "<script>init(",
+      previewTail: ")</script><p>End</p>",
+      truncated: true,
+      size: 42,
+      version: "v1",
+    };
+    const readFile = vi.fn(async () => file);
+    const ctx = makeTestShell({ readFile });
+    const original = vi.spyOn(ctx.client, "readFilePreview");
+    ctx.store.start();
+    try {
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const ws = ctx.store.getState().workspaces[0]!.id;
+      render(
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <FileView ws={ws} path={path} />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>,
+      );
+      const frame = () => screen.getByTitle<HTMLIFrameElement>(path);
+      await screen.findByTitle(path);
+      expect(frame().srcdoc).toContain("<script>init()</script><p>End</p>");
+      expect(frame().getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+      expect(frame().srcdoc).toContain("script-src 'unsafe-inline'");
+      expect(frame().srcdoc).toContain("connect-src 'none'");
+      expect(frame().srcdoc).toContain("form-action 'none'");
+      expect(frame().srcdoc).toContain("base-uri 'none'");
+      expect(original).not.toHaveBeenCalled();
+      expect(readFile).toHaveBeenCalledTimes(1);
+      expect(getFileSession(ws, path)).toMatchObject({ draftText: file.text, truncated: true });
+      const runMenuItem = (label: string) => {
+        expect(screen.queryByRole("button", { name: label })).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("file.actions") }));
+        const items = ctx.menu.mock.calls.at(-1)?.[1] as Array<{ label?: string; run?: () => void }>;
+        const item = items.find((item) => item.label === label);
+        expect(item?.run).toBeDefined();
+        act(() => item?.run?.());
+      };
+      const initial = frame();
+      const id = initial.srcdoc.match(/ramulusFileDownload: "([^"]+)"/)?.[1];
+      expect(id).toBeTruthy();
+      const send = (source: Window | null, token = id) =>
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source,
+            data: { ramulusFileDownload: token, name: "ticket.png", data: "data:image/png;base64,YWJj" },
+          }),
+        );
+      ctx.confirm.mockResolvedValue(false);
+      send(window);
+      send(null);
+      send(initial.contentWindow, "other-frame");
+      expect(ctx.confirm).not.toHaveBeenCalled();
+      send(initial.contentWindow);
+      send(initial.contentWindow);
+      expect(ctx.confirm).toHaveBeenCalledOnce();
+      expect(ctx.confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ focusCancel: true, body: expect.stringContaining("ticket.png") }),
+      );
+      await act(async () => {});
+      runMenuItem(ctx.i18n.t("rich.html.disableScripts"));
+      expect(frame()).not.toBe(initial);
+      expect(frame().getAttribute("sandbox")).toBe("");
+      expect(frame().srcdoc).not.toContain("ramulusFileDownload");
+      send(frame().contentWindow);
+      expect(ctx.confirm).toHaveBeenCalledOnce();
+      expect(frame().srcdoc).not.toContain("script-src 'unsafe-inline'");
+      readFile.mockResolvedValue({ ...file, previewTail: "2)</script>", version: "v2" });
+      act(() => ctx.store.invalidateWorkspaceFiles?.(ws, [path]));
+      await waitFor(() => expect(frame().srcdoc).toContain("init(2)"));
+      expect(frame().getAttribute("sandbox")).toBe("");
+      runMenuItem(ctx.i18n.t("rich.html.enableScripts"));
+      expect(frame().getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+    } finally {
+      ctx.store.stop();
+      ctx.client.dispose();
+    }
+  });
+
+  it.each(["current", "legacy"])(
+    "refreshes stale metadata before retrying a changed original on a %s Host",
+    async (hostKind) => {
+      const path = "changed.html";
+      const original = new Blob(["<p>new</p>"]);
+      const file = { path, text: "<p>old", version: "v1", truncated: true, size: original.size };
+      const readFile = vi
+        .fn()
+        .mockResolvedValueOnce(file)
+        .mockResolvedValue({ ...file, text: "<p>new", version: "v2" });
+      const ctx = makeTestShell({ readFile });
+      const read = vi.spyOn(ctx.client, "readFilePreview").mockResolvedValue(original);
+      if (hostKind === "current") read.mockRejectedValueOnce(new HostRequestError(409, "file_changed", "Changed"));
+      ctx.store.start();
+      try {
+        await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+        const ws = ctx.store.getState().workspaces[0]!.id;
+        render(
+          <I18nProvider i18n={ctx.i18n}>
+            <UiContext.Provider value={ctx.ui}>
+              <HostProvider store={ctx.store}>
+                <ShellContext.Provider value={ctx.api}>
+                  <FileView ws={ws} path={path} />
+                </ShellContext.Provider>
+              </HostProvider>
+            </UiContext.Provider>
+          </I18nProvider>,
+        );
+        const retry = await screen.findByRole("button", { name: ctx.i18n.t("common.retry") });
+        expect(screen.getByText(ctx.i18n.t("err.conflict"))).toBeTruthy();
+        expect(screen.queryByTitle(path)).toBeNull();
+        fireEvent.click(retry);
+        expect((await screen.findByTitle<HTMLIFrameElement>(path)).srcdoc).toContain("<p>new</p>");
+        expect(readFile).toHaveBeenCalledTimes(2);
+        expect(read.mock.calls.map((call) => call[4]?.expectedVersion)).toEqual(["v1", "v2"]);
+      } finally {
+        ctx.store.stop();
+        ctx.client.dispose();
+      }
+    },
+  );
+
+  it("never renders an editor prefix, waits for Relay consent and retries an incomplete original", async () => {
+    const path = "report.htm";
+    const blob = new Blob(["<p>Whole report</p>"]);
+    const file = { path, text: "<p>Who", truncated: true, size: blob.size, version: "v1" };
+    const ctx = makeTestShell({ readFile: async () => file });
+    const original = vi
+      .spyOn(ctx.client, "readFilePreview")
+      .mockRejectedValueOnce(new HostRequestError(413, "relay_large_media", "Relay"))
+      .mockResolvedValueOnce(new Blob(["partial"]))
+      .mockResolvedValue(blob);
+    ctx.store.start();
+    try {
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const ws = ctx.store.getState().workspaces[0]!.id;
+      const open = () =>
+        render(
+          <I18nProvider i18n={ctx.i18n}>
+            <UiContext.Provider value={ctx.ui}>
+              <HostProvider store={ctx.store}>
+                <ShellContext.Provider value={ctx.api}>
+                  <FileView ws={ws} path={path} />
+                </ShellContext.Provider>
+              </HostProvider>
+            </UiContext.Provider>
+          </I18nProvider>,
+        );
+      const opened = open();
+      const consent = await screen.findByRole("button", { name: ctx.i18n.t("preview.relayLargeMediaLoad") });
+      expect(original).toHaveBeenCalledTimes(1);
+      expect(original.mock.calls[0]?.[4]).toEqual({
+        download: true,
+        allowLarge: false,
+        expectedSize: file.size,
+        expectedVersion: file.version,
+      });
+      expect(screen.queryByTitle(path)).toBeNull();
+      expect(screen.getByText(`${path} · ${blob.size} B`)).toBeTruthy();
+      fireEvent.click(consent);
+      const retry = await screen.findByRole("button", { name: ctx.i18n.t("common.retry") });
+      expect(original.mock.calls[1]?.[4]).toEqual({
+        download: true,
+        allowLarge: true,
+        expectedSize: file.size,
+        expectedVersion: file.version,
+      });
+      expect(screen.queryByTitle(path)).toBeNull();
+      fireEvent.click(retry);
+      const frame = await screen.findByTitle<HTMLIFrameElement>(path);
+      expect(frame.srcdoc).toContain("<p>Whole report</p>");
+      expect(frame.getAttribute("sandbox")).toBe("");
+      expect(screen.queryByRole("button", { name: ctx.i18n.t("rich.html.enableScripts") })).toBeNull();
+      opened.unmount();
+      open();
+      expect((await screen.findByTitle<HTMLIFrameElement>(path)).srcdoc).toContain("<p>Whole report</p>");
+      expect(original).toHaveBeenCalledTimes(3);
+    } finally {
+      ctx.store.stop();
+      ctx.client.dispose();
+    }
+  });
+
   it("reconciles a hidden file once on reveal and keeps a conflicting draft", async () => {
     const path = "src/notes.txt";
     const previous: FileContent = { path, text: "original", version: "v1", size: 8, truncated: false };
@@ -932,7 +1225,9 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
         </I18nProvider>,
       );
 
-      await waitFor(() => expect(readFile).toHaveBeenCalledWith("hostfs_root", relPath, expect.anything()));
+      await waitFor(() =>
+        expect(readFile).toHaveBeenCalledWith("hostfs_root", relPath, expect.anything(), { textPreview: true }),
+      );
       expect(container.querySelector(".fv-wt-pill")).toBeNull();
       const pathEl = container.querySelector<HTMLElement>(".fv-path");
       expect(pathEl?.getAttribute("title")).toBe(absPath);

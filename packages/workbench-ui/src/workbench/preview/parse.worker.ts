@@ -7,7 +7,7 @@ self.onmessage = (event: MessageEvent<ParseWorkerRequest>) => {
   const req = event.data;
   try {
     if (req.op === "parseCsv") {
-      const result = parseCsvSync(req.text, req.path, req.isTsv);
+      const result = parseCsvSync(req.text, req.path, req.delimiter);
       const response: ParseWorkerResponse = { id: req.id, ok: true, op: "parseCsv", result };
       self.postMessage(response);
       return;

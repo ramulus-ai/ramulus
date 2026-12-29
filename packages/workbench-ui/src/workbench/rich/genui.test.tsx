@@ -1792,7 +1792,14 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
     const readFileSpy = vi.fn(async (_ws: string, path: string) => ({
       path,
       size: 64,
-      text: "line 1\nline 2\nline 3\nline 4",
+      text:
+        path === "long.json"
+          ? `{}${"\n".repeat(400)}[]`
+          : path === "bom.json"
+            ? '\ufeff{"ok":true}'
+            : path === "bytes.txt"
+              ? "😀你好\nsecond"
+              : "line 1\nline 2\nline 3\nline 4",
       truncated: false,
       version: "v1",
     }));
@@ -1913,6 +1920,10 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       };
       sendRpc("rf1", "readFile", { path: "src/a.ts", startLine: 2, endLine: 3 });
       sendRpc("rf2", "readFile", { path: "/etc/passwd" });
+      sendRpc("rf3", "readFile", { path: "bytes.txt", maxBytes: 6 });
+      sendRpc("rf4", "readFile", { path: "long.json" });
+      sendRpc("rj1", "readJson", { path: "long.json" });
+      sendRpc("rj2", "readJson", { path: "bom.json" });
       sendRpc("rd1", "readDiff", { path: "src/a.ts", area: "unstaged" });
       sendRpc("lm1", "loadMedia", { path: "demos/run.mp4" });
       sendRpc("ga1", "loadImage", { path: `genui-asset:${"a".repeat(64)}.png` });
@@ -1930,6 +1941,20 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
         endLine: 3,
       });
       expect(replies.find((r) => r.callId === "rf2")).toMatchObject({ ok: false });
+      await waitFor(() =>
+        expect(replies.find((r) => r.callId === "rj2")).toMatchObject({ ok: true, data: { ok: true } }),
+      );
+      expect(replies.find((r) => r.callId === "rf3")).toMatchObject({
+        ok: true,
+        content: "😀",
+        endLine: 1,
+        truncated: true,
+      });
+      expect(replies.find((r) => r.callId === "rf4")).toMatchObject({ ok: true, endLine: 400, truncated: true });
+      expect(replies.find((r) => r.callId === "rj1")).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("limit"),
+      });
       expect(replies.find((r) => r.callId === "rd1")).toMatchObject({
         ok: true,
         patch: "@@ -1,2 +1,2 @@\n-old\n+new\n",

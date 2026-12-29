@@ -408,6 +408,44 @@ describe("Workbench integrated HoverCard cases", () => {
     expect(copy).toHaveBeenCalledWith("echo 测试");
   });
 
+  it("bounds long lines and ranges without counting a file prefix as the whole file", () => {
+    const client = createFixtureClient({ script: false });
+    const store = createHostStore(client);
+    const key = "file:w-main:large.html";
+    const file = {
+      path: "large.html",
+      text: "a".repeat(32000) + "\nb".repeat(300),
+      truncated: true,
+      size: 4194304,
+      version: "v1",
+    };
+    const peek = () => (
+      <I18nProvider i18n={i18n}>
+        <HostProvider store={store}>
+          <FileChipHoverPeek
+            path={file.path}
+            workspaceId="w-main"
+            line={1}
+            endLine={500}
+            ctx={{ close: vi.fn(), togglePin: vi.fn(), pinned: false, isSheet: false }}
+          />
+        </HostProvider>
+      </I18nProvider>
+    );
+    try {
+      store.resources.prime(key, file);
+      const { container } = render(peek());
+      expect(container.textContent).not.toContain(i18n.t("hover.fileLinesCount", { n: 301 }));
+      expect(container.querySelectorAll(".hcard-code-line").length).toBeLessThanOrEqual(26);
+      expect(container.querySelector(".hcard-code-txt")?.textContent).toMatch(/^a{1,1024}…$/);
+      act(() => store.resources.prime(key, new Blob(["image"])));
+      expect(container.querySelector(".hcard-code-line")).toBeNull();
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("highlights the referenced line and never substitutes the last line for a missing one", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);

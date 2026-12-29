@@ -2338,10 +2338,11 @@ export function visibleArtifactBlob(host: HostStore, companionId: string, artifa
 export function useCompanionArtifactUrl(
   companionId: string | null | undefined,
   artifactId: string | null | undefined,
-  options?: { variant?: "thumb" | "full"; priority?: MediaPriority; enabled?: boolean },
+  options?: { variant?: "thumb" | "full"; expectedSize?: number; priority?: MediaPriority; enabled?: boolean },
 ) {
   const hostStore = useHostStore();
   const variant = options?.variant ?? "thumb";
+  const expectedSize = variant === "full" ? options?.expectedSize : undefined;
   const priority: MediaPriority = options?.priority ?? (variant === "thumb" ? 2 : 0);
   const enabled = options?.enabled ?? true;
   const [url, setUrl] = useState<string | null>(null);
@@ -2360,7 +2361,7 @@ export function useCompanionArtifactUrl(
     const { scope, scopeKey, poolKey } = artifactCacheKeys(hostStore, companionId, artifactId, variant);
     if (retrySeq === 0) {
       const retained = mediaUrlPool.retain(scopeKey, poolKey);
-      if (retained) {
+      if (retained && (expectedSize === undefined || mediaUrlPool.leasedBlob(retained)?.size === expectedSize)) {
         setUrl(retained);
         setLoading(false);
         setError(null);
@@ -2368,6 +2369,7 @@ export function useCompanionArtifactUrl(
           mediaUrlPool.release(retained);
         };
       }
+      if (retained) mediaUrlPool.release(retained);
     }
 
     setUrl(null);
@@ -2382,6 +2384,7 @@ export function useCompanionArtifactUrl(
       void client
         .artifact(companionId, artifactId, {
           variant,
+          ...(expectedSize !== undefined ? { expectedSize } : {}),
           signal: controller.signal,
           ...(scheduler ? { scheduler } : {}),
           scope,
@@ -2406,7 +2409,7 @@ export function useCompanionArtifactUrl(
       controller.abort();
       if (acquired) mediaUrlPool.release(acquired);
     };
-  }, [artifactId, enabled, hostStore, companionId, priority, retrySeq, variant]);
+  }, [artifactId, enabled, hostStore, companionId, priority, retrySeq, variant, expectedSize]);
 
   return { url, blob: url ? mediaUrlPool.leasedBlob(url) : undefined, loading, error, retry };
 }

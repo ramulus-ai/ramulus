@@ -23,15 +23,15 @@ describe("CSV source integrity", () => {
     const name = tsv ? "orders.tsv" : "orders.csv";
     const head = `id${delimiter}value\n\n\n`;
     const source = head + `1${delimiter}a\n`.repeat(MAX_TABLE_ROWS - 1);
-    const parsed = parseCsvSync(source, name, tsv);
+    const parsed = parseCsvSync(source, name, delimiter);
     expect(parsed.sheet.rows).toHaveLength(MAX_TABLE_ROWS);
     expect(parsed.sheet.limited).toBe(false);
     const edit = { kind: "cell", row: 1, col: 1, value: "EDIT" } as const;
     expect(editCsv(source, parsed, edit)).toBe(source.replace("a\n", "EDIT\n"));
     for (const tail of [`END${delimiter}LAST`, `"multi\nline"${delimiter}LAST\n`]) {
       const large = source + tail;
-      const preview = parseCsvSync(large, name, tsv);
-      expect(preview.sheet.limited).toBe(true);
+      const preview = parseCsvSync(large, name, delimiter);
+      expect(preview.index.starts).toEqual([0, source.length]);
       expect(editCsv(large, preview, edit)).toBe(large);
       expect(editCsv(large, preview, { kind: "delete", row: 2 })).toBe(large);
     }
@@ -42,8 +42,8 @@ describe("CSV source integrity", () => {
     const row = '"1";"hello ""world"";\r\nnext";x';
     const tail = '\r\n\r\n"2";y;z';
     const text = head + row + tail;
-    const parsed = parseCsvSync(text, "data.csv", false);
-    expect(parsed.delimiter).toBe(";");
+    const parsed = parseCsvSync(text, "data.csv", "");
+    expect(parsed.index.delimiter).toBe(";");
     expect(editCsv(text, parsed, { kind: "cell", row: 1, col: 2, value: "a;b" })).toBe(
       `${head + row.slice(0, -1)}"a;b"${tail}`,
     );
@@ -56,7 +56,7 @@ describe("CSV source integrity", () => {
 
   it("leaves invalid quotes and over-wide records read only", () => {
     for (const text of ['a,b\n1,"unclosed', `a,b\n${"x,".repeat(128)}x`]) {
-      const parsed = parseCsvSync(text, "a.csv", false);
+      const parsed = parseCsvSync(text, "a.csv", "");
       expect(editCsv(text, parsed, { kind: "cell", row: 1, col: 1, value: "new" })).toBe(text);
     }
   });
@@ -67,7 +67,7 @@ describe("CSV source integrity", () => {
       onmessage?: (event: { data: unknown }) => void;
       postMessage({ id, text }: { id: number; text: string }) {
         finish.push(() =>
-          this.onmessage?.({ data: { id, ok: true, op: "parseCsv", result: parseCsvSync(text, "large.csv", false) } }),
+          this.onmessage?.({ data: { id, ok: true, op: "parseCsv", result: parseCsvSync(text, "large.csv", "") } }),
         );
       }
       terminate() {}
@@ -93,7 +93,7 @@ describe("CSV source integrity", () => {
     await act(async () => finish.shift()!());
     select();
     expect(container.querySelector(".preview-cell-input")).toBeNull();
-    expect(container.querySelector(".preview-notice")).toBeTruthy();
+    expect(container.querySelector(".preview-page-number")?.getAttribute("max")).toBe("2");
     expect(change).not.toHaveBeenCalled();
   });
 });

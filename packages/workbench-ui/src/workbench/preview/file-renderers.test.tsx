@@ -43,7 +43,7 @@ import MediaPreview from "./MediaPreview.tsx";
 import { parseMarkdownDocument, toggleMarkdownTask } from "./markdown-doc.ts";
 import { PreviewFileContext } from "./preview-position.ts";
 import { highlightCodeToHtml, highlightDiffLineHtml, loadLanguageForPath } from "./source-highlight.ts";
-import { TablePreview } from "./TablePreview.tsx";
+import { CsvPreview, TablePreview } from "./TablePreview.tsx";
 import { VirtualizedDiff } from "./VirtualizedDiff.tsx";
 
 const platform: WorkbenchPlatform = { kind: "web" };
@@ -151,6 +151,10 @@ describe("json helpers", () => {
     const invalid = validateJson('{\n  "a": 1,\n}');
     expect(invalid).toMatchObject({ valid: false, line: 3 });
     expect(formatParsedJson(invalid)).toBeNull();
+    const bom = validateJson('\ufeff{"ok":true}');
+    expect(formatParsedJson(bom)).toBe('\ufeff{\n  "ok": true\n}\n');
+    expect(formatParsedJson(bom, true)).toBe('\ufeff{"ok":true}\n');
+    expect(validateJson("\ufeff\ufeff{}").valid).toBe(false);
     const parsed = validateJson('{"a":1,"b":[2,3]}');
     expect(formatParsedJson(parsed)).toBe('{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}\n');
     expect(formatParsedJson(parsed, true)).toBe('{"a":1,"b":[2,3]}\n');
@@ -481,6 +485,76 @@ function createMinimalShellApi(): ShellApi {
 }
 
 describe("performance & virtualization regressions", () => {
+  it("copies all matching table rows beyond 500 and prevents rewriting invalid CSV", async () => {
+    const shell = createMinimalShellApi();
+    const i18n = createI18n("en");
+    const view = (text: string) => (
+      <I18nProvider i18n={i18n}>
+        <ShellContext.Provider value={shell}>
+          <CsvPreview text={text} path="data.csv" editable onChange={vi.fn()} />
+        </ShellContext.Provider>
+      </I18nProvider>
+    );
+    const { rerender } = render(view(`id,name\n${"1,a\n".repeat(500)}501,last`));
+    const menu = () => {
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("common.more") }));
+      return vi.mocked(shell.overlays.menu).mock.calls.at(-1)?.[1] as Array<{
+        label?: string;
+        sub?: string;
+        run?: () => void;
+      }>;
+    };
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    try {
+      const copy = menu().find((item) => item.label?.startsWith(i18n.t("preview.copyMarkdown")));
+      expect(copy?.sub).toBe(i18n.t("preview.tableSize", { rows: 501, cols: 2 }));
+      copy?.run?.();
+      expect(write.mock.calls[0]?.[0].split("\n")).toHaveLength(503);
+      expect(write.mock.calls[0]?.[0]).toMatch(/\| 501 \| last \|$/);
+      rerender(view('id,name\n1,"broken'));
+      const labels = menu().map((item) => item.label);
+      expect(labels).not.toContain(i18n.t("preview.addRow"));
+      expect(labels).not.toContain(i18n.t("preview.downloadCsv"));
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("keeps header choice and file row numbers across pages without carrying over scroll or enabling partial writes", async () => {
+    const shell = createMinimalShellApi();
+    const i18n = createI18n("en");
+    const file = { ws: "w-main", path: "pages.csv", version: "one" };
+    setFileViewState(file.ws, file.path, { scrollTop: 0, preview: { version: file.version, top: 1234, left: 48 } });
+    const text = `Name,ID\n${"a,1\n".repeat(9999)}Final,2\n`;
+    const { container } = render(
+      <I18nProvider i18n={i18n}>
+        <ShellContext.Provider value={shell}>
+          <PreviewFileContext.Provider value={file}>
+            <CsvPreview text={text} path={file.path} editable onChange={vi.fn()} />
+          </PreviewFileContext.Provider>
+        </ShellContext.Provider>
+      </I18nProvider>,
+    );
+    const menu = () => {
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("common.more") }));
+      return vi.mocked(shell.overlays.menu).mock.calls.at(-1)?.[1] as Array<{
+        label?: string;
+        checked?: boolean;
+        run?: () => void;
+      }>;
+    };
+    const first = menu();
+    expect(first.map((item) => item.label)).not.toContain(i18n.t("preview.addRow"));
+    expect(first.map((item) => item.label)).not.toContain(i18n.t("preview.downloadCsv"));
+    act(() => first.find((item) => item.label === i18n.t("preview.headerRow"))?.run?.());
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("preview.next") }));
+    await waitFor(() => expect(container.textContent).toContain("Final"));
+    expect(container.querySelector(".preview-scroll")?.scrollTop).toBe(0);
+    expect(container.querySelector("tbody th")?.textContent).toBe("10001");
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(menu().find((item) => item.label === i18n.t("preview.headerRow"))?.checked).toBe(false);
+  });
+
   it.each(["json", "csv"])("restores a virtual %s preview independently of the editor and file revisions", (kind) => {
     const shell = createMinimalShellApi();
     const file = { ws: "w-main", path: `data.${kind}`, version: "one" };
