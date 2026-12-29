@@ -1,8 +1,6 @@
-/* Companion right sidebar (`DestDef.right`): Companion Hero Card, 2×2 Bento Workspace Grid,
-   elevated Attention/Active/Recent-Turn cards, reused Workbench FilesPanel (`companionfs_<companionId>`),
-   and concentric Capabilities cards. */
-
+/* Companion inspector and workspace detail tabs. */
 .companion-panel {
+  container: companion-inspector / inline-size;
   height: 100%;
   min-height: 0;
 }
@@ -12,6 +10,90 @@
   flex-direction: column;
   flex: 1;
   min-height: 0;
+}
+
+/* The five destinations must fit even when several counters are live. */
+@container rbhead (width < 380px) {
+  .rtab-track[data-inspector="companion"] .ibtn.rtab-btn .n {
+    position: absolute;
+    top: calc(50% - 12px);
+    right: calc(50% - 12px);
+    min-width: 0;
+    width: 5px;
+    height: 5px;
+    padding: 0;
+    color: transparent;
+    background: var(--brand-accent);
+    overflow: hidden;
+  }
+}
+
+@container rbhead (width < 285px) {
+  .rtab-track[data-inspector="companion"] + .rtitle {
+    display: none;
+  }
+  .rtab-track[data-inspector="companion"] ~ .rclose {
+    margin-left: auto;
+  }
+}
+
+:root[data-pointer="coarse"] .rtab-track[data-inspector="companion"] .ibtn.rtab-btn {
+  min-width: clamp(32px, (100cqi - 64px) / 5, 44px);
+  height: 44px;
+}
+
+@container rbhead (width < 374px) {
+  :root[data-pointer="coarse"] .rtab-track[data-inspector="companion"] {
+    flex: 1;
+  }
+  :root[data-pointer="coarse"] .rtab-track[data-inspector="companion"] .rtab-btn {
+    flex: 1;
+  }
+  :root[data-pointer="coarse"] .rtab-track[data-inspector="companion"] + .rtitle {
+    display: none;
+  }
+}
+
+.mob-insp-tabs[data-inspector="companion"] .mob-rtab {
+  flex: 1 1 auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 4px;
+}
+
+.mob-insp-tabs[data-inspector="companion"] .mob-rtab > .i,
+.mob-insp-tabs[data-inspector="companion"] .mob-rtab .num {
+  flex: none;
+}
+
+.mob-insp-tabs[data-inspector="companion"] .mob-rtab .num {
+  color: var(--brand-accent);
+  font-weight: var(--weight-semibold);
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-inspector="companion"] .ibtn.rtab-btn > .i {
+  display: inline-block;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-inspector="companion"] .rtab-btn[aria-pressed="true"] .n,
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-inspector="companion"] .rtab-label {
+  display: none;
+}
+
+.app[data-right-seat="sheet"]
+  .rb-tabs
+  .rtab-track[data-inspector="companion"]
+  .rtab-btn[aria-pressed="true"]
+  .rtab-label {
+  display: inline;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-inspector="companion"] .rtab-btn {
+  flex: 1 1 max-content;
+  min-width: 44px;
+  width: auto;
+  gap: 3px;
+  padding-inline: 4px;
 }
 
 /* ── Topbar Companion Quick Actions ─────────────────────────────────────────────── */
@@ -127,7 +209,32 @@
 
 .companion-overview-links {
   display: grid;
-  gap: 2px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9em), 1fr));
+  gap: 4px;
+}
+
+.companion-overview-links .companion-orow {
+  background: var(--chrome-well);
+  border-radius: var(--radius-pill);
+}
+
+.companion-overview-links .companion-orow-main {
+  padding: 7px 10px;
+  gap: 6px;
+  border-radius: inherit;
+}
+
+.companion-panel [draggable="true"] {
+  cursor: grab;
+  user-select: none;
+}
+
+.companion-panel [draggable="true"]:active {
+  cursor: grabbing;
+}
+
+.companion-panel [data-drag-armed="true"] {
+  background: var(--chrome-selection);
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -303,26 +410,27 @@
 .companion-hero-name-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
   min-width: 0;
 }
 
 .companion-hero-name-row > b {
-  font-size: calc(15px * var(--text-scale, 1));
+  min-width: 0;
+  font-size: var(--text-nav);
   font-weight: 600;
   line-height: 1.25;
   color: var(--text);
 }
 
 .companion-hero-status {
-  padding: 3px 8px;
+  flex: none;
+  padding: 2px 6px;
   border-radius: var(--radius-pill);
   background: color-mix(in srgb, var(--text) 4.5%, transparent);
 }
 
 .companion-hero-sub {
-  font-size: var(--text-micro);
+  font-size: var(--text-caption);
   color: var(--secondary);
   line-height: 1.35;
 }
@@ -1095,327 +1203,144 @@ button.companion-orow-main:focus-visible {
   gap: 4px;
 }
 
-/* ── Companion Workspaces / Projects Territory Tab ─────────────────────────────── */
-.companion-ws-policy-card {
-  padding: 11px 12px;
-}
-
-.companion-ws-policy-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.companion-ws-policy-ic {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-nav);
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  background: color-mix(in oklab, var(--brand-accent) 12%, var(--inset));
-  color: var(--brand-accent);
-}
-
-.companion-ws-policy-copy {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.companion-ws-policy-copy > b {
-  font-size: var(--text-meta);
-  font-weight: 600;
-  color: var(--text);
-  line-height: 1.25;
-}
-
-.companion-ws-policy-sub {
-  font-size: var(--text-micro);
-  color: var(--secondary);
-  line-height: 1.3;
-}
-
-.companion-ws-policy-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-}
-
+/* Project navigation shares Worktrees' row pills, elbows and active path. */
 .companion-ws-group {
-  padding: 6px;
-  gap: 0;
-}
-
-.companion-ws-group-head {
-  width: 100%;
   display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 32px;
-  padding: 4px 8px;
-  border-radius: var(--radius-nav);
-  color: var(--text);
-  font-size: var(--text-caption);
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--motion-feedback) var(--ease-standard);
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .companion-ws-group-head:hover {
-    background: color-mix(in oklab, var(--text) 5%, transparent);
-  }
-}
-
-.companion-ws-group-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-round);
+.companion-project-tools {
+  display: flex;
   flex: none;
-}
-
-.companion-ws-group-dot.is-rw {
-  background: var(--status-accepted);
-}
-
-.companion-ws-group-dot.is-ro {
-  background: var(--status-running);
-}
-
-.companion-ws-group-dot.is-none {
-  background: var(--tertiary);
-}
-
-.companion-ws-group-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.companion-ws-group-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 6px 2px 4px;
-}
-
-.companion-ws-proj {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.companion-ws-proj + .companion-ws-proj {
-  padding-top: 6px;
-  border-top: 1px solid color-mix(in oklab, var(--hairline) 80%, transparent);
-}
-
-.companion-ws-proj-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 6px;
-  font-size: var(--text-micro);
-  font-weight: 600;
-  color: var(--secondary);
-}
-
-.companion-ws-proj-name {
-  flex: 1;
-  min-width: 0;
-}
-
-.companion-ws-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.companion-ws-row {
-  display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 36px;
-  padding: 3px 4px 3px 6px;
-  border-radius: var(--radius-nav);
+  padding: 4px 10px 8px;
+}
+
+.companion-project-tools .sb-filter {
+  flex: 1;
+  min-width: 0;
+}
+
+.companion-project-tree.sbb[data-tree] {
+  padding: 0 8px 16px;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+.companion-project-tree .row.proj:not(:first-child) {
+  margin-top: 8px;
+}
+
+.companion-project-tree .row.proj .idtw {
+  color: var(--secondary);
+}
+
+.companion-project-tree .row.ws .ws-two .l1 .tag.mono {
+  max-width: 35%;
+}
+
+@container companion-inspector (width < 360px) {
+  .companion-project-tree .row.ws .ws-two .l1 .tag.mono {
+    display: none;
+  }
+}
+
+.companion-workspace-stage {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 8px;
+}
+
+.companion-workspace-stage .companion-ws-drill {
+  width: min(100%, var(--reading-width, 780px));
+  margin-inline: auto;
+}
+
+.companion-project-tree .row.companion-project-worker[data-branch-active="true"] > .row-pill {
+  background: var(--chrome-selection);
+}
+
+.companion-project-tree .row .companion-worker-state {
+  max-width: 38%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.companion-worker-ref {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  max-width: 100%;
+  min-width: 0;
+  gap: 5px;
+  padding: 3px 8px;
+  color: var(--secondary);
+  background: var(--hover);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
   transition: background var(--motion-feedback) var(--ease-standard);
 }
 
-.companion-ws-row.is-child {
-  margin-left: 12px;
-  padding-left: 8px;
-  border-left: 1.5px solid color-mix(in oklab, var(--border) 82%, transparent);
-  border-top-left-radius: 4px;
-  border-bottom-left-radius: 4px;
-}
-
-.companion-ws-row.is-unav {
-  opacity: 0.62;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .companion-ws-row:hover {
-    background: color-mix(in oklab, var(--text) 5%, transparent);
-  }
-}
-
-.companion-ws-row-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  text-align: left;
-  cursor: pointer;
-  padding: 2px 0;
-}
-
-.companion-ws-row-ic {
-  width: 20px;
-  height: 20px;
-  display: inline-grid;
-  place-items: center;
+.companion-worker-ref > :last-child {
   flex: none;
-  color: var(--secondary);
-}
-
-.companion-ws-row-copy {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.companion-ws-row-top {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-
-.companion-ws-row-name {
-  font-size: var(--text-caption);
-  font-weight: 500;
-  color: var(--text);
-  line-height: 1.25;
-}
-
-.companion-ws-row-branch {
   font-size: var(--text-micro);
-  font-family: var(--font-mono);
-  padding: 1px 6px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--text) 5.5%, transparent);
-  color: var(--secondary);
-  max-width: 132px;
-  flex: 0 1 auto;
 }
 
-.companion-ws-row-meta {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  font-size: var(--text-micro);
-  color: var(--secondary);
-  line-height: 1.25;
-}
-
-.companion-ws-sig {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-round);
-  flex: none;
-}
-
-.companion-ws-sig.is-att {
-  background: var(--status-attention);
-}
-
-.companion-ws-sig.is-run {
-  background: var(--status-running);
-}
-
-.companion-ws-row-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-}
-
-.companion-ws-bind-btn {
+button.companion-worker-ref {
   color: var(--brand-accent);
 }
 
-.companion-ws-bind-btn.is-bound {
-  color: var(--status-accepted);
+button.companion-worker-ref:is(:hover, :focus-visible) {
+  background: var(--chrome-selection);
 }
 
-.companion-ws-access-pill {
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  font-size: var(--text-micro);
-  font-weight: 600;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  white-space: nowrap;
-  cursor: pointer;
-  border: 1px solid transparent;
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    border-color var(--motion-feedback) var(--ease-standard),
-    transform var(--motion-feedback) var(--ease-spring);
+.companion-related-row {
+  min-width: 0;
+  padding-bottom: 4px;
 }
 
-.companion-ws-access-pill.is-rw {
-  background: color-mix(in oklab, var(--status-accepted) 13%, transparent);
-  border-color: color-mix(in oklab, var(--status-accepted) 28%, transparent);
-  color: color-mix(in oklab, var(--status-accepted) 88%, var(--text));
+.companion-related-row > .companion-worker-ref {
+  margin-left: 40px;
+  max-width: calc(100% - 48px);
 }
 
-.companion-ws-access-pill.is-ro {
-  background: color-mix(in oklab, var(--status-running) 12%, transparent);
-  border-color: color-mix(in oklab, var(--status-running) 24%, transparent);
-  color: color-mix(in oklab, var(--status-running) 86%, var(--text));
+@media (pointer: coarse) {
+  button.companion-worker-ref {
+    min-height: 34px;
+  }
 }
 
-.companion-ws-access-pill.is-none {
-  background: color-mix(in oklab, var(--text) 6%, transparent);
-  border-color: color-mix(in oklab, var(--border) 80%, transparent);
+.companion-worker-picker.btn {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.companion-worker-picker .ell {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+
+.companion-ws-worker-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding-inline: 6px;
+  font-size: var(--text-caption);
   color: var(--secondary);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .companion-ws-access-pill:hover:not(:disabled) {
-    filter: brightness(0.96);
-  }
-  .companion-ws-row .companion-ws-mention-btn,
-  .companion-ws-row .companion-ws-more-btn {
-    opacity: 0;
-    transition: opacity var(--motion-feedback) var(--ease-standard);
-  }
-  .companion-ws-row:hover .companion-ws-mention-btn,
-  .companion-ws-row:hover .companion-ws-more-btn,
-  .companion-ws-row:focus-within .companion-ws-mention-btn,
-  .companion-ws-row:focus-within .companion-ws-more-btn {
-    opacity: 1;
-  }
-}
-
-.companion-ws-access-pill:active:not(:disabled) {
-  transform: scale(0.95);
+.companion-ws-agent-row.companion-ws-worker-row {
+  min-width: 0;
+  gap: 8px;
+  text-align: left;
 }
 
 .companion-ws-no-match {
@@ -1673,7 +1598,7 @@ button.companion-orow-main:focus-visible {
 
 /* ── Flat Redesigned Right-Panel Surfaces (Compact Header, Work, Memory & Watches) ─ */
 .companion-hero-card.is-compact {
-  padding: 10px 11px;
+  padding: 10px;
   gap: 0;
 }
 
@@ -1730,9 +1655,40 @@ button.companion-orow-main:focus-visible {
 }
 
 .companion-quick-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  display: grid;
+  gap: 2px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 6px;
+}
+
+.companion-quick-strip .btn {
+  justify-content: flex-start;
+  min-height: var(--row-sidebar);
+  white-space: normal;
+  text-align: left;
+}
+
+@container companion-inspector (max-width: 340px) {
+  .companion-hero-top {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 4px 8px;
+  }
+
+  .companion-hero-id {
+    display: contents;
+  }
+
+  .companion-hero-name-row {
+    flex-wrap: wrap;
+    gap: 3px 6px;
+  }
+
+  .companion-hero-meta-row {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    padding-inline: 4px;
+  }
 }
 
 .companion-hero-meta-row {
@@ -1868,7 +1824,6 @@ button.companion-orow-main:focus-visible {
   .companion-orow,
   .companion-sec-head,
   .companion-hero-btn,
-  .companion-ws-group-head,
   .companion-ws-row,
   .companion-ws-agent-row,
   .companion-watch-row {
@@ -1879,11 +1834,31 @@ button.companion-orow-main:focus-visible {
 :root[data-pointer="coarse"] .companion-orow,
 :root[data-pointer="coarse"] .companion-sec-head,
 :root[data-pointer="coarse"] .companion-hero-btn,
-:root[data-pointer="coarse"] .companion-ws-group-head,
 :root[data-pointer="coarse"] .companion-ws-row,
 :root[data-pointer="coarse"] .companion-ws-agent-row,
 :root[data-pointer="coarse"] .companion-watch-row {
   min-height: 44px;
+}
+
+:root[data-pointer="coarse"]
+  .companion-panel
+  :is(
+    .companion-orow-main,
+    .companion-ws-agent-main,
+    .companion-sec-toggle,
+    .companion-quick-strip .btn,
+    .companion-ws-drill-bar,
+    .companion-ws-subtabs-seg > button
+  ) {
+  min-height: 44px;
+}
+
+:root[data-pointer="coarse"]
+  .companion-panel
+  :is(.companion-hero-compact-acts, .companion-project-tools, .companion-ws-drill-bar)
+  .ibtn {
+  width: 44px;
+  height: 44px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1898,9 +1873,7 @@ button.companion-orow-main:focus-visible {
   .companion-hero-btn,
   .companion-rctx-av,
   .companion-orow,
-  .companion-ws-group-head,
   .companion-ws-row,
-  .companion-ws-access-pill,
   .companion-ws-agent-row {
     transition: none;
   }

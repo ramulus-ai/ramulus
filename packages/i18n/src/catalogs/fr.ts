@@ -9969,6 +9969,12 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.delegate.loadFailed": "Impossible de vérifier quels compagnons sont disponibles.",
   "companion.delegate.unavailable": "Indisponible",
   "companion.delegate.briefPlaceholder": "Décrivez l’objectif, le contexte et le livrable attendu…",
+  "companion.worker.workspaceRef": "Espace de travail de référence",
+  "companion.worker.noWorkspaceRef": "Aucun espace lié",
+  "companion.worker.workspaceRefHint":
+    "Seule cette tâche en arrière-plan reçoit la référence en lecture seule. Elle reste dans son dossier temporaire.",
+  "companion.worker.workspaceChanged":
+    "L’espace a changé ou est indisponible. Sélectionnez-le à nouveau ou retirez le lien.",
   "companion.worker.readonlyWorkspace": "Réf. lecture seule",
   "companion.triggers.plansBoundary":
     "Votre compagnon vous envoie des rappels dans le chat. Suspendez les rappels programmés dans Plans.",
@@ -11381,6 +11387,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.ws.summaryPrompt":
     "Veuillez vérifier le dernier état de l’Agent « {agent} » et résumer ce qui requiert mon attention.",
   "companion.ws.switchWorktree": "Changer de Worktree",
+  "companion.ws.tab.work": "Tâches",
   "companion.ws.tab.agents": "Agents",
   "companion.ws.tab.changes": "Modifications",
   "companion.ws.tab.files": "Fichiers",

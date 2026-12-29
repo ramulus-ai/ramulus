@@ -13,6 +13,8 @@ import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
 import { type FormTier, ShellContext, TabVisibilityContext, useSyncShellFormTier } from "../shell/context.ts";
+import { Stage } from "../shell/Stage.tsx";
+import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { type MenuItem, OverlayProvider, type Overlays } from "../ui/overlays.tsx";
@@ -21,7 +23,13 @@ import { createWorkbenchActions } from "../workbench/actions.tsx";
 import { CompanionList } from "./CompanionList.tsx";
 import { CompanionTalkView } from "./CompanionTalkView.tsx";
 import { toCompanionRef } from "./companion-ref.ts";
-import { companionTalkKey, companionTurnKey, openCompanionNotification, openCompanionViewTab } from "./keys.ts";
+import {
+  companionMatterDropKey,
+  companionTalkKey,
+  companionTurnKey,
+  openCompanionNotification,
+  openCompanionViewTab,
+} from "./keys.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
 import { useCompanionDelegations, useCompanionMatters, useCompanionVoice } from "./use-companion.ts";
 
@@ -249,6 +257,58 @@ function mockTranscriptSize() {
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(120);
 }
+
+it("opens a sidebar tab over a Companion file editor without inserting its plain-text fallback", async () => {
+  const { ui, mount } = await setup();
+  ui.getState().set(() => ({ groups: { [`companion@${owner}`]: createGroup(["file:w-main:README.md"]) } }));
+  const { container } = mount(
+    <Stage
+      dest={{
+        ...companionDestination,
+        tabs: {
+          ...companionDestination.tabs!,
+          Render: ({ tabKey }) => <div className="cm-content">{tabKey}</div>,
+        },
+      }}
+    />,
+  );
+  const editor = container.querySelector<HTMLElement>(".cm-content")!;
+  const pane = editor.closest(".pane")!;
+  vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 800, 600));
+  const inserted = vi.fn();
+  editor.addEventListener("drop", (event) => {
+    if (!event.defaultPrevented) inserted(event.dataTransfer?.getData("text/plain"));
+  });
+  const dataTransfer = new DataTransfer();
+  dataTransfer.setData("text/plain", "agent:a-wiki");
+  dataTransfer.setData(TAB_DRAG_TYPE, "agent:a-wiki");
+  fireEvent.drop(editor, { dataTransfer, clientX: 400, clientY: 300 });
+  expect(inserted).not.toHaveBeenCalled();
+  expect(screen.getByText("agent:a-wiki")).toBeTruthy();
+});
+
+it("targets the dropped matter in the current Companion without retargeting the conversation", async () => {
+  const { api, ui } = await setup();
+  ui.getState().set(() => ({
+    selectedCompanionRef: null,
+    companionTalkTargets: { [owner]: "release-readiness" },
+  }));
+  const resolve = companionDestination.tabs!.resolveDropKey!;
+  const source = companionMatterDropKey(owner, "tablet-e2e-timeout");
+  expect(ui.getState().matterPreview[owner]).toBeUndefined();
+  expect(resolve(api, companionMatterDropKey(other, "bilingual-docs-sync"))).toBeNull();
+  expect(resolve(api, source)).toBe(`companion-matters:${owner}`);
+  expect(ui.getState().matterPreview).toEqual({ [owner]: "tablet-e2e-timeout" });
+  expect(ui.getState().companionTalkTargets).toEqual({ [owner]: "release-readiness" });
+  const worker = companionMatterDropKey(owner, "mat-release", "wrk-e2e-triage");
+  expect(resolve(api, worker)).toBe(`companion-matters:${owner}`);
+  expect(ui.getState().companionWorkerTarget).toEqual({
+    companionId: owner,
+    matterId: "mat-release",
+    workerId: "wrk-e2e-triage",
+  });
+  expect(resolve(api, "agent:a-wiki")).toBe("agent:a-wiki");
+});
 
 it("switches the transcript and reply to the notification target without losing previews or other drafts", async () => {
   const { api, ui, companion, host, mount } = await setup("medium-sheet");

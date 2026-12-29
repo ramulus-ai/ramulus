@@ -62,6 +62,7 @@ export interface TreeRowProps {
   aria?: string;
   tip?: string;
   tabKey?: string | null | undefined;
+  dragOrigin?: "sidebar" | "right-sheet";
   draggable?: boolean | undefined;
   onDragStart?: ((e: DragEvent<HTMLDivElement>) => void) | undefined;
   onDragEnd?: ((e: DragEvent<HTMLDivElement>) => void) | undefined;
@@ -154,7 +155,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
     enabled: hasLongPress || canTouchDrag,
     ...(canTouchDrag
       ? {
-          dragToward: "right" as const,
+          dragToward: p.dragOrigin === "right-sheet" ? ("left" as const) : ("right" as const),
           getDragPayload: () =>
             p.tabKey
               ? {
@@ -162,7 +163,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
                   title: p.title,
                   fromPaneId: null,
                   mention: parseTabKeyMention(p.tabKey, shell?.host.getState()),
-                  origin: "sidebar" as const,
+                  origin: p.dragOrigin ?? ("sidebar" as const),
                 }
               : null,
         }

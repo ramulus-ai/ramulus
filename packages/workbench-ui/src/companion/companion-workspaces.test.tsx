@@ -3,7 +3,7 @@
 // in-panel Agents/Files/Changes drill-in, borrowed Companion Stage tabs,
 // and CompanionComposer context ref bridging.
 import { createHostStore } from "@ramulus/client";
-import type { Agent, CompanionWorkspaceGrant, Project, Workspace } from "@ramulus/core";
+import type { Agent, CompanionWorkerSession, CompanionWorkspaceGrant, Project, Workspace } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -15,11 +15,13 @@ import { I18nProvider } from "../i18n.tsx";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
+import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
+import { workerWorkspaceRef } from "./CompanionWorkerWorkspace.tsx";
 import {
   addCompanionAttachedRef,
   clearCompanionAttachedRefs,
@@ -27,7 +29,12 @@ import {
   useCompanionAttachedRefs,
 } from "./companion-composer-refs.ts";
 import { buildCompanionWorkspacesModel, resolveCompanionWorkspaceAccess } from "./companion-workspaces-model.ts";
-import { isBorrowedWorkbenchTabKey, isCompanionViewTabKey } from "./keys.ts";
+import {
+  companionIdOfTabKey,
+  companionWorkspaceTarget,
+  isBorrowedWorkbenchTabKey,
+  isCompanionViewTabKey,
+} from "./keys.ts";
 import { useCompanionVoice } from "./use-companion.ts";
 
 const disposers: (() => void)[] = [];
@@ -157,7 +164,10 @@ describe("companion-workspaces-model", () => {
     ];
     const agents = [
       makeAgent({ id: "a-need", workspaceId: "w-main", title: "Fix auth", state: "waiting", attention: "approval" }),
-      makeAgent({ id: "a-unauth", workspaceId: "w-side", title: "Hidden", state: "waiting", attention: "approval" }),
+      ...["w-companion", "w-arch", "w-remote"].map((workspaceId) =>
+        makeAgent({ id: `a-${workspaceId}`, workspaceId, title: "Hidden", state: "waiting", attention: "approval" }),
+      ),
+      makeAgent({ id: "a-arch", workspaceId: "w-main", title: "Archived", archived: true, state: "waiting" }),
     ];
     const grants: CompanionWorkspaceGrant[] = [
       { scopeKind: "workspace", scopeId: "w-main", access: "workspace", grantedAt: 1, grantedBy: "op" },
@@ -179,11 +189,42 @@ describe("companion-workspaces-model", () => {
     expect(model.groups[0]?.projects[0]?.workspaces[0]?.ws.id).toBe("w-main");
     expect(model.groups[1]?.projects[0]?.workspaces[0]?.ws.id).toBe("w-wt");
     expect(model.groups[2]?.projects[0]?.workspaces[0]?.ws.id).toBe("w-side");
-    // Only attention agents in authorized workspaces surface in attentionAgents
-    expect(model.attentionAgents.map((item) => item.agent.id)).toEqual(["a-need"]);
+    expect(model.groups.map((group) => group.workspaceCount)).toEqual([1, 1, 1]);
+    expect([...model.agentIndex.byId.keys()]).toEqual(["a-need"]);
   });
 
-  it("projects Agent-created Worktrees into Companion counts, signals, attention, and detail ownership", () => {
+  it("resolves a Worker by its Host-local reference within its exact Companion source", () => {
+    const project = makeProject({ id: "p", name: "Project" });
+    const home = makeWorkspace({ id: "one~work", projectId: project.id, name: "Main" });
+    const worker = {
+      workerId: "w",
+      companionId: "one~pet",
+      status: "running",
+      workspaceRef: workerWorkspaceRef(home),
+    } as CompanionWorkerSession;
+    expect(worker.workspaceRef).toEqual({ workspaceId: "work", branch: "main" });
+    const model = buildCompanionWorkspacesModel({
+      companionHostId: "host-local",
+      companionId: worker.companionId,
+      projects: [project],
+      agents: [],
+      workspaces: [home, { ...home, id: "two~work" }, { ...home, id: "one~other" }],
+      workers: [
+        worker,
+        { ...worker, companionId: "one~another" },
+        { ...worker, status: "archived" },
+        { ...worker, status: "stopped" },
+        { ...worker, workspaceRef: null },
+        { ...worker, workspaceRef: { workspaceId: "deleted", branch: "main", path: home.path } },
+      ],
+    });
+    const entries = model.groups[0]!.projects[0]!.workspaces;
+    expect(entries).toHaveLength(2);
+    expect(entries.find((v) => v.ws.id === home.id)).toMatchObject({ agentCount: 0, workers: [worker] });
+    expect(entries.find((v) => v.ws.id === "one~other")?.workers).toEqual([]);
+  });
+
+  it("projects Agent-created Worktrees into Companion counts and detail ownership", () => {
     const project = makeProject({ id: "p-main", name: "Ramulus" });
     const home = makeWorkspace({
       id: "w-main",
@@ -244,15 +285,10 @@ describe("companion-workspaces-model", () => {
     expect(entry).toMatchObject({
       ws: worktree,
       agentCount: 1,
-      runningCount: 1,
-      attentionCount: 1,
     });
-    expect(model.attentionAgents).toHaveLength(1);
-    expect(model.attentionAgents[0]).toMatchObject({
-      agent: root,
-      workspace: worktree,
-      project,
-    });
+    expect(model.agentIndex.roots.get(worktree.id)).toEqual([root]);
+    expect(model.agentIndex.kids.get(root.id)).toEqual([child]);
+    expect(entries.find((item) => item.ws.id === home.id)).toMatchObject({ agentCount: 0 });
     // The persisted Agent checkout remains the primary workspace. The
     // Companion display projection is what follows the Agent-created Worktree.
     expect(root.workspaceId).toBe(home.id);
@@ -374,9 +410,10 @@ function mountCompanionWorkspaces(locale: "en" | "zh-CN" = "en", extra?: ReactNo
 }
 
 describe("Companion inspector workspace navigation", () => {
-  it("keeps workspace and memory detail pages out of the top-level tab bar", () => {
+  it("gives Projects its own tab while keeping Memory under Overview", () => {
     expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual([
       "overview",
+      "workspaces",
       "work",
       "files",
       "capabilities",
@@ -398,7 +435,7 @@ describe("Companion inspector workspace navigation", () => {
     expect(screen.queryByText("Not authorized")).toBeNull();
 
     // Find a workspace row inside the single Projects & Worktrees group and click to drill in
-    const firstWsRowBtn = projectsRegion.querySelector<HTMLButtonElement>(".companion-ws-row-main");
+    const firstWsRowBtn = projectsRegion.querySelector<HTMLElement>(".companion-ws-row");
     expect(firstWsRowBtn).toBeTruthy();
     fireEvent.click(firstWsRowBtn!);
 
@@ -436,8 +473,128 @@ describe("Companion inspector workspace navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     await waitFor(() => expect(getProjectsRegion()).toBeTruthy());
     expect(ctx.setRtab).not.toHaveBeenCalledWith("overview");
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+  });
+
+  it("keeps expanded and collapsed branches free of duplicate Agent alerts", async () => {
+    mountCompanionWorkspaces();
+    const tree = await screen.findByRole("tree", { name: "Projects" });
+    const project = tree.querySelector<HTMLElement>('[data-node="project:p-ramulus"]')!;
+    const worktree = tree.querySelector<HTMLElement>('[data-node$="|w-renderer"]')!;
+    expect(screen.queryByText("Needs attention")).toBeNull();
+    expect(worktree.querySelector(".ws-count")).toBeTruthy();
+    expect(worktree.getAttribute("aria-label")).toBe("渲染器实验");
+    expect(tree.querySelector(".companion-ws-sig, .ws-count.is-att")).toBeNull();
+    const title = project.getAttribute("aria-label");
+    fireEvent.keyDown(project, { key: "ArrowLeft" });
+    expect(project.getAttribute("aria-expanded")).toBe("false");
+    expect(project.getAttribute("aria-label")).toBe(title);
+    expect(project.querySelector(".companion-ws-sig")).toBeNull();
+  });
+
+  it("keeps parents, filters matching descendants, and restores the tree after inspecting a workspace", async () => {
+    const ctx = mountCompanionWorkspaces();
+    const tree = await screen.findByRole("tree", { name: "Projects" });
+    const row = (key: string) => tree.querySelector<HTMLElement>(`[data-node="${key}"]`)!;
+    const main = "companion-workspace:companion-ramulus|w-main";
+    const child = "companion-workspace:companion-ramulus|w-renderer";
+    expect(row(child).querySelector(".elbow")).toBeTruthy();
+    fireEvent.keyDown(row(main), { key: "ArrowLeft" });
+    expect(row(main).getAttribute("aria-expanded")).toBe("false");
+    const filter = screen.getByRole("textbox");
+    fireEvent.change(filter, { target: { value: "rebuild-desktop-renderer" } });
+    expect(row("project:p-ramulus")).toBeTruthy();
+    expect(row("project:p-personal")).toBeNull();
+    expect(row(main)).toBeTruthy();
+    fireEvent.click(row(child));
+    await screen.findByRole("group", { name: "Projects" });
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    expect(ctx.setRtab).toHaveBeenCalledWith("overview");
+    await waitFor(() => expect(screen.getByRole("textbox")).toBe(filter));
+    fireEvent.change(filter, { target: { value: "" } });
+    expect(row(main).getAttribute("aria-expanded")).toBe("false");
+    expect(ctx.openTab).not.toHaveBeenCalled();
+  });
+
+  it("searches linked Workers, drags their matter, and reveals a task without retargeting the chat", async () => {
+    const { ui, openTab } = mountCompanionWorkspaces();
+    const tree = await screen.findByRole("tree", { name: "Projects" });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "E2E 日志分诊" } });
+    await within(tree).findByRole("treeitem", { name: /E2E 日志分诊.*Running.*Read-only ref/ });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "发布巡检与视觉验收" } });
+    const row = await within(tree).findByRole("treeitem", { name: /E2E 日志分诊.*发布巡检与视觉验收/ });
+    expect(tree.querySelector('[data-node$="|w-renderer"]')).toBeTruthy();
+    expect(tree.querySelector('[data-node="project:p-personal"]')).toBeNull();
+    const dataTransfer = new DataTransfer();
+    fireEvent.dragStart(row, { dataTransfer });
+    expect(dataTransfer.getData(TAB_DRAG_TYPE)).toBe("companion-matter:companion-ramulus|mat-release|wrk-e2e-triage");
+    fireEvent.dragEnd(row);
+    expect(ui.getState().companionWorkerTarget).toBeNull();
+    expect(openTab).not.toHaveBeenCalled();
+    fireEvent.click(row);
+    expect(openTab).toHaveBeenCalledWith("companion-matters:companion-ramulus", { dest: "companion", beside: true });
+    expect(ui.getState().matterPreview["companion-ramulus"]).toBe("mat-release");
+    expect(ui.getState().companionTalkTargets["companion-ramulus"]).toBeUndefined();
+    expect(ui.getState().companionWorkerTarget).toEqual({
+      companionId: "companion-ramulus",
+      matterId: "mat-release",
+      workerId: "wrk-e2e-triage",
+    });
+  });
+
+  it("preselects a Worktree, lets the operator change it, then projects only the confirmed Worker", async () => {
+    const { host } = mountCompanionWorkspaces();
+    const tree = await screen.findByRole("tree", { name: "Projects" });
+    const worktree = tree.querySelector<HTMLElement>('[data-node$="|w-renderer"]')!;
+    const command = vi.spyOn(host, "command");
+    fireEvent.click(within(worktree).getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "New background task" }));
+    const dialog = await screen.findByRole("dialog");
+    const fields = within(dialog);
+    expect(fields.queryByRole("button", { name: "Save matter" })).toBeNull();
+    fireEvent.click(fields.getByRole("button", { name: /渲染器实验.*rebuild-desktop-renderer/ }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /主检出/ }));
+    fireEvent.change(fields.getByLabelText("Name"), { target: { value: "Check changes" } });
+    fireEvent.click(fields.getByRole("button", { name: "Assign to Companion" }));
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    expect(command.mock.calls[1]?.[1]).toMatchObject({
+      companionId: "companion-ramulus",
+      workspaceRef: { workspaceId: "w-main", branch: "main" },
+    });
+    await within(tree).findByRole("treeitem", { name: /Check changes.*Running/ });
+    fireEvent.click(tree.querySelector('[data-node$="|w-main"]')!);
+    await screen.findByRole("button", { name: /Check changes.*Running/ });
+    expect(screen.queryByRole("button", { name: /E2E 日志分诊/ })).toBeNull();
+  });
+
+  it("opens a new Workbench Agent draft for the chosen Worktree beside the Companion", async () => {
+    const { openTab } = mountCompanionWorkspaces();
+    const tree = await screen.findByRole("tree", { name: "Projects" });
+    const worktree = tree.querySelector<HTMLElement>('[data-node$="|w-renderer"]')!;
+    fireEvent.click(within(worktree).getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "New Agent" }));
+    expect(openTab).toHaveBeenCalledWith(expect.stringMatching(/^new:w-renderer:/), {
+      dest: "companion",
+      beside: true,
+    });
+  });
+
+  it("exposes real tab keys on draggable projects, workspaces and Agents without opening anything on drag start", async () => {
+    const { openTab } = mountCompanionWorkspaces();
+    const tree = await screen.findByRole("tree", { name: "Projects" });
+    const workspaceKey = "companion-workspace:companion-ramulus|w-main";
+    expect(companionWorkspaceTarget(workspaceKey)).toEqual({ companionId: "companion-ramulus", workspaceId: "w-main" });
+    expect(companionIdOfTabKey(workspaceKey)).toBe("companion-ramulus");
+    for (const key of ["project:p-ramulus", workspaceKey, "agent:a-wiki"]) {
+      const item = tree.querySelector<HTMLElement>(`[data-node="${key}"]`)!;
+      expect(item.getAttribute("draggable")).toBe("true");
+      const dataTransfer = new DataTransfer();
+      fireEvent.dragStart(item, { dataTransfer });
+      expect(dataTransfer.getData(TAB_DRAG_TYPE)).toBe(key);
+      fireEvent.dragEnd(item);
+    }
+    expect(openTab).not.toHaveBeenCalled();
+    fireEvent.click(tree.querySelector('[data-node="agent:a-wiki"]')!);
+    expect(openTab).toHaveBeenCalledWith("agent:a-wiki", { dest: "companion", beside: true });
   });
 
   it("keeps openRamulusUri navigation inside Companion Stage when currently in dest === 'companion'", async () => {

@@ -9551,6 +9551,12 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "companion.delegate.loadFailed": "작업을 맡길 수 있는 동반자를 확인하지 못했습니다.",
   "companion.delegate.unavailable": "사용 불가",
   "companion.delegate.briefPlaceholder": "목표, 배경, 기대하는 결과물을 입력하세요…",
+  "companion.worker.workspaceRef": "참조할 작업 공간",
+  "companion.worker.noWorkspaceRef": "작업 공간 연결 안 함",
+  "companion.worker.workspaceRefHint":
+    "이 백그라운드 작업에만 읽기 전용 참조를 추가합니다. 작업은 별도의 임시 디렉터리에서 실행됩니다.",
+  "companion.worker.workspaceChanged":
+    "작업 공간이 변경되었거나 사용할 수 없습니다. 다시 선택하거나 연결을 해제하세요.",
   "companion.worker.readonlyWorkspace": "읽기 전용 참조",
   "companion.triggers.plansBoundary":
     "동반자가 채팅으로 알려 줍니다. 정기 리마인더는 일정에서 일시 중지할 수 있습니다.",
@@ -10893,6 +10899,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "companion.ws.reviewPrompt": "{workspace}의 현재 커밋되지 않은 변경 사항을 리뷰해 주세요.",
   "companion.ws.summaryPrompt": 'Agent "{agent}"의 최신 상태를 확인하고 제가 확인해야 할 내용을 요약해 주세요.',
   "companion.ws.switchWorktree": "Worktree 전환",
+  "companion.ws.tab.work": "작업",
   "companion.ws.tab.agents": "Agent",
   "companion.ws.tab.changes": "변경 사항",
   "companion.ws.tab.files": "파일",
