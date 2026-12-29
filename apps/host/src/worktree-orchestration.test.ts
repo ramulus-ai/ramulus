@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHostClient } from "@ramulus/client";
-import { type CommandInput, deviceProofPayload } from "@ramulus/core";
+import { AgentFailure, type CommandInput, deviceProofPayload } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveForkPlan } from "./application/agents/fork.ts";
 import { CommandError } from "./application/command-error.ts";
@@ -219,6 +219,18 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       const { agentId, assignmentId } = receipt.result!;
       return {
         id: assignmentId!,
+        agentId: agentId!,
+        async ask() {
+          const result = await client.command("agent.ask", {
+            fromAgentId: agentId!,
+            toAgentId: parentId,
+            question: "Worker-only question body",
+            options: [],
+            blocking: true,
+          });
+          expect(result.status, result.error?.message).toBe("accepted");
+          return result.result!.questionId!;
+        },
         async report(status: "done" | "partial" | "blocked" | "failed" = "done") {
           const res = await client.command("agent.report", {
             agentId: agentId!,
@@ -233,7 +245,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
         },
       };
     };
-    return { host, client, session, parentId, delegate, root };
+    return { host, client, session, parentId, delegate, root, parent, adapter };
   }
 
   it("batches asynchronous reports into one idle parent turn with scoped references and skips inline waits", async () => {
@@ -259,7 +271,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(host.repo.assignment(first.id)?.parentWake).toBe("armed");
   });
 
-  it("queues a report after a busy parent without steering and admits it after completion", async () => {
+  it("queues progress and steers a coalesced final update once, with references only", async () => {
     const { host, session, parentId, delegate } = await setupWake();
     const child = await delegate();
     const reportId = await child.report("partial");
@@ -269,15 +281,283 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     const another = await delegate();
     const failed = await another.report("failed");
     const done = await child.report();
-    await vi.waitFor(() => expect(host.repo.pendingFollowUps(parentId)[0]?.text).toContain(done), { timeout: 4000 });
-    expect(host.repo.pendingFollowUps(parentId)).toHaveLength(1);
+    await vi.waitFor(() => expect(session.steered).toHaveLength(1), { timeout: 4000 });
+    expect(session.steered[0]!.text).not.toContain("Private worker text");
+    expect(host.repo.pendingFollowUps(parentId)).toHaveLength(0);
     session.emit({ type: "turn.done", status: "completed", message: null });
-    await vi.waitFor(() => expect(session.sent).toHaveLength(2), { timeout: 4000 });
+    await vi.waitFor(() => expect(host.repo.agent(parentId)?.state).toBe("idle"));
+    expect(session.sent).toHaveLength(2);
     expect(session.sent[1]!.text).toContain(done);
     expect(session.sent[1]!.text).toContain(failed);
     expect(session.sent[1]!.text).not.toContain(reportId);
+    expect(host.repo.turns(parentId)).toHaveLength(1);
+    expect(host.repo.pendingFollowUps(parentId)).toHaveLength(0);
+  });
+
+  it("keeps a final report for the next turn when native steering is unsupported", async () => {
+    const { host, session, parentId, delegate } = await setupWake();
+    delete session.steer;
+    const report = await (await delegate()).report("blocked");
+    await vi.waitFor(() => expect(host.repo.pendingFollowUps(parentId)[0]?.text).toContain(report), { timeout: 4000 });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(session.sent[1]?.text).toContain(report), { timeout: 4000 });
     expect(host.repo.latestTurn(parentId)?.origin).toBe("orchestration");
     expect(host.repo.pendingFollowUps(parentId)).toHaveLength(0);
+    expect(session.cancels).toBe(0);
+  });
+
+  it("notifies the opted-in parent of a blocking question and steers the answer exactly once", async () => {
+    const { host, session, parent, delegate, adapter } = await setupWake();
+    const child = await delegate();
+    const worker = await adapter.waitForSend(2);
+    const questionId = await child.ask();
+    await vi.waitFor(() => expect(session.steered[0]?.text).toContain(questionId), { timeout: 4000 });
+    expect(session.steered[0]?.text).not.toContain("Worker-only question body");
+    const reply = { questionId, reply: "Apply option B" };
+    const receipt = await parent.command("agent.reply", reply, "c-answer-once");
+    expect(receipt.status, receipt.error?.message).toBe("accepted");
+    expect(await parent.command("agent.reply", reply, "c-answer-once")).toEqual(receipt);
+    expect(worker.steered).toHaveLength(1);
+    expect(worker.steered[0]?.text).toContain(reply.reply);
+    expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(0);
+    expect(host.repo.assignment(child.id)?.status).toBe("running");
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(host.repo.assignment(child.id)?.status).toBe("completed"));
+    expect(host.repo.turns(child.agentId)).toHaveLength(1);
+  });
+
+  it("withdraws stale question notifications and waits for queued answers before completing the worker", async () => {
+    const { host, session, parentId, parent, adapter, delegate } = await setupWake();
+    delete session.steer;
+    const child = await delegate();
+    const worker = await adapter.waitForSend(2);
+    worker.steer = async () => {
+      throw new AgentFailure("unsupported", "No live steer");
+    };
+    const questionId = await child.ask();
+    await vi.waitFor(() => expect(host.repo.pendingFollowUps(parentId)[0]?.text).toContain(questionId), {
+      timeout: 4000,
+    });
+    const result = await parent.command("agent.reply", { questionId, reply: "Blue" });
+    expect(result.status).toBe("accepted");
+    expect(host.repo.pendingFollowUps(parentId)).toHaveLength(0);
+    expect(host.repo.pendingFollowUps(child.agentId)[0]?.replyToQuestionId).toBe(questionId);
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(worker.sent[1]?.text).toContain("Blue"), { timeout: 4000 });
+    expect(host.repo.assignment(child.id)?.status).toBe("running");
+    expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(0);
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(host.repo.assignment(child.id)?.status).toBe("completed"));
+  });
+
+  it("keeps a lost steering acknowledgement on hold through completion and reconciliation", async () => {
+    const { host, session, delegate, parent, adapter } = await setupWake();
+    const child = await delegate(false);
+    const worker = await adapter.waitForSend(2);
+    worker.steer = async () => {
+      throw new AgentFailure("transport_lost", "Lost ACK");
+    };
+    const questionId = await child.ask();
+    const answer = await parent.command("agent.reply", { questionId, reply: "Red" });
+    expect(answer.status).toBe("accepted");
+    expect(host.repo.pendingFollowUps(child.agentId)[0]?.afterTurnId).toBeNull();
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("idle"));
+    expect(host.repo.assignment(child.id)?.status).toBe("blocked");
+    await host.orchestration.prepareReconcileAssignment(child.id)();
+    expect(host.repo.assignment(child.id)?.status).toBe("blocked");
+    expect(worker.sent).toHaveLength(1);
+    expect(session.steered).toHaveLength(0);
+  });
+
+  it("holds a timed-out steer and skips a question answered before the parent batch", async () => {
+    const { host, session, parent, delegate, adapter } = await setupWake();
+    const child = await delegate();
+    const worker = await adapter.waitForSend(2);
+    let acknowledge!: () => void;
+    worker.steer = () =>
+      new Promise<void>((resolve) => {
+        acknowledge = resolve;
+      });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const questionId = await child.ask();
+      await parent.command("agent.reply", { questionId, reply: "Check first" });
+      expect(host.repo.assignment(child.id)?.parentWake).toBe("armed");
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(host.repo.pendingFollowUps(child.agentId)).toMatchObject([
+        { afterTurnId: null, replyToQuestionId: questionId },
+      ]);
+      expect(session.steered).toHaveLength(0);
+      acknowledge();
+    } finally {
+      vi.useRealTimers();
+    }
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("idle"));
+    expect(host.repo.assignment(child.id)?.status).toBe("blocked");
+    expect(worker.sent).toHaveLength(1);
+    expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(1);
+  });
+
+  it.each(["accepted", "unsupported", "transport_lost"] as const)(
+    "resolves a late %s without racing the next queued turn or replaying a reply",
+    async (outcome) => {
+      const { host, client, parent, adapter, delegate } = await setupWake();
+      const child = await delegate(false);
+      const worker = await adapter.waitForSend(2);
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const steer = vi.fn(async () => {
+        await gate;
+        if (outcome !== "accepted") throw new AgentFailure(outcome, "Late response");
+      });
+      worker.steer = steer;
+      const questionId = await child.ask();
+      await parent.command("agent.reply", { questionId, reply: "Violet" });
+      expect(steer).toHaveBeenCalledTimes(1);
+      await client.command("agent.send", { agentId: child.agentId, text: "Afterwards", mentions: [], mode: "queue" });
+      worker.emit({ type: "turn.done", status: "completed", message: null });
+      await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("idle"));
+      expect(host.repo.assignment(child.id)?.status).toBe("blocked");
+      expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(2);
+      expect(worker.sent).toHaveLength(1);
+      finish();
+      if (outcome === "transport_lost") {
+        await vi.waitFor(() =>
+          expect(host.repo.pendingFollowUps(child.agentId).map((i) => i.afterTurnId)).toEqual([null, null]),
+        );
+        expect(host.repo.assignment(child.id)?.status).toBe("blocked");
+        expect(worker.sent).toHaveLength(1);
+        return;
+      }
+      if (outcome === "unsupported") {
+        await vi.waitFor(() => expect(worker.sent[1]?.text).toContain("Violet"));
+        expect(host.repo.assignment(child.id)?.status).toBe("running");
+        worker.emit({ type: "turn.done", status: "completed", message: null });
+      } else {
+        await vi.waitFor(() => expect(host.repo.assignment(child.id)?.status).toBe("completed"));
+      }
+      await vi.waitFor(() => expect(worker.sent.at(-1)?.text).toBe("Afterwards"));
+      expect(
+        host.repo.items(child.agentId).filter((i) => i.kind === "user_message" && i.text.includes("Violet")),
+      ).toHaveLength(1);
+      expect(host.repo.turns(child.agentId)).toHaveLength(outcome === "accepted" ? 2 : 3);
+      expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(0);
+      expect(steer).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("preserves open questions and paused answers across recovery, then continues once on request", async () => {
+    const { host, session, parent, client, adapter, delegate } = await setupWake();
+    const child = await delegate(false);
+    const worker = await adapter.waitForSend(2);
+    const first = await child.ask();
+    const second = await child.ask();
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("idle"));
+    await host.orchestration.prepareReconcileAssignment(child.id)();
+    host.orchestration.recover();
+    expect(host.repo.assignment(child.id)?.blockerDetail?.questionId).toBe(first);
+    const firstReply = await parent.command("agent.reply", { questionId: first, reply: "One" });
+    expect(firstReply.result?.turnId).toBeTruthy();
+    await vi.waitFor(() => expect(worker.sent[1]?.text).toContain("One"));
+    expect(host.repo.assignment(child.id)?.blockerDetail?.questionId).toBe(second);
+    await client.command("agent.send", { agentId: child.agentId, text: "Later", mentions: [], mode: "queue" });
+    await client.command("agent.followUp.pause", { agentId: child.agentId, paused: true });
+    const secondReply = await parent.command("agent.reply", { questionId: second, reply: "Two" });
+    expect(secondReply.result?.followUpId).toBeTruthy();
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("idle"));
+    host.orchestration.recover();
+    expect(host.repo.assignment(child.id)?.status).toBe("blocked");
+    expect(host.repo.pendingFollowUps(child.agentId).map((i) => i.afterTurnId)).toEqual([null, null]);
+    expect(session.steered).toHaveLength(0);
+    expect(worker.steered).toHaveLength(0);
+    const continued = await client.command("agent.followUp.continue", {
+      agentId: child.agentId,
+      itemId: secondReply.result!.followUpId!,
+    });
+    expect(continued.status, continued.error?.message).toBe("accepted");
+    await vi.waitFor(() => expect(worker.sent[2]?.text).toContain("Two"));
+    expect(host.repo.assignment(child.id)?.status).toBe("running");
+    expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(1);
+  });
+
+  it("offers only the unchanged instructions after the worker's initial native send succeeds", async () => {
+    const { host, client, delegate, parent, adapter } = await setupWake();
+    const start = adapter.start.bind(adapter);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(adapter, "start").mockImplementationOnce(async (options) => {
+      const session = await start(options);
+      const send = session.send.bind(session);
+      session.send = async (input) => {
+        await send(input);
+        await gate;
+      };
+      return session;
+    });
+    const { agentId } = await delegate(false);
+    const worker = await adapter.waitForSend(2);
+    const input = { agentId, mode: "queue" as const, mentions: [], preferSteer: true as const };
+    await parent.command("agent.send", { ...input, text: "Updated priority" });
+    const second = await parent.command("agent.send", { ...input, text: "Original" });
+    await client.command("agent.followUp.edit", {
+      agentId,
+      itemId: second.result!.followUpId!,
+      revision: 0,
+      text: "Edited",
+      mentions: [],
+    });
+    expect(worker.steered).toHaveLength(0);
+    release();
+    await vi.waitFor(() => expect(worker.steered.map((i) => i.text)).toEqual(["Updated priority"]));
+    expect(host.repo.pendingFollowUps(agentId).map((i) => i.text)).toEqual(["Edited"]);
+  });
+
+  it("drops a superseded question even when the parent declines steering after the answer", async () => {
+    const { host, parent, session, parentId, delegate, adapter } = await setupWake();
+    const child = await delegate();
+    await adapter.waitForSend(2);
+    const progress = await child.report("partial");
+    await vi.waitFor(() => expect(host.repo.pendingFollowUps(parentId)[0]?.text).toContain(progress), {
+      timeout: 4000,
+    });
+    let decline!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      decline = resolve;
+    });
+    const steer = vi.fn(async () => {
+      await gate;
+      throw new AgentFailure("unsupported", "No active turn");
+    });
+    session.steer = steer;
+    const questionId = await child.ask();
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1), { timeout: 4000 });
+    await parent.command("agent.reply", { questionId, reply: "Orange" });
+    decline();
+    await vi.waitFor(() => expect(host.repo.pendingFollowUps(parentId)[0]?.text).not.toContain(questionId));
+    expect(host.repo.pendingFollowUps(parentId)[0]?.text).toContain(progress);
+  });
+
+  it("prefers steering only on a coordinator request to its own worker and respects a paused queue", async () => {
+    const { host, client, delegate, parent, adapter } = await setupWake();
+    const { agentId } = await delegate();
+    const worker = await adapter.waitForSend(2);
+    const input = { agentId, text: "New direction", mode: "queue" as const, mentions: [] };
+    expect((await parent.command("agent.send", { ...input, preferSteer: true })).status).toBe("accepted");
+    expect(worker.steered).toHaveLength(1);
+    expect((await parent.command("agent.send", input)).status).toBe("accepted");
+    expect((await client.command("agent.send", { ...input, preferSteer: true })).status).toBe("accepted");
+    await client.command("agent.followUp.pause", { agentId, paused: true });
+    await parent.command("agent.send", { ...input, preferSteer: true });
+    expect(worker.steered).toHaveLength(1);
+    expect(host.repo.pendingFollowUps(agentId).map((i) => i.afterTurnId)).toEqual([null, null, null]);
   });
 
   it("does not revive an interrupted parent on a late child failure", async () => {
@@ -314,6 +594,11 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(queue[0]?.text).toBe("Review my changes");
     expect(queue[0]?.delegationUpdates).toBeUndefined();
     expect(queue[1]?.afterTurnId).toBeNull();
+    expect(session.sent).toHaveLength(1);
+    const another = await delegate();
+    const report = await another.report("blocked");
+    await vi.waitFor(() => expect(host.repo.pendingFollowUps(parentId)[1]?.text).toContain(report), { timeout: 4000 });
+    expect(host.repo.pendingFollowUps(parentId)[1]?.afterTurnId).toBeNull();
     expect(session.sent).toHaveLength(1);
   });
 

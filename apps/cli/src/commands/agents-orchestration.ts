@@ -1295,7 +1295,10 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
         name: "mode",
         choices: ["queue", "steer"],
         type: "string",
-        description: "Delivery mode while running: queue (default) | steer",
+        description: cliText(
+          "While running: queue | steer. Defaults to queue, with native steering preferred for your workers.",
+          "运行时可选 queue 或 steer。默认排队，向自己委派的工作 Agent 发送时优先尝试引导当前轮。",
+        ),
       },
       { name: "text", aliases: ["prompt"], type: "string", description: "Message text" },
       { name: "text-file", type: "string", description: "Read message text from file (or - for stdin)" },
@@ -1315,7 +1318,8 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
           code: "missing_argument",
           message: "Usage: ramulus agent send <agentId> <text>",
         });
-      const modeRaw = flagStr(parsed, "mode") ?? "queue";
+      const explicitMode = flagStr(parsed, "mode");
+      const modeRaw = explicitMode ?? "queue";
       if (modeRaw !== "queue" && modeRaw !== "steer") {
         throw new CliError({
           exitCode: EXIT_USAGE,
@@ -1324,12 +1328,19 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
         });
       }
       const mode = modeRaw;
+      const preferSteer = !explicitMode && !!env.RAMULUS_AGENT_ID && env.RAMULUS_AGENT_ID !== id;
       const target = await resolveSingleTarget(parsed, env);
       try {
         const receipt = assertReceiptAccepted(
           await target.client.command(
             "agent.send",
-            { agentId: id, text, mentions: [], mode },
+            {
+              agentId: id,
+              text,
+              mentions: [],
+              mode,
+              ...(preferSteer ? { preferSteer: true as const } : {}),
+            },
             flagStr(parsed, "command-id"),
           ),
           "agent send",
@@ -1339,8 +1350,22 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
           receipt,
           quietValue: id,
           summary: () => ({
-            data: { agentId: id, mode, commandId: receipt.commandId, status: receipt.status },
-            text: terminalText([cliText("Accepted", "已受理", env), id, mode, receipt.commandId].join(" · ")),
+            data: {
+              agentId: id,
+              mode,
+              ...(preferSteer ? { preferSteer } : {}),
+              ...receipt.result,
+              commandId: receipt.commandId,
+              status: receipt.status,
+            },
+            text: terminalText(
+              [
+                cliText("Accepted", "已受理", env),
+                id,
+                preferSteer ? cliText("automatic", "自动", env) : mode,
+                receipt.commandId,
+              ].join(" · "),
+            ),
           }),
         };
       } finally {

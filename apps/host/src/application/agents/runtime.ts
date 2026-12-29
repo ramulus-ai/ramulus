@@ -222,6 +222,10 @@ interface ActiveTurn {
   dispatched: boolean;
   /** True once the turn prompt was actually accepted by the native runtime (not aborted pre-wire). */
   nativeDelivered?: boolean;
+  /** Only the original turn can accept a queued coordination message during startup. */
+  pendingSteers?: Map<string, number>;
+  /** Completion must not advance the queue until all native steering outcomes are known. */
+  deferredFollowUps?: boolean;
   /** True when the adapter explicitly signalled `turn.done` with `undelivered: true`. */
   undeliveredFromAdapter?: boolean;
   /** Snapshot of pendingExecutorSwitch before send so an undelivered turn can restore undo state. */
@@ -3489,6 +3493,10 @@ export class AgentRuntime {
         correction?.guard.sent();
         active.nativeDelivered = true;
         active.liveAdmission?.abort();
+        if (active.pendingSteers && r.turn === active) {
+          for (const [id, revision] of active.pendingSteers) this.offerQueuedSteer(agentId, id, revision);
+          active.pendingSteers.clear();
+        }
         if (!active.liveSteers?.length) this.followLive(r, active, session, correction?.guard ?? active.protectedInput);
       }
       if (inlineAdoptionContext && r.session === session) {
@@ -3669,24 +3677,90 @@ export class AgentRuntime {
     });
   }
 
-  enqueueDelegationUpdates(agentId: string, updates: DelegationUpdates) {
+  enqueueDelegationUpdates(agentId: string, updates: DelegationUpdates, held: boolean) {
     const tail = this.repo.pendingFollowUps(agentId).at(-1);
     if (tail?.delegationUpdates && !this.steeringFollowUps.has(tail.id)) {
-      const byId = new Map([...tail.delegationUpdates, ...updates].map((entry) => [entry.assignmentId, entry]));
+      const byId = new Map(
+        [...tail.delegationUpdates, ...updates].map((entry) => [entry.questionId ?? entry.assignmentId, entry]),
+      );
       const combined = [...byId.values()];
       this.saveFollowUp(tail, { text: delegationMessage(combined), delegationUpdates: combined });
-      return { itemId: tail.id, updated: true };
+      if (!held && tail.afterTurnId && updates.some((entry) => entry.status !== "partial")) {
+        this.repo.afterCommit(() => this.offerQueuedSteer(agentId, tail.id, tail.revision + 1));
+      }
+      return;
     }
-    const itemId = this.enqueue(agentId, { text: delegationMessage(updates), mentions: [] }, updates);
-    return { itemId, updated: false };
+    this.enqueue(
+      agentId,
+      { text: delegationMessage(updates), mentions: [] },
+      {
+        authorityId: `agent:${agentId}`,
+        delegationUpdates: updates,
+        preferSteer: updates.some((entry) => entry.status !== "partial"),
+        held,
+      },
+    );
   }
 
-  enqueue(agentId: string, input: TurnInput, delegationUpdates?: DelegationUpdates) {
+  removeQuestionWake(agentId: string, questionId: string) {
+    for (const item of this.repo.pendingFollowUps(agentId)) {
+      if (!item.delegationUpdates || this.steeringFollowUps.has(item.id)) continue;
+      const remaining = item.delegationUpdates.filter((entry) => entry.questionId !== questionId);
+      if (remaining.length === item.delegationUpdates.length) continue;
+      if (remaining.length)
+        this.saveFollowUp(item, { text: delegationMessage(remaining), delegationUpdates: remaining });
+      else {
+        this.saveFollowUp(item, { status: "withdrawn", afterTurnId: null });
+        this.scheduling?.forgetFollowUp?.(item.id);
+      }
+    }
+  }
+
+  /** Queue first, then offer this exact revision to the active native turn, never interrupting it. */
+  private offerQueuedSteer(agentId: string, itemId: string, revision: number) {
+    const r = this.runs.get(agentId);
+    const active = r?.turn;
+    if (!active || this.closing || this.draining || active.stopping || active.stopTimer || active.protectedInput)
+      return;
+    if (!active.nativeDelivered) {
+      active.pendingSteers ??= new Map();
+      active.pendingSteers.set(itemId, revision);
+      return;
+    }
+    const agent = this.repo.agent(agentId);
+    if (
+      !r.session?.steer ||
+      !agent ||
+      agent.archived ||
+      agent.state !== "running" ||
+      (this.scheduling?.canContinueFollowUp && !this.scheduling.canContinueFollowUp(itemId, agent.workspaceId))
+    )
+      return;
+    void this.steerFollowUp(agentId, itemId, revision, { automatic: true }).catch((err: unknown) => {
+      if (!(err instanceof RuntimeError || err instanceof AgentFailure))
+        console.warn("[runtime] Unable to confirm queued steering", itemId);
+    });
+  }
+
+  enqueue(
+    agentId: string,
+    input: TurnInput,
+    options: {
+      authorityId?: string | null;
+      delegationUpdates?: DelegationUpdates;
+      replyToQuestionId?: string;
+      preferSteer?: boolean;
+      held?: boolean;
+    } = {},
+  ) {
     const r = this.run(agentId);
     const active = r.turn;
-    const afterTurnIdBase = active?.turn.id ?? (r.compacting ? r.compactingTurnId : null);
+    const afterTurnIdBase =
+      active?.turn.id ??
+      (r.compacting ? r.compactingTurnId : null) ??
+      (options.held ? this.repo.latestTurn(agentId)?.id : null);
     if (!afterTurnIdBase) throw new RuntimeError("not_running", "Agent is not currently running");
-    if (active?.stopTimer) throw new RuntimeError("busy", "Agent is stopping");
+    if (!options.held && (active?.stopTimer || active?.stopping)) throw new RuntimeError("busy", "Agent is stopping");
     const agent = this.agent(agentId);
     const attachmentRefs = this.validateAttachments(agent.workspaceId, agent.executor, input.attachments);
     if (attachmentRefs?.length && this.attachments) {
@@ -3697,15 +3771,23 @@ export class AgentRuntime {
       kind: "follow_up" as const,
       text: input.text,
       mentions: input.mentions,
-      ...(delegationUpdates ? { delegationUpdates } : {}),
+      ...(options.delegationUpdates ? { delegationUpdates: options.delegationUpdates } : {}),
+      ...(options.replyToQuestionId ? { replyToQuestionId: options.replyToQuestionId } : {}),
       ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
       position: (pending.at(-1)?.position ?? -1) + 1,
       revision: 0,
       status: "pending" as const,
-      afterTurnId: pending[0]?.afterTurnId === null ? null : afterTurnIdBase,
+      afterTurnId: options.held || pending[0]?.afterTurnId === null ? null : afterTurnIdBase,
       admittedTurnId: null,
     };
-    return (active ? this.addItem(agentId, body, active) : this.appendItemToTurn(agentId, afterTurnIdBase, body)).id;
+    const itemId = (
+      active ? this.addItem(agentId, body, active) : this.appendItemToTurn(agentId, afterTurnIdBase, body)
+    ).id;
+    if (options.authorityId !== undefined) this.scheduling?.rememberFollowUp?.(itemId, options.authorityId);
+    if (options.preferSteer && body.afterTurnId && active) {
+      this.repo.afterCommit(() => this.offerQueuedSteer(agentId, itemId, body.revision));
+    }
+    return itemId;
   }
 
   enqueueCompact(agentId: string, instructions?: string): { followUpId: string; updated: boolean } {
@@ -3827,7 +3909,7 @@ export class AgentRuntime {
     agentId: string,
     itemId: string,
     revision: number,
-    options?: { interruptIfUnsupported?: boolean | undefined },
+    options?: { interruptIfUnsupported?: boolean | undefined; automatic?: boolean },
   ): Promise<{ turnId: string } | null> {
     const agent = this.agent(agentId);
     if (agent.archived) throw new RuntimeError("archived", "Agent is archived");
@@ -3845,7 +3927,7 @@ export class AgentRuntime {
     }
     const item = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
     if (!item) throw new RuntimeError("follow_up_gone", "This queued follow-up has already been processed");
-    if (item.revision !== revision) {
+    if (item.revision !== revision || (options?.automatic && item.afterTurnId !== active?.turn.id)) {
       throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
     }
     if (item.action === "compact") {
@@ -3884,7 +3966,11 @@ export class AgentRuntime {
           throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
         }
         const ordered = idx === 0 ? pending : [current, ...pending.slice(0, idx), ...pending.slice(idx + 1)];
-        const turn = this.repo.write(() => this.admitFollowUp(agentId, ordered));
+        const turn = this.repo.write(() => {
+          const admitted = this.admitFollowUp(agentId, ordered);
+          this.scheduling?.forgetFollowUp?.(itemId);
+          return admitted;
+        });
         return { turnId: turn.id };
       } catch (err) {
         if (active && r.turn !== active) {
@@ -3907,73 +3993,139 @@ export class AgentRuntime {
     const activeTurn = active;
     const activeSession = session;
     const steerFn = session.steer.bind(session);
-    const resolvedAttachments = await this.resolveAttachmentsFor(agentId, attachmentRefs);
-    if (this.closing || r.turn !== activeTurn || r.session !== activeSession || activeTurn.stopTimer) {
-      throw new RuntimeError("not_running", "Agent is not currently running");
-    }
     this.steeringFollowUps.add(itemId);
+    let submitted = false;
+    let acknowledged = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await steerFn({
+      const resolvedAttachments = attachmentRefs?.length
+        ? await this.resolveAttachmentsFor(agentId, attachmentRefs)
+        : undefined;
+      if (
+        this.closing ||
+        this.draining ||
+        r.turn !== activeTurn ||
+        r.session !== activeSession ||
+        activeTurn.stopTimer ||
+        activeTurn.stopping
+      ) {
+        throw new RuntimeError("not_running", "Agent is not currently running");
+      }
+      if (options?.automatic && attachmentRefs?.length) {
+        const current = this.repo.item(itemId);
+        if (
+          current?.kind !== "follow_up" ||
+          current.revision !== revision ||
+          current.afterTurnId !== activeTurn.turn.id
+        )
+          throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
+      }
+      submitted = true;
+      const delivery = steerFn({
         text: item.delegationUpdates ? delegationPrompt(item.text) : item.text,
         mentions: item.mentions,
         ...(resolvedAttachments?.length ? { attachments: resolvedAttachments } : {}),
       });
+      if (options?.automatic) {
+        // Bound queue advancement even when a native session never returns an acknowledgement.
+        await Promise.race([
+          delivery,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new RuntimeError("outcome_unknown", "Steering timed out")), 30_000);
+            timer.unref();
+          }),
+        ]);
+      } else await delivery;
+      acknowledged = true;
+      if (this.closing) return null;
+      this.repo.write(() => {
+        const current = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
+        if (current) {
+          this.saveFollowUp(current, { status: "admitted", afterTurnId: null, admittedTurnId: activeTurn.turn.id });
+          this.scheduling?.forgetFollowUp?.(current.id);
+        }
+        if (attachmentRefs?.length) this.attachments?.bindToAgent(agent.workspaceId, agentId, attachmentRefs);
+        const message = {
+          kind: "user_message" as const,
+          text: item.text,
+          mentions: item.mentions,
+          ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
+        };
+        if (r.turn === activeTurn) this.addItem(agentId, message, activeTurn);
+        else {
+          this.appendItemToTurn(agentId, activeTurn.turn.id, message);
+          // A completed turn waited for this answer's ACK. Re-evaluate only that turn, never its successor.
+          if (item.replyToQuestionId && !r.turn) {
+            const latest = this.repo.latestTurn(agentId);
+            if (latest?.id === activeTurn.turn.id && latest.status === "completed") {
+              this.repo.afterCommit(() => this.agentHooks?.onTurnReconciled?.(agentId, latest));
+            }
+          }
+        }
+      });
+      return null;
     } catch (err) {
-      if (r.turn !== activeTurn) {
+      if (acknowledged || this.closing) throw err;
+      const declined =
+        err instanceof AgentFailure &&
+        (err.code === "unsupported" ||
+          err.code === "invalid_request" ||
+          (err.code === "protocol_error" && err.nativeCode !== null));
+      if (options?.automatic && submitted && !declined) {
+        // A lost acknowledgement may hide a successful steer. Never replay it automatically.
+        this.repo.write(() => {
+          this.pauseFollowUps(agentId, true);
+          const note = {
+            kind: "note" as const,
+            text: hostText(
+              "Delivery to the active turn is uncertain. Check the conversation before continuing the queue.",
+              "无法确认消息是否已送达当前轮。请先检查对话，再决定是否继续发送。",
+            ),
+          };
+          if (r.turn === activeTurn) this.addItem(agentId, note, activeTurn);
+          else this.appendItemToTurn(agentId, activeTurn.turn.id, note);
+        });
+      } else if (r.turn !== activeTurn && !(options?.automatic && activeTurn.deferredFollowUps)) {
         this.repo.write(() => {
           const current = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
-          if (current && current.afterTurnId === activeTurn.turn.id) {
-            this.saveFollowUp(current, { afterTurnId: null });
-          }
+          if (current?.afterTurnId === activeTurn.turn.id) this.saveFollowUp(current, { afterTurnId: null });
         });
       }
       throw err;
     } finally {
+      if (timer) clearTimeout(timer);
       this.steeringFollowUps.delete(itemId);
+      if (!acknowledged && !this.closing && item.delegationUpdates) {
+        // Questions can close while the native adapter is deciding whether to accept the notification.
+        for (const { questionId } of item.delegationUpdates) {
+          if (questionId && this.repo.crossQuestion(questionId)?.status !== "open")
+            this.repo.write(() => this.removeQuestionWake(agentId, questionId));
+        }
+      }
+      if (activeTurn.deferredFollowUps) this.resumeAfterSteering(agentId, activeTurn);
     }
-    this.repo.write(() => {
-      const current = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
-      if (current) {
-        this.saveFollowUp(current, { status: "admitted", afterTurnId: null, admittedTurnId: activeTurn.turn.id });
-      }
-      if (attachmentRefs?.length) this.attachments?.bindToAgent(agent.workspaceId, agentId, attachmentRefs);
-      if (r.turn === activeTurn) {
-        this.addItem(
-          agentId,
-          {
-            kind: "user_message",
-            text: item.text,
-            mentions: item.mentions,
-            ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
-          },
-          activeTurn,
-        );
-      } else {
-        const nextOrder =
-          this.repo.itemsForTurns(agentId, [activeTurn.turn.id], false).reduce((max, i) => Math.max(max, i.order), -1) +
-          1;
-        this.repo.saveItem({
-          id: newId("i"),
-          agentId,
-          turnId: activeTurn.turn.id,
-          order: nextOrder,
-          createdAt: this.now(),
-          kind: "user_message",
-          text: item.text,
-          mentions: item.mentions,
-          ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
-        });
-      }
-    });
-    return null;
+  }
+
+  private resumeAfterSteering(agentId: string, active: ActiveTurn) {
+    if (this.closing || this.draining) return;
+    const pending = this.repo.pendingFollowUps(agentId).filter((i) => i.afterTurnId === active.turn.id);
+    if (pending.some((i) => this.steeringFollowUps.has(i.id))) return;
+    active.deferredFollowUps = false;
+    if (!this.isActive(agentId) && this.repo.latestTurn(agentId)?.id === active.turn.id) {
+      this.drainFollowUps(agentId, active.turn.id);
+    } else {
+      this.repo.write(() => {
+        for (const i of pending) this.saveFollowUp(i, { afterTurnId: null });
+      });
+    }
   }
 
   continueFollowUps(agentId: string, itemId: string) {
     if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     if (this.isActive(agentId)) throw new RuntimeError("busy", "Agent is currently running");
-    if (this.steeringFollowUps.has(itemId))
-      throw new RuntimeError("busy", "This queued follow-up is currently being injected into the active turn");
     const pending = this.repo.pendingFollowUps(agentId);
+    if (pending.some((entry) => this.steeringFollowUps.has(entry.id)))
+      throw new RuntimeError("busy", "A queued follow-up is currently being injected into the active turn");
     const idx = pending.findIndex((entry) => entry.id === itemId);
     const target = idx >= 0 ? pending[idx] : undefined;
     if (!target) throw new RuntimeError("follow_up_changed", "Queue has changed; review before continuing");
@@ -4360,7 +4512,7 @@ export class AgentRuntime {
         }
       });
       if (succeeded) {
-        this.drainPostCompactQueue(agentId, lastTurn.id);
+        this.drainFollowUps(agentId, lastTurn.id);
       } else {
         this.touchIdle(agentId);
       }
@@ -4370,8 +4522,8 @@ export class AgentRuntime {
   async continueCompactFollowUp(agentId: string, itemId: string): Promise<Record<string, string>> {
     if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     if (this.isActive(agentId)) throw new RuntimeError("busy", "Agent is currently running");
-    if (this.steeringFollowUps.has(itemId)) {
-      throw new RuntimeError("busy", "This queued follow-up is currently being processed");
+    if (this.repo.pendingFollowUps(agentId).some((entry) => this.steeringFollowUps.has(entry.id))) {
+      throw new RuntimeError("busy", "A queued follow-up is currently being processed");
     }
     const agent = this.agent(agentId);
     if (agent.archived) throw new RuntimeError("archived", "Agent is archived");
@@ -4420,7 +4572,7 @@ export class AgentRuntime {
         }
       });
       if (succeeded) {
-        this.drainPostCompactQueue(agentId, lastTurn.id);
+        this.drainFollowUps(agentId, lastTurn.id);
       } else {
         this.touchIdle(agentId);
       }
@@ -4564,14 +4716,14 @@ export class AgentRuntime {
         }
       });
       if (succeeded) {
-        this.drainPostCompactQueue(agentId, afterTurnId);
+        this.drainFollowUps(agentId, afterTurnId);
       } else {
         this.touchIdle(agentId);
       }
     }
   }
 
-  private drainPostCompactQueue(agentId: string, afterTurnId: string): void {
+  private drainFollowUps(agentId: string, afterTurnId: string): void {
     if (this.draining || this.closing) return;
     const pending = this.repo
       .pendingFollowUps(agentId)
@@ -8016,11 +8168,12 @@ export class AgentRuntime {
         }
       });
     }
+    const canAdvance = status === "completed" && !t.stopTimer && !t.stopping && !this.draining && !this.closing;
     const pending = this.repo
       .pendingFollowUps(agentId)
-      .filter((item) => item.afterTurnId === t.turn.id && !this.steeringFollowUps.has(item.id));
-    const first =
-      status === "completed" && !t.stopTimer && !t.stopping && !this.draining && !this.closing ? pending[0] : undefined;
+      .filter((item) => item.afterTurnId === t.turn.id && (canAdvance || !this.steeringFollowUps.has(item.id)));
+    const deferAdvance = canAdvance && pending.some((item) => this.steeringFollowUps.has(item.id));
+    const first = canAdvance && !deferAdvance ? pending[0] : undefined;
     const currentAgent = this.agent(agentId);
     const advanceCompact =
       first?.action === "compact" &&
@@ -8110,7 +8263,11 @@ export class AgentRuntime {
         void this.runQueuedCompact(agentId, t.turn.id, queuedCompactInstructions);
       }
     });
-    if (accountContinuationId) {
+    if (deferAdvance) {
+      this.repo.afterCommit(() => {
+        t.deferredFollowUps = true;
+      });
+    } else if (accountContinuationId) {
       for (const item of pending) this.saveFollowUp(item, { afterTurnId: accountContinuationId });
     } else if (advanceCompact && first) {
       this.saveFollowUp(first, { status: "admitted", afterTurnId: null, admittedTurnId: t.turn.id });

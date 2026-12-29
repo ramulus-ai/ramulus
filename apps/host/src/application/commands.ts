@@ -1012,9 +1012,17 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
     case "agent.ask":
       return need(ctx.orchestration, "Orchestration service").askQuestion(cmd);
     case "agent.reply":
-      return need(ctx.orchestration, "Orchestration service").replyQuestion(cmd, ctx.authority?.id ?? "local-operator");
+      return need(ctx.orchestration, "Orchestration service").replyQuestion(
+        cmd,
+        ctx.authority?.id ?? "local-operator",
+        ctx.authority?.agentPrincipal ? ctx.authority.id : authorityId,
+      );
     case "agent.handoff":
-      return need(ctx.orchestration, "Orchestration service").handoff(cmd, ctx.authority?.agentPrincipal ?? null);
+      return need(ctx.orchestration, "Orchestration service").handoff(
+        cmd,
+        ctx.authority?.agentPrincipal ?? null,
+        ctx.authority?.agentPrincipal ? ctx.authority.id : authorityId,
+      );
     case "agent.fork": {
       const { scheduler } = ctx;
       need(repo.agent(cmd.agentId), "Agent");
@@ -1124,8 +1132,13 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
             turnMeta?.protectedInput
               ? runtime.steer(a.id, input, { protectedInput: turnMeta.protectedInput })
               : runtime.steer(a.id, input);
-        const followUpId = runtime.enqueue(a.id, input);
-        scheduler?.rememberFollowUp(followUpId, authorityId);
+        const sender = ctx.authority?.agentPrincipal?.agentId;
+        const preferSteer =
+          !!cmd.preferSteer && !!sender && sender !== a.id && (a.parentId === sender || a.spawnedByAgentId === sender);
+        const followUpId = runtime.enqueue(a.id, input, {
+          authorityId: sender ? `agent:${sender}` : authorityId,
+          preferSteer,
+        });
         return { followUpId };
       }
       const consentId = a.accountTransfer?.commandId;
@@ -1186,7 +1199,6 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
         const result = await runtime.steerFollowUp(a.id, cmd.itemId, cmd.revision, {
           interruptIfUnsupported: cmd.interruptIfUnsupported,
         });
-        scheduler?.forgetFollowUp(cmd.itemId);
         return result ? { turnId: result.turnId } : null;
       };
     }

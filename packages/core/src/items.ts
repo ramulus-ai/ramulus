@@ -153,8 +153,12 @@ export const Item = z.discriminatedUnion("kind", [
     kind: z.literal("follow_up"),
     /** Host-generated notifications can be coalesced until the operator edits the message. */
     delegationUpdates: z
-      .array(z.object({ assignmentId: Id, status: AssignmentStatus, reportId: Id.nullable() }))
+      .array(
+        z.object({ assignmentId: Id, status: AssignmentStatus, reportId: Id.nullable(), questionId: Id.optional() }),
+      )
       .optional(),
+    /** A blocking answer must reach the worker before its assignment can finish implicitly. */
+    replyToQuestionId: Id.optional(),
     /** Optional queue action kind; defaults to ordinary user message when omitted. */
     action: z.enum(["message", "compact"]).optional(),
     text: z.string(),

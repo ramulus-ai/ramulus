@@ -36,7 +36,7 @@ The optional `UsageExecutorQuota.gateway` field carries an opaque key and the ga
 
 [Trusted device management](../../docs/en/architecture/remote-device-access.md) — The optional `DeviceGrant.management` contract keeps trusted domains separate from pairing capabilities and maintenance. `ManagementRequest` and `ManagementReview` distinguish device tasks from owner decisions.
 
-The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. An absent field preserves the previous behavior. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses and report IDs for batching.
+The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses, report IDs or optional `questionId` references. A blocking answer can carry `replyToQuestionId` until delivery. A coordinator can request native steering of a queued worker instruction with `agent.send` using `mode: "queue"` and `preferSteer: true`. Omitting these optional fields preserves prior behavior. Older Hosts can ignore the preference and queue the message.
 
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
 
