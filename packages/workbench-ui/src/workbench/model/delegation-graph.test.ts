@@ -1,4 +1,4 @@
-import type { Agent, Assignment, GraphDag } from "@ramulus/core";
+import type { Agent, AgentReport, Assignment, GraphDag } from "@ramulus/core";
 import { describe, expect, it } from "vitest";
 import {
   buildEnrichedGraph,
@@ -37,6 +37,50 @@ function makeNode(id: string, overrides: Partial<GraphDag["nodes"][number]> = {}
 }
 
 describe("delegation-graph model & layout engine", () => {
+  it("keeps separate reports for a worker with several assignments and a coordinator role", () => {
+    const dag: GraphDag = {
+      coordinationId: "coord",
+      suiteName: "coding",
+      orchestration: null,
+      nodes: [
+        makeNode("root", { kind: "agent", assignmentId: null, agentId: "worker", depth: 0 }),
+        makeNode("first", { agentId: "worker" }),
+        makeNode("second", { agentId: "worker" }),
+        makeNode("pending", { agentId: "worker", latestReportSummary: "Summary only", latestReportStatus: "partial" }),
+      ],
+      edges: [],
+      criticalPathIds: [],
+      blockingNodeIds: [],
+      acceptanceGates: [],
+      summary: { total: 3, pending: 0, running: 1, blocked: 0, completed: 2, failed: 0, cancelled: 0, unknown: 0 },
+    };
+    const base: AgentReport = {
+      id: "r1",
+      agentId: "worker",
+      assignmentId: "first",
+      coordinationId: "coord",
+      turnId: null,
+      status: "done",
+      summary: "**First**",
+      findings: [],
+      artifacts: [],
+      nextAction: null,
+      createdAt: 1,
+    };
+    const graph = buildEnrichedGraph(dag, {
+      agents: [],
+      workspaces: [],
+      reports: [
+        base,
+        { ...base, id: "r2", assignmentId: "second", summary: "Second", createdAt: 2 },
+        { ...base, id: "r3", assignmentId: null, summary: "Coordinator", createdAt: 3 },
+        { ...base, id: "r4", assignmentId: null, coordinationId: "other", summary: "Unrelated", createdAt: 4 },
+      ],
+    });
+    expect(graph.nodes.map((n) => n.insightText)).toEqual(["Coordinator", "First", "Second", "Summary only"]);
+    expect(graph.nodesById.get("pending")?.latestReport).toBeNull();
+  });
+
   it("synthesizes the root coordinator node and delegates edges when a Host DAG contains only assignment nodes", () => {
     const dag: GraphDag = {
       coordinationId: "cord-1",
@@ -144,6 +188,29 @@ describe("delegation-graph model & layout engine", () => {
     ).toBe(true);
     expect(graph.counts.done).toBe(1);
     expect(graph.counts.running).toBe(1);
+
+    // The live assignment can arrive before the report it points to.
+    const old: AgentReport = {
+      id: "r-old",
+      assignmentId: asgnA.id,
+      agentId: "ag-asgn-a",
+      coordinationId: "cord-1",
+      status: "failed",
+      summary: "Previous attempt",
+      findings: [],
+      artifacts: [],
+      nextAction: null,
+      createdAt: 1,
+      turnId: null,
+    };
+    const pending = buildEnrichedGraph(dag, {
+      agents: [rootAgent],
+      workspaces: [],
+      assignments: [{ ...asgnA, latestReportId: "r-new" }],
+      reports: [old],
+    });
+    expect(pending.nodesById.get(asgnA.id)?.latestReport).toBeNull();
+    expect(pending.nodesById.get(asgnA.id)?.insightText).toBe("Done A");
   });
 
   it("highlights only consecutive critical-path pairs and avoids routing skip-layer edges straight across intermediate cards", () => {

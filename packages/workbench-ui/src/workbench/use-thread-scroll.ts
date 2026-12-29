@@ -23,8 +23,8 @@ const FOLLOW_FRAME_PX = 12;
 const MAX_LINE_GROWTH_PX = 52;
 const USER_SCROLL_INTENT_MS = 450;
 const FOLD_FOOTER_SELECTOR =
-  "button.user-fold-btn:not(.is-compact), button.rich-fold-btn, button.cm-pill-btn, .ctx-foot > button.ctx-expand-btn";
-export const THREAD_DISCLOSURE_SELECTOR = `button:is(.compact-pill, .act-line, .tool, .q-answered-sum, .auto-resume-capsule-head, .user-fold-btn.is-compact)[aria-expanded], summary.rm-disc-sum, ${FOLD_FOOTER_SELECTOR}`;
+  "button.user-fold-btn:not(.is-compact), button.rich-fold-btn, button.cm-pill-btn, button.orch-more-btn, .ctx-foot > button.ctx-expand-btn";
+export const THREAD_DISCLOSURE_SELECTOR = `button:is(.compact-pill, .act-line, .tool, .q-answered-sum, .auto-resume-capsule-head, .user-fold-btn.is-compact, .orch-fold-btn)[aria-expanded], summary.rm-disc-sum, ${FOLD_FOOTER_SELECTOR}`;
 const THREAD_DISCLOSURE_MS = 450;
 const PROGRAMMATIC_SCROLL_WINDOW_MS = 120;
 const INITIAL_SETTLE_MS = 340;

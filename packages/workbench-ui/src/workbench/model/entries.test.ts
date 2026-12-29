@@ -78,6 +78,58 @@ const question = (t: string): ItemOf<"question"> => ({
   answers: null,
 });
 
+describe("worker reports", () => {
+  const completed = turn("t", 1, "completed");
+  const reply = (text: string): ItemOf<"agent_message"> => ({
+    ...base("t"),
+    kind: "agent_message",
+    text,
+    streaming: false,
+  });
+  const card: ItemOf<"agent_report"> = {
+    ...base("t", 7000),
+    kind: "agent_report",
+    reportId: "r",
+    assignmentId: "task",
+    status: "done",
+    summary: "**Ready**",
+    findings: [],
+    artifacts: [],
+    nextAction: null,
+  };
+  const fence = '```ramulus-report\n{"summary":"**Ready**","status":"completed"}\n```';
+
+  it("shows a confirmed trailing report once without altering the original message or earlier examples", () => {
+    const prefix = `Example\n\n${fence}\n\nHere is the result.`;
+    const text = `${prefix}\r\n\r\n${fence}\r\n`;
+    const message = reply(text);
+    const rows = buildEntries([completed], [message, card]);
+    expect(rows.map((e) => e.k)).toEqual(["prose", "agentReport"]);
+    expect(rows[0]).toMatchObject({ id: message.id, item: { text: prefix } });
+    expect(message.text).toBe(text);
+    expect(buildEntries([completed], [reply(fence), card]).map((e) => e.k)).toEqual(["agentReport"]);
+    expect(buildEntries([completed], [reply(card.summary), card]).map((e) => e.k)).toEqual(["agentReport"]);
+  });
+
+  it("preserves an unconfirmed, malformed, quoted, or mismatched report and a longer original answer", () => {
+    const cases: [ItemOf<"agent_message">, ItemOf<"agent_report"> | undefined][] = [
+      [reply(fence), undefined],
+      [reply(fence), { ...card, status: "partial" }],
+      [reply(fence), { ...card, findings: [{ title: "Other", detail: "", severity: "warn" }] }],
+      [{ ...reply(fence), streaming: true }, card],
+      [reply(fence.replace("Ready", "Different")), card],
+      [reply(fence.replace("{", "{broken")), card],
+      [reply(`${fence}\nKeep this paragraph`), card],
+      [reply(`\`\`\`\`markdown\n${fence}\n\`\`\`\``), card],
+      [reply(`${card.summary} with more details`), card],
+    ];
+    for (const [message, next] of cases) {
+      const entries = buildEntries([completed], next ? [message, next] : [message]);
+      expect(entries[0]).toMatchObject({ k: "prose", item: message });
+    }
+  });
+});
+
 describe("final work summaries", () => {
   const done = turn("a", 1, "completed");
   const prompt = user("a");

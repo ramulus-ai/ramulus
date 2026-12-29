@@ -570,6 +570,30 @@ describe("<DraftOrchBar> & Unified 2-Tab Session Setup Studio", () => {
     expect(screen.queryByRole("button", { name: /角色 Profile:/ })).toBeNull();
   });
 
+  it("reveals a settled roster once and leaves a user's newer scroll in place", async () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByRole("button", { name: /协作 Suite:/ }));
+    await screen.findByRole("tab", { name: /协作 Suite/ });
+    const list = document.querySelector<HTMLElement>(".op-list")!;
+    const row = list.querySelector<HTMLElement>('.suite-row-wrap[data-suite="parallel-fanout"]')!;
+    const toggle = row.querySelector<HTMLButtonElement>(".suite-row-expand")!;
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 50, 330, 256));
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 160, 330, 240));
+    const scrollBy = vi.fn();
+    list.scrollBy = scrollBy;
+    const settled = () => waitFor(() => expect(row.querySelector('[data-settled="true"]')).toBeTruthy());
+    fireEvent.click(toggle);
+    fireEvent.scroll(list);
+    await settled();
+    expect(scrollBy).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(row.querySelector(".collapsible")).toBeNull());
+    fireEvent.click(toggle);
+    await settled();
+    expect(scrollBy).toHaveBeenCalledTimes(1);
+    expect(scrollBy).toHaveBeenCalledWith(expect.objectContaining({ top: 94 }));
+  });
+
   it("supports search filtering, keyboard navigation, and Library deep-link in English locale", async () => {
     const goSpy = vi.fn();
     render(<Harness locale="en" initial={{ suite: "parallel-fanout", profile: null }} goSpy={goSpy} />);
@@ -584,7 +608,14 @@ describe("<DraftOrchBar> & Unified 2-Tab Session Setup Studio", () => {
     if (!studio) throw new Error("expected unified studio popover");
     fireEvent.click(await within(studio).findByRole("tab", { name: /Profiles/ }));
     const searchInput = within(studio).getByPlaceholderText("Search roles…");
+    const list = studio.querySelector<HTMLElement>(".op-list")!;
+    Object.defineProperty(list, "offsetHeight", { configurable: true, value: 256 });
+    fireEvent.change(searchInput, { target: { value: "no-such-profile" } });
+    expect(list.style.height).toBe("256px");
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(list.style.height).toBe("");
     fireEvent.change(searchInput, { target: { value: "release" } });
+    expect(list.style.height).toBe("256px");
     expect(within(studio).getByText("release-checker")).toBeTruthy();
     expect(within(studio).queryByText("writer")).toBeNull();
 

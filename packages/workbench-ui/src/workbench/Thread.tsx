@@ -256,7 +256,7 @@ export interface ThreadActions {
   copy: (text: string) => void;
   copyRich?: (markdown: string) => void;
   quoteMessage?: (text: string) => void;
-  onLink: (href: string) => void;
+  onLink: (href: string, workspaceId?: string) => void;
   openAgent?: (agentId: string) => void;
   openGraph?: (coordinationId: string) => void;
   openWorkspace?: (workspaceId: string) => void;

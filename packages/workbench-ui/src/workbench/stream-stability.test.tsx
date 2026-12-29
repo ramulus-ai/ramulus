@@ -2018,7 +2018,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(ctrl.pinned).toBe(false);
   });
 
-  it.each(["act-line work-head", "auto-resume-capsule-head", "tool"])(
+  it.each(["act-line work-head", "auto-resume-capsule-head", "tool", "orch-fold-btn"])(
     "moves a tall %s with its track even after a slow mount and a reversal",
     (cls) => {
       vi.useFakeTimers();
@@ -2116,7 +2116,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(ctrl.pinned).toBe(false);
   });
 
-  it.each(["user-fold-btn", "rich-fold-btn", "cm-pill-btn"])(
+  it.each(["user-fold-btn", "rich-fold-btn", "cm-pill-btn", "orch-fold-btn orch-more-btn"])(
     "anchors a %s in history across a reversal and yields to scrolling",
     (cls) => {
       vi.useFakeTimers();

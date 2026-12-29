@@ -3258,11 +3258,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
               );
             },
-            onLink: (href) => {
+            onLink: (href, targetWs = wsId) => {
               openWorkspaceFileLink(api, {
                 href,
-                activeWorkspaceId: wsId,
-                activeWorkspacePath: agentIdentityWsPath,
+                activeWorkspaceId: targetWs,
+                activeWorkspacePath:
+                  targetWs === wsId ? agentIdentityWsPath : workspaceCandidates?.find((w) => w.id === targetWs)?.path,
                 paneId,
               });
             },

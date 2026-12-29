@@ -224,6 +224,26 @@ function stripCloneSemantics(root: HTMLElement) {
   }
 }
 
+/** cloneNode copies markup only. Collect offsets before mounting, then restore them once the clone has layout. */
+function mountExitClone(root: HTMLElement, clone: HTMLElement) {
+  const offsets: { target: Element; top: number; left: number }[] = [];
+  const children = clone.getElementsByTagName("*");
+  const remember = (source: Element, index: number) => {
+    const top = source.scrollTop;
+    const left = source.scrollLeft;
+    if (!top && !left) return;
+    const target = index < 0 ? clone : children.item(index);
+    if (target) offsets.push({ target, top, left });
+  };
+  remember(root, -1);
+  root.querySelectorAll("*").forEach(remember);
+  document.body.appendChild(clone);
+  for (const { target, top, left } of offsets) {
+    if (top) target.scrollTop = top;
+    if (left) target.scrollLeft = left;
+  }
+}
+
 /**
  * Plays a GPU-composited exit animation on a detached visual clone right before React unmounts
  * the real overlay synchronously. Preserves zero-delay unmount semantics, immediate focus recovery,
@@ -255,7 +275,7 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
     if (!cloneBox) return;
     cloneBox.style.animation = "none";
     cloneBox.style.transition = "none";
-    document.body.appendChild(clone);
+    mountExitClone(root, clone);
 
     let duration: number;
     let boxAnim: Animation;
@@ -324,7 +344,7 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
     cloneSheet.style.transition = "none";
     cloneSheet.style.animation = "none";
     if (cloneScrim) cloneScrim.style.transition = "none";
-    document.body.appendChild(clone);
+    mountExitClone(root, clone);
 
     const travel = Math.max(Math.round(rect.height + 36), 160);
     const duration =
@@ -361,7 +381,7 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
   stripCloneSemantics(clone);
   clone.style.animation = "none";
   clone.style.transition = "none";
-  document.body.appendChild(clone);
+  mountExitClone(root, clone);
   const current = getComputedStyle(root);
   const duration = motionTime(current, "--motion-feedback", 120);
   const popAnim = clone.animate(
