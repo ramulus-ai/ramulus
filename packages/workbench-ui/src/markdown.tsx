@@ -1450,7 +1450,16 @@ function normalizeChipForCopy(chip: Element): { plain: string; htmlReplacement: 
   const lbl = chip.querySelector(".im-lbl")?.textContent?.trim() || "";
   if (rawHref) {
     const parsed = parseRamulusUri(rawHref);
-    const cleanHref = parsed ? formatRamulusUri(parsed) : rawHref;
+    // Share and invitation targets retain their original URI. Check the
+    // actual destination before including it in either clipboard format.
+    const url = parsed ? new URL(formatRamulusUri(parsed)) : null;
+    if (!url || url.protocol !== "ramulus:" || url.username || url.password || url.port) {
+      const plain = lbl || chip.textContent?.trim() || rawHref;
+      return { plain, htmlReplacement: doc.createTextNode(plain) };
+    }
+    // Escape HTML and Markdown delimiters left by URL serialization without
+    // double-encoding existing percent escapes or query separators.
+    const cleanHref = url.href.replace(/[<>"'()`\\]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
     const label = lbl || (kind !== "file" && kind !== "diff" ? unscopeIdentifier(rawIdAttr) : rawIdAttr) || cleanHref;
     const a = doc.createElement("a");
     a.setAttribute("href", cleanHref);
@@ -1760,9 +1769,11 @@ export function enhanceRenderedHtml(
   // 4. Mark entity chips positioned flush at the start of a block/line so CSS drops their leading inline margin.
   if (out.includes("inline-material")) {
     out = out.replace(
-      /(^|<(?:p|li|br\s*\/?|h[1-6]|td|th|blockquote|div)(?:\s[^>]*)?>)((?:\s|<(?:strong|b|em|i|del|s|mark)(?:\s[^>]*)?>)*)(<a\b[^>]*\bclass=")([^"]*\binline-material\b[^"]*)(")/gi,
+      /(^|<(?:p|li|br|h[1-6]|td|th|blockquote|div)(?:\s[^<>]*)?\/?>)((?:\s|<(?:strong|b|em|i|del|s|mark)(?:\s[^<>]*)?>)*)(<a\b[^<>]*\bclass=")([^"<>]*)(")/gi,
       (full, boundary: string, prefix: string, open: string, cls: string, close: string) =>
-        cls.includes("is-leading") ? full : `${boundary}${prefix}${open}${cls} is-leading${close}`,
+        !/\binline-material\b/.test(cls) || cls.includes("is-leading")
+          ? full
+          : `${boundary}${prefix}${open}${cls} is-leading${close}`,
     );
     // An inline-flex chip is an atomic line break opportunity. Keep its trailing punctuation with it.
     out = out.replace(

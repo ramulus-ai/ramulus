@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { normalizePath, type Plugin, transformWithEsbuild } from "vite";
 
 const KATEX_LEGACY_FONT_FALLBACK_RE =
-  /,\s*url\([^()\r\n]+\.(?:woff|ttf)(?:\?[^()\r\n]*)?\)\s*format\(["'](?:woff|truetype)["']\)/g;
+  /,\s*url\([^()?\r\n]+\.(?:woff|ttf)(?:\?[^()\r\n]*)?\)\s*format\(["'](?:woff|truetype)["']\)/g;
 
 const THREE_RAW_RE = /\/three\/build\/three\.(?:core|module)\.js\?raw$/;
 

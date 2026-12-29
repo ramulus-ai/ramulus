@@ -3985,6 +3985,11 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(patchGenuiSurfaceState("__proto__", { set: { x: "1" } })).toEqual({});
     expect(readGenuiSurfaceState("__proto__")).toEqual({});
+    const full = "x".repeat(16_378);
+    expect(patchGenuiSurfaceState("bounded", { set: { a: full, b: "discarded" } })).toEqual({ a: full });
+    expect(patchGenuiSurfaceState("bounded", { set: { a: `${full}!` } })).toEqual({ a: full });
+    expect(patchGenuiSurfaceState("bounded", { set: { a: "", toString: "ok" } })).toEqual({ a: "", toString: "ok" });
+    expect(patchGenuiSurfaceState("bounded", { remove: ["toString", "a"], set: { b: full } })).toEqual({ b: full });
 
     const exported = buildStandaloneGenuiExportHtml(
       {

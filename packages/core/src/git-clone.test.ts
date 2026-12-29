@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { normalizeGitCloneInput, redactGitUrlCredentials } from "./worktree.ts";
 
 describe("normalizeGitCloneInput & redactGitUrlCredentials", () => {
+  it("strips query, fragment and trailing separators before cleaning the last segment", () => {
+    const url = `https://git.example/team/---app---.git${"/".repeat(4096)}`;
+    expect(normalizeGitCloneInput(`${url}?ref=x#part`)).toMatchObject({ url, repoName: "app" });
+    expect(normalizeGitCloneInput(`file:///tmp/${"-".repeat(4096)}`).repoName).toBe("repo");
+  });
   it("normalizes GitHub shorthands, github: prefix, and @branch suffixes", () => {
     expect(normalizeGitCloneInput("acme/web")).toEqual({
       url: "https://github.com/acme/web.git",

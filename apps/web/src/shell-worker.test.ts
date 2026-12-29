@@ -3,6 +3,60 @@ import { runInNewContext } from "node:vm";
 import { expect, it, vi } from "vitest";
 
 const source = readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+it("activates only for a live same-origin window after rollout approval", async () => {
+  const origin = "https://web.example";
+  const authorize = vi.fn(async () => {});
+  const skipWaiting = vi.fn();
+  const active = {};
+  const get = vi.fn(
+    async (_id: string): Promise<{ type: string; url: string } | undefined> => ({
+      type: "window",
+      url: origin,
+    }),
+  );
+  let onMessage!: (event: object) => void;
+  const self = {
+    location: { origin },
+    registration: { active },
+    clients: { get },
+    skipWaiting,
+    addEventListener(name: string, callback: typeof onMessage) {
+      if (name === "message") onMessage = callback;
+    },
+  };
+  runInNewContext(
+    source
+      .replace("/* BUILD_MANIFEST */ null", JSON.stringify(manifest))
+      .replace("/* SIGNED_ROLLOUT */ null", "policy"),
+    { self, URL, policy: { authorize } },
+  );
+  const request = async (from = origin, type = "window") => {
+    const jobs: Promise<void>[] = [];
+    onMessage({
+      origin: from,
+      source: { type, id: "window-id" },
+      data: { type: "ramulus:activate-update" },
+      waitUntil: (job: Promise<void>) => jobs.push(job),
+    });
+    await Promise.all(jobs);
+  };
+  await request("");
+  await request("https://another.invalid");
+  await request(origin, "worker");
+  expect(get).not.toHaveBeenCalled();
+  get.mockResolvedValueOnce(undefined);
+  await request();
+  get.mockResolvedValueOnce({ type: "window", url: "https://another.invalid" });
+  await request();
+  expect(authorize).not.toHaveBeenCalled();
+  authorize.mockRejectedValueOnce(new Error("withheld"));
+  await expect(request()).rejects.toThrow("withheld");
+  expect(skipWaiting).not.toHaveBeenCalled();
+  await request();
+  expect(authorize).toHaveBeenCalledWith(manifest.release, active);
+  expect(skipWaiting).toHaveBeenCalledOnce();
+});
+
 const shared = "/assets/vendor-abcdefgh.js";
 const added = "/assets/app-abcdefgh.js";
 const view = "/assets/conversation-abcdefgh.js";

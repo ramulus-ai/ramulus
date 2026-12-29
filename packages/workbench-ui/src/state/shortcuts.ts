@@ -698,16 +698,21 @@ function tokenizeChordSegment(segment: string, mac: boolean): KbdPart[] {
   const trimmed = segment.trim();
   if (!trimmed) return [];
   // Range like `⌘1–⌘9` or `⌘1-⌘9`
-  const rangeMatch = trimmed.match(/^([⌃⌥⇧⌘]+\S+)\s*([–-])\s*([⌃⌥⇧⌘]+\S+)$/);
-  if (rangeMatch?.[1] && rangeMatch[2] && rangeMatch[3]) {
-    return [
-      ...chordKeyTokens(rangeMatch[1], mac).map(keyPart),
-      { kind: "sep", text: rangeMatch[2] },
-      ...chordKeyTokens(rangeMatch[3], mac).map(keyPart),
-    ];
+  const divider = trimmed.search(/[–-](?=\s*[⌃⌥⇧⌘])/);
+  if (divider > 0) {
+    const start = trimmed.slice(0, divider).trimEnd();
+    const end = trimmed.slice(divider + 1).trimStart();
+    const chord = /^[⌃⌥⇧⌘]\S+$/;
+    if (chord.test(start) && chord.test(end)) {
+      return [
+        ...chordKeyTokens(start, mac).map(keyPart),
+        { kind: "sep", text: trimmed.charAt(divider) },
+        ...chordKeyTokens(end, mac).map(keyPart),
+      ];
+    }
   }
   // Chord followed by a short hint word, e.g. `↵ 排队` or `⌘↵ 引导`
-  const leadChord = trimmed.match(/^([⌃⌥⇧⌘]*[↵↩⌫⌦⇥↑↓←→]|[⌃⌥⇧⌘]+\S+)\s+(.+)$/);
+  const leadChord = trimmed.match(/^([↵↩⌫⌦⇥↑↓←→]|[⌃⌥⇧⌘]\S+)\s+(\S.*)$/);
   if (leadChord?.[1] && leadChord[2]) {
     return [...chordKeyTokens(leadChord[1], mac).map(keyPart), { kind: "label", text: leadChord[2] }];
   }

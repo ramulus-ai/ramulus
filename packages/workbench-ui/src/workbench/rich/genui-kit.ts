@@ -6,7 +6,7 @@
 //   NEVER `allow-top-navigation`, NEVER `allow-popups`).
 // - Byte-0 CSP blocks all outbound network fetches & form submissions (`default-src 'none'; connect-src 'none'; form-action 'none'`).
 // - Every bridge message is authenticated by both `ev.source === iframe.contentWindow` and a per-frame nonce.
-import type { GenuiLib, GenuiSurfaceDocument } from "@ramulus/core";
+import { type GenuiLib, type GenuiSurfaceDocument, genuiRawBlocks } from "@ramulus/core";
 
 import { ICON_PATHS } from "../../icon-paths.ts";
 import { standaloneClipboardCopy } from "../../platform-io.ts";
@@ -2528,10 +2528,8 @@ export function inferGenuiLibs(html: string, declared?: readonly GenuiLib[] | nu
 }
 
 const JSX_IN_SCRIPT_RE = /(?:\breturn\s*\(?|=>\s*\(?|\.render\s*\()\s*(?:<[A-Za-z][A-Za-z0-9._-]*[\s/>]|<>)/;
-const SCRIPT_TAG_RE = /<script\b([^>]*)>([\s\S]*?)<\/script[^>]*>/gi;
 const SCRIPT_TYPE_RE = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
 const SCRIPT_SRC_RE = /(?<![A-Za-z0-9_-])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
-const NON_MARKUP_BLOCK_RE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1>|<!--[\s\S]*?-->/gi;
 const RAW_MEDIA_TAG_RE = /<(img|video|audio)\b([^>]*)>/gi;
 const RAW_MEDIA_SRC_RE = /(?<![A-Za-z0-9_-])src\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')/i;
 const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)(?:[?#].*)?$/i;
@@ -2571,11 +2569,10 @@ export function rewriteRawLocalMediaTags(html: string): string {
 
   let out = "";
   let cursor = 0;
-  for (const m of html.matchAll(NON_MARKUP_BLOCK_RE)) {
-    const idx = m.index ?? 0;
-    if (idx > cursor) out += rewriteChunk(html.slice(cursor, idx));
-    out += m[0];
-    cursor = idx + m[0].length;
+  for (const { start, end } of genuiRawBlocks(html)) {
+    if (start > cursor) out += rewriteChunk(html.slice(cursor, start));
+    out += html.slice(start, end);
+    cursor = end;
   }
   if (cursor < html.length) out += rewriteChunk(html.slice(cursor));
   return out;
@@ -2583,30 +2580,34 @@ export function rewriteRawLocalMediaTags(html: string): string {
 
 function prepareGenuiUserHtml(html: string, hasReact: boolean): string {
   const bridged = rewriteRawLocalMediaTags(html);
-  if (!bridged.includes("<script") && !bridged.includes("<SCRIPT")) return bridged;
-  return bridged.replace(SCRIPT_TAG_RE, (full, attrs: string, body: string) => {
+  let out = "";
+  let cursor = 0;
+  for (const { tag, start, end, attrs, body } of genuiRawBlocks(bridged)) {
+    if (tag !== "script") continue;
     const srcMatch = SCRIPT_SRC_RE.exec(attrs);
     const srcVal = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? "").trim();
     if (srcVal && /^https?:\/\//i.test(srcVal)) {
-      // Blocked by offline `connect-src 'none'`; drop cleanly to avoid noisy CSP errors.
-      return "";
+      // Leave a separator so adjacent fragments cannot form new markup.
+      out += `${bridged.slice(cursor, start)} `;
+      cursor = end;
+      continue;
     }
     const typeMatch = SCRIPT_TYPE_RE.exec(attrs);
     const rawType = (typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? "").trim().toLowerCase();
     const isBabelOrJsx = rawType === "text/babel" || rawType === "text/jsx" || rawType === "text/tsx";
     const isPlainJs = !rawType || rawType === "text/javascript" || rawType === "application/javascript";
-    if (!isBabelOrJsx && !(hasReact && isPlainJs && JSX_IN_SCRIPT_RE.test(body))) {
-      return full;
-    }
+    if (!isBabelOrJsx && !(hasReact && isPlainJs && JSX_IN_SCRIPT_RE.test(body))) continue;
     try {
       const compiled = transpileGenuiJsxScript(body);
       const nextAttrs = isBabelOrJsx ? attrs.replace(SCRIPT_TYPE_RE, "").trim() : attrs.trim();
       const openTag = nextAttrs ? `<script ${nextAttrs}>` : "<script>";
-      return `${openTag}${escapeInlineScript(compiled)}</script>`;
+      out += `${bridged.slice(cursor, start)}${openTag}${escapeInlineScript(compiled)}</script>`;
+      cursor = end;
     } catch {
-      return full;
+      // Keep the original block if JSX compilation fails.
     }
-  });
+  }
+  return out + bridged.slice(cursor);
 }
 
 /**

@@ -11,6 +11,7 @@ import type {
 } from "./accounts.ts";
 import type { AgentPoolLease } from "./model.ts";
 import { getProviderCatalogEntry, isExecutorCompatibleWithProvider, resolveProviderBaseUrl } from "./providers.ts";
+import { stripTrailingSlashes } from "./text-bounds.ts";
 
 export const SCHEDULE_ACCOUNT_REVIEW = "Review the conversation account and transfer permissions before resuming.";
 
@@ -27,7 +28,7 @@ export function isVerifiedMeteredCredential(credential: HostCredential): boolean
     return false;
   const endpoint = resolveProviderBaseUrl(credential.provider);
   return Boolean(
-    endpoint && (!credential.baseUrl || credential.baseUrl.replace(/\/+$/, "") === endpoint.replace(/\/+$/, "")),
+    endpoint && (!credential.baseUrl || stripTrailingSlashes(credential.baseUrl) === stripTrailingSlashes(endpoint)),
   );
 }
 

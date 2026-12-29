@@ -2982,13 +2982,15 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                                             });
                                             return;
                                           }
-                                          const esc =
+                                          const turnId = current.sourceTurnId;
+                                          const turnEl =
                                             typeof CSS !== "undefined" && typeof CSS.escape === "function"
-                                              ? CSS.escape(current.sourceTurnId)
-                                              : current.sourceTurnId.replace(/"/g, '\\"');
-                                          const turnEl = hostConvEl?.querySelector<HTMLElement>(
-                                            `[data-msg-turn-id="${esc}"]`,
-                                          );
+                                              ? hostConvEl?.querySelector<HTMLElement>(
+                                                  `[data-msg-turn-id="${CSS.escape(turnId)}"]`,
+                                                )
+                                              : Array.from(
+                                                  hostConvEl?.querySelectorAll<HTMLElement>("[data-msg-turn-id]") ?? [],
+                                                ).find((el) => el.dataset.msgTurnId === turnId);
                                           turnEl?.scrollIntoView({ behavior: "smooth", block: "center" });
                                         }
                                       : undefined

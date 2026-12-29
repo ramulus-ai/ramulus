@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
-import { Markdown, openEntityChipContextMenu, sanitizeMarkdownHtml } from "../markdown.tsx";
+import { enhanceRenderedHtml, Markdown, openEntityChipContextMenu, sanitizeMarkdownHtml } from "../markdown.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { EntityIdChip, SessionIdBadge } from "../workbench/EntityIdChip.tsx";
@@ -788,6 +788,13 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     expect(container.querySelector('a[data-ramulus-id="a-wiki"] .im-status-dot')?.getAttribute("data-tone")).toBe("ok");
   });
 
+  it("marks only leading chips, including after a break or inside emphasis", () => {
+    const chip = '<a class="inline-material">item</a>';
+    const out = enhanceRenderedHtml(`<p><strong>${chip}</strong> and ${chip}<br /> ${chip}</p>`, false);
+    expect(out.match(/is-leading/g)).toHaveLength(2);
+    expect(out).toContain(` and ${chip}`);
+  });
+
   it("handles HostDirectory JSON-tuple IDs, CJK boundaries, colon prefixes, spaced inline code, and clean chip copy", () => {
     const scopeKey = encodeURIComponent(JSON.stringify(["h-local", "ep-1", "g-phone"]));
     const scopedAgentId = `${scopeKey}~a-wiki`;
@@ -832,6 +839,24 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     expect(htmlArg).toContain('href="ramulus://agent/a-wiki"');
     expect(htmlArg).not.toContain('href="#"');
     expect(htmlArg).not.toContain("<img");
+    chips[0]?.setAttribute("data-ramulus-href", "javascript:invalid");
+    chips[1]?.setAttribute("data-ramulus-href", "ramulus://private@share/item");
+    chips[2]?.setAttribute("data-ramulus-href", "ramulus://share/item(2)?a=one&b=%2F#it's");
+    setData.mockClear();
+    fireEvent.copy(mdRoot, { clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledWith("text/html", expect.stringContaining("Auth Architecture Audit"));
+    expect(setData).toHaveBeenCalledWith(
+      "text/html",
+      expect.stringContaining('href="ramulus://share/item%282%29?a=one&amp;b=%2F#it%27s"'),
+    );
+    expect(setData).toHaveBeenCalledWith(
+      "text/plain",
+      expect.stringContaining("ramulus://share/item%282%29?a=one&b=%2F#it%27s"),
+    );
+    for (const [, copied] of setData.mock.calls) {
+      expect(copied).not.toContain("javascript:");
+      expect(copied).not.toContain("private@");
+    }
     sel?.removeAllRanges();
   });
 

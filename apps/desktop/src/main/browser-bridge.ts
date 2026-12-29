@@ -873,8 +873,8 @@ export async function startDesktopBrowserBridge(
     let body: Record<string, unknown>;
     try {
       body = await readJsonBody(req);
-    } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : "Bad request" });
+    } catch {
+      sendJson(res, 400, { error: "Invalid JSON body" });
       return;
     }
     if (url.pathname === "/sessions/reconcile") {
@@ -1400,7 +1400,14 @@ export async function startDesktopBrowserBridge(
           sendJson(res, 404, { error: "not_found" });
       }
     } catch (err) {
-      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      // Keep the Host's detached-session recovery signal without exposing
+      // exception text, page content or local paths over the bridge.
+      const detached =
+        err instanceof Error &&
+        /is not attached|is not active|Target closed|Session closed|No target with given id|CDP connection closed/.test(
+          err.message,
+        );
+      sendJson(res, 500, { error: detached ? "Browser session is not attached" : "Browser operation failed" });
     } finally {
       if (trackActivity) endOffscreenActivity(sessionId);
     }

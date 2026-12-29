@@ -222,6 +222,14 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+async function activateFromWindow(clientId) {
+  // Check the live browser client again. A queued message may outlive its page.
+  const client = await self.clients.get(clientId);
+  if (client?.type !== "window" || new URL(client.url).origin !== self.location.origin) return;
+  if (rollout) await rollout.authorize(build.release, self.registration.active);
+  await self.skipWaiting();
+}
+
 self.addEventListener("message", (event) => {
   if (event.origin && event.origin !== self.location.origin) return;
   const data = event.data;
@@ -231,12 +239,9 @@ self.addEventListener("message", (event) => {
     return;
   }
   if (data.type === "ramulus:activate-update") {
-    if (event.source?.type === "window")
-      event.waitUntil(
-        rollout
-          ? rollout.authorize(build.release, self.registration.active).then(() => self.skipWaiting())
-          : self.skipWaiting(),
-      );
+    if (event.origin === self.location.origin && event.source?.type === "window" && event.source.id) {
+      event.waitUntil(activateFromWindow(event.source.id));
+    }
     return;
   }
   if (data.type !== "ramulus:prewarm") return;

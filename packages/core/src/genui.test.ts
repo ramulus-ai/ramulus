@@ -7,6 +7,7 @@ import {
   formatGenuiDirective,
   GenuiPublishInput,
   GenuiSurfaceMeta,
+  genuiRawBlocks,
   inferGenuiTitleFromHtml,
   isAbsoluteLocalPath,
   isGenuiFenceLang,
@@ -354,6 +355,20 @@ describe("ramulus-genui core contracts & directive parser", () => {
     // Proper innerHTML / outerHTML / template interpolation produces zero icon warnings
     const good = `<div class="rm-card"><i id="x"></i></div><script>const svg = window.ramulus.icon("check", { size: 14 }); el.innerHTML = svg; box.innerHTML = '<span>' + ramulus.icon("spark") + '</span>';</script>`;
     expect(lintGenuiHtml(good).warnings.map((w) => w.code)).not.toContain("icon_string_as_dom_node");
+  });
+
+  it("scans raw text once across quoted attributes, comments and incomplete blocks", () => {
+    const body = 'const label = "İ </scripted>";';
+    const html = `<!-- <script>ignored</script> --!><ScRiPt data-x="a>b">${body}</script ><h1>Title</h1>`;
+    expect([...genuiRawBlocks(html)].map(({ tag, body }) => [tag, body])).toEqual([
+      ["comment", ""],
+      ["script", body],
+    ]);
+    expect(inferGenuiTitleFromHtml(html)).toBe("Title");
+    expect(stripGenuiHtmlToText(html)).toBe("Title");
+    expect([...genuiRawBlocks("<script>".repeat(10_000))]).toEqual([]);
+    expect([...genuiRawBlocks(`<style>${"</style".repeat(10_000)}`)]).toEqual([]);
+    expect(lintGenuiHtml(`<script>el.innerText=${" ".repeat(30_000)}'icon';</script>`).warnings).toEqual([]);
   });
 
   it("avoids double-unescaping entities, strips nested comments, and handles spaced script end tags", () => {

@@ -61,6 +61,8 @@ describe("shortcuts model", () => {
       { kind: "key", text: "⌘", mod: true, symbol: true },
       { kind: "key", text: "9" },
     ]);
+    expect(parseKbdParts("⌘1 - ⌘9")).toEqual(parseKbdParts("⌘1-⌘9"));
+    expect(parseKbdParts("⌘-–⌘+")).toContainEqual({ kind: "sep", text: "–" });
     expect(parseKbdParts("↵ 排队 · ⌘↵ 引导")).toEqual([
       { kind: "key", text: "↵", symbol: true },
       { kind: "label", text: "排队" },

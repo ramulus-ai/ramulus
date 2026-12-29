@@ -3860,12 +3860,11 @@ describe("regional Relay handoff", () => {
     expect(await read()).toBe(1);
     expect(probes).not.toContain(2);
   });
-  it("keeps per-region hint age independent even on frequent samples from A", async () => {
-    const { binding, signProof } = await makeKeyAndBinding([ROUTES[2]]);
+  async function sampleRouteHints(route: HostRoute, previous?: string) {
+    const { binding, signProof } = await makeKeyAndBinding([route]);
     const key = `ramulus.route.rtt.v1:${binding.hostId}:unknown`;
-    const oldAt = Date.now() - 5000;
-    const other = "relay\0wss://old.example.invalid";
-    const storage = new Map([[key, JSON.stringify([{ key: other, rttMs: 11, at: oldAt }])]]);
+    const storage = new Map<string, string>();
+    if (previous) storage.set(key, previous);
     vi.stubGlobal("localStorage", {
       getItem: (k: string) => storage.get(k),
       setItem: (k: string, v: string) => storage.set(k, v),
@@ -3874,10 +3873,10 @@ describe("regional Relay handoff", () => {
       binding,
       Object.assign(
         () => async (input: RequestInfo | URL) => {
-          const u = new URL(String(input));
+          const url = new URL(String(input));
           return Response.json(
-            u.pathname === HostAccessRoutes.proof
-              ? await signProof(u.searchParams.get("nonce")!, { sessionOk: true })
+            url.pathname === HostAccessRoutes.proof
+              ? await signProof(url.searchParams.get("nonce")!, { sessionOk: true })
               : [],
           );
         },
@@ -3886,9 +3885,32 @@ describe("regional Relay handoff", () => {
     );
     cleanup.push(() => conn.stop());
     await conn.client.listFiles("w1", "");
+    return { storage, key, binding };
+  }
+  it("does not persist credential-bearing endpoints passed directly by a caller", async () => {
+    const { storage } = await sampleRouteHints({
+      ...ROUTES[2],
+      origin: "wss://relay.example.invalid/v1/relay?token=private",
+    });
+    expect(storage.size).toBe(0);
+  });
+  it("keeps per-region hint age independent even on frequent samples from A", async () => {
+    const oldAt = Date.now() - 5000;
+    const other = "relay\0wss://old.example.invalid";
+    const { storage, key, binding } = await sampleRouteHints(
+      ROUTES[2],
+      JSON.stringify([{ key: other, rttMs: 11, at: oldAt }]),
+    );
     const entries = JSON.parse(storage.get(key) ?? "[]");
     expect(entries).toHaveLength(2);
     expect(entries[0]).toMatchObject({ key: other, at: oldAt });
+    expect(entries[1].key).toBe(`relay\0${ROUTES[2].origin}`);
+    expect(storage.size).toBe(2);
+    for (const raw of storage.values()) {
+      expect(raw).not.toContain(binding.token);
+      expect(raw).not.toContain("R".repeat(43));
+      expect(raw).not.toContain("K".repeat(43));
+    }
   });
   it("discards the piggyback response of a losing remembered region", async () => {
     const first = { ...ROUTES[2], origin: "wss://remembered.example.invalid" };

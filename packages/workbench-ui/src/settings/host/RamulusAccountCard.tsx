@@ -90,9 +90,7 @@ function readPendingDeviceCode(): string {
 
 function readPendingAuthError(): string | null {
   try {
-    const val = globalThis.sessionStorage?.getItem("ramulus.cloud.authError");
-    if (val) globalThis.sessionStorage?.removeItem("ramulus.cloud.authError");
-    return val;
+    return globalThis.sessionStorage?.getItem("ramulus.cloud.authError") ?? null;
   } catch {
     return null;
   }
@@ -231,12 +229,16 @@ export function RamulusAccountCard({
   const deviceRequest = useRef<AbortController | null>(null);
   useEffect(() => () => deviceRequest.current?.abort(), []);
 
-  // Clear pending sessionStorage auth banner once displayed
+  // A responsive layout change can discard an initial render. Only consume
+  // the callback notice when the visible account panel has committed it.
   useEffect(() => {
-    if (acct.pendingAuthError || acct.pendingAuthLinked) {
+    if (
+      panelVisible &&
+      (acct.pendingAuthError || acct.pendingAuthLinked || (error && error === readPendingAuthError()))
+    ) {
       clearPendingCloudAuthNotices();
     }
-  }, [acct.pendingAuthError, acct.pendingAuthLinked]);
+  }, [acct.pendingAuthError, acct.pendingAuthLinked, error, panelVisible]);
 
   // Resend OTP cooldown countdown
   useEffect(() => {
@@ -897,7 +899,7 @@ export function RamulusAccountCard({
 
       {error ? (
         <div className="rm-acct-alert" role="alert">
-          {error}
+          {error === "oauth_session_expired" ? t("auth.expiredTitle") : error}
         </div>
       ) : null}
 

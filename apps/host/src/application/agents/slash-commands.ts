@@ -363,7 +363,7 @@ export function mergeSlashCommands(params: {
 
 function adoptionDigest(adoption: LibraryAdoption | null): string {
   if (!adoption?.skills.length) return "none";
-  return createHash("sha1")
+  return createHash("sha256")
     .update(adoption.skills.map((s) => `${s.name}:${s.digest ?? s.version ?? ""}`).join("|"))
     .digest("base64url")
     .slice(0, 12);

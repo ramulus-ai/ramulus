@@ -1,7 +1,6 @@
 // Web/H5 entry: mounts either the same-origin Host Workbench OR the zero-install Remote Relay Workbench
 // when served from a Relay server (`<meta name="ramulus-web-mode" content="remote">`) or opened via `/invite#<payload>`.
 import {
-  consumePendingOAuthPkce,
   createCloudClient,
   createHostClient,
   createHostStore,
@@ -18,6 +17,7 @@ import {
   webPlatform,
 } from "@ramulus/workbench-ui";
 import "@ramulus/workbench-ui/styles.css";
+import { readCloudAuthCallback } from "./cloud-auth-callback.ts";
 import { applyDevBootParams } from "./dev-boot-params.ts";
 import { createWebAppInstallation } from "./install.ts";
 import { pairedCache } from "./paired-cache.ts";
@@ -130,11 +130,7 @@ function handleCloudAuthLocationOnBoot(): boolean {
   if (typeof location === "undefined") return false;
   const pathname = location.pathname.replace(/\/+$/, "") || "/";
   if (pathname === "/auth/callback") {
-    const params = new URLSearchParams(location.search);
-    const code = params.get("code")?.trim() ?? "";
-    const state = params.get("state")?.trim() ?? "";
-    const linked = params.get("linked")?.trim() ?? "";
-    const error = params.get("error")?.trim() ?? "";
+    const result = readCloudAuthCallback(new URL(location.href));
     try {
       history.replaceState(null, "", "/");
     } catch {
@@ -145,7 +141,8 @@ function handleCloudAuthLocationOnBoot(): boolean {
     } catch {
       // Ignore storage restrictions
     }
-    if (linked) {
+    if (result.kind === "linked") {
+      const { linked } = result;
       try {
         sessionStorage.setItem("ramulus.cloud.authLinked", linked);
       } catch {
@@ -154,7 +151,8 @@ function handleCloudAuthLocationOnBoot(): boolean {
       window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { linked } }));
       return true;
     }
-    if (error) {
+    if (result.kind === "error") {
+      const { error } = result;
       try {
         sessionStorage.setItem("ramulus.cloud.authError", error);
       } catch {
@@ -163,45 +161,33 @@ function handleCloudAuthLocationOnBoot(): boolean {
       window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { error } }));
       return true;
     }
-    if (code) {
-      const pkce = consumePendingOAuthPkce(state || null);
-      if (pkce) {
-        const client = createCloudClient();
-        void client
-          .exchangeOAuthCode({
-            code,
-            codeVerifier: pkce.codeVerifier,
-            redirectUri: pkce.redirectUri,
-            deviceName: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 60) : "Ramulus Web",
-          })
-          .then((session) => {
-            saveStoredCloudSession(session);
-            try {
-              sessionStorage.setItem("ramulus.cloud.authSignedIn", "1");
-            } catch {
-              // Ignore storage restrictions
-            }
-            window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { session } }));
-          })
-          .catch((err) => {
-            const message = err instanceof Error ? err.message : String(err);
-            try {
-              sessionStorage.setItem("ramulus.cloud.authError", message);
-            } catch {
-              // Ignore storage restrictions
-            }
-            window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { error: message } }));
-          });
-      } else {
-        const message = "Sign-in session expired or could not be verified. Please try signing in again.";
+    const { pkce, code } = result;
+    const client = createCloudClient();
+    void client
+      .exchangeOAuthCode({
+        code,
+        codeVerifier: pkce.codeVerifier,
+        redirectUri: pkce.redirectUri,
+        deviceName: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 60) : "Ramulus Web",
+      })
+      .then((session) => {
+        saveStoredCloudSession(session);
+        try {
+          sessionStorage.setItem("ramulus.cloud.authSignedIn", "1");
+        } catch {
+          // Ignore storage restrictions
+        }
+        window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { session } }));
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
         try {
           sessionStorage.setItem("ramulus.cloud.authError", message);
         } catch {
           // Ignore storage restrictions
         }
         window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { error: message } }));
-      }
-    }
+      });
     return true;
   }
   if (pathname === "/device") {

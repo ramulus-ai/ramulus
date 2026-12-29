@@ -230,7 +230,12 @@ export function resolveLaunchCommand(
     throw new Error("Unsafe character in Windows batch invocation. Select a native executable or Node entry point.");
   }
   const root = process.env.SystemRoot || "C:\\Windows";
-  const quote = (value: string) => `"${value.replace(/\\+$/, "$&$&")}"`;
+  const quote = (value: string) => {
+    // A trailing run of backslashes must be doubled before the closing quote.
+    let end = value.length;
+    while (end > 0 && value[end - 1] === "\\") end--;
+    return `"${value}${value.slice(end)}"`;
+  };
   const line = [`"${binary}"`, ...args.map(quote)].join(" ");
   if (line.length > 8100)
     throw new Error("Windows batch invocation too long. Select a native executable or Node entry point.");

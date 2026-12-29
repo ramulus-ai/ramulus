@@ -14,6 +14,7 @@ import {
   ComputerRoutes,
   ComputerSessionMode,
   type PermissionMode,
+  stripTrailingSlashes,
 } from "@ramulus/core";
 import type {
   DirectComputerHttpRequest,
@@ -221,7 +222,7 @@ function tryParseJson(text: string): unknown {
  */
 export function createDirectComputerTransport(options: DirectComputerTransportOptions): DirectComputerTransport {
   const token = options.token?.trim() || "";
-  const baseUrl = options.baseUrl?.trim().replace(/\/+$/, "") || "";
+  const baseUrl = stripTrailingSlashes(options.baseUrl?.trim() ?? "");
   const socketPath = options.socketPath?.trim() || "";
   const customFetch = options.fetch;
 

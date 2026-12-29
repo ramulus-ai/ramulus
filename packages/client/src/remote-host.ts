@@ -882,10 +882,27 @@ function readRememberedRouteKey(hostId: string, netType: string): string | null 
   }
 }
 
-function writeRememberedRouteKey(hostId: string, netType: string, key: string): void {
+// Route objects can carry credentials. Only serialize a canonical public
+// endpoint and its transport, even for callers that bypass schema parsing.
+function persistedRouteKey(route: HostRoute): string | null {
+  const url = new URL(route.origin);
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (route.kind === "relay") {
+    if (url.protocol !== "ws:" && url.protocol !== "wss:") return null;
+    if (url.pathname !== "/" && url.pathname !== "/v1/relay") return null;
+    const suffix = url.pathname === "/v1/relay" ? "/v1/relay" : route.origin.endsWith("/") ? "/" : "";
+    return `relay\0${url.origin}${suffix}`;
+  }
+  if (url.pathname !== "/" || (url.protocol !== "http:" && url.protocol !== "https:")) return null;
+  return route.kind === "lan" ? `lan\0${url.origin}` : `tailscale\0${url.origin}`;
+}
+
+function writeRememberedRouteKey(hostId: string, netType: string, route: HostRoute): void {
   try {
     const ls = (globalThis as { localStorage?: Storage }).localStorage;
     if (!ls) return;
+    const key = persistedRouteKey(route);
+    if (!key) return;
     ls.setItem(`${ROUTE_HINT_STORAGE_PREFIX}${hostId}:${netType}`, JSON.stringify({ key, at: Date.now() }));
   } catch {
     /* private mode / quota / non-browser */
@@ -927,11 +944,13 @@ function readRememberedRelayRttHints(hostId: string, netType: string) {
   return hints;
 }
 
-function writeRememberedRelayRttHint(hostId: string, netType: string, key: string, rttMs: number): void {
+function writeRememberedRelayRttHint(hostId: string, netType: string, route: HostRoute, rttMs: number): void {
   if (!Number.isFinite(rttMs) || rttMs <= 0 || rttMs > 60_000) return;
   try {
     const ls = (globalThis as { localStorage?: Storage }).localStorage;
     if (!ls) return;
+    const key = persistedRouteKey(route);
+    if (!key) return;
     const hints = readRememberedRelayRttHints(hostId, netType);
     hints.delete(key);
     hints.set(key, { rttMs: Math.round(rttMs), at: Date.now() });
@@ -2166,7 +2185,7 @@ export function createRemoteHostConnection(
       checkedAt: observed.at,
     });
     if (current.route.kind === "relay") {
-      writeRememberedRelayRttHint(binding.hostId, networkType, routeKey(current.route), observed.ms);
+      writeRememberedRelayRttHint(binding.hostId, networkType, current.route, observed.ms);
     }
     rebuildObservationsSnapshot();
     if (changed) publish();
@@ -2757,7 +2776,7 @@ export function createRemoteHostConnection(
       releaseSuspended(route);
       quality.resetForRouteChange();
       noteActivity();
-      writeRememberedRouteKey(binding.hostId, networkType, routeKey(route));
+      writeRememberedRouteKey(binding.hostId, networkType, route);
     }
     previous?.direct?.close();
     if (!route || previous?.instanceId !== instanceId) for (const finish of retiring) finish();
@@ -2945,7 +2964,7 @@ export function createRemoteHostConnection(
       const prevLatencyMs = current?.latency?.ms;
       routeObservations.set(key, { kind: route.kind, checkedAt, ...row });
       if (route.kind === "relay" && row.status === "reachable" && row.rttMs != null) {
-        writeRememberedRelayRttHint(binding.hostId, networkType, key, row.rttMs);
+        writeRememberedRelayRttHint(binding.hostId, networkType, route, row.rttMs);
       }
       if (row.status !== "reachable" && preferredCandidate?.route === route) preferredCandidate = null;
       if (current && row.rttMs != null && online()) {

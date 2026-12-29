@@ -258,6 +258,22 @@ describe("MCP OAuth 2.1 RFC 9728 / RFC 8414 / OIDC helpers", () => {
         tokenEndpoint: "https://provider.invalid/token",
       });
       const flow = await service.startSignIn(entry);
+      for (const [method, path, suffix, expected] of [
+        ["POST", "/callback", "", 405],
+        ["GET", "/another", "", 404],
+        ["GET", "/callback", "&state=again", 400],
+        ["GET", "/callback", "&code=again", 400],
+        ["GET", "/callback", "&error=access_denied", 400],
+      ] as const) {
+        const url = new URL(flow.redirectUri);
+        url.hostname = "127.0.0.1";
+        url.pathname = path;
+        url.search = `?state=${flow.state}&code=fixture${suffix}`;
+        const malformed = await fetch(url, { method, signal: AbortSignal.timeout(5000) });
+        expect(malformed.status).toBe(expected);
+        await malformed.body?.cancel();
+        expect(service.signInStatus(entry.id, flow.flowId)?.state).toBe("pending");
+      }
       const answer = callback(flow);
       await started.promise;
       expect(service.signInStatus(entry.id, flow.flowId)?.state).toBe("exchanging");
