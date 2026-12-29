@@ -7,7 +7,7 @@ export interface PreviewSheet {
 }
 
 export const MAX_TABLE_ROWS = 10000;
-const MAX_TABLE_COLUMNS = 128;
+export const MAX_TABLE_COLUMNS = 128;
 
 export function previewSheet(name: string, rows: TableCell[][]): PreviewSheet {
   let columns = 0;

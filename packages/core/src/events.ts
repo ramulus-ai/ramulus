@@ -533,9 +533,11 @@ export type FileEntry = z.infer<typeof FileEntry>;
 export const FileContent = z.object({
   path: z.string(),
   size: z.number(),
-  /** Null when the file is binary or larger than the read limit. */
+  /** Editor text, limited to a prefix for large files. Null for binary files. */
   text: z.string().nullable(),
   truncated: z.boolean(),
+  /** Append only to this response's text for a complete preview. The editor prefix remains read-only. */
+  previewTail: z.string().optional(),
   /** Content/stat fingerprint used for optimistic concurrency on writes. */
   version: z.string(),
 });

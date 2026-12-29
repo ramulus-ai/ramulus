@@ -8732,9 +8732,9 @@ export function createHostDirectoryStore(
       const result = await entry.store.client.studioCamera(value, project, take, blob, offset, signal);
       return { ...result, projects: result.projects.map((p) => ({ ...p, workspaceId: id })) };
     },
-    async readFile(id, path, signal) {
+    async readFile(id, path, signal, opts) {
       const { entry, value } = route(id);
-      return entry.store.client.readFile(value, path, signal);
+      return entry.store.client.readFile(value, path, signal, opts);
     },
     async writeFile(id, path, text, writeOptions) {
       const { entry, value } = route(id);

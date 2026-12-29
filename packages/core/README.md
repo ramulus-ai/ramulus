@@ -40,6 +40,8 @@ The optional `wakeParent` field on `agent.delegate` and `assignment.apply` reque
 
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
 
+HTML, Markdown (including MDX), SVG, JSON, CSV and TSV previews may include `FileContent.previewTail`. Append it only to `text` from the same response for display. A truncated `text` value stays read-only. If the tail is missing, fetch the original before parsing or rendering. `MAX_TEXT_PREVIEW_BYTES` limits versioned text snapshots and Workbench document previews to 8 MiB.
+
 `Routes.genuiAssetDownloadTicket` addresses the original media of one GenUI surface and asset key. It uses the same download limit and ticket shape as workspace files.
 
 `HostProofRelayCapabilities.unmeteredReprDigest` is an optional signal for a paired, unmetered Relay session. On an eligible suffix GET, `RELAY_RESUME_DIGEST_PREFERENCE` requests the SHA-256 `Repr-Digest` of the complete representation. The bounds apply to the whole file (1–5 MiB). A prefix must have arrived and more than one quarter must remain.

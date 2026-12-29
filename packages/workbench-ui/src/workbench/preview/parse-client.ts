@@ -10,7 +10,7 @@ export type ParseWorkerRequest = {
   op: "parseCsv";
   text: string;
   path: string;
-  isTsv: boolean;
+  delimiter: string;
 };
 
 export type ParseWorkerResponse =
@@ -111,16 +111,16 @@ function ensureWorker(): Worker | null {
 export function parseCsvInWorker(
   text: string,
   path: string,
-  isTsv: boolean,
+  delimiter: string,
   signal?: AbortSignal,
 ): Promise<ParsedCsvResult> {
   if (signal?.aborted) return Promise.reject(createAbortError());
   if (text.length <= CSV_WORKER_THRESHOLD || typeof Worker === "undefined") {
-    return Promise.resolve(parseCsvSync(text, path, isTsv));
+    return Promise.resolve(parseCsvSync(text, path, delimiter));
   }
   const worker = ensureWorker();
   if (!worker) {
-    return Promise.resolve(parseCsvSync(text, path, isTsv));
+    return Promise.resolve(parseCsvSync(text, path, delimiter));
   }
 
   clearIdleTimer();
@@ -135,7 +135,7 @@ export function parseCsvInWorker(
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
     pending.set(id, { resolve, reject, cleanup });
     try {
-      const req: ParseWorkerRequest = { id, op: "parseCsv", text, path, isTsv };
+      const req: ParseWorkerRequest = { id, op: "parseCsv", text, path, delimiter };
       worker.postMessage(req);
     } catch {
       pending.delete(id);
@@ -144,7 +144,7 @@ export function parseCsvInWorker(
       if (signal?.aborted) {
         reject(createAbortError());
       } else {
-        resolve(parseCsvSync(text, path, isTsv));
+        resolve(parseCsvSync(text, path, delimiter));
       }
     }
   });

@@ -12,6 +12,7 @@ import {
   ConnectivityRoutes,
   type DeviceCapability,
   deviceProofPayload,
+  FileContent,
   HostAccessRoutes,
   type HostInvitation,
   type Receipt,
@@ -2331,6 +2332,25 @@ describe("Wave 4 Track A: Multi-Device Connectivity, Discovery, Scope Parity, Pu
     });
     const relayApp = createApp(fixture.host, { relay: true });
     const deviceHeaders = paired.headers;
+
+    // Large HTML must use the same confirmation flow, even when fetched as an original.
+    const htmlBytes = 6 * 1024 * 1024;
+    writeFileSync(join(mediaWs.path, "report.html"), Buffer.alloc(htmlBytes, 0x41));
+    const get = (path: string) =>
+      relayApp.fetch(new Request(`https://ramulus-host.invalid${path}`, { headers: deviceHeaders }));
+    const preview = await get(`${Routes.file(mediaWsId)}?path=report.html&preview=text`);
+    expect(preview.status).toBe(200);
+    const file = FileContent.parse(await preview.json());
+    expect(file).toMatchObject({ size: htmlBytes, truncated: true });
+    expect(file.previewTail).toBeUndefined();
+    const original = `${Routes.filePreview(mediaWsId)}?path=report.html&download=1`;
+    const blocked = await get(original);
+    expect(blocked.status).toBe(413);
+    expect(await blocked.json()).toMatchObject({ error: { code: "relay_large_media" } });
+    const allowed = await get(`${original}&allowLarge=1`);
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get("content-length")).toBe(String(htmlBytes));
+    await allowed.body?.cancel();
 
     const gatedRes = await relayApp.fetch(
       new Request(

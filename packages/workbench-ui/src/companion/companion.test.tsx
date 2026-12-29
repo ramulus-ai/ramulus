@@ -4,7 +4,7 @@
 // Plans All/Workbench/Companion source filter, Companion list, right sidebar panel,
 // Outbox & silent reconnect grace, CompanionStream virtualizer & published progress, and Settings registry boundaries.
 import type { CompanionLocalDraft, CompanionOutboxItem } from "@ramulus/client";
-import { CommandOutcomeUnknownError, createHostStore } from "@ramulus/client";
+import { CommandOutcomeUnknownError, cacheScopeKey, createHostStore } from "@ramulus/client";
 import { COMPANION_ACCESSORIES, COMPANION_SPECIES } from "@ramulus/companion";
 import {
   CompanionPublicMessage,
@@ -33,6 +33,7 @@ import { defaultShortcutPrefs, setShortcutChords } from "../state/shortcuts.ts";
 import { createUiStore, UiContext, useUi } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { takePreloadLine } from "../workbench/model/file-sessions.ts";
+import { mediaUrlPool } from "../workbench/rich/media-pool.ts";
 import { compactActivity } from "./CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionCapabilitiesView } from "./CompanionCapabilitiesView.tsx";
@@ -4088,6 +4089,43 @@ describe("CompanionStream live updates", () => {
     expect(bubble?.querySelector('[aria-label="Download clip.mp4"]')).toBeTruthy();
     expect(bubble?.querySelector(".companion-artifact-file[data-kind=pdf]")).toBeNull();
     expect(container.querySelector(".companion-artifact-file[data-kind=pdf]")).toBeTruthy();
+  });
+
+  it("replaces a partial pooled image before exposing the original in the stream", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, pushNextMessage } = liveStream();
+    const full = new Blob(["complete"]);
+    const load = vi.fn().mockResolvedValue(full);
+    const { container, host } = mountWithShell(
+      () => <Harness />,
+      "en",
+      (client) => {
+        if (client.companion) client.companion.artifact = load;
+      },
+    );
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const file = mediaFile("recovered.png", full.size);
+    const scope = host.scopeForResource?.(file.companionId);
+    const key = `companion-art:${file.companionId}:${file.artifactId}:full`;
+    const partial = mediaUrlPool.acquire(scope ? cacheScopeKey(scope) : "anon", key, new Blob(["part"]));
+    try {
+      // Happy DOM never intersects the inline media frame. Use the visible fallback.
+      vi.stubGlobal("IntersectionObserver", undefined);
+      const msg = makeCompanionMessage(3, "Result");
+      msg.artifacts = [file];
+      act(() => pushNextMessage(msg));
+      const image = await screen.findByAltText(file.name);
+      expect(load).toHaveBeenCalledWith(
+        file.companionId,
+        file.artifactId,
+        expect.objectContaining({ expectedSize: full.size, variant: "full" }),
+      );
+      expect(mediaUrlPool.leasedBlob(image.getAttribute("src") ?? "")).toBe(full);
+      expect(mediaUrlPool.leasedBlob(partial)).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+      mediaUrlPool.release(partial);
+    }
   });
 
   it("defers large movies until play and keeps the original file accessible on failure", async () => {

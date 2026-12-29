@@ -9,6 +9,7 @@ import { type CacheScope, cacheScopeKey, type FilePlayback, HostRequestError } f
 import {
   type ChangeArea,
   checkGenuiCompleteness,
+  type FileContent,
   type GenuiCompletenessResult,
   type GenuiDirective,
   type GenuiKind,
@@ -29,6 +30,8 @@ import { copyClientText, openExternalUrl } from "../../platform-io.ts";
 import { ShellContext, useTabHidden } from "../../shell/context.ts";
 import { popSystemChromeOverride, pushSystemChromeOverride } from "../../theme-transition.ts";
 import { observeMotionVisibility } from "../../ui/motion-visibility.ts";
+import { fileResourceBytes, readFileForView } from "../model/file-preload.ts";
+import { countLines, lineRange, utf8Prefix } from "../model/text-excerpt.ts";
 import { openWebLink } from "../model/web-links.ts";
 import { isLocalMediaSource, knownSmallPreview, sharePlaybackParts } from "../preview/local-media.ts";
 import { playbackSource } from "../preview/media-playback.ts";
@@ -1071,19 +1074,21 @@ export const InlineGenui = memo(function InlineGenui({
       if (!client?.readFile) throw new Error("Host file read unavailable");
       const fileResKey = `file:${resolved.workspaceId}:${resolved.path}`;
       const file = api?.host.resources
-        ? await api.host.resources.read(
+        ? await api.host.resources.read<FileContent | Blob>(
             fileResKey,
-            (sig) => client.readFile(resolved.workspaceId, resolved.path, sig),
+            (sig) => readFileForView(api.host, resolved.workspaceId, resolved.path, sig, "source"),
             {
               staleTimeMs: 15_000,
               gcTimeMs: 120_000,
-              tags: [`files:${resolved.workspaceId}`],
+              tags: ["files", `files:${resolved.workspaceId}`],
+              sizeOf: fileResourceBytes,
             },
           )
         : await client.readFile(resolved.workspaceId, resolved.path);
-      if (file.text === null) throw new Error("Binary or oversized file cannot be displayed as text");
-      const allLines = file.text.replace(/\r\n?/g, "\n").split("\n");
-      const totalLines = allLines.length;
+      if (file instanceof Blob || file.text === null)
+        throw new Error("Binary or oversized file cannot be displayed as text");
+      const text = file.text.replace(/\r\n?/g, "\n");
+      const totalLines = countLines(text);
       const reqStart =
         typeof opts?.startLine === "number" && Number.isInteger(opts.startLine) && opts.startLine > 0
           ? opts.startLine
@@ -1091,24 +1096,21 @@ export const InlineGenui = memo(function InlineGenui({
       const reqEnd =
         typeof opts?.endLine === "number" && Number.isInteger(opts.endLine) && opts.endLine >= reqStart
           ? opts.endLine
-          : Math.min(totalLines, reqStart + MAX_GENUI_RPC_TEXT_LINES - 1);
+          : totalLines;
       const boundedEnd = Math.min(totalLines, reqEnd, reqStart + MAX_GENUI_RPC_TEXT_LINES - 1);
       const maxBytes =
         typeof opts?.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
           ? Math.min(MAX_GENUI_RPC_TEXT_BYTES, Math.floor(opts.maxBytes))
           : MAX_GENUI_RPC_TEXT_BYTES;
-      let content = allLines.slice(reqStart - 1, boundedEnd).join("\n");
-      let truncated = file.truncated || boundedEnd < Math.min(totalLines, reqEnd);
-      if (content.length > maxBytes) {
-        content = content.slice(0, maxBytes);
-        truncated = true;
-      }
+      const excerpt = lineRange(text, reqStart, boundedEnd);
+      const content = utf8Prefix(excerpt, maxBytes);
+      const truncated = file.truncated || boundedEnd < Math.min(totalLines, reqEnd) || content.length < excerpt.length;
       return {
         path: resolved.path,
         content,
         totalLines,
         startLine: reqStart,
-        endLine: Math.max(reqStart, boundedEnd),
+        endLine: reqStart + countLines(content) - 1,
         truncated,
       };
     },
@@ -1148,11 +1150,11 @@ export const InlineGenui = memo(function InlineGenui({
           })
         : await client.workspaceDiff(targetWsId, targetPath, area);
       const rawPatch = diff.patch ?? "";
-      const truncated = rawPatch.length > MAX_GENUI_RPC_TEXT_BYTES;
+      const patch = utf8Prefix(lineRange(rawPatch, 1, MAX_GENUI_RPC_TEXT_LINES), MAX_GENUI_RPC_TEXT_BYTES);
       return {
         ...target,
-        patch: truncated ? rawPatch.slice(0, MAX_GENUI_RPC_TEXT_BYTES) : rawPatch,
-        truncated,
+        patch,
+        truncated: patch.length < rawPatch.length,
       };
     },
     [api, resolveDiffTarget],
@@ -2768,7 +2770,8 @@ export const InlineGenui = memo(function InlineGenui({
           void b
             .readWorkspaceFileForGenui(rawPath)
             .then((res) => {
-              const parsed = JSON.parse(res.content);
+              if (res.truncated) throw new Error("JSON exceeds the workspace read limit");
+              const parsed = JSON.parse(res.content.replace(/^\ufeff/, ""));
               reply({ ok: true, path: res.path, data: parsed });
             })
             .catch((err) => reply({ ok: false, error: err instanceof Error ? err.message : "JSON read failed" }));
