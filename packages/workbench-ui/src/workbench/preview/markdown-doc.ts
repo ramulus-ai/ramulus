@@ -1,6 +1,6 @@
 // Pure Markdown document parsing for file previews: frontmatter extraction, heading slugs & TOC,
 // GitHub-style alerts, KaTeX math tokenization, accurate CJK/Latin word counts and interactive task-list toggling.
-import type { Marked } from "marked";
+import type { Marked, Token, Tokens } from "marked";
 import { createRamulusMarked, maskInlineMathForEmStrong } from "../../markdown-extensions.ts";
 import { LruCache } from "../rich/lru.ts";
 
@@ -17,6 +17,8 @@ export interface TocHeading {
 
 export interface ParsedMarkdownDoc {
   html: string;
+  /** Original UTF-16 offsets of the single editable character in each rendered checkbox. */
+  taskOffsets: readonly number[];
   frontmatter: FrontmatterEntry[];
   headings: TocHeading[];
   words: number;
@@ -27,14 +29,15 @@ const ALERT_TYPES = new Set(["note", "tip", "important", "warning", "caution"]);
 const parsedDocCache = new LruCache<string, ParsedMarkdownDoc>(
   24,
   4 * 1024 * 1024,
-  (key, val) => (key.length + val.html.length) * 2,
+  (key, val) => (key.length + val.html.length) * 2 + val.taskOffsets.length * 8,
 );
 
-// Single reusable Marked instance per module; active parse state is scoped cleanly around synchronous `.parse()`.
+// Single reusable Marked instance per module, scoped to a synchronous render.
 interface ActiveParseState {
   headings: TocHeading[];
   seenSlugs: Map<string, number>;
-  taskIndex: number;
+  checkboxOffsets: Map<Token, number>;
+  taskOffsets: number[];
 }
 
 let activeParse: ActiveParseState | null = null;
@@ -118,9 +121,19 @@ function createDocMarked(): Marked {
         if (st && depth >= 1 && depth <= 4) st.headings.push({ id, level: depth, text: plain });
         return `<h${depth} id="${escapeHtml(id)}">${inner}</h${depth}>\n`;
       },
-      checkbox({ checked }) {
-        const idx = activeParse ? activeParse.taskIndex++ : 0;
-        return `<input type="checkbox" data-task-index="${idx}"${checked ? " checked" : ""} /> `;
+      checkbox(token) {
+        const checked = token.checked ? " checked" : "";
+        const offset = activeParse?.checkboxOffsets.get(token);
+        if (!activeParse || offset === undefined) return `<input type="checkbox" disabled${checked} /> `;
+        const index = activeParse.taskOffsets.length;
+        activeParse.taskOffsets.push(offset);
+        return `<input type="checkbox" data-task-index="${index}"${checked} /> `;
+      },
+      html({ text }) {
+        // Only the checkbox renderer can bind an input to an editable task.
+        return text.replace(/<input\b[^>]*>/gi, (input) =>
+          input.replace(/\bdata-task-index\b/gi, "data-raw-task-index"),
+        );
       },
       blockquote({ tokens }) {
         const inner = this.parser.parse(tokens);
@@ -170,10 +183,10 @@ function slugifyHeading(text: string, seen: Map<string, number>): string {
 }
 
 function extractFrontmatter(src: string): { frontmatter: FrontmatterEntry[]; body: string } {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(src);
+  const match = /^---(?:\r\n?|\n)([\s\S]*?)(?:\r\n?|\n)---(?:\r\n?|\n|$)/.exec(src);
   if (!match?.[1]) return { frontmatter: [], body: src };
   const entries: FrontmatterEntry[] = [];
-  for (const rawLine of match[1].split(/\r?\n/)) {
+  for (const rawLine of match[1].split(/\r\n?|\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const colon = line.indexOf(":");
@@ -241,26 +254,68 @@ function stripTags(html: string): string {
     .trim();
 }
 
+/**
+ * Marked normalizes newlines, expands tabs and strips container prefixes. None
+ * of those transformations changes the sequence of opening brackets. Walk the
+ * raw leaf blocks in source order, consuming brackets even in code and HTML,
+ * and bind only Marked's actual checkbox tokens to the original source.
+ */
+function locateCheckboxes(tokens: Token[], body: string, bodyStart: number): Map<Token, number> {
+  const offsets = new Map<Token, number>();
+  if (!/\[[ xX]\]/.test(body)) return offsets;
+  let cursor = 0;
+  function visit(blocks: Token[]): boolean {
+    for (const block of blocks) {
+      if (block.type === "list") {
+        for (const item of (block as Tokens.List).items) {
+          if (!visit(item.tokens)) return false;
+        }
+      } else if (block.type === "blockquote") {
+        if (!visit((block as Tokens.Blockquote).tokens)) return false;
+      } else {
+        // Loose lists put the checkbox inside the item's first paragraph.
+        const first = block.type === "paragraph" ? block.tokens?.[0] : block;
+        for (let i = block.raw.indexOf("["); i !== -1; i = block.raw.indexOf("[", i + 1)) {
+          const at = body.indexOf("[", cursor);
+          if (at === -1) return false;
+          if (i === 0 && first?.type === "checkbox") {
+            if (!body.startsWith(first.raw.slice(0, 3), at)) return false;
+            offsets.set(first, bodyStart + at + 1);
+          }
+          cursor = at + 1;
+        }
+      }
+    }
+    return true;
+  }
+  // If the lexer ever drops or synthesizes brackets, fail closed.
+  if (!visit(tokens) || body.includes("[", cursor)) offsets.clear();
+  return offsets;
+}
+
 export function parseMarkdownDocument(src: string): ParsedMarkdownDoc {
   const cached = parsedDocCache.get(src);
   if (cached) return cached;
   const { frontmatter, body } = extractFrontmatter(src);
+  const tokens = sharedMarked.lexer(body);
   const state: ActiveParseState = {
     headings: [],
     seenSlugs: new Map<string, number>(),
-    taskIndex: 0,
+    checkboxOffsets: locateCheckboxes(tokens, body, src.length - body.length),
+    taskOffsets: [],
   };
   const prevState = activeParse;
   activeParse = state;
   let html: string;
   try {
-    html = sharedMarked.parse(body) as string;
+    html = sharedMarked.parser(tokens);
   } finally {
     activeParse = prevState;
   }
   const { words, readingMinutes } = countDocumentWords(body);
   const parsed: ParsedMarkdownDoc = {
     html,
+    taskOffsets: state.taskOffsets,
     frontmatter,
     headings: state.headings,
     words,
@@ -270,48 +325,11 @@ export function parseMarkdownDocument(src: string): ParsedMarkdownDoc {
   return parsed;
 }
 
-/**
- * Toggles the Nth GFM task list checkbox (`- [ ]` ↔ `- [x]`) in raw Markdown, skipping fenced code blocks
- * and YAML frontmatter so edits match the rendered preview 1:1.
- */
+/** Replace just the marker in the same source snapshot used to render the checkbox. */
 export function toggleMarkdownTask(src: string, targetIndex: number): string {
-  const lines = src.split("\n");
-  let inFence = false;
-  let fenceChar = "";
-  let lineIdx = 0;
-
-  // Skip frontmatter if present.
-  if (lines[0]?.trim() === "---") {
-    for (let i = 1; i < lines.length; i++) {
-      if (lines[i]?.trim() === "---") {
-        lineIdx = i + 1;
-        break;
-      }
-    }
-  }
-
-  let seen = 0;
-  for (let i = lineIdx; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fence?.[1]) {
-      if (!inFence) {
-        inFence = true;
-        fenceChar = fence[1][0] ?? "`";
-      } else if (fence[1][0] === fenceChar) {
-        inFence = false;
-      }
-      continue;
-    }
-    if (inFence) continue;
-    const match = /^(\s*(?:[-*+]|\d+\.)\s+\[)([ xX])(\]\s.*)$/.exec(line);
-    if (!match) continue;
-    if (seen === targetIndex) {
-      const nextMark = match[2] === " " ? "x" : " ";
-      lines[i] = `${match[1]}${nextMark}${match[3]}`;
-      return lines.join("\n");
-    }
-    seen++;
-  }
-  return src;
+  const offset = parseMarkdownDocument(src).taskOffsets[targetIndex];
+  if (offset === undefined || src[offset - 1] !== "[" || src[offset + 1] !== "]") return src;
+  const mark = src[offset];
+  if (mark !== " " && mark !== "x" && mark !== "X") return src;
+  return src.slice(0, offset) + (mark === " " ? "x" : " ") + src.slice(offset + 1);
 }

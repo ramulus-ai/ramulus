@@ -16360,6 +16360,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         ownerKind: "user",
         agentId: null,
         lifecycle: opts?.lifecycle ?? "workspace",
+        generation: 0,
         running: true,
         exitCode: null,
         createdAt: nowTs,
@@ -16388,7 +16389,17 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       await wait(20);
       const t = terminalOf(id);
       t.buffer = "$ ";
-      t.info = { ...t.info, running: true, exitCode: null, updatedAt: Date.now(), lastActivityAt: Date.now() };
+      t.line = "";
+      t.info = {
+        ...t.info,
+        generation: (t.info.generation ?? 0) + 1,
+        oscTitle: null,
+        activity: null,
+        running: true,
+        exitCode: null,
+        updatedAt: Date.now(),
+        lastActivityAt: Date.now(),
+      };
       emit({ type: "terminal.upserted", terminal: clone(t.info) });
       return clone(t.info);
     },

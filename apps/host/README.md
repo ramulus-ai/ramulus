@@ -328,6 +328,8 @@ Once the WAL checkpoint worker opens its own connection, the Host disables autom
 
 The Host scans spilled tool logs at startup. Its ten-minute retention check skips an idle directory until the earliest known expiry or the hourly filesystem reconciliation. New writes and copies invalidate that result. Explicit maintenance scans immediately, and active streams remain protected throughout cleanup.
 
+Both inline and spilled tool output pages end on UTF-8 character boundaries. A request shorter than one character can return that whole character. The Host returns the byte cursor for the next read in `nextOffset`.
+
 Conversation pages accept an optional `maxBytes` target for stored JSON rows. They keep a contiguous range of whole turns starting nearest the requested boundary or centered turn. A single oversized anchor turn, live updates, and pending follow-ups can exceed the target. The response cursors cover the returned range.
 
 For direct connections, the Host echoes the signed process ID in `x-ramulus-instance-id` on the credential-free identity challenge. Authorized device conversation pages also carry this header, including conditional `304` responses. This lets a client verify that a concurrent cold read came from the process selected by the authenticated proof. Each request still checks its own grant and Workspace visibility.
@@ -408,6 +410,8 @@ At startup the Host checks older Codex conversations for duplicate child cards. 
 The Host stays available when idle. After 30 seconds without activity, the next five-second window pauses event loop sampling if no Agent, Companion or live diagnostics session needs it. Authenticated API work, scheduled runs and new turns resume sampling. Health probes leave it paused. The independent watchdog stays active.
 
 An empty PTY or Agent Holder can retire while the Host stays online. Retained terminals, replay records and children still exiting keep it alive. The next launch reconnects on demand.
+
+Terminal stream tickets include the optional `rawReplayCursors` capability. The Host sets it to `true` when intermediate WebSocket replay cursors account for removed terminal queries and mode sequences. The final cursor matches the PTY buffer. Older clients can ignore the additional field. The Host also tracks the PTY generation privately with each ticket. If the terminal restarts before the socket opens, the Host sends the new replay from the beginning.
 
 The MCP Router checks only pooled backends and stops its cleanup timer when the pool empties. Native Sync checks each distinct linked instruction file asynchronously every 30 seconds while enabled. With no active links it waits for Library changes. Deferred Companion digests recheck scheduled quiet hours at minute boundaries in the configured time zone. Manual quiet mode waits for a settings change.
 

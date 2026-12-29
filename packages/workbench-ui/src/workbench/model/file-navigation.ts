@@ -65,14 +65,24 @@ export interface OpenWorkspaceFileOptions {
  * suffix into a clean `FileJumpRequest` before opening.
  */
 export function openWorkspaceFile(api: ShellApi, opts: OpenWorkspaceFileOptions): void {
-  const parsed = parsePathWithLocation(opts.path);
-  const cleanPath = parsed.path.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
+  const { path, location } = parsePathWithLocation(opts.path);
+  openResolvedWorkspaceFile(api, {
+    ...opts,
+    path,
+    line: opts.line ?? location.line,
+    col: opts.col ?? location.col,
+    endLine: opts.endLine ?? location.endLine,
+    anchor: opts.anchor ?? location.anchor,
+  });
+}
+
+// Paths from the href resolver and Host are already literal filenames. Parsing
+// them again would turn e.g. a decoded "#L2" into a jump or "%20" into a space.
+function openResolvedWorkspaceFile(api: ShellApi, opts: OpenWorkspaceFileOptions): void {
+  const cleanPath = opts.path.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
   if (!cleanPath) return;
 
-  const line = opts.line ?? parsed.location.line;
-  const col = opts.col ?? parsed.location.col;
-  const endLine = opts.endLine ?? parsed.location.endLine;
-  const anchor = opts.anchor ?? parsed.location.anchor;
+  const { line, col, endLine, anchor } = opts;
   if (line !== undefined || anchor) {
     requestFileJump(opts.workspaceId, cleanPath, { line, col, endLine, anchor });
   }
@@ -136,7 +146,7 @@ export function openWorkspaceFileLink(api: ShellApi, opts: OpenFileLinkOptions):
   });
 
   if (resolved.kind === "workspace") {
-    openWorkspaceFile(api, {
+    openResolvedWorkspaceFile(api, {
       workspaceId: resolved.workspaceId,
       path: resolved.path,
       line: resolved.line,
@@ -173,7 +183,7 @@ export function openWorkspaceFileLink(api: ShellApi, opts: OpenFileLinkOptions):
       notFoundToast();
       return;
     }
-    openWorkspaceFile(api, {
+    openResolvedWorkspaceFile(api, {
       workspaceId: located.workspaceId,
       path: located.path,
       ...loc,
@@ -198,7 +208,7 @@ export function openWorkspaceFileLink(api: ShellApi, opts: OpenFileLinkOptions):
         const matchedWorkspace = located.matchedWorkspace;
         const rel = located.relativePath?.replace(/^\/+/, "") ?? "";
         if (rel) {
-          openWorkspaceFile(api, {
+          openResolvedWorkspaceFile(api, {
             workspaceId: matchedWorkspace.id,
             path: rel,
             ...loc,
@@ -237,7 +247,7 @@ export function openWorkspaceFileLink(api: ShellApi, opts: OpenFileLinkOptions):
           api.host.getState().workspaces.find((w) => w.path === wt.path && !w.archived)?.id;
         if (!newWsId) return;
         if (wt.relativePath) {
-          openWorkspaceFile(api, {
+          openResolvedWorkspaceFile(api, {
             workspaceId: newWsId,
             path: wt.relativePath,
             ...loc,

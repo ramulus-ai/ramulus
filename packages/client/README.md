@@ -169,6 +169,8 @@ Viewers that supply `onVideoTrack` can receive WebRTC video during motion on a p
 
 On unmetered Relay, the [Browser client](src/browser-client.ts) requests a binary JPEG stream from the Host. If streaming is unavailable or stalls, it polls every 750 ms. Metered and unknown Relay budgets start with a 2.5-second screenshot interval. Only one screenshot request runs at a time. Input can trigger an earlier refresh. Hiding the document cancels Relay delivery until it becomes visible again. See [remote Browser viewing](../../docs/en/architecture/browser.md).
 
+Polled screenshots carry an optional `BrowserStreamFrame.inputExpiresAt` in local Unix milliseconds, six seconds after the request starts. Two consecutive failed polls trigger `onReconnecting` once per outage. On either signal, viewers should pause input, discard pending actions and wait for a fresh frame to paint. Receiving a screenshot alone does not renew the deadline. Change-driven streams can stay idle without a deadline.
+
 On HTTPS pages, Browser and Computer check each direct route before requesting a stream ticket. HTTPS Hosts use WSS. Only loopback Hosts can use plain WS. With other HTTP Hosts, Browser polls screenshots and Computer uses WebRTC or HTTP streaming on the current route. HTTP traffic still requires a trusted network.
 
 Same-origin Web/H5 sends the Host session cookie for `deviceAccess` calls. The Host checks operator access or browser elevation before issuing invitations or managing device grants.
@@ -235,6 +237,8 @@ The in-memory cache of recent conversation tails holds up to eight entries with 
 
 The structural conversation snapshot remains stable across ordinary text and tool output deltas. Consumers can subscribe individual live rows to the current items. Durable item, turn, and window changes publish a fresh structural snapshot.
 
+The directory applies a row edit only to the exact snapshot it came from. Window replacements and batched updates recheck all changed rows. Companion page reads share requests only for the same matter, direction, cursor and page size.
+
 The file sidebar search, file palette and composer share a bounded Workspace file index through the store (`workspaceFiles` and synchronous `peekWorkspaceFiles`). Reads prefer single-shot `client.workspaceTree()` (1 HTTP call with ETag caching) and fall back to bounded BFS `listFiles` only when `/tree` is unavailable (`404`). In-progress reads are shared, `refresh: true` supersedes stale in-flight scans, and successful scans expire 30 seconds after completion. The warm projection retains at most 16 recent Workspaces and 20,000 file entries per Host. Confirmed content edits reuse the paths-only index. A 304 reuses its existing mapped rows. Stopping, disposing, or losing authorization clears the cache.
 
 The file reader accepts an abort signal for text and binary previews. The preview transport verifies the attachment type and declared size, then assigns a media type from the shared format allowlist for the Workbench's local Blob. Callers can pass their current preview Blob for conditional revalidation. The SDK reuses that Blob on a matching `304` and keeps its validator scoped to the same client and file. The endpoint URL carries no authorization credentials.
@@ -242,6 +246,8 @@ The file reader accepts an abort signal for text and binary previews. The previe
 Queued follow-ups project from conversation items over HTTP and SSE. Entry revisions keep a replayed event from overwriting a newer edit, position or admission obtained in a conversation read.
 
 Interactive terminal sessions prefer a ticket-authenticated full-duplex binary WebSocket (`POST /api/terminals/:id/stream-ticket` -> `/api/terminals/:id/ws`, subprotocol `ramulus-terminal-v1`) on direct loopback, LAN and Tailscale routes, carrying raw UTF-8 PTY output, input, resize, keepalive and credit ACK flow-control frames without consuming HTTP/1.1 connection pool slots; Relay and legacy Hosts fall back seamlessly to SSE + serialized HTTP input batches (`terminalInput`, rejecting queued inputs on fatal write failure).
+
+A direct WebSocket ticket advertises `rawReplayCursors: true` when each replay frame points to the corresponding position in the original PTY output. With an older Host that omits the flag, the client reads a complete replay over SSE and sends input over HTTP. This avoids skipping text after a disconnect inside a filtered escape sequence.
 
 Changes are projected as `HostState.changesByWorkspace`. The Host store deduplicates requests per Workspace and retains up to 16 idle projections per Host alongside observed or in-flight projections. The Host directory scopes the keys to their owning sources. The resource cache keeps warm results at `changes:<workspaceId>` and reuses a fresh result for 15 seconds at the default stream profile. Authorization loss and Host data-epoch changes clear the affected scope. Reconnect keeps the last good results and revalidates workspaces with readers.
 

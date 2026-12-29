@@ -169,6 +169,8 @@ Relay 延迟从向已认证的 Mux 提交请求开始，计至收到 Host 响应
 
 在非计量 Relay 上，[浏览器客户端](src/browser-client.ts) 向 Host 请求二进制 JPEG 串流。推流不可用或停滞时，每 750 毫秒轮询一次截图。计量 Relay 或预算未知时，初始截图间隔为 2.5 秒。同一时刻只发起一个截图请求。用户输入可触发提前刷新。文档隐藏时取消 Relay 传输，再次可见时恢复。详见[远程浏览器画面](../../docs/zh-CN/architecture/browser.md)。
 
+轮询截图包含可选的 `BrowserStreamFrame.inputExpiresAt`，以客户端本地时钟的 Unix 毫秒时间戳表示，期限为请求发起后 6 秒。连续两次轮询失败会触发 `onReconnecting`，每次中断只通知一次。到期或收到中断通知时，查看器应暂停输入、丢弃待发送的操作，等新画面绘制成功后再恢复。仅收到截图不会延长期限。按画面变化推送的串流可以保持空闲，不设此期限。
+
 在 HTTPS 页面上，Browser 和 Computer 在申请串流票据前检查每条直连路由。HTTPS Host 使用 WSS。只有回环地址可以使用明文 WS。连接其他 HTTP Host 时，Browser 轮询截图，Computer 在当前路由上使用 WebRTC 或 HTTP 串流。HTTP 流量仍需经过可信网络。
 
 同源 Web/H5 调用 `deviceAccess` 时携带 Host 会话 Cookie。签发邀请或管理设备授权前，Host 会检查操作者权限或浏览器提权状态。
@@ -235,6 +237,8 @@ SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试�
 
 普通文本与工具输出增量不会改变会话的结构化快照引用。消费者可将单个活跃行直接订阅到当前条目；只有持久化条目、回合或窗口变更才会发布新的结构化快照。
 
+Host 目录仅在快照与编辑来源一致时复用行级更新。窗口替换与批量更新会重新核对所有变动行。伙伴消息仅在事项、方向、游标与页大小相同时复用分页请求。
+
 文件侧边栏搜索、文件面板与输入框共享由存储维护的有界 Workspace 文件索引（`workspaceFiles` 与同步的 `peekWorkspaceFiles`）。读取优先使用单次请求 `client.workspaceTree()`（1 次带 ETag 缓存的 HTTP 调用），仅当 `/tree` 不可用（`404`）时回退至有界 BFS `listFiles`。进行中的读取会去重共享，`refresh: true` 会取代陈旧的在途扫描，成功扫描在完成后 30 秒过期。热缓存投影按 Host 最多保留 16 个近期 Workspace 与 20,000 条文件记录。已确认的内容编辑会复用纯路径索引；`304` 响应复用已有映射行。停止、销毁或失去授权会清空缓存。
 
 文件读取器为文本与二进制预览均接受中止信号。预览传输层会核验附件类型与声明大小，再按共享格式白名单为 Workbench 本地 Blob 赋予媒体类型。调用方可传入当前预览 Blob 进行条件重校验；匹配 `304` 时 SDK 会复用该 Blob，并将校验器限定在同一客户端与文件作用域内。端点 URL 中不包含任何授权凭据。
@@ -242,6 +246,8 @@ SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试�
 待发送跟进消息通过 HTTP 与 SSE 从会话条目投影而来。条目修订号防止重放事件覆盖会话读取中已获得的更新编辑、排序位置或准入状态。
 
 交互式终端会话在直连回环、局域网与 Tailscale 路由上优先使用单次票据鉴权的全双工二进制 WebSocket（`POST /api/terminals/:id/stream-ticket` → `/api/terminals/:id/ws`，子协议 `ramulus-terminal-v1`），在单条连接上传输原生 UTF-8 PTY 输出、输入、窗口尺寸、心跳与信用 ACK 流控帧，不占用 HTTP/1.1 连接池；经由 Relay 或旧版 Host 时平滑回退至 SSE 与串行合批 HTTP 输入队列（`terminalInput`，致命写入失败时会拒绝队列中的后续输入）。
+
+直连 WebSocket 票据中的 `rawReplayCursors: true` 表示每个回放帧的游标都对应原始 PTY 输出中的位置。旧版 Host 省略该字段时，客户端通过 SSE 读取完整回放，并通过 HTTP 发送输入。这样，即使连接在过滤转义序列的过程中中断，恢复后也不会跳过正文。
 
 Changes 以 `HostState.changesByWorkspace` 投影。Host 存储按 Workspace 去重请求，并在被观察或在途投影之外为每个 Host 最多保留 16 个空闲投影。Host 目录会将键限定到各自所属来源。资源缓存将热结果缓存在 `changes:<workspaceId>`，默认流配置档下复用 15 秒内的新鲜结果。失去授权或 Host 数据纪元变化会清空对应作用域。重连时保留上次有效结果并对仍有读取者的 Workspace 重新校验。
 

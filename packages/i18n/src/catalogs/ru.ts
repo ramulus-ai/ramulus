@@ -2406,6 +2406,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "preview.documentEmpty": "Этот документ пуст.",
   "preview.slideText": "Текст слайда",
   "preview.slideEmpty": "На этом слайде нет текста.",
+  "preview.slideMediaLimited":
+    "Некоторые изображения превышают лимиты предпросмотра. Скачайте презентацию, чтобы увидеть их.",
   "preview.slideList": "Слайды",
   "preview.slideView": "Режим слайдов",
   "preview.slideDeck": "По слайдам",
@@ -11328,6 +11330,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "export.workspace": "Рабочая область",
   "export.user": "Пользователь",
   "export.assistant": "Ассистент",
+  "export.attachments": "Вложения (без содержимого файлов)",
+  "export.incomplete": "Не удалось загрузить весь разговор. Восстановите соединение и повторите попытку.",
   "export.interactiveView": "Интерактивный вид",
   "export.downloadUnavailable": "Скачивание недоступно в этой среде",
   "export.printUnavailable": "Печать недоступна в этой среде",

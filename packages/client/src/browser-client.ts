@@ -48,7 +48,14 @@ export type BrowserStreamFrame = {
   viewportHeight?: number | undefined;
   timestamp: number;
 } & (
-  | { dataBase64: string; jpeg?: never; h264?: never; isKeyframe?: never }
+  | {
+      dataBase64: string;
+      /** Local deadline for input on a polled screenshot. Change-driven streams may stay idle. */
+      inputExpiresAt?: number;
+      jpeg?: never;
+      h264?: never;
+      isKeyframe?: never;
+    }
   | { jpeg: Uint8Array<ArrayBuffer>; dataBase64?: never; h264?: never; isKeyframe?: never }
   | { h264: Uint8Array<ArrayBuffer>; isKeyframe: boolean; dataBase64?: never; jpeg?: never }
 );
@@ -65,6 +72,8 @@ const Screenshot = z.object({
 const FIRST_FRAME_TIMEOUT_MS = 10_000;
 const DIRECT_PREVIEW_DELAY_MS = 1_500;
 const DIRECT_RETRY_DELAY_MS = 5_000;
+// Allow one missed 2.5 s metered poll and time to deliver the following picture.
+const SCREENSHOT_LIFETIME_MS = 6_000;
 
 function frameDimensions(data: string, mime: string) {
   try {
@@ -471,6 +480,10 @@ export function createBrowserClient(deps: BrowserClientDeps): BrowserClient {
         const poll = (signal: AbortSignal, awaitMetering = false) => {
           let inFlight = false;
           let refreshPending = false;
+          let misses = 0;
+          const missed = () => {
+            if (++misses === 2) callbacks.onReconnecting?.();
+          };
           const tick = async (afterAction = false) => {
             if (signal.aborted) return;
             if (inFlight) {
@@ -479,16 +492,20 @@ export function createBrowserClient(deps: BrowserClientDeps): BrowserClient {
             }
             refreshPending = false;
             inFlight = true;
+            const inputExpiresAt = Date.now() + SCREENSHOT_LIFETIME_MS;
             try {
               const shot = await client.screenshot(sessionId, {
                 format: "jpeg",
                 ...(metered() ? { quality: 52 } : {}),
-                signal,
+                signal: AbortSignal.any([signal, AbortSignal.timeout(SCREENSHOT_LIFETIME_MS)]),
               });
-              if (!signal.aborted && shot.base64) {
+              if (!signal.aborted) {
+                if (!shot.base64 || Date.now() >= inputExpiresAt) return missed();
+                misses = 0;
                 const dimensions = shot.width && shot.height ? shot : frameDimensions(shot.base64, shot.mime);
                 callbacks.onFrame({
                   dataBase64: shot.base64,
+                  inputExpiresAt,
                   mime: shot.mime,
                   width: dimensions?.width ?? 0,
                   height: dimensions?.height ?? 0,
@@ -504,7 +521,9 @@ export function createBrowserClient(deps: BrowserClientDeps): BrowserClient {
                 }
               }
             } catch (error) {
-              if (!signal.aborted && forbidden(error)) deny(error);
+              if (signal.aborted) return;
+              if (forbidden(error)) deny(error);
+              else missed();
             } finally {
               inFlight = false;
               if (refreshPending) void tick();

@@ -1939,6 +1939,51 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(ctx.openTab).not.toHaveBeenCalled();
   });
 
+  it.each(["only-A", undefined])(
+    "keeps Talk ready and reuses the available tail when a trace opens (matter %s)",
+    async (matter) => {
+      const id = "companion-ramulus";
+      const turn = createFixtureState().companionTurns[id]![0]!;
+      function Split() {
+        const stream = useCompanionStream(id, matter, { includeDraft: false });
+        const [detail, show] = useState(false);
+        return (
+          <>
+            <button type="button" onClick={() => show(true)}>
+              Open trace
+            </button>
+            <output>{stream.status}</output>
+            {detail && <CompanionTurnDetailView companionId={id} turn={{ ...turn, publicDelivery: "published" }} />}
+          </>
+        );
+      }
+      const ctx = mountWithShell(
+        () => <Split />,
+        "en",
+        (fixture) => {
+          vi.spyOn(fixture.companion!, "messages");
+        },
+      );
+      await screen.findByText("ready");
+      const active = () => ctx.host.getCompanionConversation?.(id);
+      expect(active()?.matterId ?? undefined).toBe(matter);
+      const messages = vi.mocked(ctx.fixture.companion!.messages);
+      fireEvent.click(screen.getByRole("button", { name: "Open trace" }));
+      await screen.findByRole("region", { name: "Execution trace" });
+      if (matter) {
+        await waitFor(() => expect(messages).toHaveBeenCalledTimes(2));
+        await act(async () => {
+          await messages.mock.results[1]!.value;
+        });
+      }
+      expect(screen.getByText("ready")).toBeTruthy();
+      expect(active()?.matterId ?? undefined).toBe(matter);
+      expect(messages.mock.calls.map(([, query]) => query?.matterId)).toEqual(
+        matter ? [matter, undefined] : [undefined],
+      );
+    },
+  );
+
   it("lists Companions by Host with status and previews, switches Companions, renders Workbench-native Crumb/TopActions, and reuses Workbench FilesPanel in CompanionPanel", async () => {
     const Crumb = companionDestination.Crumb;
     const TopActions = companionDestination.TopActions;
@@ -2045,9 +2090,20 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(memories.textContent).not.toMatch(/MEMORY\.md|记忆变动需确认|发布窗口规则存在冲突|9×/);
 
     // Files: reuses Workbench `<FilesPanel>` directly on virtual `companionfs_<companionId>` and opens files into Companion Stage tabs.
-    ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "files" } }));
-    await screen.findByText("AGENTS.md");
-    await screen.findByText("SOUL.md");
+    const listFiles = vi.spyOn(ctx.fixture, "listFiles");
+    await act(async () => {
+      ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "files" } }));
+    });
+    const rootRead = listFiles.mock.calls.findIndex(
+      ([id, path]) => id === "companionfs_companion-ramulus" && path === "",
+    );
+    expect(rootRead).toBeGreaterThanOrEqual(0);
+    await act(async () => {
+      await listFiles.mock.results[rootRead]!.value;
+    });
+    const files = within(screen.getByRole("tree"));
+    expect(files.getByRole("treeitem", { name: "AGENTS.md" })).toBeTruthy();
+    expect(files.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
     const filterInput = screen.getByLabelText("搜索工作区");
     fireEvent.change(filterInput, { target: { value: "SOUL" } });
     await waitFor(() => {
@@ -3917,6 +3973,7 @@ describe("CompanionStream live updates", () => {
   function liveStream() {
     const onMarkRead = vi.fn(async () => {});
     let pushNextMessage!: (msg: CompanionPublicMessage) => void;
+    let replaceMessages!: (messages: CompanionPublicMessage[]) => void;
 
     function Harness() {
       const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
@@ -3927,6 +3984,7 @@ describe("CompanionStream live updates", () => {
         makeCompanionMessage(2, "Second unread reply"),
       ]);
       pushNextMessage = (msg) => setMsgs((prev) => [...prev.filter((m) => m.messageId !== msg.messageId), msg]);
+      replaceMessages = setMsgs;
       if (!summary) return null;
       return (
         <CompanionStream
@@ -3957,8 +4015,32 @@ describe("CompanionStream live updates", () => {
       );
     }
 
-    return { Harness, onMarkRead, pushNextMessage: (msg: CompanionPublicMessage) => pushNextMessage(msg) };
+    return {
+      Harness,
+      onMarkRead,
+      pushNextMessage: (msg: CompanionPublicMessage) => pushNextMessage(msg),
+      replaceMessages: (messages: CompanionPublicMessage[]) => replaceMessages(messages),
+    };
   }
+
+  it("renders separated replacements in a batch that edits or appends the tail", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, replaceMessages } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const middle = makeCompanionMessage(2, "Stable middle");
+    const tail = makeCompanionMessage(3, "Updated tail");
+    act(() => replaceMessages([makeCompanionMessage(1, "Original head"), middle, makeCompanionMessage(3, "Tail")]));
+    expect(container.textContent).toContain("Original head");
+    act(() => replaceMessages([makeCompanionMessage(1, "Revised head"), middle, tail]));
+    expect(container.textContent).toContain("Revised head");
+    expect(container.textContent).toContain("Updated tail");
+    act(() =>
+      replaceMessages([makeCompanionMessage(1, "Final head"), middle, tail, makeCompanionMessage(4, "New tail")]),
+    );
+    expect(container.textContent).toContain("Final head");
+    expect(container.textContent).toContain("New tail");
+  });
 
   function mediaFile(name: string, sizeBytes = 128) {
     return {

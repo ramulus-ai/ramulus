@@ -173,6 +173,7 @@ export function ComputerStageView({
   const denied = hostConnection === "unauthorized" || !hostCanViewComputer(hostSource) || hostSource?.enabled === false;
   const session = denied ? null : currentSession;
   const targetId = session?.targetId;
+  const targetKind = session?.target.kind;
   const viewKey = JSON.stringify([hostSource?.key, sessionId, targetId]);
   const [terminalView, setTerminalView] = useState<{ key: string; denied: boolean } | null>(null);
   const terminal = terminalView?.key === viewKey ? terminalView : null;
@@ -185,7 +186,16 @@ export function ComputerStageView({
 
   const [lease, setLease] = useState<ComputerInputLease | null>(null);
   const quality = session?.qualityPreset ?? settings.streaming.qualityPreset;
-  const geometryEpoch = session?.target.geometryEpoch ?? 0;
+  // A targeted refresh can beat the session projection after a resize. Use
+  // only its geometry. Control and lease state still come from the projection.
+  const [refreshedTarget, setRefreshedTarget] = useState<{ key: string; target: ComputerTarget } | null>(null);
+  const geometry =
+    session && refreshedTarget?.key === viewKey && refreshedTarget.target.geometryEpoch > session.target.geometryEpoch
+      ? refreshedTarget.target
+      : session?.target;
+  const geometryEpoch = geometry?.geometryEpoch ?? 0;
+  const currentEpoch = useRef(geometryEpoch);
+  const geometryRecovery = useRef<{ reject(epoch: number): void; resume(): void } | null>(null);
   const [transport, setTransport] = useState<string>(session?.transport ?? "none");
   const [relayLite, setRelayLite] = useState(false);
   const [mediaMode, setMediaMode] = useState<"direct" | "turn">("direct");
@@ -371,7 +381,7 @@ export function ComputerStageView({
   const cssZoom = useCssZoom();
   const touchMode: ComputerTouchMode = localPrefs.touchMode ?? settings.mobile.defaultMode;
   const { scaleMode } = localPrefs;
-  const targetBounds = session?.target.bounds;
+  const targetBounds = geometry?.bounds;
   const pictureFitsTarget =
     !targetBounds ||
     (frameSize.w > 0 &&
@@ -609,6 +619,7 @@ export function ComputerStageView({
     // magnification and pan must not become the new action coordinate space.
     if (changed) updateZoomPan(1, 0, 0);
     if (changed || sessionClosed || denied) {
+      setRefreshedTarget(null);
       setLiveLoop(null);
       setStatusUnknown(false);
       stopTracker.retire();
@@ -855,6 +866,11 @@ export function ComputerStageView({
     }
   }, [computer, session, sessionId]);
 
+  useLayoutEffect(() => {
+    currentEpoch.current = geometryEpoch;
+    geometryRecovery.current?.resume();
+  }, [geometryEpoch]);
+
   // Background tabs keep their last painted frame without changing the Host's shared capture rate.
   // biome-ignore lint/correctness/useExhaustiveDependencies: streamEpoch forces manual stream reconnection
   useEffect(() => {
@@ -863,6 +879,10 @@ export function ComputerStageView({
     setLiveFps(0);
     canvasRef.current?.mergeTelemetry({ rttMs: null });
     let active = true;
+    let video: { track: MediaStreamTrack; stream: MediaStream | undefined } | null = null;
+    let rejectedEpoch = -1;
+    let mediaEpoch: number | undefined;
+    let waitingForGeometry = false;
     playbackReadyRef.current = false;
     lastReportedDroppedRef.current = 0;
     firstFrameAtRef.current = null;
@@ -885,6 +905,11 @@ export function ComputerStageView({
       },
       requestKeyframe: () => {
         const media = streamRef.current;
+        if (!waitingForGeometry && video?.track.readyState === "ended" && media?.transport === "webrtc") {
+          // Give onTrack a chance to replace the track before rebuilding the subscription.
+          setStreamEpoch((n) => n + 1);
+          return;
+        }
         if (
           media?.transport === "webrtc" ||
           media?.transport === "local_ws" ||
@@ -899,6 +924,24 @@ export function ComputerStageView({
         if (frame.targetId !== targetId) {
           endView(new Error(tRef.current("computer.noFrame")));
           return;
+        }
+        if (waitingForGeometry && frame.geometryEpoch > rejectedEpoch) {
+          // An inspect image can reveal a missed resize, but has no authoritative
+          // target bounds. Recover those from the same Host and session.
+          const updated = await computer.getSession(sessionId, signal);
+          signal.throwIfAborted();
+          if (
+            updated.id !== sessionId ||
+            updated.targetId !== targetId ||
+            updated.state === "closed" ||
+            updated.state === "stopped"
+          ) {
+            endView(new Error(tRef.current("computer.noFrame")));
+            return;
+          }
+          if (waitingForGeometry && updated.target.geometryEpoch >= frame.geometryEpoch) {
+            setRefreshedTarget({ key: viewKey, target: updated.target });
+          }
         }
         if (
           !frame.screenshotBase64 ||
@@ -929,13 +972,36 @@ export function ComputerStageView({
     });
     frameRecovery.current = recovery;
     recovery.wait();
-    function pausePlayback() {
+    function pausePlayback(keepVideo = false) {
       playbackReadyRef.current = false;
       liveInput.release();
+      if (!keepVideo) video = null;
       canvasRef.current?.setMediaTrack(null);
       recovery.wait();
       setLiveFps(0);
     }
+    function resume() {
+      if (!active || !waitingForGeometry || currentEpoch.current <= rejectedEpoch) return;
+      waitingForGeometry = false;
+      // An IDR on a surviving WebRTC track never emits another onTrack.
+      // Rebind it after invalidating the old presentation callbacks, and wait
+      // for onStreamFrame before accepting any new actions.
+      if (video && video.track.readyState !== "ended") canvasRef.current?.setMediaTrack(video.track, video.stream);
+      void streamRef.current?.requestIdr("reconnect").catch(() => {});
+    }
+    geometryRecovery.current = {
+      reject(epoch) {
+        // Several queued actions can receive the same rejection. Only the
+        // first retires this presentation, even if later actions used a newer epoch.
+        if (!active || !playbackReadyRef.current || epoch <= rejectedEpoch) return;
+        rejectedEpoch = epoch;
+        waitingForGeometry = true;
+        pausePlayback(true);
+        setStreamStatus("reconnecting");
+        resume();
+      },
+      resume,
+    };
     setRelayLite(false);
     setDirectState("off");
     // A successful preview or a later generic disconnect must not erase
@@ -948,8 +1014,23 @@ export function ComputerStageView({
     const conn = computer.connectStream(
       sessionId,
       {
+        onGeometryEpoch(epoch) {
+          if (!active || targetKind !== "window" || epoch <= 0) return;
+          const previous = mediaEpoch;
+          if (previous !== undefined && epoch <= previous) return;
+          mediaEpoch = epoch;
+          // The capture stream can advance before the Host observes the new
+          // bounds. Reopen it at the new size before allowing another gesture.
+          // The first media epoch is a baseline, including after a reconnect.
+          if (previous === undefined || epoch <= currentEpoch.current || waitingForGeometry) return;
+          playbackReadyRef.current = false;
+          stopStreamRef.current?.();
+          setStreamStatus("reconnecting");
+          setStreamEpoch((n) => n + 1);
+        },
         onFrame: (frame) => {
-          if (!active) return;
+          if (!active || waitingForGeometry || frame.meta.geometryEpoch <= rejectedEpoch) return;
+          if (rejectedEpoch >= 0 && frame.meta.geometryEpoch < currentEpoch.current) return;
           canvasRef.current?.pushFrame(frame.meta, frame.payload, frame.transferable);
         },
         onAudio: (audioFrame) => {
@@ -967,8 +1048,9 @@ export function ComputerStageView({
           if (!active) return;
           if (track.kind === "audio") {
             audioPlayerRef.current?.setMediaStreamTrack(track, stream);
-          } else {
-            canvasRef.current?.setMediaTrack(track, stream);
+          } else if (track.readyState !== "ended") {
+            video = { track, stream };
+            if (!waitingForGeometry) canvasRef.current?.setMediaTrack(track, stream);
           }
         },
         onPose: (pose) => {
@@ -1104,6 +1186,8 @@ export function ComputerStageView({
       }
       recovery.dispose();
       frameRecovery.current = null;
+      geometryRecovery.current = null;
+      video = null;
       streamRef.current = null;
       canvas?.setMediaTrack(null);
       audioPlayerRef.current?.setMediaStreamTrack(null);
@@ -1126,6 +1210,8 @@ export function ComputerStageView({
     streamActive,
     streamEpoch,
     targetId,
+    targetKind,
+    viewKey,
   ]);
 
   useEffect(() => {
@@ -1174,7 +1260,6 @@ export function ComputerStageView({
     zoomPan,
   ]);
 
-  const targetKind = session?.target.kind;
   const sendAction = useCallback(
     (action: ComputerInputAction) => {
       const conn = streamRef.current;
@@ -1199,11 +1284,9 @@ export function ComputerStageView({
               setLease(null);
             }
             if (code === "stale_epoch" || code === "stale_geometry_epoch") {
-              playbackReadyRef.current = false;
-              canvasRef.current?.setMediaTrack(null);
-              setStreamStatus("reconnecting");
-              frameRecovery.current?.wait();
-              void conn.requestIdr("reconnect").catch(() => {});
+              geometryRecovery.current?.reject(
+                "geometryEpoch" in action ? action.geometryEpoch : (action.expectedGeometryEpoch ?? geometryEpoch),
+              );
             }
             if (action.kind === "pointer_move" || performance.now() - inputErrorAtRef.current < 1500) return;
             inputErrorAtRef.current = performance.now();
@@ -1213,7 +1296,7 @@ export function ComputerStageView({
       if (lease && leaseRef.current?.id === lease.id) dispatch(lease.id, action);
       else if (sharedInput && !takingControlRef.current) liveInput.send(action, dispatch);
     },
-    [acceptsGestures, api.overlays, lease, liveInput, sharedInput, pointerLocked, targetKind],
+    [acceptsGestures, api.overlays, geometryEpoch, lease, liveInput, sharedInput, pointerLocked, targetKind],
   );
 
   const queryHitTest = useCallback(

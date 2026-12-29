@@ -64,6 +64,7 @@ import { classifyUserError, formatUserError } from "../errors.ts";
 import { type HostDotState, sourceDotState } from "../host/use-connection-state.ts";
 import { type CommandOutcome, runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { type T, useLocale, useT } from "../i18n.tsx";
+import { useHostResource } from "../model/use-host-resource.ts";
 import { isWorkbenchPerformanceFlagEnabled } from "../perf-instrumentation.ts";
 
 function companionLocalMsg(key: MessageKey): string {
@@ -604,7 +605,7 @@ export function useCompanionStream(
     [hidden, hostStore, companionId],
   );
 
-  const conv: CompanionConversationState | undefined = useSyncExternalStore(
+  const snapshot: CompanionConversationState | undefined = useSyncExternalStore(
     subscribe,
     useCallback(
       () =>
@@ -624,6 +625,8 @@ export function useCompanionStream(
     ),
   );
 
+  // The selection can change one render before the store starts the next read.
+  const conv = (snapshot?.matterId ?? null) === (matterId ?? null) ? snapshot : undefined;
   const outbox: readonly CompanionOutboxItem[] = useSyncExternalStore(
     subscribe,
     useCallback(
@@ -658,12 +661,14 @@ export function useCompanionStream(
     void runDedupedLoad(
       hostStore,
       `messages:${companionId}:${matterId ?? ""}`,
-      hasFreshMessages ? COMPANION_MESSAGES_TTL_MS : 0,
+      COMPANION_MESSAGES_TTL_MS,
       async () =>
         hostStore.loadCompanionMessages?.(companionId, {
           ...(matterId !== undefined ? { matterId } : {}),
         }),
-      false,
+      // A → B → A can still have the first A promise in this hook's cache.
+      // Let the store share only reads that still own the selected window.
+      !hasFreshMessages,
     );
   }, [hidden, hostStore, matterId, companionId]);
 
@@ -723,7 +728,7 @@ export function useCompanionStream(
     [hostStore, companionId],
   );
 
-  const scrollAnchorSeq = companionId ? (hostStore.getCompanionScrollAnchor?.(companionId) ?? null) : null;
+  const scrollAnchorSeq = companionId && conv ? (hostStore.getCompanionScrollAnchor?.(companionId) ?? null) : null;
 
   const setDraft = useCallback(
     (text: string, opts?: { matterId?: string | null; mode?: "queue" | "steer"; immediate?: boolean }) => {
@@ -1723,6 +1728,52 @@ export function useCompanionLiveTrace(companionId: string | null | undefined, tu
       [hostStore, turnId],
     ),
   );
+}
+
+// A detail pane can sit beside a filtered Talk. Observe its published messages
+// without replacing the active matter, pagination cursors or scroll anchor.
+export function useCompanionTurnMessages(companionId: string, turnId: string, turn: CompanionTurn | undefined) {
+  const host = useHostStore();
+  const hidden = useTabHidden();
+  const subscribe = useCallback(
+    (notify: () => void) => subscribeCompanionOrNoop(host, companionId, notify, !hidden),
+    [host, companionId, hidden],
+  );
+  const read = useCallback(
+    () => host.getCompanionConversation?.(companionId) ?? host.getState().companionConversations?.[companionId],
+    [host, companionId],
+  );
+  const conversation = useSyncExternalStore(subscribe, read, read);
+  const messages = conversation?.messages ?? EMPTY_MESSAGES;
+  const selectReplies = useCallback(
+    (items: readonly CompanionPublicMessage[]) =>
+      items.filter(
+        (message) =>
+          message.companionId === companionId &&
+          message.turnId === turnId &&
+          message.role === "companion" &&
+          message.text.trim(),
+      ),
+    [companionId, turnId],
+  );
+  const replies = useMemo(() => selectReplies(messages), [messages, selectReplies]);
+  const hasTail =
+    conversation?.status === "ready" && !conversation.cached && !conversation.hasNewer && !conversation.matterId;
+  const needsPage =
+    !hidden && !hasTail && !replies.length && turn?.publicDelivery !== "silenced" && turn?.publicDelivery !== "missing";
+  const client = host.client.companion;
+  const fallback = useHostResource(
+    host,
+    client && needsPage
+      ? JSON.stringify(["companion-trace-replies", companionId, turnId, turn?.status, turn?.publicDelivery])
+      : null,
+    async (signal) => {
+      const page = await client?.messages(companionId, { limit: 50, signal });
+      return page ? selectReplies(page.messages) : EMPTY_MESSAGES;
+    },
+    { staleTimeMs: COMPANION_MESSAGES_TTL_MS },
+  );
+  return replies.length ? replies : (fallback.data ?? EMPTY_MESSAGES);
 }
 
 /** L3 `TurnDetailView` paginated private trace reader with server-side `filter`. */

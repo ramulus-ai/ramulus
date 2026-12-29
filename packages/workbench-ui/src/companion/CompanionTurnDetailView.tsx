@@ -36,8 +36,8 @@ import {
   useCompanionActions,
   useCompanionArtifacts,
   useCompanionLiveTrace,
-  useCompanionSlice,
   useCompanionsDirectory,
+  useCompanionTurnMessages,
   useCompanionTurns,
   useCompanionTurnTrace,
 } from "./use-companion.ts";
@@ -153,9 +153,7 @@ export function CompanionTurnDetailView(
   const { turns, cancelTurn } = useCompanionTurns(companionId);
   const turn = "turn" in props ? props.turn : turns.find((item) => item.turnId === turnId);
   const { artifacts } = useCompanionArtifacts(companionId);
-  // Reading history beside Talk must not reset its matter filter or replace
-  // older pages with the most recent conversation tail.
-  const messages = useCompanionSlice(companionId, (s) => s.companionConversations?.[companionId]?.messages);
+  const messages = useCompanionTurnMessages(companionId, turnId, turn);
   const liveEntries = useCompanionLiveTrace(companionId, turnId);
 
   const isLive = turn?.status === "running" || turn?.status === "queued";
@@ -316,8 +314,8 @@ export function CompanionTurnDetailView(
           line,
         });
       },
-      openDiff: (path, ws) =>
-        api.openTab(diffKey(ws ?? companionWsId, "unstaged", path), { dest: "companion", beside: true }),
+      openDiff: (path, ws, area = "unstaged") =>
+        api.openTab(diffKey(ws ?? companionWsId, area, path), { dest: "companion", beside: true }),
       answerPermission: () => {},
       canAnswer: false,
       focusQuestion: () => {},

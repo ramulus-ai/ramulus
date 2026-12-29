@@ -17,6 +17,7 @@ import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
+import { getActivePlatform, registerActivePlatform } from "../platform-io.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
@@ -34,6 +35,7 @@ import {
   formatChatAsMarkdown,
   markdownToPlainText,
   markdownToRichHtml,
+  readConversationForExport,
   sanitizeExportFilename,
   stripMarkdownForSpeech,
 } from "./export-chat.ts";
@@ -373,6 +375,110 @@ describe("Rich-text copy & multi-format conversation export (export-chat.ts)", (
     expect(writeText).toHaveBeenCalledWith("**Fallback** text");
   });
 
+  it.each([
+    [91, 100],
+    [36, 65],
+  ])("exports the full conversation from turns %i–%i without changing the reader", async (first, last) => {
+    const page = (start: number, end: number) => {
+      const turns = Array.from({ length: end - start + 1 }, (_, offset) =>
+        makeTurn(`t${start + offset}`, start + offset),
+      );
+      const items: Item[] = turns.map((t) => ({
+        kind: "user_message",
+        text: `question-${t.index}.`,
+        id: `u${t.index}`,
+        turnId: t.id,
+        agentId: t.agentId,
+        mentions: [],
+        createdAt: t.startedAt,
+        order: 0,
+      }));
+      return { agentId: sampleAgent.id, turns, items, hasMore: start > 1, hasNewer: end < 100 };
+    };
+    const loaded = { ...page(first, last), status: "ready" as const, error: null };
+    const conversation = vi.fn<HostClient["conversation"]>(async (_agentId, opts) => {
+      const end = opts && "beforeTurn" in opts ? (opts.beforeTurn ?? 101) - 1 : 100;
+      return page(Math.max(1, end - 18), end);
+    });
+    const result = await readConversationForExport({ conversation }, sampleAgent.id, loaded, "en");
+    expect(result.turns.map((t) => t.index)).toEqual(Array.from({ length: 100 }, (_, i) => i + 1));
+    expect(new Set(result.items.map((i) => i.id)).size).toBe(100);
+    expect(loaded.turns.map((t) => t.index)).toEqual(page(first, last).turns.map((t) => t.index));
+    const input = { agent: sampleAgent, ...result };
+    for (const output of [formatChatAsMarkdown(input), formatChatAsHtml(input), formatChatAsJson(input)]) {
+      expect(output).toContain("question-1.");
+      expect(output).toContain("question-100.");
+      expect(output.match(/question-\d+\./g)).toHaveLength(100);
+    }
+  });
+
+  it("rejects a stalled page or failed read instead of exporting a partial conversation", async () => {
+    const current = { status: "ready" as const, error: null, turns: [makeTurn("t5", 5)], items: [], hasMore: true };
+    const conversation = vi
+      .fn<HostClient["conversation"]>()
+      .mockResolvedValueOnce({ ...current, agentId: sampleAgent.id })
+      .mockRejectedValueOnce(new Error("offline"));
+    await expect(readConversationForExport({ conversation }, sampleAgent.id, current, "en")).rejects.toThrow();
+    await expect(readConversationForExport({ conversation }, sampleAgent.id, current, "en")).rejects.toThrow("offline");
+    expect(conversation).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports the actual saved name and distinguishes failure and cancellation", async () => {
+    const input = { agent: sampleAgent, turns: sampleTurns, items: sampleItems };
+    const previous = getActivePlatform();
+    const saveFile = vi
+      .fn()
+      .mockResolvedValueOnce({ saved: true, filename: "chat (2).md" })
+      .mockResolvedValueOnce({ saved: false, canceled: true })
+      .mockResolvedValueOnce({ saved: false });
+    registerActivePlatform({ ...webPlatform(), kind: "desktop", device: { saveFile } });
+    try {
+      await expect(exportConversation("md", input)).resolves.toEqual({ file: "chat (2).md" });
+      await expect(exportConversation("html", input)).rejects.toMatchObject({ name: "AbortError" });
+      await expect(exportConversation("json", input)).rejects.toThrow();
+    } finally {
+      registerActivePlatform(previous);
+    }
+  });
+
+  it.each(["", "Look here"])("retains attachment labels for a user message with text %j", (text) => {
+    const item: ItemOf<"user_message"> = {
+      id: "u1",
+      turnId: "t1",
+      agentId: sampleAgent.id,
+      order: 0,
+      createdAt: 1000,
+      kind: "user_message",
+      text,
+      mentions: [],
+      attachments: [
+        {
+          id: "att1",
+          kind: "image",
+          name: "design.png",
+          mime: "image/png",
+          size: 6,
+          sha256: "0".repeat(64),
+          sourcePath: "private-path",
+        },
+        { id: "att2", kind: "file", name: "<test>`name.txt", mime: "text/plain", size: 4, sha256: "1".repeat(64) },
+      ],
+    };
+    const input = { agent: sampleAgent, turns: sampleTurns, items: [item] };
+    const html = formatChatAsHtml(input);
+    const md = formatChatAsMarkdown(input);
+    for (const output of [html, md]) {
+      expect(output).toContain("design.png");
+      expect(output).toContain("image/png");
+      expect(output).toContain("text/plain");
+      expect(output).toContain("file contents omitted");
+      expect(output).not.toContain("private-path");
+      if (text) expect(output).toContain(text);
+    }
+    expect(html).toContain("&lt;test&gt;`name.txt");
+    expect(md).toContain("`` <test>`name.txt (text/plain) ``");
+  });
+
   it("formats Markdown, standalone zero-dependency HTML, structured JSON, and Print/PDF cleanly", async () => {
     expect(sanitizeExportFilename("Design Review: API / Auth?", "md")).toBe("Design-Review-API-Auth.md");
 
@@ -396,7 +502,8 @@ describe("Rich-text copy & multi-format conversation export (export-chat.ts)", (
       exportedAt: 1700000000000,
     });
     expect(html).toContain("<!doctype html>");
-    expect(html).toContain("@media (prefers-color-scheme:dark)");
+    expect(html).toContain("@media screen and (prefers-color-scheme:dark)");
+    expect(html).toContain("@media print{:root{color-scheme:light;");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<script>");
     expect(html).toContain("<table>");

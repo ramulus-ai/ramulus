@@ -1951,6 +1951,13 @@ button.inline-material:active {
 .prose-a ol {
   padding-left: 22px;
 }
+.md .md-task-mark {
+  font-family: var(--font-mono);
+  white-space: pre;
+}
+.md ul > li:has(> .md-task-mark:first-child, > p:first-child > .md-task-mark:first-child) {
+  list-style: none;
+}
 .prose-a li + li {
   margin-top: 4px;
 }

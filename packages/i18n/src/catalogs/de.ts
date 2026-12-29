@@ -2380,6 +2380,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "preview.documentEmpty": "Dieses Dokument ist leer.",
   "preview.slideText": "Folientext",
   "preview.slideEmpty": "Auf dieser Folie befindet sich kein Text.",
+  "preview.slideMediaLimited":
+    "Einige Bilder überschreiten die Vorschaugrenzen. Lade die Präsentation herunter, um sie zu sehen.",
   "preview.slideList": "Folien",
   "preview.slideView": "Folienansicht",
   "preview.slideDeck": "Einzelfolie",
@@ -11592,6 +11594,9 @@ export const de: Record<keyof typeof zhCN, string> = {
   "export.workspace": "Arbeitsbereich",
   "export.user": "Benutzer",
   "export.assistant": "Assistent",
+  "export.attachments": "Anhänge (ohne Dateiinhalte)",
+  "export.incomplete":
+    "Die Unterhaltung konnte nicht vollständig geladen werden. Verbinde dich erneut und versuche es noch einmal.",
   "export.interactiveView": "Interaktive Ansicht",
   "export.downloadUnavailable": "Download ist in dieser Umgebung nicht verfügbar",
   "export.printUnavailable": "Drucken ist in dieser Umgebung nicht verfügbar",

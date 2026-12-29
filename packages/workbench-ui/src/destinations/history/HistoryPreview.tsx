@@ -337,9 +337,9 @@ export function HistoryPreview({
       workspaces: workspaceCandidates,
       openFile: handleOpenFile,
       onLink: handleLink,
-      openDiff: (path, workspaceId) => {
+      openDiff: (path, workspaceId, area = "unstaged") => {
         const id = workspaceId ?? effectiveWsId;
-        if (id) api.openTab(diffKey(id, "unstaged", path), { dest: "workbench", beside: true });
+        if (id) api.openTab(diffKey(id, area, path), { dest: "workbench", beside: true });
       },
       openAgent: (id) => api.openTab(agentKey(id), { dest: "workbench", beside: true }),
       copy: (text) =>

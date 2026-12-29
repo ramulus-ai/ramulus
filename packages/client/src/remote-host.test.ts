@@ -163,7 +163,12 @@ describe("native local network access", () => {
       if (url.pathname === Routes.events)
         return new Response(body.readable, { headers: { "content-type": "text/event-stream" } });
       if (url.pathname === Routes.terminalStreamTicket("term"))
-        return Response.json({ ticket: "one-time", expiresAt: Date.now() + 30_000, wsPath: "/api/terminals/term/ws" });
+        return Response.json({
+          ticket: "one-time",
+          expiresAt: Date.now() + 30_000,
+          wsPath: "/api/terminals/term/ws",
+          rawReplayCursors: true,
+        });
       if (url.pathname === BrowserRoutes.streamTicket("browser"))
         return Response.json({
           id: "browser-ticket",

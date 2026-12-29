@@ -2376,6 +2376,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "preview.documentEmpty": "Este documento está vacío.",
   "preview.slideText": "Texto de la diapositiva",
   "preview.slideEmpty": "No hay texto en esta diapositiva.",
+  "preview.slideMediaLimited":
+    "Algunas imágenes superan los límites de la vista previa. Descarga la presentación para verlas.",
   "preview.slideList": "Diapositivas",
   "preview.slideView": "Vista de diapositivas",
   "preview.slideDeck": "Presentación",
@@ -11571,6 +11573,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "export.workspace": "Espacio de trabajo",
   "export.user": "Usuario",
   "export.assistant": "Asistente",
+  "export.attachments": "Adjuntos (sin el contenido de los archivos)",
+  "export.incomplete": "No se pudo cargar toda la conversación. Vuelve a conectarte e inténtalo de nuevo.",
   "export.interactiveView": "Vista interactiva",
   "export.downloadUnavailable": "La descarga no está disponible en este entorno",
   "export.printUnavailable": "La impresión no está disponible en este entorno",

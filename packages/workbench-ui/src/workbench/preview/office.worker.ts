@@ -1,7 +1,7 @@
 import { strFromU8, unzipSync } from "fflate";
 import mammoth from "mammoth";
 import readSheets from "read-excel-file/web-worker";
-import type { OfficeKind, OfficeResult, OfficeWorkerRequest, OfficeWorkerResponse, PptxMediaAsset } from "./office.ts";
+import type { OfficeKind, OfficeResult, OfficeWorkerRequest, OfficeWorkerResponse, PptxMedia } from "./office.ts";
 import { previewSheet } from "./table.ts";
 
 const MAX_ARCHIVE_BYTES = 96 * 1024 * 1024;
@@ -42,6 +42,7 @@ async function readOffice(kind: OfficeKind, file: Blob): Promise<OfficeResult> {
   let slidesSize = 0;
   let mediaSize = 0;
   let mediaCount = 0;
+  const media: PptxMedia = {};
   let limited = false;
   const selected = unzipSync(bytes, {
     filter(part) {
@@ -63,6 +64,7 @@ async function readOffice(kind: OfficeKind, file: Blob): Promise<OfficeResult> {
           mediaCount >= MAX_MEDIA_FILES ||
           mediaSize + part.originalSize > MAX_MEDIA_BYTES
         ) {
+          media[part.name] = null;
           return false;
         }
         mediaSize += part.originalSize;
@@ -74,7 +76,6 @@ async function readOffice(kind: OfficeKind, file: Blob): Promise<OfficeResult> {
   });
   if (kind === "pptx") {
     const parts: Record<string, string> = {};
-    const media: Record<string, PptxMediaAsset> = {};
     let actualMediaBytes = 0;
     for (const [name, part] of Object.entries(selected)) {
       const mime = mediaMimeForPath(name);
@@ -84,6 +85,7 @@ async function readOffice(kind: OfficeKind, file: Blob): Promise<OfficeResult> {
           part.byteLength > MAX_SINGLE_MEDIA_BYTES ||
           actualMediaBytes + part.byteLength > MAX_MEDIA_BYTES
         ) {
+          media[name] = null;
           continue;
         }
         actualMediaBytes += part.byteLength;

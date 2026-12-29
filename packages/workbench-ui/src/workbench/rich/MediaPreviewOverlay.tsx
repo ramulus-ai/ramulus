@@ -11,6 +11,7 @@ import { saveClientFile } from "../../platform-io.ts";
 import { useWindowTrafficLights } from "../../shell/window-actions.ts";
 import { MediaPreview, PdfPreview } from "../preview/lazy-previews.ts";
 import { isLocalMediaSource } from "../preview/local-media.ts";
+import type { PdfRangeReader } from "../preview/PdfPreview.tsx";
 
 export type GlobalMediaPreviewKind = "video" | "audio" | "pdf";
 
@@ -60,7 +61,7 @@ export function buildAttachmentMediaPreviewRequest(
       if (typeof client.createAttachmentStreamTicket === "function") {
         const ticket = await client.createAttachmentStreamTicket(attachment.id, signal);
         if (ticket?.url) {
-          return { kind: "stream", url: ticket.url, size: ticket.size, mime: ticket.mime };
+          return { kind: "stream", url: ticket.url, size: ticket.size, mime: ticket.mime, etag: ticket.etag };
         }
       }
       if (
@@ -69,16 +70,18 @@ export function buildAttachmentMediaPreviewRequest(
         (attachment.size > 0 || typeof client.probeAttachment === "function")
       ) {
         let totalSize = attachment.size;
+        let etag: string | null = null;
         let acceptRanges = totalSize > 0;
         if (typeof client.probeAttachment === "function") {
           const probed = await client.probeAttachment(attachment.id, signal).catch(() => null);
           if (probed) {
             totalSize = probed.size;
+            etag = probed.etag;
             acceptRanges = probed.acceptRanges;
           }
         }
         if (totalSize > 0 && acceptRanges) {
-          return { kind: "range", size: totalSize, mime: attachment.mime || "application/pdf" };
+          return { kind: "range", size: totalSize, mime: attachment.mime || "application/pdf", etag };
         }
       }
       if (!client.readAttachment) {
@@ -109,9 +112,9 @@ export function buildAttachmentMediaPreviewRequest(
 }
 
 export type LoadedMediaPreviewSource =
-  | { kind: "stream"; url: string; size?: number | null | undefined; mime?: string | null | undefined }
+  | { kind: "stream"; url: string; size?: number | null | undefined; mime?: string | null | undefined; etag?: string }
   | { kind: "playback"; playback: FilePlayback; size: number; mime: string }
-  | { kind: "range"; size: number; mime?: string | null | undefined }
+  | { kind: "range"; size: number; mime?: string | null | undefined; etag?: string | null }
   | { kind: "blob"; blob: Blob; mime?: string | null | undefined };
 
 export type VideoPlaybackState = Pick<HTMLVideoElement, "currentTime" | "playbackRate" | "loop" | "muted" | "volume">;
@@ -136,12 +139,7 @@ export interface MediaPreviewRequest {
   /** Async loader returning stream ticket, range metadata, or Blob (supports retry + AbortSignal). */
   load?: ((signal: AbortSignal) => Promise<LoadedMediaPreviewSource>) | undefined;
   /** Optional Range reader for PDF streaming over Relay. */
-  readPdfRange?:
-    | ((
-        range: { start: number; end: number },
-        signal: AbortSignal,
-      ) => Promise<{ bytes: Uint8Array; totalSize: number }>)
-    | undefined;
+  readPdfRange?: PdfRangeReader | undefined;
   openDownload?: (() => Promise<{ size: number; body: ReadableStream<Uint8Array> }>) | undefined;
   loadOriginalUrl?: (() => Promise<string | null>) | undefined;
   loadOriginalBlob?: (() => Promise<Blob | null>) | undefined;

@@ -1,5 +1,32 @@
 import type { BrowserInputLease, BrowserRawInputAction } from "@ramulus/core";
 
+/** Poll responses can keep arriving while the decoder is stuck. Only a paint renews input. */
+export function remoteFrameDeadline(suspend: () => void) {
+  let until: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function reset(next?: number) {
+    if (until === next) return;
+    clearTimeout(timer);
+    until = next;
+    timer = next === undefined ? undefined : setTimeout(suspend, Math.max(0, next - Date.now()));
+  }
+  return {
+    polling: () => until !== undefined,
+    received(next: number) {
+      // Bound the first decode, including the first one after recovery.
+      if (until === undefined) reset(next);
+    },
+    painted: reset,
+    clear: () => reset(),
+    expired() {
+      // A throttled timer may run after the next user event or lease grant.
+      if (until === undefined || Date.now() < until) return false;
+      suspend();
+      return true;
+    },
+  };
+}
+
 /** Each stream owns its queue. A late grant can only be released, never transferred. */
 export function remoteInputQueue(options: {
   take(): Promise<Pick<BrowserInputLease, "id" | "expiresAt">>;

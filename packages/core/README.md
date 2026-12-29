@@ -242,6 +242,10 @@ GenUI contracts (`genui.ts`, `genui-stream.ts`) define Host-owned inline visual 
 
 Workspace, project, coordination, terminal, browser, computer, Spec, plan and run URIs preserve an explicit `hostId` in the `host` query parameter. Links without a Host keep their original form. A copied resource ID is local to its Host. Directory epochs and grant IDs stay out of shared links.
 
+Terminal replay cursors count UTF-16 units in the original PTY output, including filtered device queries and excluding mode restoration sequences. A successful process restart keeps the terminal ID and increments `TerminalInfo.generation`. Clients discard prior cursors when this value changes. Older Hosts can omit the field, so clients also reset on a successful local restart. A Host advertises exact per-frame cursors with `TerminalStreamTicket.rawReplayCursors`. For older direct connections the Client uses the single SSE replay event and HTTP input so a disconnect cannot persist an estimated intermediate cursor.
+
+`ToolOutputChunk.offset` and `nextOffset` are byte positions in the original UTF-8 output. Continue from the exclusive `nextOffset` when `hasMore` is true. The field is optional for compatibility with older Hosts.
+
 File and diff links preserve the workspace and optional Host. A file fragment such as `#L18C7-L26` carries the starting line and column and the last line. Artifact links preserve the Companion ID. Encoded spaces, parentheses and non-ASCII characters round-trip as path data.
 
 Unified identifier and markup rules (`identifiers.ts`) define built-in executor IDs, multi-Host `<source>~<encoded>` scoping helpers, Ramulus & Native Session ID parsing/formatting (including `custom:<slug>` executors and colons/slashes), prefixed entity classification, canonical `ramulus://` / `artifact:` URI parsing/formatting, generic `::directive{...}` parsing, fence-safe protocol envelope scanning (`<ramulus-*>`, `<carried_context>`, `<system-reminder>`, `<!-- ramulus:human:start -->`), and single-source plain-text/speech/preview/rich-export degradation. See [Identifiers and references](../../docs/en/architecture/identifiers-and-references.md).

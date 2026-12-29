@@ -70,6 +70,8 @@ Desktop 和 Host 在启动时写入 `.ramulus-distribution`，重启后正式版
 
 `@ramulus/host-service/pty-holder` 与 `@ramulus/host-service/pty-vt` 定义独立 PTY Execution Holder 的版本化本机 IPC 协议、按主目录 `0o600` 密钥双向 HMAC-SHA256 认证、`(hostId, dataEpoch)` 时间线绑定，以及纯 Node VT 模式追踪/重水化与重放期设备查询序列清理。
 
+`TerminalScrollback.replayChunks` 在原始 PTY 流中记录每一帧的位置。恢复模式的控制序列不占游标长度，被过滤的设备查询仍计入游标，从而在帧间断线后从正确的字符续读。PTY 重启后，如果回放游标超出新缓冲区的末尾，就重置终端模式并回放保留的输出。游标恰好位于末尾时仍不返回数据。
+
 `@ramulus/host-service/agent-relay` 定义 Phase 2 外部 Agent 进程中继协议与 `RelayedAgentAckCursor` / `JsonLineItemAckFloor`，支持 stdio Agent 子进程跨 Host 重启存活并从 `keepFrom` 完整重放未闭合流式条目。
 
 `@ramulus/host-service/hang-watchdog` 提供基于 `worker_threads` 与 `SharedArrayBuffer` 的主线程假死看门狗和阻塞调用槽标注；`@ramulus/host-service/terminal-hooks` 提供面向 Claude Code、Codex 与 OpenCode 的显式可选终端活跃状态钩子管理（详见 [Host 执行层架构](../../docs/zh-CN/architecture/host-execution-layer.md)）。

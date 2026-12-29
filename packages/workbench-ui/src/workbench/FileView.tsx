@@ -112,7 +112,7 @@ import { playbackSource } from "./preview/media-playback.ts";
 import { PreviewFileContext } from "./preview/preview-position.ts";
 import { buildSelectionTargetMenuItems } from "./preview/SelectionHandoffBar.tsx";
 import type { SourceSelection } from "./preview/SourcePreview.tsx";
-import { useVideoTransfer } from "./preview/VideoDownload.tsx";
+import { useVideoTransfer, VideoDownload } from "./preview/VideoDownload.tsx";
 import { FileActions, fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { type LightboxImageItem, useImageLightbox } from "./rich/ImageLightbox.tsx";
 import { warmPreviewImageBlob } from "./rich/image-decode-cache.ts";
@@ -144,9 +144,16 @@ type FileResource = FileContent | Blob;
 type Read =
   | { kind: "text"; content: FileContent }
   | { kind: "binary"; content: Blob }
-  | { kind: "stream"; url: string; size: number; mime: string; expiresAt?: number | undefined }
+  | {
+      kind: "stream";
+      url: string;
+      size: number;
+      mime: string;
+      etag?: string | undefined;
+      expiresAt?: number | undefined;
+    }
   | { kind: "playback"; playback: FilePlayback }
-  | { kind: "range"; size: number; mime: string }
+  | { kind: "range"; size: number; mime: string; etag: string }
   | { kind: "error"; message: string; tooLarge: boolean; relayLargeMedia?: boolean };
 
 export interface EmbeddedFileViewOptions {
@@ -248,6 +255,7 @@ export function FileView({
     setPrevTargetKey(targetKey);
     setStreamRead(null);
     setReloadError(null);
+    setReloading(false);
     setTooLarge(false);
     setRelayLargeMedia(false);
     setAllowLargeOverRelay(false);
@@ -290,14 +298,15 @@ export function FileView({
     preloadPreviewRendererForPath(path, mode);
   }, [mode, path]);
 
-  useEffect(() => {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a reload must not outlive the target that started it
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       reloadCtrlRef.current?.abort();
       reloadCtrlRef.current = null;
     };
-  }, []);
+  }, [targetKey]);
 
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -385,9 +394,26 @@ export function FileView({
       sizeOf: fileResourceBytes,
       tags: resourceTags,
       enabled: !hidden && !disconnected && !isStreamableBinary,
-      keepPreviousData: true,
+      keepPreviousData: isImageFile,
     },
   );
+
+  // A retained image belongs to a different cache key. Only lastImageRef
+  // may carry it across a navigation, with its original workspace and path.
+  const fileData = resource.isPreviousData ? null : resource.data;
+  const useDraft = session && !session.truncated && (session.dirty || session.snapshot || disconnected);
+  const imageReady =
+    isImageFile &&
+    !unauthorized &&
+    (useDraft ||
+      (fileData !== null &&
+        (fileData instanceof Blob || !fileData.truncated) &&
+        (disconnected ||
+          (!resource.refreshing &&
+            !resource.error &&
+            !reloading &&
+            !reloadError &&
+            !host.resources?.peek(resourceKey)?.stale))));
 
   const parentDir = useMemo(() => {
     const idx = path.lastIndexOf("/");
@@ -433,12 +459,21 @@ export function FileView({
             : await host.client.createFileStreamTicket?.(ws, path, signal);
       signal.throwIfAborted();
       if (ticket?.url)
-        return { kind: "stream", url: ticket.url, size: ticket.size, mime: ticket.mime, expiresAt: ticket.expiresAt };
+        return {
+          kind: "stream",
+          url: ticket.url,
+          size: ticket.size,
+          mime: ticket.mime,
+          etag: ticket.etag,
+          expiresAt: ticket.expiresAt,
+        };
       if (format?.kind === "pdf" && host.client.probeFilePreview && host.client.readFilePreviewRange) {
         const probed = await host.client.probeFilePreview(ws, path, signal).catch(() => null);
         signal.throwIfAborted();
-        if (probed && probed.size > 0 && probed.acceptRanges) {
-          return { kind: "range", size: probed.size, mime: probed.mime };
+        // A mutable path needs a version before the first range. Older
+        // Hosts without one use the existing bounded, single-Blob read.
+        if (probed?.etag && probed.size > 0 && probed.acceptRanges) {
+          return { kind: "range", size: probed.size, mime: probed.mime, etag: probed.etag };
         }
       } else if (format?.kind === "video" || format?.kind === "audio") {
         const playback = await openPlayback(signal, true);
@@ -577,13 +612,11 @@ export function FileView({
     return () => ac.abort();
   }, [disconnected, hidden, host, isImageFile, path, siblingImages, unauthorized, ws]);
 
-  const svgLiveBlobRef = useRef<Blob | null>(null);
-  const activeTextRef = useRef<string | null>(null);
-
-  const handleOpenImageLightbox = useCallback(() => {
-    if (!lightbox || !isImageFile) return;
-    const currentBlob = resource.data instanceof Blob ? resource.data : svg ? svgLiveBlobRef.current : null;
-    const list = siblingImages.length > 0 ? siblingImages : [{ path, name: path.split("/").at(-1) ?? path }];
+  const openImageLightbox = (currentBlob: Blob | null, currentOriginal: Blob | null) => {
+    if (!lightbox || !imageReady) return;
+    const list = siblingImages.some((img) => img.path === path)
+      ? siblingImages
+      : [{ path, name: path.split("/").at(-1) ?? path }];
     const isRelay = (host.routeKindForResource?.(ws) ?? host.client.getRouteKind?.()) === "relay";
     const readSiblingBlob = (targetPath: string, signal: AbortSignal, allowLarge: boolean): Promise<Blob> => {
       const key = `filePreview:${ws}:${targetPath}`;
@@ -623,17 +656,12 @@ export function FileView({
           warmBlob = prepareSvgTextBlob(cachedRes.data.text);
         }
       }
-      const previewUrl =
-        mediaUrlPool.peek("file-preview", `${ws}:${img.path}`) ??
-        mediaUrlPool.peek("lightbox", `ws:${ws}:${img.path}`) ??
-        null;
-      const itemLocalPath = resolveLocalWorkspaceFilePath(host, ws, img.path);
-      const itemRawBlob =
-        isItemSvg && img.path === path && activeTextRef.current !== null
-          ? new Blob([activeTextRef.current], { type: "image/svg+xml;charset=utf-8" })
-          : !isItemSvg
-            ? warmBlob
-            : null;
+      const previewUrl = warmBlob
+        ? (mediaUrlPool.peekBlob("file-preview", `${ws}:${img.path}`, warmBlob) ??
+          mediaUrlPool.peekBlob("lightbox", `ws:${ws}:${img.path}`, warmBlob))
+        : null;
+      const itemLocalPath = img.path === path && useDraft ? null : resolveLocalWorkspaceFilePath(host, ws, img.path);
+      const itemRawBlob = img.path === path ? currentOriginal : isItemSvg ? null : warmBlob;
       const createTicket = host.client.createFileStreamTicket;
       const loadStreamUrl =
         typeof createTicket === "function"
@@ -657,7 +685,7 @@ export function FileView({
         ...(itemRawBlob ? { rawBlob: itemRawBlob } : {}),
         loadFull: (signal) => readSiblingBlob(img.path, signal, true),
         loadRawFull: (signal) => readSiblingBlob(img.path, signal, true),
-        ...(loadStreamUrl ? { loadStreamUrl } : {}),
+        ...(loadStreamUrl && !(img.path === path && useDraft) ? { loadStreamUrl } : {}),
         ...(!isRelay ? { prefetch: (signal) => readSiblingBlob(img.path, signal, false) } : {}),
       };
     });
@@ -666,7 +694,7 @@ export function FileView({
       list.findIndex((img) => img.path === path),
     );
     lightbox.open(items, idx);
-  }, [api.platform, host, isImageFile, lightbox, path, resource.data, resourceTags, siblingImages, svg, ws]);
+  };
 
   const readPdfRange = useMemo(() => {
     const reader = host.client.readFilePreviewRange;
@@ -675,14 +703,14 @@ export function FileView({
   }, [format?.kind, host.client, path, ws]);
 
   useLayoutEffect(() => {
-    const content = resource.data;
+    const content = fileData;
     if (!content || content instanceof Blob) return;
     if (content.text !== null) {
       hydrateFileSession(ws, content);
       const preload = takePreloadLine(ws, path);
       if (preload) requestFileJump(ws, path, preload);
     }
-  }, [path, resource.data, ws]);
+  }, [fileData, path, ws]);
 
   // Recover gracefully when a stale/legacy tab key carries an embedded `:line[:col]` suffix (e.g. `index.ts:181`) and 404s.
   const colonRecovery = useMemo(() => {
@@ -741,8 +769,8 @@ export function FileView({
       if (reloadError) return reloadError;
       return streamRead;
     }
-    if (resource.data instanceof Blob) return { kind: "binary", content: resource.data };
-    if (resource.data) return { kind: "text", content: resource.data };
+    if (fileData instanceof Blob) return { kind: "binary", content: fileData };
+    if (fileData) return { kind: "text", content: fileData };
     if (sessionFileContent) return { kind: "text", content: sessionFileContent };
     if (reloadError) return reloadError;
     if (resource.error) return { kind: "error", message: resource.error, tooLarge, relayLargeMedia };
@@ -751,7 +779,7 @@ export function FileView({
     isStreamableBinary,
     relayLargeMedia,
     reloadError,
-    resource.data,
+    fileData,
     resource.error,
     sessionFileContent,
     streamRead,
@@ -1103,7 +1131,6 @@ export function FileView({
     }
   };
 
-  activeTextRef.current = activeText;
   const rawSvgBlob = useMemo(
     () => (svg && activeText !== null ? new Blob([activeText], { type: "image/svg+xml;charset=utf-8" }) : null),
     [activeText, svg],
@@ -1111,7 +1138,6 @@ export function FileView({
 
   // Only an editable draft or a complete offline snapshot can substitute for original bytes.
   // Never serialize a truncated text preview or the displayed frame of a neighboring image.
-  const useDraft = session && !session.truncated && (session.dirty || session.snapshot || disconnected);
   const transfer = useVideoTransfer(format?.kind === "video" ? targetKey : null);
   const downloadSource = useDraft
     ? {
@@ -1122,7 +1148,12 @@ export function FileView({
         overlays: api.overlays,
         t,
       }
-    : { ...original, transfer, mimeType: format?.mime, blob: read?.kind === "binary" ? read.content : null };
+    : {
+        ...original,
+        transfer,
+        mimeType: format?.mime,
+        blob: read?.kind === "binary" && (!isImageFile || imageReady) ? read.content : null,
+      };
   const downloadFile = (mode: SaveClientFileMode = "downloads") => {
     void saveMediaFile({ ...downloadSource, mode });
   };
@@ -1132,6 +1163,7 @@ export function FileView({
     Boolean(
       useDraft ||
         read?.kind === "binary" ||
+        (isImageFile && (!disconnected || localFilePath)) ||
         (read &&
           (read.kind !== "error" || read.tooLarge || read.relayLargeMedia || format) &&
           (!disconnected || localFilePath)),
@@ -1157,7 +1189,7 @@ export function FileView({
       setSvgBlobState({ key: fileTargetKey, text: activeText });
       return;
     }
-    if (debouncedText !== null && debouncedText !== svgBlobText) {
+    if (debouncedText === activeText && debouncedText !== svgBlobText) {
       setSvgBlobState({ key: fileTargetKey, text: debouncedText });
     }
   }, [activeText, debouncedText, fileTargetKey, svg, svgBlobText]);
@@ -1166,7 +1198,13 @@ export function FileView({
     if (!svg || effectiveSvgText === null) return null;
     return prepareSvgTextBlob(effectiveSvgText);
   }, [svg, effectiveSvgText]);
-  svgLiveBlobRef.current = svgLiveBlob;
+  // Bind both forms to this render. A menu from another image must not
+  // pick up the current SVG draft under the previous image's filename.
+  const imageOriginal = imageReady ? (read?.kind === "binary" ? read.content : rawSvgBlob) : null;
+  const handleOpenImageLightbox =
+    lightbox && imageOriginal
+      ? () => openImageLightbox(read?.kind === "binary" ? read.content : svgLiveBlob, imageOriginal)
+      : undefined;
 
   // Track whether this SVG file has committed Source/Split in this tab so switching Preview <-> Split
   // keeps CodeMirror mounted, while pure Preview browsing across PNG <-> SVG keeps MediaPreview mounted.
@@ -1485,14 +1523,19 @@ export function FileView({
   const wsBadgeLabel = workspace?.branch || workspace?.name || "";
 
   const staleRefreshError = read && read.kind !== "error" ? (reloadError?.message ?? resource.error ?? null) : null;
-  if (unauthorized || !isImageFile || lastImageRef.current?.ws !== ws) {
-    lastImageRef.current = null;
-  } else if (read?.kind === "binary" && format) {
-    lastImageRef.current = { ws, path, blob: read.content, mime: format.mime };
-  } else if (svg && svgLiveBlob) {
-    lastImageRef.current = { ws, path, blob: svgLiveBlob, mime: "image/svg+xml" };
-  }
-  const retainedImage = isImageFile && !read && !unauthorized ? lastImageRef.current : null;
+  useLayoutEffect(() => {
+    if (unauthorized || !isImageFile) {
+      lastImageRef.current = null;
+    } else if (read?.kind === "binary" && format) {
+      lastImageRef.current = { ws, path, blob: read.content, mime: format.mime };
+    } else if (svg && svgLiveBlob) {
+      lastImageRef.current = { ws, path, blob: svgLiveBlob, mime: "image/svg+xml" };
+    } else if (lastImageRef.current?.ws !== ws) {
+      lastImageRef.current = null;
+    }
+  }, [format, isImageFile, path, read, svg, svgLiveBlob, unauthorized, ws]);
+  const retainedImage =
+    isImageFile && !read && !unauthorized && lastImageRef.current?.ws === ws ? lastImageRef.current : null;
   const previewKeyboardActive = focused && !hidden;
 
   // Unify pure-image rendering (retained holdover, raster binary images, and pure-preview SVGs)
@@ -1737,21 +1780,21 @@ export function FileView({
               <MediaPreview
                 key={attempt}
                 blob={directImagePreview.blob}
-                rawBlob={svg ? rawSvgBlob : directImagePreview.blob}
+                rawBlob={imageOriginal}
                 onDownload={downloadFile}
-                localPath={session?.dirty ? null : localFilePath}
+                localPath={useDraft ? null : localFilePath}
                 onReveal={reveal}
                 mime={directImagePreview.mime}
                 kind="image"
                 name={name}
                 retry={availableRetry}
-                loading={directImagePreview.loading}
+                loading={directImagePreview.loading || !imageReady}
                 cacheKey={directImagePreview.cacheKey}
                 siblingImages={siblingImages}
                 currentPath={path}
                 onSelectSibling={handleSelectSiblingImage}
                 onPrefetchSibling={handlePrefetchSiblingImage}
-                onOpenLightbox={lightbox ? handleOpenImageLightbox : undefined}
+                onOpenLightbox={handleOpenImageLightbox}
                 keyboardActive={previewKeyboardActive}
               />
             ) : !read ? (
@@ -1771,8 +1814,9 @@ export function FileView({
                 }
                 retry={read.relayLargeMedia ? undefined : availableRetry}
                 extraActions={
-                  read.relayLargeMedia || colonRecovery || siblings.length > 0 ? (
+                  transfer || read.relayLargeMedia || colonRecovery || siblings.length > 0 ? (
                     <>
+                      {transfer ? <VideoDownload transfer={transfer} inline /> : null}
                       {read.relayLargeMedia ? (
                         <button
                           type="button"
@@ -1872,7 +1916,8 @@ export function FileView({
                 siblingImages={siblingImages}
                 onSelectSiblingImage={handleSelectSiblingImage}
                 onPrefetchSiblingImage={handlePrefetchSiblingImage}
-                onOpenImageLightbox={lightbox && svg ? handleOpenImageLightbox : undefined}
+                imageLoading={svg && !imageReady}
+                onOpenImageLightbox={handleOpenImageLightbox}
                 keyboardActive={previewKeyboardActive}
                 onScrollRatio={handleEditorScrollRatio}
                 onCursorLine={handleCursorLine}
@@ -1897,7 +1942,7 @@ export function FileView({
                   workspaceFile={{ ws, path }}
                   streamUrl={read.url}
                   streamSize={read.size}
-                  readRange={readPdfRange}
+                  streamEtag={read.etag}
                   name={name}
                   retry={availableRetry}
                   onDownload={downloadFile}
@@ -1928,6 +1973,7 @@ export function FileView({
                   key={attempt}
                   workspaceFile={{ ws, path }}
                   streamSize={read.size}
+                  streamEtag={read.etag}
                   readRange={readPdfRange}
                   name={name}
                   retry={availableRetry}
@@ -1940,7 +1986,6 @@ export function FileView({
                 key={attempt}
                 workspaceFile={{ ws, path }}
                 file={read.content}
-                readRange={readPdfRange}
                 name={name}
                 retry={availableRetry}
                 onDownload={downloadFile}
@@ -1979,7 +2024,7 @@ export function FileView({
                 currentPath={format.kind === "image" ? path : undefined}
                 onSelectSibling={format.kind === "image" ? handleSelectSiblingImage : undefined}
                 onPrefetchSibling={format.kind === "image" ? handlePrefetchSiblingImage : undefined}
-                onOpenLightbox={format.kind === "image" && lightbox ? handleOpenImageLightbox : undefined}
+                onOpenLightbox={handleOpenImageLightbox}
                 keyboardActive={previewKeyboardActive}
               />
             ) : null}
@@ -2017,6 +2062,7 @@ function TextSurface({
   siblingImages,
   onSelectSiblingImage,
   onPrefetchSiblingImage,
+  imageLoading,
   onOpenImageLightbox,
   keyboardActive,
   onScrollRatio,
@@ -2061,6 +2107,7 @@ function TextSurface({
   siblingImages?: readonly MediaSiblingImage[] | undefined;
   onSelectSiblingImage?: ((path: string) => void) | undefined;
   onPrefetchSiblingImage?: ((path: string) => void) | undefined;
+  imageLoading: boolean;
   onOpenImageLightbox?: (() => void) | undefined;
   keyboardActive?: boolean | undefined;
   onScrollRatio: (ratio: number) => void;
@@ -2221,6 +2268,7 @@ function TextSurface({
       <MediaPreview
         key={`${ws}:${path}:${svgRetrySeq}`}
         blob={liveSvgBlob}
+        loading={imageLoading}
         rawBlob={activeText !== null ? new Blob([activeText], { type: "image/svg+xml;charset=utf-8" }) : liveSvgBlob}
         localPath={!dirty ? localPath : null}
         onDownload={onDownload}

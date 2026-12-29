@@ -3008,8 +3008,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 paneId,
               });
             },
-            openDiff: (path, targetWsId) =>
-              api.openTab(diffKey(targetWsId ?? wsId, "unstaged", path), {
+            openDiff: (path, targetWsId, area = "unstaged") =>
+              api.openTab(diffKey(targetWsId ?? wsId, area, path), {
                 dest: linkedDestination(api),
                 beside: { paneId },
               }),

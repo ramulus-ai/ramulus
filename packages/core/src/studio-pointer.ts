@@ -1,4 +1,5 @@
 import type { StudioClip, StudioTimeline } from "./studio.ts";
+import { studioFrameIndex } from "./studio-framing.ts";
 
 export const studioPointerLimit = 32 * 1024 * 1024;
 export type CursorGlyph = "arrow" | "hand" | "text";
@@ -247,7 +248,33 @@ export function studioPointerSampler(track: ClipPointer, w: number, h: number, s
 
 // Click effects run on the output clock. Overlapping presses may reinforce
 // each other, but a rapid double click must not shrink the pointer twice.
-export const studioRipple = { limit: 64, pressSeconds: 0.2, shrink: 0.14 } as const;
+export const studioRipple = { limit: 64, seconds: 0.4, fadeSeconds: 0.32, pressSeconds: 0.2, shrink: 0.14 } as const;
+
+// A section can be one preview frame or a whole camera shot. Limit clicks
+// on the authored clip and intersect their animation with the section only
+// afterwards. Keep the original output time and the age at first display.
+export function studioClickFrames(
+  track: ClipPointer,
+  clip: StudioClip,
+  timeline: StudioTimeline,
+  frameOffset: number,
+  frames: number,
+) {
+  const { fps, clickEffect } = timeline;
+  const visible = [];
+  if (!clip.cursorHidden && clickEffect && clickEffect !== "none") {
+    for (const click of track.clicks.slice(0, studioRipple.limit)) {
+      const ms = (click.ms - clip.startMs) / clip.rate;
+      const from = Math.max(0, studioFrameIndex(ms, fps, "ceil") - frameOffset);
+      if (from >= frames) break;
+      const to = Math.min(frames, studioFrameIndex(ms + studioRipple.seconds * 1000, fps) + 1 - frameOffset);
+      if (from >= to) continue;
+      const age = Math.min(studioRipple.seconds, Math.max(0, (frameOffset + from) / fps - ms / 1000));
+      visible.push({ click, from, to, age, seconds: ms / 1000 });
+    }
+  }
+  return visible;
+}
 
 export function studioPressScale(clicks: readonly Point[], clip: StudioClip, seconds: number) {
   let amount = 0;

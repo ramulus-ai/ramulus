@@ -213,10 +213,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   );
   const term = useUi((s) => (type === "term" ? s.terms[arg] : undefined));
   const hostTerm = useHostTree((s) =>
-    type === "term"
-      ? (s.terminals?.find((item) => item.id === (term?.terminalId ?? arg)) ??
-        s.terminals?.find((item) => item.id === arg))
-      : undefined,
+    type === "term" ? s.terminals?.find((item) => item.id === (term ? term.terminalId : arg)) : undefined,
   );
   const termWsId = term?.workspaceId ?? hostTerm?.workspaceId;
   const termWs = useHostTree((s) => (termWsId ? s.workspaces.find((w) => w.id === termWsId) : undefined));
@@ -525,7 +522,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         title,
         tip,
         mark: <TerminalMark state={markState} label={statusText ? `${title} · ${statusText}` : title} />,
-        menu: (api) => terminalMenuItems(api, arg, { surface: "tab" }),
+        menu: (api, paneId) => terminalMenuItems(api, arg, { surface: "tab", paneId }),
         onDoubleClick: (api) => renameTerminal(api, arg),
       };
     }
@@ -860,8 +857,12 @@ function TerminalTopActions({ localId }: { localId: string }) {
   const tier = useFormTier();
   const isMobile = tier === "mobile";
   const term = useUi((s) => s.terms[localId]);
-  const ws = useHostTree((s) => (term ? s.workspaces.find((w) => w.id === term.workspaceId) : undefined));
-  const runtime = useTerminalRuntime(localId);
+  const paneId = useUi((s) => api.group(s, "workbench").focus);
+  const ws = useHostTree((s) => {
+    const workspaceId = term?.workspaceId ?? s.terminals?.find((item) => item.id === localId)?.workspaceId;
+    return s.workspaces.find((w) => w.id === workspaceId);
+  });
+  const runtime = useTerminalRuntime(localId, paneId);
   const ctrl = runtime.controller;
   const canGive = !!ctrl && (runtime.hasSelection || runtime.hasOutput) && !!ws && !ws.archived;
   const giveTip = runtime.hasSelection ? t("term.giveSelection") : t("term.giveOutput");
@@ -912,6 +913,7 @@ function TerminalTopActions({ localId }: { localId: string }) {
           api.overlays.menu(
             e.currentTarget,
             terminalMenuItems(api, localId, {
+              paneId,
               includeClipboard: true,
               surface: "topbar",
               hideGive: !isMobile,

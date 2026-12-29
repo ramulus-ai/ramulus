@@ -324,7 +324,8 @@ export function resolveWorkspaceHref(
 
   const normSlashes = normalizeSlashes(trimmed);
   const { path: rawPath, location } = stripLocationSuffixes(normSlashes);
-  const decoded = safeDecodePath(rawPath).trim();
+  // Trim the link syntax before decoding so an encoded space stays part of the filename.
+  const decoded = safeDecodePath(rawPath.trim());
   if (!decoded) return { kind: "none" };
 
   // Expand `~/...` when workspacePath reveals the user's home directory on this Host.

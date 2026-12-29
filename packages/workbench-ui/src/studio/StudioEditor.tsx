@@ -53,6 +53,7 @@ import { StudioPreview } from "./StudioPreview.tsx";
 import { StudioStyles } from "./StudioStyles.tsx";
 import { Download, MediaRetry, useStudioMedia } from "./studio-media.tsx";
 import {
+  captionBeforeGap,
   createPlayhead,
   defaultCamera,
   duration,
@@ -63,6 +64,7 @@ import {
   segments,
   splitClip,
   timecode,
+  trim,
 } from "./timeline.ts";
 import { useTranscriptAudition } from "./use-transcript-audition.ts";
 import { type ZoomAudition, ZoomSuggestions } from "./ZoomSuggestions.tsx";
@@ -303,6 +305,10 @@ function EditorBody({
   const { spans, total } = useMemo(() => segments(clips), [clips]);
   const i = Math.min(selected, clips.length - 1);
   const clip = clips[i];
+  const captionSource = useMemo(
+    () => captionBeforeGap(state.present.clips[i], state.past, p.speech),
+    [state, i, p.speech],
+  );
   const trimming = clip && preview?.original === clip ? preview : undefined;
   const take = useMemo(() => p.takes.find((a) => a.id === clip?.take), [p.takes, clip?.take]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Changing the active clip or panel closes transient edits.
@@ -408,6 +414,12 @@ function EditorBody({
   };
   const replace = (patch: Partial<StudioClip>) => {
     if (clip) change({ clips: clips.with(i, { ...clip, ...patch }) });
+  };
+  const trimClip = (start: number, end: number, rate?: number) => {
+    // Reversing a slider drag must restore words (and zoom) even after
+    // an intermediate position trimmed them all away.
+    const source = slider.current?.start.clips[i] ?? clip;
+    if (source) change({ clips: clips.with(i, trim(source, start, end, rate, p.speech, captionSource)) });
   };
   const camera = (patch: Partial<typeof cam>) => replace({ camera: { ...cam, ...patch } });
   const jump = useCallback(
@@ -656,7 +668,7 @@ function EditorBody({
   const split = () => {
     if (!canSplit) return;
     const source = Math.round(time());
-    change({ clips: splitClip(clips, i, source, newId("clip")) }, () => jump(i + 1, source));
+    change({ clips: splitClip(clips, i, source, newId("clip"), p.speech) }, () => jump(i + 1, source));
   };
   const lane =
     panel === "zoom" || panel === "caption" || panel === "camera" || (effects && panel === "mask") ? panel : "clip";
@@ -728,6 +740,7 @@ function EditorBody({
     open("zoom");
   };
   const viewTimeline =
+    transcript.timeline ??
     trimTimeline ??
     effects?.transient ??
     (panel === "zoom" && audition?.base === timeline
@@ -743,6 +756,7 @@ function EditorBody({
     viewTimeline,
     pictureWindows,
     !!(effects?.transient || trimming || adjustment || suspended),
+    transcript.source,
   );
   const zoomAtPlayhead = () => addZoom(i, time());
   const command = useRef<(e: KeyboardEvent) => void>(() => {});
@@ -1268,6 +1282,7 @@ function EditorBody({
                   <Inspector
                     effects={effects}
                     editClip={editClip}
+                    trimClip={trimClip}
                     sound={sound}
                     timelineV2={timelineV2}
                     transcript={{
@@ -1462,6 +1477,8 @@ function EditorBody({
               }}
               effects={effects}
               takes={p.takes}
+              speech={p.speech}
+              captionSource={captionSource}
               active={i}
               panel={panel}
               total={total}

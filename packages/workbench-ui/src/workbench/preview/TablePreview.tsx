@@ -13,17 +13,18 @@ import type { MenuItem } from "../../ui/overlays.tsx";
 import { clipTableBody } from "../../ui/table-scroll.ts";
 import { writeClipboardText } from "../actions.tsx";
 import { observeNonZeroElementRect, PreviewSkeleton, triggerBlobDownload } from "./Controls.tsx";
-import { PreviewHeaderControls, usePreviewHeaderMenu } from "./header-slot.tsx";
 import {
   buildSearchCorpus,
-  CSV_WORKER_THRESHOLD,
+  editCsv,
   estimateColumnWidths,
   type ParsedCsvResult,
-  parseCsvInWorker,
   parseCsvSync,
-} from "./parse-client.ts";
+  type SheetEdit,
+} from "./csv.ts";
+import { PreviewHeaderControls, usePreviewHeaderMenu } from "./header-slot.tsx";
+import { CSV_WORKER_THRESHOLD, parseCsvInWorker } from "./parse-client.ts";
 import { usePreviewPosition } from "./preview-position.ts";
-import type { PreviewSheet, TableCell } from "./table.ts";
+import { MAX_TABLE_ROWS, type PreviewSheet, type TableCell } from "./table.ts";
 
 const VIRTUALIZE_THRESHOLD = 60;
 const HORIZONTAL_VIRTUALIZE_THRESHOLD = 24;
@@ -181,16 +182,12 @@ export function CsvPreview({
     );
   }
 
-  const { sheet, delimiter, hasQuoteWarning } = activeParsed;
-
-  const commitRows =
-    editable && onChange && !sheet.limited
-      ? (nextRows: TableCell[][]) => {
-          const serialized = `${Papa.unparse(
-            nextRows.map((row) => row.map((cell) => cellText(cell))),
-            { delimiter },
-          )}\n`;
-          onChange(serialized);
+  const { sheet, hasQuoteWarning } = activeParsed;
+  const onEdit =
+    editable && onChange && !sheet.limited && !hasQuoteWarning && !isParsing
+      ? (edit: SheetEdit) => {
+          const next = editCsv(text, activeParsed, edit);
+          if (next !== text) onChange(next);
         }
       : undefined;
 
@@ -198,7 +195,7 @@ export function CsvPreview({
     <TablePreview
       sheets={[sheet]}
       notice={hasQuoteWarning ? t("preview.csvWarning") : undefined}
-      onEditRows={commitRows}
+      onEdit={onEdit}
       exportName={path.split("/").at(-1) ?? "table.csv"}
       precomputed={precomputed}
       parsing={isParsing}
@@ -209,14 +206,14 @@ export function CsvPreview({
 export function TablePreview({
   sheets,
   notice,
-  onEditRows,
+  onEdit,
   exportName = "sheet.csv",
   precomputed,
   parsing = false,
 }: {
   sheets: PreviewSheet[];
   notice?: string | undefined;
-  onEditRows?: ((rows: TableCell[][]) => void) | undefined;
+  onEdit?: ((edit: SheetEdit) => void) | undefined;
   exportName?: string;
   precomputed?: PrecomputedSheetMetrics | undefined;
   parsing?: boolean | undefined;
@@ -257,7 +254,7 @@ export function TablePreview({
         key={selected}
         sheet={sheet}
         notice={notice}
-        onEditRows={onEditRows}
+        onEdit={onEdit}
         exportName={exportName}
         precomputed={precomputed?.sheet === sheet ? precomputed : undefined}
         parsing={parsing}
@@ -327,7 +324,7 @@ const SheetRow = memo(function SheetRow({
         const value = cells[col];
         const label = cellText(value);
         const isSel = selectedCol === col;
-        const isEdit = editingCol === col;
+        const isEdit = canEdit && editingCol === col;
         const isMatch = !!needle && label.toLowerCase().includes(needle);
         return (
           <td
@@ -386,7 +383,7 @@ const SheetRow = memo(function SheetRow({
 function SheetGrid({
   sheet,
   notice,
-  onEditRows,
+  onEdit,
   exportName,
   precomputed,
   parsing = false,
@@ -394,7 +391,7 @@ function SheetGrid({
 }: {
   sheet: PreviewSheet;
   notice?: string | undefined;
-  onEditRows?: ((rows: TableCell[][]) => void) | undefined;
+  onEdit?: ((edit: SheetEdit) => void) | undefined;
   exportName: string;
   precomputed?: PrecomputedSheetMetrics | undefined;
   parsing?: boolean | undefined;
@@ -601,18 +598,11 @@ function SheetGrid({
 
   const commitCellEdit = useCallback(
     (origRow: number, col: number, value: string) => {
-      if (!onEditRows) return;
-      const nextRows = sheet.rows.map((row, idx) => {
-        if (idx !== origRow) return row;
-        const copy = row.slice();
-        while (copy.length <= col) copy.push("");
-        copy[col] = value;
-        return copy;
-      });
+      if (!onEdit) return;
       setEditingCell(null);
-      onEditRows(nextRows);
+      onEdit({ kind: "cell", row: origRow, col, value });
     },
-    [onEditRows, sheet.rows],
+    [onEdit],
   );
 
   const handleSelectCell = useCallback((origRow: number, col: number) => {
@@ -629,22 +619,19 @@ function SheetGrid({
   const hasGridData = sheet.rows.length > 0 && sheet.columns > 0;
 
   const addRow = () => {
-    if (!onEditRows) return;
-    const blank = Array.from({ length: sheet.columns }, () => "");
-    const nextRows = [...sheet.rows, blank];
-    onEditRows(nextRows);
-    setSelectedCell({ origRow: nextRows.length - 1, col: 0 });
-    setEditingCell({ origRow: nextRows.length - 1, col: 0, draft: "" });
+    if (!onEdit) return;
+    onEdit({ kind: "add" });
+    setSelectedCell({ origRow: sheet.rows.length, col: 0 });
+    setEditingCell({ origRow: sheet.rows.length, col: 0, draft: "" });
     scrollToColumn(0, "start");
   };
 
   const deleteSelectedRow = () => {
-    if (!onEditRows || !selectedCell) return;
+    if (!onEdit || !selectedCell) return;
     if (useHeader && selectedCell.origRow === 0) return;
-    const nextRows = sheet.rows.filter((_, idx) => idx !== selectedCell.origRow);
     setSelectedCell(null);
     setEditingCell(null);
-    onEditRows(nextRows);
+    onEdit({ kind: "delete", row: selectedCell.origRow });
   };
 
   const activeCellValue = selectedCell ? cellText(sheet.rows[selectedCell.origRow]?.[selectedCell.col]) : "";
@@ -677,12 +664,13 @@ function SheetGrid({
       checked: useHeader,
       run: () => setUseHeader((v) => !v),
     },
-    ...(onEditRows
+    ...(onEdit
       ? [
           { sep: true as const },
           {
             label: t("preview.addRow"),
             icon: "plus" as const,
+            disabled: sheet.rows.length >= MAX_TABLE_ROWS,
             run: addRow,
           },
           {
@@ -774,7 +762,7 @@ function SheetGrid({
         <div className="preview-cell-bar">
           <span className="preview-cell-coord mono">{activeCellCoord}</span>
           {activeCellHeader ? <span className="preview-cell-col-lbl ell">{activeCellHeader}</span> : null}
-          {onEditRows ? (
+          {onEdit ? (
             <input
               className="preview-cell-input"
               aria-label={t("preview.editCell")}
@@ -880,7 +868,7 @@ function SheetGrid({
             nextCol = Math.min(sheet.columns - 1, selectedCell.col + 1);
           else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey))
             nextCol = Math.max(0, selectedCell.col - 1);
-          else if (e.key === "Enter" && onEditRows) {
+          else if (e.key === "Enter" && onEdit) {
             e.preventDefault();
             setEditingCell({ origRow: selectedCell.origRow, col: selectedCell.col, draft: activeCellValue });
             return;
@@ -974,7 +962,7 @@ function SheetGrid({
                         editingCol={isRowEditing ? editingCell.col : null}
                         editingDraft={isRowEditing ? editingCell.draft : ""}
                         needle={needle}
-                        canEdit={Boolean(onEditRows)}
+                        canEdit={Boolean(onEdit)}
                         onSelectCell={handleSelectCell}
                         onStartEdit={handleStartEdit}
                         onDraftChange={handleDraftChange}
@@ -1009,7 +997,7 @@ function SheetGrid({
                       editingCol={isRowEditing ? editingCell.col : null}
                       editingDraft={isRowEditing ? editingCell.draft : ""}
                       needle={needle}
-                      canEdit={Boolean(onEditRows)}
+                      canEdit={Boolean(onEdit)}
                       onSelectCell={handleSelectCell}
                       onStartEdit={handleStartEdit}
                       onDraftChange={handleDraftChange}

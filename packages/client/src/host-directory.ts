@@ -111,6 +111,7 @@ import {
 } from "@ramulus/core";
 import type { BrowserClient } from "./browser-client.ts";
 import type { ComputerClient } from "./computer-client.ts";
+import { projectRows } from "./conversation-rows.ts";
 import {
   aggregateHistoryFacets,
   aggregateHistoryStatus,
@@ -429,15 +430,9 @@ function scopeCompanionConversation(
   previous?: CompanionConversationState,
   projected?: CompanionConversationState,
 ): CompanionConversationState {
-  if (!previous || !projected || (previous.matterId ?? null) !== (value.matterId ?? null))
-    return { ...value, messages: scopeCompanionList(value.messages, scopeId) };
-  if (previous.messages === value.messages) return { ...value, messages: projected.messages };
-
-  // A page can replace several rows at once, even when its length or tail is unchanged.
-  const messages = value.messages.map((message, i) => {
-    const prior = projected.messages[i];
-    return prior && previous.messages[i] === message ? prior : scopeCompanionValue(message, scopeId);
-  });
+  const messages = projectRows(value.messages, previous?.messages, projected?.messages, (message) =>
+    scopeCompanionValue(message, scopeId),
+  );
   return { ...value, messages };
 }
 
@@ -1359,6 +1354,50 @@ export function createHostDirectoryStore(
     }
   }
 
+  function scopeConversation(
+    conversation: ConversationState,
+    previous: ConversationState | undefined,
+    projected: ConversationState | undefined,
+    { source, turnCache, itemCache }: Pick<EntryProjection, "source" | "turnCache" | "itemCache">,
+  ): ConversationState {
+    if (projected && previous === conversation) return projected;
+    const id = (value: string) => scoped(source, value);
+    const projectTurn = (turn: Turn): Turn => {
+      const hit = turnCache.get(turn);
+      if (hit) return hit;
+      const next: Turn = {
+        ...turn,
+        agentId: id(turn.agentId),
+        ...(turn.executor ? { executor: id(turn.executor) } : {}),
+        ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
+        ...(turn.usage
+          ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
+          : {}),
+      };
+      turnCache.set(turn, next);
+      return next;
+    };
+
+    const projectItem = (item: Item): Item => {
+      const hit = itemCache.get(item);
+      if (hit) return hit;
+      const next = scopeItemWithSource(item, source);
+      itemCache.set(item, next);
+      return next;
+    };
+
+    const next = {
+      ...conversation,
+      turns:
+        previous?.turns === conversation.turns && projected ? projected.turns : conversation.turns.map(projectTurn),
+      items: projectRows(conversation.items, previous?.items, projected?.items, projectItem),
+    };
+    if (previous && projected && conversationLayout(previous) === conversationLayout(conversation)) {
+      retainConversationLayout(next, projected);
+    }
+    return next;
+  }
+
   function project(entry: Entry): HostState {
     const raw = entry.store.getState();
     const source = sourceId(raw, entry.binding);
@@ -1425,30 +1464,6 @@ export function createHostDirectoryStore(
       return next;
     };
 
-    const projectTurn = (turn: Turn): Turn => {
-      const hit = turnCache.get(turn);
-      if (hit) return hit;
-      const next: Turn = {
-        ...turn,
-        agentId: id(turn.agentId),
-        ...(turn.executor ? { executor: id(turn.executor) } : {}),
-        ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
-        ...(turn.usage
-          ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
-          : {}),
-      };
-      turnCache.set(turn, next);
-      return next;
-    };
-
-    const projectItem = (item: Item): Item => {
-      const hit = itemCache.get(item);
-      if (hit) return hit;
-      const next = scopeItemWithSource(item, source);
-      itemCache.set(item, next);
-      return next;
-    };
-
     const schedule = (row: Schedule): Schedule => ({
       ...row,
       id: id(row.id),
@@ -1463,26 +1478,6 @@ export function createHostDirectoryStore(
             : { ...row.target, executor: id(row.target.executor) },
     });
 
-    const projectItemsIncremental = (
-      items: readonly Item[],
-      priorRawItems: readonly Item[] | undefined,
-      priorProjItems: readonly Item[] | undefined,
-    ): Item[] => {
-      if (priorProjItems && priorRawItems === items) return priorProjItems as Item[];
-      if (priorProjItems && priorRawItems && priorRawItems.length === items.length) {
-        let changedAt = items.length - 1;
-        while (changedAt >= 0 && items[changedAt] === priorRawItems[changedAt]) changedAt--;
-        if (changedAt < 0) return priorProjItems as Item[];
-        const copy = priorProjItems.slice();
-        for (let i = changedAt; i < items.length; i++) {
-          const item = items[i];
-          if (item) copy[i] = projectItem(item);
-        }
-        return copy;
-      }
-      return items.map(projectItem);
-    };
-
     const projectedConversations: HostState["conversations"] =
       cached && old?.conversations === raw.conversations
         ? cached.conversations
@@ -1491,21 +1486,7 @@ export function createHostDirectoryStore(
               const scopedId = id(agentId);
               const priorProj = cached?.conversations[scopedId];
               const priorRaw = old?.conversations[agentId];
-              if (priorProj && priorRaw === conversation) {
-                return [scopedId, priorProj];
-              }
-              const projected = {
-                ...conversation,
-                turns:
-                  priorProj && priorRaw?.turns === conversation.turns
-                    ? priorProj.turns
-                    : conversation.turns.map(projectTurn),
-                items: projectItemsIncremental(conversation.items, priorRaw?.items, priorProj?.items),
-              };
-              if (priorProj && priorRaw && conversationLayout(priorRaw) === conversationLayout(conversation)) {
-                retainConversationLayout(projected, priorProj);
-              }
-              return [scopedId, projected];
+              return [scopedId, scopeConversation(conversation, priorRaw, priorProj, { source, itemCache, turnCache })];
             }),
           );
 
@@ -2889,63 +2870,7 @@ export function createHostDirectoryStore(
           continue;
         }
         if (priorProj && priorRaw === conversation) continue;
-        const turns =
-          priorProj && priorRaw?.turns === conversation.turns
-            ? priorProj.turns
-            : conversation.turns.map((turn) => {
-                const hit = prev.turnCache.get(turn);
-                if (hit) return hit;
-                const nextTurn: Turn = {
-                  ...turn,
-                  agentId: id(turn.agentId),
-                  ...(turn.executor ? { executor: id(turn.executor) } : {}),
-                  ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
-                  ...(turn.usage
-                    ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
-                    : {}),
-                };
-                prev.turnCache.set(turn, nextTurn);
-                return nextTurn;
-              });
-        let items: Item[];
-        if (priorProj && priorRaw?.items === conversation.items) {
-          items = priorProj.items;
-        } else if (priorProj && priorRaw && priorRaw.items.length === conversation.items.length) {
-          // Delta snapshots usually replace one tail item. Find the changed suffix
-          // from the end so a 50k-item conversation does not scan its whole prefix
-          // before projecting the single new object.
-          let changedAt = conversation.items.length - 1;
-          while (changedAt >= 0 && conversation.items[changedAt] === priorRaw.items[changedAt]) changedAt--;
-          if (changedAt < 0) {
-            items = priorProj.items;
-          } else {
-            const copy = priorProj.items.slice();
-            for (let i = changedAt; i < conversation.items.length; i++) {
-              const rawItem = conversation.items[i];
-              if (!rawItem) continue;
-              let hit = prev.itemCache.get(rawItem);
-              if (!hit) {
-                hit = scopeItemWithSource(rawItem, source);
-                prev.itemCache.set(rawItem, hit);
-              }
-              copy[i] = hit;
-            }
-            items = copy;
-          }
-        } else {
-          items = conversation.items.map((rawItem) => {
-            let hit = prev.itemCache.get(rawItem);
-            if (!hit) {
-              hit = scopeItemWithSource(rawItem, source);
-              prev.itemCache.set(rawItem, hit);
-            }
-            return hit;
-          });
-        }
-        const projectedConv: ConversationState = { ...conversation, turns, items };
-        if (priorProj && priorRaw && conversationLayout(priorRaw) === conversationLayout(conversation)) {
-          retainConversationLayout(projectedConv, priorProj);
-        }
+        const projectedConv = scopeConversation(conversation, priorRaw, priorProj, prev);
         if (!nextProjConvs) nextProjConvs = { ...prev.projected.conversations };
         nextProjConvs[scopedId] = projectedConv;
         if (!nextStateConvs) nextStateConvs = { ...state.conversations };

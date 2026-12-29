@@ -104,6 +104,7 @@ import {
   type WorkspaceChanges,
   type WorktreeOperation,
 } from "@ramulus/core";
+import { recordRowEdits, withRow } from "./conversation-rows.ts";
 import { formatClientErrorMessage, HostProtocolDecodeError } from "./errors.ts";
 import {
   type ConditionalBody,
@@ -745,22 +746,20 @@ function upsertSortedTurn(turns: readonly Turn[], turn: Turn, i: number): { turn
 function upsertSortedItem(items: readonly Item[], turns: readonly Turn[], item: Item, existingIdx: number): Item[] {
   const prev = items[existingIdx];
   if (prev) {
+    if (prev.turnId === item.turnId && prev.order === item.order) return withRow(items, existingIdx, item);
     const next = items.slice();
     next[existingIdx] = item;
-    if (prev.turnId === item.turnId && prev.order === item.order) {
-      return next;
-    }
     return sortItems(next, turns);
   }
   const last = items[items.length - 1];
   if (!last) return [item];
   if (last.turnId === item.turnId) {
-    if (last.order <= item.order) return [...items, item];
+    if (last.order <= item.order) return withRow(items, items.length, item);
   } else {
     const lastRank = turnRankLookup(turns, last.turnId);
     const nextRank = turnRankLookup(turns, item.turnId);
     if (lastRank < nextRank || (lastRank === nextRank && last.order <= item.order)) {
-      return [...items, item];
+      return withRow(items, items.length, item);
     }
   }
   return sortItems([...items, item], turns);
@@ -914,8 +913,7 @@ function projectConversation(c: ConversationState, event: ConversationEvent): Co
   if (!item) return c;
   const next = updateStreamingItem(item, event);
   if (!next) return c;
-  const items = c.items.slice();
-  items[i] = next;
+  const items = withRow(c.items, i, next);
   return markConversationChange(retainConversationLayout({ ...c, items }, c), {
     kind: "stream",
     itemId: event.itemId,
@@ -1007,12 +1005,10 @@ function upsertSortedCompanionMessages(
     if (msg) {
       const last = existing[existing.length - 1];
       if (!last || msg.seq > last.seq) {
-        return [...existing, msg];
+        return withRow(existing, existing.length, msg);
       }
       if (last.messageId === msg.messageId && last.seq === msg.seq) {
-        const next = existing.slice();
-        next[next.length - 1] = msg;
-        return next;
+        return withRow(existing, existing.length - 1, msg);
       }
     }
   }
@@ -1030,7 +1026,8 @@ function projectCompanionMessage(
 ): CompanionConversationState {
   if (current.status !== "ready" || (current.seq !== undefined && event.seq <= current.seq)) return current;
   let messages: CompanionPublicMessage[];
-  if (event.type === "companion.message.removed" || (current.matterId && current.matterId !== event.message.matterId)) {
+  if (event.type === "companion.message.removed" || (current.matterId && event.message.matterId !== current.matterId)) {
+    // Like an incremental HTTP read, an upsert moved out of the active matter is a removal.
     const id = event.type === "companion.message.removed" ? event.messageId : event.message.messageId;
     messages = current.messages.filter((m) => m.messageId !== id);
     if (messages.length === current.messages.length) return current;
@@ -2883,14 +2880,23 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     string,
     {
       controller: AbortController;
-      done: Promise<void>;
       matterId: string | null;
+      limit: number;
+      done: Promise<void>;
       updates: CompanionMessageEvent[];
       coverThrough?: number;
     }
   >();
-  const companionLoadingOlder = new Map<string, { controller: AbortController; done: Promise<void> }>();
-  const companionLoadingNewer = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  type CompanionPageRead = {
+    controller: AbortController;
+    done: Promise<void>;
+    matterId: string | null;
+    cursor: number;
+    limit: number;
+    updates: Map<string, CompanionMessageEvent>;
+  };
+  const companionLoadingOlder = new Map<string, CompanionPageRead>();
+  const companionLoadingNewer = new Map<string, CompanionPageRead>();
   const companionDetailReads = new Map<string, { draftChanged: boolean }>();
   const companionMemoryReads = new Map<string, Promise<CompanionMemoryOverview | null>>();
   // A Talk view, inspector and turn details can all mount on the same frame.
@@ -3588,7 +3594,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       let itemsCopy: Item[] | null = null;
       let changedItemId: string | null = null;
       let changedTurnId: string | null = null;
-      let changedIndex = -1;
+      const changedIndices: number[] = [];
       let changedItemIds: string[] | null = null;
       // Most streams update only the last few items. Extend the batch index backwards on demand.
       const idxById = deltas.length > 1 ? new Map<string, number>() : null;
@@ -3620,18 +3626,22 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           itemsCopy[idx] = updatedItem;
           if (changedItemId !== null && changedItemId !== d.itemId) {
             changedItemIds ??= [changedItemId];
-            if (!changedItemIds.includes(d.itemId)) changedItemIds.push(d.itemId);
+            if (!changedItemIds.includes(d.itemId)) {
+              changedItemIds.push(d.itemId);
+              changedIndices.push(idx);
+            }
           }
           if (changedItemId === null) {
             changedItemId = d.itemId;
             changedTurnId = item.turnId;
-            changedIndex = idx;
+            changedIndices.push(idx);
           }
         }
       }
       if (desynced) scheduleDesyncResync(agentId);
       if (itemsCopy) {
         nextConvs ??= { ...state.conversations };
+        recordRowEdits(conv.items, itemsCopy, changedIndices);
         const nextConversation = retainConversationLayout({ ...conv, items: itemsCopy }, conv);
         nextConvs[agentId] = changedItemIds
           ? markConversationChange(nextConversation, { kind: "refresh", itemIds: changedItemIds })
@@ -3639,7 +3649,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               kind: "stream",
               ...(changedItemId ? { itemId: changedItemId } : {}),
               ...(changedTurnId ? { turnId: changedTurnId } : {}),
-              ...(changedIndex >= 0 ? { itemIndex: changedIndex } : {}),
+              ...(changedIndices[0] !== undefined ? { itemIndex: changedIndices[0] } : {}),
             });
         convLastAccess.set(agentId, Date.now());
         touched.push(agentId);
@@ -5339,7 +5349,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   const persistCompanionMessagesSnapshot = (companionId: string, conv: CompanionConversationState) => {
     const scope = currentScope();
-    // The durable tail belongs to the whole conversation.
+    // The persisted tail and its cursors describe all matters for this Companion.
     if (!scope || conv.status !== "ready" || conv.hasNewer || conv.matterId) return;
     void cache.putCompanionMessages?.(scope, {
       companionId,
@@ -5713,7 +5723,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (!warmTail && state.connection !== "live") continue;
       companionRecovery.add(companionId);
       const opts = { silent: true, warmTail, ...(conv.matterId !== undefined ? { matterId: conv.matterId } : {}) };
-      const read = loadCompanionMessages(companionId, opts);
+      // Recovery must not supersede an explicit selection or its requested page size.
+      const read = companionLoading.get(companionId)?.done ?? loadCompanionMessages(companionId, opts);
       void read
         .catch(() => {})
         .finally(() => {
@@ -6368,6 +6379,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 const companionId = e.type === "companion.message.upserted" ? e.message.companionId : e.companionId;
                 if (companionObserved(companionId)) lastConversationProgressAt = lastEventAt;
                 companionLoading.get(companionId)?.updates.push(e);
+                const messageId = e.type === "companion.message.upserted" ? e.message.messageId : e.messageId;
+                companionLoadingOlder.get(companionId)?.updates.set(messageId, e);
+                companionLoadingNewer.get(companionId)?.updates.set(messageId, e);
               } else if (e.type === "companion.turn.upserted") {
                 if (companionObserved(e.turn.companionId)) lastConversationProgressAt = lastEventAt;
                 companionTurnReads.get(e.turn.companionId)?.updates.set(e.turn.turnId, e.turn);
@@ -7513,8 +7527,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               expected = current;
               continue;
             }
-            const items = conv.items.slice();
-            items[idx] = full;
+            const items = withRow(conv.items, idx, full);
             set(
               { ...state, conversations: { ...state.conversations, [agentId]: { ...conv, items } } },
               { convIds: [agentId], treeChanged: false },
@@ -7611,11 +7624,20 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const matterId = loadOptions?.matterId;
     const limit = loadOptions?.limit ?? 50;
     const pending = companionLoading.get(companionId);
-    if (!forceTail && pending && pending.matterId === (matterId ?? null)) return pending.done;
-    const prior = state.companionConversations?.[companionId];
-    const switching = prior && (prior.matterId ?? null) !== (matterId ?? null);
-    if (forceTail || pending || switching) cancelCompanionReads(companionId);
-    if (switching) companionScrollAnchors.delete(companionId);
+    if (!forceTail && pending && pending.matterId === (matterId ?? null) && pending.limit === limit) {
+      return pending.done;
+    }
+    const previous = state.companionConversations?.[companionId];
+    const switching =
+      (previous && (previous.matterId ?? null) !== (matterId ?? null)) ||
+      (pending && pending.matterId !== (matterId ?? null));
+    if (forceTail || switching) {
+      cancelCompanionReads(companionId);
+      companionScrollAnchors.delete(companionId);
+    } else if (pending) {
+      pending.controller.abort();
+      companionLoading.delete(companionId);
+    }
     const silent = loadOptions?.silent ?? false;
     const controller = new AbortController();
     const { signal } = controller;
@@ -7630,10 +7652,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         options.isCurrentCacheScope?.() === false ||
         cached.companionId !== companionId ||
         cached.scope !== cacheScopeKey(active) ||
-        (!switching && state.companionConversations?.[companionId]?.status === "ready")
+        (state.companionConversations?.[companionId]?.status === "ready" &&
+          (state.companionConversations[companionId]?.matterId ?? null) === (matterId ?? null))
       )
-        return;
+        return false;
+      // A filtered first paint may reuse matching rows but never the all-matters sync cursor.
       const messages = matterId ? cached.messages.filter((m) => m.matterId === matterId) : cached.messages;
+      if (matterId && !messages.length) return false;
       set(
         {
           ...state,
@@ -7657,36 +7682,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         },
         { companionIds: [companionId], treeChanged: false },
       );
+      return true;
     };
-    if (switching || (!forceTail && prior?.status !== "ready")) {
-      const memCached = !forceTail && scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
-      if (memCached) {
-        hydrateTail(memCached);
-      } else if (!silent || switching) {
-        set(
-          {
-            ...state,
-            companionConversations: {
-              ...(state.companionConversations ?? {}),
-              [companionId]: {
-                status: "loading",
-                messages: [],
-                hasMore: false,
-                hasNewer: false,
-                oldestSeq: null,
-                newestSeq: null,
-                loadingOlder: false,
-                loadingNewer: false,
-                cached: false,
-                error: null,
-                ...(matterId !== undefined ? { matterId } : {}),
-              },
-            },
-          },
-          { companionIds: [companionId], treeChanged: false },
-        );
-      }
-    }
 
     const done = Promise.resolve().then(async () => {
       if (signal.aborted) return;
@@ -7773,14 +7770,18 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             expediteTailRecovery();
           }
         }
-        const cur = state.companionConversations?.[companionId];
+        const current = state.companionConversations?.[companionId];
+        const cur = (current?.matterId ?? null) === (matterId ?? null) ? current : undefined;
+        const paging = {
+          loadingOlder: companionLoadingOlder.has(companionId),
+          loadingNewer: companionLoadingNewer.has(companionId),
+        };
         if (page.unchanged && cur?.status === "ready") {
           next = {
             ...cur,
             cached: false,
             error: null,
-            loadingOlder: false,
-            loadingNewer: false,
+            ...paging,
             seq: page.seq ?? cur.seq ?? state.seq,
           };
         } else if (page.incremental && cur?.status === "ready" && !cur.hasNewer && !forceTail) {
@@ -7791,10 +7792,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             ...cur,
             status: "ready",
             messages: merged,
-            oldestSeq: merged[0]?.seq ?? cur.oldestSeq,
-            newestSeq: merged.at(-1)?.seq ?? cur.newestSeq,
-            loadingOlder: false,
-            loadingNewer: false,
+            oldestSeq: merged[0]?.seq ?? null,
+            newestSeq: merged.at(-1)?.seq ?? null,
+            ...paging,
             cached: false,
             error: null,
             seq: page.seq ?? state.seq,
@@ -7828,8 +7828,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             hasNewer: page.hasNewer,
             oldestSeq,
             newestSeq: page.newestSeq ?? merged.at(-1)?.seq ?? null,
-            loadingOlder: false,
-            loadingNewer: false,
+            ...paging,
             cached: false,
             error: null,
             seq: page.seq ?? state.seq,
@@ -7938,152 +7937,150 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
       }
     });
-    companionLoading.set(companionId, { controller, done, matterId: matterId ?? null, updates: [] });
+    // Register before publishing so a synchronous subscriber can join or replace this read.
+    companionLoading.set(companionId, { controller, done, matterId: matterId ?? null, limit, updates: [] });
+    if (switching || (!forceTail && previous?.status !== "ready")) {
+      const memCached = !forceTail && scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
+      const hydrated = memCached && hydrateTail(memCached);
+      if (!hydrated && (!silent || switching)) {
+        set(
+          {
+            ...state,
+            companionConversations: {
+              ...(state.companionConversations ?? {}),
+              [companionId]: {
+                status: "loading",
+                messages: [],
+                hasMore: false,
+                hasNewer: false,
+                oldestSeq: null,
+                newestSeq: null,
+                loadingOlder: false,
+                loadingNewer: false,
+                cached: false,
+                error: null,
+                ...(matterId !== undefined ? { matterId } : {}),
+              },
+            },
+          },
+          { companionIds: [companionId], treeChanged: false },
+        );
+      }
+    } else if (forceTail && previous && (previous.loadingOlder || previous.loadingNewer)) {
+      set(
+        {
+          ...state,
+          companionConversations: {
+            ...state.companionConversations,
+            [companionId]: { ...previous, loadingOlder: false, loadingNewer: false },
+          },
+        },
+        { companionIds: [companionId], treeChanged: false },
+      );
+    }
     return done;
   }
 
   function loadOlderCompanionMessages(companionId: string, limit = 50): Promise<void> {
-    const existing = companionLoadingOlder.get(companionId);
-    if (existing) return existing.done;
-    const cur = state.companionConversations?.[companionId];
-    const companionClient = client.companion;
-    if (!cur || cur.status !== "ready" || !cur.hasMore || cur.oldestSeq == null || !companionClient) {
-      return Promise.resolve();
-    }
-    const controller = new AbortController();
-    const beforeSeq = cur.oldestSeq;
-    set(
-      {
-        ...state,
-        companionConversations: {
-          ...(state.companionConversations ?? {}),
-          [companionId]: { ...cur, loadingOlder: true },
-        },
-      },
-      { companionIds: [companionId], treeChanged: false },
-    );
-    const done = (async () => {
-      try {
-        const older = await companionClient.messages(companionId, {
-          beforeSeq,
-          limit,
-          ...(cur.matterId ? { matterId: cur.matterId } : {}),
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
-        const latest = state.companionConversations?.[companionId];
-        if (!latest || latest.status !== "ready") return;
-        const merged = upsertSortedCompanionMessages(older.messages, latest.messages);
-        const updated: CompanionConversationState = {
-          ...latest,
-          messages: merged,
-          hasMore: older.hasMore,
-          oldestSeq: older.oldestSeq ?? merged[0]?.seq ?? null,
-          newestSeq: latest.newestSeq ?? merged.at(-1)?.seq ?? null,
-          loadingOlder: false,
-        };
-        set(
-          { ...state, companionConversations: { ...(state.companionConversations ?? {}), [companionId]: updated } },
-          { companionIds: [companionId], treeChanged: false },
-        );
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
-          invalidate(err.message);
-          return;
-        }
-        const latest = state.companionConversations?.[companionId];
-        if (latest?.status === "ready") {
-          set(
-            {
-              ...state,
-              companionConversations: {
-                ...(state.companionConversations ?? {}),
-                [companionId]: { ...latest, loadingOlder: false },
-              },
-            },
-            { companionIds: [companionId], treeChanged: false },
-          );
-        }
-      } finally {
-        if (companionLoadingOlder.get(companionId)?.controller === controller)
-          companionLoadingOlder.delete(companionId);
-      }
-    })();
-    companionLoadingOlder.set(companionId, { controller, done });
-    return done;
+    return loadCompanionPage(companionId, "older", limit);
   }
 
   function loadNewerCompanionMessages(companionId: string, limit = 50): Promise<void> {
-    const existing = companionLoadingNewer.get(companionId);
-    if (existing) return existing.done;
+    return loadCompanionPage(companionId, "newer", limit);
+  }
+
+  function loadCompanionPage(companionId: string, direction: "older" | "newer", limit: number): Promise<void> {
     const cur = state.companionConversations?.[companionId];
     const companionClient = client.companion;
-    if (!cur || cur.status !== "ready" || !cur.hasNewer || cur.newestSeq == null || !companionClient) {
+    const older = direction === "older";
+    const boundary = older ? "oldestSeq" : "newestSeq";
+    const cursor = cur?.[boundary];
+    if (!companionClient || cur?.status !== "ready" || cursor == null || !(older ? cur.hasMore : cur.hasNewer)) {
       return Promise.resolve();
     }
+    const matterId = cur.matterId ?? null;
+    const reads = older ? companionLoadingOlder : companionLoadingNewer;
+    const existing = reads.get(companionId);
+    if (existing && existing.matterId === matterId && existing.cursor === cursor && existing.limit === limit) {
+      return existing.done;
+    }
+    existing?.controller.abort();
     const controller = new AbortController();
-    const afterSeq = cur.newestSeq;
-    set(
-      {
-        ...state,
-        companionConversations: {
-          ...(state.companionConversations ?? {}),
-          [companionId]: { ...cur, loadingNewer: true },
-        },
-      },
-      { companionIds: [companionId], treeChanged: false },
-    );
-    const done = (async () => {
+    const loadingKey = older ? "loadingOlder" : "loadingNewer";
+    const updates = new Map<string, CompanionMessageEvent>();
+    const publish = (conversation: CompanionConversationState) => {
+      set(
+        { ...state, companionConversations: { ...state.companionConversations, [companionId]: conversation } },
+        { companionIds: [companionId], treeChanged: false },
+      );
+    };
+    const currentWindow = () => {
+      const latest = state.companionConversations?.[companionId];
+      if (
+        reads.get(companionId)?.controller !== controller ||
+        controller.signal.aborted ||
+        latest?.status !== "ready" ||
+        (latest.matterId ?? null) !== matterId
+      )
+        return;
+      return latest;
+    };
+    const done = Promise.resolve().then(async () => {
       try {
-        const newer = await companionClient.messages(companionId, {
-          afterSeq,
+        if (controller.signal.aborted) return;
+        const page = await companionClient.messages(companionId, {
+          ...(older ? { beforeSeq: cursor } : { afterSeq: cursor }),
           limit,
-          ...(cur.matterId ? { matterId: cur.matterId } : {}),
+          ...(matterId ? { matterId } : {}),
           signal: controller.signal,
         });
-        if (controller.signal.aborted) return;
-        const latest = state.companionConversations?.[companionId];
-        if (!latest || latest.status !== "ready") return;
-        const merged = upsertSortedCompanionMessages(latest.messages, newer.messages);
+        const latest = currentWindow();
+        if (!latest) return;
+        // A concurrent refresh may have replaced this boundary. Never splice across a gap.
+        if (latest[boundary] !== cursor) {
+          publish({ ...latest, [loadingKey]: false });
+          return;
+        }
+        // An event for a row beyond the visible window may not change either
+        // boundary. Apply it to that row before joining a late page.
+        const incoming = updates.size
+          ? page.messages.flatMap((message) => {
+              const event = updates.get(message.messageId);
+              if (!event || (page.seq !== undefined && event.seq <= page.seq)) return [message];
+              if (event.type === "companion.message.removed" || (matterId && event.message.matterId !== matterId)) {
+                return [];
+              }
+              return [event.message];
+            })
+          : page.messages;
+        const merged = older
+          ? upsertSortedCompanionMessages(incoming, latest.messages)
+          : upsertSortedCompanionMessages(latest.messages, incoming);
         const updated: CompanionConversationState = {
           ...latest,
           messages: merged,
-          hasNewer: newer.hasNewer,
-          oldestSeq: latest.oldestSeq ?? merged[0]?.seq ?? null,
-          newestSeq: newer.newestSeq ?? merged.at(-1)?.seq ?? null,
-          loadingNewer: false,
+          hasMore: older ? page.hasMore : latest.hasMore,
+          hasNewer: older ? latest.hasNewer : page.hasNewer,
+          oldestSeq: (older ? page.oldestSeq : latest.oldestSeq) ?? merged[0]?.seq ?? null,
+          newestSeq: (older ? latest.newestSeq : page.newestSeq) ?? merged.at(-1)?.seq ?? null,
+          [loadingKey]: false,
         };
-        if (!updated.hasNewer) persistCompanionMessagesSnapshot(companionId, updated);
-        set(
-          { ...state, companionConversations: { ...(state.companionConversations ?? {}), [companionId]: updated } },
-          { companionIds: [companionId], treeChanged: false },
-        );
+        if (!older && !updated.hasNewer) persistCompanionMessagesSnapshot(companionId, updated);
+        publish(updated);
       } catch (err) {
-        if (controller.signal.aborted) return;
+        const latest = currentWindow();
+        if (!latest) return;
         if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
           invalidate(err.message);
           return;
         }
-        const latest = state.companionConversations?.[companionId];
-        if (latest?.status === "ready") {
-          set(
-            {
-              ...state,
-              companionConversations: {
-                ...(state.companionConversations ?? {}),
-                [companionId]: { ...latest, loadingNewer: false },
-              },
-            },
-            { companionIds: [companionId], treeChanged: false },
-          );
-        }
+        publish({ ...latest, [loadingKey]: false });
       } finally {
-        if (companionLoadingNewer.get(companionId)?.controller === controller)
-          companionLoadingNewer.delete(companionId);
+        if (reads.get(companionId)?.controller === controller) reads.delete(companionId);
       }
-    })();
-    companionLoadingNewer.set(companionId, { controller, done });
+    });
+    reads.set(companionId, { controller, done, matterId, cursor, limit, updates });
+    publish({ ...cur, [loadingKey]: true });
     return done;
   }
 
@@ -8221,8 +8218,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (!match) return;
       // Keep both cursors intact. The Host's terminal event still wins when it arrives.
       const { conv, index } = match;
-      const items = conv.items.slice();
-      items[index] = item;
+      const items = withRow(conv.items, index, item);
       const preview = state.pendingPreviews?.[agentId];
       const clearPreview = preview?.kind === "question" && preview.requestId === requestId;
       set(

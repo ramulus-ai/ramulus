@@ -1,4 +1,5 @@
 // Rich-text clipboard conversion & multi-format conversation export (Markdown, standalone HTML, Print/PDF, JSON).
+import type { ConversationState, HostClient } from "@ramulus/client";
 import {
   type Agent,
   degradeRamulusMarkup,
@@ -11,7 +12,7 @@ import {
   type Turn,
 } from "@ramulus/core";
 import { type Locale, type MessageKey, translateLoaded } from "@ramulus/i18n/runtime";
-import { saveClientFile } from "../platform-io.ts";
+import { saveClientFileDetailed } from "../platform-io.ts";
 import { buildStandaloneGenuiExportHtml, readRamulusVisualSnapshot } from "./rich/genui-kit.ts";
 import { copyRichMarkdown, markdownToPlainText, markdownToRichHtml, stripMarkdownForSpeech } from "./rich-copy.ts";
 
@@ -47,6 +48,10 @@ function tx(locale: Locale, key: MessageKey): string {
       return "User";
     case "export.assistant":
       return "Assistant";
+    case "export.attachments":
+      return "Attachments (file contents omitted)";
+    case "export.incomplete":
+      return "The full conversation could not be loaded. Reconnect and try again.";
     case "export.interactiveView":
       return "Interactive view";
     case "export.downloadUnavailable":
@@ -58,6 +63,54 @@ function tx(locale: Locale, key: MessageKey): string {
     default:
       return key;
   }
+}
+
+/** Collect full turns outside the reader's evictable window, anchored at the newest page. */
+export async function readConversationForExport(
+  client: Pick<HostClient, "conversation">,
+  agentId: string,
+  current: ConversationState,
+  locale: Locale,
+): Promise<Pick<ExportChatInput, "items" | "turns">> {
+  if (!current.hasMore && !current.hasNewer) return current;
+  const incomplete = () => new Error(tx(locale, "export.incomplete"));
+  const read = async (beforeTurn?: number) => {
+    let lostData = false;
+    const page = await client.conversation(agentId, {
+      ...(beforeTurn === undefined ? {} : { beforeTurn }),
+      compact: true,
+      limit: 100,
+      maxBytes: 2 * 1024 * 1024,
+      onDecodeIssues: (issues) => {
+        lostData ||= issues.length > 0;
+      },
+    });
+    if (lostData || page.agentId !== agentId || page.incremental || page.unchanged || !page.turns.length) {
+      throw incomplete();
+    }
+    return page;
+  };
+  // Starting from a history search must include both sides of the jump.
+  // Walking backwards also bounds the export when new turns keep arriving.
+  let page = current.hasNewer ? await read() : current;
+  if (page.hasNewer) throw incomplete();
+  const turns = new Map<string, Turn>();
+  const items = new Map<string, Item>();
+  let before = Number.POSITIVE_INFINITY;
+  for (;;) {
+    const oldest = page.turns[0]?.index;
+    if (oldest == null || oldest >= before) throw incomplete();
+    for (const turn of page.turns) {
+      if (!turns.has(turn.id)) turns.set(turn.id, turn);
+    }
+    for (const item of page.items) {
+      if (!items.has(item.id)) items.set(item.id, item);
+    }
+    if (!page.hasMore) break;
+    before = oldest;
+    page = await read(before);
+  }
+  return { turns: [...turns.values()].sort((a, b) => a.index - b.index), items: [...items.values()] };
 }
 
 function lookupGenuiDoc(docs: ExportChatInput["genuiDocs"], id: string): GenuiSurfaceDocument | undefined {
@@ -278,6 +331,16 @@ export function formatChatAsMarkdown(input: ExportChatInput): string {
     lines.push("---", "");
     for (const msg of sec.userMessages) {
       lines.push(`## ${tx(locale, "export.user")}`, "", degradeRamulusMarkup(msg.text, "rich-markdown"), "");
+      if (msg.attachments?.length) {
+        lines.push(tx(locale, "export.attachments"), "");
+        for (const attachment of msg.attachments) {
+          const entry = `${attachment.name} (${attachment.mime || attachment.kind})`.replace(/[\r\n]+/g, " ");
+          // Use a longer delimiter than any run of backticks in the filename.
+          const fence = "`".repeat(1 + Math.max(0, ...(entry.match(/`+/g) ?? []).map((s) => s.length)));
+          lines.push(`- ${fence} ${entry} ${fence}`);
+        }
+        lines.push("");
+      }
     }
     for (const msg of sec.assistantMessages) {
       const enriched = enrichDirectivesForMarkdownExport(msg.text, input.genuiDocs, locale);
@@ -308,8 +371,13 @@ export function formatChatAsHtml(input: ExportChatInput): string {
   for (const sec of sections) {
     for (const msg of sec.userMessages) {
       const cleaned = degradeRamulusMarkup(msg.text, "plain");
+      const attachments = msg.attachments?.length
+        ? `<p>${escapeHtml(tx(locale, "export.attachments"))}</p><ul>${msg.attachments
+            .map((a) => `<li>${escapeHtml(a.name)} (${escapeHtml(a.mime || a.kind)})</li>`)
+            .join("")}</ul>`
+        : "";
       bodyBlocks.push(
-        `<section class="turn turn-user"><div class="role">${escapeHtml(tx(locale, "export.user"))}</div><div class="bubble">${escapeHtml(cleaned).replace(/\n/g, "<br>")}</div></section>`,
+        `<section class="turn turn-user"><div class="role">${escapeHtml(tx(locale, "export.user"))}</div><div class="bubble">${escapeHtml(cleaned).replace(/\n/g, "<br>")}${attachments}</div></section>`,
       );
     }
     for (const msg of sec.assistantMessages) {
@@ -343,7 +411,7 @@ export function formatChatAsHtml(input: ExportChatInput): string {
 <title>${escapeHtml(title)}</title>
 <style>
 :root{color-scheme:light dark;--bg:#fbfcfa;--card:#ffffff;--user:#e7f1eb;--code:#e8eee8;--text:#1d2722;--muted:#57655e;--border:#d6e0d8;--accent:#276952;--warn:#b63b40;}
-@media (prefers-color-scheme:dark){:root{--bg:#131815;--card:#171d1a;--user:#1f3027;--code:#0f1411;--text:#e8efe9;--muted:#9fb0a5;--border:#2b3630;--accent:#84cfa8;--warn:#f0898d;}}
+@media screen and (prefers-color-scheme:dark){:root{--bg:#131815;--card:#171d1a;--user:#1f3027;--code:#0f1411;--text:#e8efe9;--muted:#9fb0a5;--border:#2b3630;--accent:#84cfa8;--warn:#f0898d;}}
 *{box-sizing:border-box;}
 body{margin:0;padding:32px 20px 64px;background:var(--bg);color:var(--text);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;}
 main{max-width:780px;margin:0 auto;}
@@ -369,7 +437,7 @@ header h1{margin:0 0 8px;font-size:24px;line-height:1.3;letter-spacing:-0.01em;}
 .export-genui-cap{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 14px;border-bottom:1px solid var(--border);font-size:12.5px;}
 .export-genui-cap span{color:var(--muted);}
 .export-genui-frame{display:block;width:100%;border:0;background:transparent;}
-@media print{body{background:#fff;color:#111;padding:0;}.turn-assistant{border-color:#ddd;break-inside:avoid;}.export-genui{break-inside:avoid;}pre{white-space:pre-wrap;}}
+@media print{:root{color-scheme:light;}body{background:#fff;color:#111;padding:0;}.turn-assistant{border-color:#ddd;break-inside:avoid;}.export-genui{break-inside:avoid;}pre{white-space:pre-wrap;}}
 </style>
 </head>
 <body>
@@ -510,11 +578,19 @@ export function formatChatAsJson(input: ExportChatInput): string {
 }
 
 /** Downloads or exports a UTF-8 text document cleanly through the unified platform I/O boundary. */
-function downloadTextFile(content: string, filename: string, mimeType: string, locale: Locale = "en"): void {
+async function downloadTextFile(
+  content: string,
+  filename: string,
+  mimeType: string,
+  locale: Locale = "en",
+): Promise<{ file: string }> {
   if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
     throw new Error(tx(locale, "export.downloadUnavailable"));
   }
-  void saveClientFile({ filename, text: content, mimeType });
+  const result = await saveClientFileDetailed({ filename, text: content, mimeType });
+  if (result.canceled) throw new DOMException("", "AbortError");
+  if (!result.saved) throw new Error(tx(locale, "export.downloadUnavailable"));
+  return { file: result.filename ?? filename };
 }
 
 /** Prints a standalone HTML conversation document via a hidden iframe (Electron Desktop & browsers). */
@@ -589,18 +665,15 @@ export async function exportConversation(format: ChatExportFormat, input: Export
   switch (format) {
     case "md": {
       const file = sanitizeExportFilename(title, "md");
-      downloadTextFile(formatChatAsMarkdown(input), file, "text/markdown;charset=utf-8", locale);
-      return { file };
+      return downloadTextFile(formatChatAsMarkdown(input), file, "text/markdown;charset=utf-8", locale);
     }
     case "html": {
       const file = sanitizeExportFilename(title, "html");
-      downloadTextFile(formatChatAsHtml(input), file, "text/html;charset=utf-8", locale);
-      return { file };
+      return downloadTextFile(formatChatAsHtml(input), file, "text/html;charset=utf-8", locale);
     }
     case "json": {
       const file = sanitizeExportFilename(title, "json");
-      downloadTextFile(formatChatAsJson(input), file, "application/json;charset=utf-8", locale);
-      return { file };
+      return downloadTextFile(formatChatAsJson(input), file, "application/json;charset=utf-8", locale);
     }
     case "pdf": {
       const file = sanitizeExportFilename(title, "pdf");

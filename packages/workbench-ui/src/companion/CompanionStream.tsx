@@ -203,6 +203,15 @@ function isOutboxItemSettled(item: CompanionOutboxItem, keys: CompanionMessageSe
   );
 }
 
+// A batch may replace earlier messages and the tail together. Reuse the
+// virtual rows and derived indexes only if every preceding row is unchanged.
+function sameMessagePrefix(previous: readonly CompanionPublicMessage[], messages: readonly CompanionPublicMessage[]) {
+  for (let i = messages.length - 2; i >= 0; i--) {
+    if (previous[i] !== messages[i]) return false;
+  }
+  return true;
+}
+
 function updateMessageSettlementKeys(
   cache: VisibleOutboxCache | null,
   messages: readonly CompanionPublicMessage[],
@@ -213,7 +222,7 @@ function updateMessageSettlementKeys(
   const previousTail = previous.at(-1);
   const nextTail = messages.at(-1);
   if (previous.length > 0 && previousTail && nextTail) {
-    if (messages.length === previous.length + 1 && messages[previous.length - 1] === previousTail) {
+    if (messages.length === previous.length + 1 && sameMessagePrefix(previous, messages)) {
       const keys = cache.keys;
       addMessageSettlementKeys(keys, nextTail);
       return keys;
@@ -221,7 +230,7 @@ function updateMessageSettlementKeys(
     if (
       messages.length === previous.length &&
       previous.length > 1 &&
-      previous[previous.length - 2] === messages[messages.length - 2] &&
+      sameMessagePrefix(previous, messages) &&
       !hasRemovedMessageSettlementKey(previousTail, nextTail, cache.keys)
     ) {
       const keys = cache.keys;
@@ -1152,7 +1161,7 @@ function patchTailMessage(
   const nextTail = messages[lastIndex];
   if (!previousTail || !nextTail || previousTail === nextTail || previousTail.messageId !== nextTail.messageId)
     return null;
-  if (lastIndex > 0 && cache.messages[lastIndex - 1] !== messages[lastIndex - 1]) return null;
+  if (!sameMessagePrefix(cache.messages, messages)) return null;
   if (dayKey(previousTail.createdAt) !== dayKey(nextTail.createdAt)) return null;
   const itemIndex = cache.messageItemIndexes[lastIndex];
   if (itemIndex === undefined) return null;
@@ -1176,7 +1185,7 @@ function appendTailMessage(
   if (messages.length !== cache.messages.length + 1 || cache.messages.length === 0) return null;
   const previousTail = cache.messages.at(-1);
   const nextTail = messages.at(-1);
-  if (!previousTail || !nextTail || messages[cache.messages.length - 1] !== previousTail) return null;
+  if (!previousTail || !nextTail || !sameMessagePrefix(cache.messages, messages)) return null;
   if (nextTail.seq <= previousTail.seq) return null;
   const nextItems = cache.items.slice();
   const previousItemIndex = cache.messageItemIndexes[cache.messages.length - 1];
@@ -1418,7 +1427,7 @@ export const CompanionStream = memo(function CompanionStream({
         delegationMessageIdsRef.current = { messages, ids: previous.ids };
         return previous.ids;
       }
-      if (changedIndex === messages.length - 1) {
+      if (changedIndex === messages.length - 1 && sameMessagePrefix(previous.messages, messages)) {
         const previousTail = previous.messages[changedIndex];
         const nextTail = messages[changedIndex];
         const previousHasRef = previousTail ? messageHasDelegationRef(previousTail) : false;
