@@ -109,6 +109,13 @@ export const zhCN = {
   "library.organize.descending": "Z → A",
   "library.organize.searchSkills": "筛选技能，或粘贴仓库地址、本地目录",
   "library.organize.sourceAction": "在市场中查看来源",
+  "library.picker.clickEnable": "点击启用",
+  "library.picker.clickDisable": "点击关闭",
+  "library.picker.turnOff": "关闭这些分配后，资源仍保留在库中。确认关闭吗？",
+  "library.skill.noGone": "没有确认失效的技能，未移除任何内容。",
+  "library.skill.cleanupWarning": "移除会同时删除库内文件和修订历史。本地有修改的技能默认不选中。",
+  "library.picker.fewerAgents": "收起",
+  "library.picker.moreAgents": "更多 Agent",
   "library.organize.quick": "快捷分配图标",
   "library.organize.matches": "匹配 {count} 项",
   "library.organize.all": "共 {count} 项",
@@ -10747,7 +10754,7 @@ export const zhCN = {
   "library.bulk.pause": "暂停资源",
   "library.bulk.resume": "恢复资源",
   "library.bulk.enableAll": "全部启用",
-  "library.bulk.disableAll": "全部停用",
+  "library.bulk.disableAll": "全部关闭",
 
   // NewAgent SuitePopover 与 FormationStrip
   "draft.orch.suite.catAll": "全部",

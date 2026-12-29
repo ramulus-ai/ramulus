@@ -9,19 +9,19 @@ import { type KeyboardEvent, useCallback, useEffect, useMemo, useState } from "r
 import { useT } from "../../i18n.tsx";
 import { ExecLogo, Icon } from "../../icons.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
-import { matchesAgent } from "./AgentAssignments.tsx";
+import { FilteredTarget, matchesAgent } from "./AgentAssignments.tsx";
+import { type AssignmentShortcuts, ShortcutButtons } from "./AssignmentShortcuts.tsx";
 import { LibraryItemIcon, libraryEntryIconProps } from "./LibraryItemIcon.tsx";
 import {
-  buildToggleTargetCommand,
   EXECUTOR_NAMES,
   LibraryError,
   type NativeStatusSummary,
-  useLibraryMutation,
+  type useLibraryMutation,
   useLibraryScope,
   useLibrarySettings,
 } from "./shared.tsx";
 import { useLibraryEntries, useTargetCatalog } from "./TargetSelection.tsx";
-import { inheritsParentTarget, type LibraryAgent, readsSharedSkill } from "./target-catalog.ts";
+import { type LibraryAgent, targetEligibility } from "./target-catalog.ts";
 
 const KIND_ORDER: readonly { kind: LibraryKind; labelKey: Parameters<ReturnType<typeof useT>>[0] }[] = [
   { kind: "skill", labelKey: "library.section.skills" },
@@ -74,12 +74,22 @@ function agentName(agent: LibraryAgent): string {
 }
 
 export function ByAgentView({
+  initialKind,
+  mutation,
+  shortcuts,
+  change,
+  review,
   nativeStatus,
   query,
   onEditEntry,
   onSwitchToItems,
   onChanged,
 }: {
+  initialKind: LibraryKind;
+  mutation: ReturnType<typeof useLibraryMutation>;
+  shortcuts: AssignmentShortcuts;
+  change: (entry: LibraryEntry, id: string, enabled: boolean, inherit?: boolean) => void;
+  review: () => void;
   nativeStatus?: NativeStatusSummary | null | undefined;
   query?: string | undefined;
   onEditEntry?: ((entry: LibraryEntry) => void) | undefined;
@@ -91,9 +101,9 @@ export function ByAgentView({
   const settings = useLibrarySettings();
   const entries = useLibraryEntries(scope.scopeWorkspaceId);
   const catalog = useTargetCatalog(nativeStatus?.full, scope.scopeWorkspaceId);
-  const mutation = useLibraryMutation(scope.scopeWorkspaceId);
+  const [expanded, setExpanded] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState<ExecutorId | null>(null);
-  const [kindFilter, setKindFilter] = useState<LibraryKind | "all">("all");
+  const [kindFilter, setKindFilter] = useState<LibraryKind | "all">(initialKind);
 
   const agents = useMemo(() => [...catalog.values()].filter((agent) => agent.id !== "ramulus"), [catalog]);
   useEffect(() => {
@@ -130,21 +140,36 @@ export function ByAgentView({
     for (const agent of agents) {
       result.set(
         agent.id,
-        visibleEntries.filter((entry) =>
-          matchesAgent(entry, agent, scope.scopeWorkspaceId, settings.nativeSync.sharedAgentsSkillsDir),
+        visibleEntries.filter(
+          (entry) =>
+            (kindFilter === "all" || kindFilter === entry.resource.kind) &&
+            matchesQuery(entry) &&
+            matchesAgent(entry, agent, scope.scopeWorkspaceId, settings.nativeSync.sharedAgentsSkillsDir),
         ).length,
       );
     }
     return result;
-  }, [agents, scope.scopeWorkspaceId, settings.nativeSync.sharedAgentsSkillsDir, visibleEntries]);
+  }, [
+    agents,
+    kindFilter,
+    matchesQuery,
+    scope.scopeWorkspaceId,
+    settings.nativeSync.sharedAgentsSkillsDir,
+    visibleEntries,
+  ]);
 
+  const used = agents.filter((a) => a.id === selectedAgent || countsByAgent.get(a.id));
+  const listed = expanded || !used.length ? agents : used;
   const grouped = useMemo(() => {
     const result = new Map<LibraryKind, LibraryEntry[]>();
     if (!selected) return result;
     for (const entry of visibleEntries) {
       if (
         !matchesQuery(entry) ||
-        !matchesAgent(entry, selected, scope.scopeWorkspaceId, settings.nativeSync.sharedAgentsSkillsDir)
+        (!matchesAgent(entry, selected, scope.scopeWorkspaceId, settings.nativeSync.sharedAgentsSkillsDir) &&
+          (kindFilter !== entry.resource.kind ||
+            (kindFilter !== "skill" && kindFilter !== "mcp") ||
+            targetEligibility(selected, entry.resource, scope.scopeWorkspaceId, nativeStatus?.full)))
       )
         continue;
       const list = result.get(entry.resource.kind) ?? [];
@@ -153,27 +178,27 @@ export function ByAgentView({
     }
     for (const list of result.values()) list.sort((a, b) => a.resource.name.localeCompare(b.resource.name));
     return result;
-  }, [matchesQuery, scope.scopeWorkspaceId, selected, settings.nativeSync.sharedAgentsSkillsDir, visibleEntries]);
+  }, [
+    matchesQuery,
+    nativeStatus?.full,
+    kindFilter,
+    scope.scopeWorkspaceId,
+    selected,
+    settings.nativeSync.sharedAgentsSkillsDir,
+    visibleEntries,
+  ]);
 
-  const total = [...grouped.values()].reduce((sum, list) => sum + list.length, 0);
-  const shownCount = kindFilter === "all" ? total : (grouped.get(kindFilter)?.length ?? 0);
+  const assigned = visibleEntries.filter(
+    (entry) =>
+      selected &&
+      matchesQuery(entry) &&
+      matchesAgent(entry, selected, scope.scopeWorkspaceId, settings.nativeSync.sharedAgentsSkillsDir),
+  );
+  const total = assigned.length;
+  const rows = kindFilter === "all" ? assigned : (grouped.get(kindFilter) ?? []);
+  const shownCount = rows.length;
   const selectedName = selected ? agentName(selected) : t("library.byAgent.noAgents");
-  const disableForAgent = async (entry: LibraryEntry) => {
-    if (!selectedAgent) return;
-    const resource = resolveLibraryTarget(entry, scope.scopeWorkspaceId, selectedAgent);
-    if (
-      !resource.enabled ||
-      readsSharedSkill(entry, selected, settings.nativeSync.sharedAgentsSkillsDir, scope.scopeWorkspaceId) ||
-      inheritsParentTarget(entry, selected, scope.scopeWorkspaceId)
-    )
-      return;
-    const ok = await mutation.performItem(
-      `${entry.id}:${selectedAgent}`,
-      buildToggleTargetCommand(entry, scope.scopeWorkspaceId, selectedAgent, false),
-    );
-    if (ok) onChanged?.();
-  };
-
+  const activeCount = selectedAgent ? (countsByAgent.get(selectedAgent) ?? 0) : 0;
   if (agents.length === 0) {
     return <EmptyState surface="doc" scene="library" title={t("library.byAgent.noAgents")} />;
   }
@@ -188,7 +213,7 @@ export function ByAgentView({
           aria-label={t("library.byAgent.agentsAria")}
           onKeyDown={handleTablistArrows}
         >
-          {agents.map((agent) => {
+          {listed.map((agent) => {
             const active = agent.id === selectedAgent;
             const count = countsByAgent.get(agent.id) ?? 0;
             return (
@@ -208,17 +233,31 @@ export function ByAgentView({
             );
           })}
         </div>
+        {used.length > 0 && used.length < agents.length ? (
+          <button
+            type="button"
+            className="btn sm ghost"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            {expanded ? t("library.picker.fewerAgents") : t("library.picker.moreAgents")}
+            <Icon name="down" cls="xs" />
+          </button>
+        ) : null}
       </div>
 
       <div className="lib-by-agent-head">
         <div className="lib-sync-agent-id">
           {selected ? <ExecLogo executor={selected.logo} /> : <Icon name="agent" cls="sm" />}
           <h2>{selectedName}</h2>
-          <span className="orch-pill is-muted num">{total}</span>
+          <span className="orch-pill is-muted num">
+            {activeCount} / {shownCount}
+          </span>
           <span className="lib-by-agent-scope">
             {scope.isGlobal ? t("library.scope.global") : (scope.workspace?.name ?? t("lib.selectWorkspace"))}
           </span>
         </div>
+        {selected && kindFilter !== "all" ? <ShortcutButtons actions={shortcuts(rows, selected)} /> : null}
       </div>
 
       <div
@@ -239,7 +278,7 @@ export function ByAgentView({
           <span className="num">({total})</span>
         </button>
         {KIND_ORDER.map(({ kind, labelKey }) => {
-          const count = grouped.get(kind)?.length ?? 0;
+          const count = assigned.filter((entry) => entry.resource.kind === kind).length;
           return (
             <button
               key={kind}
@@ -287,18 +326,6 @@ export function ByAgentView({
                     const target = selectedAgent
                       ? resolveLibraryTarget(entry, scope.scopeWorkspaceId, selectedAgent)
                       : null;
-                    const viaShared = Boolean(
-                      selected &&
-                        readsSharedSkill(
-                          entry,
-                          selected,
-                          settings.nativeSync.sharedAgentsSkillsDir,
-                          scope.scopeWorkspaceId,
-                        ),
-                    );
-                    const viaParent = Boolean(
-                      selected && inheritsParentTarget(entry, selected, scope.scopeWorkspaceId),
-                    );
                     const inherited = target?.source === "global" && scope.scopeWorkspaceId !== null;
                     return (
                       <li key={entry.id} className="lib-flat-row">
@@ -326,22 +353,17 @@ export function ByAgentView({
                           </button>
                         </div>
                         <div className="acts lib-row-actions">
-                          {viaShared || viaParent ? (
-                            <span className="orch-pill is-muted">
-                              {t(viaShared ? "library.delivery.shared" : "library.delivery.parent")}
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="ibtn sm"
-                              aria-label={t("library.byAgent.disableForAgent", { agent: selectedName })}
-                              title={t("library.byAgent.disableForAgent", { agent: selectedName })}
-                              disabled={mutation.locked || mutation.pendingKeys.has(`${entry.id}:${selectedAgent}`)}
-                              onClick={() => void disableForAgent(entry)}
-                            >
-                              <Icon name="x" cls="xs" />
-                            </button>
-                          )}
+                          {selected ? (
+                            <FilteredTarget
+                              entry={entry}
+                              agent={selected}
+                              workspaceId={scope.scopeWorkspaceId}
+                              status={nativeStatus?.full}
+                              mutation={mutation}
+                              change={change}
+                              review={review}
+                            />
+                          ) : null}
                         </div>
                       </li>
                     );

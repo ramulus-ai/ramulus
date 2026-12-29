@@ -34,7 +34,15 @@ import { SkillFilesModal, SkillMarkdownDocument } from "./SkillFilesModal.tsx";
 import { SkillReviewPanel } from "./SkillReviewPanel.tsx";
 import { estimateTokens, LibraryError, promptPathDialog, useLibraryMutation, useLibrarySettings } from "./shared.tsx";
 
-export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateReport | null; onRefresh: () => void }) {
+export function SkillUpdatesStrip({
+  report,
+  onRefresh,
+  onReviewGone,
+}: {
+  report: SkillUpdateReport | null;
+  onRefresh: () => void;
+  onReviewGone: (id: string) => void;
+}) {
   const t = useT();
   const api = useShell();
   const host = useHostStore();
@@ -186,6 +194,9 @@ export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateRe
               <strong>
                 <span className="mono">{item.name}</span>
                 <span className="orch-pill is-warn lib-inline-pill">{t("library.skill.removedUpstream")}</span>
+                {item.locallyModified ? (
+                  <span className="orch-pill is-warn lib-inline-pill">{t("library.skill.localModified")}</span>
+                ) : null}
               </strong>
               <small className="mono">{item.repo}</small>
             </div>
@@ -195,25 +206,9 @@ export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateRe
                   type="button"
                   className="btn xs ghost"
                   disabled={busyId !== null || mutation.locked}
-                  onClick={async () => {
-                    if (!(await overlays.confirm({ title: t("library.remove"), body: item.name, danger: true }))) {
-                      return;
-                    }
-                    setBusyId(`rm:${item.entryId}`);
-                    try {
-                      const ok = await mutation.perform({
-                        type: "library.remove",
-                        commandId: newCommandId(),
-                        entryId: matchedEntry.id,
-                        revision: matchedEntry.revision,
-                      });
-                      if (ok) onRefresh();
-                    } finally {
-                      setBusyId(null);
-                    }
-                  }}
+                  onClick={() => onReviewGone(item.entryId)}
                 >
-                  {busyId === `rm:${item.entryId}` ? <span className="spin" /> : <Icon name="trash" cls="xs" />}
+                  <Icon name="trash" cls="xs" />
                   <span>{t("library.remove")}</span>
                 </button>
               ) : null}

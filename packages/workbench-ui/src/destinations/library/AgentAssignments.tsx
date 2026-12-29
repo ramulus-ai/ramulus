@@ -1,4 +1,3 @@
-import { newCommandId } from "@ramulus/client";
 import {
   instructionSetOrder,
   type LibraryAsset,
@@ -23,6 +22,7 @@ import {
   describeCounts,
   entryChunks,
   needsHookApproval,
+  writeTargetBatch,
 } from "./bulk.ts";
 import {
   buildToggleTargetCommand,
@@ -123,7 +123,10 @@ export function LibraryAgentMenu({
   const t = useT(),
     locale = useLocale();
   const [query, setQuery] = useState("");
-  const shown = matching(catalog, query);
+  const [expanded, setExpanded] = useState(false);
+  const matches = matching(catalog, query);
+  const active = matches.filter((a) => a.id === value || counts?.get(a.id));
+  const shown = query.trim() || !showAll || expanded || !active.length ? matches : active;
   return (
     <div className="lib-ac-filter">
       <AgentSearch query={query} change={setQuery} />
@@ -151,6 +154,13 @@ export function LibraryAgentMenu({
             </button>
           );
         })}
+        {shown.length < matches.length ? (
+          <button type="button" className="lib-ac-option" onClick={() => setExpanded(true)}>
+            <Icon name="down" cls="sm" />
+            <span>{t("library.picker.moreAgents")}</span>
+            <small>+{formatNumber(matches.length - shown.length, locale)}</small>
+          </button>
+        ) : null}
         {!shown.length ? (
           <p className="empty-note">{t(query ? "library.noMatches" : "library.byAgent.noAgents")}</p>
         ) : null}
@@ -382,28 +392,19 @@ export function AgentAssignments({
         const regular = items.filter((e) => !needsHookApproval(e, id, action));
         for (const batch of entryChunks(regular)) {
           if (!mounted.current || stop.current) return;
-          const request = {
-            type: "library.targetBatch" as const,
-            commandId: newCommandId(),
-            entryIds: batch.map((e) => e.id),
-            ...(snapshot?.supportsBatchEdit
-              ? { revisions: Object.fromEntries(batch.map((e) => [e.id, revisions.get(e.id) ?? e.revision])) }
-              : {}),
-            workspaceId,
-            executor: id,
-            enabled: action === "enable",
-            ...(action === "inherit" ? { inherit: true } : {}),
-          };
           if (
-            !(await mutation.perform(request, (receipt) => {
-              const n = Number(receipt?.updatedCount);
-              if (n === batch.length)
-                for (const e of batch) revisions.set(e.id, (revisions.get(e.id) ?? e.revision) + 1);
-              countReceipt(receipts.current, batch.length, receipt?.updatedCount);
-              committed = true;
-            }))
+            !(await writeTargetBatch(
+              mutation.perform,
+              batch,
+              id,
+              workspaceId,
+              action,
+              receipts.current,
+              snapshot?.supportsBatchEdit ? revisions : undefined,
+            ))
           )
             return;
+          committed = true;
           for (const e of batch) pending.delete(slot(id, e.id));
           processed += batch.length;
           setProgress(processed);

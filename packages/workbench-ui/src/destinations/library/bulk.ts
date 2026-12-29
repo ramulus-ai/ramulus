@@ -1,4 +1,6 @@
+import { newCommandId } from "@ramulus/client";
 import {
+  type CommandOf,
   type LibraryEntry,
   type LibraryProfile,
   type LibrarySkill,
@@ -93,6 +95,40 @@ export function entryChunks<T>(rows: readonly T[], size = batchLimit) {
   const parts: T[][] = [];
   for (let i = 0; i < rows.length; i += size) parts.push(rows.slice(i, i + size));
   return parts;
+}
+
+/** Only advance reviewed revisions for fully confirmed writes of our own. */
+export async function writeTargetBatch(
+  perform: (
+    cmd: CommandOf<"library.targetBatch">,
+    accepted: (result: Record<string, string> | null) => void,
+  ) => Promise<boolean>,
+  batch: LibraryEntry[],
+  executor: string,
+  workspaceId: string | null,
+  action: AssignmentAction,
+  counts: ConfirmedCounts,
+  revisions?: Map<string, number>,
+) {
+  return perform(
+    {
+      type: "library.targetBatch",
+      commandId: newCommandId(),
+      entryIds: batch.map((e) => e.id),
+      ...(revisions
+        ? { revisions: Object.fromEntries(batch.map((e) => [e.id, revisions.get(e.id) ?? e.revision])) }
+        : {}),
+      workspaceId,
+      executor,
+      enabled: action === "enable",
+      ...(action === "inherit" ? { inherit: true } : {}),
+    },
+    (receipt) => {
+      if (revisions && Number(receipt?.updatedCount) === batch.length)
+        for (const e of batch) revisions.set(e.id, (revisions.get(e.id) ?? e.revision) + 1);
+      countReceipt(counts, batch.length, receipt?.updatedCount);
+    },
+  );
 }
 
 export function assignmentPlan(

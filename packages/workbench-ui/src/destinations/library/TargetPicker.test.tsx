@@ -52,7 +52,7 @@ function mount(initial = options, inline = false, row = false) {
   };
 }
 
-const summary = () => screen.getByRole("button", { name: /Agents for Calendar/ });
+const summary = () => screen.getByRole("button", { name: /^Agents for Calendar/ });
 
 describe("Library target picker", () => {
   it("counts every target, enables only assignable ones and lets the user remove stale assignments", () => {
@@ -69,6 +69,33 @@ describe("Library target picker", () => {
     update(options.map((o) => (o.reason ? o : { ...o, enabled: true })));
     fireEvent.click(screen.getByRole("button", { name: "Remove from 4 Agents" }));
     expect(onBatch).toHaveBeenLastCalledWith(false);
+  });
+
+  it("switches an entire row without a dialog and exposes both directions in a mixed sheet", () => {
+    const { onBatch, onToggle, update } = mount(options, false, true);
+    const all = screen.getByRole("button", { name: /^Enable all/ });
+    expect(all.getAttribute("aria-pressed")).toBe("mixed");
+    fireEvent.click(screen.getByRole("button", { name: /Claude.*Click to enable/ }));
+    expect(onToggle).toHaveBeenCalledWith("claude", true);
+    fireEvent.click(screen.getByRole("button", { name: /Codex.*Click to disable/ }));
+    expect(onToggle).toHaveBeenLastCalledWith("codex", false);
+    fireEvent.click(all);
+    expect(onBatch).toHaveBeenCalledWith(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    update(options.map((o) => (o.reason ? o : { ...o, enabled: true, pending: true })));
+    expect(all.getAttribute("aria-pressed")).toBe("true");
+    expect(all.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(all);
+    expect(onBatch).toHaveBeenLastCalledWith(false);
+    update(options);
+    fireEvent.click(summary());
+    const sheet = within(screen.getByRole("dialog"));
+    fireEvent.click(sheet.getByRole("button", { name: /^Enable all/ }));
+    expect(onBatch).toHaveBeenLastCalledWith(true);
+    fireEvent.click(sheet.getByRole("button", { name: /^Disable all/ }));
+    expect(onBatch).toHaveBeenLastCalledWith(false);
+    fireEvent.change(sheet.getByRole("searchbox"), { target: { value: "Claude" } });
+    expect(sheet.queryByRole("button", { name: /^Disable all/ })).toBeNull();
   });
 
   it("keeps the named list live during search, rapid changes and sync recovery", () => {

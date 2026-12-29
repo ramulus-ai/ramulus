@@ -123,29 +123,40 @@ function inventoryItemPriority(group: AggregatedNativeItem): number {
   return 2;
 }
 
-function ProjectComparison({ id }: { id: string }) {
+function ProjectComparison({ id, autoOpen }: { id: string; autoOpen: boolean }) {
   const t = useT();
   const host = useHostStore();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(false);
   const [result, setResult] = useState<ProjectSkillComparison | null>(null);
   const read = host.client.libraryProjectSkillComparison;
-  if (!read) return null;
-  const toggle = async () => {
-    if (result) {
-      setResult(null);
-      return;
-    }
+  const [open, setOpen] = useState(autoOpen);
+  useEffect(() => {
+    if (!read || !open) return;
+    let active = true;
     setPending(true);
     setError(false);
-    try {
-      setResult(await read(id));
-    } catch {
-      setError(true);
-    } finally {
-      setPending(false);
-    }
-  };
+    void read(id)
+      .then(
+        (comparison) => {
+          if (active) setResult(comparison);
+        },
+        () => {
+          if (active) {
+            setError(true);
+            setPending(false);
+            setOpen(false);
+          }
+        },
+      )
+      .finally(() => {
+        if (active) setPending(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [id, open, read]);
+  if (!read) return null;
   return (
     <div className="lib-review-update lib-project-text-diff">
       <button
@@ -153,7 +164,10 @@ function ProjectComparison({ id }: { id: string }) {
         className="btn xs"
         aria-expanded={!!result}
         disabled={pending}
-        onClick={() => void toggle()}
+        onClick={() => {
+          setOpen(!open);
+          setResult(null);
+        }}
       >
         {pending ? t("library.loading") : t("library.organize.review")}
       </button>
@@ -181,10 +195,12 @@ function ProjectComparison({ id }: { id: string }) {
 export function NativeSyncModal({
   initialTab = "sync",
   focusBuiltins = false,
+  focusProblemId,
   close,
 }: {
   initialTab?: "sync" | "conflicts" | "inventory" | undefined;
   focusBuiltins?: boolean | undefined;
+  focusProblemId?: string | undefined;
   close: () => void;
 }) {
   const t = useT();
@@ -649,7 +665,9 @@ export function NativeSyncModal({
     }
   };
 
-  const problems = status?.problems ?? [];
+  const problems = focusProblemId
+    ? [...(status?.problems ?? [])].sort((a, b) => Number(b.id === focusProblemId) - Number(a.id === focusProblemId))
+    : (status?.problems ?? []);
   const backups = status?.backups ?? [];
   function backupPath(path: string) {
     const normalized = path.replaceAll("\\", "/");
@@ -1214,7 +1232,9 @@ export function NativeSyncModal({
                           {review.changedFiles.length ? (
                             <span className="mono dim">{review.changedFiles.join(" · ")}</span>
                           ) : null}
-                          {review.canCompare ? <ProjectComparison id={p.id} /> : null}
+                          {review.canCompare ? (
+                            <ProjectComparison id={p.id} autoOpen={p.id === focusProblemId} />
+                          ) : null}
                         </div>
                         <p>
                           {p.code === "io_error"

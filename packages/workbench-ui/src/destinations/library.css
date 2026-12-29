@@ -5668,6 +5668,33 @@
   .library-page[data-organized] .lib-row-lead .lib-row-switch {
     order: 1;
   }
+  .library-page[data-organized] .library-rows > li[data-library-entry] {
+    padding-block: 4px;
+  }
+  .library-page[data-organized] .lib-row-lead > .library-entry {
+    padding-block: 1px;
+  }
+  .library-page[data-organized] .library-rows > li:not(:hover, :focus-within) .lib-item-provenance {
+    display: none;
+  }
+  .library-page[data-organized] .library-rows > li[data-library-kind="skill"] .library-entry-copy > small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .library-page[data-organized]
+    .library-rows
+    > li:not(:hover, :focus-within)
+    .lib-picker[data-row]
+    > .lib-pick-all[aria-pressed="false"] {
+    color: var(--secondary);
+  }
+  .library-page[data-organized] .lib-flat-row:has(.lib-picker[data-row]) {
+    --lib-row-copy-basis: 215px;
+  }
+  .library-page[data-organized] .lib-flat-row:has(.lib-picker[data-row]) > .lib-row-lead {
+    flex-basis: var(--lib-row-copy-basis);
+  }
 }
 .library-page[data-organized] .lib-picker .lib-pick-summary:not(.has-problem) {
   color: var(--secondary);

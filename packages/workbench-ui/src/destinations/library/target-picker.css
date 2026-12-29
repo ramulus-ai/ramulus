@@ -59,7 +59,8 @@
   color: var(--status-attention);
   border-color: currentColor;
 }
-.lib-pick-fan {
+.lib-pick-fan,
+.lib-picker[data-row] > .lib-pick-all {
   display: none;
 }
 
@@ -372,8 +373,20 @@
 
 /* The toolbar and the summary share one row. Wide panes reserve a fixed
    hit area per Agent so pointing at one never moves the other targets. */
-.lib-pick-short {
+.lib-pick-short,
+.lib-pick-zero {
   display: none;
+}
+.lib-pick-both {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+.lib-pick-both .lib-pick-all:disabled {
+  color: var(--secondary);
+  background: transparent;
 }
 .lib-picker[data-row] .lib-pick-summary:has(.lib-pick-short) .lib-pick-description {
   display: none;
@@ -392,11 +405,56 @@
     .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary .lib-assigned-logos {
       display: none;
     }
-    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-short {
+    .lib-picker[data-row] > .lib-pick-all {
+      display: inline-flex;
+      font-size: var(--text-caption);
+      min-width: 5.5em;
+      padding-inline: 8px;
+      background: transparent;
+      border-color: transparent;
+      color: var(--secondary);
+    }
+    .lib-picker[data-row] > .lib-pick-all:is(:hover, :focus-visible, [aria-pressed="true"]) {
+      color: var(--text);
+      border-color: var(--border);
+      background: var(--raised);
+    }
+    .lib-picker[data-row] > .lib-pick-all[aria-busy] {
+      border-style: dashed;
+      border-color: var(--brand-accent);
+    }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary:not(.has-problem) {
+      width: 56px;
+    }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary:has(.lib-pick-zero) .lib-pick-description {
       display: none;
     }
-    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary .lib-pick-description {
-      display: inline;
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-zero {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      min-width: 1ch;
+    }
+    .lib-picker[data-row] .lib-pick-chip .logo {
+      width: 14px;
+      height: 14px;
+    }
+    /* Spread on row entry so the targets remain still between consecutive clicks. */
+    @media (prefers-reduced-motion: no-preference) {
+      .lib-picker[data-row] .lib-pick-chip {
+        transition:
+          translate var(--motion-surface) var(--ease-standard),
+          background var(--motion-feedback) var(--ease-standard),
+          border-color var(--motion-feedback) var(--ease-standard),
+          transform var(--motion-feedback) var(--ease-standard);
+      }
+      .library-rows
+        li:not(:hover, :focus-within)
+        .lib-picker[data-row]
+        .lib-pick-fan:has(:nth-child(10))
+        .lib-pick-chip {
+        translate: calc((var(--lib-size) - var(--lib-index) - 1) * 7px);
+      }
     }
     .lib-picker[data-row] .lib-pick-chip {
       flex: none;
@@ -415,7 +473,11 @@
       background: var(--raised);
     }
     .lib-picker[data-row] .lib-pick-chip[aria-pressed="true"] {
+      border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
       box-shadow: var(--elevation-raised);
+    }
+    .lib-picker[data-row] .lib-pick-chip:active:not([aria-disabled]) {
+      transform: scale(0.92);
     }
     .lib-picker[data-row] .lib-pick-chip:is(:hover, :focus-visible) .logo {
       opacity: 1;
@@ -433,7 +495,16 @@
       .lib-pick-summary .lib-pick-icon {
         display: inline-flex;
       }
+      .lib-pick-summary:not(.has-problem) {
+        width: auto;
+      }
       .lib-pick-short {
+        display: inline;
+      }
+      .lib-pick-summary .lib-pick-zero {
+        display: none;
+      }
+      .lib-pick-summary:has(.lib-pick-zero) .lib-pick-description {
         display: inline;
       }
       .lib-pick-summary:has(.lib-pick-short) .lib-pick-description {
