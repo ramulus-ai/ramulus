@@ -1086,6 +1086,7 @@ describe("Composer local-first Voice Dictation", () => {
       ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
       ttsLocalSpeakerId: 3,
       ttsVoice: null,
+      cloudStt: { preset: "volcengine", fallbackToLocal: true },
     },
     models: [
       {

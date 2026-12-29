@@ -524,14 +524,29 @@ async function transcribeQuickEntryAudio(input: {
       return { ok: false, code: "host_offline" };
     }
     const voiceStatus = await client.getVoiceStatus(AbortSignal.any([shutdown.signal, AbortSignal.timeout(5_000)]));
-    if (!voiceStatus.sherpaRuntime?.installed) {
-      return { ok: false, code: "no_engine" };
-    }
     const activeModel =
       voiceStatus.models.find((m) => m.installed && (m.active || m.id === voiceStatus.config.activeModelId)) ??
       voiceStatus.models.find((m) => m.installed);
-    if (!activeModel) {
-      return { ok: false, code: "no_model" };
+    const localReady = Boolean(voiceStatus.sherpaRuntime?.installed && activeModel);
+    const cloudReady = Boolean(voiceStatus.cloudStt?.ready);
+    const provider = voiceStatus.config.sttProvider;
+    const canFallbackLocal = voiceStatus.config.cloudStt?.fallbackToLocal !== false;
+
+    if (provider === "cloud_api") {
+      if (!cloudReady && !(canFallbackLocal && localReady)) {
+        return { ok: false, code: "no_model" };
+      }
+    } else if (provider === "auto") {
+      if (!localReady && !cloudReady) {
+        return { ok: false, code: voiceStatus.sherpaRuntime?.installed ? "no_model" : "no_engine" };
+      }
+    } else {
+      if (!voiceStatus.sherpaRuntime?.installed) {
+        return { ok: false, code: "no_engine" };
+      }
+      if (!activeModel) {
+        return { ok: false, code: "no_model" };
+      }
     }
     const result = await client.transcribeVoiceAudio(
       {
@@ -544,7 +559,11 @@ async function transcribeQuickEntryAudio(input: {
     );
     const text = typeof result.text === "string" ? result.text.trim() : "";
     if (!text) return { ok: false, code: "empty_transcript" };
-    return { ok: true, text, modelLabel: activeModel.id };
+    return {
+      ok: true,
+      text,
+      modelLabel: result.cloudModel ?? activeModel?.id ?? voiceStatus.cloudStt?.effectiveModel ?? "cloud",
+    };
   } catch (err) {
     return {
       ok: false,

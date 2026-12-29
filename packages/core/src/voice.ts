@@ -2,7 +2,7 @@
 // optional Edge Neural TTS and language-aware system speech fallback.
 import { z } from "zod";
 
-export const LocalSttEngine = z.enum(["sherpa_onnx", "whisper_cpp", "os_dictation"]);
+export const LocalSttEngine = z.enum(["sherpa_onnx", "whisper_cpp", "cloud_api", "os_dictation"]);
 export type LocalSttEngine = z.infer<typeof LocalSttEngine>;
 
 export const LocalSttModelKind = z.enum(["sense_voice", "whisper", "whisper_ggml", "x_asr", "qwen_asr", "fun_asr"]);
@@ -28,8 +28,213 @@ export type LocalSttModelTier = z.infer<typeof LocalSttModelTier>;
 export const VoiceDownloadMirror = z.enum(["official", "cn_mirror"]);
 export type VoiceDownloadMirror = z.infer<typeof VoiceDownloadMirror>;
 
-export const VoiceSttProvider = z.enum(["auto", "local_model", "os_dictation"]);
+export const VoiceSttProvider = z.enum(["auto", "local_model", "cloud_api", "os_dictation"]);
 export type VoiceSttProvider = z.infer<typeof VoiceSttProvider>;
+
+export const CloudSttPresetId = z.enum(["volcengine", "dashscope", "openai"]);
+export type CloudSttPresetId = z.infer<typeof CloudSttPresetId>;
+/** Presets retired after the Cloud Realtime STT contract was introduced. */
+export const RetiredCloudSttPresetId = z.enum(["siliconflow", "groq", "custom_openai"]);
+export type RetiredCloudSttPresetId = z.infer<typeof RetiredCloudSttPresetId>;
+export const CloudSttProtocol = z.enum(["volcengine_realtime", "dashscope_realtime", "openai_realtime"]);
+export type CloudSttProtocol = z.infer<typeof CloudSttProtocol>;
+
+/** Wire-level protocol families used by DashScope realtime speech models. */
+export const DashScopeModelProtocol = z.enum(["qwen_asr_session", "run_task_binary"]);
+export type DashScopeModelProtocol = z.infer<typeof DashScopeModelProtocol>;
+/** Backwards-friendly name for callers that group metadata with the STT catalog. */
+export const DashScopeSttModelProtocol = DashScopeModelProtocol;
+export type DashScopeSttModelProtocol = DashScopeModelProtocol;
+
+export const DashScopeModelTransport = z.enum(["json_base64", "binary_pcm"]);
+export type DashScopeModelTransport = z.infer<typeof DashScopeModelTransport>;
+export type DashScopeModelSampleRate = 8_000 | 16_000 | "any";
+export type DashScopeRegion = "cn-beijing" | "ap-southeast-1" | "eu-frankfurt";
+
+export interface DashScopeRealtimeModelDefinition {
+  readonly id: string;
+  readonly protocol: DashScopeModelProtocol;
+  readonly transport: DashScopeModelTransport;
+  /** DashScope WebSocket path relative to the configured service origin. */
+  readonly endpointSuffix: "/realtime" | "/inference";
+  /** `any` means the caller's canonical 16 kHz PCM is retained. */
+  readonly sampleRate: DashScopeModelSampleRate;
+  /** Whether the model accepts multiple sample rates, including the canonical 16 kHz path. */
+  readonly supportedSampleRates: readonly (8_000 | 16_000 | "any")[];
+  /** Whether result-generated/session text can replace an interim caption. */
+  readonly supportsInterim: boolean;
+  /** Qwen-Audio-ASR-Message requires this parameter for interim captions. */
+  readonly intermediateResultEnabled?: boolean;
+  readonly regions: readonly DashScopeRegion[];
+}
+
+/** Supported DashScope realtime ASR models and their wire contracts. */
+export const DASHSCOPE_REALTIME_MODELS = [
+  {
+    id: "qwen3-asr-flash-realtime",
+    protocol: "qwen_asr_session",
+    transport: "json_base64",
+    endpointSuffix: "/realtime",
+    sampleRate: 16_000,
+    supportedSampleRates: [8_000, 16_000],
+    supportsInterim: true,
+    regions: ["cn-beijing", "ap-southeast-1"],
+  },
+  {
+    id: "qwen-audio-3.1-asr-flash-streaming",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing", "ap-southeast-1"],
+  },
+  {
+    id: "qwen-audio-3.1-asr-flash-message",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: 16_000,
+    supportedSampleRates: [16_000],
+    supportsInterim: true,
+    intermediateResultEnabled: true,
+    regions: ["cn-beijing", "ap-southeast-1"],
+  },
+  {
+    id: "qwen-audio-3.0-asr-flash-streaming",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing", "ap-southeast-1", "eu-frankfurt"],
+  },
+  {
+    id: "fun-asr-realtime",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing", "ap-southeast-1"],
+  },
+  {
+    id: "fun-asr-realtime-2026-02-28",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+  {
+    id: "fun-asr-flash-8k-realtime",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: 8_000,
+    supportedSampleRates: [8_000],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+  {
+    id: "fun-asr-flash-8k-realtime-2026-01-28",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: 8_000,
+    supportedSampleRates: [8_000],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+  {
+    id: "paraformer-realtime-v2",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+  {
+    id: "paraformer-realtime-8k-v2",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: 8_000,
+    supportedSampleRates: [8_000],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+] as const satisfies readonly DashScopeRealtimeModelDefinition[];
+
+/** Alias used by settings/catalog consumers. */
+export const DASHSCOPE_STT_MODELS = DASHSCOPE_REALTIME_MODELS;
+
+export function getDashScopeRealtimeModel(model: string): DashScopeRealtimeModelDefinition | undefined {
+  const normalized = model.trim().toLowerCase();
+  return DASHSCOPE_REALTIME_MODELS.find((entry) => entry.id.toLowerCase() === normalized);
+}
+
+export const getDashScopeSttModel = getDashScopeRealtimeModel;
+
+export interface CloudSttPresetDef {
+  readonly id: CloudSttPresetId;
+  readonly protocol: CloudSttProtocol;
+  readonly defaultBaseUrl: string;
+  readonly defaultModel: string;
+  readonly cnDirect: boolean;
+  readonly supportsLanguage: boolean;
+  readonly streaming: true;
+  readonly optionalAppId?: boolean;
+  readonly suggestedModels: readonly string[];
+  readonly modelCatalog?: readonly DashScopeRealtimeModelDefinition[];
+}
+export const CLOUD_STT_PRESETS: readonly CloudSttPresetDef[] = [
+  {
+    id: "volcengine",
+    protocol: "volcengine_realtime",
+    defaultBaseUrl: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime",
+    defaultModel: "seed-asr-realtime-2.5-261225",
+    cnDirect: true,
+    supportsLanguage: false,
+    streaming: true,
+    suggestedModels: ["seed-asr-realtime-2.5-261225", "seed-asr-realtime-2.0"],
+  },
+  {
+    id: "dashscope",
+    protocol: "dashscope_realtime",
+    defaultBaseUrl: "wss://dashscope.aliyuncs.com/api-ws/v1",
+    defaultModel: "qwen3-asr-flash-realtime",
+    cnDirect: true,
+    supportsLanguage: true,
+    streaming: true,
+    suggestedModels: DASHSCOPE_REALTIME_MODELS.map((model) => model.id),
+    modelCatalog: DASHSCOPE_REALTIME_MODELS,
+  },
+  {
+    id: "openai",
+    protocol: "openai_realtime",
+    defaultBaseUrl: "wss://api.openai.com/v1/realtime?intent=transcription",
+    defaultModel: "gpt-live-transcribe",
+    cnDirect: false,
+    supportsLanguage: true,
+    streaming: true,
+    suggestedModels: ["gpt-live-transcribe"],
+  },
+] as const;
+export function getCloudSttPreset(id: CloudSttPresetId): CloudSttPresetDef {
+  const preset = CLOUD_STT_PRESETS.find((entry) => entry.id === id);
+  if (preset) return preset;
+  const first = CLOUD_STT_PRESETS[0];
+  if (!first) throw new Error("Cloud STT preset catalog is empty");
+  return first;
+}
 
 export const VoiceTtsProvider = z.enum(["edge_neural", "local_neural", "system"]);
 export type VoiceTtsProvider = z.infer<typeof VoiceTtsProvider>;
@@ -154,6 +359,8 @@ export type SherpaRuntimeStatus = z.infer<typeof SherpaRuntimeStatus>;
 export const VOICE_VOCABULARY_ACCEPT = "application/vnd.ramulus.voice.v4+json";
 export const VOICE_KOKORO_ACCEPT = "application/vnd.ramulus.voice.v3+json";
 export const VOICE_CATALOG_ACCEPT = "application/vnd.ramulus.voice.v2+json";
+export const VOICE_CLOUD_STT_ACCEPT = "application/vnd.ramulus.voice.v4+json;v=5";
+export const VOICE_ACCEPT_HEADER = `${VOICE_CLOUD_STT_ACCEPT},${VOICE_KOKORO_ACCEPT},${VOICE_CATALOG_ACCEPT},*/*`;
 export function extendedSttModel(id: string | null) {
   return id === "x-asr-160ms" || id === "qwen3-asr-0.6b";
 }
@@ -266,11 +473,29 @@ export const DEFAULT_VOICE_TERMS: readonly VoiceTerm[] = [
 
 export const DictationChunk = z.object({
   session: z.string().uuid(),
-  index: z.number().int().min(0).max(512),
+  index: z.number().int().min(0).max(2048),
   final: z.boolean(),
   pcm: z.string().max(256000).base64(),
 });
 export type DictationChunk = z.infer<typeof DictationChunk>;
+
+/** Cancels a live preview without sending another audio delta. */
+export const DictationPreviewDiscard = z.object({ session: z.string().uuid() });
+export type DictationPreviewDiscard = z.infer<typeof DictationPreviewDiscard>;
+
+const CloudSttPresetOverride = z.object({ baseUrl: z.string().trim().optional(), model: z.string().trim().optional() });
+const CloudSttConfig = z
+  .object({
+    preset: CloudSttPresetId.default("volcengine"),
+    fallbackToLocal: z.boolean().default(true),
+    presets: z.partialRecord(CloudSttPresetId, CloudSttPresetOverride).optional(),
+  })
+  .default({ preset: "volcengine", fallbackToLocal: true });
+const CloudSttConfigUpdate = z.object({
+  preset: CloudSttPresetId.optional(),
+  fallbackToLocal: z.boolean().optional(),
+  presets: z.partialRecord(CloudSttPresetId, CloudSttPresetOverride).optional(),
+});
 
 const voiceConfigFields = z.object({
   sttProvider: VoiceSttProvider,
@@ -295,6 +520,7 @@ const voiceConfigFields = z.object({
   ttsQwenKeepWarm: z.boolean().optional(),
   /** Optional explicit OS/browser speechSynthesis voice name when `ttsProvider === "system"`. */
   ttsVoice: z.string().trim().max(160).nullable(),
+  cloudStt: CloudSttConfig,
 });
 
 export const VoiceConfig = voiceConfigFields.extend({
@@ -313,7 +539,11 @@ export const VoiceConfig = voiceConfigFields.extend({
 export type VoiceConfig = z.infer<typeof VoiceConfig>;
 
 // A settings update only contains explicit edits. Stored configuration supplies defaults on read.
-export const VoiceConfigUpdate = voiceConfigFields.partial();
+export const VoiceConfigUpdate = voiceConfigFields.partial().extend({
+  cloudStt: CloudSttConfigUpdate.optional(),
+  cloudSttApiKey: z.string().nullable().optional(),
+  cloudSttAppId: z.string().nullable().optional(),
+});
 export type VoiceConfigUpdate = z.infer<typeof VoiceConfigUpdate>;
 
 export function usesKokoroDefaults(config: VoiceConfig): boolean {
@@ -335,6 +565,20 @@ export function isLocalTtsActive(config: VoiceConfig, id: LocalTtsModelId): bool
   );
 }
 
+export const CloudSttStatus = z.object({
+  supported: z.literal(true),
+  configured: z.boolean(),
+  ready: z.boolean(),
+  apiKeyHint: z.string().nullable(),
+  appIdHint: z.string().nullable().optional(),
+  appIdConfigured: z.boolean(),
+  configuredPresets: z.array(CloudSttPresetId),
+  effectivePreset: CloudSttPresetId,
+  effectiveBaseUrl: z.string(),
+  effectiveModel: z.string(),
+});
+export type CloudSttStatus = z.infer<typeof CloudSttStatus>;
+
 export const LocalVoiceStatus = z.object({
   /** Host supports aliases and 500 entries. Absent on pre-v4 Hosts. */
   extendedVocabulary: z.boolean().optional(),
@@ -342,6 +586,7 @@ export const LocalVoiceStatus = z.object({
   livePreviewReady: z.boolean().optional(),
   incrementalDictation: z.boolean().optional(),
   config: VoiceConfig,
+  cloudStt: CloudSttStatus.optional(),
   models: z
     .array(LocalSttModelStatus.or(z.object({ id: RetiredSttModelId }).transform(() => null)))
     .transform((models) => models.filter((model) => model !== null)),
@@ -361,8 +606,29 @@ export const VoiceTranscribeResult = z.object({
   durationMs: z.number().int().nonnegative(),
   engine: LocalSttEngine,
   modelId: responseSttModelId,
+  cloudProvider: CloudSttPresetId.nullable().optional(),
+  cloudModel: z.string().nullable().optional(),
 });
 export type VoiceTranscribeResult = z.infer<typeof VoiceTranscribeResult>;
+
+export const CloudSttTestRequest = z.object({
+  preset: CloudSttPresetId.optional(),
+  baseUrl: z.string().trim().optional(),
+  model: z.string().trim().optional(),
+  apiKey: z.string().optional(),
+  appId: z.string().optional(),
+});
+export type CloudSttTestRequest = z.infer<typeof CloudSttTestRequest>;
+export const CloudSttTestResult = z.object({
+  ok: z.boolean(),
+  latencyMs: z.number().int().nonnegative(),
+  preset: CloudSttPresetId,
+  model: z.string(),
+  code: z.string().optional(),
+  message: z.string(),
+  detail: z.string().optional(),
+});
+export type CloudSttTestResult = z.infer<typeof CloudSttTestResult>;
 
 export const VoiceSynthesizeRequest = z.object({
   text: z.string().trim().min(1).max(6_000),
@@ -562,6 +828,7 @@ export const LOCAL_TTS_MODELS: readonly LocalTtsModelSpec[] = [
 
 export const VoiceRoutes = {
   preview: "/api/voice/preview",
+  discardPreview: "/api/voice/preview/discard",
   prepare: "/api/voice/prepare",
   status: "/api/voice/status",
   config: "/api/voice/config",
@@ -572,4 +839,5 @@ export const VoiceRoutes = {
   deleteTtsModel: (id: string) => `/api/voice/tts-models/${encodeURIComponent(id)}`,
   transcribe: "/api/voice/transcribe",
   synthesize: "/api/voice/synthesize",
+  testCloudStt: "/api/voice/cloud/test",
 } as const;

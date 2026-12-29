@@ -1,7 +1,9 @@
 import {
   type InviteRequest,
   type Receipt,
+  VOICE_ACCEPT_HEADER,
   VOICE_CATALOG_ACCEPT,
+  VOICE_CLOUD_STT_ACCEPT,
   VOICE_KOKORO_ACCEPT,
   VOICE_VOCABULARY_ACCEPT,
 } from "@ramulus/core";
@@ -1354,6 +1356,10 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     ttsLocalModelId: "kokoro-int8-multi-lang-v1_1" as const,
     ttsLocalSpeakerId: 3,
     ttsVoice: null,
+    cloudStt: {
+      preset: "volcengine" as const,
+      fallbackToLocal: true,
+    },
   };
 
   const sampleVoiceStatus = {
@@ -1397,6 +1403,37 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     expect(new Headers(calls[2]?.headers).get("accept")).not.toBe("audio/mpeg, audio/wav;q=0.8");
   });
 
+  it("serializes a typed Cloud preview discard request with the operator headers", async () => {
+    const session = crypto.randomUUID();
+    const calls: Array<{ url: string; method: string; auth: string; accept: string; body: unknown }> = [];
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:4317",
+      token: "op",
+      fetch: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        calls.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          auth: headers.get("authorization") ?? "",
+          accept: headers.get("accept") ?? "",
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        return Response.json({ ok: true });
+      },
+    });
+
+    await expect(client.discardVoicePreview!(session)).resolves.toEqual({ ok: true });
+    expect(calls).toEqual([
+      {
+        url: "http://127.0.0.1:4317/api/voice/preview/discard",
+        method: "POST",
+        auth: "Ramulus-Host op",
+        accept: VOICE_ACCEPT_HEADER,
+        body: { session },
+      },
+    ]);
+  });
+
   it("avoids lossy vocabulary writes to older Hosts and reuses advertised support", async () => {
     const terms = [{ term: "issue", aliases: ["衣袖"] }];
     const calls: string[] = [];
@@ -1435,11 +1472,22 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
 
         if (url.endsWith("/api/voice/status")) {
           const accept = new Headers(init?.headers).get("accept");
+          expect(accept).toBe(VOICE_ACCEPT_HEADER);
           expect(new TextEncoder().encode(accept ?? "").byteLength).toBeLessThanOrEqual(128);
+          expect(accept).toContain(VOICE_CLOUD_STT_ACCEPT);
           expect(accept).toContain(VOICE_VOCABULARY_ACCEPT);
           expect(accept).toContain(VOICE_CATALOG_ACCEPT);
           expect(accept).toContain(VOICE_KOKORO_ACCEPT);
           return Response.json(sampleVoiceStatus);
+        }
+        if (url.endsWith("/api/voice/cloud/test")) {
+          return Response.json({
+            ok: true,
+            latencyMs: 120,
+            preset: "volcengine",
+            model: "seed-asr-realtime-2.5-261225",
+            message: "Connected (120 ms).",
+          });
         }
         if (url.endsWith("/api/voice/prepare")) return Response.json({ ok: true });
         if (url.endsWith("/api/voice/config")) {
@@ -1484,6 +1532,13 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     });
 
     await expect(client.getVoiceStatus!()).resolves.toEqual(sampleVoiceStatus);
+    await expect(client.testCloudStt!({ preset: "volcengine" })).resolves.toEqual({
+      ok: true,
+      latencyMs: 120,
+      preset: "volcengine",
+      model: "seed-asr-realtime-2.5-261225",
+      message: "Connected (120 ms).",
+    });
     await expect(client.prepareVoiceDictation!()).resolves.toBe(true);
     await expect(client.updateVoiceConfig!({ mirror: "cn_mirror", ttsRate: 1.25 })).resolves.toEqual({
       ...sampleVoiceConfig,
@@ -1517,6 +1572,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4317/api/voice/status",
+      "POST http://127.0.0.1:4317/api/voice/cloud/test",
       "POST http://127.0.0.1:4317/api/voice/prepare",
       "PUT http://127.0.0.1:4317/api/voice/config",
       "POST http://127.0.0.1:4317/api/voice/runtime/install",

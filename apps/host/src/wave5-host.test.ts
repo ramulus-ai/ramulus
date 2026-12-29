@@ -3,7 +3,8 @@
 // ChatGPT/Claude import, AES-256-GCM encrypted backup/restore, and approval riskView persistence.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import type { Server } from "node:http";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
@@ -18,6 +19,7 @@ import {
   QWEN_TTS_MODEL_ID,
   Routes,
   UsageRoutes,
+  VOICE_ACCEPT_HEADER,
   VOICE_CATALOG_ACCEPT,
   VOICE_KOKORO_ACCEPT,
   VOICE_TERMS_MAX,
@@ -26,6 +28,7 @@ import {
   VoiceTranscribeResult,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import { executeCommand } from "./application/commands.ts";
 import { createHost, type HostInstance, type HostOptions } from "./host.ts";
 import { createApp } from "./server.ts";
@@ -43,6 +46,55 @@ interface Harness {
 }
 
 const harnesses: Harness[] = [];
+const cleanupCallbacks: Array<() => Promise<void> | void> = [];
+
+async function startMockCloudSttServer(options: { runTaskEmptyAudio?: boolean } = {}) {
+  const server = createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets = new Set<import("ws").WebSocket>();
+  server.on("upgrade", (request, socket, head) => {
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      sockets.add(ws);
+      ws.on("close", () => sockets.delete(ws));
+      ws.on("message", (raw, isBinary) => {
+        if (isBinary) return;
+        const message = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+        const action =
+          message.header && typeof message.header === "object"
+            ? (message.header as Record<string, unknown>).action
+            : undefined;
+        if (options.runTaskEmptyAudio && action === "run-task") {
+          ws.send(JSON.stringify({ header: { name: "task-started" } }));
+          return;
+        }
+        if (options.runTaskEmptyAudio && action === "finish-task") {
+          ws.send(
+            JSON.stringify({
+              header: { name: "task-failed", code: "EmptyAudio", message: "The audio data is empty." },
+            }),
+          );
+          return;
+        }
+        if (message.type !== "input_audio_buffer.commit") return;
+        ws.send(
+          JSON.stringify({
+            type: "conversation.item.input_audio_transcription.completed",
+            transcript: "cloud transcript ok",
+          }),
+        );
+      });
+    });
+  });
+  await new Promise<void>((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+  const port = (server.address() as AddressInfo).port;
+  const close = async () => {
+    for (const ws of sockets) ws.close();
+    await new Promise<void>((resolvePromise) => wss.close(() => resolvePromise()));
+    await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+  };
+  cleanupCallbacks.push(close);
+  return { baseUrl: `ws://127.0.0.1:${port}/v1` };
+}
 
 async function startHarness(opts: { hostOptions?: Partial<HostOptions>; now?: () => number } = {}): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "ramulus-wave5-"));
@@ -102,6 +154,10 @@ afterEach(async () => {
   while (harnesses.length > 0) {
     const h = harnesses.pop();
     if (h) await h.close().catch(() => {});
+  }
+  while (cleanupCallbacks.length > 0) {
+    const cleanup = cleanupCallbacks.pop();
+    if (cleanup) await Promise.resolve(cleanup()).catch(() => {});
   }
 });
 
@@ -606,6 +662,172 @@ describe("Wave 5 Host Backend", () => {
     });
     expect(tooMany.status).toBe(400);
     expect(h.host.voice.getConfig().terms).toEqual(large);
+  });
+
+  it("discards a preview through the authenticated owner route", async () => {
+    const h = await startHarness();
+    const session = crypto.randomUUID();
+    const discard = vi.spyOn(h.host.voice, "discardPreview").mockImplementation(() => {});
+    const response = await fetch(h.origin + VoiceRoutes.discardPreview, {
+      method: "POST",
+      headers: { ...h.operator, "content-type": "application/json" },
+      body: JSON.stringify({ session }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ ok: true });
+    expect(discard).toHaveBeenCalledOnce();
+    expect(discard).toHaveBeenCalledWith("local-operator", session);
+  });
+
+  it("serves Cloud STT config/test routes with no-store, read-only redaction, and v4 Accept downgrade", async () => {
+    const cloud = await startMockCloudSttServer();
+    const h = await startHarness();
+    const v5Headers = { ...h.operator, accept: VOICE_ACCEPT_HEADER, "content-type": "application/json" };
+    const v4Headers = { ...h.operator, accept: VOICE_VOCABULARY_ACCEPT, "content-type": "application/json" };
+
+    const putRes = await fetch(h.origin + VoiceRoutes.config, {
+      method: "PUT",
+      headers: v5Headers,
+      body: JSON.stringify({
+        sttProvider: "cloud_api",
+        cloudStt: {
+          preset: "openai",
+          presets: {
+            openai: { baseUrl: cloud.baseUrl, model: "gpt-live-transcribe" },
+          },
+        },
+        cloudSttApiKey: "pk-secret-route-key-8899",
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    expect(putRes.headers.get("cache-control")).toBe("no-store");
+    const putJson = await putRes.json();
+    expect(JSON.stringify(putJson)).not.toContain("pk-secret-route-key-8899");
+
+    // Operator v5 status exposes masked hint & effective private baseUrl.
+    const statusV5 = await fetch(h.origin + VoiceRoutes.status, { headers: v5Headers });
+    expect(statusV5.status).toBe(200);
+    expect(statusV5.headers.get("cache-control")).toBe("no-store");
+    const statusV5Json = LocalVoiceStatus.parse(await statusV5.json());
+    expect(statusV5Json.config.sttProvider).toBe("cloud_api");
+    expect(statusV5Json.cloudStt?.ready).toBe(true);
+    expect(statusV5Json.cloudStt?.apiKeyHint).toBe("pk-…8899");
+    expect(statusV5Json.cloudStt?.effectiveBaseUrl).toBe(cloud.baseUrl);
+
+    // Malformed input must never start a probe using stored credentials.
+    const invalid = await fetch(h.origin + VoiceRoutes.testCloudStt, {
+      method: "POST",
+      headers: v5Headers,
+      body: "{",
+    });
+    expect(invalid.status).toBe(400);
+
+    // Operator testCloudStt succeeds with no-store.
+    const testRes = await fetch(h.origin + VoiceRoutes.testCloudStt, {
+      method: "POST",
+      headers: v5Headers,
+      body: JSON.stringify({}),
+    });
+    expect(testRes.status).toBe(200);
+    expect(testRes.headers.get("cache-control")).toBe("no-store");
+    const testJson = (await testRes.json()) as { ok: boolean; preset: string; model: string };
+    expect(testJson.ok).toBe(true);
+    expect(testJson.preset).toBe("openai");
+
+    // Read-only device grant redacts key hint & custom baseUrl and cannot run cloud test.
+    const ws = h.host.repo.workspaces()[0]!;
+    const invite = h.host.devices.issue({
+      scope: "selected_workspaces",
+      workspaceIds: [ws.id],
+      capabilities: ["read"],
+      relay: false,
+    });
+    const deviceToken = await redeemDevice(h.host.devices, invite, "Voice Reader");
+    const roHeaders = {
+      authorization: `Ramulus-Device ${deviceToken}`,
+      "x-ramulus-host": h.host.hostId,
+      "x-ramulus-epoch": h.host.identity.identity.dataEpoch,
+      accept: VOICE_ACCEPT_HEADER,
+      "content-type": "application/json",
+    };
+    const roStatus = await (await fetch(h.origin + VoiceRoutes.status, { headers: roHeaders })).json();
+    expect(roStatus.cloudStt?.apiKeyHint).toBeNull();
+    expect(roStatus.cloudStt?.effectiveBaseUrl).toBe("wss://api.openai.com/v1/realtime?intent=transcription");
+    expect(roStatus.config?.cloudStt?.presets).toBeUndefined();
+    const roTest = await fetch(h.origin + VoiceRoutes.testCloudStt, {
+      method: "POST",
+      headers: roHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(roTest.status).toBe(403);
+
+    // Legacy v4 client receives downgraded sttProvider, no cloudStt block, and downgraded transcribe engine.
+    const statusV4 = await (await fetch(h.origin + VoiceRoutes.status, { headers: v4Headers })).json();
+    expect(statusV4.config.sttProvider).toBe("auto");
+    expect(statusV4.config.cloudStt).toBeUndefined();
+    expect(statusV4.cloudStt).toBeUndefined();
+
+    const silentWav = Buffer.alloc(44 + 3200);
+    silentWav.write("RIFF", 0, "ascii");
+    silentWav.writeUInt32LE(36 + 3200, 4);
+    silentWav.write("WAVEfmt ", 8, "ascii");
+    silentWav.writeUInt32LE(16, 16);
+    silentWav.writeUInt16LE(1, 20);
+    silentWav.writeUInt16LE(1, 22);
+    silentWav.writeUInt32LE(16_000, 24);
+    silentWav.writeUInt32LE(32_000, 28);
+    silentWav.writeUInt16LE(2, 32);
+    silentWav.writeUInt16LE(16, 34);
+    silentWav.write("data", 36, "ascii");
+    silentWav.writeUInt32LE(3200, 40);
+
+    const transcribeV4 = await (
+      await fetch(h.origin + VoiceRoutes.transcribe, {
+        method: "POST",
+        headers: v4Headers,
+        body: JSON.stringify({ audioBase64: silentWav.toString("base64"), mime: "audio/wav" }),
+      })
+    ).json();
+    expect(transcribeV4.engine).toBe("sherpa_onnx");
+    expect(transcribeV4.modelId).toBeNull();
+    expect(transcribeV4.text).toBe("cloud transcript ok");
+  });
+
+  it("reports an authenticated DashScope run-task EmptyAudio probe as a redacted connection success over HTTP", async () => {
+    const cloud = await startMockCloudSttServer({ runTaskEmptyAudio: true });
+    const h = await startHarness();
+    const key = "sk-ws-http-empty-audio-secret-4455";
+    const headers = { ...h.operator, accept: VOICE_ACCEPT_HEADER, "content-type": "application/json" };
+
+    const putRes = await fetch(h.origin + VoiceRoutes.config, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        sttProvider: "cloud_api",
+        cloudStt: {
+          preset: "dashscope",
+          presets: { dashscope: { baseUrl: cloud.baseUrl, model: "fun-asr-realtime" } },
+        },
+        cloudSttApiKey: key,
+      }),
+    });
+    expect(putRes.status).toBe(200);
+
+    const response = await fetch(h.origin + VoiceRoutes.testCloudStt, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const result = (await response.json()) as { ok: boolean; message: string };
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain("Connected and authenticated");
+    expect(result.message).toContain("EmptyAudio");
+    expect(result.message).toContain("Composer microphone");
+    expect(result.message).not.toContain(key);
   });
 
   describe("4. Usage Analytics & Monthly Budget Alerts", () => {

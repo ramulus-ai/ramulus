@@ -8448,6 +8448,14 @@ export function createHostDirectoryStore(
       }
       return target.store.client.getVoiceStatus(signal);
     },
+    async discardVoicePreview(session, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.discardVoicePreview) {
+        throw new HostRequestError(404, "voice_unavailable", "Voice is unavailable on this Host");
+      }
+      return target.store.client.discardVoicePreview(session, signal);
+    },
     async updateVoiceConfig(patch, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -8455,6 +8463,14 @@ export function createHostDirectoryStore(
         throw new HostRequestError(404, "voice_unavailable", "Voice is unavailable on this Host");
       }
       return target.store.client.updateVoiceConfig(patch, signal);
+    },
+    async testCloudStt(input, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.testCloudStt) {
+        throw new HostRequestError(404, "voice_unavailable", "Cloud STT testing is unavailable on this Host");
+      }
+      return target.store.client.testCloudStt(input, signal);
     },
     async installVoiceRuntime(mirror, signal, opts) {
       const target = activePrimaryEntry();

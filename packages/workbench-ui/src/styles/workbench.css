@@ -2302,6 +2302,12 @@
   background: color-mix(in oklab, var(--status-attention) 7%, var(--raised));
   border-color: color-mix(in oklab, var(--status-attention) 26%, var(--hairline));
 }
+/* Active dictation shares the host surface. Keep the recording telemetry visible
+   without adding a dark slab around the locked controls. */
+.composer-voice-status.voice-dock[data-state]:not([data-state="error"]) {
+  background: transparent;
+  box-shadow: none;
+}
 .voice-dock-lead {
   display: inline-flex;
   align-items: center;

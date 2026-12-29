@@ -45,6 +45,7 @@ import {
   CloudClaimRequest,
   CloudDevicePollRequest,
   CloudLocalSessionRequest,
+  CloudSttTestRequest,
   CloudUnbindRequest,
   Command,
   type CompanionStreamPhase,
@@ -65,6 +66,7 @@ import {
   DataPortabilityRoutes,
   type DeviceGrant,
   DictationChunk,
+  DictationPreviewDiscard,
   DirectIceBatch,
   DirectOffer,
   decodeTerminalClientPacket,
@@ -81,6 +83,7 @@ import {
   GenuiPublishInput,
   type GitCloneProgressEvent,
   GlobalFileChange,
+  getCloudSttPreset,
   type HistoryIndexStreamEvent,
   HOST_MAINTENANCE_PATH,
   HostAccessRoutes,
@@ -199,6 +202,7 @@ import {
   UserPreferencesDocument,
   UserPreferencesPatch,
   VOICE_CATALOG_ACCEPT,
+  VOICE_CLOUD_STT_ACCEPT,
   VOICE_KOKORO_ACCEPT,
   VOICE_VOCABULARY_ACCEPT,
   type VoiceConfig,
@@ -10455,42 +10459,81 @@ export function createApp(
     };
   };
   // Older SDKs validate model IDs with a closed enum. Keep their response shape usable.
+  const supportsCloudStt = (c: Context<HostEnv>) => Boolean(c.req.header("accept")?.includes(VOICE_CLOUD_STT_ACCEPT));
   const supportsVocabulary = (c: Context<HostEnv>) => c.req.header("accept")?.includes(VOICE_VOCABULARY_ACCEPT);
   const supportsKokoroPair = (c: Context<HostEnv>) =>
     supportsVocabulary(c) || c.req.header("accept")?.includes(VOICE_KOKORO_ACCEPT);
   const extendedVoice = (c: Context<HostEnv>) =>
     supportsKokoroPair(c) || c.req.header("accept")?.includes(VOICE_CATALOG_ACCEPT);
   const voiceConfigFor = (c: Context<HostEnv>, config: VoiceConfig) => {
-    const { terms, ...rest } = config;
+    const { terms, cloudStt, ...rest } = config;
+    const cloudSupported = supportsCloudStt(c);
+    const isAdmin = !requireVoiceAdmin(c);
+    const safeCloudStt =
+      cloudSupported && cloudStt
+        ? isAdmin
+          ? cloudStt
+          : {
+              preset: cloudStt.preset,
+              fallbackToLocal: cloudStt.fallbackToLocal,
+            }
+        : undefined;
     return {
       ...rest,
+      sttProvider: !cloudSupported && config.sttProvider === "cloud_api" ? "auto" : config.sttProvider,
+      ...(safeCloudStt ? { cloudStt: safeCloudStt } : {}),
       ttsLocalModelId:
         !supportsKokoroPair(c) && config.ttsLocalModelId === KOKORO_EN_TTS_MODEL_ID ? null : config.ttsLocalModelId,
-      ...(terms &&
-      extendedVoice(c) &&
-      !requireVoiceAdmin(c) &&
-      (supportsVocabulary(c) || !requiresExtendedVocabulary(terms))
+      ...(terms && extendedVoice(c) && isAdmin && (supportsVocabulary(c) || !requiresExtendedVocabulary(terms))
         ? { terms }
         : {}),
       activeModelId: !extendedVoice(c) && extendedSttModel(config.activeModelId) ? null : config.activeModelId,
     };
   };
-  const voiceStatusFor = (c: Context<HostEnv>, status: LocalVoiceStatus) => ({
-    ...status,
-    extendedVocabulary: true,
-    config: voiceConfigFor(c, status.config),
-    ttsModels: supportsKokoroPair(c)
-      ? status.ttsModels
-      : status.ttsModels.filter((m) => m.id !== KOKORO_EN_TTS_MODEL_ID),
-    models: extendedVoice(c) ? status.models : status.models.filter((m) => !extendedSttModel(m.id)),
-  });
-  const transcriptionFor = (c: Context<HostEnv>, result: VoiceTranscribeResult) =>
-    !extendedVoice(c) && extendedSttModel(result.modelId) ? { ...result, modelId: null } : result;
+  const voiceStatusFor = (c: Context<HostEnv>, status: LocalVoiceStatus) => {
+    const { cloudStt, ...rest } = status;
+    const cloudSupported = supportsCloudStt(c);
+    const isAdmin = !requireVoiceAdmin(c);
+    const redactedCloudStt =
+      cloudSupported && cloudStt
+        ? isAdmin
+          ? cloudStt
+          : {
+              ...cloudStt,
+              apiKeyHint: null,
+              appIdHint: null,
+              effectiveBaseUrl: getCloudSttPreset(cloudStt.effectivePreset).defaultBaseUrl,
+            }
+        : undefined;
+    return {
+      ...rest,
+      ...(redactedCloudStt ? { cloudStt: redactedCloudStt } : {}),
+      extendedVocabulary: true,
+      config: voiceConfigFor(c, status.config),
+      ttsModels: supportsKokoroPair(c)
+        ? status.ttsModels
+        : status.ttsModels.filter((m) => m.id !== KOKORO_EN_TTS_MODEL_ID),
+      models: extendedVoice(c) ? status.models : status.models.filter((m) => !extendedSttModel(m.id)),
+    };
+  };
+  const transcriptionFor = (c: Context<HostEnv>, result: VoiceTranscribeResult) => {
+    if (!supportsCloudStt(c) && result.engine === "cloud_api") {
+      return {
+        text: result.text,
+        language: result.language,
+        durationMs: result.durationMs,
+        engine: "sherpa_onnx" as const,
+        modelId: null,
+      };
+    }
+    return !extendedVoice(c) && extendedSttModel(result.modelId) ? { ...result, modelId: null } : result;
+  };
   app.get(VoiceRoutes.status, (c) => {
     c.header("cache-control", "no-store");
     return c.json(voiceStatusFor(c, host.voice.getStatus()));
   });
   app.put(VoiceRoutes.config, limitBody(VOICE_CONFIG_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
     const denied = requireVoiceAdmin(c);
     if (denied) return denied;
     const parsed = VoiceConfigUpdate.safeParse(await c.req.json().catch(() => null));
@@ -10503,6 +10546,15 @@ export function createApp(
       return fail(c, 409, "voice_vocabulary_upgrade_required", "Update the client before editing this vocabulary");
     }
     return c.json(voiceConfigFor(c, host.voice.updateConfig(parsed.data)));
+  });
+  app.post(VoiceRoutes.testCloudStt, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const denied = requireVoiceAdmin(c);
+    if (denied) return denied;
+    const parsed = CloudSttTestRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", formatZodIssue(parsed.error, "Invalid cloud STT test request"));
+    const result = await host.voice.testCloudStt(parsed.data, c.req.raw.signal);
+    return c.json(result);
   });
   app.post(VoiceRoutes.installRuntime, limitBody(CONTROL_BODY_BYTES), async (c) => {
     const denied = requireVoiceAdmin(c);
@@ -10600,14 +10652,24 @@ export function createApp(
     }
     return null;
   };
+  const voiceOwner = (c: Context<HostEnv>) => c.get("access")?.authorityId ?? "local-operator";
   app.post(VoiceRoutes.preview, limitBody(260000), async (c) => {
     const denied = requireTranscription(c);
     if (denied) return denied;
     const parsed = DictationChunk.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid preview audio");
-    const text = await host.voice.previewDictation(grantOf(c)?.id ?? "local", parsed.data, c.req.raw.signal);
+    const text = await host.voice.previewDictation(voiceOwner(c), parsed.data, c.req.raw.signal);
     c.header("cache-control", "no-store");
     return c.json({ text });
+  });
+  app.post(VoiceRoutes.discardPreview, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const denied = requireTranscription(c);
+    if (denied) return denied;
+    const parsed = DictationPreviewDiscard.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid preview discard request");
+    host.voice.discardPreview(voiceOwner(c), parsed.data.session);
+    c.header("cache-control", "no-store");
+    return c.json({ ok: true });
   });
   app.post(VoiceRoutes.prepare, limitBody(CONTROL_BODY_BYTES), async (c) => {
     const denied = requireTranscription(c);

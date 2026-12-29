@@ -92,9 +92,9 @@ export function VoiceDictationBar({
   useLayoutEffect(() => {
     const caption = captionRef.current;
     if (!caption || !voice.interimText) return;
-    if (!compact) caption.scrollLeft = caption.scrollWidth;
+    caption.scrollLeft = caption.scrollWidth;
     caption.scrollTop = caption.scrollHeight;
-  }, [voice.interimText, compact]);
+  }, [voice.interimText]);
 
   if (voice.phase === "idle") return null;
 
@@ -103,12 +103,7 @@ export function VoiceDictationBar({
   const isTranscribing = voice.phase === "transcribing";
   const isError = voice.phase === "error";
 
-  const targetBadge =
-    voice.isRemoteTarget && voice.targetHostName
-      ? voice.targetModelLabel
-        ? `${voice.targetHostName} · ${voice.targetModelLabel}`
-        : voice.targetHostName
-      : voice.targetModelLabel;
+  const targetBadge = voice.isRemoteTarget && voice.targetHostName ? voice.targetHostName : null;
 
   const statusText = isStarting
     ? t("chat.dictateStarting")
@@ -117,7 +112,8 @@ export function VoiceDictationBar({
         ? t("chat.dictateTranscribingHost", { host: voice.targetHostName })
         : t("chat.dictateTranscribing")
       : isListening
-        ? voice.interimText || (voice.silenceWarning ? t("chat.dictateSilenceHint") : t("chat.dictating"))
+        ? voice.interimText ||
+          (!voice.isStreaming ? (voice.silenceWarning ? t("chat.dictateSilenceHint") : t("chat.dictating")) : "")
         : (voice.error?.message ?? "");
 
   const doneLabel = voice.mode === "os_dictation" ? t("chat.dictateStop") : t("chat.dictateDone");
@@ -141,7 +137,7 @@ export function VoiceDictationBar({
   // Mobile / compact active dictation: dedicated single-row acoustic capsule with Cancel on the far left,
   // live waveform + timer centered, and primary Done pill on the far right (zero accidental cross-taps).
   if (compact && !isError) {
-    const showCaption = isListening && Boolean(voice.interimText || voice.silenceWarning);
+    const showCaption = isListening && Boolean(voice.interimText || (!voice.isStreaming && voice.silenceWarning));
     return (
       <div
         className="composer-voice-status voice-dock is-compact is-mobile-stage"
@@ -152,7 +148,15 @@ export function VoiceDictationBar({
       >
         {showCaption ? (
           <div className={`voice-dock-caption${voice.interimText ? " is-interim" : ""}`}>
-            <span ref={captionRef} className="voice-dock-caption-text">
+            <span
+              ref={captionRef}
+              className={`voice-dock-caption-text${voice.interimText ? " voice-dock-text is-interim" : ""}`}
+              style={
+                voice.interimText
+                  ? { overflowX: "auto", overflowY: "hidden", whiteSpace: "nowrap", textOverflow: "clip" }
+                  : undefined
+              }
+            >
               {statusText}
             </span>
           </div>
@@ -230,7 +234,14 @@ export function VoiceDictationBar({
         }}
       />
 
-      <div className="voice-dock-lead">
+      <div
+        className="voice-dock-lead"
+        style={
+          isListening && voice.isStreaming && !voice.interimText
+            ? { borderInlineEnd: "none", paddingInlineEnd: 0 }
+            : undefined
+        }
+      >
         {isListening ? (
           <>
             <span className="voice-pulse-dot" aria-hidden="true" />
@@ -251,9 +262,19 @@ export function VoiceDictationBar({
         )}
       </div>
 
-      <span ref={captionRef} className={`voice-dock-text${isListening && voice.interimText ? " is-interim" : ""}`}>
-        {statusText}
-      </span>
+      {statusText ? (
+        <span
+          ref={captionRef}
+          className={`voice-dock-text${isListening && voice.interimText ? " is-interim" : ""}`}
+          style={
+            isListening && voice.interimText
+              ? { overflowX: "auto", overflowY: "hidden", whiteSpace: "nowrap", textOverflow: "clip" }
+              : undefined
+          }
+        >
+          {statusText}
+        </span>
+      ) : null}
 
       {!isError && targetBadge ? (
         <span className="voice-dock-target" title={targetBadge}>

@@ -188,6 +188,10 @@ For the local Host, set `RAMULUS_HOST_URL` to its loopback HTTP or HTTPS origin 
 
 Nightly builds use the separate `ramulus-nightly` command, the `~/.ramulus-nightly` product home, its own `spaces/` directory and loopback port `24784`. Set `RAMULUS_HOME` to the same product home when invoking the Host and CLI so they share the local token and service state. The installed Computer command is `ramulus-computer-nightly`; its bundled executable remains `ramulus-computer`. Stable and Beta continue to use `ramulus` and `4317` and install `ramulus-computer`.
 
+## Cloud dictation
+
+Run `ramulus voice status` to check the selected provider. In operator mode, `ramulus voice cloud test` sends 400 ms of silence to the configured provider using the key in the Host vault. Use `--preset` to choose a configured service for this probe. A successful connection still requires a separate check with speech to confirm transcription.
+
 ## Voice vocabulary
 
 Use `ramulus voice terms` to inspect the vocabulary used by the selected Host. Add, remove, clear, or restore terms with `ramulus voice terms add <term> [--alias <list>] [--pronunciation <text>]`, `ramulus voice terms remove <term>`, `ramulus voice terms clear`, and `ramulus voice terms reset`. Repeat `--alias` or separate misheard phrases with commas. For example, `ramulus voice terms add WebSocket --alias "web sock" --alias "web sockets"` maps both phrases to `WebSocket`. These commands are operator-only. Pinned Agent Mode cannot read or modify Host voice settings. The vocabulary is consumed by Host speech recognition and normalization before the transcript is delivered to an Agent.

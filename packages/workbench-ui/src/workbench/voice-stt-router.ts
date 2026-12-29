@@ -3,7 +3,7 @@
 // behind a remote HTTP round-trip, and automatically routes dictation to the best available Host
 // (Local Host -> Owning Workspace/Companion Host -> Any connected live Host with an installed STT engine).
 import type { HostClient, HostSourceSummary, HostStore } from "@ramulus/client";
-import type { LocalSttModelStatus, LocalVoiceStatus, VoiceSttProvider } from "@ramulus/core";
+import type { CloudSttPresetId, LocalSttModelStatus, LocalVoiceStatus, VoiceSttProvider } from "@ramulus/core";
 
 import { peekVoiceStatus, readVoiceStatus } from "./voice-status.ts";
 
@@ -30,6 +30,10 @@ export interface HostSttReadiness {
   engineReady: boolean;
   engineInstalling: boolean;
   activeModel: LocalSttModelStatus | null;
+  cloudReady: boolean;
+  cloudPreset: CloudSttPresetId | null;
+  cloudModel: string | null;
+  usesCloud: boolean;
   provider: VoiceSttProvider;
   language: string;
 }
@@ -42,6 +46,10 @@ export function inspectHostSttReadiness(status: LocalVoiceStatus | null | undefi
       engineReady: false,
       engineInstalling: false,
       activeModel: null,
+      cloudReady: false,
+      cloudPreset: null,
+      cloudModel: null,
+      usesCloud: false,
       provider: "auto",
       language: "auto",
     };
@@ -54,13 +62,28 @@ export function inspectHostSttReadiness(status: LocalVoiceStatus | null | undefi
         ? status.sherpaAvailable || status.sherpaRuntime.installed
         : status.whisperCliAvailable),
   );
+  const localReady = Boolean(activeModel && engineReady);
+  const cloudReady = Boolean(status.cloudStt?.ready);
+  const provider = status.config.sttProvider;
+  const canFallbackLocal = status.config.cloudStt?.fallbackToLocal !== false;
+  const usesCloud = (provider === "cloud_api" && cloudReady) || (provider === "auto" && !localReady && cloudReady);
+  const ready =
+    provider === "cloud_api"
+      ? cloudReady || (canFallbackLocal && localReady)
+      : provider === "local_model"
+        ? localReady
+        : localReady || cloudReady;
   return {
-    ready: Boolean(activeModel && engineReady),
+    ready,
     hasInstalledModel: Boolean(activeModel),
     engineReady,
     engineInstalling: Boolean(status.sherpaRuntime.installing),
     activeModel,
-    provider: status.config.sttProvider,
+    cloudReady,
+    cloudPreset: status.cloudStt?.effectivePreset ?? null,
+    cloudModel: status.cloudStt?.effectiveModel ?? null,
+    usesCloud,
+    provider,
     language: status.config.language,
   };
 }
@@ -181,7 +204,7 @@ export type ResolvedVoicePlan =
     }
   | {
       kind: "unavailable";
-      reason: "no_model" | "no_engine" | "host_offline";
+      reason: "no_model" | "no_engine" | "host_offline" | "cloud_not_configured";
       primary: VoiceHostCandidate | null;
       status: LocalVoiceStatus | null;
       readiness: HostSttReadiness;
@@ -227,7 +250,7 @@ function selectVoicePlanFromStatuses(input: {
   }
 
   // 2. If `auto` mode and browser dictation exists on this platform, allow browser dictation fallback.
-  if (primaryReadiness.provider !== "local_model" && hasBrowserSpeech) {
+  if (primaryReadiness.provider !== "local_model" && primaryReadiness.provider !== "cloud_api" && hasBrowserSpeech) {
     return {
       kind: "os_dictation",
       language: primaryReadiness.language,
@@ -237,6 +260,15 @@ function selectVoicePlanFromStatuses(input: {
   }
 
   // 3. Otherwise diagnose the exact blocker so the user gets a truthful, actionable recovery step.
+  if (primaryReadiness.provider === "cloud_api" && primaryStatus) {
+    return {
+      kind: "unavailable",
+      reason: "cloud_not_configured",
+      primary,
+      status: primaryStatus,
+      readiness: primaryReadiness,
+    };
+  }
   let modelMissingEngine: {
     candidate: VoiceHostCandidate;
     status: LocalVoiceStatus;

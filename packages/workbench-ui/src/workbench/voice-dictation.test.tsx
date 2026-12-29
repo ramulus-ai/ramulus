@@ -39,6 +39,7 @@ function makeVoiceStatus(overrides: Partial<LocalVoiceStatus> = {}): LocalVoiceS
       ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
       ttsLocalSpeakerId: 3,
       ttsVoice: null,
+      cloudStt: { preset: "volcengine", fallbackToLocal: true },
     },
     models: [
       {
@@ -81,6 +82,78 @@ function makeVoiceStatus(overrides: Partial<LocalVoiceStatus> = {}): LocalVoiceS
     sherpaTtsAvailable: true,
     modelsDir: "/models",
     ...overrides,
+  };
+}
+
+function makeCloudVoiceStatus(): LocalVoiceStatus {
+  return makeVoiceStatus({
+    config: {
+      ...makeVoiceStatus().config,
+      sttProvider: "cloud_api",
+      cloudStt: { preset: "volcengine", fallbackToLocal: true },
+    },
+    models: [],
+    sherpaAvailable: false,
+    sherpaTtsAvailable: false,
+    cloudStt: {
+      supported: true,
+      configured: true,
+      ready: true,
+      apiKeyHint: "sk-…",
+      appIdHint: null,
+      appIdConfigured: true,
+      configuredPresets: ["volcengine"],
+      effectivePreset: "volcengine",
+      effectiveBaseUrl: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime",
+      effectiveModel: "seed-asr-realtime-2.5-261225",
+    },
+  });
+}
+
+function installFakePcmAudioContext() {
+  let processor: {
+    onaudioprocess: ((event: { inputBuffer: { getChannelData: (channel: number) => Float32Array } }) => void) | null;
+    connect: () => void;
+    disconnect: () => void;
+  } | null = null;
+
+  class FakeAudioContext {
+    sampleRate = 16_000;
+    state: AudioContextState = "running";
+    destination = {};
+    constructor() {
+      processor = {
+        onaudioprocess: null,
+        connect: () => {},
+        disconnect: () => {},
+      };
+    }
+    createMediaStreamSource() {
+      return processor;
+    }
+    createScriptProcessor() {
+      return processor;
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect: () => {}, disconnect: () => {} };
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    resume() {
+      return Promise.resolve();
+    }
+    close() {
+      this.state = "closed";
+      return Promise.resolve();
+    }
+  }
+
+  Object.defineProperty(window, "AudioContext", { value: FakeAudioContext, configurable: true });
+  return {
+    pushAudio() {
+      const input = new Float32Array(4096).fill(0.2);
+      processor?.onaudioprocess?.({ inputBuffer: { getChannelData: () => input } });
+    },
   };
 }
 
@@ -622,6 +695,79 @@ describe("Remote & Multi-Host Voice Dictation", () => {
         }));
       });
       expect(btn.getAttribute("data-kbd")).toBe("⇧⌘M");
+    } finally {
+      dispose();
+      client.dispose();
+    }
+  });
+
+  it("starts Cloud Realtime immediately without rendering the recording placeholder", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    invalidateCachedVoiceStatus(client);
+    vi.spyOn(client, "getVoiceStatus").mockResolvedValue(makeCloudVoiceStatus());
+    const previewSpy = vi
+      .fn<NonNullable<HostClient["previewVoiceDictation"]>>()
+      .mockResolvedValueOnce("")
+      .mockResolvedValueOnce("云端预览")
+      .mockResolvedValueOnce("云端最终");
+    client.previewVoiceDictation = previewSpy;
+    const transcribeSpy = vi.spyOn(client, "transcribeVoiceAudio");
+    const audio = installFakePcmAudioContext();
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })) },
+      configurable: true,
+    });
+
+    const { container, ui, dispose } = renderComposer(client, { locale: "zh-CN" });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+      await waitFor(() => expect(container.querySelector('.voice-dock[data-state="listening"]')).toBeTruthy());
+      expect(screen.queryByText("正在录音…")).toBeNull();
+
+      audio.pushAudio();
+      await waitFor(() => expect(screen.getByText("云端预览")).toBeTruthy());
+      expect(container.querySelector(".voice-dock-text.is-interim")?.textContent).toBe("云端预览");
+
+      fireEvent.click(screen.getByRole("button", { name: "完成" }));
+      await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("云端最终"));
+      expect(previewSpy.mock.calls.at(-1)?.[0].final).toBe(true);
+      expect(transcribeSpy).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+      client.dispose();
+    }
+  });
+
+  it("falls back to the retained WAV when Cloud Realtime fails", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    invalidateCachedVoiceStatus(client);
+    vi.spyOn(client, "getVoiceStatus").mockResolvedValue(makeCloudVoiceStatus());
+    const previewSpy = vi
+      .fn<NonNullable<HostClient["previewVoiceDictation"]>>()
+      .mockRejectedValue(new Error("stream closed"));
+    client.previewVoiceDictation = previewSpy;
+    const transcribeSpy = vi.spyOn(client, "transcribeVoiceAudio").mockResolvedValue({
+      text: "本机回退成功",
+      language: "zh",
+      durationMs: 100,
+      engine: "sherpa_onnx",
+      modelId: "sensevoice-small-int8",
+    });
+    const audio = installFakePcmAudioContext();
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })) },
+      configurable: true,
+    });
+
+    const { ui, dispose } = renderComposer(client, { locale: "zh-CN" });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+      await waitFor(() => expect(screen.getByRole("status")).toBeTruthy());
+      audio.pushAudio();
+      await waitFor(() => expect(previewSpy).toHaveBeenCalled());
+      fireEvent.click(screen.getByRole("button", { name: "完成" }));
+      await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("本机回退成功"));
+      expect(transcribeSpy).toHaveBeenCalledOnce();
     } finally {
       dispose();
       client.dispose();

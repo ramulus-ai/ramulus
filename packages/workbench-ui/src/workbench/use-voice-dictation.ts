@@ -23,6 +23,7 @@ import {
   startWavRecorder,
   type WavRecorderHandle,
 } from "./audio-wav.ts";
+import { startCloudLiveDictation } from "./cloud-live-dictation.ts";
 import { type IncrementalDictation, startIncrementalDictation } from "./incremental-dictation.ts";
 import { startLiveDictation } from "./live-dictation.ts";
 import { useStreamHidden } from "./use-now.ts";
@@ -93,6 +94,7 @@ export interface VoiceDictationController {
   elapsedMs: number;
   meter: ReturnType<typeof createVoiceMeter>;
   interimText: string;
+  isStreaming: boolean;
   bargeInActive: boolean;
   silenceWarning: boolean;
   error: VoiceDictationErrorState | null;
@@ -299,6 +301,8 @@ function shortModelName(modelId: string | null | undefined): string | null {
   if (modelId === "x-asr-160ms") return "X-ASR";
   if (modelId === "qwen3-asr-0.6b") return "Qwen3-ASR";
   if (modelId === "sensevoice-small-int8") return "SenseVoice";
+  const slash = modelId.lastIndexOf("/");
+  if (slash >= 0 && slash < modelId.length - 1) return modelId.slice(slash + 1);
   return modelId;
 }
 
@@ -345,6 +349,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   const [elapsedMs, setElapsedMs] = useState(0);
   const [meter] = useState(createVoiceMeter);
   const [interimText, setInterimText] = useState("");
+  const [isStreaming, setIsStreaming] = useState(false);
   const [bargeInActive, setBargeInActive] = useState(false);
   const [silenceWarning, setSilenceWarning] = useState(false);
   const [error, setError] = useState<VoiceDictationErrorState | null>(null);
@@ -574,6 +579,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   const resetVisuals = useCallback(() => {
     meter.update();
     setInterimText("");
+    setIsStreaming(false);
     setBargeInActive(false);
     setSilenceWarning(false);
   }, [meter]);
@@ -595,7 +601,13 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
       hasBrowserSpeech: Boolean(getBrowserSpeechRecognitionCtor(api.platform.kind)),
     })
       .then((plan) => {
-        if (!retired && plan.kind === "host_model" && plan.candidate.local && plan.status.incrementalDictation) {
+        if (
+          !retired &&
+          plan.kind === "host_model" &&
+          !plan.readiness.usesCloud &&
+          plan.candidate.local &&
+          plan.status.incrementalDictation
+        ) {
           return plan.candidate.client.prepareVoiceDictation?.();
         }
       })
@@ -999,11 +1011,13 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
         return;
       }
 
-      if (streaming && computerSessionIdRef.current && plan.status.incrementalDictation) {
+      if (streaming && !plan.readiness.usesCloud && computerSessionIdRef.current && plan.status.incrementalDictation) {
         // Start the same worker used by incremental dictation during mic setup.
         void plan.candidate.client.prepareVoiceDictation?.().catch(() => {});
       }
-      const modelLabel = shortModelName(plan.readiness.activeModel?.id);
+      const modelLabel = plan.readiness.usesCloud
+        ? shortModelName(plan.readiness.cloudModel)
+        : shortModelName(plan.readiness.activeModel?.id);
       const language = plan.readiness.language || "auto";
       setTargetHostName(plan.candidate.label || null);
       setTargetModelLabel(modelLabel);
@@ -1083,7 +1097,8 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
 
       // Optional streaming WebSocket mode (`/api/voice/stream`) for real-time interim text + <100ms voice barge-in.
       // Automatically falls back to offline WAV / MediaRecorder if WS is unavailable or fails handshake.
-      if (streaming && canUseWav) {
+      // Skip local Sherpa streaming when Cloud STT is active (unless live computer barge-in requires local WS).
+      if (streaming && canUseWav && (!plan.readiness.usesCloud || Boolean(computerSessionIdRef.current))) {
         const wsUrl = buildVoiceStreamWsUrl(plan.candidate, {
           language,
           computerSessionId: computerSessionIdRef.current,
@@ -1385,6 +1400,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
               listeningSinceRef.current = Date.now();
               attachTrackEndedGuard(stream, sessionId);
               setMode("host_stream");
+              setIsStreaming(true);
               setPhase("listening");
               triggerHaptic(api.platform, api.ui, "selection");
               settle(true);
@@ -1407,7 +1423,21 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
 
       if (wavRec) {
         const model = plan.readiness.activeModel;
-        if (
+        if (plan.readiness.usesCloud && plan.candidate.client.previewVoiceDictation) {
+          const show = (text: string) => {
+            if (mountedRef.current && sessionSeqRef.current === sessionId) setInterimText(text);
+          };
+          const cloudDictation = startCloudLiveDictation({
+            client: plan.candidate.client,
+            language,
+            provider: plan.readiness.cloudPreset ?? "volcengine",
+            model: plan.readiness.cloudModel ?? "cloud",
+            show,
+          });
+          dictationRef.current = cloudDictation;
+          if (cloudDictation) setIsStreaming(true);
+        } else if (
+          !plan.readiness.usesCloud &&
           plan.status.incrementalDictation &&
           (!plan.status.livePreviewReady || plan.status.config.livePreview !== false) &&
           model?.engine === "sherpa_onnx" &&
@@ -1417,9 +1447,10 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
             if (mountedRef.current && sessionSeqRef.current === sessionId) setInterimText(text);
           };
           const live = plan.status.livePreviewReady && /^(auto|zh|en)(-|$)/i.test(language);
+          const liveDictation = live ? startLiveDictation(plan.candidate.client, language, model.id, show) : null;
           dictationRef.current =
-            (live ? startLiveDictation(plan.candidate.client, language, model.id, show) : null) ??
-            startIncrementalDictation(plan.candidate.client, language, model.id, show);
+            liveDictation ?? startIncrementalDictation(plan.candidate.client, language, model.id, show);
+          if (liveDictation) setIsStreaming(true);
         }
         hasRealMeterRef.current = true;
         wavRecorderRef.current = wavRec;
@@ -1989,6 +2020,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     elapsedMs,
     meter,
     interimText,
+    isStreaming,
     bargeInActive,
     silenceWarning,
     error,

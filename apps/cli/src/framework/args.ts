@@ -341,6 +341,7 @@ const VALUE_FLAGS = new Set([
   "computer-session",
   "expected-output",
   "login-args",
+  "api-key",
   "api-key-env",
   "auth-topology",
   "docs-url",
@@ -372,6 +373,7 @@ const VALUE_FLAGS = new Set([
   "instructions",
   "provider",
   "voice",
+  "app-id",
   "endpoint-url",
   "max-fps",
 ]);
