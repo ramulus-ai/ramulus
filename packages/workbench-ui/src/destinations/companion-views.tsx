@@ -12,6 +12,7 @@ import { resolveCompanionDisplayStatus } from "../companion/display-status.ts";
 import {
   companionIdOfTabKey,
   companionTurnTarget,
+  companionWorkspaceTarget,
   isBorrowedWorkbenchTabKey,
   openCompanionViewTab,
 } from "../companion/keys.ts";
@@ -62,6 +63,9 @@ const CompanionTriggersView = deferredSurface(() =>
 );
 const CompanionTurnDetailView = deferredSurface(() =>
   import("../companion/CompanionTurnDetailView.tsx").then((m) => ({ default: m.CompanionTurnDetailView })),
+);
+const CompanionWorkspacesPane = deferredSurface(() =>
+  import("../companion/CompanionWorkspacesPane.tsx").then((m) => ({ default: m.CompanionWorkspacesPane })),
 );
 const CompanionWorkspaceMemoryView = deferredSurface(() =>
   import("../companion/CompanionWorkspaceMemoryView.tsx").then((m) => ({ default: m.CompanionWorkspaceMemoryView })),
@@ -152,6 +156,21 @@ export function CompanionTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   switch (type) {
     case "companion-talk":
       return <CompanionTalkView companionRef={companionRef} />;
+    case "companion-workspace": {
+      const { workspaceId } = companionWorkspaceTarget(tabKey);
+      if (!workspaceId || tabCompanionId !== companion.companionId) return <CompanionEmptySanctuary />;
+      return (
+        <div className="rb-wb companion-panel companion-workspace-stage">
+          <CompanionWorkspacesPane
+            key={tabKey}
+            companion={companion}
+            workspaceId={workspaceId}
+            overlay={false}
+            visible={!hidden}
+          />
+        </div>
+      );
+    }
     case "companion-matters":
       return <CompanionMattersView companionRef={companionRef} />;
     case "companion-triggers":

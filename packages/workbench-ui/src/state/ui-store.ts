@@ -1030,8 +1030,8 @@ export interface UiState {
   selectedCompanionRef: CompanionRef | null;
   /** Session-only: turn whose detail page is open in the Companion right sidebar. */
   companionPeekRunId: string | null;
-  /** One-shot request from a chat card to reveal a Worker in Work. */
-  companionWorkerTarget: { companionId: string; workerId: string } | null;
+  /** Reveal a Worker once, in its matter when specified or in the Work inspector. */
+  companionWorkerTarget: { companionId: string; workerId: string; matterId?: string } | null;
   /** Addressed by the same Host-scoped companion ID as its conversation draft. */
   companionTalkTargets: Record<string, string | null>;
   /** Browsing the notes never retargets a conversation. */

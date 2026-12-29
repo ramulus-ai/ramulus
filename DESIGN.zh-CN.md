@@ -137,7 +137,7 @@ macOS 主窗口使用原生毛玻璃时，第 3、4 层不再叠加 CSS 背景�
 | 能力库（Library） | [destinations/library.tsx](packages/workbench-ui/src/destinations/library.tsx) |
 | 电脑（Computer） | [destinations/computer/index.tsx](packages/workbench-ui/src/destinations/computer/index.tsx) |
 
-默认伙伴名为 Ramulus。手机底栏的 Companion 标签先打开会话列表，即使只有一位伙伴也一样。置顶头像在前，最近会话在后。点头像或会话行进入聊天，顶部悬浮显示头像与名字。左上角的返回箭头回到原来的列表位置并保留搜索条件，右上角的分栏按钮打开详情面板。详情面板保留概览、事项和文件三个主标签，从概览进入工作区或记忆，再原路返回。详情页遵循打开偏好，空间充足时保留对话。关联的工作台会话可直接在伙伴旁边打开。设置页位于 [settings/](packages/workbench-ui/src/settings)，外壳与导航框架位于 [shell/](packages/workbench-ui/src/shell)，共享控件位于 [ui/](packages/workbench-ui/src/ui)。
+默认伙伴名为 Ramulus。手机底栏的 Companion 标签先打开会话列表，即使只有一位伙伴也一样。置顶头像在前，最近会话在后。点头像或会话行进入聊天，顶部悬浮显示头像与名字。左上角的返回箭头回到原来的列表位置并保留搜索条件，右上角的分栏按钮打开详情面板。详情面板提供概览、项目、事项与委派、文件和能力五个标签，记忆从概览进入。项目沿用工作树的层级布局，展示工作区、嵌套工作树、所属 Agent 和明确关联的后台任务。点箭头展开分支，点工作区名称查看详情。详情页遵循打开偏好，空间充足时保留对话。关联的工作台会话可直接在伙伴旁边打开。设置页位于 [settings/](packages/workbench-ui/src/settings)，外壳与导航框架位于 [shell/](packages/workbench-ui/src/shell)，共享控件位于 [ui/](packages/workbench-ui/src/ui)。
 
 ## 客户端
 

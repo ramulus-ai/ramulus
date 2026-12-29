@@ -9650,6 +9650,12 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "companion.delegate.loadFailed": "Не удалось проверить, какие компаньоны доступны.",
   "companion.delegate.unavailable": "Недоступен",
   "companion.delegate.briefPlaceholder": "Опишите цель, контекст и ожидаемый результат…",
+  "companion.worker.workspaceRef": "Связанная рабочая область",
+  "companion.worker.noWorkspaceRef": "Без привязки",
+  "companion.worker.workspaceRefHint":
+    "Только эта фоновая задача получит ссылку для чтения. Она продолжит работу в своём временном каталоге.",
+  "companion.worker.workspaceChanged":
+    "Рабочая область изменилась или недоступна. Выберите её заново или удалите связь.",
   "companion.worker.readonlyWorkspace": "Только чтение",
   "companion.triggers.plansBoundary":
     "Компаньон напомнит в чате. Приостановить напоминания по расписанию можно в разделе «Планы».",
@@ -11059,6 +11065,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "companion.ws.summaryPrompt":
     "Пожалуйста, проверьте актуальный статус Агента «{agent}» и подведите итог, что требует моего внимания.",
   "companion.ws.switchWorktree": "Переключить Worktree",
+  "companion.ws.tab.work": "Задачи",
   "companion.ws.tab.agents": "Агенты",
   "companion.ws.tab.changes": "Изменения",
   "companion.ws.tab.files": "Файлы",

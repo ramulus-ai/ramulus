@@ -28,6 +28,7 @@ import { isSettingPageId, searchSettings } from "../settings/registry.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { FormTierContext, ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { primaryModifier } from "../shell/navigation.test-support.ts";
+import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
 import { defaultShortcutPrefs, setShortcutChords } from "../state/shortcuts.ts";
 import { createUiStore, UiContext, useUi } from "../state/ui-store.ts";
@@ -951,6 +952,8 @@ describe("Companion matter handoff", () => {
 
   it("recovers a lost save or start receipt with the original command ID and payload", async () => {
     const { fields, command, dialog } = await openNew();
+    fireEvent.click(fields.getByRole("button", { name: "不关联工作区" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /渲染器实验/ }));
     const lost = new CommandOutcomeUnknownError("lost", null);
     command
       .mockRejectedValueOnce(lost)
@@ -974,7 +977,13 @@ describe("Companion matter handoff", () => {
     expect(retrySave).toEqual(save);
     expect(start).toEqual([
       "companion.worker.start",
-      { companionId, matterId: "original-matter", title, brief: notes },
+      {
+        companionId,
+        matterId: "original-matter",
+        title,
+        brief: notes,
+        workspaceRef: { workspaceId: "w-renderer", branch: "rebuild-desktop-renderer" },
+      },
       expect.any(String),
     ]);
     expect(retryStart).toEqual(start);
@@ -2066,9 +2075,10 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     fireEvent.click(studioBtn);
     expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion", beside: true });
 
-    // Extra details use the Overview stack rather than adding more tabs.
+    // Projects has a direct entry, while Memory stays under Overview.
     expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual([
       "overview",
+      "workspaces",
       "work",
       "files",
       "capabilities",
@@ -2082,6 +2092,13 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     // Work & Delegations tab exposes Matters, Workers, Outbound & Inbound Delegations flatly.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "work" } }));
     await screen.findByText("发出的委派");
+    const attachment = await screen.findByRole("button", { name: "scroll-bench.json" });
+    const transfer = new DataTransfer();
+    fireEvent.dragStart(attachment, { dataTransfer: transfer });
+    expect(transfer.getData(TAB_DRAG_TYPE)).toBe("file:companionfs_companion-ramulus:artifacts/scroll-bench.json");
+    fireEvent.dragEnd(attachment);
+    const report = await ctx.fixture.readFile("companionfs_companion-ramulus", "artifacts/scroll-bench.json");
+    expect(JSON.parse(report.text ?? "{}")).toMatchObject({ messages: 1200 });
 
     // The Memory panel previews private notes without a storage meter or legacy confirmation prompts.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "memory" } }));
@@ -2106,13 +2123,18 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(files.getByRole("treeitem", { name: "AGENTS.md" })).toBeTruthy();
     expect(files.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
     const filterInput = screen.getByLabelText("搜索工作区");
+    // Search loads a separate file index. Wait for the actual read as for
+    // the directory above, then inspect only this inspector's tree.
+    const index = vi.spyOn(ctx.host, "workspaceFiles");
     fireEvent.change(filterInput, { target: { value: "SOUL" } });
-    await waitFor(() => {
-      expect(screen.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
-      expect(screen.queryByRole("treeitem", { name: "AGENTS.md" })).toBeNull();
+    await waitFor(() => expect(index).toHaveBeenCalledWith("companionfs_companion-ramulus", false));
+    await act(async () => {
+      await index.mock.results[0]!.value;
     });
+    expect(files.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
+    expect(files.queryByRole("treeitem", { name: "AGENTS.md" })).toBeNull();
     fireEvent.change(filterInput, { target: { value: "" } });
-    const agentsRow = await screen.findByRole("treeitem", { name: "AGENTS.md" });
+    const agentsRow = await files.findByRole("treeitem", { name: "AGENTS.md" });
     fireEvent.click(agentsRow);
     expect(ctx.openTab).toHaveBeenCalledWith(
       "file:companionfs_companion-ramulus:AGENTS.md",

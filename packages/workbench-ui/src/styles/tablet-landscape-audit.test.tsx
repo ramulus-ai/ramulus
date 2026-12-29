@@ -357,7 +357,7 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(fitStage(group, 640, 640, new Map()).root).toMatchObject({ kind: "split", dir: "row" });
     expect(shellCss).not.toContain("@container stage (max-width: 600px) and (min-height: 460px)");
     // Right Inspector sheet track must avoid <fieldset> Chromium overflow bug and Settings must hide dest HeaderAction
-    expect(shellTsx).toContain('role="toolbar" className="rtab-track"');
+    expect(shellTsx).toMatch(/<div\b[^>]*\brole="toolbar"\s+className="rtab-track"/);
     expect(shellTsx).toContain("!settingsOpen && dest.HeaderAction");
     // Tab strip actions must stay full-opacity on touch (fixing [data-act="new-tab"] typo -> tab-new)
     expect(shellCss).toContain('[data-act="tab-new"]');

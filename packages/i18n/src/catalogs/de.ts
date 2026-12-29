@@ -9921,6 +9921,12 @@ export const de: Record<keyof typeof zhCN, string> = {
   "companion.delegate.loadFailed": "Verfügbare Begleiter konnten nicht ermittelt werden.",
   "companion.delegate.unavailable": "Nicht verfügbar",
   "companion.delegate.briefPlaceholder": "Ziel, Kontext und erwartetes Ergebnis beschreiben…",
+  "companion.worker.workspaceRef": "Referenz-Arbeitsbereich",
+  "companion.worker.noWorkspaceRef": "Kein Arbeitsbereich verknüpft",
+  "companion.worker.workspaceRefHint":
+    "Nur diese Hintergrundaufgabe erhält den schreibgeschützten Verweis. Sie läuft weiter in ihrem eigenen temporären Verzeichnis.",
+  "companion.worker.workspaceChanged":
+    "Der Arbeitsbereich hat sich geändert oder ist nicht verfügbar. Wähle ihn erneut oder entferne die Verknüpfung.",
   "companion.worker.readonlyWorkspace": "Schreibgeschützte Ref.",
   "companion.triggers.plansBoundary":
     "Dein Begleiter erinnert dich im Chat. Zeitgesteuerte Erinnerungen kannst du unter „Pläne“ pausieren.",
@@ -11326,6 +11332,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "companion.ws.summaryPrompt":
     "Bitte prüfe den neuesten Stand von Agent „{agent}“ und fasse zusammen, was meine Aufmerksamkeit erfordert.",
   "companion.ws.switchWorktree": "Worktree wechseln",
+  "companion.ws.tab.work": "Aufgaben",
   "companion.ws.tab.agents": "Agents",
   "companion.ws.tab.changes": "Änderungen",
   "companion.ws.tab.files": "Dateien",
