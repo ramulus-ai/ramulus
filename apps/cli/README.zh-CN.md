@@ -263,6 +263,18 @@ Agent 软件及账号/保险库命令适用于 `--host local`（通过回环 `Ra
 
 ## 所见即所得原生能力库管理
 
+以下复核操作使用本机操作者 CLI，命令均以 `ramulus library` 开头。
+
+| 任务 | 复核与应用 |
+| --- | --- |
+| 技能来源 | 先用 `skill probe <source> --json` 检查。执行 `skill install <source>` 时用 `--review <versions>` 传入选中的复核版本。更新时先运行 `skill update <id> --dry-run --json`，再执行 `skill update <id> --if-revision <n> --review <version>`。 |
+| 完整技能修订 | 用 `revisions <id> --json` 核对文件是否齐全。执行 `skill export-revision <id> --revision <n> --out <已有目录的绝对路径>`，在该目录下新建 `<name>-rev-<n>` 子目录。分享前请检查脚本和附件。 |
+| 项目冲突 | 用 `sync diff <problemId> --json` 比较可展示的技能文本。用 `sync resolve <problemId> --action keep_mine` 移除有冲突的工作区分配。使用 `use_ramulus` 或 `take_edits` 前先核对备份和目标。 |
+| 项目迁移 | 先运行 `project apply <workspaceId> --file <bundle.json> --dry-run`，将 `--dry-run` 换成 `--plan <version>` 后再次运行。如需替换清单内的分配，两次都加 `--replace`。替换及旧版 v1 输入都需要复核版本。 |
+| 插件 | 先运行 `plugin import <source> --workspace <id> --agents claude --dry-run --json`，用 `--names` 传入候选名称，用 `--review` 传入对应版本。后续启停、更新和移除先用 `--dry-run` 复核，再用 `--if-version` 应用。 |
+| 原生命令 | 用 `command scan --workspace <id> --json` 检查，再用 `command import --workspace <id> --if-version <version>` 保存一份暂停的副本。 |
+| 指令集 | 用 `instruction-set compose --input <file> --dry-run` 预览按顺序排列的 JSON 数组，再对同一输入使用 `--if-version <version>`。 |
+
 本机操作者可以用 `library skill write <entryId> --path <relative> --file <path|-> --dry-run` 或 `library skill delete-file <entryId> --path <relative> --dry-run` 预览文件编辑。核对当前 `hash` 后，将 `--dry-run` 换成 `--hash <hash>` 以覆盖或删除。新建文件时省略这两个选项。冲突后需重新预览。缺少复核接口的旧版 Host 无法执行这些命令。技能、角色配置和套件导入使用与校验相同的包快照。
 
 操作者可通过 `ramulus library` 直接管理本机外部 Agent 的原生配置：

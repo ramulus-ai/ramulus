@@ -2,14 +2,16 @@
 
 import { newCommandId } from "@ramulus/client";
 import type { LibraryEntry, LibraryResource, LibraryRevisionItem } from "@ramulus/core";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useHostStore } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useShell } from "../../shell/context.ts";
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
-import { diffLineArrays } from "../../workbench/preview/diff.ts";
+import { computeLineDiff, type DiffLine, LibraryTextDiff } from "./LibraryTextDiff.tsx";
+import { SkillRevisionExport } from "./SkillRevisionExport.tsx";
 import { LibrarySegmentedTabs } from "./shared.tsx";
+import { useLibraryRevisions } from "./use-library-revisions.ts";
 
 function resourceToText(res: LibraryResource): string {
   switch (res.kind) {
@@ -32,33 +34,6 @@ function resourceToText(res: LibraryResource): string {
         2,
       );
   }
-}
-
-interface DiffLine {
-  key: string;
-  kind: "same" | "add" | "del";
-  text: string;
-}
-
-/** Line-level Myers diff between an older revision and the current entry content. */
-function computeLineDiff(beforeText: string, currentText: string): DiffLine[] {
-  const a = beforeText.replace(/\r\n/g, "\n").split("\n");
-  const b = currentText.replace(/\r\n/g, "\n").split("\n");
-  let oldLine = 0;
-  let newLine = 0;
-  return diffLineArrays(a, b).map((op) => {
-    if (op.kind === "equal") {
-      oldLine += 1;
-      newLine += 1;
-      return { key: `same-${oldLine}-${newLine}`, kind: "same", text: op.text };
-    }
-    if (op.kind === "del") {
-      oldLine += 1;
-      return { key: `del-${oldLine}`, kind: "del", text: op.text };
-    }
-    newLine += 1;
-    return { key: `add-${newLine}`, kind: "add", text: op.text };
-  });
 }
 
 function revisionTimestamp(item: LibraryRevisionItem, entry: LibraryEntry): number | null {
@@ -105,40 +80,18 @@ export function RevisionHistoryModal({
   const locale = useLocale();
   const api = useShell();
   const host = useHostStore();
-  const [revisions, setRevisions] = useState<LibraryRevisionItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [selectedRev, setSelectedRev] = useState<number>(entry.revision);
+  const { history, loading, error, retry } = useLibraryRevisions(entry);
+  const revisions = useMemo<LibraryRevisionItem[]>(
+    () =>
+      history ??
+      (!host.client.libraryRevisions && !error ? [{ revision: entry.revision, resource: entry.resource }] : []),
+    [entry.revision, entry.resource, history, host.client.libraryRevisions, error],
+  );
+  const [selectedRev, setSelectedRev] = useState<number>();
   const [viewMode, setViewMode] = useState<"diff" | "raw">("diff");
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    const load = async () => {
-      try {
-        const list = host.client.libraryRevisions
-          ? await host.client.libraryRevisions(entry.id)
-          : [{ revision: entry.revision, resource: entry.resource }];
-        if (!alive) return;
-        const sorted = [...list].sort((a, b) => b.revision - a.revision);
-        setRevisions(sorted);
-        setSelectedRev(sorted[1]?.revision ?? sorted[0]?.revision ?? entry.revision);
-      } catch {
-        if (alive) {
-          setRevisions([{ revision: entry.revision, resource: entry.resource }]);
-          setSelectedRev(entry.revision);
-        }
-      } finally {
-        if (alive) setLoading(false);
-      }
-    };
-    void load();
-    return () => {
-      alive = false;
-    };
-  }, [entry.id, entry.resource, entry.revision, host.client]);
-
-  const selected = revisions.find((r) => r.revision === selectedRev) ?? revisions[0] ?? null;
+  const selected = revisions.find((r) => r.revision === selectedRev) ?? revisions[1] ?? revisions[0] ?? null;
   const currentText = useMemo(() => resourceToText(entry.resource), [entry.resource]);
   const selectedText = useMemo(() => (selected ? resourceToText(selected.resource) : ""), [selected]);
 
@@ -195,7 +148,12 @@ export function RevisionHistoryModal({
     try {
       const receipt = await host.command(
         "library.update",
-        { entryId: entry.id, revision: entry.revision, resource: rev.resource },
+        {
+          entryId: entry.id,
+          revision: entry.revision,
+          resource: rev.resource,
+          ...(rev.resource.kind === "skill" ? { restoreRevision: rev.revision } : {}),
+        },
         newCommandId(),
       );
       if (receipt.status !== "accepted") {
@@ -267,6 +225,13 @@ export function RevisionHistoryModal({
           <div className="lib-rev-loading">
             <SurfacePending variant="lines" labelKey="library.loading" />
           </div>
+        ) : error ? (
+          <div className="notice" role="alert">
+            {t("library.reader.unavailable")}
+            <button type="button" className="btn sm" onClick={retry}>
+              {t("common.retry")}
+            </button>
+          </div>
         ) : (
           <div className="lib-rev-modal">
             <div className="lib-rev-layout">
@@ -320,6 +285,7 @@ export function RevisionHistoryModal({
                     <div className="lib-rev-preview-head">
                       <div className="lib-rev-preview-title">
                         <strong>{t("library.revisions.rev", { rev: selected.revision })}</strong>
+                        <SkillRevisionExport entryId={entry.id} item={selected} />
                         {selected.revision !== entry.revision ? (
                           <span className="set-sub lib-rev-direction">
                             {t("library.revisions.direction", { from: selected.revision, to: entry.revision })}
@@ -352,7 +318,7 @@ export function RevisionHistoryModal({
                             <button
                               type="button"
                               className="btn xs"
-                              disabled={busy}
+                              disabled={busy || (selected.resource.kind === "skill" && !selected.skillFiles?.available)}
                               title={
                                 activeExecutorsForScope.length === 0
                                   ? t(`library.start.${entry.resource.kind}`)
@@ -369,7 +335,7 @@ export function RevisionHistoryModal({
                           <button
                             type="button"
                             className="btn xs primary"
-                            disabled={busy}
+                            disabled={busy || (selected.resource.kind === "skill" && !selected.skillFiles?.available)}
                             onClick={() => void restoreRevision(selected)}
                           >
                             <Icon name="reset" cls="xs" />
@@ -379,17 +345,15 @@ export function RevisionHistoryModal({
                       </div>
                     </div>
 
+                    {selected.resource.kind === "skill" ? (
+                      <p className="dim">
+                        {selected.skillFiles?.available
+                          ? t("library.history.files", { count: selected.skillFiles.count })
+                          : t("library.history.missing")}
+                      </p>
+                    ) : null}
                     {selectedDiff && viewMode === "diff" ? (
-                      <pre className="lib-rev-diff mono">
-                        {selectedDiff.lines.map((line) => (
-                          <div key={line.key} className={`lib-diff-line is-${line.kind}`}>
-                            <span className="lib-diff-sig">
-                              {line.kind === "add" ? "+" : line.kind === "del" ? "−" : " "}
-                            </span>
-                            <span>{line.text || " "}</span>
-                          </div>
-                        ))}
-                      </pre>
+                      <LibraryTextDiff lines={selectedDiff.lines} />
                     ) : (
                       <pre className="lib-rev-code mono">{selectedText}</pre>
                     )}

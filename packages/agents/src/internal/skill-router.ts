@@ -5,7 +5,7 @@
 //   while optionally generating `disable-model-invocation: true` slash/picker stubs for Claude Code,
 //   Codex, Pi, and DeepSeek Harness.
 import { createHash, randomUUID } from "node:crypto";
-import { access, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { builtinSkillRoutingSteps, type LibrarySkill } from "@ramulus/core";
 
@@ -121,7 +121,12 @@ export function buildSystemSkillRouterDescription(skills: readonly LibrarySkill[
   return buildBoundedRouterDescription(prefix, skills, 44);
 }
 
-export async function writeSkillDir(skillDir: string, skill: LibrarySkill): Promise<void> {
+export async function writeSkillDir(skillDir: string, skill: LibrarySkill, directory?: string): Promise<void> {
+  if (directory) {
+    await rm(skillDir, { recursive: true, force: true });
+    await cp(directory, skillDir, { recursive: true, errorOnExist: true, force: false });
+    return;
+  }
   const frontLines = [
     `name: ${skill.name}`,
     `description: ${JSON.stringify(skill.description)}`,
@@ -334,6 +339,7 @@ export async function stageSystemSkillRouter(
 }
 
 export interface StageSkillRouterOptions {
+  skillDirectories?: Readonly<Record<string, string>> | undefined;
   executor: string;
   skills: readonly LibrarySkill[];
   skillsRoot: string;
@@ -417,7 +423,7 @@ export async function stageSkillsWithRouter(options: StageSkillRouterOptions): P
     ...(claudeCommandsDir ? [cleanupClaudeCommandStubs(claudeCommandsDir, keepClaudeCommands)] : []),
   ]);
 
-  await stageInputs(direct.map((s) => writeSkillDir(join(skillsRoot, s.name), s)));
+  await stageInputs(direct.map((s) => writeSkillDir(join(skillsRoot, s.name), s, options.skillDirectories?.[s.name])));
 
   const stubPaths: string[] = [];
   if (routed.length === 0) {
@@ -436,6 +442,7 @@ export async function stageSkillsWithRouter(options: StageSkillRouterOptions): P
     claudeCommandsDir: claudeCommandsDir ?? null,
     generateSlashStubs,
     routed: routed.map((s) => ({
+      directory: options.skillDirectories?.[s.name],
       name: s.name,
       description: s.description,
       digest: s.digest ?? null,
@@ -521,7 +528,7 @@ export async function stageSkillsWithRouter(options: StageSkillRouterOptions): P
   }
 
   await stageInputs([
-    ...routed.map((s) => writeSkillDir(join(hiddenSkillsRoot, s.name), s)),
+    ...routed.map((s) => writeSkillDir(join(hiddenSkillsRoot, s.name), s, options.skillDirectories?.[s.name])),
     writeOwned(
       routerSkillPath,
       `---\nname: ${SKILL_ROUTER_NAME}\ndescription: ${JSON.stringify(desc)}\n---\n\n# Ramulus Library Skills Index\n\nWhen a task matches one of the skills below, read its \`SKILL.md\` (and any referenced files in its \`references/\` directory) and follow it:\n\n${indexLines.join("\n")}\n`,

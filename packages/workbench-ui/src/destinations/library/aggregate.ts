@@ -174,6 +174,8 @@ export function aggregateNativeInventory(items: readonly NativeInventoryItem[]):
 }
 
 export interface AggregatedProjectOwnItem {
+  comparison?: ProjectOwnItem["comparison"];
+  changedFiles?: string[] | undefined;
   key: string;
   kind: LibrarySyncKind;
   name: string;
@@ -185,7 +187,8 @@ export interface AggregatedProjectOwnItem {
 export function aggregateProjectOwnItems(items: readonly ProjectOwnItem[]): AggregatedProjectOwnItem[] {
   const map = new Map<string, AggregatedProjectOwnItem>();
   for (const item of items) {
-    const key = `${item.kind}:${canonicalAssetSlug(item.name)}`;
+    const base = `${item.kind}:${canonicalAssetSlug(item.name)}`;
+    const key = item.comparison ? JSON.stringify([base, item.path, item.comparison]) : base;
     const existing = map.get(key);
     if (existing) {
       if (!existing.sources.includes(item.executor)) existing.sources.push(item.executor);
@@ -198,6 +201,7 @@ export function aggregateProjectOwnItems(items: readonly ProjectOwnItem[]): Aggr
         summary: item.summary,
         sources: [item.executor],
         paths: [item.path],
+        ...(item.comparison ? { comparison: item.comparison, changedFiles: item.changedFiles } : {}),
       });
     }
   }

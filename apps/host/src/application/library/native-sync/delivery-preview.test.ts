@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  adoptLibrary,
   InstructionSetPreview,
   type LibraryEntry,
   type LibraryMcp,
@@ -400,6 +401,67 @@ it("reports verified instructions only for the current delivery and confirms phy
     expect(existsSync(file)).toBe(false);
     writeFileSync(file, "<!-- ramulus:begin · managed by Ramulus Library -->\nnew text\n<!-- ramulus:end -->");
     expect(host.nativeSync.status().withdrawnInstructionFiles).toEqual([]);
+  } finally {
+    await close();
+  }
+}, 30000);
+
+it("previews and applies ordered instruction overlays only to assigned executors", async () => {
+  const { host, ws, post, save, close } = fixture();
+  try {
+    const initial = host.repo.librarySettings();
+    host.repo.write(() =>
+      host.repo.saveLibrarySettings({
+        ...initial,
+        instructionSets: ["default", "team", "local"].map((id) => ({ id, name: id })),
+      }),
+    );
+    const entries: LibraryEntry[] = ["default", "team", "local", "elsewhere"].map((name, index) => ({
+      id: name,
+      revision: 1,
+      createdAt: index,
+      resource: { kind: "instruction", name, text: name, order: 4 - index, setId: index === 3 ? "local" : name },
+      targets: index === 3 ? [] : ["codex", "opencode"].map((executor) => ({ workspaceId: ws.id, executor })),
+    }));
+    save(entries);
+    const composition = [
+      { id: "default", executors: [] },
+      { id: "local", executors: ["codex"] },
+      { id: "team", executors: ["opencode", "codex"] },
+    ];
+    const preview = InstructionSetPreview.parse(
+      await (await post(Routes.libraryInstructionSetPreview, { setId: "default", composition })).json(),
+    );
+    expect(preview.changes.find((row) => row.executor === "codex")).toMatchObject({
+      added: ["local", "team"],
+      removed: [],
+      beforeText: "default",
+      afterText: "default\n\nlocal\n\nteam",
+    });
+    const cmd = {
+      type: "library.switchInstructionSet" as const,
+      setId: "default",
+      commandId: "apply-order",
+      version: preview.version,
+      composition,
+    };
+    expect(
+      (await executeCommand(host, { ...cmd, composition: [...composition].reverse(), commandId: "wrong-order" })).error
+        ?.code,
+    ).toBe("library_changed");
+    expect((await executeCommand(host, cmd)).status).toBe("accepted");
+    const settings = host.repo.librarySettings();
+    expect(adoptLibrary(entries, ws.id, "codex", settings).instructions).toBe("default\n\nlocal\n\nteam");
+    expect(adoptLibrary(entries, ws.id, "opencode", settings).instructions).toBe("default\n\nteam");
+    expect(adoptLibrary(entries, ws.id, "pi", settings).instructions).toBe("");
+    await host.nativeSync.syncNow();
+    const path = join(ws.path, "AGENTS.override.md");
+    // Both executors share a path. Disagreement must preserve the original file.
+    expect(preview.changes.every((row) => row.state === "conflict")).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    save(entries.map((e) => ({ ...e, revision: 2, targets: e.targets.filter((t) => t.executor === "codex") })));
+    await host.nativeSync.syncNow();
+    expect(readFileSync(path, "utf8")).toContain("default\n\nlocal\n\nteam");
   } finally {
     await close();
   }

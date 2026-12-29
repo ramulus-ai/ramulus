@@ -1,3 +1,4 @@
+import { instructionSetOrder, librarySkillCalls } from "@ramulus/core";
 import { useDeviceAccess, useTarget } from "../device-management/access.ts";
 import { AccessButton, DevicePanel, openManagement } from "../device-management/DevicePanel.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
@@ -494,6 +495,19 @@ function LibraryEntryRow({
     haptic: () => triggerHaptic(api.platform, api.ui, "medium"),
   });
 
+  const origin = entry.origin;
+  const source =
+    origin?.kind === "github"
+      ? origin.repo
+      : origin?.kind === "plugin"
+        ? origin.pluginName
+        : origin?.kind === "market"
+          ? origin.registry
+          : origin?.kind === "local_dir"
+            ? origin.path.split(/[\\/]/).filter(Boolean).at(-1)
+            : origin?.kind === "git"
+              ? "Git"
+              : null;
   const isExpandable = isSuite || entry.resource.kind === "mcp";
   return (
     <li
@@ -586,6 +600,12 @@ function LibraryEntryRow({
                 ) : null}
               </strong>
               <small>
+                {entry.resource.kind === "skill" || entry.resource.kind === "mcp" ? (
+                  <span className="lib-item-provenance">
+                    {source && source !== entry.group && source !== entry.resource.name ? `${source} · ` : null}
+                    {t("library.organize.revision", { rev: entry.revision })} ·{" "}
+                  </span>
+                ) : null}
                 {composioSubtitle ??
                   (entry.note ? `${entry.note} · ${summary(entry.resource, t)}` : summary(entry.resource, t))}
               </small>
@@ -782,6 +802,7 @@ const ResourcePage = memo(function ResourcePage({
   const [viewMode, setViewMode] = useLibraryViewMode();
   const all = useLibraryEntries(scope.scopeWorkspaceId);
   const { owner, primary } = useLibraryOwner(scope.scopeWorkspaceId);
+  const quick = useUi((state) => state.filter["library:quickTargets"] === "on");
   const requestedAgent = useUi((state) => state.filter["library:agentFilter"] ?? "");
   const locale = useLocale();
   const [sort, setSort] = useState<"name" | "created" | "updated" | "source" | "manual">(
@@ -859,6 +880,7 @@ const ResourcePage = memo(function ResourcePage({
     searchAll,
     includeOthers,
     settings.activeInstructionSetId,
+    settings.instructionSets,
   ]);
   const previousScope = useRef(selectionScope);
   useEffect(() => {
@@ -1175,6 +1197,21 @@ const ResourcePage = memo(function ResourcePage({
       targetEligibility(targetCatalog.get(executor), entry.resource, scope.scopeWorkspaceId, nativeStatus?.full)
     )
       return;
+    if (enabled && entry.resource.kind === "skill") {
+      const missing = librarySkillCalls(entry, all).filter(
+        (c) => !c.target || !resolveLibraryTarget(c.target, scope.scopeWorkspaceId, executor).enabled,
+      );
+      if (
+        missing.length &&
+        !(await overlays.confirm({
+          title: t("library.organize.unassignedCalls"),
+          body: t("library.organize.callsHint", {
+            names: missing.map((c) => c.target?.resource.name ?? c.name).join(", "),
+          }),
+        }))
+      )
+        return;
+    }
     if (entry.resource.kind !== "hook")
       return mutation.assign(entry.id, [{ executor, enabled, inherit }], !!nativeStatus?.full?.supportsAssignment);
     if (mutation.pendingKeys.has(itemKey)) return;
@@ -1199,12 +1236,11 @@ const ResourcePage = memo(function ResourcePage({
     const byKind = all.filter(({ resource }) => resource.kind === kind);
     if (kind === "instruction") {
       return byKind.filter(
-        ({ resource }) =>
-          resource.kind === "instruction" && (resource.setId ?? "default") === settings.activeInstructionSetId,
+        ({ resource }) => resource.kind === "instruction" && instructionSetOrder(settings).includes(resource),
       );
     }
     return byKind;
-  }, [all, kind, settings.activeInstructionSetId]);
+  }, [all, kind, settings]);
 
   const revealId = useUi((s) => s.filter["library:revealEntry"]);
   useLayoutEffect(() => {
@@ -1380,7 +1416,7 @@ const ResourcePage = memo(function ResourcePage({
     !e.disabled &&
     !e.offHere &&
     e.resource.kind !== "suite" &&
-    (e.resource.kind !== "instruction" || (e.resource.setId ?? "default") === settings.activeInstructionSetId);
+    (e.resource.kind !== "instruction" || instructionSetOrder(settings).includes(e.resource));
   const assignableCount = activeShown.filter(assignable).length;
   const collapsedIds = new Set(model.grouped.flatMap(([name, rows]) => (collapsed(name) ? rows.map((e) => e.id) : [])));
   const hiddenCount = activeShown.filter((e) => assignable(e) && collapsedIds.has(e.id)).length;
@@ -1477,6 +1513,10 @@ const ResourcePage = memo(function ResourcePage({
   };
 
   function impact(entries: LibraryEntry[], showNames = true) {
+    const ids = new Set(entries.map((e) => e.id));
+    const callers = all.filter(
+      (e) => !ids.has(e.id) && librarySkillCalls(e, all).some((c) => c.target && ids.has(c.target.id)),
+    );
     const targets = new Map<string, Set<string>>();
     for (const entry of entries)
       for (const target of entry.targets) {
@@ -1488,6 +1528,9 @@ const ResourcePage = memo(function ResourcePage({
       }
     return (
       <div className="lib-impact">
+        {callers.length ? (
+          <span>{t("library.organize.callers", { names: callers.map((e) => e.resource.name).join(", ") })}</span>
+        ) : null}
         {showNames ? <strong>{entries.map((entry) => entry.resource.name).join(", ")}</strong> : null}
         {[...targets].map(([ws, names]) => (
           <div key={ws}>
@@ -1676,6 +1719,16 @@ const ResourcePage = memo(function ResourcePage({
 
   // Build clean overflow menu items tailored to this resource kind (replaces 5-6 noisy header buttons!)
   const extraMenuItems: MenuItem[] = [];
+  if ((kind === "skill" || kind === "mcp") && !focused && viewMode === "item") {
+    extraMenuItems.push({
+      label: t("library.organize.quick"),
+      checked: quick,
+      run: () =>
+        api.ui
+          .getState()
+          .set((state) => ({ filter: { ...state.filter, "library:quickTargets": quick ? "off" : "on" } })),
+    });
+  }
   if (!gallery && items.length > 1) {
     extraMenuItems.push({
       label: t("wb.sort"),
@@ -1848,6 +1901,7 @@ const ResourcePage = memo(function ResourcePage({
     : isGalleryKind
       ? (sectionDetail?.total ?? items.length)
       : (sectionDetail?.managed ?? items.length);
+  const organized = kind === "skill" || kind === "mcp";
   const headerDiscoveredCount = focused ? 0 : (sectionDetail?.discovered ?? 0);
   const headerBuiltinCount = focused ? 0 : (sectionDetail?.builtin ?? 0);
   const headerCountTip =
@@ -1876,6 +1930,11 @@ const ResourcePage = memo(function ResourcePage({
     );
   }, [kind, search, unmanagedSummary.allGroups, focused]);
 
+  const visibleCount =
+    shown.length +
+    (selectMode
+      ? 0
+      : discovered.length + (kind === "skill" && !focused && !byAgent ? builtinCatalog.matches.length : 0));
   const discovery =
     !scope.isGlobal && discovered.length ? (
       <div className="lib-ac-empty">
@@ -1896,17 +1955,32 @@ const ResourcePage = memo(function ResourcePage({
     );
 
   return (
-    <section ref={pageRef} className="doc library-page">
+    <section ref={pageRef} className="doc library-page" data-organized={organized || undefined}>
       <div className="head-row">
         <div className="lib-head-title-group">
           <h1>{title}</h1>
           {headerSwitch}
-          {headerPrimaryCount > 0 ? (
+          {organized ? (
+            <span className="lib-scope-counts" title={headerCountTip}>
+              {search || focused || showSelection
+                ? t("library.organize.matches", { count: visibleCount })
+                : [
+                    sectionDetail &&
+                      sectionDetail.total !== headerPrimaryCount &&
+                      t("library.organize.all", { count: sectionDetail.total }),
+                    t("library.count.managed", { count: headerPrimaryCount }),
+                    !!headerDiscoveredCount && t("library.count.inAgents", { count: headerDiscoveredCount }),
+                    !!headerBuiltinCount && t("library.count.builtin", { count: headerBuiltinCount }),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+            </span>
+          ) : headerPrimaryCount > 0 ? (
             <span className="orch-pill is-muted num" title={headerCountTip}>
               {headerPrimaryCount}
             </span>
           ) : null}
-          {headerDiscoveredCount > 0 ? (
+          {organized ? null : headerDiscoveredCount > 0 ? (
             <span className="orch-pill is-muted lib-header-hint-pill" title={headerCountTip}>
               {t("library.count.discoveredHint", { count: headerDiscoveredCount })}
             </span>
@@ -2156,6 +2230,24 @@ const ResourcePage = memo(function ResourcePage({
                     }}
                   />
                 );
+              if (p.projectReview)
+                return (
+                  <div key={p.id} className="lib-conflict-quick-row">
+                    <span className="lib-sync-agent-id">
+                      <ExecLogo executor={p.executor} />
+                      <strong className="mono">{p.name}</strong>
+                      <span className="dim ell" title={p.path}>
+                        {p.code === "io_error" ? t("library.organize.check") : t("library.organize.conflict")} ·{" "}
+                        {p.projectReview.changedFiles.join(", ") || p.path}
+                      </span>
+                    </span>
+                    <div className="acts">
+                      <button type="button" className="btn xs" onClick={() => onOpenNativeSync("conflicts")}>
+                        {t("library.organize.review")}
+                      </button>
+                    </div>
+                  </div>
+                );
               const isCopyEdit = !p.workspaceId && !p.nativeAsset && p.kind === "skill" && p.code === "user_modified";
               return (
                 <div key={p.id} className="lib-conflict-quick-row">
@@ -2315,7 +2407,10 @@ const ResourcePage = memo(function ResourcePage({
       ) : (
         <>
           {kind === "instruction" && !focused && !selectMode ? (
-            <InstructionSetsBar guarded={!!nativeStatus?.full?.supportsInstructionSetPreview} />
+            <InstructionSetsBar
+              composable={!!nativeStatus?.full?.supportsInstructionComposition}
+              guarded={!!nativeStatus?.full?.supportsInstructionSetPreview}
+            />
           ) : null}
 
           {kind === "skill" && !selectMode ? (
@@ -2373,15 +2468,17 @@ const ResourcePage = memo(function ResourcePage({
                           <strong className="mono">{groupName}</strong>
                           <span className="orch-pill is-muted num">{groupItems.length}</span>
                         </button>
-                        <GroupTargets
-                          entries={groupItems}
-                          label={t("library.groupAria", { name: groupName })}
-                          workspaceId={scope.scopeWorkspaceId}
-                          status={nativeStatus?.full}
-                          disabled={mutation.locked}
-                          onOpen={selectMode ? undefined : () => showBatch(groupItems)}
-                          sharedDir={settings.nativeSync.sharedAgentsSkillsDir}
-                        />
+                        {groupItems.length > 1 || collapsed ? (
+                          <GroupTargets
+                            entries={groupItems}
+                            label={t("library.groupAria", { name: groupName })}
+                            workspaceId={scope.scopeWorkspaceId}
+                            status={nativeStatus?.full}
+                            disabled={mutation.locked}
+                            onOpen={selectMode ? undefined : () => showBatch(groupItems)}
+                            sharedDir={settings.nativeSync.sharedAgentsSkillsDir}
+                          />
+                        ) : null}
                         {!selectMode ? (
                           <button
                             type="button"
@@ -2743,7 +2840,12 @@ export function LibraryPage() {
   }, [host.resources]);
 
   const nativeDepsRef = useRef<string | null>(null);
-  const nativeDepsSig = JSON.stringify([settings.nativeSync, settings.activeInstructionSetId, libraryRevision]);
+  const nativeDepsSig = JSON.stringify([
+    settings.nativeSync,
+    settings.activeInstructionSetId,
+    settings.instructionSets,
+    libraryRevision,
+  ]);
   useEffect(() => {
     if (nativeDepsRef.current === null) {
       nativeDepsRef.current = nativeDepsSig;

@@ -148,6 +148,39 @@ describe("library staging & zero-mutation invariant", () => {
     expect(readFileSync(path("first"), "utf8")).toContain("# Builtin");
   });
 
+  it.each([true, false])(
+    "stages complete adopted Skill revisions without leftover files (routed %s)",
+    async (enabled) => {
+      const directory = makeTemp("ramulus-revision-");
+      const root = join(directory, "skills");
+      for (const version of ["first", "second"]) {
+        const src = join(directory, version);
+        mkdirSync(src);
+        writeFileSync(join(src, "SKILL.md"), version);
+        writeFileSync(join(src, "data.bin"), Buffer.from([0, 1, 255]));
+        if (version === "first") writeFileSync(join(src, "old.txt"), "old");
+        await stageLibrary(
+          {
+            directory,
+            instructions: "",
+            guidanceScenario: "default",
+            skills: [{ kind: "skill", name: "guide", description: "guide", text: "same" }],
+            skillRouter: { enabled, generateSlashStubs: false },
+            skillDirectories: { guide: src },
+            servers: [],
+            hooks: [],
+          },
+          join(directory, "instructions.md"),
+          root,
+          { executor: "codex" },
+        );
+        const target = enabled ? join(root, "ramulus-skills", ".skills", "guide") : join(root, "guide");
+        expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe(version);
+        expect(readFileSync(join(target, "data.bin"))).toEqual(Buffer.from([0, 1, 255]));
+        expect(existsSync(join(target, "old.txt"))).toBe(version === "first");
+      }
+    },
+  );
   it("refreshes GenUI discovery, the fallback index and ACP reminders together after a policy change", async () => {
     const directory = join(makeTemp("ramulus-toggle-"), "agents", "a");
     const root = join(directory, "skills");

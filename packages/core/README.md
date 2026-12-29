@@ -295,6 +295,10 @@ The curves and colors for built-in Studio backgrounds live in `src/studio-art.ts
 
 ## Configuration contracts
 
+Library contracts distinguish the assignment revision, verified native delivery and session adoption. Optional revision file metadata reports availability, file count and digest. Project bundle v2 carries portable resources, disabled targets and pins. The Host returns per-resource actions and a review version. A missing field on an older Host leaves the evidence unknown.
+
+The active instruction set comes first. Additional sets apply in the declared order to the listed Agents. An empty list leaves an additional set inactive. Explicit Skill calls resolve by source and relative location, including renamed installations. Shared MCP servers accept `callTimeoutSec` from 1 to 1800 and `idleTimeoutSec` from 15 to 86400. Direct connections retain their native limits.
+
 `settings.ts` defines the explicit preference keys, scopes, allowed values and target message contracts. Add each new writable key with its settings item and validation rule. `configuration.ts` defines limited session, launch and Library views. Keep credential content and native instruction text out of these views.
 
 `general.workbenchView` is device-scoped and defaults to Threads. The legacy `general.mobileWorkbenchView` key still accepts `threads` and `worktrees` and reports the effective device choice.

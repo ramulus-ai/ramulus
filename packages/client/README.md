@@ -333,6 +333,8 @@ Pass `{ studioTrack: true, signal }` to `createFileStreamTicket` for auxiliary m
 
 ## Settings and configuration reads
 
+For project transfers, `libraryProjectExport` reads the chosen source workspace and `libraryProjectReview` addresses the receiving workspace. The Host directory resolves each scoped ID independently, including when two Hosts have the same local workspace ID. Preview with the bundle and mode, then pass back the returned version to apply. Refresh the plan after any conflict. Operator-only Skill comparisons and revision exports stay on their owning Host. Treat an absent review endpoint as unavailable.
+
 `settingsTargets`, `settingsQuery` and `watchSettings` support discovery, previews and private delivery to an online window. Submit changes through `command("settings.apply", …)` and retain the receipt. Reconnect with a new target and re-read before another change. Use `agentConfig`, `resolveLaunch` and `libraryResolution` for session configuration, launch preferences and scoped assignment metadata. Check method and Host support before relying on these operations.
 
 Use `agentIdentity` and `libraryConsumers` for operator inspection. The directory scopes session, workspace and executor IDs to the owning Host and rejects mixed launch and comparison requests. Use that Host's client for local account references and window connections. `libraryPluginChange` without a version previews the affected entries. `libraryMcpOAuthStatus` reads one flow without starting another. `previewChats` and `previewBackup` perform server-side validation. Pass the reviewed version to `restoreReviewed`. If a method is unavailable, keep the draft and report the capability gap.

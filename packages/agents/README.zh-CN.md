@@ -86,6 +86,8 @@ const fake = createFakeAdapter({ turns: [fakeText("t1", "hello")] });
 
 ## Library 资源
 
+对固定修订的技能，Host 可以提供经核验的来源目录。直接暂存和技能路由都会保留完整目录，包括附件与脚本。这些路径仅供本次启动使用。原生写入回执用于说明文件状态，会话采纳单独记录。
+
 Host 会为 Ramulus Agent 提供其采纳的指令文本、多文件 Skill（`SKILL.md` 及 `references/*.md`）、可选子代理定义、MCP 服务器和经批准的 Hook。这些资源限定在 Host 暂存目录内的本次原生启动作用域中，并在会话恢复时重新提供。项目和用户的原生配置继续生效，且永远不会被修改。
 
 每个适配器都会如实上报其 `skillInjectionMode`（`native-root`、`native-flag`、`isolated-home`、`native-config`、`acp-meta`、`prompt-fallback` 或 `builtin`），以便 Workbench 与 CLI 准确呈现 Skill 的注入方式。当 Host 提供 `cliShimDir` 与 `Ramulus-Agent` 环境变量时，适配器会将 `cliShimDir` 前置到派生子进程的 `PATH` 中，使 `ramulus` 在不改动用户 Shell 或全局 PATH 的前提下被确定性解析。

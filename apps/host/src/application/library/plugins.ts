@@ -22,6 +22,8 @@ import { promisify } from "node:util";
 import { detectInstalledExecutor, NATIVE_SYNC_SPECS } from "@ramulus/agents";
 import {
   type ExecutorId,
+  type LibraryAsset,
+  LibraryAssets,
   type LibraryEntry,
   type LibraryHook,
   type LibraryMcp,
@@ -31,10 +33,12 @@ import {
   type LibraryPluginFormat,
   type LibraryPluginProbeResult,
   LibraryResource,
+  libraryAssetKey,
   libraryHookEventFromNative,
   type MarketPluginItem,
   normalizeGitCloneInput,
   type PluginChange,
+  type PluginComponent,
   type PluginImpact,
 } from "@ramulus/core";
 import { parseFrontmatter } from "@ramulus/profile";
@@ -44,6 +48,7 @@ import type { GitCloneTracker } from "../../workspace/git-clone.ts";
 import { CommandError } from "../command-error.ts";
 import type { CommandStore, GitCloneRunner } from "../ports.ts";
 import { LibraryFileStage } from "./file-stage.ts";
+import { inspectCommands } from "./plugin-commands.ts";
 import {
   computeSkillDirDigest,
   copySkillDirFiltered,
@@ -246,6 +251,7 @@ interface DetectedPlugin {
   dir: string;
   subpath: string;
   counts: LibraryPluginCounts;
+  components: PluginComponent[];
 }
 
 function parsePluginDir(dir: string, baseRoot: string): DetectedPlugin | null {
@@ -283,6 +289,20 @@ function parsePluginDir(dir: string, baseRoot: string): DetectedPlugin | null {
   const subpath = relative(baseRoot, dir).split(sep).join("/");
 
   const extracted = extractPluginContents(dir, format, dir, dir);
+  const { commands, components } = inspectCommands(dir, name, format, (text) => text);
+  for (const skill of extracted.skills)
+    components.push({ path: relative(dir, skill.dir).split(sep).join("/"), kind: "skill", state: "supported" });
+  for (const item of extracted.mcps) components.push({ path: item.name, kind: "mcp", state: "supported" });
+  for (const item of extracted.profiles) components.push({ path: item.name, kind: "profile", state: "supported" });
+  for (const item of extracted.instructions)
+    components.push({ path: item.name, kind: "instruction", state: "supported" });
+  for (const item of extracted.hooks) components.push({ path: item.name, kind: "hook", state: "approval" });
+  if (piObj)
+    for (const key of ["extensions", "prompts", "themes"])
+      if (piObj[key])
+        components.push({ path: `pi.${key}`, kind: "extension", state: "unsupported", reason: "runtime" });
+  if (manifest.commands && !commands.length && !components.some((c) => c.kind === "command"))
+    components.push({ path: "commands", kind: "command", state: "unsupported", reason: "path" });
   return {
     name,
     title,
@@ -291,7 +311,10 @@ function parsePluginDir(dir: string, baseRoot: string): DetectedPlugin | null {
     version,
     dir,
     subpath,
+    components,
     counts: {
+      commands: commands.length,
+      unsupported: components.filter((c) => c.state === "unsupported").length,
       skills: extracted.skills.length,
       mcp: extracted.mcps.length,
       hooks: extracted.hooks.length,
@@ -506,12 +529,15 @@ function extractPluginContents(
 }
 
 type PluginRecord = LibraryPluginEntry & {
+  commandDigests?: Record<string, string>;
   managed?: Record<string, { key: string; resource: string; files?: string }>;
   directoryDigest?: string;
   paused?: string[];
   executors?: ExecutorId[];
 };
 type IncomingPlugin = {
+  reviewVersion?: string;
+  workspaceId: string | null;
   plugin: DetectedPlugin;
   source: string;
   repo: string | null;
@@ -521,9 +547,9 @@ type IncomingPlugin = {
 };
 function publicRecord({
   managed: _managed,
+  commandDigests: _commands,
   directoryDigest: _digest,
   paused: _paused,
-  executors: _exec,
   ...record
 }: PluginRecord): LibraryPluginEntry {
   return record;
@@ -869,6 +895,23 @@ export class LibraryPluginService {
     return { isMarketplace: plugins.length > 1, plugins };
   }
 
+  #reviewVersion(
+    source: string,
+    commit: string | null,
+    plugin: DetectedPlugin,
+    digest = computeSkillDirDigest(plugin.dir),
+  ) {
+    return stamp([
+      source,
+      commit,
+      plugin.name,
+      plugin.format,
+      plugin.subpath,
+      digest,
+      this.detectClaudeNativeDoubleLoad(plugin.name),
+    ]);
+  }
+
   async probe(
     rawSource: string,
     options: { operationId?: string | undefined; signal?: AbortSignal | undefined } = {},
@@ -879,6 +922,7 @@ export class LibraryPluginService {
       const { isMarketplace, plugins } = this.#discoverPluginsInDir(scanRoot, fetched.rootDir);
       const installed = new Set(this.#readRegistry().map((p) => p.name));
       const candidates: LibraryPluginCandidate[] = plugins.map((p) => ({
+        reviewVersion: this.#reviewVersion(rawSource, fetched.commit, p),
         name: p.name,
         title: p.title,
         description: p.description,
@@ -886,6 +930,11 @@ export class LibraryPluginService {
         version: p.version,
         subpath: p.subpath,
         counts: p.counts,
+        components: p.components.map((c) =>
+          c.kind === "command" && c.state === "supported" && this.detectClaudeNativeDoubleLoad(p.name)
+            ? { ...c, state: "native" as const, reason: "native" as const }
+            : c,
+        ),
         alreadyInstalled: installed.has(p.name),
         nativeDoubleLoadWarning: this.detectClaudeNativeDoubleLoad(p.name),
       }));
@@ -908,16 +957,34 @@ export class LibraryPluginService {
     reviewed?: { commit: string; name: string; authorize: () => void };
     source: string;
     names?: readonly string[];
+    reviewVersions?: readonly string[];
+    workspaceId?: string | null;
     executors?: readonly ExecutorId[];
     replaceExisting?: boolean;
     skipCache?: boolean;
     operationId?: string | undefined;
     signal?: AbortSignal | undefined;
   }): Promise<{ installed: LibraryPluginEntry[]; skipped: string[] }> {
+    if (options.workspaceId) {
+      const ws = this.#repo.workspace(options.workspaceId);
+      if (!ws || ws.archived) throw new CommandError("not_found", "Workspace unavailable");
+    }
     const fetched = await this.#fetchSourceDir(options.source, options);
     try {
       const { reviewed } = options;
       const plugins = this.#selected(fetched, reviewed ? [reviewed.name] : options.names);
+      // Validate the complete selection before making the first change. Repeat the
+      // comparison on the staged copy so a local folder cannot change after approval.
+      const approvals = new Map<string, string>();
+      if (options.reviewVersions) {
+        for (const plugin of plugins)
+          approvals.set(plugin.name, this.#reviewVersion(options.source, fetched.commit, plugin));
+        if (
+          options.reviewVersions.length !== plugins.length ||
+          [...approvals.values()].some((v) => !options.reviewVersions?.includes(v))
+        )
+          throw new CommandError("command_conflict", "Plugin contents changed. Review again.");
+      }
       if (reviewed) {
         const [chosen] = plugins;
         if (
@@ -925,6 +992,7 @@ export class LibraryPluginService {
           plugins.length !== 1 ||
           chosen?.name !== reviewed.name ||
           chosen.counts.hooks ||
+          chosen.counts.commands ||
           options.replaceExisting ||
           (options.names?.length && !options.names.includes(reviewed.name))
         )
@@ -940,11 +1008,26 @@ export class LibraryPluginService {
           ).map((s) => s.executor);
       for (const plugin of plugins) {
         const existing = this.#readRegistry().find((r) => r.name === plugin.name);
+        if (existing && options.workspaceId !== undefined && (existing.workspaceId ?? null) !== options.workspaceId)
+          throw new CommandError("invalid", "This plugin is already installed in another scope");
         if (existing && !options.replaceExisting) {
           skipped.push(plugin.name);
           continue;
         }
+        if (
+          !plugin.components.some(
+            (c) =>
+              c.state !== "unsupported" &&
+              (c.kind !== "command" ||
+                ((existing?.executors ?? executors).includes("claude") &&
+                  !this.detectClaudeNativeDoubleLoad(plugin.name))),
+          )
+        )
+          throw new CommandError("unsupported", "No supported components for the selected targets");
+        const approval = approvals.get(plugin.name);
         const incoming = {
+          ...(approval ? { reviewVersion: approval } : {}),
+          workspaceId: existing ? (existing.workspaceId ?? null) : (options.workspaceId ?? null),
           plugin,
           source: options.source,
           repo: fetched.repo,
@@ -996,6 +1079,7 @@ export class LibraryPluginService {
         ref: fetched.ref,
         commit: fetched.commit,
         executors: existing.executors ?? [],
+        workspaceId: existing.workspaceId ?? null,
       });
     } finally {
       fetched.cleanup();
@@ -1044,6 +1128,38 @@ export class LibraryPluginService {
       let next: PluginRecord | undefined = previous;
       const retained = new Set<string>();
       const changes: PluginImpact["changes"] = [];
+      const commandChanges: NonNullable<PluginImpact["commandChanges"]> = [];
+      const previousAssets = this.#repo.librarySettings().nativeAssets ?? [];
+      const previousCommands = previous?.commandDigests ?? {};
+      const commandKeys = new Set(Object.keys(previousCommands));
+      const otherAssets = previousAssets.filter((asset) => !commandKeys.has(libraryAssetKey(asset)));
+      const ownedCommands = previousAssets.filter((asset) => commandKeys.has(libraryAssetKey(asset)));
+      const nextCommands: LibraryAsset[] = [];
+      const newDigests: Record<string, string> = {};
+      const recordCommand = (asset: LibraryAsset) => {
+        const key = libraryAssetKey(asset);
+        if (otherAssets.some((item) => libraryAssetKey(item) === key) || Object.hasOwn(newDigests, key))
+          throw new CommandError("command_conflict", "Command name already in use");
+        const prior = ownedCommands.find((c) => libraryAssetKey(c) === key);
+        const modified = commandKeys.has(key) && stamp(prior ?? null) !== previousCommands[key];
+        if (modified) edited.add(key);
+        nextCommands.push(asset);
+        // Preserve evidence of edits through pause/resume. Only a reviewed update can adopt edits.
+        newDigests[key] = modified && !incoming ? (previousCommands[key] ?? stamp(asset)) : stamp(asset);
+        commandChanges.push({
+          name: asset.name,
+          action: !prior
+            ? "add"
+            : stamp(asset) === stamp(prior)
+              ? "keep"
+              : incoming
+                ? "update"
+                : action === "disable"
+                  ? "disable"
+                  : "enable",
+          edited: modified,
+        });
+      };
       const writes: LibraryEntry[] = [],
         deletes: LibraryEntry[] = [];
       const paused = new Set(previous?.paused ?? []);
@@ -1071,13 +1187,29 @@ export class LibraryPluginService {
         const candidateDir = join(stage.root, "plugins", name);
         copySkillDirFiltered(p.dir, candidateDir);
         const directoryDigest = computeSkillDirDigest(candidateDir);
+        if (
+          incoming.reviewVersion &&
+          incoming.reviewVersion !== this.#reviewVersion(incoming.source, incoming.commit, p, directoryDigest)
+        )
+          throw new CommandError("command_conflict", "Plugin contents changed. Review again.");
         const pluginData = join(this.#pluginsDataDir, name);
         const contents = extractPluginContents(candidateDir, p.format, dir, pluginData);
         const stagedSkills = new SkillStoreService(stage.root);
         const managed: NonNullable<PluginRecord["managed"]> = {};
         const entryIds: string[] = [];
         const targetExecutors = incoming.executors.filter((ex) => !warning || ex !== "claude");
-        const targets = targetExecutors.map((executor) => ({ workspaceId: null, executor }));
+        const targets = targetExecutors.map((executor) => ({ workspaceId: incoming.workspaceId, executor }));
+        const commands = inspectCommands(candidateDir, name, p.format, (text) =>
+          expandPluginVars(text, dir, pluginData),
+        ).commands;
+        for (const command of commands) {
+          recordCommand({
+            ...command,
+            workspaceId: incoming.workspaceId,
+            executors: targetExecutors.filter((id) => id === "claude"),
+            disabled: previous?.disabled ?? false,
+          });
+        }
         const seen = new Set<string>();
         const add = (sourceResource: LibraryResource, skillDir?: string) => {
           const sourceKey = keyOf(sourceResource);
@@ -1172,11 +1304,13 @@ export class LibraryPluginService {
           dirPath: dir,
           entryIds,
           counts: p.counts,
+          components: p.components,
+          workspaceId: incoming.workspaceId,
           nativeDoubleLoadWarning: warning,
           managed,
           directoryDigest,
           executors: incoming.executors,
-          paused: [...paused].filter((id) => entryIds.includes(id)),
+          paused: [...paused].filter((id) => entryIds.includes(id) || Object.hasOwn(newDigests, id)),
         };
       }
       if (action === "remove") {
@@ -1192,6 +1326,12 @@ export class LibraryPluginService {
         }
       } else if (previous) {
         const disabled = action === "disable";
+        for (const command of ownedCommands) {
+          const key = libraryAssetKey(command);
+          const changed = disabled ? !command.disabled : previous.disabled && paused.has(key);
+          if (disabled && changed) paused.add(key);
+          recordCommand(changed ? { ...command, disabled } : command);
+        }
         for (const entry of owned) {
           const change = disabled
             ? !entry.disabled
@@ -1213,7 +1353,18 @@ export class LibraryPluginService {
           nativeDoubleLoadWarning: warning,
         };
       }
-      const sync = this.#repo.librarySettings().nativeSync;
+      for (const command of ownedCommands) {
+        const key = libraryAssetKey(command);
+        if (Object.hasOwn(newDigests, key)) continue;
+        const modified = stamp(command) !== previousCommands[key];
+        if (modified) edited.add(key);
+        commandChanges.push({ name: command.name, action: "remove", edited: modified });
+      }
+      if (next) next = { ...next, commandDigests: newDigests };
+      const nativeAssets = LibraryAssets.parse([...otherAssets, ...nextCommands]);
+      const changedCommands = commandChanges.some((c) => c.action !== "keep");
+      const settings = this.#repo.librarySettings();
+      const sync = settings.nativeSync;
       const version = stamp([
         name,
         action,
@@ -1225,6 +1376,8 @@ export class LibraryPluginService {
         next?.commit,
         next?.source,
         changes,
+        previousAssets,
+        nextCommands,
         sync,
       ]);
       if (input.version && input.version !== version)
@@ -1233,6 +1386,7 @@ export class LibraryPluginService {
         !!previous &&
         !!next &&
         !writes.length &&
+        !changedCommands &&
         !deletes.length &&
         next.disabled === previous.disabled &&
         (!incoming ||
@@ -1247,6 +1401,7 @@ export class LibraryPluginService {
         disabled: !!next?.disabled,
         nativeSync: sync.enabled,
         bundleEdited,
+        commandChanges,
         changes,
       };
       if (!commit || unchanged) return { record: unchanged ? previous : next, impact };
@@ -1265,6 +1420,7 @@ export class LibraryPluginService {
       try {
         this.#repo.write(() => {
           stage.publish();
+          if (changedCommands) this.#repo.saveLibrarySettings({ ...settings, nativeAssets });
           for (const entry of deletes) this.#repo.deleteLibraryEntry(entry.id);
           for (const entry of writes) this.#repo.saveLibraryEntry(entry);
         });

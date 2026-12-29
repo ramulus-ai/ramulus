@@ -1,3 +1,4 @@
+import { materializePinnedSkill, skillHistory } from "./application/library/skill-history.ts";
 // Host composition: storage, vault, profiles, auth sessions, executors, built-in engine, runtime, terminals and access.
 
 import { existsSync, mkdirSync } from "node:fs";
@@ -26,6 +27,7 @@ import {
   HostConnections,
   type HostRoute,
   type Item,
+  instructionSetOrder,
   isAllBuiltinSkillsEnabled,
   isBlockingQuestion,
   type LibraryMcp,
@@ -243,7 +245,6 @@ export interface HostInstance {
   usage: UsageAnalyticsService;
   dataPortability: DataPortabilityService;
   onLibraryChanged: () => void;
-  onLibrarySkillSaved: (entryId: string) => void;
   onLibrarySkillRemoved: (entry: import("@ramulus/core").LibraryEntry, putBack: boolean) => void;
   worktrees: WorktreeService;
   gitClones: GitCloneTracker;
@@ -1112,6 +1113,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const getLocalHostBaseUrl = () =>
     boundPort > 0 ? `http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${boundPort}` : null;
   const skillStore = new SkillStoreService(config.dataDir);
+  repo.skillHistory = skillHistory(skillStore);
   const gitClones = new GitCloneTracker({
     emit: (ev) => repo.delta(ev),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
@@ -1168,16 +1170,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         nativeSync.scheduleSync("library_command");
       }
     });
-  };
-  const onLibrarySkillSaved = (entryId: string) => {
-    const saved = repo.libraryEntry(entryId);
-    if (saved && saved.resource.kind === "skill") {
-      try {
-        skillStore.syncFromResource(saved.resource);
-      } catch {
-        // non-fatal disk sync
-      }
-    }
   };
   const onLibrarySkillRemoved = (entry: import("@ramulus/core").LibraryEntry, putBack: boolean) => {
     void nativeSync.putBackSkillOnRemove(entry, putBack).catch(() => undefined);
@@ -2065,6 +2057,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
           computerReady: computer.capacityTags().length > 0,
         }),
         activeInstructionSetId: settings.activeInstructionSetId,
+        instructionSets: settings.instructionSets,
         resolveRevision: (entryId, rev) => repo.libraryEntryRevision(entryId, rev),
         ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
         builtinSkillsPolicy: settings.builtinSkills,
@@ -2087,7 +2080,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         if (!target.enabled) continue;
         const { resource } = resolveEntryResource(repo, entry, target);
         if (resource.kind !== "instruction" || !resource.linkedFile) continue;
-        if ((resource.setId ?? "default") !== settings.activeInstructionSetId) continue;
+        if (!instructionSetOrder(settings, agent.executor).includes(resource)) continue;
         const liveText = resolveInstructionText(resource).trim();
         const storedText = resource.text.trim();
         if (!liveText || liveText === storedText) continue;
@@ -2099,12 +2092,26 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         resolvedAdoption = { ...adoption, instructions: nextInstructions };
       }
 
-      const deduped = profileId
+      const prepared = profileId
         ? resolvedAdoption
         : nativeSync.deduplicateLaunchAdoption(agent.executor, agent.workspaceId, resolvedAdoption, {
             settings,
             entries: libraryEntries,
           }).adoption;
+      const skillDirectories: Record<string, string> = Object.create(null);
+      for (const [id, rev] of Object.entries(prepared.entryRevisions ?? {})) {
+        const saved = repo.libraryEntryRevision(id, rev);
+        if (
+          saved?.kind !== "skill" ||
+          !prepared.skills.some((s) => s.name === saved.name && s.text === saved.text && s.source !== "builtin")
+        )
+          continue;
+        if (repo.skillRevision(id, rev))
+          skillDirectories[saved.name] = materializePinnedSkill(skillStore, repo, id, rev);
+        else if (saved.assetFiles?.length || saved.hasCode)
+          throw new Error("Complete Skill files unavailable for the adopted revision");
+      }
+      const deduped = Object.keys(skillDirectories).length ? { ...prepared, skillDirectories } : prepared;
       if (deduped.servers.length === 0) return deduped;
 
       const byName = new Map(
@@ -2846,7 +2853,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     usage,
     dataPortability,
     onLibraryChanged,
-    onLibrarySkillSaved,
     onLibrarySkillRemoved,
     worktrees,
     gitClones,

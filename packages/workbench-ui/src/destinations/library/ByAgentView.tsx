@@ -1,4 +1,10 @@
-import { type ExecutorId, type LibraryEntry, type LibraryKind, resolveLibraryTarget } from "@ramulus/core";
+import {
+  type ExecutorId,
+  instructionSetOrder,
+  type LibraryEntry,
+  type LibraryKind,
+  resolveLibraryTarget,
+} from "@ramulus/core";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { ExecLogo, Icon } from "../../icons.tsx";
@@ -101,10 +107,10 @@ export function ByAgentView({
         if (entry.resource.kind === "suite" || entry.disabled || entry.offHere) return false;
         return (
           entry.resource.kind !== "instruction" ||
-          (entry.resource.setId ?? "default") === settings.activeInstructionSetId
+          instructionSetOrder(settings, selectedAgent ?? undefined).includes(entry.resource)
         );
       }),
-    [entries, settings.activeInstructionSetId],
+    [entries, settings, selectedAgent],
   );
   const needle = query?.trim().toLowerCase() ?? "";
   const matchesQuery = useCallback(

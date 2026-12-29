@@ -333,6 +333,8 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 
 ## 设置与配置读取
 
+迁移项目时，`libraryProjectExport` 读取选定的来源工作区，`libraryProjectReview` 指向接收工作区。Host 目录分别解析带作用域的 ID，两台 Host 的本地工作区 ID 相同时也按各自归属处理。先用项目包和模式预览，再带上返回的版本应用。遇到冲突请重新预览。技能差异和修订导出仅限操作者在所属 Host 上调用。缺少复核接口时，该功能不可用。
+
 `settingsTargets`、`settingsQuery` 和 `watchSettings` 分别支持目标发现、预览和向在线窗口定向投递。通过 `command("settings.apply", …)` 提交变更并保留回执。重连后重新选择目标并读取最新值。通过 `agentConfig`、`resolveLaunch` 和 `libraryResolution` 查询会话配置、启动偏好及授权范围内的分配元数据。使用前检查方法和 Host 支持情况。
 
 操作者可用 `agentIdentity` 和 `libraryConsumers` 检查身份与采用情况。目录按所属 Host 标记会话、工作区与执行器 ID，拒绝混用不同 Host 的启动解析或会话比较。账号引用和窗口连接使用所属 Host 的客户端。`libraryPluginChange` 省略版本时预览受影响条目。`libraryMcpOAuthStatus` 只查指定流程，不会重新发起登录。`previewChats` 和 `previewBackup` 由服务端校验，复核后把版本交给 `restoreReviewed`。接口不可用时保留草稿并报告缺失的能力。

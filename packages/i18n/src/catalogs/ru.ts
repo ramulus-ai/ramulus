@@ -1,5 +1,6 @@
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
+import { libraryMessages as libraryDefaults } from "./library-messages.ts";
 // Russian (ru) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { libraryMessages } from "./ru-library.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
@@ -11,6 +12,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const ru: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...libraryDefaults,
   ...installMessages,
   "batch.available":
     "{count, plural, one {Доступен # компонент} few {Доступно # компонента} many {Доступно # компонентов} other {Доступно # компонента}}",

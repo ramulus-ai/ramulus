@@ -390,3 +390,29 @@
     }
   }
 }
+
+.lib-assigned-logos {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.lib-assigned-logos .logo {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
+.lib-picker .lib-pick-summary.has-problem {
+  white-space: normal;
+  text-align: start;
+  max-width: 100%;
+}
+.lib-pick-summary.has-problem .num {
+  white-space: normal;
+}
+@media (pointer: coarse), (hover: none) {
+  .lib-picker .lib-pick-summary {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

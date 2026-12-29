@@ -95,6 +95,7 @@ import {
   HostWorktreeDiscoverySettingsUpdate,
   Id,
   IdentityRequest,
+  InstructionComposition,
   InviteCode,
   InviteRequest,
   isCompanionPrincipalReadOnly,
@@ -137,6 +138,7 @@ import {
   PluginChange,
   ProfileImportPreviewRequest,
   ProfileImportRequest,
+  ProjectApplyRequest,
   ProjectExportBundle,
   ProjectImportItemSpec,
   ProjectMcpSelection,
@@ -4157,6 +4159,37 @@ export function createApp(
     return c.json(status);
   });
 
+  app.post(Routes.librarySkillRevisionExport, limitBody(8192), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    const input = z
+      .strictObject({
+        entryId: z.string().min(1),
+        revision: z.number().int().positive(),
+        parent: z.string().trim().min(1),
+      })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Provide entryId, revision and parent folder");
+    try {
+      const { entryId, revision, parent } = input.data;
+      return c.json(host.skillsSource.exportRevision(entryId, revision, parent));
+    } catch (err) {
+      return fail(c, 400, "export_failed", err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  app.post(Routes.libraryProjectSkillComparison, limitBody(2048), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    c.header("cache-control", "no-store");
+    const input = z
+      .strictObject({ problemId: z.string().min(1).max(160) })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Provide a current project conflict ID");
+    const diff = host.projectSync.compareProjectSkill(input.data.problemId);
+    return diff ? c.json(diff) : fail(c, 409, "library_changed", "The project comparison changed. Review again.");
+  });
+
   app.post(Routes.libraryNativeSyncResolve, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
@@ -4367,15 +4400,32 @@ export function createApp(
     if (!preview) return fail(c, 400, "unsupported", "Unavailable project target");
     return c.json(preview);
   });
+  app.post(Routes.libraryCommandDiscovery, async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    c.header("cache-control", "no-store");
+    const parsed = z
+      .strictObject({ workspaceId: z.string().min(1).nullable() })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid workspace");
+    return c.json(host.nativeSync.discoverCommands(parsed.data.workspaceId));
+  });
   app.post(Routes.libraryInstructionSetPreview, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
     c.header("cache-control", "no-store");
-    const parsed = z.object({ setId: z.string().min(1).max(64) }).safeParse(await c.req.json().catch(() => null));
+    const parsed = z
+      .object({ setId: z.string().min(1).max(64), composition: InstructionComposition.optional() })
+      .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid instruction set");
     if (!host.repo.librarySettings().instructionSets.some((s) => s.id === parsed.data.setId))
       return fail(c, 409, "library_changed", "Instruction set no longer available");
-    return c.json(host.nativeSync.instructionSetPreview(parsed.data.setId));
+    try {
+      return c.json(host.nativeSync.instructionSetPreview(parsed.data.setId, parsed.data.composition));
+    } catch (e) {
+      if (e instanceof CommandError) return fail(c, 409, "library_changed", e.message);
+      throw e;
+    }
   });
 
   app.post(Routes.libraryMcpCheck, async (c) => {
@@ -4698,6 +4748,7 @@ export function createApp(
         replaceExisting: z.boolean().optional(),
         linkLocal: z.boolean().optional(),
         coexistOnConflict: z.boolean().optional(),
+        reviewVersions: z.array(z.string().max(80)).max(500).optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
       })
       .safeParse(await c.req.json().catch(() => null));
@@ -4710,6 +4761,7 @@ export function createApp(
         ...(body.data.targets !== undefined ? { targets: body.data.targets } : {}),
         ...(body.data.replaceExisting !== undefined ? { replaceExisting: body.data.replaceExisting } : {}),
         ...(body.data.linkLocal !== undefined ? { linkLocal: body.data.linkLocal } : {}),
+        ...(body.data.reviewVersions ? { reviewVersions: body.data.reviewVersions } : {}),
         ...(body.data.coexistOnConflict !== undefined ? { coexistOnConflict: body.data.coexistOnConflict } : {}),
         operationId: body.data.operationId,
         signal: c.req.raw.signal,
@@ -4732,19 +4784,28 @@ export function createApp(
     if (denied) return denied;
     const body = z
       .object({
-        entryId: z.string().min(1),
+        previewEntryId: z.string().min(1).optional(),
+        entryId: z.string().min(1).optional(),
         replaceEdits: z.boolean().optional(),
+        preview: z.boolean().optional(),
+        reviewVersion: z.string().max(80).optional(),
+        expectedRevision: z.number().int().positive().optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return fail(c, 400, "invalid", "Provide entryId");
+    const id = body.data.previewEntryId ?? body.data.entryId;
+    if (!id) return fail(c, 400, "invalid", "Provide entryId");
     try {
-      const res = await host.skillsSource.applyUpdate(body.data.entryId, {
+      const res = await host.skillsSource.applyUpdate(id, {
+        ...(body.data.previewEntryId || body.data.preview ? { preview: true } : {}),
+        ...(body.data.reviewVersion ? { reviewVersion: body.data.reviewVersion } : {}),
         ...(body.data.replaceEdits ? { replaceEdits: true } : {}),
+        ...(body.data.expectedRevision ? { expectedRevision: body.data.expectedRevision } : {}),
         operationId: body.data.operationId,
         signal: c.req.raw.signal,
       });
-      host.onLibraryChanged();
+      if (res.updated) host.onLibraryChanged();
       return c.json(res);
     } catch (err) {
       return fail(c, 400, "update_failed", err instanceof Error ? err.message : String(err));
@@ -4902,11 +4963,22 @@ export function createApp(
   app.post("/api/library/projects/:workspaceId/apply", limitBody(2 * 1024 * 1024), async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
-    const body = ProjectExportBundle.safeParse(await c.req.json().catch(() => null));
+    const json = await c.req.json().catch(() => null);
+    const request = ProjectApplyRequest.safeParse(json);
+    if (request.success) {
+      try {
+        const result = host.projectSync.reviewProject(c.req.param("workspaceId"), request.data);
+        if (result.applied) host.onLibraryChanged();
+        return c.json(result);
+      } catch (error) {
+        return fail(c, 409, "project_apply_failed", error instanceof Error ? error.message : String(error));
+      }
+    }
+    const body = ProjectExportBundle.safeParse(json);
     if (!body.success) return fail(c, 400, "invalid", body.error.issues[0]?.message ?? "Invalid project bundle");
     try {
       const res = host.projectSync.applyProject(c.req.param("workspaceId"), body.data);
-      host.onLibraryChanged();
+      if (res.applied) host.onLibraryChanged();
       return c.json(res);
     } catch (err) {
       return fail(c, 400, "project_apply_failed", err instanceof Error ? err.message : String(err));
@@ -4985,6 +5057,8 @@ export function createApp(
       .object({
         source: z.string().trim().min(1),
         names: z.array(z.string().min(1)).optional(),
+        reviewVersions: z.array(z.string().length(64)).min(1).max(512).optional(),
+        workspaceId: z.string().min(1).optional(),
         executors: z.array(ExecutorId).optional(),
         replaceExisting: z.boolean().optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
@@ -4994,7 +5068,9 @@ export function createApp(
     try {
       const res = await host.libraryPlugins.install({
         source: body.data.source,
+        ...(body.data.workspaceId ? { workspaceId: body.data.workspaceId } : {}),
         ...(body.data.names ? { names: body.data.names } : {}),
+        ...(body.data.reviewVersions ? { reviewVersions: body.data.reviewVersions } : {}),
         ...(body.data.executors ? { executors: body.data.executors } : {}),
         ...(body.data.replaceExisting ? { replaceExisting: true } : {}),
         operationId: body.data.operationId,

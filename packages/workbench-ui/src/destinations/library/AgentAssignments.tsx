@@ -1,5 +1,11 @@
 import { newCommandId } from "@ramulus/client";
-import { type LibraryAsset, type LibraryEntry, type NativeSyncStatus, resolveLibraryTarget } from "@ramulus/core";
+import {
+  instructionSetOrder,
+  type LibraryAsset,
+  type LibraryEntry,
+  type NativeSyncStatus,
+  resolveLibraryTarget,
+} from "@ramulus/core";
 import { formatNumber } from "@ramulus/i18n/runtime";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useHostStore } from "../../host.tsx";
@@ -271,9 +277,9 @@ export function AgentAssignments({
           !e.disabled &&
           !e.offHere &&
           e.resource.kind !== "suite" &&
-          (e.resource.kind !== "instruction" || (e.resource.setId ?? "default") === settings.activeInstructionSetId),
+          (e.resource.kind !== "instruction" || instructionSetOrder(settings).includes(e.resource)),
       );
-  }, [entries, ids, settings.activeInstructionSetId]);
+  }, [entries, ids, settings]);
   const agents = matching(catalog, query);
   const [excluded, setExcluded] = useState(new Set<string>());
   const [reviewQuery, setReviewQuery] = useState("");

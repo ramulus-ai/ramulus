@@ -50,6 +50,7 @@ import { expireMessageQuestions, messageReplyText, resolveQuestion, sameQuestion
 import { type AgentRuntime, RuntimeError, type TurnStartMeta } from "./agents/runtime.ts";
 import { CommandError } from "./command-error.ts";
 import type { LibraryCatalogService } from "./library/catalog.ts";
+import { composeInstructionSets } from "./library/native-sync/instruction-set-preview.ts";
 import { changeLibrary } from "./library.ts";
 import type { NotificationService } from "./notifications.ts";
 import type { CommandStore, CompanionHostModule, WorkspaceDirectory } from "./ports.ts";
@@ -83,10 +84,16 @@ export interface CommandContext {
   terminals?: { list(): readonly import("@ramulus/core").TerminalInfo[] };
   profileCatalog?: ProfileCatalog;
   libraryCatalog?: LibraryCatalogService;
-  nativeSync?: { instructionSetPreview(setId: string): import("@ramulus/core").InstructionSetPreview };
+  nativeSync?: {
+    importCommand?(workspaceId: string | null, version: string, name?: string): { name: string };
+    instructionSetPreview(
+      setId: string,
+      composition?: import("@ramulus/core").InstructionComposition,
+    ): import("@ramulus/core").InstructionSetPreview;
+  };
   notifications?: NotificationService;
   onLibraryChanged?: () => void;
-  onLibrarySkillSaved?: (entryId: string) => void;
+  skillStore?: import("./library/skill-store.ts").SkillStoreService;
   onLibrarySkillRemoved?: (entry: import("@ramulus/core").LibraryEntry, putBack: boolean) => void;
   cliVersion?: string;
   closeWorkspaceTerminals?: (
@@ -490,11 +497,13 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
     case "library.target":
     case "library.assign":
     case "library.targetBatch":
+    case "library.importCommand":
     case "library.switchInstructionSet":
     case "library.settings.update": {
       if (
         (authorityId !== null || ctx.authority?.agentPrincipal != null || ctx.authority?.companionPrincipal != null) &&
-        (cmd.type === "library.switchInstructionSet" ||
+        (cmd.type === "library.importCommand" ||
+          cmd.type === "library.switchInstructionSet" ||
           cmd.type === "library.settings.update" ||
           cmd.type === "library.setOffHere" ||
           cmd.type === "library.editBatch")
@@ -504,13 +513,23 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           "Only the local operator can change Library metadata in bulk and manage Host settings",
         );
       }
+      if (cmd.type === "library.importCommand") {
+        if (!ctx.nativeSync?.importCommand) throw new CommandError("unsupported", "Command discovery unavailable");
+        const imported = ctx.nativeSync.importCommand(cmd.workspaceId, cmd.version, cmd.name);
+        repo.afterCommit(() => ctx.onLibraryChanged?.());
+        return imported;
+      }
       if (cmd.type === "library.switchInstructionSet") {
         if (!ctx.nativeSync) throw new CommandError("unsupported", "Instruction set preview unavailable");
-        if (ctx.nativeSync.instructionSetPreview(cmd.setId).version !== cmd.version)
+        if (ctx.nativeSync.instructionSetPreview(cmd.setId, cmd.composition).version !== cmd.version)
           throw new CommandError("library_changed", "Instruction assignments or files have changed");
         const current = repo.librarySettings();
-        if (current.activeInstructionSetId !== cmd.setId) {
-          repo.saveLibrarySettings({ ...current, activeInstructionSetId: cmd.setId });
+        const instructionSets = composeInstructionSets(current.instructionSets, cmd.composition);
+        if (
+          current.activeInstructionSetId !== cmd.setId ||
+          JSON.stringify(current.instructionSets) !== JSON.stringify(instructionSets)
+        ) {
+          repo.saveLibrarySettings({ ...current, activeInstructionSetId: cmd.setId, instructionSets });
           repo.afterCommit(() => ctx.onLibraryChanged?.());
         }
         return { activeInstructionSetId: cmd.setId };
@@ -529,16 +548,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           }
         }
       }
-      const res = changeLibrary(repo, cmd, now);
-      const savedSkillId =
-        cmd.type === "library.add" && cmd.resource.kind === "skill"
-          ? res?.entryId
-          : cmd.type === "library.update" && cmd.resource.kind === "skill"
-            ? cmd.entryId
-            : undefined;
-      if (savedSkillId && ctx.onLibrarySkillSaved) {
-        repo.afterCommit(() => ctx.onLibrarySkillSaved?.(savedSkillId));
-      }
+      const res = changeLibrary(repo, cmd, now, ctx.skillStore);
       if (removedSkills.length > 0 && ctx.onLibrarySkillRemoved) {
         repo.afterCommit(() => {
           for (const item of removedSkills) {
@@ -1539,6 +1549,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
               ...(next.graphLaunchMode ? { graphLaunchMode: next.graphLaunchMode } : {}),
               ...(resolvedRosterSummary ? { resolvedRosterSummary } : {}),
               activeInstructionSetId: settings.activeInstructionSetId,
+              instructionSets: settings.instructionSets,
               resolveRevision: (entryId, rev) => repo.libraryEntryRevision(entryId, rev),
               ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
               builtinSkillsPolicy: normalizeBuiltinSkillsPolicy(next.builtinSkills),

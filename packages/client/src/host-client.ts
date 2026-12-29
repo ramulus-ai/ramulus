@@ -65,6 +65,7 @@ import {
   CloudMeshSyncResult,
   CloudProvidersDiscovery,
   type CloudUnbindRequest,
+  CommandDiscovery,
   type CommandInput,
   type CommandType,
   CompanionArtifact,
@@ -264,12 +265,15 @@ import {
   ProfileImportResult,
   ProfilePackage,
   ProfileProbeResult,
+  type ProjectApplyRequest,
+  ProjectApplyResult,
   ProjectExportBundle,
   type ProjectImportItemSpec,
   ProjectImportResult,
   ProjectMcpPreview,
   type ProjectMcpSelection,
   ProjectNativeStatus,
+  ProjectSkillComparison,
   type ProtocolDecodeIssue,
   type PushTokenRegistration,
   parseConversationResilient,
@@ -302,6 +306,7 @@ import {
   SettingsRoutes,
   SettingsTarget,
   SherpaRuntimeStatus,
+  SkillContentReview,
   type SkillFileChange,
   SkillFileContent,
   SkillFileList,
@@ -1241,6 +1246,13 @@ export interface HostClient {
   ): Promise<HostWorktreeDiscoverySettings>;
   libraryNativeStatus?(signal?: AbortSignal): Promise<NativeSyncStatus>;
   libraryNativeSyncRun?(signal?: AbortSignal): Promise<NativeSyncStatus>;
+  librarySkillRevisionExport?(
+    entryId: string,
+    revision: number,
+    parent: string,
+    signal?: AbortSignal,
+  ): Promise<{ path: string; digest: string; count: number; revision: number }>;
+  libraryProjectSkillComparison?(problemId: string, signal?: AbortSignal): Promise<ProjectSkillComparison>;
   libraryNativeSyncResolve?(
     problemId: string,
     action: "use_ramulus" | "keep_mine" | "import" | "take_edits",
@@ -1279,7 +1291,12 @@ export interface HostClient {
   libraryGlobalFileWriteBlock?(executor: ExecutorId, signal?: AbortSignal): Promise<GlobalAgentFileContent>;
   libraryMcpHealth?(signal?: AbortSignal): Promise<McpHealthReport[]>;
   libraryProjectMcpPreview?(input: ProjectMcpSelection, signal?: AbortSignal): Promise<ProjectMcpPreview>;
-  libraryInstructionSetPreview?(setId: string, signal?: AbortSignal): Promise<InstructionSetPreview>;
+  libraryCommandDiscovery?(workspaceId: string | null, signal?: AbortSignal): Promise<CommandDiscovery>;
+  libraryInstructionSetPreview?(
+    setId: string,
+    signal?: AbortSignal,
+    composition?: import("@ramulus/core").InstructionComposition,
+  ): Promise<InstructionSetPreview>;
   libraryMcpCheck?(entryIds?: readonly string[], signal?: AbortSignal): Promise<McpHealthReport[]>;
   libraryMcpMarket?(
     query?: string,
@@ -1346,6 +1363,7 @@ export interface HostClient {
       replaceExisting?: boolean;
       linkLocal?: boolean;
       coexistOnConflict?: boolean;
+      reviewVersions?: string[];
       operationId?: string;
     },
     signal?: AbortSignal,
@@ -1353,8 +1371,22 @@ export interface HostClient {
   librarySkillsUpdates?(signal?: AbortSignal): Promise<SkillUpdateReport>;
   librarySkillsUpdate?(
     entryId: string,
-    options?: { replaceEdits?: boolean; operationId?: string; signal?: AbortSignal },
-  ): Promise<{ updated: boolean; reason?: string | undefined }>;
+    options?: {
+      preview?: boolean;
+      reviewVersion?: string;
+      expectedRevision?: number;
+      replaceEdits?: boolean;
+      operationId?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<{
+    updated: boolean;
+    review?: SkillContentReview | undefined;
+    entryId?: string | undefined;
+    revision?: number | undefined;
+    name?: string | undefined;
+    reason?: string | undefined;
+  }>;
   librarySkillsRemoveGone?(signal?: AbortSignal): Promise<{ removed: Array<{ entryId: string; name: string }> }>;
   librarySkillFiles?(entryId: string, signal?: AbortSignal): Promise<SkillFileList>;
   librarySkillFileRead?(entryId: string, path: string, signal?: AbortSignal): Promise<SkillFileContent>;
@@ -1368,6 +1400,11 @@ export interface HostClient {
   libraryProjects?(signal?: AbortSignal): Promise<ProjectNativeStatus[]>;
   libraryProjectSync?(workspaceId: string, signal?: AbortSignal): Promise<ProjectNativeStatus>;
   libraryProjectExport?(workspaceId: string, signal?: AbortSignal): Promise<ProjectExportBundle>;
+  libraryProjectReview?(
+    workspaceId: string,
+    input: ProjectApplyRequest,
+    signal?: AbortSignal,
+  ): Promise<ProjectApplyResult>;
   libraryProjectApply?(
     workspaceId: string,
     bundle: ProjectExportBundle,
@@ -1389,6 +1426,8 @@ export interface HostClient {
     input: {
       source: string;
       names?: string[];
+      reviewVersions?: string[];
+      workspaceId?: string;
       executors?: ExecutorId[];
       replaceExisting?: boolean;
       operationId?: string;
@@ -4051,6 +4090,18 @@ export function createHostClient(options: HostClientOptions): HostClient {
     libraryNativeStatus: (signal) => json(NativeSyncStatus, Routes.libraryNativeStatus, { signal: signal ?? null }),
     libraryNativeSyncRun: (signal) =>
       json(NativeSyncStatus, Routes.libraryNativeSyncRun, { method: "POST", body: "{}", signal: signal ?? null }),
+    librarySkillRevisionExport: (entryId, revision, parent, signal) =>
+      json(
+        z.object({ path: z.string(), digest: z.string(), count: z.number(), revision: z.number() }),
+        Routes.librarySkillRevisionExport,
+        { method: "POST", body: JSON.stringify({ entryId, revision, parent }), signal: signal ?? null },
+      ),
+    libraryProjectSkillComparison: (problemId, signal) =>
+      json(ProjectSkillComparison, Routes.libraryProjectSkillComparison, {
+        method: "POST",
+        body: JSON.stringify({ problemId }),
+        signal: signal ?? null,
+      }),
     libraryNativeSyncResolve: (problemId, action, signal) =>
       json(NativeSyncStatus, Routes.libraryNativeSyncResolve, {
         method: "POST",
@@ -4133,10 +4184,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
         cache: "no-store",
         signal: signal ?? null,
       }),
-    libraryInstructionSetPreview: (setId, signal) =>
+    libraryCommandDiscovery: (workspaceId, signal) =>
+      json(CommandDiscovery, Routes.libraryCommandDiscovery, {
+        method: "POST",
+        body: JSON.stringify({ workspaceId }),
+        cache: "no-store",
+        signal: signal ?? null,
+      }),
+    libraryInstructionSetPreview: (setId, signal, composition) =>
       json(InstructionSetPreview, Routes.libraryInstructionSetPreview, {
         method: "POST",
-        body: JSON.stringify({ setId }),
+        body: JSON.stringify({ setId, composition }),
         cache: "no-store",
         signal: signal ?? null,
       }),
@@ -4297,17 +4355,30 @@ export function createHostClient(options: HostClientOptions): HostClient {
       ),
     librarySkillsUpdates: (signal) => json(SkillUpdateReport, Routes.librarySkillsUpdates, { signal: signal ?? null }),
     librarySkillsUpdate: (entryId, opts) =>
-      json(z.object({ updated: z.boolean(), reason: z.string().optional() }), Routes.librarySkillsUpdate, {
-        method: "POST",
-        headers: LONG_OP_HEADERS,
-        body: JSON.stringify({
-          entryId,
-          ...(opts?.replaceEdits ? { replaceEdits: true } : {}),
-          ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+      json(
+        z.object({
+          updated: z.boolean(),
+          review: SkillContentReview.optional(),
+          entryId: z.string().optional(),
+          revision: z.number().int().optional(),
+          name: z.string().optional(),
+          reason: z.string().optional(),
         }),
-        signal: opts?.signal ?? null,
-        timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-      }),
+        Routes.librarySkillsUpdate,
+        {
+          method: "POST",
+          headers: LONG_OP_HEADERS,
+          body: JSON.stringify({
+            ...(opts?.preview ? { previewEntryId: entryId } : { entryId }),
+            ...(opts?.reviewVersion ? { reviewVersion: opts.reviewVersion } : {}),
+            ...(opts?.replaceEdits ? { replaceEdits: true } : {}),
+            ...(opts?.expectedRevision ? { expectedRevision: opts.expectedRevision } : {}),
+            ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+          }),
+          signal: opts?.signal ?? null,
+          timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+        },
+      ),
     librarySkillsRemoveGone: (signal) =>
       json(
         z.object({ removed: z.array(z.object({ entryId: z.string(), name: z.string() })) }),
@@ -4346,6 +4417,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }),
     libraryProjectExport: (workspaceId, signal) =>
       json(ProjectExportBundle, Routes.libraryProjectExport(workspaceId), { signal: signal ?? null }),
+    libraryProjectReview: (workspaceId, input, signal) =>
+      json(ProjectApplyResult, Routes.libraryProjectApply(workspaceId), {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal: signal ?? null,
+      }),
     libraryProjectApply: (workspaceId, bundle, signal) =>
       json(
         z.object({ applied: z.number(), created: z.number(), status: ProjectNativeStatus }),

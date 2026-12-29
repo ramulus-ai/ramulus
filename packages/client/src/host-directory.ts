@@ -7073,6 +7073,18 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryNativeSyncRun(signal);
     },
+    async librarySkillRevisionExport(entryId, revision, parent, signal) {
+      const { entry: target, value } = routeLibraryEntry(entryId);
+      if (!target.store.client.librarySkillRevisionExport)
+        throw new HostRequestError(404, "export_unavailable", "Skill export unavailable");
+      return target.store.client.librarySkillRevisionExport(value, revision, parent, signal);
+    },
+    async libraryProjectSkillComparison(problemId, signal) {
+      const target = activePrimaryEntry();
+      if (!target?.store.client.libraryProjectSkillComparison)
+        throw new HostRequestError(404, "comparison_unavailable", "Project comparison unavailable");
+      return target.store.client.libraryProjectSkillComparison(problemId, signal);
+    },
     async libraryNativeSyncResolve(problemId, action, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -7229,12 +7241,20 @@ export function createHostDirectoryStore(
         signal,
       );
     },
-    async libraryInstructionSetPreview(setId, signal) {
+    async libraryCommandDiscovery(workspaceId, signal) {
+      const target = activePrimaryEntry();
+      const ws = workspaceId?.includes("~") ? resolve(workspaceId) : null;
+      if (!target?.store.client.libraryCommandDiscovery || (ws && ws.entry !== target))
+        throw new HostRequestError(404, "unsupported", "Command discovery unavailable");
+      assertConnected(target);
+      return target.store.client.libraryCommandDiscovery(ws?.value ?? workspaceId, signal);
+    },
+    async libraryInstructionSetPreview(setId, signal, composition) {
       const target = activePrimaryEntry();
       if (!target?.store.client.libraryInstructionSetPreview)
         throw new HostRequestError(404, "unsupported", "Instruction set preview unavailable");
       assertConnected(target);
-      return target.store.client.libraryInstructionSetPreview(setId, signal);
+      return target.store.client.libraryInstructionSetPreview(setId, signal, composition);
     },
     async libraryMcpCheck(entryIds, signal) {
       const target = entryIds?.length ? libraryOwner(entryIds) : activePrimaryEntry();
@@ -7414,7 +7434,9 @@ export function createHostDirectoryStore(
       if (!target.store.client.librarySkillsUpdate) {
         throw new HostRequestError(404, "skills_update_unavailable", "Skill updates are unavailable on this Host");
       }
-      return target.store.client.librarySkillsUpdate(value, opts);
+      const result = await target.store.client.librarySkillsUpdate(value, opts);
+      if (!result.entryId) return result;
+      return { ...result, ...scopeLibraryItems(target, [{ entryId: result.entryId }])[0] };
     },
     async librarySkillsRemoveGone(signal) {
       const target = activePrimaryEntry();
@@ -7463,6 +7485,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryProjects(signal);
     },
     async libraryProjectSync(workspaceId, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectSync)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectSync(scoped.value, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectSync) {
@@ -7471,6 +7499,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryProjectSync(workspaceId, signal);
     },
     async libraryProjectExport(workspaceId, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectExport)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectExport(scoped.value, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectExport) {
@@ -7478,7 +7512,20 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryProjectExport(workspaceId, signal);
     },
+    async libraryProjectReview(workspaceId, input, signal) {
+      const scoped = workspaceId.includes("~") ? resolve(workspaceId) : null;
+      const target = scoped?.entry ?? activePrimaryEntry();
+      if (!target?.store.client.libraryProjectReview)
+        throw new HostRequestError(404, "project_sync_unavailable", "Project review unavailable");
+      return target.store.client.libraryProjectReview(scoped?.value ?? workspaceId, input, signal);
+    },
     async libraryProjectApply(workspaceId, bundle, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectApply)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectApply(scoped.value, bundle, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectApply) {
@@ -7545,6 +7592,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryPluginsProbe(source, options);
     },
     async libraryPluginsInstall(input, signal) {
+      if (input.workspaceId?.includes("~")) {
+        const scoped = resolve(input.workspaceId);
+        if (!scoped.entry.store.client.libraryPluginsInstall)
+          throw new HostRequestError(404, "plugins_unavailable", "Plugins unavailable");
+        return scoped.entry.store.client.libraryPluginsInstall({ ...input, workspaceId: scoped.value }, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryPluginsInstall) {

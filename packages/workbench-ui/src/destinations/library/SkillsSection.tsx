@@ -31,6 +31,7 @@ import { localizeBuiltinSkillMeta } from "./builtin-l10n.ts";
 import { useInitialTargets } from "./InitialTargets.tsx";
 import { extractSkillEmoji, LibraryItemIcon } from "./LibraryItemIcon.tsx";
 import { SkillFilesModal, SkillMarkdownDocument } from "./SkillFilesModal.tsx";
+import { SkillReviewPanel } from "./SkillReviewPanel.tsx";
 import { estimateTokens, LibraryError, promptPathDialog, useLibraryMutation, useLibrarySettings } from "./shared.tsx";
 
 export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateReport | null; onRefresh: () => void }) {
@@ -96,15 +97,73 @@ export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateRe
                 disabled={busyId !== null || (item.locallyModified && !replaceChecked)}
                 onClick={async () => {
                   if (!host.client.librarySkillsUpdate) return;
+                  const target = library.find((e) => e.id === item.entryId);
+                  if (
+                    !target ||
+                    target.resource.name !== item.name ||
+                    item.revision === undefined ||
+                    target.revision !== item.revision
+                  ) {
+                    overlays.toast(
+                      t(item.revision === undefined ? "library.organize.upgrade" : "library.organize.unconfirmed"),
+                      { kind: "err" },
+                    );
+                    onRefresh();
+                    return;
+                  }
+                  const targets = target.targets.filter((dest) => dest.mode !== "disable");
                   setBusyId(item.entryId);
                   try {
-                    await host.client.librarySkillsUpdate(item.entryId, {
+                    const preview = await host.client.librarySkillsUpdate(item.entryId, {
+                      preview: true,
+                      expectedRevision: item.revision,
+                    });
+                    if (!preview.review || preview.entryId !== item.entryId || preview.revision !== item.revision)
+                      throw new Error(t("library.organize.upgrade"));
+                    if (
+                      !(await overlays.confirm({
+                        title: t("library.organize.confirmUpdate", { name: item.name }),
+                        ok: t("library.skill.update"),
+                        body: (
+                          <div className="lib-review-update">
+                            <strong>
+                              {item.name} · {t("library.organize.revision", { rev: item.revision })}
+                            </strong>
+                            <code>{item.repo}</code>
+                            <span>{t("library.organize.updateTargets", { count: targets.length })}</span>
+                            {targets.length ? (
+                              <span>{Array.from(new Set(targets.map((dest) => dest.executor))).join(" · ")}</span>
+                            ) : null}
+                            <SkillReviewPanel review={preview.review} />
+                            {item.locallyModified ? <strong>{t("library.skill.replaceEdits")}</strong> : null}
+                          </div>
+                        ),
+                      }))
+                    )
+                      return;
+                    const result = await host.client.librarySkillsUpdate(item.entryId, {
+                      reviewVersion: preview.review.version,
+                      expectedRevision: item.revision,
                       replaceEdits: replaceChecked,
                     });
-                    api.overlays.toast(t("library.skill.updatedToast", { name: item.name }), { kind: "ok" });
+                    if (
+                      !result.updated ||
+                      result.entryId !== item.entryId ||
+                      result.revision !== item.revision + 1 ||
+                      result.name !== item.name
+                    ) {
+                      throw new Error(result.reason ?? t("library.organize.unconfirmed"));
+                    }
+                    api.overlays.toast(t("library.organize.results", { name: item.name, rev: result.revision }), {
+                      kind: "ok",
+                    });
+                    setReplaceMap({});
                     onRefresh();
                   } catch (err) {
-                    api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+                    api.overlays.toast(err instanceof Error ? err.message : t("library.organize.unconfirmed"), {
+                      kind: "err",
+                    });
+                    onRefresh();
                   } finally {
                     setBusyId(null);
                   }
@@ -1023,13 +1082,16 @@ export function BuiltinSkillsSection({
             <span className={`orch-pill num${!masterOn ? " is-warn" : " is-muted"}`}>
               {search
                 ? matches.length
-                : masterOn
-                  ? t("library.builtin.enabledCount", {
-                      enabled: enabledGeneralCount,
-                      total: generalBuiltinNames.length,
-                    })
-                  : t("library.builtin.allOffTag")}
+                : t("library.organize.general", {
+                    enabled: enabledGeneralCount,
+                    total: generalBuiltinNames.length,
+                  })}
             </span>
+            {!search && builtins.length > generalBuiltinNames.length ? (
+              <span className="dim">
+                {t("library.organize.roles", { count: builtins.length - generalBuiltinNames.length })}
+              </span>
+            ) : null}
             {syncedExternally ? <span className="orch-pill is-run">{t("library.builtin.syncOnTag")}</span> : null}
           </span>
         }

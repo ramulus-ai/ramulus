@@ -364,6 +364,7 @@ export function dispatchWork(
     ...(agent.graphLaunchMode ? { graphLaunchMode: agent.graphLaunchMode } : {}),
     ...(resolvedRosterSummary ? { resolvedRosterSummary } : {}),
     activeInstructionSetId: settings.activeInstructionSetId,
+    instructionSets: settings.instructionSets,
     resolveRevision: (entryId, rev) => repo.libraryEntryRevision(entryId, rev),
     ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
     builtinSkillsPolicy: effectiveBuiltinSkills,

@@ -13652,6 +13652,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     },
     async librarySkillsProbe(source) {
       await wait(80);
+      const subpath = source.split("/tree/main/")[1] || "skills/sample-workflow";
       return {
         sourceKind: source.startsWith("/") ? "local_dir" : "github",
         label: source,
@@ -13660,9 +13661,17 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         commit: "a1b2c3d",
         candidates: [
           {
-            name: "sample-workflow",
+            name: subpath.split("/").at(-1) ?? "sample-workflow",
             description: `Discovered skill from ${source}`,
-            subpath: "skills/sample-workflow",
+            subpath,
+            review: {
+              version: "fixture-review",
+              checked: 1,
+              unchecked: [],
+              changed: ["SKILL.md"],
+              findings: [],
+              calls: [],
+            },
             version: "1.0.0",
             digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             referenceCount: 1,
@@ -13875,26 +13884,29 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     },
     async libraryPluginsProbe(source) {
       await wait(60);
+      const matches = FIXTURE_MARKET_PLUGINS.filter((item) => item.source === source);
       return {
         source,
         label: source,
         repo: source,
         ref: "main",
         commit: "abc1234",
-        isMarketplace: false,
-        candidates: [
-          {
-            name: "demo-plugin",
-            title: "Demo Plugin",
-            description: `Probed from ${source}`,
-            format: "claude" as const,
-            version: "1.0.0",
-            subpath: "",
-            counts: { skills: 2, mcp: 1, hooks: 0, profiles: 1, instructions: 0 },
-            alreadyInstalled: false,
-            nativeDoubleLoadWarning: null,
-          },
-        ],
+        isMarketplace: matches.length > 0,
+        candidates: (matches.length
+          ? matches
+          : [{ name: "demo-plugin", title: "Demo Plugin", format: "claude" as const }]
+        ).map((item) => ({
+          name: item.name,
+          title: item.title,
+          format: item.format,
+          reviewVersion: "a".repeat(64),
+          description: `Probed from ${source}`,
+          version: "1.0.0",
+          subpath: matches.length ? `plugins/${item.name}` : "",
+          counts: { skills: 2, mcp: 1, hooks: 0, profiles: 1, instructions: 0 },
+          alreadyInstalled: false,
+          nativeDoubleLoadWarning: null,
+        })),
       };
     },
     async libraryPluginsInstall(input) {

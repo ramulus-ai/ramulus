@@ -295,6 +295,10 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 
 ## 配置契约
 
+Library 契约分别表达分配修订、核验后的原生写入和会话采纳。可选的修订文件信息包含可用状态、文件数量与摘要。项目包 v2 携带可迁移资源、停用目标及固定修订。Host 会返回逐项操作和复核版本。旧 Host 缺少字段时，相应状态为未知。
+
+先应用活动指令集，再按声明顺序为指定的 Agent 叠加其他集合。附加集合的执行器列表为空时，该集合不生效。同源技能的显式调用按来源和相对位置解析，支持安装时改名。共享 MCP 服务的 `callTimeoutSec` 可设为 1 至 1800，`idleTimeoutSec` 可设为 15 至 86400，单位均为秒。直连仍沿用原生限制。
+
 `settings.ts` 定义显式偏好键、范围、取值和目标消息契约。新增可写键时同时声明设置项和校验规则。`configuration.ts` 定义会话、启动及资源库的受限视图，禁止包含凭据内容和原生指令正文。
 
 `general.workbenchView` 作用于当前设备，默认使用对话。旧键 `general.mobileWorkbenchView` 仍接受 `threads` 和 `worktrees`，读取时返回当前设备实际使用的视图。

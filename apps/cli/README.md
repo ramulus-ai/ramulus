@@ -263,6 +263,18 @@ Use `pnpm ramulus agents login <executor> --method magpie_gateway` with `kilo`, 
 
 ## WYSIWYG Native Library management
 
+Use the local operator CLI for the following reviews. Each command starts with `ramulus library`.
+
+| Task | Review and apply |
+| --- | --- |
+| Skill source | Inspect `skill probe <source> --json`. For `skill install <source>`, pass the selected review versions with `--review <versions>`. Use `skill update <id> --dry-run --json` before `skill update <id> --if-revision <n> --review <version>`. |
+| Complete Skill revision | Check `revisions <id> --json` for available files. Use `skill export-revision <id> --revision <n> --out <existing-absolute-folder>` to create a new `<name>-rev-<n>` subdirectory. Inspect scripts and attachments before sharing. |
+| Project conflict | Use `sync diff <problemId> --json` for eligible Skill text. Use `sync resolve <problemId> --action keep_mine` to remove the conflicting workspace assignments. Review backups and targets before using `use_ramulus` or `take_edits`. |
+| Project transfer | Run `project apply <workspaceId> --file <bundle.json> --dry-run`. Repeat with `--plan <version>` in place of `--dry-run`. Include `--replace` in both calls to replace listed assignments. Replacement and legacy v1 inputs require the reviewed version. |
+| Plugin | Inspect `plugin import <source> --workspace <id> --agents claude --dry-run --json`. Supply candidate names with `--names` and the corresponding versions with `--review`. Review lifecycle changes with `--dry-run`, then use `--if-version`. |
+| Native command | Inspect `command scan --workspace <id> --json`. Run `command import --workspace <id> --if-version <version>` to save a paused copy. |
+| Instruction sets | Preview the ordered JSON array with `instruction-set compose --input <file> --dry-run`. Apply the same input with `--if-version <version>`. |
+
 Operators can preview a file edit with `library skill write <entryId> --path <relative> --file <path|-> --dry-run` or `library skill delete-file <entryId> --path <relative> --dry-run`. Review the current `hash`, then replace `--dry-run` with `--hash <hash>` to overwrite or delete. Omit both options to create a missing file. A conflict requires a fresh review. Older Hosts without the review endpoint cannot apply these commands. Skill, Profile and Suite imports check the same package snapshot as validation.
 
 Operators can manage local native agent configurations directly through `ramulus library`:

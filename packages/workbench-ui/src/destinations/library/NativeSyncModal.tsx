@@ -9,6 +9,7 @@ import type {
   NativePluginInventoryItem,
   NativeSyncProblem,
   NativeSyncStatus,
+  ProjectSkillComparison,
 } from "@ramulus/core";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHostStore } from "../../host.tsx";
@@ -17,6 +18,7 @@ import { ExecLogo, Icon } from "../../icons.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
 import { copyClientText } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
+import { Disclosure } from "../../ui/Disclosure.tsx";
 import { useOverlays } from "../../ui/overlays.tsx";
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { WizardToggleList, WizardToggleRow } from "../../ui/Wizard.tsx";
@@ -29,6 +31,7 @@ import {
 } from "./bring-in.ts";
 import { InstructionConflict } from "./InstructionProtection.tsx";
 import { LibraryItemIcon } from "./LibraryItemIcon.tsx";
+import { computeLineDiff, LibraryTextDiff } from "./LibraryTextDiff.tsx";
 import { McpConnectModal } from "./McpConnectModal.tsx";
 import { SkillVariantReview } from "./SkillVariantReview.tsx";
 import {
@@ -85,7 +88,8 @@ function backupReasonLabel(reason: string, t: ReturnType<typeof useT>): string {
   if (trimmed === "library_command" || trimmed.startsWith("startup") || trimmed.startsWith("auto"))
     return t("library.files.globalSyncing");
   if (!trimmed) return t("library.files.globalSyncing");
-  if (trimmed === "manual_sync" || trimmed === "manual-sync") return t("library.nativeSync.syncNow");
+  if (trimmed === "manual" || trimmed === "manual_sync" || trimmed === "manual-sync")
+    return t("library.nativeSync.syncNow");
   if (trimmed === "sync" || trimmed === "auto_sync" || trimmed === "auto-sync" || trimmed === "settings_change") {
     return t("library.files.globalSyncing");
   }
@@ -117,6 +121,55 @@ function inventoryItemPriority(group: AggregatedNativeItem): number {
   if (unmanaged && !group.isLegacy && !group.hookUnmapped) return 0;
   if (unmanaged) return 1;
   return 2;
+}
+
+function ProjectComparison({ id }: { id: string }) {
+  const t = useT();
+  const host = useHostStore();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState(false);
+  const [result, setResult] = useState<ProjectSkillComparison | null>(null);
+  const read = host.client.libraryProjectSkillComparison;
+  if (!read) return null;
+  const toggle = async () => {
+    if (result) {
+      setResult(null);
+      return;
+    }
+    setPending(true);
+    setError(false);
+    try {
+      setResult(await read(id));
+    } catch {
+      setError(true);
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div className="lib-review-update lib-project-text-diff">
+      <button
+        type="button"
+        className="btn xs"
+        aria-expanded={!!result}
+        disabled={pending}
+        onClick={() => void toggle()}
+      >
+        {pending ? t("library.loading") : t("library.organize.review")}
+      </button>
+      {error ? <span role="alert">{t("library.organize.diffChanged")}</span> : null}
+      {result?.files.length ? <span>{t("library.organize.fileCompare")}</span> : null}
+      {result?.files.map((file) => (
+        <div className="lib-review-update" key={file.path}>
+          <strong className="mono">{file.path}</strong>
+          <LibraryTextDiff lines={computeLineDiff(file.project, file.library)} />
+        </div>
+      ))}
+      {result?.omitted ? (
+        <span className="dim">{t("library.organize.diffOmitted", { count: result.omitted })}</span>
+      ) : null}
+    </div>
+  );
 }
 
 /**
@@ -346,19 +399,49 @@ export function NativeSyncModal({
     name?: string,
   ) => {
     if (!host.client.libraryNativeSyncResolve) return;
+    const original = status?.problems.find((problem) => problem.id === problemId);
+    if (original?.projectReview) {
+      const replace = action === "use_ramulus";
+      const take = action === "take_edits";
+      const confirm = t(
+        replace ? "library.organize.replace" : take ? "library.organize.take" : "library.organize.keep",
+      );
+      if (
+        !(await overlays.confirm({
+          title: original.name,
+          body: (
+            <div className="lib-review-update">
+              <code title={original.path}>{backupPath(original.path)}</code>
+              {t(
+                replace
+                  ? "library.organize.replaceNote"
+                  : take
+                    ? "library.organize.takeNote"
+                    : "library.organize.keepNote",
+              )}
+              {original.projectReview.changedFiles.map((file) => (
+                <code key={file}>{file}</code>
+              ))}
+            </div>
+          ),
+          ok: confirm,
+          danger: take || replace,
+        }))
+      )
+        return;
+    }
     setSyncing(true);
     try {
-      if (action === "take_edits" && host.client.libraryNativeSyncTakeEdits) {
+      if (!original?.projectReview && action === "take_edits" && host.client.libraryNativeSyncTakeEdits) {
         setStatus(await host.client.libraryNativeSyncTakeEdits(problemId));
         api.overlays.toast(t("library.nativeSync.takeEditsDone", { name: name ?? "" }), { kind: "ok" });
       } else {
         const outcome = await host.client.libraryNativeSyncResolve(problemId, action);
         setStatus(outcome);
-        const original = status?.problems.find((problem) => problem.id === problemId);
         const unresolved = outcome.problems.some(
           (problem) =>
             problem.id === problemId ||
-            (original?.instructionIssue &&
+            ((original?.instructionIssue || original?.projectReview) &&
               problem.workspaceId === original.workspaceId &&
               problem.path === original.path),
         );
@@ -573,7 +656,10 @@ export function NativeSyncModal({
     const project = status?.projects.find((p) =>
       normalized.startsWith(`${p.path.replaceAll("\\", "/").replace(/\/$/, "")}/`),
     );
-    return project ? `${project.name} / ${normalized.slice(project.path.replace(/[/\\]$/, "").length + 1)}` : path;
+    if (project) return `${project.name} / ${normalized.slice(project.path.replace(/[/\\]$/, "").length + 1)}`;
+    const home = status?.sharedSkillsDir.replaceAll("\\", "/").replace(/\/\.agents\/skills\/?$/, "");
+    if (home && normalized.startsWith(`${home}/`)) return `~${normalized.slice(home.length)}`;
+    return normalized.split("/").length > 5 ? `…/${normalized.split("/").slice(-3).join("/")}` : path;
   }
   const builtinCount = cliStatus?.builtins.skills || 16;
 
@@ -604,6 +690,25 @@ export function NativeSyncModal({
             onClick={() => void toggleExecutorSync(ex, !enabled)}
           />
         </div>
+        {info?.projectKinds ? (
+          <Disclosure variant="section" summary={t("library.organize.projectSupport")}>
+            <div className="lib-sync-capabilities">
+              <span>{info.projectKinds.map(kindLabel).join(" · ") || t("library.delivery.unsupported")}</span>
+              {info.projectMcpFile ? <code>{info.projectMcpFile}</code> : null}
+              {info.mcpTransports?.length ? <span>{info.mcpTransports.join(" · ")}</span> : null}
+              {supported.some((k) => !info.projectKinds?.includes(k)) ? (
+                <span className="dim">
+                  {t("library.organize.globalSupport", {
+                    kinds: supported
+                      .filter((k) => !info.projectKinds?.includes(k))
+                      .map(kindLabel)
+                      .join(" · "),
+                  })}
+                </span>
+              ) : null}
+            </div>
+          </Disclosure>
+        ) : null}
         {info?.hooksDisabled ? <small className="lib-legacy-hint">{info.hooksDisabled}</small> : null}
         {enabled ? (
           <div className="lib-pill-checks">
@@ -730,7 +835,7 @@ export function NativeSyncModal({
     />
   );
   return (
-    <div className="lib-modal-shell">
+    <div className="lib-modal-shell lib-native-sync">
       <div
         className="lib-modal-tabs"
         role="tablist"
@@ -953,6 +1058,29 @@ export function NativeSyncModal({
 
               {settings.mcpRouter.enabled ? (
                 <div className="lib-sync-stack">
+                  {mcpRouterStatus?.usage?.length && mcpRouterStatus.observedSince ? (
+                    <Disclosure
+                      summary={t("library.router.observed", {
+                        time: new Date(mcpRouterStatus.observedSince).toLocaleString(locale),
+                      })}
+                    >
+                      <ul className="library-rows">
+                        {mcpRouterStatus.usage.map((row) => (
+                          <li className="lib-review-update" key={row.entryId}>
+                            <strong>{row.name}</strong>
+                            <span>
+                              {row.via === "unknown"
+                                ? t("library.router.unknown")
+                                : t("library.router.calls", { count: row.calls })}
+                            </span>
+                            {row.via === "router" && row.lastCallAt ? (
+                              <time>{new Date(row.lastCallAt).toLocaleString(locale)}</time>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    </Disclosure>
+                  ) : null}
                   {mcpRouterStatus?.sharedEndpointPath ? (
                     <div className="lib-endpoint-row">
                       <span className="dim">{t("library.mcp.routerEndpoint")}:</span>
@@ -1053,6 +1181,94 @@ export function NativeSyncModal({
                         onEdit={close}
                       />
                     );
+                  if (p.projectReview) {
+                    const review = p.projectReview;
+                    const field = status?.projects.find((ws) => ws.workspaceId === p.workspaceId);
+                    const locked = syncing || mutation.locked || loadingStatus || !!statusError;
+                    return (
+                      <div key={p.id} className="lib-conflict-card">
+                        <div className="lib-conflict-head">
+                          <span className="lib-sync-agent-id">
+                            <ExecLogo executor={p.executor} />
+                            <strong>{p.name}</strong>
+                            <span className="orch-pill is-warn">
+                              {review.changedFiles.length
+                                ? t("library.organize.different")
+                                : p.code === "user_owned_clash"
+                                  ? t("library.organize.held")
+                                  : problemCodeLabel(p.code, t)}
+                            </span>
+                          </span>
+                          <span>
+                            {[
+                              field?.name ?? p.workspaceId,
+                              (p.affectedExecutors ?? [p.executor]).map((id) => EXECUTOR_NAMES[id] ?? id).join(" · "),
+                              review.revision && t("library.organize.revision", { rev: review.revision }),
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
+                        </div>
+                        <div className="lib-review-update">
+                          <code title={p.path}>{backupPath(p.path)}</code>
+                          {review.changedFiles.length ? (
+                            <span className="mono dim">{review.changedFiles.join(" · ")}</span>
+                          ) : null}
+                          {review.canCompare ? <ProjectComparison id={p.id} /> : null}
+                        </div>
+                        <p>
+                          {p.code === "io_error"
+                            ? t("library.organize.check")
+                            : !review.canReplace &&
+                                p.kind === "skill" &&
+                                p.affectedExecutors &&
+                                p.affectedExecutors.length > 1
+                              ? t("library.organize.shared")
+                              : t("library.organize.conflict")}
+                        </p>
+                        <div className="acts">
+                          {p.entryId && p.code !== "io_error" && p.affectedExecutors?.length ? (
+                            <button
+                              type="button"
+                              className="btn xs primary"
+                              disabled={locked}
+                              onClick={() => void resolveProblem(p.id, "keep_mine", p.name)}
+                            >
+                              {t("library.organize.keep")}
+                            </button>
+                          ) : null}
+                          {review.canImportCopy ? (
+                            <button
+                              type="button"
+                              className="btn xs"
+                              disabled={locked}
+                              onClick={() => void resolveProblem(p.id, "take_edits", p.name)}
+                            >
+                              {t("library.organize.take")}
+                            </button>
+                          ) : null}
+                          {review.canReplace ? (
+                            <button
+                              type="button"
+                              className="btn xs"
+                              disabled={locked}
+                              onClick={() => void resolveProblem(p.id, "use_ramulus", p.name)}
+                            >
+                              {t("library.organize.replace")}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="btn xs ghost"
+                            disabled={locked}
+                            onClick={() => void handleManualSync()}
+                          >
+                            {t("library.organize.retry")}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
                   const isSkillUserEdit =
                     !p.workspaceId && !p.nativeAsset && p.kind === "skill" && p.code === "user_modified";
                   return (

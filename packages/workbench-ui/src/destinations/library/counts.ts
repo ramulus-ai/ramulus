@@ -8,6 +8,7 @@ import type {
   SkillPackage,
   SuitePackage,
 } from "@ramulus/core";
+import { instructionSetOrder } from "@ramulus/core";
 import { useMemo } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
@@ -30,6 +31,7 @@ export interface LibraryCountInputs {
   assets?: readonly LibraryAsset[] | undefined;
   workspaceId?: string | null;
   activeInstructionSetId: string;
+  instructionSets?: import("@ramulus/core").LibraryInstructionSet[];
   inventory?: NativeInventorySnapshot | null | undefined;
   skillsCatalog?: readonly SkillPackage[] | null | undefined;
   profilesCatalog?: readonly ProfilePackage[] | null | undefined;
@@ -49,6 +51,7 @@ export function computeLibrarySectionCounts({
   assets,
   workspaceId = null,
   activeInstructionSetId,
+  instructionSets = [],
   inventory,
   skillsCatalog,
   profilesCatalog,
@@ -93,7 +96,9 @@ export function computeLibrarySectionCounts({
   // Instructions: managed in active instruction set + discovered unmanaged native instruction files
   const allManagedInstructions = entries.filter((e) => e.resource.kind === "instruction");
   const activeManagedInstructions = allManagedInstructions.filter(
-    (e) => e.resource.kind === "instruction" && (e.resource.setId ?? "default") === activeInstructionSetId,
+    (e) =>
+      e.resource.kind === "instruction" &&
+      instructionSetOrder({ activeInstructionSetId, instructionSets }).includes(e.resource),
   );
   const managedInstructionSlugs = new Set(allManagedInstructions.map((e) => canonicalAssetSlug(e.resource.name)));
   const discoveredInstructions = aggregateNativeInventory(
@@ -275,6 +280,7 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
         workspaceId: scopeWorkspaceId ? rawLibraryId(scopeWorkspaceId) : null,
         assets: settings.nativeAssets,
         activeInstructionSetId: settings.activeInstructionSetId,
+        instructionSets: settings.instructionSets,
         inventory: invRes.data,
         skillsCatalog: skillsRes.data,
         profilesCatalog: profilesRes.data,
@@ -290,6 +296,7 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
       scopeWorkspaceId,
       settings.nativeAssets,
       settings.activeInstructionSetId,
+      settings.instructionSets,
       invRes.data,
       skillsRes.data,
       profilesRes.data,

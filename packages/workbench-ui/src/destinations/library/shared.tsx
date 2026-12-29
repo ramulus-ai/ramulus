@@ -196,6 +196,7 @@ export type LibraryMutationCommand = CommandOf<
   | "library.assign"
   | "library.targetBatch"
   | "library.settings.update"
+  | "library.importCommand"
   | "library.switchInstructionSet"
 >;
 
@@ -306,6 +307,7 @@ export function useLibraryMutation(workspaceId?: string | null) {
         ![
           "library.settings.update",
           "library.editBatch",
+          "library.importCommand",
           "library.switchInstructionSet",
           "library.setOffHere",
         ].includes(command.type));
@@ -741,6 +743,7 @@ export function TargetChipMatrix({
   const t = useT();
   const api = useShell();
   const agents = useTargetCatalog(nativeStatus, scopeWorkspaceId);
+  const quick = useUi((state) => state.filter["library:quickTargets"] === "on");
   const current = mutation.projected?.(entry) ?? entry;
   const pending = mutation.intentsFor?.(entry.id);
   // Historical assignments are removable only on their own resource.
@@ -799,6 +802,12 @@ export function TargetChipMatrix({
   return (
     <TargetPicker
       resourceRow
+      workspaceCount={
+        scopeWorkspaceId === null
+          ? new Set(current.targets.filter((t) => t.workspaceId && t.mode !== "disable").map((t) => t.workspaceId)).size
+          : 0
+      }
+      quick={quick || (entry.resource.kind !== "skill" && entry.resource.kind !== "mcp")}
       label={t("library.targets", { name: entry.resource.name })}
       disabled={mutation.locked || entry.disabled || entry.offHere}
       options={options}

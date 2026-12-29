@@ -1,12 +1,14 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   changeLibraryTarget,
+  InstructionComposition,
   LibraryBatchChange,
   type LibraryEntry,
   LibraryExecutor,
   LibraryInstructionSet,
   LibraryResource,
   LibrarySettings,
+  librarySkillCalls,
 } from "@ramulus/core";
 import { z } from "zod";
 import { flagBool, readJsonInput, readPayloadText } from "../framework/args.ts";
@@ -62,6 +64,7 @@ function references(resource: LibraryResource) {
     for (const name of profile.optionalLibrarySkills ?? []) refs.add(`skill:${name}`);
     for (const name of profile.optionalLibraryMcp ?? []) refs.add(`mcp:${name}`);
   }
+  if (resource.kind === "skill") for (const call of resource.calls ?? []) refs.add(`skill:${call.name}`);
   if (resource.kind === "profile") fromProfile(resource);
   if (resource.kind === "suite") {
     for (const p of resource.profiles) fromProfile(p);
@@ -111,11 +114,18 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       const byName = new Map(snapshot.library.map((e) => [`${e.resource.kind}:${e.resource.name}`, e]));
       const key = `${entry.resource.kind}:${entry.resource.name}`;
       const dependencies = Array.from(references(entry.resource), (ref) => {
-        const found = byName.get(ref);
+        const found =
+          entry.resource.kind === "skill"
+            ? librarySkillCalls(entry, snapshot.library).find((c) => `skill:${c.name}` === ref)?.target
+            : byName.get(ref);
         return { ref, entryId: found?.id ?? null, revision: found?.revision ?? null };
       });
       const referencedBy = snapshot.library
-        .filter((e) => references(e.resource).has(key))
+        .filter((e) =>
+          e.resource.kind === "skill"
+            ? librarySkillCalls(e, snapshot.library).some((c) => c.target?.id === entry.id)
+            : references(e.resource).has(key),
+        )
         .map((e) => ({ entryId: e.id, kind: e.resource.kind, name: e.resource.name, revision: e.revision }));
       return { data: { entryId: id, revision: entry.revision, dependencies, referencedBy, targets: entry.targets } };
     },
@@ -159,11 +169,14 @@ export function registerLibraryManagement(registry: CommandRegistry) {
     t("List resource versions", "查看历史版本"),
     [],
     async ({ client, args }) => ({
-      data: (await requireHostMethod(client, "libraryRevisions")(one(args))).map(({ revision, resource }) => ({
-        revision,
-        kind: resource.kind,
-        name: resource.name,
-      })),
+      data: (await requireHostMethod(client, "libraryRevisions")(one(args))).map(
+        ({ revision, resource, skillFiles }) => ({
+          revision,
+          ...(skillFiles ? { skillFiles } : {}),
+          kind: resource.kind,
+          name: resource.name,
+        }),
+      ),
     }),
     op,
   );
@@ -177,6 +190,7 @@ export function registerLibraryManagement(registry: CommandRegistry) {
           e = (await client.snapshot()).library.find((e) => e.id === id) ?? missing("entry");
         checkVersion(e.revision, value("if-revision"));
         let resource: LibraryResource;
+        let restoreRevision: number | undefined;
         if (action === "update") {
           if (value("revision")) invalid("revision");
           const patch = checked(z.record(z.string(), z.unknown()), readJsonInput(parsed));
@@ -190,11 +204,17 @@ export function registerLibraryManagement(registry: CommandRegistry) {
         } else {
           if (value("input")) invalid("input");
           const rev = revision(value("revision"));
-          resource =
-            (await requireHostMethod(client, "libraryRevisions")(id)).find((r) => r.revision === rev)?.resource ??
+          const historical =
+            (await requireHostMethod(client, "libraryRevisions")(id)).find((r) => r.revision === rev) ??
             missing("revision");
+          resource = historical.resource;
+          if (action === "restore" && resource.kind === "skill" && rev !== e.revision) {
+            if (!historical.skillFiles?.available) invalid("revision");
+            restoreRevision = rev;
+          }
         }
         const fields = delta(e.resource, resource);
+        if (restoreRevision) fields.push("skillFiles");
         const data = {
           ...view(e),
           fields,
@@ -205,7 +225,11 @@ export function registerLibraryManagement(registry: CommandRegistry) {
         if (dry || !fields.length) return { data };
         if (!value("if-revision")) invalid("if-revision");
         const receipt = assertReceiptAccepted(
-          await client.command("library.update", { entryId: id, revision: e.revision, resource }, commandId),
+          await client.command(
+            "library.update",
+            { entryId: id, revision: e.revision, resource, ...(restoreRevision ? { restoreRevision } : {}) },
+            commandId,
+          ),
           `library ${action}`,
         );
         return { data: { entryId: id, previousRevision: e.revision, fields, result: "committed" }, receipt };
@@ -324,7 +348,11 @@ export function registerLibraryManagement(registry: CommandRegistry) {
             id === "default")
         )
           invalid("setId");
-        if (edit) sets.push(edit);
+        if (edit) {
+          const index = settings.instructionSets.findIndex((s) => s.id === id);
+          const current = settings.instructionSets[index];
+          sets.splice(index < 0 ? sets.length : index, 0, { ...current, ...edit });
+        }
         const next = checked(LibrarySettings, { ...settings, instructionSets: sets });
         const data = { version, id, sets };
         if (dry) return { data };
@@ -349,6 +377,60 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       { ...op, mutating: action !== "list" },
     );
   }
+  add(
+    "command scan",
+    t("Preview existing native commands", "预览已有原生命令"),
+    values("workspace"),
+    async ({ client, value, readWorkspace }) => ({
+      data: await requireHostMethod(
+        client,
+        "libraryCommandDiscovery",
+      )(value("workspace") ? await readWorkspace(value("workspace") ?? "") : null),
+    }),
+    op,
+  );
+  add(
+    "command import",
+    t("Import a reviewed command as a paused copy", "将已核对的命令导入为暂停的副本"),
+    values("workspace", "name", "if-version"),
+    async ({ client, value, readWorkspace, commandId }) => {
+      const workspaceId = value("workspace") ? await readWorkspace(value("workspace") ?? "") : null;
+      const version = value("if-version") ?? invalid("if-version");
+      const name = value("name");
+      const receipt = assertReceiptAccepted(
+        await client.command("library.importCommand", { workspaceId, version, ...(name ? { name } : {}) }, commandId),
+        "library command import",
+      );
+      return { data: receipt.result, receipt };
+    },
+    admin,
+  );
+  add(
+    "instruction-set compose",
+    t("Preview or apply ordered agent-specific instruction sets", "预览或应用按 Agent 组合的指令集"),
+    [...values("input"), ...previewFlags],
+    async ({ client, value, parsed, dry, commandId }) => {
+      const composition = checked(InstructionComposition, readJsonInput(parsed));
+      const setId = (await client.snapshot()).librarySettings?.activeInstructionSetId ?? missing("librarySettings");
+      if (!(await requireHostMethod(client, "libraryNativeStatus")()).supportsInstructionComposition)
+        missing("instructionComposition");
+      const data = await requireHostMethod(client, "libraryInstructionSetPreview")(setId, undefined, composition);
+      if (dry) return { data };
+      checkVersion(data.version, value("if-version") ?? invalid("if-version"));
+      return {
+        data: { setId, composition },
+        receipt: assertReceiptAccepted(
+          await client.command(
+            "library.switchInstructionSet",
+            { setId, composition, version: data.version },
+            commandId,
+          ),
+          "library instruction-set compose",
+        ),
+      };
+    },
+    { ...admin, inputSchema: InstructionComposition },
+  );
   add(
     "instruction-set preview",
     t("Preview instruction set impact", "预览指令集影响"),
@@ -407,6 +489,13 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       };
     },
     admin,
+  );
+  add(
+    "sync diff",
+    t("Compare text files for a current project Skill conflict", "对比当前项目技能冲突中的文本文件"),
+    [],
+    async ({ client, args }) => ({ data: await requireHostMethod(client, "libraryProjectSkillComparison")(one(args)) }),
+    op,
   );
   add(
     "sync resolve",
@@ -497,10 +586,33 @@ export function registerLibraryManagement(registry: CommandRegistry) {
     { ...admin, usage: "ramulus library skill delete-file <entryId> --path <relative> (--dry-run | --hash <hash>)" },
   );
   add(
+    "skill export-revision",
+    t("Export a verified Skill directory under an existing folder", "将已核验的完整技能版本导出到已有目录下"),
+    values("revision", "out"),
+    async ({ client, args, value }) => ({
+      data: await requireHostMethod(client, "librarySkillRevisionExport")(
+        one(args),
+        revision(value("revision")),
+        value("out") ?? invalid("out"),
+      ),
+    }),
+    admin,
+  );
+  add(
     "skill update",
     t("Update a Skill without replacing local edits", "更新技能并保留本地修改"),
-    [],
-    async ({ client, args }) => ({ data: await requireHostMethod(client, "librarySkillsUpdate")(one(args)) }),
+    [...values("review", "if-revision"), ...switches("dry-run")],
+    async ({ client, args, value, dry }) => {
+      const reviewed = value("review"),
+        expected = value("if-revision");
+      return {
+        data: await requireHostMethod(client, "librarySkillsUpdate")(one(args), {
+          ...(dry ? { preview: true } : {}),
+          ...(reviewed ? { reviewVersion: reviewed } : {}),
+          ...(expected ? { expectedRevision: revision(expected) } : {}),
+        }),
+      };
+    },
     admin,
   );
   add(

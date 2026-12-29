@@ -15,6 +15,7 @@ import {
 } from "@ramulus/core";
 import { newId } from "../util/ids.ts";
 import { CommandError } from "./command-error.ts";
+import { matchesSkillRevision, prepareSkillCommand } from "./library/skill-history.ts";
 import { restoresGlobalTarget } from "./library/target-policy.ts";
 import type { CommandStore } from "./ports.ts";
 
@@ -106,7 +107,12 @@ function readBatch(
   return entries;
 }
 
-export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () => number) {
+export function changeLibrary(
+  repo: CommandStore,
+  cmd: LibraryCommand,
+  now: () => number,
+  store?: import("./library/skill-store.ts").SkillStoreService,
+) {
   if (cmd.type === "library.settings.update") {
     const prior = repo.librarySettings();
     if (
@@ -179,6 +185,13 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     const sets = cmd.settings.instructionSets.some((s) => s.id === "default")
       ? cmd.settings.instructionSets
       : [{ id: "default", name: "Default" }, ...cmd.settings.instructionSets];
+    if (sets.length > 32 || new Set(sets.map((s) => s.id)).size !== sets.length)
+      throw new CommandError("invalid", "Instruction set IDs must be unique");
+    // Reject stale settings writes that would drop or silently reorder active overlays.
+    const overlays = (items: typeof sets) =>
+      items.filter((s) => s.executors?.length && s.id !== cmd.removeEmptySetId).map((s) => [s.id, s.executors]);
+    if (JSON.stringify(overlays(sets)) !== JSON.stringify(overlays(prior.instructionSets)))
+      throw new CommandError("library_changed", "Review instruction composition before changing it");
     const activeId = sets.some((s) => s.id === cmd.settings.activeInstructionSetId)
       ? cmd.settings.activeInstructionSetId
       : (sets[0]?.id ?? "default");
@@ -213,6 +226,7 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
       }
     }
     const ts = now();
+    if (store && cmd.resource.kind === "skill") prepareSkillCommand(store, repo, cmd.resource);
     repo.saveLibraryEntry({
       id,
       resource: cmd.resource,
@@ -296,6 +310,16 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     throw new CommandError("invalid_revision", "Unknown Library revision");
   if (
     cmd.type === "library.target" &&
+    entry.resource.kind === "skill" &&
+    cmd.enabled &&
+    !cmd.inherit &&
+    cmd.target.pinnedRevision &&
+    store &&
+    !matchesSkillRevision(store, repo.skillRevision?.(entry.id, cmd.target.pinnedRevision))
+  )
+    throw new CommandError("invalid_revision", "Complete Skill files required to pin this revision");
+  if (
+    cmd.type === "library.target" &&
     entry.resource.kind === "hook" &&
     cmd.enabled &&
     cmd.target.pinnedRevision &&
@@ -350,7 +374,18 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
 
   if (cmd.type === "library.update") {
     if (entry.resource.kind !== cmd.resource.kind) throw new CommandError("invalid", "Cannot change entry kind");
-    checkName(repo, cmd.resource, entry.id);
+    const restore = cmd.restoreRevision;
+    const files = restore ? repo.skillRevision?.(entry.id, restore) : null;
+    let resource = cmd.resource;
+    if (restore) {
+      const saved = repo.libraryEntryRevision(entry.id, restore);
+      if (!store || !files || !saved || saved.kind !== "skill" || saved.name !== resource.name)
+        throw new CommandError("invalid_revision", "Complete Skill files required for restore");
+      const { linkedDir: _detach, ...snapshot } = saved;
+      resource = snapshot;
+    }
+    checkName(repo, resource, entry.id);
+    if (store && resource.kind === "skill") prepareSkillCommand(store, repo, resource, entry, restore);
     const hookChanged =
       entry.resource.kind === "hook" && cmd.resource.kind === "hook" && !sameLibraryHook(entry.resource, cmd.resource);
     const {
@@ -365,7 +400,7 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     } = entry;
     const nextNote = cmd.note === null ? undefined : (cmd.note ?? prevNote);
     const nextGroup = cmd.group === null ? undefined : (cmd.group ?? prevGroup);
-    const nextOrigin = cmd.origin ?? prevOrigin;
+    const nextOrigin = restore ? files?.origin : (cmd.origin ?? prevOrigin);
     const nextOffHere = cmd.offHere !== undefined ? (cmd.offHere ? true : undefined) : prevOffHere;
     const nextLocalOnly = cmd.localOnly !== undefined ? (cmd.localOnly ? true : undefined) : prevLocalOnly;
     const nextRemovedUpstream =
@@ -373,7 +408,7 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     const nextHomeOrigin = cmd.homeOrigin === null ? undefined : (cmd.homeOrigin ?? prevHomeOrigin);
     repo.saveLibraryEntry({
       ...base,
-      resource: cmd.resource,
+      resource,
       targets: hookChanged ? [] : entry.targets,
       ...(nextNote ? { note: nextNote } : {}),
       ...(nextGroup ? { group: nextGroup } : {}),

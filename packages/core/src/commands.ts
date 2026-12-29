@@ -38,7 +38,7 @@ import {
   LibrarySkillHomeOrigin,
   LibraryTarget,
 } from "./library.ts";
-import { LibrarySettings } from "./library-ops.ts";
+import { InstructionComposition, LibrarySettings } from "./library-ops.ts";
 import {
   AgentAuthOverride,
   ContextCarryPreset,
@@ -112,6 +112,7 @@ export const Command = z
       homeOrigin: LibrarySkillHomeOrigin.optional(),
     }),
     cmd("library.update", {
+      restoreRevision: z.number().int().positive().optional(),
       entryId: Id,
       revision: z.number().int().positive(),
       resource: LibraryResource,
@@ -165,7 +166,16 @@ export const Command = z
       /** Guard supplied revisions. Required for Hook entries that are enabled, including via inheritance. */
       revisions: z.record(Id, z.number().int().positive()).optional(),
     }),
-    cmd("library.switchInstructionSet", { setId: Id, version: z.string().regex(/^sha256:[0-9a-f]{64}$/) }),
+    cmd("library.importCommand", {
+      workspaceId: Id.nullable(),
+      version: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      name: z.string().min(1).max(194).optional(),
+    }),
+    cmd("library.switchInstructionSet", {
+      composition: InstructionComposition.optional(),
+      setId: Id,
+      version: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    }),
     cmd("library.settings.update", {
       expectedVersion: z.string().optional(),
       settings: LibrarySettings,

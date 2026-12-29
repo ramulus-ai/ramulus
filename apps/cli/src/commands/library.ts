@@ -649,7 +649,17 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
   registry.register({
     family: "library",
     subcommand: "skill",
-    flags: [{ name: "replace", type: "boolean", description: "Replace an existing installation" }],
+    flags: [
+      { name: "replace", type: "boolean", description: "Replace an existing installation" },
+      {
+        name: "review",
+        type: "string",
+        description: cliText(
+          "Reviewed content versions from probe, comma-separated",
+          "探测后已确认的内容版本，用逗号分隔",
+        ),
+      },
+    ],
     summary: "Discover, install, update Skills or toggle Skill Router (market | probe | install | updates | router)",
     usage: "ramulus library skill [market <q>|probe <src>|install <src>|updates|router [on|off]]",
     mutating: true,
@@ -671,17 +681,26 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
           return {
             data: res,
             renderText: () =>
-              res.candidates.map((c) => `${c.name.padEnd(24)} (${c.subpath || "."}) ${c.description}`).join("\n"),
+              res.candidates
+                .flatMap((c) => [
+                  `${c.name.padEnd(24)} (${c.subpath || "."}) ${c.description}`,
+                  ...(c.review?.findings.map((f) => `  ${f.file}:${f.line}  ${f.code} · ${f.excerpt}`) ?? []),
+                  ...(c.review?.calls.map((call) => `  ${call.file}:${call.line} → ${call.name}`) ?? []),
+                  ...(c.review ? [`  --review ${c.review.version}`] : []),
+                ])
+                .join("\n"),
           };
         }
         if (action === "install") {
           const src = args[1];
           if (!src) throw new CliError({ exitCode: EXIT_USAGE, code: "missing_argument", message: "Provide <source>" });
+          const reviewVersions = flagStr(parsed, "review")?.split(",");
           const res = await requireHostMethod(
             target.client,
             "librarySkillsInstall",
           )({
             source: src,
+            ...(reviewVersions ? { reviewVersions } : {}),
             replaceExisting: flagBool(parsed, "replace"),
           });
           return {
@@ -1887,9 +1906,15 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
     family: "library",
     subcommand: "plugin import",
     summary: "Install a Claude Code, Codex, or Pi plugin (or marketplace) from GitHub, Git, or local directory",
-    usage: "ramulus library plugin import <source> [--names a,b] [--agents claude,codex] [--replace] [--dry-run]",
+    usage:
+      "ramulus library plugin import <source> [--workspace <id>] [--names a,b] [--agents claude,codex] [--replace] [--dry-run | --review <versions>]",
     flags: [
       { name: "names", type: "string", description: "Comma-separated plugin names to install from a marketplace" },
+      {
+        name: "review",
+        type: "string",
+        description: cliText("Comma-separated review versions from the preview", "预览返回的复核版本，以逗号分隔"),
+      },
       { name: "agents", type: "string", description: "Comma-separated target agents" },
       { name: "replace", type: "boolean", description: "Replace already installed plugins with the same name" },
       ...switches("dry-run"),
@@ -1910,6 +1935,8 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
           code: "missing_argument",
           message: "Usage: ramulus library plugin import <source>",
         });
+      const workspaceId = flagStr(parsed, "workspace");
+      const reviewVersions = flagStr(parsed, "review")?.split(",");
       const namesRaw = flagStr(parsed, "names");
       const names = namesRaw
         ? namesRaw
@@ -1925,14 +1952,16 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
           const probe = await requireHostMethod(target.client, "libraryPluginsProbe")(source);
           const candidates = probe.candidates.filter((p) => !names || names.includes(p.name));
           if (!candidates.length || (names && new Set(names).size !== candidates.length)) invalid("names");
-          return { data: { result: "preview", candidates, executors, replaceExisting } };
+          return { data: { result: "preview", candidates, executors, replaceExisting, workspaceId } };
         }
         const res = await requireHostMethod(
           target.client,
           "libraryPluginsInstall",
         )({
           source,
+          ...(workspaceId ? { workspaceId } : {}),
           ...(names?.length ? { names } : {}),
+          ...(reviewVersions ? { reviewVersions } : {}),
           ...(executors.length ? { executors } : {}),
           ...(replaceExisting ? { replaceExisting: true } : {}),
         });
@@ -1940,7 +1969,10 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
           data: res,
           renderText: () =>
             res.installed
-              .map((p) => `Installed plugin ${p.name} (${p.format}) · ${p.entryIds.length} entries`)
+              .map(
+                (p) =>
+                  `Installed plugin ${p.name} (${p.format}) · ${p.entryIds.length} entries · ${p.counts.commands ?? 0} commands`,
+              )
               .join("\n") || `Skipped: ${res.skipped.join(", ")}`,
         };
       } finally {
@@ -2072,8 +2104,18 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
     family: "library",
     subcommand: "project apply",
     summary: "Apply a portable project Library JSON bundle onto a Workspace and sync native files",
-    usage: "ramulus library project apply <workspaceId> --file <bundle.json>",
-    flags: [{ name: "file", type: "string", description: "Path to exported project JSON bundle" }],
+    usage:
+      "ramulus library project apply <workspaceId> --file <bundle.json> [--dry-run] [--replace] [--plan <version>]",
+    flags: [
+      { name: "file", type: "string", description: "Path to exported project JSON bundle" },
+      { name: "dry-run", type: "boolean", description: "Preview assignments and unavailable resources" },
+      {
+        name: "replace",
+        type: "boolean",
+        description: "Replace workspace assignments for the listed resources after review",
+      },
+      { name: "plan", type: "string", description: "Version returned by the reviewed preview" },
+    ],
     mutating: true,
     operatorOnly: true,
     handler: async ({ parsed, args, env }) => {
@@ -2096,10 +2138,30 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
       const bundle = checked(ProjectExportBundle, readJsonInput(parsed, ["file"]));
       const target = await resolveSingleTarget(parsed, env);
       try {
-        const res = await requireHostMethod(target.client, "libraryProjectApply")(wsId, bundle);
+        const review = requireHostMethod(target.client, "libraryProjectReview");
+        const mode = flagBool(parsed, "replace") ? ("replace" as const) : ("merge" as const);
+        const dry = flagBool(parsed, "dry-run");
+        const version = flagStr(parsed, "plan");
+        if (dry && version) invalid("--plan");
+        const request = { bundle, mode };
+        const plan = await review(wsId, request);
+        const res =
+          dry || (!version && (mode === "replace" || bundle.formatVersion === 1))
+            ? plan
+            : await review(wsId, { ...request, version: version ?? plan.version });
         return {
           data: res,
-          renderText: () => `Applied ${res.applied} targets (${res.created} new entries) to ${res.status.name}`,
+          renderText: () =>
+            [
+              res.committed
+                ? cliText(`Applied ${res.applied} entries`, `已应用 ${res.applied} 项`)
+                : cliText(`Preview · --plan ${res.version}`, `预览 · --plan ${res.version}`),
+              ...res.changes.map((c) =>
+                [c.action, c.kind, c.name, c.reason, ...c.added.map((e) => `+${e}`), ...c.removed.map((e) => `-${e}`)]
+                  .filter(Boolean)
+                  .join(" · "),
+              ),
+            ].join("\n"),
         };
       } finally {
         target.close();

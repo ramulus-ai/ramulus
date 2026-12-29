@@ -86,6 +86,8 @@ All 16 additional built-in ACP Agents (`copilot`, `cline`, `grok`, `qoder`, `goo
 
 ## Library resources
 
+For a pinned Skill the Host can supply a verified source directory for staging. Both direct staging and the Skill router include the full directory, including attachments and scripts. Keep these paths private to the launch. A native delivery receipt establishes file state only. Session adoption is recorded separately.
+
 The Host supplies the instruction text, multi-file Skills (`SKILL.md` plus `references/*.md`), optional subagent definitions, MCP servers and approved Hooks adopted by a Ramulus Agent. These resources are scoped to its native launch under the Host's staging directory and are supplied again on resume. Native project and user settings continue to apply and are never mutated.
 
 Each adapter reports its `skillInjectionMode` honestly (`native-root`, `native-flag`, `isolated-home`, `native-config`, `acp-meta`, `prompt-fallback`, or `builtin`) so the Workbench and CLI reflect how Skills are delivered. When the Host supplies a `cliShimDir` and `Ramulus-Agent` environment variables, adapters prepend `cliShimDir` to the spawned child's `PATH` so `ramulus` resolves deterministically without modifying the user's shell or global PATH.

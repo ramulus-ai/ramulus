@@ -73,6 +73,9 @@ export const UserPreferencesPatch = z.object({
 export type UserPreferencesPatch = z.infer<typeof UserPreferencesPatch>;
 
 export const LibraryRevisionItem = z.object({
+  skillFiles: z
+    .object({ available: z.boolean(), count: z.number().int().nonnegative(), digest: z.string() })
+    .optional(),
   revision: z.number().int().positive(),
   resource: LibraryResource,
 });
@@ -759,6 +762,8 @@ export const Routes = {
   hostWorktreeDiscovery: "/api/host/worktree-discovery",
   libraryNativeStatus: "/api/library/native-sync/status",
   libraryNativeSyncRun: "/api/library/native-sync/run",
+  librarySkillRevisionExport: "/api/library/skills/export-revision",
+  libraryProjectSkillComparison: "/api/library/native-sync/project-comparison",
   libraryNativeSyncResolve: "/api/library/native-sync/resolve",
   libraryNativeSyncRestore: "/api/library/native-sync/restore",
   libraryNativeSyncTakeEdits: "/api/library/native-sync/take-edits",
@@ -769,6 +774,7 @@ export const Routes = {
   libraryNativeRemoveFound: "/api/library/native-inventory/remove",
   libraryMcpHealth: "/api/library/mcp/health",
   libraryProjectMcpPreview: "/api/library/mcp/project-preview",
+  libraryCommandDiscovery: "/api/library/commands/discover",
   libraryInstructionSetPreview: "/api/library/instruction-sets/preview",
   libraryMcpCheck: "/api/library/mcp/check",
   libraryMcpMarket: "/api/library/mcp/market",

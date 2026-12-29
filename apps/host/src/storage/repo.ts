@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 // Durable state and the event log. Every state change and the event describing it commit in
 // one transaction; subscribers are notified after the commit.
 import {
@@ -95,6 +96,7 @@ import type {
   CompanionPublishOpRecord,
   ExecutorEventStore,
   NativeAppliedRecord,
+  SkillRevision,
   WorkspaceDetails,
 } from "../application/ports.ts";
 import type { Db } from "./db.ts";
@@ -298,7 +300,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   private historyHook: HistoryIndexerHook | null = null;
   private vaultEnricher: ((credentials: HostCredential[]) => HostCredential[]) | null = null;
   private corruptRowReporter: CorruptRowReporter | null = null;
-  private pending: { events: NewEvent[]; afterCommit: (() => void)[] } | null = null;
+  private pending: { events: NewEvent[]; afterCommit: (() => void)[]; rollback: (() => void)[] } | null = null;
   private publishQueue: Array<HostEvent | EphemeralEvent> = [];
   private publishHead = 0;
   private drainingPublish = false;
@@ -368,7 +370,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
    */
   write<T>(fn: () => T): T {
     if (this.pending) return fn();
-    const pending = { events: [] as NewEvent[], afterCommit: [] as (() => void)[] };
+    const pending = { events: [] as NewEvent[], afterCommit: [] as (() => void)[], rollback: [] as (() => void)[] };
     this.pending = pending;
     let committed: HostEvent[] = [];
     let result: T;
@@ -397,6 +399,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       this.cachedLibrary = null;
       this.cachedLibraryById = null;
       this.cachedLibrarySettings = null;
+      for (const undo of pending.rollback.reverse()) undo();
       throw error;
     } finally {
       this.pending = null;
@@ -426,6 +429,11 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   /** Installs in-memory state or schedules work once the enclosing write has committed. */
+  afterRollback(fn: () => void) {
+    if (!this.pending) throw new Error("afterRollback outside of Repo.write");
+    this.pending.rollback.push(fn);
+  }
+
   afterCommit(fn: () => void) {
     if (!this.pending) throw new Error("afterCommit outside of Repo.write");
     this.pending.afterCommit.push(fn);
@@ -503,7 +511,22 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<LibraryEntry>(row, "library_entries");
   }
 
+  skillHistory?: {
+    capture: (entry: LibraryEntry) => SkillRevision | null;
+    available: (revision: SkillRevision) => boolean;
+  };
+
   saveLibraryEntry(entry: LibraryEntry) {
+    // A target or label edit cannot adopt unrelated changes in the on-disk copy.
+    // Reuse the last immutable snapshot only if both resource and provenance agree.
+    const previous = entry.resource.kind === "skill" ? this.libraryEntry(entry.id) : null;
+    const prior =
+      previous &&
+      isDeepStrictEqual(previous.resource, entry.resource) &&
+      isDeepStrictEqual(previous.origin, entry.origin)
+        ? this.skillRevision(entry.id, previous.revision)
+        : null;
+    const history = entry.resource.kind === "skill" ? (prior ?? this.skillHistory?.capture(entry)) : null;
     this.db
       .stmt<[string, number, string]>(
         "INSERT INTO library_entries (id, created_at, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -511,7 +534,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       .run(entry.id, entry.createdAt, JSON.stringify(entry));
     this.cachedLibrary = null;
     this.cachedLibraryById = null;
-    this.saveLibraryEntryRevision(entry.id, entry.revision, entry.resource);
+    this.saveLibraryEntryRevision(entry.id, entry.revision, entry.resource, history);
     this.emit({ type: "library.upserted", entry });
   }
 
@@ -523,11 +546,22 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     this.emit({ type: "library.removed", entryId: id });
   }
 
-  libraryEntryRevision(entryId: string, revision: number): LibraryResource | null {
+  private archivedRevision(entryId: string, revision: number) {
     const row = this.db
       .stmt<[string, number], DataRow>("SELECT data FROM library_entry_revisions WHERE entry_id = ? AND revision = ?")
       .get(entryId, revision);
-    return this.parseRow<LibraryResource>(row, "library_entry_revisions");
+    return this.parseRow<LibraryResource & { __skillRevision?: SkillRevision }>(row, "library_entry_revisions");
+  }
+
+  skillRevision(entryId: string, revision: number) {
+    return this.archivedRevision(entryId, revision)?.__skillRevision ?? null;
+  }
+
+  libraryEntryRevision(entryId: string, revision: number): LibraryResource | null {
+    const archived = this.archivedRevision(entryId, revision);
+    if (!archived) return null;
+    const { __skillRevision: _private, ...resource } = archived;
+    return resource;
   }
 
   listLibraryEntryRevisions(entryId: string): LibraryRevisionItem[] {
@@ -537,19 +571,40 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       )
       .all(entryId);
     const out: LibraryRevisionItem[] = [];
+    const checked = new Map<string, boolean>();
+    const available = (ref: SkillRevision) => {
+      const known = checked.get(ref.digest);
+      if (known !== undefined) return known;
+      const result = !!this.skillHistory?.available(ref);
+      checked.set(ref.digest, result);
+      return result;
+    };
     for (const row of rows) {
-      const resource = this.parseJson<LibraryResource>(row.data, "library_entry_revisions");
-      if (resource) out.push({ revision: row.revision, resource });
+      const archived = this.parseJson<LibraryResource & { __skillRevision?: SkillRevision }>(
+        row.data,
+        "library_entry_revisions",
+      );
+      if (!archived) continue;
+      const { __skillRevision: files, ...resource } = archived;
+      const skillFiles =
+        resource.kind === "skill"
+          ? {
+              available: !!files && available(files),
+              count: files?.count ?? 0,
+              digest: files?.digest ?? "",
+            }
+          : undefined;
+      out.push({ revision: row.revision, resource, ...(skillFiles ? { skillFiles } : {}) });
     }
     return out;
   }
 
-  saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource) {
+  saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource, files?: SkillRevision | null) {
     this.db
       .stmt<[string, number, string]>(
         "INSERT INTO library_entry_revisions (entry_id, revision, data) VALUES (?, ?, ?) ON CONFLICT(entry_id, revision) DO UPDATE SET data = excluded.data",
       )
-      .run(entryId, revision, JSON.stringify(resource));
+      .run(entryId, revision, JSON.stringify(files ? { ...resource, __skillRevision: files } : resource));
   }
 
   userPreferences(): UserPreferencesDocument | null {

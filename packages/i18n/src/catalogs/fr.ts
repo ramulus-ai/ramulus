@@ -1,5 +1,6 @@
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
+import { libraryMessages } from "./library-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // French (fr) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
@@ -10,6 +11,7 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const fr: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...libraryMessages,
   ...installMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,

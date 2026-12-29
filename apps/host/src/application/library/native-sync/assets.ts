@@ -46,7 +46,7 @@ export function libraryEnvironment(
   return out;
 }
 
-const workspaceRoots: Record<string, string> = {
+export const workspaceRoots: Record<string, string> = {
   claude: ".claude",
   pi: ".pi",
   opencode: ".opencode",
@@ -68,7 +68,8 @@ function render(asset: FileAsset, executor: string) {
           : body;
     const description = JSON.stringify(asset.description);
     if (executor === "gemini") return `description = ${description}\nprompt = ${JSON.stringify(prompt)}\n`;
-    return `---\ndescription: ${description}\n---\n\n${prompt}\n`;
+    const hint = asset.argumentHint ? `\nargument-hint: ${JSON.stringify(asset.argumentHint)}` : "";
+    return `---\ndescription: ${description}${hint}\n---\n\n${prompt}\n`;
   }
   const paths = JSON.stringify(asset.paths);
   if (!asset.paths.length) return `${(body.startsWith("---") ? "---\n---\n\n" : "") + body}\n`;
@@ -178,9 +179,11 @@ export function syncNativeAssets({ repo, settings, home, env, active, backups, p
       const dir = dirname(path);
       if (
         !path.startsWith(resolve(root) + sep) ||
-        [dir, ...(workspace ? [dirname(dir)] : [])].some((p) =>
-          lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink(),
-        )
+        relative(root, dir)
+          .split(sep)
+          .some((_, idx, parts) =>
+            lstatSync(join(root, ...parts.slice(0, idx + 1)), { throwIfNoEntry: false })?.isSymbolicLink(),
+          )
       ) {
         report("io_error", "The native destination must be a local directory.");
         continue;
@@ -205,6 +208,10 @@ export function syncNativeAssets({ repo, settings, home, env, active, backups, p
       if (old && hash === current && hash === old.hash) continue;
       if (stat && !backups.snapshot([path], "native_asset", now)?.paths.includes(path)) {
         report("io_error", "Could not create a backup.");
+        continue;
+      }
+      if (stat && sha256Hex(readFileSync(path, "utf8")) !== current) {
+        report("user_modified", "Native file changed after backup");
         continue;
       }
       if (content === null || hash === null) {

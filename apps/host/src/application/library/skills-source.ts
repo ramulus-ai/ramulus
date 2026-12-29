@@ -1,6 +1,7 @@
 // Skills Market (curated offline + skills.sh), Multi-source Probe/Install (GitHub sparse API / Git / Local Dir),
 // Full-directory Skill Store integration, 15-min probe cache, Cross-source coexistence,
 // Update Checker (with ETag, local-edit drift protection & optional 12h auto-update), and Portable Package Import/Export.
+
 import { execFile } from "node:child_process";
 import { type Dirent, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +24,7 @@ import type {
   PackageSourceProbeResult,
   ProfilePackage,
   SkillCandidate,
+  SkillContentReview,
   SkillPackage,
   SkillSourceProbeResult,
   SkillUpdateItem,
@@ -50,9 +52,12 @@ import { newId } from "../../util/ids.ts";
 import { expandHomePath } from "../../util/paths.ts";
 import type { GitCloneTracker } from "../../workspace/git-clone.ts";
 import type { CommandStore, GitCloneRunner } from "../ports.ts";
+import { exportSkillRevision } from "./skill-history.ts";
+import { reviewSkill, siblingSkills } from "./skill-review.ts";
 import {
   computeSkillDirDigest,
   extractSkillMetadataFromDir,
+  type InstalledSkillDirectory,
   type SkillStoreService,
   shouldIgnoreSkillInstallEntry,
   walkSkillDirFiles,
@@ -431,7 +436,9 @@ export class SkillsSourceService {
     for (const item of report.items) {
       if (item.hasUpdate && !item.locallyModified && !item.removedUpstream) {
         try {
-          const res = await this.applyUpdate(item.entryId);
+          const res = await this.applyUpdate(item.entryId, {
+            ...(item.revision ? { expectedRevision: item.revision } : {}),
+          });
           if (res.updated) updatedAny = true;
         } catch {
           // ignore individual auto-update errors
@@ -1125,6 +1132,7 @@ export class SkillsSourceService {
 
     const skillDirs = findSkillDirs(scanRoot);
     const candidates: SkillCandidate[] = [];
+    const siblings = siblingSkills(fetched.baseRoot, skillDirs);
     for (const dir of skillDirs) {
       const rel =
         parsed.kind !== "local_dir"
@@ -1142,8 +1150,10 @@ export class SkillsSourceService {
         conflictRenamedTo = installedByName.has(alt) ? null : alt;
       }
 
+      const review = reviewSkill(dir, [parsed, fetched.commit, rel], siblings);
       candidates.push({
         name,
+        review,
         description: pkg?.description ?? name,
         subpath: rel,
         version: pkg?.version ?? "1.0.0",
@@ -1154,7 +1164,14 @@ export class SkillsSourceService {
         conflictRenamedTo,
         entryTokens: validation.stats.entryTokens,
         alreadyInstalledEntryId: existing?.id ?? null,
-        issues: issues.map((i) => ({ severity: i.severity, code: i.code, message: i.message })),
+        issues: [
+          ...issues.map((i) => ({ severity: i.severity, code: i.code, message: i.message })),
+          ...review.findings.map((f) => ({
+            severity: "warning" as const,
+            code: f.code,
+            message: `${f.file}:${f.line} · ${f.excerpt}`,
+          })),
+        ],
       });
     }
 
@@ -1169,7 +1186,11 @@ export class SkillsSourceService {
   }
 
   async installFromSource(options: {
+    reviewVersions?: readonly string[];
+    previewUpdate?: (review: SkillContentReview) => void;
     reviewed?: { commit: string; name: string; subpath: string; authorize: () => void };
+    /** Internal only. An update must never re-select the destination by upstream name. */
+    update?: { entry: LibraryEntry; source: ParsedSource; validate: () => void };
     source: string;
     subpaths?: readonly string[];
     /** Optional single skill name/slug to isolate when installing one skill from a multi-skill repo (e.g. skills.sh). */
@@ -1185,7 +1206,7 @@ export class SkillsSourceService {
     operationId?: string | undefined;
     signal?: AbortSignal | undefined;
   }): Promise<{ installed: Array<{ entryId: string; name: string }>; skipped: string[] }> {
-    const parsed = parseSkillSource(options.source);
+    const parsed = options.update?.source ?? parseSkillSource(options.source);
     const now = this.#now();
 
     // When installing one named skill from a GitHub repo without an explicit subpath, resolve its exact folder first
@@ -1225,7 +1246,10 @@ export class SkillsSourceService {
     if (!existsSync(scanRoot) || !statSync(scanRoot).isDirectory()) {
       throw new Error(`Subdirectory not found: ${parsed.subpath || options.source}`);
     }
-    const allDirs = findSkillDirs(scanRoot);
+    // A renamed upstream folder is not permission to install its children.
+    const allDirs = options.update ? [scanRoot] : findSkillDirs(scanRoot);
+    if (options.update && !existsSync(join(scanRoot, "SKILL.md")))
+      throw new Error("The selected Skill is missing upstream");
     const filterSet = resolvedSubpaths?.length ? new Set(resolvedSubpaths) : null;
     const wantedSkillSlug = options.skillName?.trim() ? sanitizeSlug(options.skillName.trim()) : null;
 
@@ -1233,6 +1257,16 @@ export class SkillsSourceService {
     const skipped: string[] = [];
     const ownerTag = sourceOwnerTag(parsed);
 
+    const siblings = siblingSkills(
+      baseRoot,
+      options.update && parsed.kind !== "local_dir" ? findSkillDirs(baseRoot) : allDirs,
+    );
+    // A local update is scoped to one directory. Re-evaluate calls against the
+    // previously discovered names without scanning arbitrary parent directories.
+    if (options.update?.entry.resource.kind === "skill" && parsed.kind === "local_dir") {
+      for (const call of options.update.entry.resource.calls ?? []) siblings.set(call.name, call.subpath);
+    }
+    const pending = new Map<string, () => void>();
     for (const dir of allDirs) {
       const rel = relative(baseRoot, dir).split(sep).join("/");
       const relFromScan = relative(scanRoot, dir).split(sep).join("/");
@@ -1260,14 +1294,36 @@ export class SkillsSourceService {
         continue;
       }
       if (options.reviewed && baseName !== options.reviewed.name) throw new Error("Skill preview changed");
-      let targetName = baseName;
-      let rewriteName: string | undefined;
+      const update = options.update;
+      const before =
+        update && this.#skillStore?.exists(update.entry.resource.name)
+          ? this.#skillStore.skillDirPath(update.entry.resource.name)
+          : undefined;
+      const inspect = () =>
+        reviewSkill(
+          dir,
+          [parsed, commit, rel, ...(update ? [update.entry.id, update.entry.revision] : [])],
+          siblings,
+          before,
+        );
+      const review = inspect();
+      if (options.previewUpdate) {
+        options.previewUpdate(review);
+        continue;
+      }
+      if (options.reviewVersions?.length && !options.reviewVersions.includes(review.version))
+        throw new Error("Reviewed Skill contents changed. Preview again.");
+      if (review.findings.some((item) => item.introduced) && !options.reviewVersions?.includes(review.version))
+        throw new Error("Skill content needs review. Preview the files and confirm the review version.");
+      if (update && rel !== update.source.subpath) throw new Error("The selected Skill source changed");
+      let targetName = update?.entry.resource.name ?? baseName;
+      let rewriteName = targetName === baseName ? undefined : targetName;
 
       const existingSameName = this.#repo
         .library()
         .find((e) => e.resource.kind === "skill" && e.resource.name === baseName);
 
-      if (existingSameName && !options.replaceExisting) {
+      if (!update && existingSameName && !options.replaceExisting) {
         const differentSource = !sameOriginSource(existingSameName.origin, parsed);
         if (differentSource && options.coexistOnConflict !== false) {
           const disambiguated = sanitizeSlug(`${baseName}-${ownerTag}`);
@@ -1287,109 +1343,132 @@ export class SkillsSourceService {
         }
       }
 
-      // Materialize full directory into SkillStore (preserving scripts/, assets/, code.js, binaries!)
-      let hasCode = meta.hasCode;
-      let assetFiles = meta.assetFiles;
-      let fetchedDigest = loaded.pkg
-        ? skillDigest({ text: loaded.pkg.entryMarkdown, references: loaded.pkg.references })
-        : skillDigest(meta);
+      const existing =
+        update?.entry ??
+        this.#repo.library().find((e) => e.resource.kind === "skill" && e.resource.name === targetName);
+      const link = parsed.kind === "local_dir" && Boolean(options.linkLocal);
+      const commitInstall = (stored?: InstalledSkillDirectory) => {
+        const hasCode = stored?.hasCode ?? meta.hasCode;
+        const assetFiles = stored?.assetFiles ?? meta.assetFiles;
+        const fetchedDigest =
+          stored?.dirDigest ??
+          (loaded.pkg
+            ? skillDigest({ text: loaded.pkg.entryMarkdown, references: loaded.pkg.references })
+            : skillDigest(meta));
 
-      if (this.#skillStore) {
-        const stored = this.#skillStore.installDirectory(targetName, dir, {
-          link: parsed.kind === "local_dir" && Boolean(options.linkLocal),
-          ...(rewriteName ? { rewriteName } : {}),
-        });
-        hasCode = stored.hasCode || undefined;
-        assetFiles = stored.assetFiles.length ? stored.assetFiles : undefined;
-        fetchedDigest = stored.dirDigest;
-      }
-
-      const origin: LibraryOrigin =
-        parsed.kind === "github" && parsed.repo
-          ? {
-              kind: "github",
-              repo: parsed.repo,
-              ref: resolvedRef,
-              ...(rel ? { subpath: rel } : {}),
-              ...(commit ? { commit } : {}),
-              fetchedDigest,
-              fetchedAt: now,
-            }
-          : parsed.kind === "git" && parsed.url
+        const origin: LibraryOrigin =
+          parsed.kind === "github" && parsed.repo
             ? {
-                kind: "git",
-                url: parsed.url,
-                ...(resolvedRef ? { ref: resolvedRef } : {}),
+                kind: "github",
+                repo: parsed.repo,
+                ref: resolvedRef,
                 ...(rel ? { subpath: rel } : {}),
                 ...(commit ? { commit } : {}),
                 fetchedDigest,
                 fetchedAt: now,
               }
-            : {
-                kind: "local_dir",
-                path: dir,
-                fetchedDigest,
-                fetchedAt: now,
-              };
+            : parsed.kind === "git" && parsed.url
+              ? {
+                  kind: "git",
+                  url: parsed.url,
+                  ...(resolvedRef ? { ref: resolvedRef } : {}),
+                  ...(rel ? { subpath: rel } : {}),
+                  ...(commit ? { commit } : {}),
+                  fetchedDigest,
+                  fetchedAt: now,
+                }
+              : {
+                  kind: "local_dir",
+                  path: dir,
+                  ...(update?.entry.origin?.kind === "local_dir"
+                    ? { subpath: update.entry.origin.subpath }
+                    : rel
+                      ? { subpath: rel }
+                      : {}),
+                  fetchedDigest,
+                  fetchedAt: now,
+                };
 
-      const group = parsed.repo ?? (parsed.kind === "local_dir" ? basename(baseRoot) : undefined);
-      const resource: LibrarySkill = {
-        kind: "skill",
-        name: targetName,
-        description: loaded.pkg?.description ?? meta.description,
-        text: loaded.pkg?.entryMarkdown ?? meta.text,
-        ...(meta.nativeTools?.length ? { nativeTools: meta.nativeTools } : {}),
-        ...(loaded.pkg && Object.keys(loaded.pkg.references).length
-          ? { references: loaded.pkg.references }
-          : meta.references
-            ? { references: meta.references }
-            : {}),
-        version: loaded.pkg?.version ?? meta.version,
-        digest: loaded.pkg?.digest ?? meta.digest,
-        source: "library",
-        ...(meta.disableModelInvocation ? { disableModelInvocation: true } : {}),
-        ...(meta.userInvocable === false ? { userInvocable: false } : {}),
-        ...(meta.argumentHint ? { argumentHint: meta.argumentHint } : {}),
-        ...(parsed.kind === "local_dir" && options.linkLocal ? { linkedDir: dir } : {}),
-        ...(hasCode ? { hasCode: true } : {}),
-        ...(assetFiles?.length ? { assetFiles } : {}),
+        const group = update
+          ? existing?.group
+          : (parsed.repo ?? (parsed.kind === "local_dir" ? basename(baseRoot) : undefined));
+        const resource: LibrarySkill = {
+          kind: "skill",
+          name: targetName,
+          ...(review.calls.length ? { calls: review.calls.map(({ name, subpath }) => ({ name, subpath })) } : {}),
+          description: loaded.pkg?.description ?? meta.description,
+          text: loaded.pkg?.entryMarkdown ?? meta.text,
+          ...(meta.nativeTools?.length ? { nativeTools: meta.nativeTools } : {}),
+          ...(loaded.pkg && Object.keys(loaded.pkg.references).length
+            ? { references: loaded.pkg.references }
+            : meta.references
+              ? { references: meta.references }
+              : {}),
+          version: loaded.pkg?.version ?? meta.version,
+          digest: loaded.pkg?.digest ?? meta.digest,
+          source: "library",
+          ...(meta.disableModelInvocation ? { disableModelInvocation: true } : {}),
+          ...(meta.userInvocable === false ? { userInvocable: false } : {}),
+          ...(meta.argumentHint ? { argumentHint: meta.argumentHint } : {}),
+          ...(parsed.kind === "local_dir" && options.linkLocal ? { linkedDir: dir } : {}),
+          ...(hasCode ? { hasCode: true } : {}),
+          ...(assetFiles?.length ? { assetFiles } : {}),
+        };
+
+        if (existing) {
+          this.#repo.write(() => {
+            const { group: prevGroup, removedUpstream: _cleared, ...base } = existing;
+            const nextGroup = group ?? prevGroup;
+            this.#repo.saveLibraryEntry({
+              ...base,
+              resource,
+              origin,
+              ...(nextGroup ? { group: nextGroup } : {}),
+              revision: existing.revision + 1,
+              updatedAt: this.#now(),
+            });
+          });
+          installed.push({ entryId: existing.id, name: targetName });
+        } else {
+          const entryId = newId("lib");
+          const ts = this.#now();
+          this.#repo.write(() => {
+            this.#repo.saveLibraryEntry({
+              id: entryId,
+              resource,
+              revision: 1,
+              createdAt: ts,
+              updatedAt: ts,
+              origin,
+              ...(group ? { group } : {}),
+              targets: options.targets?.length ? [...options.targets] : [],
+            });
+          });
+          installed.push({ entryId, name: targetName });
+        }
       };
-
-      const existing = this.#repo.library().find((e) => e.resource.kind === "skill" && e.resource.name === targetName);
-
-      if (existing) {
-        this.#repo.write(() => {
-          const { group: prevGroup, removedUpstream: _cleared, ...base } = existing;
-          const nextGroup = group ?? prevGroup;
-          this.#repo.saveLibraryEntry({
-            ...base,
-            resource,
-            origin,
-            ...(nextGroup ? { group: nextGroup } : {}),
-            revision: existing.revision + 1,
-            updatedAt: this.#now(),
+      const validate = () => {
+        options.signal?.throwIfAborted();
+        update?.validate();
+        if (inspect().version !== review.version) throw new Error("Skill source changed while installing");
+      };
+      if (pending.has(targetName)) throw new Error("Duplicate Skill install destination");
+      const install = () => {
+        if (this.#skillStore) {
+          this.#skillStore.installDirectory(targetName, dir, {
+            link,
+            ...(rewriteName ? { rewriteName } : {}),
+            validate,
+            commit: commitInstall,
           });
-        });
-        installed.push({ entryId: existing.id, name: targetName });
-      } else {
-        const entryId = newId("lib");
-        const ts = this.#now();
-        this.#repo.write(() => {
-          this.#repo.saveLibraryEntry({
-            id: entryId,
-            resource,
-            revision: 1,
-            createdAt: ts,
-            updatedAt: ts,
-            origin,
-            ...(group ? { group } : {}),
-            targets: options.targets?.length ? [...options.targets] : [],
-          });
-        });
-        installed.push({ entryId, name: targetName });
-      }
+        } else {
+          validate();
+          commitInstall();
+        }
+      };
+      pending.set(targetName, install);
     }
-
+    for (const install of pending.values()) install();
     return { installed, skipped };
   }
 
@@ -1462,6 +1541,7 @@ export class SkillsSourceService {
         }
         items.push({
           entryId: e.id,
+          revision: e.revision,
           name: e.resource.name,
           repo,
           currentCommit: curCommit,
@@ -1573,6 +1653,7 @@ export class SkillsSourceService {
         }
         items.push({
           entryId: e.id,
+          revision: e.revision,
           name: e.resource.name,
           repo: url,
           currentCommit: curCommit,
@@ -1609,6 +1690,7 @@ export class SkillsSourceService {
         if (!e.removedUpstream) removedUpdates.push({ entry: e, removedUpstream: true });
         items.push({
           entryId: e.id,
+          revision: e.revision,
           name: e.resource.name,
           repo: origin.path,
           currentCommit: origin.fetchedDigest?.slice(0, 7) ?? null,
@@ -1620,14 +1702,18 @@ export class SkillsSourceService {
         continue;
       }
       if (e.removedUpstream) removedUpdates.push({ entry: e, removedUpstream: false });
+      const upstreamName = loadSkillDirectory(origin.path, "library").pkg?.name;
+      const alias =
+        !e.resource.linkedDir && upstreamName && upstreamName !== e.resource.name ? e.resource.name : undefined;
       const liveDigest = this.#skillStore
-        ? computeSkillDirDigest(origin.path)
+        ? computeSkillDirDigest(origin.path, alias)
         : (() => {
             const { pkg } = loadSkillDirectory(origin.path, "library");
             return pkg ? skillDigest({ text: pkg.entryMarkdown, references: pkg.references }) : null;
           })();
       items.push({
         entryId: e.id,
+        revision: e.revision,
         name: e.resource.name,
         repo: origin.path,
         currentCommit: origin.fetchedDigest?.slice(0, 7) ?? null,
@@ -1641,7 +1727,9 @@ export class SkillsSourceService {
     if (removedUpdates.length > 0) {
       this.#repo.write(() => {
         for (const { entry, removedUpstream } of removedUpdates) {
-          const { removedUpstream: _prev, ...rest } = entry;
+          const current = this.#repo.libraryEntry(entry.id);
+          if (!current || current.revision !== entry.revision) continue;
+          const { removedUpstream: _prev, ...rest } = current;
           this.#repo.saveLibraryEntry({
             ...rest,
             ...(removedUpstream ? { removedUpstream: true } : {}),
@@ -1679,35 +1767,85 @@ export class SkillsSourceService {
 
   async applyUpdate(
     entryId: string,
-    options: { replaceEdits?: boolean; operationId?: string | undefined; signal?: AbortSignal | undefined } = {},
-  ): Promise<{ updated: boolean; reason?: string }> {
+    options: {
+      replaceEdits?: boolean;
+      expectedRevision?: number;
+      preview?: boolean;
+      reviewVersion?: string;
+      operationId?: string | undefined;
+      signal?: AbortSignal | undefined;
+    } = {},
+  ): Promise<{
+    updated: boolean;
+    entryId?: string;
+    revision?: number;
+    name?: string;
+    reason?: string;
+    review?: SkillContentReview;
+  }> {
     const entry = this.#repo.libraryEntry(entryId);
     if (!entry || entry.resource.kind !== "skill") throw new Error("Skill entry not found");
     const origin = entry.origin;
     if (!origin || (origin.kind !== "github" && origin.kind !== "git" && origin.kind !== "local_dir")) {
       return { updated: false, reason: "This skill has no external source to update from" };
     }
+    if (options.expectedRevision !== undefined && entry.revision !== options.expectedRevision)
+      throw new Error("The selected Skill changed. Check for updates again.");
     const fetchedDigest = origin.fetchedDigest;
     const curDigest = this.#currentDigestForEntry(entry as LibraryEntry & { resource: LibrarySkill });
-    if (fetchedDigest && fetchedDigest !== curDigest && !options.replaceEdits) {
+    if (fetchedDigest && fetchedDigest !== curDigest && !options.replaceEdits && !options.preview) {
       throw new Error("This skill was locally modified; enable 'overwrite local edits' to replace it");
     }
-    const source =
-      origin.kind === "github"
-        ? `https://github.com/${origin.repo}/tree/${origin.ref}${origin.subpath ? `/${origin.subpath}` : ""}`
-        : origin.kind === "git"
-          ? origin.url
-          : origin.path;
+    const source: ParsedSource = {
+      kind: origin.kind,
+      ref: origin.kind === "local_dir" ? "" : (origin.ref ?? "main"),
+      repo: origin.kind === "github" ? origin.repo : null,
+      subpath: origin.kind === "local_dir" ? "" : (origin.subpath ?? ""),
+      url:
+        origin.kind === "git" ? origin.url : origin.kind === "github" ? `https://github.com/${origin.repo}.git` : null,
+      localPath: origin.kind === "local_dir" ? origin.path : null,
+    };
+    if (source.subpath && source.subpath.split(/[/\\]/).some((part) => !part || part === "." || part === ".."))
+      throw new Error("Invalid Skill source path");
+    const validate = () => {
+      const latest = this.#repo.libraryEntry(entryId);
+      if (
+        !latest ||
+        latest.resource.kind !== "skill" ||
+        latest.resource.name !== entry.resource.name ||
+        latest.revision !== entry.revision ||
+        JSON.stringify(latest.origin) !== JSON.stringify(origin) ||
+        this.#currentDigestForEntry(latest as LibraryEntry & { resource: LibrarySkill }) !== curDigest ||
+        this.#repo
+          .library()
+          .some((e) => e.id !== entryId && e.resource.kind === "skill" && e.resource.name === entry.resource.name)
+      )
+        throw new Error("The selected Skill changed during update. Check for updates again.");
+    };
+    let review: SkillContentReview | undefined;
     const res = await this.installFromSource({
-      source,
-      ...(origin.kind !== "local_dir" && origin.subpath ? { subpaths: [origin.subpath] } : {}),
-      replaceExisting: true,
+      ...(options.preview
+        ? {
+            previewUpdate: (data: SkillContentReview) => {
+              review = data;
+            },
+          }
+        : {}),
+      ...(options.reviewVersion ? { reviewVersions: [options.reviewVersion] } : {}),
+      source: source.localPath ?? source.url ?? "",
+      update: { entry, source, validate },
       skipCache: true,
       linkLocal: Boolean(entry.resource.linkedDir),
       operationId: options.operationId,
       signal: options.signal,
     });
-    return { updated: res.installed.length > 0 };
+    if (options.preview && review) {
+      validate();
+      return { updated: false, entryId, name: entry.resource.name, revision: entry.revision, review };
+    }
+    if (res.installed.length !== 1 || res.installed[0]?.entryId !== entryId)
+      throw new Error("The selected Skill was not updated");
+    return { updated: true, entryId, revision: entry.revision + 1, name: entry.resource.name };
   }
 
   #knownProfileNames(extra?: ReadonlySet<string>): Set<string> {
@@ -2204,6 +2342,11 @@ export class SkillsSourceService {
       ...(bundleProfiles.length ? { bundleProfiles } : {}),
       ...(bundleSkills.length ? { bundleSkills } : {}),
     };
+  }
+
+  exportRevision(entryId: string, revision: number, parent: string) {
+    if (!this.#skillStore) throw Error("Skill store unavailable");
+    return exportSkillRevision(this.#skillStore, this.#repo, entryId, revision, parent);
   }
 
   /** Exports any Skill, Profile, or Suite LibraryEntry as a portable self-contained directory. */

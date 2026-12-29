@@ -5520,3 +5520,165 @@
     white-space: nowrap;
   }
 }
+
+/* Keep scope and revision context visible without competing with the resource title. */
+.library-page[data-organized] .lib-head-title-group {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  flex: 1 1 220px;
+}
+.lib-scope-counts,
+.lib-item-provenance {
+  color: var(--secondary);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+.library-page[data-organized] .lib-skill-group {
+  box-shadow: none;
+  border-color: var(--hairline);
+}
+.library-page[data-organized] .lib-skill-group-head {
+  padding: 8px 16px;
+  background: color-mix(in oklab, var(--surface) 55%, var(--stage-card));
+}
+.library-page[data-organized] .lib-group-toggle {
+  font-weight: var(--weight-medium);
+}
+.library-page[data-organized] .lib-group-rows > li {
+  padding-block: 13px;
+}
+.library-page[data-organized] .lib-row-lead {
+  gap: 12px;
+}
+.library-page[data-organized] .lib-chrome-bar > div > .btn:not(.primary),
+.library-page[data-organized] .head-row .acts > .btn:not(.primary) {
+  box-shadow: none;
+}
+@container pane (max-width: 480px) {
+  .library-page[data-organized] .head-row .acts > .btn:not(.lib-preview-open) > .i {
+    display: none;
+  }
+  :root[data-tier="mobile"] .library-page[data-organized] .head-row .acts > .btn:not(.lib-preview-open) {
+    padding-inline: 9px;
+  }
+  .library-page[data-organized] .lib-skill-group-head {
+    padding: 6px 10px;
+  }
+  .library-page[data-organized] .lib-skill-group-head .lib-group-coverage {
+    max-width: 60%;
+  }
+  .library-page[data-organized] .lib-chrome-right:has(.lib-select-start) .lib-ac-anchor {
+    flex-basis: 35%;
+  }
+  .library-page[data-organized] .lib-chrome-right:has(.lib-ac-anchor) .lib-more-btn:last-child {
+    margin-inline-start: auto;
+  }
+}
+@media (pointer: coarse), (hover: none) {
+  :root .library-page[data-organized] .lib-chrome-right :is(.lib-select-start, .lib-seg-btn),
+  :root .library-page[data-organized] .lib-skill-group-head .lib-group-coverage {
+    min-height: 44px;
+  }
+  :root .library-page[data-organized] :is(.lib-more-btn, .lib-row-more, .lib-skill-group-head > .ibtn) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  :root .library-page[data-organized] :is(.lib-more-btn, .lib-row-more)::after {
+    inset: 0;
+  }
+}
+.lib-project-comparison {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: end;
+  gap: 4px;
+  color: var(--status-attention);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+.lib-project-comparison.is-match {
+  color: var(--status-accepted);
+}
+.lib-project-comparison small {
+  flex-basis: 100%;
+  text-align: end;
+  color: var(--secondary);
+}
+.lib-review-update {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.lib-review-update > code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.lib-project-text-diff {
+  grid-template-columns: minmax(0, 1fr);
+}
+.lib-project-text-diff > .btn {
+  justify-self: start;
+}
+.lib-project-text-diff .lib-rev-diff {
+  max-height: min(36dvh, 20rem);
+}
+.lib-conflict-card .acts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+@media (pointer: coarse), (hover: none) {
+  .lib-native-sync .lib-conflict-card .btn.xs,
+  .lib-native-sync .lib-modal-tabs .lib-tab-btn,
+  .library-page[data-organized] .lib-group-toggle {
+    min-height: 44px;
+  }
+}
+
+:root[data-tier="mobile"] .lib-native-sync .lib-modal-tabs {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  flex-shrink: 0;
+  scrollbar-width: none;
+  padding-block: 4px;
+}
+:root[data-tier="mobile"] .lib-native-sync .lib-tab-btn {
+  flex-shrink: 0;
+  gap: 4px;
+  padding-inline: 9px;
+  white-space: nowrap;
+}
+:root[data-tier="mobile"] .lib-native-sync .lib-tab-btn > svg {
+  display: none;
+}
+:root[data-tier="mobile"] .lib-native-sync .lib-modal-scroll {
+  padding-block: 8px;
+}
+:root[data-tier="mobile"] .lib-native-sync .lib-tab-panel > .dsec:first-child {
+  margin-top: 6px;
+}
+
+.lib-component-list {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.lib-component-list [data-warning] {
+  color: var(--status-attention);
+  font-weight: var(--weight-medium);
+}
+
+.lib-sync-capabilities {
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+  font-size: var(--text-meta);
+}
