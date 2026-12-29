@@ -257,6 +257,11 @@ pub fn current_desktop_pointer_position() -> Option<(f64, f64)> {
     Some((pt.x, pt.y))
 }
 
+fn cursor_at(location: CGPoint, target: CGPoint) -> bool {
+    const TOLERANCE: f64 = 0.5;
+    (location.x - target.x).abs() <= TOLERANCE && (location.y - target.y).abs() <= TOLERANCE
+}
+
 fn desktop_pointer_position() -> Option<CGPoint> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()?;
     Some(CGEvent::new(source).ok()?.location())
@@ -858,14 +863,21 @@ fn click_at_xy_desktop_inner(
     } else {
         let _ = warp_cursor(point);
         unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        let started = std::time::Instant::now();
+        let _ = ramulus_computer_core::input_pacing::wait_until_stable(
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_millis(2),
+            std::time::Duration::ZERO,
+            || CGEvent::new(source.clone()).is_ok_and(|event| cursor_at(event.location(), point)),
+            || started.elapsed(),
+            std::thread::sleep,
+        );
         ramulus_computer_core::input_pacing::click_gap()
     };
     let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
-        if !modifiers.is_empty() {
-            // Prime AppKit's cursor-tracking state after the physical modifiers
-            // are down so the modified mouseDown preserves the existing
-            // selection. Leave ordinary clicks on their established event path.
+        if mode != DesktopClickMode::Viewer || !modifiers.is_empty() {
+            // Arm hover-gated controls after the warp and any modifiers.
+            // The low-latency viewer already sent its tracking event above.
             let moved = CGEvent::new_mouse_event(source.clone(), CGEventType::MouseMoved, point, CGMouseButton::Left)
                 .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(move) failed"))?;
             moved.set_flags(flags);
@@ -3129,6 +3141,17 @@ mod tests {
                 Posted::new("RightMouseUp", PostRoute::PublicPid, 1),
             ]
         );
+    }
+
+    #[test]
+    fn a_warp_has_landed_once_the_cursor_reads_within_half_a_point_of_the_target() {
+        let target = CGPoint::new(100.25, 200.75);
+        assert!(cursor_at(target, target));
+        assert!(cursor_at(CGPoint::new(100.5, 200.5), target));
+        assert!(cursor_at(CGPoint::new(99.75, 201.25), target));
+        assert!(!cursor_at(CGPoint::new(101.0, 200.75), target));
+        assert!(!cursor_at(CGPoint::new(100.25, 199.0), target));
+        assert!(!cursor_at(CGPoint::new(0.0, 0.0), target));
     }
 
     #[test]

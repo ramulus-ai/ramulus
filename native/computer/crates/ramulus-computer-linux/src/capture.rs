@@ -1778,6 +1778,7 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server with DirectColor and MIT-SHM 1.2"]
     fn live_directcolor_capture_tracks_window_colormap() {
+        let _display = crate::x11::lock_test_display();
         use x11rb::protocol::xproto::{
             ColorFlag, Coloritem, ColormapAlloc, ConnectionExt as _, CreateWindowAux, WindowClass,
         };
@@ -1889,6 +1890,7 @@ mod tests {
     #[test]
     #[ignore = "requires two live X11 servers with MIT-SHM 1.2"]
     fn live_xshm_matches_xgetimage_across_resize_reconnect_and_repetition() {
+        let _display = crate::x11::lock_test_display();
         use x11rb::connection::Connection;
         use x11rb::protocol::shm::ConnectionExt as _;
         use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, ImageFormat};
@@ -2239,6 +2241,7 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server (Xvfb or rootless Xwayland)"]
     fn live_desktop_capture_shows_stacked_windows_at_their_screen_position() {
+        let _display = crate::x11::lock_test_display();
         use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
         use x11rb::rust_connection::RustConnection;
         use x11rb::wrapper::ConnectionExt as _;

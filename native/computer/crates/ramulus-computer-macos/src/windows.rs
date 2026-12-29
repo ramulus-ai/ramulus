@@ -680,7 +680,9 @@ fn parse_description(item: core_foundation::base::CFTypeRef) -> Option<WindowDes
             .and_then(|v| unsafe {
                 let v = *v;
                 if CFGetTypeID(v) == CFString::type_id() {
-                    Some(CFString::wrap_under_get_rule(v as _).to_string())
+                    Some(crate::ax::bindings::lossy_string(&CFString::wrap_under_get_rule(
+                        v as _,
+                    )))
                 } else {
                     None
                 }
@@ -1132,6 +1134,32 @@ fn poll_until_no_menu(mut open_menus: impl FnMut() -> Option<usize>, timeout: st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_with_half_an_emoji_still_parses() {
+        use core_foundation::{
+            base::{CFType, TCFType},
+            dictionary::CFDictionary,
+            number::CFNumber,
+            string::{CFString, CFStringCreateWithCharacters},
+        };
+
+        let cut = [0x48u16, 0x69, 0xD83D];
+        let title = unsafe {
+            CFString::wrap_under_create_rule(CFStringCreateWithCharacters(
+                std::ptr::null(),
+                cut.as_ptr(),
+                cut.len() as _,
+            ))
+        };
+        let window: CFDictionary<CFString, CFType> = CFDictionary::from_CFType_pairs(&[
+            (CFString::new("kCGWindowNumber"), CFNumber::from(7i64).as_CFType()),
+            (CFString::new("kCGWindowName"), title.as_CFType()),
+        ]);
+
+        let parsed = parse_description(window.as_CFTypeRef()).unwrap();
+        assert_eq!((parsed.window_id, parsed.title.as_str()), (7, "Hi\u{FFFD}"));
+    }
 
     #[test]
     fn the_window_list_admits_modal_panels_and_no_other_accessory_layer() {

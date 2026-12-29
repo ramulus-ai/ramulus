@@ -718,21 +718,7 @@ impl Lifecycle {
     /// Forget closed owners past [`CLOSED_OWNER_GRACE`] that no labelled
     /// episode, live or ended, names.
     fn forget_closed_owners(&mut self, now: Instant) {
-        if self
-            .closed_transports
-            .values()
-            .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
-        {
-            return;
-        }
-        let named = self
-            .episodes
-            .iter()
-            .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
-            .collect::<HashSet<_>>();
-        self.closed_transports.retain(|owner, closed_at| {
-            now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE || named.contains(owner.as_str())
-        });
+        forget_closed_owners_in(&self.episodes, &mut self.closed_transports, now);
     }
 
     /// Ids whose episode is live or ending and passes `keep`.
@@ -752,6 +738,26 @@ impl Lifecycle {
             .map(|(id, _)| id.clone())
             .collect()
     }
+}
+
+/// Forget closed owners in `closed` past [`CLOSED_OWNER_GRACE`] that no
+/// labelled episode in `episodes`, live or ended, names. Split from
+/// [`Lifecycle::forget_closed_owners`] so a test can prune its own copy
+/// instead of the process-global set that parallel tests share.
+fn forget_closed_owners_in(episodes: &HashMap<String, Episode>, closed: &mut HashMap<String, Instant>, now: Instant) {
+    if closed
+        .values()
+        .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
+    {
+        return;
+    }
+    let named = episodes
+        .iter()
+        .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
+        .collect::<HashSet<_>>();
+    closed.retain(|owner, closed_at| {
+        now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE || named.contains(owner.as_str())
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -3036,13 +3042,21 @@ mod tests {
         assert_eq!(end_sessions_for_owner(labelled, SessionEndReason::ProcessExit), 1);
 
         {
-            let mut lifecycle = lifecycle();
+            let lifecycle = lifecycle();
+            // Prune a copy: pruning the shared set past the grace would
+            // forget owners that tests running in parallel just closed.
+            let mut closed = lifecycle
+                .closed_transports
+                .iter()
+                .filter(|(owner, _)| [idle, labelled].contains(&owner.as_str()))
+                .map(|(owner, closed_at)| (owner.clone(), *closed_at))
+                .collect::<HashMap<_, _>>();
             let now = Instant::now();
-            lifecycle.forget_closed_owners(now);
-            assert!(lifecycle.is_closed(idle) && lifecycle.is_closed(labelled));
-            lifecycle.forget_closed_owners(now + CLOSED_OWNER_GRACE);
-            assert!(!lifecycle.is_closed(idle), "nothing names it");
-            assert!(lifecycle.is_closed(labelled), "its ended episode still names it");
+            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now);
+            assert!(closed.contains_key(idle) && closed.contains_key(labelled));
+            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now + CLOSED_OWNER_GRACE);
+            assert!(!closed.contains_key(idle), "nothing names it");
+            assert!(closed.contains_key(labelled), "its ended episode still names it");
         }
         forget_ended_sessions_with_prefix("test-grace-closed-owner-");
     }

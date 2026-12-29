@@ -93,7 +93,11 @@ impl Tool for ProbeTool {
                 self.state.capture_started.notify_one();
                 self.state.finish_capture.notified().await;
             }
-            let snapshot = self.state.cache.publish(PID, WINDOW, prepared);
+            let (snapshot, _) = self
+                .state
+                .cache
+                .publish_for_session(PID, WINDOW, prepared, args["_session_id"].as_str(), None)
+                .expect("the reading session is live");
             return ToolResult::text("test capture complete").with_structured(json!({
                 "pid": PID,
                 "window_id": WINDOW,
@@ -254,6 +258,33 @@ async fn dispatch_stale_refusal_and_fresh_recovery_reach_the_expected_lookup() {
     assert!(fixture.state.observed.lock().unwrap().is_empty());
     fixture.click(&replacement).await;
     assert_eq!(*fixture.state.observed.lock().unwrap(), vec![2]);
+}
+
+#[tokio::test]
+async fn both_sessions_can_recover_the_same_row_after_a_replacement() {
+    let fixture = Fixture::new();
+    let call = |name: &'static str, session: &str, mut args: Value| {
+        args["session"] = session.into();
+        args["pid"] = PID.into();
+        args["window_id"] = WINDOW.into();
+        fixture
+            .registry
+            .invoke_with_context(name, args, fixture.context.clone())
+    };
+    let original = token(&call("get_window_state", "original", json!({"revision": 1})).await);
+    let published = token(&call("get_window_state", "publisher", json!({"revision": 2})).await);
+    // A new read in the original session retires its old token. The publisher
+    // must still resolve its own row 0 even after that refresh.
+    let refreshed = token(&call("get_window_state", "original", json!({"revision": 3})).await);
+    let stale = call("click", "original", json!({"element_token": original})).await;
+    assert_eq!(
+        stale.structured_content.as_ref().unwrap()["refusal"]["code"],
+        "stale_element_token"
+    );
+    assert!(fixture.state.observed.lock().unwrap().is_empty());
+    call("click", "publisher", json!({"element_token": published})).await;
+    call("click", "original", json!({"element_token": refreshed})).await;
+    assert_eq!(*fixture.state.observed.lock().unwrap(), vec![2, 3]);
 }
 
 #[tokio::test]

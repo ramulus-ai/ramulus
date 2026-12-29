@@ -45,7 +45,7 @@ fn def() -> &'static ToolDef {
             \n\
             A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
             \n\
-            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
+            Refusals: `window_id_not_found` reports whether the requested pid still exists (`stale_pid_alive`); if false, call `list_windows` without that pid to refresh both IDs. `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
         input_schema: ramulus_computer_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
             "required": ["pid", "window_id"],
@@ -1086,20 +1086,31 @@ fn window_scope_refusal(pid: i32, window_id: u32, scope: &crate::ax::WindowScope
     match scope {
         // Resolved, or resolvable-as-degraded — the caller gets a response.
         WindowScope::Matched | WindowScope::AxUnresolved { .. } => None,
-        WindowScope::NotFound => Some(
-            ToolResult::error(format!(
-                "window_id {window_id} is not a live window (closed, or the id is stale). \
-                 Refusing to return an accessibility tree, because the elements reachable \
-                 under pid {pid} belong to other surfaces — not to the window you asked \
-                 for. Call list_windows for current window_ids."
-            ))
-            .with_structured(serde_json::json!({
-                "code": "window_id_not_found",
-                "pid": pid,
-                "window_id": window_id,
-                "suggestion": "call list_windows for current window_ids; the window may have closed"
-            })),
-        ),
+        WindowScope::NotFound => {
+            // PID existence is a point-in-time observation, not proof of app identity.
+            let alive = super::process_exists(pid);
+            let suggestion = if alive {
+                format!("Call list_windows with pid={pid} for current window_ids.")
+            } else {
+                format!(
+                    "No process was found for pid {pid}. Call list_windows without the old pid \
+                     and select the app's current pid and window_id."
+                )
+            };
+            Some(
+                ToolResult::error(format!(
+                    "window_id {window_id} is not a live window (closed, or the id is stale). \
+                     Refusing to return another window's accessibility tree. {suggestion}"
+                ))
+                .with_structured(serde_json::json!({
+                    "code": "window_id_not_found",
+                    "pid": pid,
+                    "window_id": window_id,
+                    "stale_pid_alive": alive,
+                    "suggestion": suggestion,
+                })),
+            )
+        }
         WindowScope::OwnerPidMismatch {
             owner_pid,
             owner_app_name,
@@ -1308,6 +1319,7 @@ pub(crate) fn build_observations(
                 value,
                 frame: node
                     .frame
+                    .filter(|frame| frame.iter().all(|v| v.is_finite()))
                     .map(|[x, y, w, h]| ramulus_computer_contract::ElementFrame { x, y, w, h }),
                 parent_index: node.parent_element_index.map(|index| index as u64),
                 in_web_content: node.in_web_content.then_some(true),
@@ -1318,16 +1330,18 @@ pub(crate) fn build_observations(
 
 fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> serde_json::Value {
     // `label` is a best-effort human-readable string: title first,
-    // then description, then value, then identifier. Mirrors what
-    // a human reading the markdown row would call this element.
+    // then description, then value, then placeholder, then identifier.
+    // Mirrors what a human reading the markdown row would call this element.
     let label = node
         .title
         .clone()
         .or_else(|| node.description.clone())
         .or_else(|| node.value.clone())
+        .or_else(|| crate::ax::tree::shown_placeholder(node).map(str::to_owned))
         .or_else(|| node.identifier.clone());
     let frame = node
         .frame
+        .filter(|frame| frame.iter().all(|v| v.is_finite()))
         .map(|[x, y, w, h]| serde_json::json!({ "x": x, "y": y, "w": w, "h": h }));
     let mut entry = serde_json::json!({
         "role": node.role,
@@ -1350,6 +1364,7 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
     for (key, value) in [
         ("title", node.title.as_deref()),
         ("description", node.description.as_deref()),
+        ("help", node.help.as_deref()),
         ("placeholder", node.placeholder.as_deref()),
         ("subrole", node.subrole.as_deref()),
     ] {
@@ -1385,7 +1400,7 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
     // as 0.0/0.0 on non-range controls (checkboxes, radios), which
     // would be pure noise on every two-state element.
     if let (Some(min), Some(max)) = (node.min_value, node.max_value) {
-        if max > min {
+        if min.is_finite() && max.is_finite() && max > min {
             entry["min"] = serde_json::json!(min);
             entry["max"] = serde_json::json!(max);
         }
@@ -1468,12 +1483,19 @@ mod window_scope_contract_tests {
     }
 
     #[test]
-    fn stale_window_id_is_a_structured_not_found() {
-        let s = structured(window_scope_refusal(800, 67340, &WindowScope::NotFound).expect("must refuse"));
-        assert_eq!(s["code"], "window_id_not_found");
-        assert_eq!(s["pid"], 800);
-        assert_eq!(s["window_id"], 67340);
-        assert!(s["suggestion"].as_str().unwrap().contains("list_windows"));
+    fn stale_window_id_reports_whether_the_requested_pid_still_exists() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let exited = child.id() as i32;
+        child.wait().unwrap();
+
+        for (pid, alive) in [(std::process::id() as i32, true), (exited, false)] {
+            let s = structured(window_scope_refusal(pid, 67340, &WindowScope::NotFound).expect("must refuse"));
+            assert_eq!(s["code"], "window_id_not_found");
+            assert_eq!(s["pid"], pid);
+            assert_eq!(s["window_id"], 67340);
+            assert_eq!(s["stale_pid_alive"], alive);
+            assert!(s["suggestion"].as_str().unwrap().contains("list_windows"));
+        }
     }
 
     /// Issue #2237's reported case: TextEdit's Open panel window belongs to the
@@ -2104,6 +2126,73 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_frames_and_ranges_are_omitted_so_contract_validation_succeeds() {
+        let mut bad_element = node(
+            Some(0),
+            "AXTextArea",
+            Some("Body"),
+            1,
+            None,
+            Some([f64::NAN, 10.0, 200.0, 40.0]),
+            vec![],
+        );
+        bad_element.min_value = Some(0.0);
+        bad_element.max_value = Some(f64::INFINITY);
+
+        let mut bad_observation = node(
+            None,
+            "AXStaticText",
+            Some("Heading"),
+            1,
+            Some(0),
+            Some([10.0, f64::INFINITY, 120.0, 24.0]),
+            vec![],
+        );
+        bad_observation.value = Some("Heading".into());
+
+        let valid_element = node(
+            Some(1),
+            "AXButton",
+            Some("Save"),
+            1,
+            None,
+            Some([-1200.0, 40.0, 80.0, 28.0]),
+            vec![],
+        );
+
+        let nodes = vec![bad_element, bad_observation, valid_element];
+        let elements = build_elements_array_with_token(&nodes, Some(7));
+        assert!(elements[0].get("frame").is_none());
+        assert!(elements[0].get("min").is_none());
+        assert!(elements[0].get("max").is_none());
+        assert_eq!(
+            elements[1]["frame"],
+            serde_json::json!({ "x": -1200.0, "y": 40.0, "w": 80.0, "h": 28.0 })
+        );
+
+        let observations = build_observations(&nodes);
+        assert_eq!(observations.len(), 1);
+        assert!(observations[0].frame.is_none());
+
+        let mut structured = serde_json::json!({
+            "window_id": 456,
+            "pid": 123,
+            "element_count": elements.len(),
+            "total_element_count": elements.len(),
+            "returned_element_count": elements.len(),
+            "elements_complete": false,
+            "tree_markdown": "",
+            "elements": elements,
+        });
+        ramulus_computer_core::element_query::publish_observations(&mut structured, observations, None);
+        assert_eq!(
+            ramulus_computer_contract::validate_success_output("get_window_state", structured),
+            Ok(true),
+            "omitting non-finite frames must pass get_window_state output validation"
+        );
+    }
+
+    #[test]
     fn elements_surface_value_separately_from_label() {
         // A field with BOTH a title and a value (e.g. WhatsApp's "Compose
         // message" box holding typed text): label is the title, but the typed
@@ -2359,6 +2448,50 @@ mod tests {
         nodes[0].value = Some(String::new());
         let entry = &build_elements_array_with_token(&nodes, None)[0];
         assert!(entry.get("value").is_none(), "empty value must be omitted");
+    }
+
+    #[test]
+    fn element_help_survives_protocol_conformance() {
+        for help in [Some("  Open settings\n"), Some("Open"), Some(" \n\t"), None] {
+            let mut button = node(Some(0), "AXButton", Some("Open"), 1, None, None, vec![]);
+            button.description = Some("Open".into());
+            button.help = help.map(str::to_owned);
+            let wire = ramulus_computer_core::mcp_result::conforming_tool_result(
+                "get_window_state",
+                serde_json::json!({
+                    "content": [],
+                    "isError": false,
+                    "structuredContent": {
+                        "pid": 7,
+                        "window_id": 9,
+                        "elements": [element_entry(&button, None)],
+                    }
+                }),
+            );
+            assert_eq!(wire["isError"], false, "{wire}");
+            let element = &wire["structuredContent"]["elements"][0];
+            match help.map(str::trim).filter(|value| !value.is_empty()) {
+                Some(expected) => assert_eq!(element["help"], expected),
+                None => assert!(element.get("help").is_none()),
+            }
+        }
+    }
+
+    #[test]
+    fn elements_report_placeholder_apart_from_the_value() {
+        // #3786: an empty field's hint is its own field, never its `value`.
+        let mut nodes = vec![
+            node(Some(0), "AXTextField", None, 0, None, None, vec![]),
+            node(Some(1), "AXTextField", None, 0, None, None, vec![]),
+        ];
+        nodes[0].placeholder = Some("Type here…".into());
+        nodes[1].value = Some("hello".into());
+        let elements = build_elements_array_with_token(&nodes, None);
+        assert!(elements[0].get("value").is_none(), "an empty field has no value");
+        assert_eq!(elements[0]["placeholder"], "Type here…");
+        assert_eq!(elements[0]["label"], "Type here…", "the hint still names it");
+        assert_eq!(elements[1]["value"], "hello");
+        assert!(elements[1].get("placeholder").is_none());
     }
 
     #[test]

@@ -967,9 +967,7 @@ mod tests {
         let size = mapped_size(width, height)?;
         let mut bytes = vec![0; size];
         for (rows, (bgra, _)) in bytes[HEADER..].chunks_exact_mut(width * 8).zip(colors) {
-            for pixel in rows.chunks_exact_mut(4) {
-                pixel.copy_from_slice(&bgra);
-            }
+            rows.as_chunks_mut::<4>().0.fill(bgra);
         }
         // The Vec owns these pages. Never munmap them via Surface::drop.
         let surface = std::mem::ManuallyDrop::new(Surface {
@@ -988,7 +986,7 @@ mod tests {
                     .iter()
                     .all(|v| v.abs_diff(y) <= 1));
             }
-            for pair in lock.plane_row(1, i).unwrap()[..width].chunks_exact(2) {
+            for pair in lock.plane_row(1, i).unwrap()[..width].as_chunks::<2>().0 {
                 assert!(
                     pair[0].abs_diff(cb) <= 1 && pair[1].abs_diff(cr) <= 1,
                     "{pair:?} vs {cb}, {cr}"

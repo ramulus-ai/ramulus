@@ -38,7 +38,15 @@ Between publications, a keyframe request reuses the retained picture with the la
 
 The native CDP adapter compares `semantic_v2` layout bounds with the viewport in CSS pixels. It derives the scale from the document and CSS content widths when both are available. Snapshot selection counts include nodes without actionable references.
 
-`browser_type` uses the field's native selection to replace email and number values. For readable text controls it checks whether the requested text was absent before delivery and present afterward. The action record includes the result without the field value. Submission, pre-existing text, sanitized values and unavailable readback leave the effect unverifiable. Inspect the field before retrying a suspected no-op.
+`browser_type` uses native selection to replace email and number values. It checks readable fields after focus and selection succeed. Only text absent before delivery and present afterward confirms a write. Click and typing checks skip password field values. The action record includes the result without the field value. Submission, pre-existing text, sanitized values and unavailable readback leave the effect unverifiable. Inspect the field before retrying a suspected no-op.
+
+Click readback stops when the page changes. A truncated browser window title can identify a target only when the match is unique. A timeout stops retries at shallower DOM depths during a semantic snapshot.
+
+## Native windows and input
+
+- macOS reports a text field's placeholder, help and value separately. Writing `0012` to a text field preserves leading zeros. A background pixel click that resolves to an actionable Accessibility element guards the original focus and reports windows opened during the action. Check the filename before retrying an unconfirmed Finder rename.
+- Windows checks whether the pointer can reach the requested window position. Background typing checks the ownership of the addressed control. If UI Automation cannot read a value needed for editing, the driver declines the write. Multiline readback accepts Windows line endings.
+- Linux falls back to the AT-SPI role number when the role name is missing, skips defunct controls and keeps password masks out of field content. A timed-out menu command may have taken effect. Check for a dialog before retrying. X11 background clicks on text fields and grid cells use the pointer route or report it unavailable. An AT-SPI action alone can leave keyboard focus on the previous control. Wayland virtual pointers use the active mode of the target output.
 
 ## Agent cursors
 

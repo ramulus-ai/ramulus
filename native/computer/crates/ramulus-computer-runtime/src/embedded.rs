@@ -1758,21 +1758,6 @@ mod tests {
         assert!(!socket_path.exists());
     }
 
-    /// Counts wakes and unparks the thread that drives the future.
-    #[cfg(unix)]
-    struct WakeCounter {
-        driver: std::thread::Thread,
-        wakes: std::sync::atomic::AtomicUsize,
-    }
-
-    #[cfg(unix)]
-    impl std::task::Wake for WakeCounter {
-        fn wake(self: Arc<Self>) {
-            self.wakes.fetch_add(1, Ordering::SeqCst);
-            self.driver.unpark();
-        }
-    }
-
     /// Puts `host` in `Ready` on a stand-in daemon that exits with status 7
     /// once the returned stdin handle is dropped.
     #[cfg(unix)]

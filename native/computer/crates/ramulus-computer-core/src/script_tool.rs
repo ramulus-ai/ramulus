@@ -392,7 +392,7 @@ impl<'a> Api<'a> {
     fn new(registry: &'a ToolRegistry, session: Option<String>, deadline: Instant, disallow_foreground: bool) -> Self {
         Self {
             registry,
-            locator: Locator::new(registry, session.clone(), deadline),
+            locator: Locator::new(registry, session.clone(), deadline.into()),
             session,
             deadline,
             disallow_foreground,

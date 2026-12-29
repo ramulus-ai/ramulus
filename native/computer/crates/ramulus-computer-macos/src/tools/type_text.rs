@@ -1471,7 +1471,7 @@ fn retype_from(
     let (false, Some(done)) = outcome else {
         return None;
     };
-    (done < total && !is_terminal_target && !is_web()).then_some(done)
+    (done > 0 && done < total && !is_terminal_target && !is_web()).then_some(done)
 }
 
 fn appends_prefix(before: Option<&str>, after: Option<&str>, text: &str, done: usize) -> bool {
@@ -1861,7 +1861,7 @@ fn type_text_in_key_window(
     // Without an explicit element, a window-addressed request may only write
     // to the focused element when it provably belongs to the exact target
     // window — a sibling window's focused field is not the requested target.
-    let ax_target: Option<(AXUIElementRef, bool, Option<usize>)> = match element_ptr_and_idx {
+    let mut ax_target: Option<(AXUIElementRef, bool, Option<usize>)> = match element_ptr_and_idx {
         Some((ptr, idx)) => Some((ptr as AXUIElementRef, /*owns=*/ false, idx)),
         None => match window_id {
             Some(wid) => unsafe { crate::ax::exact_target::focused_element_in_window(pid, wid) }
@@ -1878,10 +1878,23 @@ fn type_text_in_key_window(
     // item). Refuse before anything is sent.
     if !explicit_target && window_id.is_some() {
         let accepts_text = match ax_target {
-            Some((element, _, _)) => unsafe {
-                focused_accepts_text(element)
-                    || focused_is_editor_surface(pid, element)
-                    || target_in_web_area(pid, Some((element as usize, None)), window_id)
+            Some((element, owns, _)) => unsafe {
+                let role = copy_string_attr(element, "AXRole").unwrap_or_default();
+                if focused_accepts_text(element, &role) {
+                    true
+                } else if owns
+                    && role == "AXWindow"
+                    && canvas_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid), element)
+                {
+                    // The canvas has no AX insertion target. Keep the caret and
+                    // take the same key route as a window with absent focus.
+                    CFRelease(element as _);
+                    ax_target = None;
+                    true
+                } else {
+                    (is_editor_surface_role(&role) && editor_surface_accepts_keys(&role, &bundle_id_of(pid)))
+                        || target_in_web_area(pid, Some((element as usize, None)), window_id)
+                }
             },
             // No focused element, but the window is the confirmed key window:
             // post the keys to it, as press_key does.
@@ -2294,9 +2307,8 @@ unsafe fn app_window_id(pid: i32) -> Option<u32> {
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
-unsafe fn focused_accepts_text(element: AXUIElementRef) -> bool {
-    let role = copy_string_attr(element, "AXRole").unwrap_or_default();
-    is_text_input_role(&role)
+unsafe fn focused_accepts_text(element: AXUIElementRef, role: &str) -> bool {
+    is_text_input_role(role)
         || copy_raw_attr(element, SELECTED_RANGE).is_some_and(|range| {
             CFRelease(range);
             true
@@ -2401,8 +2413,34 @@ fn is_editor_surface_role(role: &str) -> bool {
     )
 }
 
-/// Apps whose focused views of those roles are file or item browsers, where
-/// typed keys drive type-to-select rather than edit.
+/// Custom editors can expose just the window and its traffic lights (#8690).
+fn canvas_accepts_keys(confirmed: bool, bundle: &str, mut subroles: impl Iterator<Item = Option<String>>) -> bool {
+    unfocused_window_accepts_keys(confirmed, bundle)
+        && subroles.all(|subrole| {
+            matches!(
+                subrole.as_deref(),
+                Some("AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton")
+            )
+        })
+}
+
+/// # Safety
+/// `window` must be a live AX window.
+unsafe fn canvas_window_accepts_keys(confirmed: bool, bundle: &str, window: AXUIElementRef) -> bool {
+    let Ok(children) = crate::ax::bindings::copy_children_checked(window) else {
+        return false;
+    };
+    let accepts = canvas_accepts_keys(
+        confirmed,
+        bundle,
+        children.iter().map(|&child| copy_string_attr(child, "AXSubrole")),
+    );
+    for child in children {
+        CFRelease(child as _);
+    }
+    accepts
+}
+
 /// A window with no focused element takes keys only when it is the confirmed
 /// key window and the app is not an item browser.
 fn unfocused_window_accepts_keys(key_window_confirmed: bool, bundle_id: &str) -> bool {
@@ -2419,20 +2457,6 @@ fn is_item_browser_app(bundle_id: &str) -> bool {
 
 fn editor_surface_accepts_keys(role: &str, bundle_id: &str) -> bool {
     is_editor_surface_role(role) && !is_item_browser_app(bundle_id)
-}
-
-/// Whether the focused element is an editing surface that takes typed keys
-/// even though it is not a text field (CUA-1767).
-///
-/// # Safety
-/// `element` must be a live `AXUIElementRef`.
-unsafe fn focused_is_editor_surface(pid: i32, element: AXUIElementRef) -> bool {
-    let role = copy_string_attr(element, "AXRole").unwrap_or_default();
-    if !is_editor_surface_role(&role) {
-        return false;
-    }
-    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
-    editor_surface_accepts_keys(&role, &bundle_id)
 }
 
 const NO_FOCUSED_TEXT_INPUT: &str = "no_focused_text_input";
@@ -2598,6 +2622,24 @@ mod tests {
         assert!(safe(None));
         assert!(safe(Some(PointerReadingToolkit::Tk)));
         assert!(safe(Some(PointerReadingToolkit::GdkQuartz)));
+    }
+
+    #[test]
+    fn canvas_window_exposes_only_window_controls() {
+        let chrome = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton"].map(|role| Some(role.to_owned()));
+        let accepts = |confirmed, bundle: &str| canvas_accepts_keys(confirmed, bundle, chrome.clone().into_iter());
+        assert!(accepts(true, "example.editor"));
+        assert!(!accepts(false, "example.editor"));
+        assert!(!accepts(true, "com.apple.finder"));
+        assert!(!accepts(true, "com.apple.dock"));
+        assert!(canvas_accepts_keys(true, "example.editor", std::iter::empty()));
+        for content in [None, Some("AXStandardButton"), Some("AXOutlineRow")] {
+            assert!(!canvas_accepts_keys(
+                true,
+                "example.editor",
+                chrome.clone().into_iter().chain([content.map(str::to_owned)])
+            ));
+        }
     }
 
     #[test]
@@ -3049,7 +3091,7 @@ mod tests {
         assert_eq!(retype_from((false, Some(5)), 5, false, || false), None);
         assert_eq!(retype_from((true, Some(5)), 5, false, || false), None);
         assert_eq!(retype_from((false, None), 5, false, || false), None);
-        assert_eq!(retype_from((false, Some(0)), 5, false, || false), Some(0));
+        assert_eq!(retype_from((false, Some(0)), 5, false, || false), None);
         assert!(appends_prefix(Some("ab"), Some("ab"), "cde", 0));
         assert!(!appends_prefix(Some("ab"), Some("aX"), "cde", 0));
     }

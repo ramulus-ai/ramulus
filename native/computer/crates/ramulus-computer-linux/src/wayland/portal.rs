@@ -48,7 +48,7 @@ impl RestoreToken {
     }
 
     fn path(self) -> Option<PathBuf> {
-        Some(restore_token_path_in(&xdg_config_dir()?, self))
+        Some(restore_token_path_in(&super::xdg_config_dir()?, self))
     }
 
     pub fn read(self) -> Option<String> {
@@ -122,15 +122,4 @@ mod tests {
         write_restore_token_at(&path, "\n").unwrap();
         assert_eq!(read_restore_token_at(&path), None);
     }
-}
-
-fn xdg_config_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !dir.is_empty() {
-            return Some(std::path::PathBuf::from(dir));
-        }
-    }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| std::path::PathBuf::from(h).join(".config"))
 }
