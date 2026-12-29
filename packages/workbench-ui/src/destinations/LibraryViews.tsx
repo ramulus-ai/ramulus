@@ -53,7 +53,7 @@ import { aggregateNativeInventory } from "./library/aggregate.ts";
 import { BulkReview, BulkSelection, SelectGroup } from "./library/BulkSelection.tsx";
 import { ByAgentView } from "./library/ByAgentView.tsx";
 import { useUnmanagedNativeSummary } from "./library/bring-in.ts";
-import { type AssignmentAction, groupedRows, portableLibraryItem, selectRange } from "./library/bulk.ts";
+import { type AssignmentAction, groupedRows, portableLibraryItem, selectRange, skillHeadings } from "./library/bulk.ts";
 import { CapabilityRoutingPage } from "./library/CapabilityRoutingPage.tsx";
 import { ConnectorsPanel } from "./library/ConnectorsPanel.tsx";
 import {
@@ -67,7 +67,7 @@ import { InstructionConflict, ProjectWriteScope } from "./library/InstructionPro
 import { AgentFilesSection, InstructionEditorModal, InstructionSetsBar } from "./library/InstructionsAndFiles.tsx";
 import { InYourAgentsSection } from "./library/InYourAgentsSection.tsx";
 import { LibraryItemIcon, libraryEntryIconProps } from "./library/LibraryItemIcon.tsx";
-import { CategoryDiscovery, MarketView } from "./library/MarketView.tsx";
+import { CategoryDiscovery, looksLikeRepoOrPathSource, MarketView } from "./library/MarketView.tsx";
 import { McpConnectModal } from "./library/McpConnectModal.tsx";
 import { McpEditorModal, McpHealthBadge, McpInlineToolsDrawer } from "./library/McpSection.tsx";
 import { NativeAssets } from "./library/NativeAssets.tsx";
@@ -109,7 +109,7 @@ import {
   useTargetExecutors,
 } from "./library/shared.tsx";
 import { GroupTargets, useLibraryEntries, useLibraryOwner, useTargetCatalog } from "./library/TargetSelection.tsx";
-import { rawLibraryId, targetEligibility } from "./library/target-catalog.ts";
+import { assignedWorkspaceCount, rawLibraryId, targetEligibility } from "./library/target-catalog.ts";
 import { hookEventLabel } from "./library-hooks.tsx";
 import { useActiveStrip } from "./use-active-strip.ts";
 
@@ -345,6 +345,7 @@ function LibraryEntryRow({
   onTogglePause,
   onToggleOffHere,
   onBatchRow,
+  groupMenu,
   onReview,
   onRemove,
   onSetTarget,
@@ -384,6 +385,7 @@ function LibraryEntryRow({
   onToggleOffHere: () => void;
   onReview: () => void;
   onBatchRow: (enabled: boolean) => void;
+  groupMenu?: (() => MenuItem[]) | undefined;
   onRemove: () => void;
   onSetTarget: (entry: LibraryEntry, executor: LibraryExecutor, enabled: boolean, inherit?: boolean) => void;
 }) {
@@ -391,6 +393,11 @@ function LibraryEntryRow({
   const t = useT();
   const rowRef = useRef<HTMLDivElement>(null);
   const isTurnedOff = Boolean(entry.disabled || entry.offHere);
+  const selectedTargetCount = selectMode
+    ? targetExecutors.filter((id) => resolveLibraryTarget(entry, scopeWorkspaceId, id).enabled).length
+    : 0;
+  const workspaceCount =
+    selectMode && scopeWorkspaceId === null && !selectedTargetCount ? assignedWorkspaceCount(entry) : 0;
   const isComposioGateway =
     entry.resource.kind === "mcp" &&
     (entry.resource.name.toLowerCase() === "composio" ||
@@ -412,6 +419,9 @@ function LibraryEntryRow({
     const items: MenuItem[] = [
       { label: t("common.edit"), icon: "edit", disabled: !!mutation.problem?.unresolved, run: onEdit },
     ];
+    if (entry.group && groupMenu) {
+      items.push({ label: t("library.groupAria", { name: entry.group }), icon: "folder", submenu: groupMenu() });
+    }
     if (isComposioGateway && onOpenConnectors) {
       items.push({ label: t("library.mcp.gatewayManageApps"), icon: "link", run: onOpenConnectors });
     }
@@ -512,6 +522,7 @@ function LibraryEntryRow({
   return (
     <li
       data-library-entry={entry.id}
+      data-library-kind={entry.resource.kind}
       className={
         `${isExpandable ? "lib-expandable-item" : ""}${isTurnedOff ? " is-paused" : ""}${selected ? " is-selected" : ""}`.trim() ||
         undefined
@@ -554,6 +565,7 @@ function LibraryEntryRow({
           <button
             type="button"
             className="library-entry"
+            title={entry.resource.name}
             onClick={(e) =>
               selectMode
                 ? onToggleSelect?.(e.shiftKey)
@@ -573,10 +585,13 @@ function LibraryEntryRow({
             }}
             disabled={!!mutation.problem?.unresolved}
           >
-            <LibraryItemIcon {...libraryEntryIconProps(entry)} size={34} />
+            {entry.resource.kind !== "skill" ? <LibraryItemIcon {...libraryEntryIconProps(entry)} size={32} /> : null}
             <span className="library-entry-copy">
               <strong>
                 <span className="ell">{entry.resource.name}</span>
+                {entry.resource.kind === "skill" || entry.resource.kind === "mcp" ? (
+                  <span className="lib-item-provenance">{t("library.organize.revision", { rev: entry.revision })}</span>
+                ) : null}
                 {isComposioGateway ? (
                   <span className="orch-pill is-accent lib-inline-pill">{t("library.mcp.gatewayBadge")}</span>
                 ) : null}
@@ -600,12 +615,9 @@ function LibraryEntryRow({
                 ) : null}
               </strong>
               <small>
-                {entry.resource.kind === "skill" || entry.resource.kind === "mcp" ? (
-                  <span className="lib-item-provenance">
-                    {source && source !== entry.group && source !== entry.resource.name ? `${source} · ` : null}
-                    {t("library.organize.revision", { rev: entry.revision })} ·{" "}
-                  </span>
-                ) : null}
+                {source && source !== entry.resource.name && (source !== entry.group || groupMenu)
+                  ? `${source} · `
+                  : null}
                 {composioSubtitle ??
                   (entry.note ? `${entry.note} · ${summary(entry.resource, t)}` : summary(entry.resource, t))}
               </small>
@@ -626,10 +638,9 @@ function LibraryEntryRow({
             ) : null}
             {!isSuite && !isTurnedOff ? (
               <span className="lib-selection-targets">
-                {t("library.scope.assigned", {
-                  count: targetExecutors.filter((id) => resolveLibraryTarget(entry, scopeWorkspaceId, id).enabled)
-                    .length,
-                })}
+                {workspaceCount
+                  ? t("library.organize.workspaceOnly", { count: workspaceCount })
+                  : t("library.scope.assigned", { count: selectedTargetCount })}
               </span>
             ) : null}
           </div>
@@ -802,11 +813,11 @@ const ResourcePage = memo(function ResourcePage({
   const [viewMode, setViewMode] = useLibraryViewMode();
   const all = useLibraryEntries(scope.scopeWorkspaceId);
   const { owner, primary } = useLibraryOwner(scope.scopeWorkspaceId);
-  const quick = useUi((state) => state.filter["library:quickTargets"] === "on");
+  const quick = useUi((state) => state.filter["library:quickTargets"] !== "off");
   const requestedAgent = useUi((state) => state.filter["library:agentFilter"] ?? "");
   const locale = useLocale();
-  const [sort, setSort] = useState<"name" | "created" | "updated" | "source" | "manual">(
-    kind === "instruction" ? "manual" : "name",
+  const [sort, setSort] = useState<"name" | "reverse" | "created" | "updated" | "source" | "manual">(
+    kind === "instruction" ? "manual" : kind === "skill" ? "source" : "name",
   );
   const [includeOthers, setIncludeOthers] = useState(false);
   const chooseAgent = (id: string) => {
@@ -1299,11 +1310,14 @@ const ResourcePage = memo(function ResourcePage({
   const search = query.trim().toLowerCase();
   const turnedOffOpen = (selectMode && onlySelected) || (search ? turnedOffMatchesOpen : turnedOffExpanded);
   const sourceItems = searchAll ? all : items;
+  const groupSkills = kind === "skill" && sort === "source";
+  const headings = useMemo(() => skillHeadings(items), [items]);
   const sorted = useMemo(
     () =>
       sourceItems.slice().sort((a, b) => {
         if (sort === "updated") return (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt);
         if (sort === "created") return b.createdAt - a.createdAt;
+        if (sort === "reverse") return b.resource.name.localeCompare(a.resource.name, locale);
         if (sort === "source") {
           const source = (e: LibraryEntry) =>
             e.origin?.kind === "market"
@@ -1370,10 +1384,11 @@ const ResourcePage = memo(function ResourcePage({
           ? items.filter((e) => selectedIds.has(e.id))
           : groupedRows(
               sorted.filter((e) => selectedIds.has(e.id)),
-              kind === "skill",
+              groupSkills,
+              headings,
             ).ordered
         : [],
-    [validScope, gallery, items, sorted, selectedIds, kind],
+    [validScope, gallery, items, sorted, selectedIds, groupSkills, headings],
   );
   useEffect(() => {
     if (!validScope || selectedIds.size === selected.length) return;
@@ -1407,7 +1422,7 @@ const ResourcePage = memo(function ResourcePage({
     [items, kind],
   );
 
-  const model = useMemo(() => groupedRows(shown, kind === "skill"), [shown, kind]);
+  const model = useMemo(() => groupedRows(shown, groupSkills, headings), [shown, groupSkills, headings]);
   const activeShown = model.active;
   const turnedOffShown = model.inactive;
   const skillGroups = model.grouped.length ? model : null;
@@ -1428,7 +1443,7 @@ const ResourcePage = memo(function ResourcePage({
   const rangeIds = (entry: LibraryEntry) => {
     if (entry.disabled || entry.offHere) return turnedOffShown.map((e) => e.id);
     const list =
-      kind === "skill" && entry.resource.kind === "skill" && entry.group
+      groupSkills && entry.resource.kind === "skill" && entry.group && headings.has(entry.group)
         ? (model.grouped.find(([name]) => name === entry.group)?.[1] ?? [])
         : model.ungrouped;
     return list.map((e) => e.id);
@@ -1670,7 +1685,7 @@ const ResourcePage = memo(function ResourcePage({
       .map((a) => a.id);
     if (targets.length) showBatch([entry], { targets, action: enabled ? "enable" : "disable" });
   };
-  const manageGroup = (name: string, anchor: HTMLElement) => {
+  const groupMenu = (name: string): MenuItem[] => {
     const members = all.filter((e) => e.resource.kind === "skill" && e.group === name);
     const open = (action: "group" | "ungroup") =>
       overlays.dialog(
@@ -1694,30 +1709,33 @@ const ResourcePage = memo(function ResourcePage({
           cls: "lib-bulk-dialog",
         },
       );
-    overlays.menu(
-      anchor,
-      [
-        {
-          label: t("library.scope.selectGroup", { count: members.length }),
-          icon: "checks",
-          run: () => {
-            setSelectMode(true);
-            resetSelection(new Set(members.map((e) => e.id)));
-            setOnlySelected(true);
-          },
+    return [
+      {
+        label: t("library.scope.selectGroup", { count: members.length }),
+        icon: "checks",
+        run: () => {
+          setSelectMode(true);
+          resetSelection(new Set(members.map((e) => e.id)));
+          setOnlySelected(true);
         },
-        ...(canGroup
-          ? [
-              { label: t("library.scope.rename"), run: () => open("group") },
-              { label: t("library.scope.dissolve"), run: () => open("ungroup") },
-            ]
-          : []),
-      ],
-      { align: "end" },
-    );
+      },
+      ...(canGroup
+        ? [
+            { label: t("library.scope.rename"), run: () => open("group") },
+            { label: t("library.scope.dissolve"), run: () => open("ungroup") },
+          ]
+        : []),
+    ];
   };
 
-  // Build clean overflow menu items tailored to this resource kind (replaces 5-6 noisy header buttons!)
+  const organized = kind === "skill" || kind === "mcp";
+  const skillOrder = [
+    { value: "source", label: t("library.organize.bySource") },
+    { value: "name", label: t("library.organize.ascending") },
+    { value: "reverse", label: t("library.organize.descending") },
+  ] as const;
+  const canSortSkills = kind === "skill" && !searchAll && items.length > 1;
+  const showBatchTools = !selectMode && assignableCount > 0;
   const extraMenuItems: MenuItem[] = [];
   if ((kind === "skill" || kind === "mcp") && !focused && viewMode === "item") {
     extraMenuItems.push({
@@ -1729,16 +1747,28 @@ const ResourcePage = memo(function ResourcePage({
           .set((state) => ({ filter: { ...state.filter, "library:quickTargets": quick ? "off" : "on" } })),
     });
   }
+  if (organized && showBatchTools && viewMode === "item") {
+    extraMenuItems.push({
+      label: t("library.scope.assignCount", { count: assignableCount }),
+      icon: "checks",
+      disabled: mutation.locked || mutation.pendingKeys.size > 0,
+      run: () => showBatch(activeShown),
+    });
+  }
   if (!gallery && items.length > 1) {
     extraMenuItems.push({
       label: t("wb.sort"),
       icon: "sort",
       submenu: (
         [
-          { id: "name", label: t("wb.sort.name") },
+          ...(kind === "skill"
+            ? skillOrder.map(({ value, label }) => ({ id: value, label }))
+            : [
+                { id: "name" as const, label: t("wb.sort.name") },
+                { id: "source" as const, label: t("history.sources") },
+              ]),
           { id: "updated", label: t("history.sort.updated") },
           { id: "created", label: t("history.sort.created") },
-          { id: "source", label: t("history.sources") },
           ...(kind === "instruction" ? [{ id: "manual" as const, label: t("wb.sort.manual") }] : []),
         ] as const
       ).map((x) => ({ label: x.label, checked: sort === x.id, run: () => setSort(x.id) })),
@@ -1809,6 +1839,7 @@ const ResourcePage = memo(function ResourcePage({
   const renderRow = (entry: LibraryEntry) => {
     const entryKind = entry.resource.kind;
     const isSuite = entryKind === "suite";
+    const group = entryKind === "skill" ? entry.group : undefined;
     const suiteOpen = !selectMode && isSuite && (expandedSuite === entry.id || shown.length === 1);
     const mcpOpen = entryKind === "mcp" && expandedMcp === entry.id;
     return (
@@ -1887,6 +1918,7 @@ const ResourcePage = memo(function ResourcePage({
             })
         }
         onReview={() => onOpenNativeSync("conflicts")}
+        groupMenu={group && (!groupSkills || !headings.has(group)) ? () => groupMenu(group) : undefined}
         onBatchRow={(enabled) => void batchRowTargets(entry, enabled)}
         onRemove={() => handleRemoveEntry(entry)}
         onSetTarget={(e, ex, en, inh) => void setTarget(e, ex, en, inh)}
@@ -1901,7 +1933,6 @@ const ResourcePage = memo(function ResourcePage({
     : isGalleryKind
       ? (sectionDetail?.total ?? items.length)
       : (sectionDetail?.managed ?? items.length);
-  const organized = kind === "skill" || kind === "mcp";
   const headerDiscoveredCount = focused ? 0 : (sectionDetail?.discovered ?? 0);
   const headerBuiltinCount = focused ? 0 : (sectionDetail?.builtin ?? 0);
   const headerCountTip =
@@ -1930,6 +1961,18 @@ const ResourcePage = memo(function ResourcePage({
     );
   }, [kind, search, unmanagedSummary.allGroups, focused]);
 
+  const sourceAction =
+    kind === "skill" &&
+    !byAgent &&
+    !selectMode &&
+    !searchAll &&
+    !activeShown.length &&
+    !turnedOffShown.length &&
+    !discovered.length &&
+    !builtinCatalog.matches.length &&
+    looksLikeRepoOrPathSource(query)
+      ? () => onOpenMarket("skills", query.trim())
+      : undefined;
   const visibleCount =
     shown.length +
     (selectMode
@@ -1955,7 +1998,7 @@ const ResourcePage = memo(function ResourcePage({
     );
 
   return (
-    <section ref={pageRef} className="doc library-page" data-organized={organized || undefined}>
+    <section ref={pageRef} className="doc library-page" data-organized={organized ? kind : undefined}>
       <div className="head-row">
         <div className="lib-head-title-group">
           <h1>{title}</h1>
@@ -1970,10 +2013,24 @@ const ResourcePage = memo(function ResourcePage({
                       t("library.organize.all", { count: sectionDetail.total }),
                     t("library.count.managed", { count: headerPrimaryCount }),
                     !!headerDiscoveredCount && t("library.count.inAgents", { count: headerDiscoveredCount }),
-                    !!headerBuiltinCount && t("library.count.builtin", { count: headerBuiltinCount }),
+                    !!headerBuiltinCount &&
+                      (byAgent || selectMode) &&
+                      t("library.count.builtin", { count: headerBuiltinCount }),
                   ]
                     .filter(Boolean)
                     .join(" · ")}
+              {headerBuiltinCount && !search && !focused && !selectMode && !byAgent && kind === "skill" ? (
+                <button
+                  type="button"
+                  className="lib-builtins-jump"
+                  onClick={() =>
+                    api.ui.getState().set((state) => ({ filter: { ...state.filter, "library:openBuiltins": "1" } }))
+                  }
+                >
+                  {t("library.count.builtin", { count: headerBuiltinCount })}
+                  <Icon name="down" cls="xs" />
+                </button>
+              ) : null}
             </span>
           ) : headerPrimaryCount > 0 ? (
             <span className="orch-pill is-muted num" title={headerCountTip}>
@@ -2014,7 +2071,7 @@ const ResourcePage = memo(function ResourcePage({
             {kind === "skill" || kind === "mcp" ? (
               <button
                 type="button"
-                className="btn sm"
+                className="btn sm lib-market-trigger"
                 onClick={() => onOpenMarket(kind === "skill" ? "skills" : "mcp")}
               >
                 <Icon name="globe" cls="xs" />
@@ -2072,6 +2129,8 @@ const ResourcePage = memo(function ResourcePage({
       />
       <LibraryTopChrome
         query={query}
+        searchPlaceholder={kind === "skill" && !selectMode && !byAgent ? t("library.organize.searchSkills") : undefined}
+        sourceAction={sourceAction}
         onQueryChange={(q) => {
           setOnlySelected(false);
           setQuery(q);
@@ -2090,7 +2149,27 @@ const ResourcePage = memo(function ResourcePage({
                 entries={matching}
                 workspaceId={scope.scopeWorkspaceId}
               />
-              {!selectMode && assignableCount > 0 ? (
+              {canSortSkills && !selectMode ? (
+                <LibrarySegmentedTabs
+                  className="lib-skill-sort"
+                  role="radiogroup"
+                  ariaLabel={t("wb.sort")}
+                  value={sort}
+                  options={
+                    sort === "created" || sort === "updated"
+                      ? [
+                          ...skillOrder,
+                          {
+                            value: sort,
+                            label: t(sort === "created" ? "history.sort.created" : "history.sort.updated"),
+                          },
+                        ]
+                      : skillOrder
+                  }
+                  onChange={setSort}
+                />
+              ) : null}
+              {showBatchTools ? (
                 <button
                   className="btn sm lib-ac-batch"
                   aria-label={hiddenCount ? undefined : t("library.agents.batch")}
@@ -2486,7 +2565,7 @@ const ResourcePage = memo(function ResourcePage({
                             aria-label={[t("common.more"), groupName].join(" · ")}
                             aria-haspopup="menu"
                             disabled={mutation.locked}
-                            onClick={(e) => manageGroup(groupName, e.currentTarget)}
+                            onClick={(e) => overlays.menu(e.currentTarget, groupMenu(groupName), { align: "end" })}
                           >
                             <Icon name="more" cls="xs" />
                           </button>
@@ -2515,6 +2594,15 @@ const ResourcePage = memo(function ResourcePage({
             !turnedOffShown.length ? (
               <p className="empty-note">{t("library.noMatches")}</p>
             ) : null
+          ) : sourceAction ? (
+            <div className="lib-source-result">
+              <Icon name="folder" cls="sm" />
+              <span className="ell">{query.trim()}</span>
+              <button type="button" className="btn sm primary" onClick={sourceAction}>
+                {t("library.organize.sourceAction")}
+                <Icon name="arrowR" cls="xs" />
+              </button>
+            </div>
           ) : focused && !includeOthers && !turnedOffShown.length ? (
             <div className="lib-ac-empty">
               <Icon name="agent" />

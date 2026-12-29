@@ -4,7 +4,7 @@ import { type LibraryEntry, type LibraryResource, type NativeSyncStatus, resolve
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
-import { Icon } from "../../icons.tsx";
+import { ExecLogo, Icon } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
@@ -251,6 +251,78 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
   const editing = locked ? draftOwner : liveSkill;
   const location = latest?.origin && latest.origin.kind !== "manual" ? originName(latest) : undefined;
   const context = [agent?.name, ws?.name].filter(Boolean).join(" · ") || t("library.scope.global");
+  const renderMetadata = (directory?: string) =>
+    latest ? (
+      <div className="lr-meta">
+        <div className="lr-title-line">
+          {resolved || historical ? <strong>{resource?.name ?? resolved?.name ?? latest.resource.name}</strong> : null}
+          {historical && entry && entry.resource.kind !== "mcp" ? (
+            <button type="button" className="btn sm" onClick={() => show("diff")}>
+              {t("library.revisions.diffTitle")}
+            </button>
+          ) : null}
+        </div>
+        {resource &&
+        (resource.kind === "profile" ||
+          (resource.kind === "skill" && resource.description.trim() !== resource.text.trim())) ? (
+          <span>{resource.description}</span>
+        ) : null}
+        <div className="lr-attributes">
+          {resource?.kind === "skill" && resource.version ? (
+            <span>{t("library.organize.version", { version: resource.version })}</span>
+          ) : null}
+          {target?.parent ? (
+            <span>{t("library.delivery.parent")}</span>
+          ) : agent?.profile && !detail?.hint ? (
+            <span>{t("library.delivery.profile")}</span>
+          ) : null}
+          {shared || resolved?.shared ? <span>{t("library.delivery.shared")}</span> : null}
+          {target?.source === "workspace" ? (
+            <span>{t("library.assignment.override")}</span>
+          ) : target?.source === "global" ? (
+            <span>{t(workspace ? "library.assignment.inherited" : "library.scope.global")}</span>
+          ) : null}
+          {resolved?.verification && chosen === undefined ? (
+            <span className="lr-proof" data-conflict={resolved.verification === "conflict" || undefined}>
+              <Icon name={resolved.verification === "verified" ? "check" : "info"} cls="xs" />
+              {resolved.verification === "verified"
+                ? t("library.organize.verified", { rev: requested ?? 0 })
+                : t(resolved.verification === "pending" ? "library.organize.pending" : "library.organize.conflict")}
+            </span>
+          ) : null}
+          {detail?.hint && !resolved?.verification ? <span>{detail.hint}</span> : null}
+          {!agent &&
+            assigned.map((a) => (
+              <span key={a.id} className="lr-assignee">
+                <ExecLogo executor={a.logo} />
+                {a.name}
+              </span>
+            ))}
+        </div>
+        {latest.note ? <p>{latest.note}</p> : null}
+        {location || directory || detail?.path || ws?.name ? (
+          <Disclosure summary={t("library.organize.paths")} className="lr-paths">
+            {ws?.name ? <span>{context}</span> : null}
+            {detail?.hint && resolved?.verification ? <span>{detail.hint}</span> : null}
+            {location ? <ReaderPath path={location} /> : null}
+            {directory && directory !== location ? <ReaderPath path={directory} /> : null}
+            {detail?.path && detail.path !== location && detail.path !== directory ? (
+              <ReaderPath path={detail.path} />
+            ) : null}
+          </Disclosure>
+        ) : null}
+        {detail?.problem ? (
+          <span className="notice err" role="alert">
+            {detail.problem}
+          </span>
+        ) : null}
+        {chosen !== undefined ? (
+          <button type="button" className="btn sm" onClick={() => choose(undefined)}>
+            {t("library.reader.original")}
+          </button>
+        ) : null}
+      </div>
+    ) : null;
   return (
     <div className="lr-reader">
       <div className="lr-top">
@@ -351,80 +423,7 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
           </div>
         ) : null}
         <div hidden={mode !== "read"}>
-          {latest ? (
-            <div className="lr-meta">
-              <div className="lr-title-line">
-                {resolved || historical ? (
-                  <strong>{resource?.name ?? resolved?.name ?? latest.resource.name}</strong>
-                ) : null}
-                {historical && entry && entry.resource.kind !== "mcp" ? (
-                  <button type="button" className="btn sm" onClick={() => show("diff")}>
-                    {t("library.revisions.diffTitle")}
-                  </button>
-                ) : null}
-              </div>
-              {resource &&
-              (resource.kind === "profile" ||
-                (resource.kind === "skill" && resource.description.trim() !== resource.text.trim())) ? (
-                <span>{resource.description}</span>
-              ) : null}
-              <div className="lr-attributes">
-                {resource?.kind === "skill" && resource.version ? (
-                  <span>{t("library.organize.version", { version: resource.version })}</span>
-                ) : null}
-                {target?.parent ? (
-                  <span>{t("library.delivery.parent")}</span>
-                ) : agent?.profile && !detail?.hint ? (
-                  <span>{t("library.delivery.profile")}</span>
-                ) : null}
-                {shared || resolved?.shared ? <span>{t("library.delivery.shared")}</span> : null}
-                {target?.source === "workspace" ? (
-                  <span>{t("library.assignment.override")}</span>
-                ) : target?.source === "global" ? (
-                  <span>{t(workspace ? "library.assignment.inherited" : "library.scope.global")}</span>
-                ) : null}
-                {resolved?.verification && chosen === undefined ? (
-                  <span className="lr-proof" data-conflict={resolved.verification === "conflict" || undefined}>
-                    <Icon name={resolved.verification === "verified" ? "check" : "info"} cls="xs" />
-                    {resolved.verification === "verified"
-                      ? t("library.organize.verified", { rev: requested ?? 0 })
-                      : t(
-                          resolved.verification === "pending"
-                            ? "library.organize.pending"
-                            : "library.organize.conflict",
-                        )}
-                  </span>
-                ) : null}
-                {detail?.hint && !resolved?.verification ? <span>{detail.hint}</span> : null}
-              </div>
-              {latest.note ? <p>{latest.note}</p> : null}
-              {location || detail?.path || ws?.name ? (
-                <Disclosure summary={t("library.organize.paths")} className="lr-paths">
-                  {ws?.name ? <span>{context}</span> : null}
-                  {detail?.hint && resolved?.verification ? <span>{detail.hint}</span> : null}
-                  {location ? <ReaderPath path={location} /> : null}
-                  {detail?.path && detail.path !== location ? <ReaderPath path={detail.path} /> : null}
-                </Disclosure>
-              ) : null}
-              {detail?.problem ? (
-                <span className="notice err" role="alert">
-                  {detail.problem}
-                </span>
-              ) : null}
-              {!agent && assigned.length ? (
-                <div className="lr-attributes">
-                  {assigned.map((a) => (
-                    <span key={a.id}>{a.name}</span>
-                  ))}
-                </div>
-              ) : null}
-              {chosen !== undefined ? (
-                <button type="button" className="btn sm" onClick={() => choose(undefined)}>
-                  {t("library.reader.original")}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+          {!editing ? renderMetadata() : null}
           {loading ? <SurfacePending variant="inline" labelKey="library.loading" /> : null}
           {accessError && !loading ? (
             <div className="notice" role="alert">
@@ -462,6 +461,7 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
             <SkillFilesModal
               entry={editing}
               embedded
+              renderMetadata={renderMetadata}
               onSaved={() => setEditedHere(true)}
               disabled={!active || !editable || !mutation.live}
               close={close}

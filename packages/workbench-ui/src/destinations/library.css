@@ -5521,12 +5521,261 @@
   }
 }
 
-/* Keep scope and revision context visible without competing with the resource title. */
+.lib-source-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  color: var(--secondary);
+  font-size: var(--text-meta);
+}
+.lib-source-result .ell {
+  flex: 1;
+  min-width: 0;
+}
+.lib-source-result .btn {
+  flex: none;
+}
+.lib-builtins-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-start: 4px;
+  padding: 3px 6px;
+  font: inherit;
+  background: var(--inset);
+  color: var(--secondary);
+  border-radius: var(--radius-pill);
+}
+.lib-builtins-jump:is(:focus-visible, :hover) {
+  color: var(--text);
+  background: var(--hover);
+}
+@media (pointer: coarse), (hover: none) {
+  .lib-builtins-jump {
+    position: relative;
+  }
+  .lib-builtins-jump::after {
+    content: "";
+    position: absolute;
+    inset: calc(50% - 22px) 0;
+  }
+  .library-page[data-organized] .lib-source-result .btn,
+  .library-page[data-organized] .lib-chrome-left .lib-scope-trigger,
+  .library-page[data-organized] .lib-chrome-right .lib-ac-trigger,
+  .library-page[data-organized] .lib-bulk-bar .lib-bulk-set .btn,
+  .library-page[data-organized] .head-row .acts .btn {
+    min-height: 44px;
+  }
+}
+
+/* Resource browsing keeps scope, sort and the Agent filter above the
+   same list. Reading and editing surfaces retain their own widths. */
+.library-page.doc[data-organized] {
+  --lib-row-copy-basis: 160px;
+  max-width: 1360px;
+  padding-block-start: 22px;
+  padding-inline: clamp(16px, 2.3cqi, 32px);
+}
+.library-page[data-organized] .head-row {
+  align-items: center;
+}
+.library-page[data-organized] .head-row h1 {
+  font-size: var(--text-heading);
+}
 .library-page[data-organized] .lib-head-title-group {
-  display: grid;
-  justify-items: start;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+.library-page[data-organized] .head-row .acts {
+  flex-wrap: wrap;
   gap: 4px;
-  flex: 1 1 220px;
+}
+.library-page[data-organized] .head-row .acts > .btn:not(.primary),
+.library-page[data-organized] .lib-chrome-right > .lib-ac-batch {
+  border-color: transparent;
+  color: var(--secondary);
+  background: transparent;
+}
+@media (hover: hover) {
+  .library-page[data-organized] .head-row .acts > .btn:not(.primary):hover,
+  .library-page[data-organized] .lib-chrome-right > .lib-ac-batch:hover {
+    background: var(--inset);
+    color: var(--text);
+  }
+}
+.library-page[data-organized] .lib-chrome-bar:not(.is-minimal-right) {
+  gap: 12px;
+  margin-block: 14px 10px;
+}
+.library-page[data-organized] .lib-chrome-bar:not(.is-minimal-right) .lib-chrome-left {
+  flex: 1 1 100%;
+  flex-wrap: nowrap;
+}
+.library-page[data-organized] .lib-chrome-left > .lib-search-pill {
+  flex: 1 1 auto;
+  min-height: 40px;
+  min-width: 0;
+  padding-inline-start: 14px;
+}
+.library-page[data-organized] .lib-chrome-right {
+  flex: 1 1 100%;
+  align-items: center;
+  gap: 8px;
+}
+.library-page[data-organized] .lib-chrome-right > .lib-ac-anchor {
+  margin-inline-end: auto;
+}
+.library-page[data-organized] .lib-chrome-right .lib-ac-trigger {
+  box-shadow: none;
+}
+.library-page[data-organized] .lib-chrome-right .lib-skill-sort {
+  margin-inline-end: 4px;
+}
+.library-page[data-organized] .library-rows:not(.lib-group-rows) {
+  box-shadow: none;
+  border-color: var(--hairline);
+}
+.library-page[data-organized] .library-rows > li[data-library-entry] {
+  padding: 6px 14px;
+}
+.library-page[data-organized] .library-entry-copy > strong {
+  font-weight: var(--weight-medium);
+}
+.library-page[data-organized] .library-entry-copy > strong .lib-item-provenance {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-regular);
+  margin-inline-start: 4px;
+  white-space: nowrap;
+}
+.library-page[data-organized] .lib-row-lead .library-entry-copy > small {
+  color: var(--secondary);
+  line-height: 1.4;
+}
+.library-page[data-organized] .lib-row-actions {
+  gap: 4px;
+}
+.library-page[data-organized] .lib-row-actions .lib-row-more {
+  color: var(--secondary);
+}
+@media (pointer: fine) and (hover: hover) {
+  .library-page[data-organized] .lib-row-lead .lib-row-switch {
+    order: 1;
+  }
+}
+.library-page[data-organized] .lib-picker .lib-pick-summary:not(.has-problem) {
+  color: var(--secondary);
+  border-color: transparent;
+  background: transparent;
+  padding-inline: 6px;
+}
+.library-page[data-organized] .lib-picker .lib-pick-summary:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--inset);
+  color: var(--text);
+}
+@media (pointer: fine) and (hover: hover) {
+  @media (prefers-reduced-motion: no-preference) {
+    .library-page[data-organized] .library-rows > li:not(.is-paused) .lib-row-switch {
+      transition: opacity var(--motion-feedback) var(--ease-standard);
+    }
+  }
+  .library-page[data-organized] .library-rows > li:not(.is-paused, :hover, :focus-within) .lib-row-switch {
+    opacity: 0;
+  }
+}
+@container pane (max-width: 760px) {
+  .library-page[data-organized] .head-row .acts {
+    flex: 1 1 auto;
+  }
+  .library-page[data-organized] .head-row .lib-add-item {
+    margin-inline-start: auto;
+  }
+  .library-page[data-organized] .lib-chrome-right .lib-skill-sort {
+    display: none;
+  }
+  .library-page[data-organized] .lib-chrome-right > .lib-ac-batch {
+    display: none;
+  }
+  .library-page[data-organized] .lib-chrome-right .lib-ac-anchor {
+    flex: 1 1 92px;
+  }
+  .library-page[data-organized] .lib-chrome-right .lib-more-btn:last-child {
+    margin-inline-start: 0;
+  }
+  .library-page[data-organized] .lib-chrome-bar:not(.is-minimal-right) {
+    gap: 8px;
+    margin-block: 10px;
+  }
+}
+/* Landscape phones still use the mobile shell, even in a wide pane. */
+@container pane (width > 680px) {
+  :root[data-tier="mobile"] .library-page[data-organized] {
+    .lib-chrome-bar:not(.is-minimal-right) {
+      margin-block: 6px;
+      gap: 8px;
+    }
+    .lib-chrome-bar:not(.is-minimal-right) .lib-chrome-left {
+      flex: 1 1 220px;
+    }
+    .lib-chrome-right {
+      flex: 0 1 auto;
+      width: auto;
+    }
+    .lib-chrome-right :is(.lib-skill-sort, .lib-ac-batch) {
+      display: none;
+    }
+    li[data-library-kind="skill"] .lib-flat-row > .lib-row-lead {
+      flex: 1 1 0;
+      padding-bottom: 0;
+      border: none;
+    }
+    li[data-library-kind="skill"] .lib-row-actions {
+      width: auto;
+    }
+  }
+}
+@container pane (max-width: 680px) {
+  :root .library-page[data-organized] .library-rows > li[data-library-entry] {
+    padding: 7px 8px 7px 12px;
+  }
+  :root .library-page[data-organized] li[data-library-kind="skill"] .lib-flat-row {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+  :root .library-page[data-organized] li[data-library-kind="skill"] .lib-flat-row > .lib-row-lead {
+    flex: 1 1 0;
+    border: none;
+    padding-bottom: 0;
+  }
+  :root .library-page[data-organized] li[data-library-kind="skill"] .lib-row-actions {
+    width: auto;
+    max-width: 52%;
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    gap: 0;
+  }
+  :root .library-page[data-organized] li[data-library-kind="skill"]:not(.is-paused) .lib-row-switch {
+    display: none;
+  }
+  .library-page[data-organized] li[data-library-kind="skill"] .library-entry-copy > small {
+    -webkit-line-clamp: 1;
+  }
+  .library-page[data-organized] .lib-row-lead > .library-entry {
+    min-height: 44px;
+  }
+  .library-page[data-organized] .lib-picker .lib-pick-summary .num {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+  .library-page[data-organized] .lib-picker .lib-pick-summary .lib-pick-icon {
+    display: none;
+  }
+  .library-page[data-organized] .lib-item-provenance {
+    display: none;
+  }
 }
 .lib-scope-counts,
 .lib-item-provenance {
@@ -5545,9 +5794,6 @@
 }
 .library-page[data-organized] .lib-group-toggle {
   font-weight: var(--weight-medium);
-}
-.library-page[data-organized] .lib-group-rows > li {
-  padding-block: 13px;
 }
 .library-page[data-organized] .lib-row-lead {
   gap: 12px;
@@ -5568,12 +5814,6 @@
   }
   .library-page[data-organized] .lib-skill-group-head .lib-group-coverage {
     max-width: 60%;
-  }
-  .library-page[data-organized] .lib-chrome-right:has(.lib-select-start) .lib-ac-anchor {
-    flex-basis: 35%;
-  }
-  .library-page[data-organized] .lib-chrome-right:has(.lib-ac-anchor) .lib-more-btn:last-child {
-    margin-inline-start: auto;
   }
 }
 @media (pointer: coarse), (hover: none) {

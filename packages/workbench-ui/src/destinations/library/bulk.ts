@@ -159,7 +159,20 @@ export function groupCoverage(
   return { full, partial, adjustable, shared };
 }
 
-export function groupedRows(entries: readonly LibraryEntry[], groupSkills: boolean) {
+// A local folder named after its only skill would duplicate the title on
+// every row. Keep real groups intact when a filter leaves just one match.
+export function skillHeadings(entries: readonly LibraryEntry[]) {
+  const seen = new Set<string>();
+  const headings = new Set<string>();
+  for (const { resource, group } of entries) {
+    if (resource.kind !== "skill" || !group) continue;
+    if (seen.has(group) || group !== resource.name) headings.add(group);
+    seen.add(group);
+  }
+  return headings;
+}
+
+export function groupedRows(entries: readonly LibraryEntry[], groupSkills: boolean, headings?: ReadonlySet<string>) {
   const groups = new Map<string, LibraryEntry[]>(),
     ungrouped: LibraryEntry[] = [],
     inactive: LibraryEntry[] = [];
@@ -168,7 +181,7 @@ export function groupedRows(entries: readonly LibraryEntry[], groupSkills: boole
       inactive.push(entry);
       continue;
     }
-    if (!groupSkills || !entry.group || entry.resource.kind !== "skill") {
+    if (!groupSkills || !entry.group || entry.resource.kind !== "skill" || (headings && !headings.has(entry.group))) {
       ungrouped.push(entry);
       continue;
     }

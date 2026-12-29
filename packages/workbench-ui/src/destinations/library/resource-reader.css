@@ -16,7 +16,7 @@
 }
 .lr-reader {
   container: lr / inline-size;
-  height: min(640px, 72dvh);
+  max-height: min(740px, 74dvh);
   color: var(--text);
 }
 .lr-top,
@@ -71,6 +71,27 @@
   overflow-wrap: anywhere;
   font-size: var(--text-meta);
   color: var(--secondary);
+}
+.lr-assignee {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.lr-assignee .logo {
+  width: 16px;
+  height: 16px;
+}
+.lr-files .lib-multifile-pane .lib-file-actions {
+  align-items: center;
+  gap: 6px;
+}
+.lr-files .lib-multifile-pane .lib-subhead {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.lr-files .lib-subhead-title {
+  min-width: 0;
+  max-width: 100%;
 }
 .lr-meta strong {
   font-size: var(--text-title);
@@ -302,6 +323,12 @@
   .lr-top .lr-version {
     grid-column: 2;
     justify-self: start;
+  }
+  .lr-top:not(:has(> button:first-child)) .lr-context {
+    grid-column: 1 / 3;
+  }
+  .lr-top:not(:has(> button:first-child)) .lr-version {
+    grid-column: 1 / 3;
   }
   .lr-top .btn:last-child {
     grid-area: 1 / 3 / 3 / 4;

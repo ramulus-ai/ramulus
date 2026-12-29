@@ -1,4 +1,9 @@
 export const libraryMessages = {
+  "library.organize.bySource": "By source",
+  "library.organize.ascending": "A → Z",
+  "library.organize.descending": "Z → A",
+  "library.organize.searchSkills": "Filter skills or paste a repository or local folder",
+  "library.organize.sourceAction": "View source in Market",
   "library.organize.quick": "Quick assignment icons",
   "library.organize.matches": "{count, plural, one {# match} other {# matches}}",
   "library.organize.all": "{count} total",

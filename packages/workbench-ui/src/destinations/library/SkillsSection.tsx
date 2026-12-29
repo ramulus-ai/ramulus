@@ -1001,14 +1001,19 @@ export function BuiltinSkillsSection({
 
   useEffect(() => {
     if (!openBuiltinsFlag || !builtins.length) return;
-    setSectionOpen(true);
+    // Wait for the open disclosure to lay out before measuring its scroll position.
+    if (!sectionOpen) {
+      setSectionOpen(true);
+      return;
+    }
+    sectionRef.current?.querySelector("summary")?.focus({ preventScroll: true });
     sectionRef.current?.scrollIntoView({ block: "start" });
     api.ui.getState().set((s) => {
       const nextFilter = { ...s.filter };
       delete nextFilter["library:openBuiltins"];
       return { filter: nextFilter };
     });
-  }, [api.ui, builtins.length, openBuiltinsFlag]);
+  }, [api.ui, builtins.length, openBuiltinsFlag, sectionOpen]);
 
   useEffect(() => {
     if (!focusSkill || !builtins.length) return;

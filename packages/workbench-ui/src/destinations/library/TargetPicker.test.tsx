@@ -17,7 +17,7 @@ const options: TargetPickerOption[] = [
   { executor: "custom", label: "Custom", enabled: false, hint: "Session only" },
 ];
 
-function mount(initial = options, inline = false) {
+function mount(initial = options, inline = false, row = false) {
   const onToggle = vi.fn();
   const onBatch = vi.fn();
   const onReview = vi.fn();
@@ -28,6 +28,8 @@ function mount(initial = options, inline = false) {
         <OverlayProvider>
           <TargetPicker
             inline={inline}
+            resourceRow={row}
+            quick={row}
             options={current}
             label="Agents for Calendar"
             onToggle={onToggle}
@@ -151,4 +153,20 @@ describe("Library target picker", () => {
     fireEvent.click(sheet.getByRole("switch", { name: "Work" }));
     expect(onToggle).toHaveBeenCalledWith("codex-work", true);
   });
+});
+
+it("keeps row assignments in one searchable sheet when the toolbar would exceed its capacity", () => {
+  const many = Array.from({ length: 25 }, (_, index) => ({
+    executor: `agent-${index}`,
+    label: `Agent ${index}`,
+    enabled: index === 1,
+  }));
+  const { onToggle, update } = mount(many, false, true);
+  expect(screen.queryByRole("toolbar")).toBeNull();
+  fireEvent.click(summary());
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Agent 24" } });
+  fireEvent.click(screen.getByRole("switch"));
+  expect(onToggle).toHaveBeenCalledWith("agent-24", true);
+  update(many.slice(0, 20));
+  expect(document.querySelector(".lib-pick-fan")?.children).toHaveLength(20);
 });

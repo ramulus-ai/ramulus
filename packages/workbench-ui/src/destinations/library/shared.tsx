@@ -34,7 +34,7 @@ import { type Assignment, AssignmentQueue } from "./assignments.ts";
 import { extractGitHubOwner, type LibraryItemIconProps } from "./LibraryItemIcon.tsx";
 import { TargetPicker, type TargetPickerOption } from "./TargetPicker.tsx";
 import { useTargetCatalog } from "./TargetSelection.tsx";
-import { inheritsParentTarget, readsSharedSkill, targetDetails } from "./target-catalog.ts";
+import { assignedWorkspaceCount, inheritsParentTarget, readsSharedSkill, targetDetails } from "./target-catalog.ts";
 
 export { useTargetExecutors } from "./TargetSelection.tsx";
 export const SECTIONS = [
@@ -743,7 +743,7 @@ export function TargetChipMatrix({
   const t = useT();
   const api = useShell();
   const agents = useTargetCatalog(nativeStatus, scopeWorkspaceId);
-  const quick = useUi((state) => state.filter["library:quickTargets"] === "on");
+  const quick = useUi((state) => state.filter["library:quickTargets"] !== "off");
   const current = mutation.projected?.(entry) ?? entry;
   const pending = mutation.intentsFor?.(entry.id);
   // Historical assignments are removable only on their own resource.
@@ -802,11 +802,7 @@ export function TargetChipMatrix({
   return (
     <TargetPicker
       resourceRow
-      workspaceCount={
-        scopeWorkspaceId === null
-          ? new Set(current.targets.filter((t) => t.workspaceId && t.mode !== "disable").map((t) => t.workspaceId)).size
-          : 0
-      }
+      workspaceCount={scopeWorkspaceId === null ? assignedWorkspaceCount(current) : 0}
       quick={quick || (entry.resource.kind !== "skill" && entry.resource.kind !== "mcp")}
       label={t("library.targets", { name: entry.resource.name })}
       disabled={mutation.locked || entry.disabled || entry.offHere}
@@ -904,6 +900,8 @@ export function LibraryScopeButton({
 
 export function LibraryTopChrome({
   query,
+  searchPlaceholder,
+  sourceAction,
   onQueryChange,
   onClearSearch,
   searchAll,
@@ -924,6 +922,8 @@ export function LibraryTopChrome({
   extraMenuItems,
 }: {
   query?: string;
+  searchPlaceholder?: string | undefined;
+  sourceAction?: (() => void) | undefined;
   onQueryChange?: ((q: string) => void) | undefined;
   onClearSearch?: (() => void) | undefined;
   searchAll?: boolean;
@@ -1055,13 +1055,19 @@ export function LibraryTopChrome({
               className="lib-search-input"
               ref={searchInput}
               onKeyDown={(event) => {
-                if (event.key !== "Escape" || !query || event.nativeEvent.isComposing) return;
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === "Enter" && sourceAction) {
+                  event.preventDefault();
+                  sourceAction();
+                  return;
+                }
+                if (event.key !== "Escape" || !query) return;
                 event.preventDefault();
                 event.stopPropagation();
                 clearQuery();
               }}
               aria-label={searchAll ? t("library.searchAll") : t("library.filter")}
-              placeholder={searchAll ? t("library.searchAllPlaceholder") : t("library.filter")}
+              placeholder={searchAll ? t("library.searchAllPlaceholder") : (searchPlaceholder ?? t("library.filter"))}
               value={query ?? ""}
               onChange={(event) => onQueryChange(event.target.value)}
             />

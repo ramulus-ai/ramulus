@@ -307,7 +307,8 @@ export function TargetPicker(picker: TargetPickerProps) {
   const issue = options.find((option) => option.problem);
   // Keep unsupported destinations in the searchable sheet without crowding out usable icons.
   const groups = groupOptions(options).filter(([, group]) => group.some((o) => !o.reason || o.enabled || o.problem));
-  const showQuick = !picker.resourceRow || picker.quick;
+  // The complete searchable list remains available for larger installations.
+  const showQuick = !picker.resourceRow || (picker.quick && groups.length <= 24 && !compact);
   const total = options.filter((o) => o.enabled || !o.reason).length;
   const count = t("library.picker.count", { enabled, total });
   const linked = options.find((o) => o.via);
@@ -323,7 +324,57 @@ export function TargetPicker(picker: TargetPickerProps) {
     .filter(Boolean)
     .join(" · ");
   return (
-    <fieldset className={`lib-picker${compact ? " is-compact" : ""}`} aria-label={label}>
+    <fieldset
+      className={`lib-picker${compact ? " is-compact" : ""}`}
+      aria-label={label}
+      data-row={picker.resourceRow || undefined}
+    >
+      <button
+        type="button"
+        className={`lib-pick-summary${issue ? " has-problem" : ""}`}
+        aria-label={summary}
+        data-tip={summary}
+        aria-haspopup="dialog"
+        aria-expanded={!!mount}
+        onClick={() => open()}
+      >
+        {issue ? (
+          <Icon name="info" cls="sm" />
+        ) : picker.resourceRow && enabled ? (
+          <span className="lib-assigned-logos" aria-hidden="true">
+            {groups
+              .filter(([, items]) => items.some((o) => o.enabled))
+              .slice(0, 2)
+              .map(([logo]) => (
+                <ExecLogo key={logo} executor={logo} />
+              ))}
+          </span>
+        ) : (
+          <span className="lib-pick-icon" aria-hidden="true">
+            <Icon name="agent" cls="xs" />
+          </span>
+        )}
+        {linked ? <Icon name="link" cls="xs lib-pick-linked" /> : null}
+        <span className="num lib-pick-description">
+          {issue && picker.resourceRow
+            ? t("library.delivery.reviewIssues")
+            : workspaceOnly
+              ? workspaceOnly
+              : picker.resourceRow && enabled
+                ? t("library.scope.assigned", { count: enabled })
+                : !enabled && picker.resourceRow && !linked
+                  ? total
+                    ? t("library.scope.assigned", { count: 0 })
+                    : t("library.delivery.unsupported")
+                  : `${formatNumber(enabled, locale)}/${formatNumber(total, locale)}`}
+        </span>
+        {picker.resourceRow && enabled > 0 && !issue ? (
+          <span className="num lib-pick-short" aria-hidden="true">
+            {formatNumber(enabled, locale)}
+          </span>
+        ) : null}
+        <Icon name="down" cls="xs" />
+      </button>
       {showQuick ? (
         <div
           className="lib-pick-fan"
@@ -394,47 +445,6 @@ export function TargetPicker(picker: TargetPickerProps) {
           })}
         </div>
       ) : null}
-      <button
-        type="button"
-        className={`lib-pick-summary${issue ? " has-problem" : ""}`}
-        aria-label={summary}
-        data-tip={summary}
-        aria-haspopup="dialog"
-        aria-expanded={!!mount}
-        onClick={() => open()}
-      >
-        {issue ? (
-          <Icon name="info" cls="sm" />
-        ) : picker.resourceRow && enabled && !showQuick ? (
-          <span className="lib-assigned-logos" aria-hidden="true">
-            {groups
-              .filter(([, items]) => items.some((o) => o.enabled))
-              .slice(0, 2)
-              .map(([logo]) => (
-                <ExecLogo key={logo} executor={logo} />
-              ))}
-          </span>
-        ) : (
-          <span className="lib-pick-icon" aria-hidden="true">
-            <Icon name="agent" cls="xs" />
-          </span>
-        )}
-        {linked ? <Icon name="link" cls="xs lib-pick-linked" /> : null}
-        <span className="num">
-          {issue && picker.resourceRow
-            ? t("library.delivery.reviewIssues")
-            : workspaceOnly
-              ? workspaceOnly
-              : picker.resourceRow && !showQuick && enabled
-                ? t("library.scope.assigned", { count: enabled })
-                : !enabled && picker.resourceRow && !linked
-                  ? total
-                    ? t("library.scope.assigned", { count: 0 })
-                    : t("library.delivery.unsupported")
-                  : `${formatNumber(enabled, locale)}/${formatNumber(total, locale)}`}
-        </span>
-        <Icon name="down" cls="xs" />
-      </button>
       {!picker.resourceRow ? <BatchButton {...picker} /> : null}
       {mount
         ? createPortal(<PickerSheet picker={picker} family={family} close={() => closeSheet.current?.()} />, mount)

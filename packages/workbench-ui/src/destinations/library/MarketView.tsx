@@ -139,7 +139,7 @@ function mcpSourceLabelKey(
   }
 }
 
-function looksLikeRepoOrPathSource(raw: string): boolean {
+export function looksLikeRepoOrPathSource(raw: string): boolean {
   const s = raw.trim();
   if (/^(https?:\/\/|git@|ssh:\/\/|file:\/\/)/i.test(s)) return true;
   if (/^(\/|\.\/|\.\.\/|~\/|[A-Za-z]:\\)/.test(s)) return true;

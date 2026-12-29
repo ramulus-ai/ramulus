@@ -13,6 +13,10 @@ import {
 } from "@ramulus/core";
 import type { T } from "../../i18n.tsx";
 
+export function assignedWorkspaceCount(entry: LibraryEntry) {
+  return new Set(entry.targets.filter((t) => t.workspaceId && t.mode !== "disable").map((t) => t.workspaceId)).size;
+}
+
 export interface LibraryAgent {
   id: string;
   name: string;
