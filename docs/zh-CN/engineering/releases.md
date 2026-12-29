@@ -183,6 +183,7 @@ node scripts/release-policy.mjs plan --channel nightly --manifest manifest.json 
 
 [Release Mobile](../../../.github/workflows/release-mobile.yml) 作为异步商店轨道，在 `main` 或 `release/*` 上通过 `workflow_dispatch` 触发，并传入与主线一致的 `version`（如 `0.2.0` 或 `0.2.0-beta.1`，不再使用 `mobile-v*` 标签）。
 - Android 签名构建从 `version` 写入 `ANDROID_VERSION_NAME` 并校验 APK/AAB 内嵌开源声明。
+- Release Mobile 使用 Xcode 26.3 构建 iOS 应用并上传至 TestFlight。导出前，工作流会检查已签名的主应用和分享扩展是否均使用 [iOS 26 或更高版本的 SDK](https://developer.apple.com/app-store/submitting/)。设备最低系统版本仍为 iOS 16。
 - iOS 签名构建从 `version` 的数字前缀写入 `MARKETING_VERSION`，仅当勾选 `upload_testflight=true` 且人工批准 `mobile-store` 环境后才上传 IPA 到 App Store Connect。详见 [apps/mobile/README.zh-CN.md](../../../apps/mobile/README.zh-CN.md)。
 
 ## 分发声明与钉死运行时
