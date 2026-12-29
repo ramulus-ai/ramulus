@@ -22,6 +22,8 @@ const VALUE_FLAGS = new Set([
   "domain",
   "search",
   "if-revision",
+  "review",
+  "plan",
   "action",
   "hash",
   "account",

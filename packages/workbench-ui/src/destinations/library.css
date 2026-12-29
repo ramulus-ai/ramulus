@@ -5549,7 +5549,7 @@
   color: var(--secondary);
   border-radius: var(--radius-pill);
 }
-.lib-builtins-jump:is(:focus-visible, :hover) {
+.lib-builtins-jump:focus-visible {
   color: var(--text);
   background: var(--hover);
 }
@@ -5599,7 +5599,11 @@
   color: var(--secondary);
   background: transparent;
 }
-@media (hover: hover) {
+@media (pointer: fine) and (hover: hover) {
+  .lib-builtins-jump:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
   .library-page[data-organized] .head-row .acts > .btn:not(.primary):hover,
   .library-page[data-organized] .lib-chrome-right > .lib-ac-batch:hover {
     background: var(--inset);
@@ -5671,11 +5675,15 @@
   background: transparent;
   padding-inline: 6px;
 }
-.library-page[data-organized] .lib-picker .lib-pick-summary:is(:hover, :focus-visible, [aria-expanded="true"]) {
+.library-page[data-organized] .lib-picker .lib-pick-summary:is(:focus-visible, [aria-expanded="true"]) {
   background: var(--inset);
   color: var(--text);
 }
 @media (pointer: fine) and (hover: hover) {
+  .library-page[data-organized] .lib-picker .lib-pick-summary:hover {
+    background: var(--inset);
+    color: var(--text);
+  }
   @media (prefers-reduced-motion: no-preference) {
     .library-page[data-organized] .library-rows > li:not(.is-paused) .lib-row-switch {
       transition: opacity var(--motion-feedback) var(--ease-standard);
