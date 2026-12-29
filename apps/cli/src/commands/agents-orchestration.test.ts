@@ -284,6 +284,33 @@ async function startMockOrchestrationHost(options: {
 }
 
 describe("CLI orchestration ergonomics & fault tolerance", () => {
+  it("offers implicit worker messages for steering while keeping explicit modes and self sends intact", async () => {
+    const host = await startMockOrchestrationHost({
+      getSnapshot: () => makeSnapshot(),
+      onCommand: () => ({ followUpId: "f-1" }),
+    });
+    for (const args of [["a-worker"], ["a-coord"], ["a-worker", "--mode", "queue"], ["a-worker", "--mode", "steer"]]) {
+      const result = await runCli(
+        ["agent", "send", ...args, "--text", "Test", "--output-version", "2", "--json"],
+        host.env,
+      );
+      expect(result.exitCode, result.stderr || result.stdout).toBe(EXIT_OK);
+      if (args.length === 1 && args[0] === "a-worker") {
+        expect(JSON.parse(result.stdout).data).toMatchObject({
+          status: "accepted",
+          preferSteer: true,
+          followUpId: "f-1",
+        });
+      }
+    }
+    expect(host.receivedCommands.map(({ mode, preferSteer }) => [mode, preferSteer])).toEqual([
+      ["queue", true],
+      ["queue", undefined],
+      ["queue", undefined],
+      ["steer", undefined],
+    ]);
+  });
+
   it("compacts the bound session or an explicit Agent and preserves queued and completed receipts", async () => {
     const host = await startMockOrchestrationHost({
       getSnapshot: () => makeSnapshot(),

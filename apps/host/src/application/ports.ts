@@ -493,6 +493,7 @@ export type WorkspaceDetails = (
 ) => Pick<Workspace, "unavailable" | "branch" | "primary" | "worktree" | "git">;
 
 export interface AgentRuntimeStore extends UnitOfWork, WorkspaceReader, AgentRecords {
+  crossQuestion(id: string): CrossAgentQuestion | null;
   agentsToRecover(): Agent[];
   libraryAdoption(agentId: string): LibraryAdoption | null;
   saveLibraryAdoption?(agentId: string, library: LibraryAdoption): void;
