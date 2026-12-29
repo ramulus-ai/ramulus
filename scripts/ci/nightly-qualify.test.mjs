@@ -5,7 +5,7 @@ import {
   canAutomaticallyRetryNightlyBuild,
   decideNightlyAlert,
   MAX_AUTOMATIC_RECOVERY_ATTEMPTS,
-  retryableRegression,
+  regressionRetry,
   runNightlyAlert,
   syncNightlyIssue,
 } from "./nightly-alert.mjs";
@@ -722,6 +722,7 @@ test("only scheduled runs with an explicit independent iOS receipt qualify witho
 });
 
 test("one infrastructure retry is scoped to the latest failed scheduled main regression", () => {
+  const retryableRegression = (run, jobs) => regressionRetry(run, jobs) !== null;
   const run = makeRun({ run_attempt: 1, conclusion: "failure" });
   const failure = {
     name: "Build desktop",
@@ -738,7 +739,7 @@ test("one infrastructure retry is scoped to the latest failed scheduled main reg
   const jobs = [failure, gate];
   const unassigned = { ...failure, conclusion: "cancelled", runner_id: 0, steps: [] };
   assert.equal(retryableRegression(run, jobs), true);
-  assert.equal(retryableRegression(run, [unassigned, gate]), true);
+  assert.equal(retryableRegression(run, [unassigned, gate]), false);
   assert.equal(retryableRegression(run, [gate]), false);
   assert.equal(retryableRegression(run, [{ ...gate, steps: failure.steps }]), true);
   assert.equal(retryableRegression(run, [failure, { ...gate, steps: [] }]), false);
@@ -771,7 +772,7 @@ test("one infrastructure retry is scoped to the latest failed scheduled main reg
     { ...unassigned, runner_name: "assigned" },
     { ...failure, steps: [] },
   ])
-    assert.equal(retryableRegression(run, [...jobs, bad]), false);
+    assert.equal(retryableRegression(run, [...jobs, { ...bad, name: "Build web" }]), false);
   const retries = [];
   const base = qualifyingApi({ run, buildJobs: new Map([[`${regressionId}.1`, jobs]]) });
   const check = (head) =>
@@ -789,6 +790,114 @@ test("one infrastructure retry is scoped to the latest failed scheduled main reg
   assert.deepEqual(retries, []);
   check(sha);
   assert.deepEqual(retries, [regressionId]);
+});
+
+test("a single hosted Mac miss retries its selector once and leaves successful siblings alone", () => {
+  const run = makeRun({ run_attempt: 1, conclusion: "failure" });
+  const identity = { run_id: run.id, run_attempt: 1, head_sha: run.head_sha, status: "completed" };
+  const selector = {
+    ...identity,
+    id: 31,
+    name: "rust / macos-runner / Select macOS runner",
+    conclusion: "success",
+  };
+  const rust = {
+    ...identity,
+    id: 32,
+    name: "rust / macOS compile, clippy, and crate tests",
+    conclusion: "cancelled",
+    labels: ["macos-15"],
+    runner_id: 0,
+    runner_name: "",
+    steps: [],
+  };
+  const other = { ...selector, id: 33, name: "platform_macos / macos-runner / Select macOS runner" };
+  const runtime = { ...rust, id: 34, name: "platform_macos / macOS runtime & migrations", labels: ["macos-15-intel"] };
+  const gate = {
+    ...identity,
+    id: 35,
+    name: "Nightly gate",
+    conclusion: "failure",
+    steps: [{ name: "Require every selected Nightly check", conclusion: "failure" }],
+  };
+  const annotation = {
+    annotation_level: "failure",
+    message: "The job was not acquired by Runner of type hosted even after multiple attempts",
+  };
+  function recover(jobs, { annotations = [annotation], head = sha, superseded = false, reject = false } = {}) {
+    const base = qualifyingApi({ run, buildJobs: new Map([[`${run.id}.1`, jobs]]) });
+    const writes = [];
+    const failures = [];
+    let checked = false;
+    const attempt = () =>
+      runNightlyAlert({
+        repo,
+        now,
+        currentRunId: run.id,
+        currentAttempt: 1,
+        api(path) {
+          if (path === "commits/main") return { sha: head };
+          if (/^check-runs\/(32|34)\/annotations$/.test(path)) {
+            checked = true;
+            return annotations;
+          }
+          if (superseded && checked && path === `actions/runs/${run.id}`) return { ...run, run_attempt: 2 };
+          return base(path);
+        },
+        rerunJob: (id) => {
+          writes.push(["job", id]);
+          if (reject) throw new Error("selector retry rejected");
+        },
+        rerunFailedJobs: (id) => writes.push(["failed", id]),
+        recordFailure: (body) => failures.push(body),
+        recordRecovery: () => {},
+      });
+    if (reject) assert.throws(attempt, /selector retry rejected/);
+    else attempt();
+    assert.equal(failures.length, reject || !writes.length ? 1 : 0);
+    return writes;
+  }
+  const jobs = [selector, other, rust, gate];
+  assert.deepEqual(recover(jobs), [["job", selector.id]]);
+  assert.deepEqual(recover([selector, other, runtime, gate]), [["job", other.id]]);
+  assert.deepEqual(recover([...jobs, runtime]), [["failed", run.id]]);
+  for (const label of ["ubuntu-24.04", "windows-latest"]) {
+    const cancelled = { ...rust, name: "Build web", labels: [label] };
+    assert.deepEqual(recover([cancelled, gate]), [["failed", run.id]]);
+    assert.deepEqual(recover([cancelled, gate], { annotations: [] }), []);
+  }
+  assert.deepEqual(recover(jobs, { reject: true }), [["job", selector.id]]);
+  for (const options of [
+    { annotations: [] },
+    { annotations: [{ ...annotation, annotation_level: "notice" }] },
+    { annotations: [{ ...annotation, message: "The operation was canceled." }] },
+    { head: "b".repeat(40) },
+    { superseded: true },
+  ])
+    assert.deepEqual(recover(jobs, options), []);
+  for (const invalid of [
+    [selector, rust],
+    [other, rust, gate],
+    [...jobs, { ...selector, id: 36 }],
+    [{ ...selector, id: rust.id }, rust, gate],
+    [{ ...selector, conclusion: "skipped" }, rust, gate],
+    [{ ...selector, run_id: 999 }, rust, gate],
+    [{ ...selector, run_attempt: 2 }, rust, gate],
+    [{ ...selector, head_sha: "b".repeat(40) }, rust, gate],
+    [selector, { ...rust, runner_id: 12 }, gate],
+    [selector, { ...rust, labels: ["self-hosted"] }, gate],
+    [selector, { ...rust, steps: [{ name: "Set up job" }] }, gate],
+    [
+      ...jobs,
+      {
+        ...gate,
+        id: 37,
+        name: "Dependency security audits",
+        steps: [{ name: "Audit Cargo lockfile via RustSec/OSV", conclusion: "failure" }],
+      },
+    ],
+  ])
+    assert.deepEqual(recover(invalid), []);
 });
 
 test("qualification matrix matches the Nightly YAML matrices and job names", () => {
