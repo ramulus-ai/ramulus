@@ -11,10 +11,14 @@ const hostedMacs = new Map([
 const iosBuild = "Build iOS (Simulator / Signed Archive)";
 const capacityFailure = "The job was not acquired by Runner of type hosted even after multiple attempts";
 
-// A cancelled check can also mean a deliberate stop. Require GitHub's own
-// acquisition failure on this exact job, before a runner or any steps existed.
 export function missedHostedMac(api, run, job, mobile = false) {
   const label = mobile ? (job.name === iosBuild ? "macos-15" : null) : hostedMacs.get(job.name);
+  return missedHostedRunner(api, run, job, label);
+}
+
+// A cancelled check can also mean a deliberate stop. Require GitHub's own
+// acquisition failure on this exact job, before a runner or any steps existed.
+export function missedHostedRunner(api, run, job, label) {
   if (
     !label ||
     !Number.isSafeInteger(job.id) ||

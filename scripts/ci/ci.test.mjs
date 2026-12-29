@@ -414,6 +414,10 @@ test("nightly-gate enforces every selected check and classifies runner-capacity 
     { name: "ios / iOS Simulator launch", conclusion: "cancelled", url: "u/ios" },
   ]);
   assert.deepEqual(classified.codeFailures, [{ name: "Test host (1/3)", conclusion: "failure", url: "u/host" }]);
+  for (const patch of [{ runner_name: "assigned" }, { runner_id: undefined }, { steps: undefined }]) {
+    const job = { name: "Build web", conclusion: "cancelled", runner_id: 0, steps: [], ...patch };
+    assert.deepEqual(classifyFailedJobs([job]).infraCapacity, []);
+  }
 });
 
 test("bundle overruns warn in advisory mode, but missing builds always fail", (t) => {

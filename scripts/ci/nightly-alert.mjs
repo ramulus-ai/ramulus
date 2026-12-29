@@ -23,7 +23,7 @@ import {
   scheduledSlot,
 } from "./nightly-status.mjs";
 
-import { missedHostedMac } from "./release-capacity.mjs";
+import { missedHostedMac, missedHostedRunner } from "./release-capacity.mjs";
 
 const ISSUE_TITLE = "Nightly CI failed";
 const BUILD_ISSUE_TITLE = "Nightly delivery failed";
@@ -151,7 +151,7 @@ function renderFailureBody(run, jobs, qualification = null, decision = null) {
   ];
   if (infraCapacity.length && !codeFailures.length) {
     lines.push(
-      "> A GitHub-hosted runner was unavailable. Review the failed attempt and any distribution receipts before retrying.",
+      "> Some jobs were cancelled before starting. Review their annotations and any distribution receipts before retrying.",
       "",
     );
   }
@@ -362,7 +362,12 @@ const regressionSetupSteps = new Set([
   "Share the mobile bundle with native jobs",
 ]);
 
-export function retryableRegression(run, jobs) {
+const macSelectors = new Map([
+  ["rust / macOS compile, clippy, and crate tests", "rust / macos-runner / Select macOS runner"],
+  ["platform_macos / macOS runtime & migrations", "platform_macos / macos-runner / Select macOS runner"],
+]);
+
+export function regressionRetry(run, jobs, api) {
   if (
     run.event !== "schedule" ||
     run.head_branch !== "main" ||
@@ -371,14 +376,19 @@ export function retryableRegression(run, jobs) {
     run.run_attempt !== 1 ||
     !/^[a-f0-9]{40}$/.test(run.head_sha) ||
     !Array.isArray(jobs) ||
-    !jobs.every((job) => job?.status === "completed")
+    !jobs.every((job) => job?.status === "completed") ||
+    new Set(jobs.map((job) => job.name)).size !== jobs.length
   )
-    return false;
+    return null;
   const failures = jobs.filter((job) => !["success", "skipped"].includes(job.conclusion));
-  if (!failures.length) return false;
-  return failures.every((job) => {
+  if (!failures.length) return null;
+  const retryable = failures.every((job) => {
     if (!Array.isArray(job.steps)) return false;
-    if (job.conclusion === "cancelled") return job.runner_id === 0 && !job.runner_name && job.steps.length === 0;
+    if (job.conclusion === "cancelled") {
+      const label = job.labels?.[0];
+      const allowed = macSelectors.has(job.name) ? ["macos-15", "macos-15-intel"] : ["ubuntu-24.04", "windows-latest"];
+      return allowed.includes(label) && missedHostedRunner(api, run, job, label);
+    }
     if (job.conclusion !== "failure") return false;
     const failed = job.steps.filter((step) => !["success", "skipped"].includes(step.conclusion));
     if (failed.length !== 1 || failed[0].conclusion !== "failure") return false;
@@ -387,6 +397,27 @@ export function retryableRegression(run, jobs) {
     }
     return regressionSetupSteps.has(failed[0].name);
   });
+  if (!retryable) return null;
+  const missed = failures.find((job) => job.conclusion === "cancelled" && macSelectors.has(job.name));
+  if (!missed) return { kind: "failed" };
+
+  // Retrying the leaf alone reuses the successful selector's old pool. A
+  // single selector cannot cover two missing runners or an unrelated failure.
+  const gate = failures.find((job) => job.name === "Nightly gate");
+  if (gate?.conclusion !== "failure") return null;
+  if (failures.length > 2) return { kind: "failed" };
+  const selector = jobs.find((job) => job.name === macSelectors.get(missed.name));
+  if (
+    selector?.conclusion !== "success" ||
+    selector.run_id !== run.id ||
+    selector.run_attempt !== run.run_attempt ||
+    selector.head_sha !== run.head_sha ||
+    !Number.isSafeInteger(selector.id) ||
+    selector.id <= 0 ||
+    jobs.some((job) => job !== selector && job.id === selector.id)
+  )
+    return null;
+  return { kind: "selector", id: selector.id };
 }
 
 /** A delayed workflow_run notification can miss a failed build. At the deadline,
@@ -435,6 +466,7 @@ export function runNightlyAlert({
   event = "workflow_run",
   now = Date.now(),
   rerunFailedJobs = null,
+  rerunJob = null,
   collectEvidence = collectNightlyEvidence,
   gh = (args, input) => runGh(args, process.env.GH_TOKEN, input),
   recordFailure = (failure, title, run, slot) => syncNightlyIssue({ repo, title, run, slot, failure }, gh),
@@ -612,12 +644,20 @@ export function runNightlyAlert({
   let recoveryNote;
   if (decision.action === "failure") {
     try {
-      const retryRegression =
-        !packaging &&
-        retryableRegression(current, jobs) &&
-        latest.status === "completed" &&
-        latest.conclusion === "failure" &&
-        api("commits/main")?.sha === current.head_sha;
+      let retryRegression = packaging ? null : regressionRetry(current, jobs, api);
+      if (retryRegression) {
+        // An operator may have started a retry while we inspected the annotations.
+        const fresh = api(`actions/runs/${currentRunId}`);
+        if (
+          fresh?.id !== current.id ||
+          fresh.run_attempt !== current.run_attempt ||
+          fresh.head_sha !== current.head_sha ||
+          fresh.status !== "completed" ||
+          fresh.conclusion !== "failure" ||
+          api("commits/main")?.sha !== current.head_sha
+        )
+          retryRegression = null;
+      }
       let retryBuild = false;
       if (packaging && qualification?.eligible) {
         const mainSha = api("commits/main")?.sha;
@@ -636,7 +676,14 @@ export function runNightlyAlert({
           mainSha,
         });
       }
-      if (retryRegression || retryBuild) {
+      if (retryRegression?.kind === "selector") {
+        if (!rerunJob) throw new Error("Automatic macOS runner selection is unavailable");
+        rerunJob(retryRegression.id);
+        retried = true;
+        summary.push(
+          `Retried macOS selector ${retryRegression.id} and its dependents once at the unchanged main revision.`,
+        );
+      } else if (retryRegression || retryBuild) {
         if (!rerunFailedJobs) throw new Error("Automatic Nightly recovery is unavailable");
         rerunFailedJobs(currentRunId);
         retried = true;
@@ -705,6 +752,7 @@ if (import.meta.main) {
       event: env.GITHUB_EVENT_NAME,
       rerunFailedJobs: (runId) =>
         runGh(["api", "--method", "POST", `repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`], token),
+      rerunJob: (jobId) => runGh(["api", "--method", "POST", `repos/${repo}/actions/jobs/${jobId}/rerun`], token),
     });
     if (output.includes("The scheduled deadline was missed")) process.exitCode = 1;
   } catch (error) {

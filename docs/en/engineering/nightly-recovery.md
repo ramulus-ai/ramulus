@@ -28,7 +28,9 @@ Issue updates run in sequence. Each category reuses its GitHub Actions issue. Re
 
 ## Automatic recovery
 
-The alert workflow retries failed jobs once on the first failed scheduled regression at the current `main` revision when every cause is a known setup or artifact transfer step, or a job cancelled before a runner was assigned. A failed gate check must have a matching upstream failure. A cancelled run, failed test, failed audit or unknown failure needs review. The next attempt still needs complete qualification evidence.
+The alert workflow can retry the first attempt of a scheduled regression once while its commit is still the tip of `main`. Every failure must come from a known setup or artifact transfer step or a confirmed hosted runner acquisition failure. A cancelled job needs an explicit GitHub acquisition error, no assigned runner and no executed steps. A failed gate check needs a matching upstream failure. A cancelled run, failed test, failed audit or unknown failure needs review.
+
+When only the macOS Rust or runtime check missed a runner, the alert retries its **Select macOS runner** job and dependents. This lets the selector try the other hosted pool and reruns the gate. If multiple checks need recovery, one **Re-run failed jobs** request covers them together and retains the original runner selections. The next attempt still needs complete qualification evidence.
 
 The 14-day report separates successful, failed and incomplete automatic Desktop, Host and Android packaging jobs by target. It excludes skipped jobs and manual builds. A platform build alone does not prove public availability. When the public endpoint still serves a valid older manifest, the read-only probe allows up to three minutes of backoff. The exact version, commit, manifest digest and all download and Web checks must still pass.
 
@@ -54,5 +56,7 @@ For an intentional rebuild of the same commit, select protected distribution and
 3. For a public-check failure, inspect the public manifest and each probed download/update path. The status report must continue to show the download as unverified until the exact public-check job succeeds.
 4. For a stopped automatic retry, confirm whether `main` advanced, whether the maximum attempt count was reached, and whether the failed evidence was incomplete. Resolve source or workflow failures and rerun qualification.
 5. If a maintainer manually dispatches `Nightly Build`, select the exact successful full Nightly run ID and attempt. Distribution remains opt-in, and the `nightly-distribution` environment, repository setting, signing requirements and protected credentials remain in force. Internal unsigned rehearsals do not count as public downloads.
+
+For a failed dependency audit, check the job summary for the affected versions and advisories. Look for a matching Dependabot security update and verify the lockfile fix with `node scripts/ci/audit-cargo.mjs` or `node scripts/ci/audit-npm.mjs`. If no compatible patch PR exists, trace the dependency and prepare a focused update. Keep the audit enabled and confirm the next full scheduled regression after review and merge.
 
 Use **Re-run failed jobs** only after reviewing the failed attempt and the current source. Avoid **Re-run all jobs** after distribution succeeded, because a successful publication must not be replayed to repair a public probe. Never republish a withdrawn version.
