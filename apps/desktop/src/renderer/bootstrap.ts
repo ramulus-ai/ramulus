@@ -621,7 +621,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   let lastRecheckAt = Date.now();
   const recheck = (reason: "periodic" | "network" = "periodic") => {
     lastRecheckAt = Date.now();
-    refreshBindingsInBackground();
+    void refreshBindingsInBackground();
     void store.directory.recheck(undefined, { reason }).catch(() => {});
   };
   let networkChangeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -653,7 +653,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       .catch(() => {})
       .finally(() => {
         if (!resumed) recheck("network");
-        else refreshBindingsInBackground();
+        else void refreshBindingsInBackground();
       });
   };
   const activityConnection = connectDesktopActivityLifecycle({
@@ -684,7 +684,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   window.addEventListener("online", onNetworkChange);
   const onBindingsChanged = (event: StorageEvent) => {
     if (event.key === bindingsKey && Number(event.newValue) > (connections?.revision ?? -1))
-      refreshBindingsInBackground();
+      void refreshBindingsInBackground();
   };
   if (identity) window.addEventListener("storage", onBindingsChanged);
   window.addEventListener("focus", onFocus);
