@@ -3483,6 +3483,7 @@
 
 .wbb-remote-stage {
   position: relative;
+  container-type: size;
   min-width: 0;
   flex: 1;
   min-height: 0;

@@ -68,6 +68,14 @@ export const BrowserInputLease = z.object({
 });
 export type BrowserInputLease = z.infer<typeof BrowserInputLease>;
 
+// One HTTP write, two possible return paths. Scoped to a single live
+// socket and never used as authorization or as a key for replaying input.
+export const BrowserControlReceipt = z.object({
+  streamId: Id.max(128),
+  id: z.number().int().positive(),
+});
+export type BrowserControlReceipt = z.infer<typeof BrowserControlReceipt>;
+
 export const BrowserCustomViewport = z.object({
   width: z.number().int().min(280).max(3840),
   height: z.number().int().min(320).max(2400),
@@ -362,6 +370,36 @@ export const BrowserRawInputAction = z.discriminatedUnion("kind", [
   }),
 ]);
 export type BrowserRawInputAction = z.infer<typeof BrowserRawInputAction>;
+
+const BrowserWheelPoint = z.object({
+  nx: z.number().min(0).max(1),
+  ny: z.number().min(0).max(1),
+  x: z
+    .number()
+    .min(-(2 ** 31))
+    .max(2 ** 31),
+  y: z
+    .number()
+    .min(-(2 ** 31))
+    .max(2 ** 31),
+});
+// Negotiated by a live viewer only. A distinct kind makes old Hosts reject
+// a cumulative distance instead of treating it as another relative scroll.
+export const BrowserWheelPosition = BrowserWheelPoint.extend({
+  kind: z.literal("wheel_position"),
+  streamId: Id.max(128),
+  seq: z.number().int().positive(),
+  start: z.number().int().positive(),
+  // Earlier positions in this HTTP write have consecutive sequence numbers
+  // immediately preceding seq. Each interval ends at the next sample.
+  samples: z
+    .array(BrowserWheelPoint.extend({ intervalMs: z.number().min(0).max(17) }))
+    .max(2)
+    .optional(),
+});
+export type BrowserWheelPosition = z.infer<typeof BrowserWheelPosition>;
+export const BrowserStreamInput = z.discriminatedUnion("kind", [BrowserRawInputAction, BrowserWheelPosition]);
+export type BrowserStreamInput = z.infer<typeof BrowserStreamInput>;
 
 export const BrowserStreamTicket = z.object({
   id: Id,

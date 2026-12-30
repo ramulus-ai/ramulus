@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { isIP } from "node:net";
 import { BROWSER_FRAME_LIMIT, isPrivateOrLocalHostname } from "@ramulus/core";
-import { ViewerFramePacer, type ViewerRefreshRate } from "@ramulus/core/viewer-timing";
+import { BrowserFramePump } from "@ramulus/core/viewer-timing";
 import { MediaStreamTrack, RTCPeerConnection, useVP8, Vp8Packetizer } from "werift";
 import { resolveExecutablesOnPath } from "../runtime/manager.ts";
 import { stripHostInternalChildEnv } from "../util/child-env.ts";
@@ -41,27 +41,52 @@ export class IvfReader {
   }
 }
 
-// The MJPEG parser needs a following frame to delimit the previous image. Bound the
-// whole pipe, including bytes accepted by the OS but still waiting for libvpx.
+// Pipe writes can finish well before their IVF results. Overlap decoding
+// with encoding, but retain only the latest capture beyond those two.
 export class BrowserVideoQueue {
-  private readonly pacer = new ViewerFramePacer();
-  private readonly pending: number[] = [];
-  private hz: ViewerRefreshRate = 60;
+  private readonly pump: BrowserFramePump<{ jpeg: Uint8Array; capturedAt: number }>;
+  private last = -Infinity;
+  private readonly encoding: number[] = [];
+  private fullSince = 0;
 
-  setRefresh(hz: unknown): void {
-    if (hz === 60 || hz === 90 || hz === 120) this.hz = hz;
+  constructor(write: (jpeg: Uint8Array) => void) {
+    this.pump = new BrowserFramePump(
+      ({ jpeg, capturedAt }) => {
+        this.encoding.push(capturedAt);
+        if (this.encoding.length === 2) this.fullSince = performance.now();
+        write(jpeg);
+        return this.encoding.length < 2;
+      },
+      (frame) => frame.capturedAt,
+    );
+    this.pump.setRate(60);
   }
 
-  admit(now: number): boolean {
-    const interval = 1000 / this.hz;
-    if (this.pending.length >= 3 || this.pacer.remainingMs(now, interval)) return false;
-    this.pacer.advance(now, interval);
-    this.pending.push(now);
-    return true;
+  setRefresh(hz: unknown): void {
+    if (hz === 60 || hz === 90 || hz === 120) this.pump.setRate(hz);
+  }
+
+  get stalled() {
+    // Nine missed 60 Hz refreshes with a full pipe. A quiet page or an
+    // isolated capture cannot trip this and no watchdog runs while idle.
+    return this.encoding.length === 2 && performance.now() - this.fullSince >= 150;
+  }
+
+  push(jpeg: Uint8Array, capturedAt: number): void {
+    if (capturedAt <= this.last && capturedAt > this.last - 1_000) return;
+    this.last = capturedAt;
+    this.pump.push({ jpeg, capturedAt });
   }
 
   complete(): number | undefined {
-    return this.pending.shift();
+    const timestamp = this.encoding.shift();
+    this.pump.drain();
+    return timestamp;
+  }
+
+  close(): void {
+    this.pump.close();
+    this.encoding.length = 0;
   }
 }
 
@@ -81,13 +106,15 @@ function startEncoder(binary: string, emit: (frame: Buffer, capturedAt: number) 
       "-threads",
       "1",
       "-f",
-      "mjpeg",
+      "mpjpeg",
       // Nominal VP8 rate control. RTP timestamps come from the actual capture cadence.
-      "-framerate",
+      "-r",
       "60",
       "-i",
       "pipe:0",
       "-an",
+      "-filter_threads",
+      "1",
       "-vf",
       "scale=w='min(1600,iw)':h='min(1000,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:in_range=full:out_range=limited",
       "-pix_fmt",
@@ -116,7 +143,16 @@ function startEncoder(binary: string, emit: (frame: Buffer, capturedAt: number) 
   );
   const reader = new IvfReader();
   let stopped = false;
-  const queue = new BrowserVideoQueue();
+  const queue = new BrowserVideoQueue((jpeg) => {
+    const input = processHandle.stdin;
+    // A length lets FFmpeg encode an isolated JPEG without waiting for
+    // the next delimiter. This also releases the last frame after a stall.
+    input.cork();
+    input.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.byteLength}\r\n\r\n`);
+    input.write(jpeg);
+    input.write("\r\n");
+    input.uncork();
+  });
   const fail = () => {
     if (!stopped) failed();
   };
@@ -137,12 +173,9 @@ function startEncoder(binary: string, emit: (frame: Buffer, capturedAt: number) 
   });
   return {
     queue,
-    push(jpeg: Uint8Array) {
-      if (stopped || processHandle.stdin.writableNeedDrain || !queue.admit(performance.now())) return;
-      processHandle.stdin.write(jpeg);
-    },
     close() {
       stopped = true;
+      queue.close();
       processHandle.stdin.destroy();
       processHandle.stdout.destroy();
       if (processHandle.exitCode === null && processHandle.signalCode === null) processHandle.kill("SIGKILL");
@@ -197,6 +230,7 @@ export class BrowserVideo {
   private enabled = false;
   private failed = false;
   private earliestStart = 0;
+  private nextRecovery = 0;
 
   constructor(route: ReturnType<typeof browserVideoRoute>, send: (message: unknown) => void) {
     this.route = route;
@@ -216,8 +250,14 @@ export class BrowserVideo {
     const state = this.current;
     if (!state) return;
     this.current = null;
-    this.failed ||= failed;
+    // A setup that never produced a picture stays on JPEG. A proven peer
+    // may recover from a network change without reopening the control socket.
+    this.failed ||= failed && !state.playing;
     this.earliestStart = Date.now() + 1_000;
+    if (failed && state.playing) {
+      this.earliestStart = Math.max(this.earliestStart, this.nextRecovery);
+      this.nextRecovery = this.earliestStart + 30_000;
+    }
     activeVideoPeers--;
     clearTimeout(state.timer);
     state.encoder?.close();
@@ -225,7 +265,7 @@ export class BrowserVideo {
     this.send({ type: "rtc_stop", id: state.id });
   }
 
-  push(jpeg: Uint8Array, width: number, height: number, now: number) {
+  push(jpeg: Uint8Array, width: number, height: number, now: number, capturedAt = now) {
     if (!this.available || jpeg.byteLength > BROWSER_FRAME_LIMIT) return false;
     const state = this.current;
     if (state && (state.width !== width || state.height !== height)) this.stop();
@@ -248,7 +288,13 @@ export class BrowserVideo {
       };
       this.send({ type: "rtc_start", id, width, height });
     }
-    this.current.encoder?.push(jpeg);
+    const queue = this.current.encoder?.queue;
+    if (this.current.playing && queue?.stalled) {
+      // Hand this same capture to the JPEG path before the peer times out.
+      this.stop(true);
+      return false;
+    }
+    queue?.push(jpeg, capturedAt);
     return this.current.playing;
   }
 

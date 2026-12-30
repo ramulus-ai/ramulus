@@ -135,6 +135,12 @@ describe("Computer frame recovery", () => {
     vi.advanceTimersByTime(500);
     recovery.painted();
     recovery.afterInput();
+    recovery.setIdlePaused(true);
+    recovery.afterInput();
+    vi.advanceTimersByTime(1500);
+    expect(refreshAfterInput).not.toHaveBeenCalled();
+    recovery.setIdlePaused(false);
+    recovery.afterInput();
     hidden.mockReturnValue(true);
     document.dispatchEvent(new Event("visibilitychange"));
     hidden.mockReturnValue(false);
