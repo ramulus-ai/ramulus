@@ -71,6 +71,7 @@ export function DeviceFiles({ devices, instance, id, avd, visible, dropped, cons
       running.current ||
       !visible ||
       state !== "ready" ||
+      files === null ||
       !devices.upload ||
       !devices.download ||
       !devices.cancelUpload
@@ -99,7 +100,7 @@ export function DeviceFiles({ devices, instance, id, avd, visible, dropped, cons
         api.overlays.toast(t("media.savedToast", { name: saved.filename ?? name }));
         return;
       }
-      const replace = files?.some((file) => file.name === name);
+      const replace = files.some((file) => file.name === name);
       if (
         !(await api.overlays.confirm({
           title: t(replace ? "mobileTools.replace" : "mobileTools.upload"),
