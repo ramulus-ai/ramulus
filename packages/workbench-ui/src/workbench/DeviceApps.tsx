@@ -9,6 +9,7 @@ import { EntityAvatar } from "../ui/EntityAvatar.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 
 import { type ArtworkReader, DeviceArtwork } from "./DeviceArtwork.tsx";
+import { DeviceLoading, DeviceRefresh } from "./DeviceStatus.tsx";
 
 type Props = {
   artwork?: ArtworkReader;
@@ -31,8 +32,9 @@ export const DeviceApps = memo(
     const updated = useRef(0);
     const [loaded, setLoaded] = useState<number | null>(null);
     const locale = useLocale();
-    const [list, setList] = useState<NativeApps>({ apps: [] });
+    const [list, setList] = useState<NativeApps | null>(null);
     const rows = useMemo(() => {
+      if (!list) return [];
       const details = new Map(list.details?.map((app) => [app.id, app]));
       const sort = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
       return list.apps
@@ -104,7 +106,6 @@ export const DeviceApps = memo(
         { label: t("mobileTools.uninstall"), icon: "trash", danger: true, run: () => act(appId, "uninstall") },
       ];
     }
-    const refreshLabel = t(state === "error" ? "common.retry" : "right.refresh");
     if (!active && loaded === null) return null;
     return (
       <section
@@ -114,7 +115,7 @@ export const DeviceApps = memo(
       >
         <div className="device-app-heading">
           <strong>{t("mobileTools.apps")}</strong>
-          {state === "ready" && <output>{new Intl.NumberFormat(locale).format(matches.length)}</output>}
+          <output aria-hidden={!list || undefined}>{new Intl.NumberFormat(locale).format(matches.length)}</output>
         </div>
         <div className="device-log-tools">
           <div className="input-wrap device-log-filter">
@@ -134,16 +135,13 @@ export const DeviceApps = memo(
               </button>
             )}
           </div>
-          <button
-            type="button"
-            className="ibtn"
-            aria-label={refreshLabel}
-            data-tip={refreshLabel}
-            disabled={state === "loading" || busy}
-            onClick={() => setLoaded(null)}
-          >
-            {state === "loading" ? <span className="spin" /> : <Icon name="reload" />}
-          </button>
+          <DeviceRefresh
+            pending={state === "loading"}
+            hasData={list !== null}
+            retry={state === "error"}
+            disabled={busy}
+            onRefresh={() => setLoaded(null)}
+          />
           {install && (
             <>
               <input
@@ -169,7 +167,8 @@ export const DeviceApps = memo(
             {t("mobileTools.appsFailed")}
           </span>
         )}
-        {state === "ready" && !matches.length && (
+        {state === "loading" && !list && <DeviceLoading kind="apps" />}
+        {list && state !== "error" && !matches.length && (
           <div className="device-app-empty" role="status">
             <Icon name={needle ? "search" : "panels"} />
             <strong>{t(needle ? "term.searchNoMatch" : "mobileTools.noApps")}</strong>
@@ -186,7 +185,7 @@ export const DeviceApps = memo(
                       <DeviceArtwork
                         key={version ?? appId}
                         read={artwork}
-                        visible={visible && state === "ready"}
+                        visible={visible && state !== "error"}
                         target={{ kind: "appIcon", appId, id }}
                       >
                         <EntityAvatar name={title} seed={appId} size="lg" className="device-app-icon" />

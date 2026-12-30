@@ -14,7 +14,7 @@
 
 可选能力 `androidPreview` 在已有操作员路由上启用 `preview` 读取。每帧以大端无符号 32 位长度开头，后接一张 JPEG 或 PNG。零表示上一帧仍然有效，保留值 `0xffffffff` 表示需要重新鉴权读取。可选能力 `androidContact` 支持单指 `contact` 操作。同一传输上的按下、移动和抬起或取消由同一 UUID 关联。已选用 ADB Keyboard 的模拟器可以通过 `androidIme: "adbKeyboard"` 声明支持已确认的 UTF-8 输入。
 
-设备清单的可选字段 `androidArtwork`、`androidFiles` 和 `avdManager` 分别提供应用图标与快照图片、单文件传输和虚拟设备管理。快照图片请求携带 AVD、快照名和保存时间。文件请求限定在 `/sdcard/Download` 下，只接受经校验的文件名。上传上限为 32 MiB，请求包含摘要和显式覆盖标记。虚拟设备操作使用清单中的镜像标识，删除时需核对完整名称。
+设备清单的可选字段 `androidArtwork`、`androidFiles` 和 `avdManager` 分别提供应用图标与快照图片、单文件传输和虚拟设备管理。快照图片请求携带 AVD、快照名和保存时间。文件请求限定在 `/sdcard/Download` 下，只接受经校验的文件名。上传上限为 32 MiB，请求包含摘要和显式覆盖标记。已保存设备的可选字段 `avdProfileIssue` 可取 `external`、`locked` 或 `unavailable`，仅作提示，不包含文件系统路径，也不授予权限。虚拟设备操作使用清单中的镜像标识，删除时需核对完整名称。
 
 可选字段 `NativeInventory.management` 表示支持模拟器生命周期操作、应用查询与管理、设备控制和 Android APK 安装。字段缺失时客户端隐藏相关操作。Host 校验应用标识，文本上限为 256 个 UTF-8 字节，APK 上限为 128 MiB。清空已关机模拟器的数据时必须同时提交设备 ID 和完整名称。
 

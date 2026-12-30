@@ -20,12 +20,19 @@ export const NativeDevice = z.object({
   detail: z.string().max(180),
   state: z.enum(["ready", "stopped", "offline", "unauthorized", "starting", "broken"]),
   avd: z.string().max(128).optional(),
+  // Advisory only. Profile operations must recheck the current files and lock.
+  avdProfileIssue: z.enum(["external", "locked", "unavailable"]).optional(),
   androidApi: z.number().int().positive().max(999).optional(),
   // Absent on older Hosts. Simulator input is opt-in and always target-bound.
   androidIme: z.literal("adbKeyboard").optional(),
   simulatorInput: z.enum(["axe", "setup", "incompatible"]).optional(),
 });
 export type NativeDevice = z.infer<typeof NativeDevice>;
+// An unidentified emulator could be using any saved AVD. An offline phone
+// does not pose the same ambiguity.
+export function unidentifiedEmulator(devices: readonly NativeDevice[]) {
+  return devices.find((device) => device.kind === "android" && /^emulator-\d+$/.test(device.detail) && !device.avd);
+}
 export const NativeAvdName = z
   .string()
   .regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/)

@@ -7,6 +7,7 @@ import { useShell } from "../shell/context.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 
 import { type ArtworkReader, DeviceArtwork } from "./DeviceArtwork.tsx";
+import { DeviceLoading, DeviceRefresh } from "./DeviceStatus.tsx";
 
 type Snapshot = Extract<NativeDeviceAction, { kind: "snapshot" }>;
 type Props = {
@@ -24,7 +25,7 @@ export function DeviceSnapshots({ id, avd, read, visible, busy, perform, artwork
   const { overlays } = useShell();
   const locale = useLocale();
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
-  const [entries, setEntries] = useState<NativeSnapshots["snapshots"]>([]);
+  const [entries, setEntries] = useState<NativeSnapshots["snapshots"] | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [pending, setPending] = useState<Snapshot | null>(null);
   const disabled = busy || !!pending || state !== "ready";
@@ -93,28 +94,24 @@ export function DeviceSnapshots({ id, avd, read, visible, busy, perform, artwork
         const value = name?.trim() ?? "";
         if (!NativeSnapshotName.safeParse(value).success)
           return { field: "name", message: t("mobileTools.snapshotInvalid") };
-        if (entries.some(({ name }) => name.toLowerCase() === value.toLowerCase()))
+        if (entries?.some(({ name }) => name.toLowerCase() === value.toLowerCase()))
           return { field: "name", message: t("mobileTools.snapshotDuplicate") };
         void run("save", value);
         return null;
       },
     });
   }
-  const retry = t(state === "error" ? "common.retry" : "right.refresh");
   return (
     <section className="device-journal device-apps device-snapshots" aria-label={t("mobileTools.snapshots")}>
       <div className="device-app-heading">
         <strong>{t("mobileTools.snapshots")}</strong>
-        <button
-          className="ibtn"
-          type="button"
-          aria-label={retry}
-          data-tip={retry}
-          disabled={busy || state === "loading" || !!pending}
-          onClick={() => setState("loading")}
-        >
-          {state === "loading" ? <span className="spin" /> : <Icon name="reload" />}
-        </button>
+        <DeviceRefresh
+          pending={state === "loading"}
+          hasData={entries !== null}
+          retry={state === "error"}
+          disabled={busy || !!pending}
+          onRefresh={() => setState("loading")}
+        />
         <button type="button" className="btn" disabled={disabled} onClick={create}>
           <Icon name="plus" cls="sm" />
           {t("mobileTools.createSnapshot")}
@@ -140,13 +137,14 @@ export function DeviceSnapshots({ id, avd, read, visible, busy, perform, artwork
           {t("mobileTools.snapshotFailed")}
         </span>
       )}
-      {!entries.length && state === "ready" && !pending && (
+      {state === "loading" && !entries && <DeviceLoading kind="snapshots" />}
+      {entries && !entries.length && state !== "error" && !pending && (
         <div className="device-app-empty" role="status">
           <Icon name="clock" />
           <strong>{t("mobileTools.noSnapshots")}</strong>
         </div>
       )}
-      {!!entries.length && (
+      {!!entries?.length && (
         <div className="device-app-scroll">
           <div className="device-choices">
             {entries.map(({ name, savedAt }) => (
@@ -155,7 +153,7 @@ export function DeviceSnapshots({ id, avd, read, visible, busy, perform, artwork
                   <DeviceArtwork
                     key={savedAt ?? name}
                     read={savedAt === undefined ? undefined : artwork}
-                    visible={visible && state === "ready"}
+                    visible={visible && state !== "error"}
                     target={{ kind: "snapshotImage", id, avd, name, savedAt: savedAt ?? 0 }}
                   >
                     <span className="device-snapshot-icon">

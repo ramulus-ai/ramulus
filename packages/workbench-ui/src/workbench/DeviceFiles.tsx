@@ -12,6 +12,7 @@ import { Icon } from "../icons.tsx";
 import { waitNative } from "../native-operation.ts";
 import { saveClientFileDetailed } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
+import { DeviceLoading, DeviceRefresh } from "./DeviceStatus.tsx";
 
 type Transfer = { kind: "upload"; file: File } | { kind: "download"; name: string };
 type Phase = "uploading" | "downloading" | "writing" | "checking" | "cancelling";
@@ -31,7 +32,7 @@ export function DeviceFiles({ devices, instance, id, avd, visible, dropped, cons
   const api = useShell();
   const locale = useLocale();
   const picker = useRef<HTMLInputElement>(null);
-  const [files, setFiles] = useState<NativeFiles["files"]>([]);
+  const [files, setFiles] = useState<NativeFiles["files"] | null>(null);
   const [state, update] = useState<"loading" | "ready" | "error">("loading");
   const [job, setJob] = useState<Transfer | null>(null);
   const [phase, setPhase] = useState<Phase>("uploading");
@@ -98,7 +99,7 @@ export function DeviceFiles({ devices, instance, id, avd, visible, dropped, cons
         api.overlays.toast(t("media.savedToast", { name: saved.filename ?? name }));
         return;
       }
-      const replace = files.some((file) => file.name === name);
+      const replace = files?.some((file) => file.name === name);
       if (
         !(await api.overlays.confirm({
           title: t(replace ? "mobileTools.replace" : "mobileTools.upload"),
@@ -181,15 +182,13 @@ export function DeviceFiles({ devices, instance, id, avd, visible, dropped, cons
             {NATIVE_DOWNLOADS}
           </span>
         </div>
-        <button
-          type="button"
-          className="ibtn"
-          aria-label={t("right.refresh")}
-          disabled={!visible || busy || state === "loading"}
-          onClick={() => update("loading")}
-        >
-          {state === "loading" ? <span className="spin" /> : <Icon name="reload" />}
-        </button>
+        <DeviceRefresh
+          pending={state === "loading"}
+          hasData={files !== null}
+          retry={state === "error"}
+          disabled={!visible || busy}
+          onRefresh={() => update("loading")}
+        />
         <input
           hidden
           ref={picker}
@@ -254,13 +253,14 @@ export function DeviceFiles({ devices, instance, id, avd, visible, dropped, cons
           )}
         </div>
       )}
-      {!files.length && state === "ready" && !job && (
+      {state === "loading" && !files && <DeviceLoading kind="files" />}
+      {files && !files.length && state !== "error" && !job && (
         <div className="device-app-empty" role="status">
           <Icon name="folder" />
           <strong>{t("mobileTools.dropFile")}</strong>
         </div>
       )}
-      {!!files.length && (
+      {!!files?.length && (
         <div className="device-app-scroll">
           <div className="device-choices">
             {files.map((file) => (
