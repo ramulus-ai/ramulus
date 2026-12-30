@@ -6,7 +6,7 @@ import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
-import { useShell, useTabHidden } from "../shell/context.ts";
+import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { agentKey, graphKey } from "../workbench/keys.ts";
@@ -177,6 +177,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
   }, [activeMatter, workers]);
 
   const hidden = useTabHidden();
+  const phone = useFormTier() === "mobile";
   const target = useUi((s) => s.companionWorkerTarget);
   const targetId =
     target?.matterId && target.companionId === companionId && target.matterId === activeMatter?.matterId
@@ -192,12 +193,13 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
     const frame = requestAnimationFrame(() => {
       const card = targetCard.current;
       if (!card || api.ui.getState().companionWorkerTarget !== target) return;
-      card.scrollIntoView({ block: "center" });
+      // Leave the page header in place when the linked Worker already fits.
+      card.scrollIntoView({ block: phone ? "start" : "nearest" });
       card.focus({ preventScroll: true });
       api.ui.getState().set(() => ({ companionWorkerTarget: null }));
     });
     return () => cancelAnimationFrame(frame);
-  }, [api.ui, hidden, hasTarget, noteReady, target]);
+  }, [api.ui, hidden, hasTarget, noteReady, phone, target]);
 
   const linkedDelegations = useMemo<CompanionDelegation[]>(() => {
     if (!activeMatter) return [];
@@ -245,19 +247,13 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
 
   return (
     <div className="companion-doc-scroll">
-      <div className="companion-doc">
+      <div className="companion-doc companion-matters">
         {!conn.online ? (
           <CompanionOfflineBanner message={conn.tipText || conn.statusText || t("companion.hostOfflineBanner")} />
         ) : null}
 
         <header className="companion-page-head">
-          <div>
-            <div className="eyebrow">
-              <Icon name="goal" cls="xs" />
-              <span>{companion.name}</span>
-            </div>
-            <h1>{t("companion.matters")}</h1>
-          </div>
+          <h1 className="sr-only">{t("companion.matters")}</h1>
           <div className="companion-page-head-acts">
             <div className="seg">
               <button type="button" aria-pressed={filterStatus === "active"} onClick={() => setFilterStatus("active")}>
@@ -274,7 +270,12 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                 {t("companion.studio.cat.all")}
               </button>
             </div>
-            <button type="button" className="btn primary sm" onClick={() => openTaskDialog()}>
+            <button
+              type="button"
+              className="btn primary sm"
+              aria-label={t("companion.matters.new")}
+              onClick={() => openTaskDialog()}
+            >
               <Icon name="plus" cls="xs" />
               <span>{t("companion.matters.new")}</span>
             </button>
@@ -347,7 +348,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                     <div>
                       <h2 title={`/${activeMatter.slug}`}>{activeMatter.title}</h2>
                     </div>
-                    <div className="companion-page-head-acts">
+                    <div className="companion-matter-actions companion-page-head-acts">
                       <button
                         type="button"
                         className="btn sm primary"
@@ -357,12 +358,13 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                         }}
                       >
                         <Icon name="comment" cls="xs" />
-                        <span>{t("companion.talk")}</span>
+                        <span>{t(phone ? "companion.view.talk" : "companion.talk")}</span>
                       </button>
                       {activeMatter.coordinationId ? (
                         <button
                           type="button"
                           className="btn sm"
+                          aria-label={t("companion.matter.openGraph")}
                           onClick={() => {
                             if (activeMatter.coordinationId) {
                               api.openTab(graphKey(activeMatter.coordinationId), { dest: "companion", beside: true });
@@ -370,7 +372,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                           }}
                         >
                           <Icon name="tree" cls="xs" />
-                          <span>{t("companion.matter.openGraph")}</span>
+                          <span>{t(phone ? "companion.ref.graph" : "companion.matter.openGraph")}</span>
                         </button>
                       ) : null}
                       {activeMatter.status === "active" || activeMatter.status === "blocked" ? (
@@ -490,6 +492,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                     <button
                       type="button"
                       className="btn sm"
+                      aria-label={t(linkedWorkers.length === 0 ? "companion.matters.assign" : "companion.worker.start")}
                       disabled={linkedWorkers.length === 0 && !matterFile.result && !matterFile.error}
                       onClick={() =>
                         openTaskDialog({
@@ -500,9 +503,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                       }
                     >
                       <Icon name="plus" cls="xs" />
-                      <span>
-                        {t(linkedWorkers.length === 0 ? "companion.matters.assign" : "companion.worker.start")}
-                      </span>
+                      <span>{t(linkedWorkers.length === 0 ? "companion.matters.assign" : "companion.ws.newTask")}</span>
                     </button>
                   </div>
                   {linkedWorkers.length === 0 ? (
@@ -522,16 +523,16 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                               status={workerDisplayStatus(w)}
                               showMark={false}
                             />
-                            <b>{w.title}</b>
+                            <span className="companion-worker-identity">
+                              <b>{w.title}</b>
+                              <span title={w.scratchRelDir}>{w.executor}</span>
+                            </span>
                             <span
                               className={`tag${w.status === "running" ? " run" : w.status === "failed" ? " err" : ""}`}
                             >
                               {t(`companion.worker.status.${workerDisplayStatus(w)}`)}
                             </span>
                           </div>
-                          <span className="muted" title={w.scratchRelDir} style={{ fontSize: "var(--text-caption)" }}>
-                            {w.executor}
-                          </span>
                           {w.workspaceRef ? (
                             <WorkerWorkspaceLink
                               companionId={companion.companionId}
@@ -544,18 +545,21 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                               {w.reportSummary ?? w.latestProgress}
                             </span>
                           ) : null}
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+                          <div className="companion-action-grid companion-linked-actions">
                             {w.coordinationId ? (
                               <button
                                 type="button"
-                                className="btn xs ghost"
+                                className="btn sm"
+                                aria-label={t("companion.matter.openGraph")}
+                                data-tip={t("companion.matter.openGraph")}
                                 onClick={() => {
                                   if (w.coordinationId) {
                                     api.openTab(graphKey(w.coordinationId), { dest: "companion", beside: true });
                                   }
                                 }}
                               >
-                                {t("companion.matter.openGraph")}
+                                <Icon name="tree" cls="sm" />
+                                <span>{t("companion.ref.graph")}</span>
                               </button>
                             ) : null}
                             <WorkerActionsButton
@@ -568,18 +572,22 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                             {w.status === "running" || w.status === "queued" ? (
                               <button
                                 type="button"
-                                className="btn xs danger ghost"
+                                className="btn sm danger"
+                                aria-label={t("companion.worker.stop")}
                                 onClick={() => void stopWorker(w.workerId).then(reportFailure)}
                               >
-                                {t("companion.worker.stop")}
+                                <Icon name="stop" cls="sm" />
+                                <span>{t("companion.turn.stop")}</span>
                               </button>
                             ) : (
                               <button
                                 type="button"
-                                className="btn xs ghost"
+                                className="btn sm"
+                                aria-label={t("companion.worker.archive")}
                                 onClick={() => void archiveWorker(w.workerId).then(reportFailure)}
                               >
-                                {t("companion.worker.archive")}
+                                <Icon name="archive" cls="sm" />
+                                <span>{t("companion.matters.archive")}</span>
                               </button>
                             )}
                           </div>
@@ -600,7 +608,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                   {linkedDelegations.length === 0 ? (
                     <div className="empty-note">{t("companion.panel.bentoEmpty")}</div>
                   ) : (
-                    <div className="companion-linked-grid">
+                    <div className="companion-del-stack">
                       {linkedDelegations.map((del) => (
                         <CompanionDelegationCard
                           key={del.delegationId}

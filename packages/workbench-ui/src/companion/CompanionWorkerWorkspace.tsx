@@ -63,7 +63,8 @@ export function WorkerWorkspaceLink({
     <>
       <Icon name={ws?.git || reference.branch ? "branch" : "folder"} cls="xs" />
       <span className="ell">{name}</span>
-      <span>{available ? label : t("ws.unavailableTag")}</span>
+      <span className="companion-worker-access">{available ? label : t("ws.unavailableTag")}</span>
+      {available ? <Icon name="arrowDiag" cls="xs" /> : null}
     </>
   );
   if (!available)

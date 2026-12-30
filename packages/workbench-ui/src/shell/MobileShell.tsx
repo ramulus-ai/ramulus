@@ -4294,6 +4294,7 @@ function MobileRightTabButton({
 }) {
   const t = useT();
   const count = dest.right?.useCount?.(tab.id) ?? 0;
+  const companion = dest.id === "companion";
   return (
     <button
       ref={buttonRef}
@@ -4302,14 +4303,12 @@ function MobileRightTabButton({
       data-act="rtab"
       aria-pressed={pressed}
       onClick={onClick}
-      aria-label={dest.id === "companion" ? t(tab.title) : undefined}
-      aria-description={count && dest.id === "companion" ? String(count) : undefined}
+      aria-label={companion ? t(tab.title) : undefined}
+      aria-description={count && companion ? String(count) : undefined}
     >
-      {dest.id === "companion" ? <Icon name={tab.icon} cls="sm" /> : null}
-      {dest.id !== "companion" || pressed ? (
-        <span className={dest.id === "companion" ? "ell" : undefined}>{t(tab.title)}</span>
-      ) : null}
-      {count > 0 ? <span className="num">{dest.id === "companion" && count > 99 ? "99+" : count}</span> : null}
+      {companion ? <Icon name={tab.icon} cls="sm" /> : null}
+      <span>{t(companion && tab.id === "work" ? "companion.panel.workShort" : tab.title)}</span>
+      {!companion && count > 0 ? <span className="num">{count}</span> : null}
     </button>
   );
 }
