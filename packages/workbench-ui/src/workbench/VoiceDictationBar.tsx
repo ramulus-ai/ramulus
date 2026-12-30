@@ -75,6 +75,8 @@ export function VoiceDictationButton({
         aria-keyshortcuts={voiceKbd ? formatChordText(voiceKbd) : undefined}
         data-tip={listening ? undefined : label}
         data-kbd={isVirtualKb ? undefined : voiceKbd}
+        onPointerEnter={voice.warmup}
+        onFocus={voice.warmup}
         onMouseDown={(e) => e.preventDefault()}
         onClick={voice.toggle}
       >

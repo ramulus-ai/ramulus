@@ -25,6 +25,7 @@ import {
   invalidateCachedVoiceStatus,
   notifyVoiceStatusUpdated,
   peekCachedVoiceStatus,
+  peekLocalCaptureHint,
   peekVoiceDictationPlan,
   primeHostVoiceStatus,
   resolveVoiceDictationPlan,
@@ -115,7 +116,24 @@ function makeCloudVoiceStatus(): LocalVoiceStatus {
   });
 }
 
-function installFakePcmAudioContext() {
+class FakeMediaRecorder {
+  static isTypeSupported = () => true;
+  state = "inactive";
+  mimeType = "audio/webm";
+  ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+  onstop: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  start() {
+    this.state = "recording";
+  }
+  stop() {
+    this.state = "inactive";
+    this.ondataavailable?.({ data: new Blob(["recorded-audio"], { type: "audio/webm" }) });
+    this.onstop?.();
+  }
+}
+
+function installFakePcmAudioContext(suspended = false): { pushAudio(): void } {
   let processor: {
     onaudioprocess: ((event: { inputBuffer: { getChannelData: (channel: number) => Float32Array } }) => void) | null;
     connect: () => void;
@@ -124,7 +142,7 @@ function installFakePcmAudioContext() {
 
   class FakeAudioContext {
     sampleRate = 16_000;
-    state: AudioContextState = "running";
+    state: AudioContextState = suspended ? "suspended" : "running";
     destination = {};
     constructor() {
       processor = {
@@ -153,7 +171,7 @@ function installFakePcmAudioContext() {
     }
   }
 
-  Object.defineProperty(window, "AudioContext", { value: FakeAudioContext, configurable: true });
+  vi.stubGlobal("AudioContext", FakeAudioContext);
   return {
     pushAudio() {
       const input = new Float32Array(4096).fill(0.2);
@@ -325,6 +343,12 @@ describe("Remote & Multi-Host Voice Dictation", () => {
     try {
       notifyVoiceStatusUpdated(local, status);
       expect(peekVoiceDictationPlan(input)).toMatchObject({ kind: "host_model", candidate: { key: "local" } });
+      expect(peekLocalCaptureHint(input)?.candidate.client).toBe(local);
+      expect(peekLocalCaptureHint(owned)).toBeNull();
+      await resolveVoiceDictationPlan({ ...input, background: true });
+      expect(getRemote).not.toHaveBeenCalled();
+      notifyVoiceStatusUpdated(local, makeCloudVoiceStatus());
+      expect(peekLocalCaptureHint(input)).toBeNull();
       expect(peekVoiceDictationPlan(owned)).toBeNull();
       invalidateCachedVoiceStatus(local);
       const ownerPlan = resolveVoiceDictationPlan(owned);
@@ -433,6 +457,189 @@ describe("Remote & Multi-Host Voice Dictation", () => {
     remoteClient.dispose();
   });
 
+  it("shares the expired status refresh across pointer, keyboard focus and click without opening the mic early", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const local = makeVoiceStatus();
+    notifyVoiceStatusUpdated(client, local);
+    const probe = vi.spyOn(client, "getVoiceStatus").mockResolvedValue(local);
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+    installFakePcmAudioContext();
+    const { container, dispose } = renderComposer(client);
+    try {
+      invalidateCachedVoiceStatus(client);
+      const mic = screen.getByRole("button", { name: "语音输入" });
+      fireEvent.pointerOver(mic);
+      expect(probe).toHaveBeenCalledTimes(1);
+      fireEvent.focus(mic);
+      await waitFor(() => expect(peekCachedVoiceStatus(client)).toBe(local));
+      expect(getUserMedia).not.toHaveBeenCalled();
+      fireEvent.click(mic);
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(container.querySelector('.voice-dock[data-state="listening"]')).toBeTruthy());
+      expect(probe).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+      client.dispose();
+    }
+  });
+
+  it.each(["fresh", "expired", "cancel", "denied", "cloud"])(
+    "only prepares a verified local model during microphone setup (%s)",
+    async (scenario) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const local = makeVoiceStatus({ incrementalDictation: true });
+      notifyVoiceStatusUpdated(client, local);
+      const prepare = vi.fn(async () => true);
+      client.prepareVoiceDictation = prepare;
+      const transcribe = vi.spyOn(client, "transcribeVoiceAudio").mockResolvedValue({
+        text: "同步转写",
+        language: "zh",
+        durationMs: 42,
+        engine: "sherpa_onnx",
+        modelId: "sensevoice-small-int8",
+      });
+      let resolveStatus!: (status: LocalVoiceStatus) => void;
+      vi.spyOn(client, "getVoiceStatus").mockReturnValue(
+        new Promise((resolve) => {
+          resolveStatus = resolve;
+        }),
+      );
+      const stop = vi.fn();
+      let open!: (stream: MediaStream | PromiseLike<MediaStream>) => void;
+      const getUserMedia = vi.fn(
+        () =>
+          new Promise<MediaStream>((resolve) => {
+            open = resolve;
+          }),
+      );
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+      const audio = installFakePcmAudioContext();
+      const { container, ui, dispose, api } = renderComposer(client);
+      try {
+        expect(prepare).not.toHaveBeenCalled();
+        if (scenario !== "fresh") {
+          const clock = vi.spyOn(Date, "now").mockReturnValueOnce(Date.now() - 21_000);
+          notifyVoiceStatusUpdated(client, local);
+          clock.mockRestore();
+        }
+        act(() => {
+          expect(api.toggleVoiceDictation()).toBe(true);
+        });
+        expect(getUserMedia).toHaveBeenCalledOnce();
+        if (scenario !== "fresh") {
+          expect(prepare).not.toHaveBeenCalled();
+          if (scenario === "cancel") fireEvent.keyDown(window, { key: "Escape" });
+          if (scenario === "denied") {
+            await act(async () => open(Promise.reject(new DOMException("Denied", "NotAllowedError"))));
+          }
+          await act(async () => resolveStatus(scenario === "expired" ? local : makeCloudVoiceStatus()));
+          if (scenario !== "expired") {
+            if (scenario !== "denied") {
+              await act(async () => open({ getTracks: () => [{ stop }] } as unknown as MediaStream));
+              expect(stop).toHaveBeenCalledOnce();
+            }
+            const state = scenario === "cloud" ? "confirming" : scenario === "denied" ? "error" : "idle";
+            expect(container.querySelector(".voice-btn")?.getAttribute("data-voice-state")).toBe(state);
+            expect(prepare).not.toHaveBeenCalled();
+            expect(transcribe).not.toHaveBeenCalled();
+            return;
+          }
+        }
+        expect(prepare).toHaveBeenCalledOnce();
+        expect(transcribe).not.toHaveBeenCalled();
+        open({ getTracks: () => [{ stop }] } as unknown as MediaStream);
+        await waitFor(() => expect(container.querySelector('.voice-dock[data-state="listening"]')).toBeTruthy());
+        audio.pushAudio();
+        audio.pushAudio();
+        await waitFor(() =>
+          expect(container.querySelector(".composer-dictation-preview")?.textContent).toBe("同步转写"),
+        );
+        fireEvent.click(screen.getByRole("button", { name: "完成" }));
+        await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("同步转写"));
+        expect(prepare).toHaveBeenCalledOnce();
+        expect(transcribe).toHaveBeenCalledOnce();
+      } finally {
+        dispose();
+        client.dispose();
+      }
+    },
+  );
+
+  it.each(["finish", "recorder", "cancel", "cloud", "failure", "preview"])(
+    "buffers a local utterance while refreshing the expired preference (%s)",
+    async (action) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const local = makeVoiceStatus({ incrementalDictation: true, livePreviewReady: true });
+      const prepare = vi.fn(async () => true);
+      client.prepareVoiceDictation = prepare;
+      notifyVoiceStatusUpdated(client, local);
+      let finishProbe!: (status: LocalVoiceStatus | PromiseLike<LocalVoiceStatus>) => void;
+      const probe = vi.spyOn(client, "getVoiceStatus").mockReturnValue(
+        new Promise<LocalVoiceStatus>((resolve) => {
+          finishProbe = resolve;
+        }),
+      );
+      const preview = vi.fn<NonNullable<HostClient["previewVoiceDictation"]>>().mockResolvedValue("开头");
+      client.previewVoiceDictation = preview;
+      const transcribe = vi.spyOn(client, "transcribeVoiceAudio").mockResolvedValue({
+        text: "首句",
+        durationMs: 256,
+        language: "zh",
+        engine: "sherpa_onnx",
+        modelId: "sensevoice-small-int8",
+      });
+      const stop = vi.fn();
+      const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop }] }));
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+      const audio = installFakePcmAudioContext(action === "recorder");
+      if (action === "recorder") vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+      const { container, ui, dispose, api } = renderComposer(client);
+      try {
+        expect(getUserMedia).not.toHaveBeenCalled();
+        const clock = vi.spyOn(Date, "now").mockReturnValueOnce(Date.now() - 21_000);
+        notifyVoiceStatusUpdated(client, local);
+        clock.mockRestore();
+        act(() => {
+          expect(api.toggleVoiceDictation()).toBe(true);
+        });
+        expect(getUserMedia).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(container.querySelector('.voice-dock[data-state="listening"]')).toBeTruthy());
+        expect(probe).toHaveBeenCalledTimes(1);
+        audio.pushAudio();
+        expect(prepare).not.toHaveBeenCalled();
+        expect(preview).not.toHaveBeenCalled();
+        const finishEarly = action === "finish" || action === "recorder";
+        if (finishEarly) fireEvent.click(screen.getByRole("button", { name: "完成" }));
+        if (action === "cancel") fireEvent.keyDown(window, { key: "Escape" });
+        if (finishEarly || action === "cancel") await waitFor(() => expect(stop).toHaveBeenCalled());
+        expect(transcribe).not.toHaveBeenCalled();
+        await act(async () => {
+          if (action === "failure") finishProbe(Promise.reject(new Error("offline")));
+          else finishProbe(action === "cloud" ? makeCloudVoiceStatus() : local);
+        });
+        if (finishEarly) {
+          await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("首句"));
+          expect(transcribe).toHaveBeenCalledTimes(1);
+          const blob = transcribe.mock.calls[0]?.[0].audioBlob;
+          if (action === "recorder") expect(blob?.type).toBe("audio/webm");
+          else expect(blob?.size).toBe(44 + 4096 * 2);
+        } else if (action === "preview") {
+          await waitFor(() => expect(preview).toHaveBeenCalledTimes(1));
+        } else {
+          expect(stop).toHaveBeenCalled();
+          expect(transcribe).not.toHaveBeenCalled();
+          expect(preview).not.toHaveBeenCalled();
+          if (action === "cloud") expect(container.querySelector('.voice-dock[data-state="confirming"]')).toBeTruthy();
+          if (action === "failure") expect(screen.getByRole("alert")).toBeTruthy();
+        }
+      } finally {
+        dispose();
+        client.dispose();
+      }
+    },
+  );
+
   it("retains the recorded audio on remote transcription error and retries cleanly with binary audioBlob", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     invalidateCachedVoiceStatus(client);
@@ -455,22 +662,6 @@ describe("Remote & Multi-Host Voice Dictation", () => {
       configurable: true,
     });
 
-    class FakeMediaRecorder {
-      static isTypeSupported = () => true;
-      state = "inactive";
-      mimeType = "audio/webm";
-      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
-      onstop: (() => void) | null = null;
-      onerror: (() => void) | null = null;
-      start() {
-        this.state = "recording";
-      }
-      stop() {
-        this.state = "inactive";
-        this.ondataavailable?.({ data: new Blob(["recorded-audio"], { type: "audio/webm" }) });
-        this.onstop?.();
-      }
-    }
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
 
     const { ui, dispose } = renderComposer(client, { locale: "zh-CN" });
@@ -496,7 +687,7 @@ describe("Remote & Multi-Host Voice Dictation", () => {
     }
   });
 
-  it("cancels active recording cleanly with Escape without uploading audio", async () => {
+  it("cancels with Escape without uploading even when a closed inspector remains mounted", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     invalidateCachedVoiceStatus(client);
     vi.spyOn(client, "getVoiceStatus").mockResolvedValue(makeVoiceStatus());
@@ -509,23 +700,14 @@ describe("Remote & Multi-Host Voice Dictation", () => {
       },
       configurable: true,
     });
-    class FakeMediaRecorder {
-      static isTypeSupported = () => true;
-      state = "inactive";
-      mimeType = "audio/webm";
-      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
-      onstop: (() => void) | null = null;
-      onerror: (() => void) | null = null;
-      start() {
-        this.state = "recording";
-      }
-      stop() {
-        this.state = "inactive";
-      }
-    }
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
 
     const { dispose } = renderComposer(client, { locale: "zh-CN" });
+    const inspector = document.createElement("div");
+    inspector.setAttribute("role", "dialog");
+    inspector.setAttribute("inert", "");
+    inspector.setAttribute("aria-hidden", "true");
+    document.body.append(inspector);
     try {
       fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
       await waitFor(() => expect(screen.getByText("正在录音…")).toBeTruthy());
@@ -538,6 +720,7 @@ describe("Remote & Multi-Host Voice Dictation", () => {
       expect(stopTrack).toHaveBeenCalled();
       expect(transcribeSpy).not.toHaveBeenCalled();
     } finally {
+      inspector.remove();
       dispose();
       client.dispose();
     }
@@ -779,22 +962,6 @@ describe("Remote & Multi-Host Voice Dictation", () => {
       },
       configurable: true,
     });
-    class FakeMediaRecorder {
-      static isTypeSupported = () => true;
-      state = "inactive";
-      mimeType = "audio/webm";
-      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
-      onstop: (() => void) | null = null;
-      onerror: (() => void) | null = null;
-      start() {
-        this.state = "recording";
-      }
-      stop() {
-        this.state = "inactive";
-        this.ondataavailable?.({ data: new Blob(["saved-audio"], { type: "audio/webm" }) });
-        this.onstop?.();
-      }
-    }
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
 
     const { container, ui, dispose } = renderComposer(client, { locale: "zh-CN" });

@@ -3,10 +3,11 @@ import type { CloudSttPresetId, VoiceTranscribeResult } from "@ramulus/core";
 import type { PcmBlock } from "./audio-wav.ts";
 import { BYTES_PER_MS, type IncrementalDictation } from "./incremental-dictation.ts";
 
-// Keep the first request small enough for a caption to arrive during the first syllable,
-// while avoiding a request for every short AudioWorklet callback.
+const FIRST_CHUNK_BYTES = 160 * BYTES_PER_MS;
 export const CLOUD_LIVE_CHUNK_MS = 220;
 export const CLOUD_LIVE_CHUNK_BYTES = CLOUD_LIVE_CHUNK_MS * BYTES_PER_MS;
+// Same cap as local live previews, including room for base64 in DictationChunk.
+const MAX_CHUNK_BYTES = 4000 * BYTES_PER_MS;
 
 export interface CloudLiveDictationOptions {
   client: HostClient;
@@ -23,10 +24,9 @@ function createSessionId(): string | null {
 }
 
 /**
- * Keeps one Cloud Realtime preview session open for a recording. PCM is sent in
- * fixed 220ms deltas from index zero, so the Host can overlap its upstream WS
- * handshake with the beginning of speech. The original WAV remains owned by
- * the caller for recovery when this session cannot finalize.
+ * A single ordered request carries all available audio up to the chunk limit.
+ * Batch at send time so a slow Host cannot leave a queue of one RTT per 220 ms.
+ * The recorder retains the full WAV for recovery.
  */
 export function startCloudLiveDictation(options: CloudLiveDictationOptions): IncrementalDictation | null {
   const send = options.client.previewVoiceDictation;
@@ -36,20 +36,46 @@ export function startCloudLiveDictation(options: CloudLiveDictationOptions): Inc
 
   const controller = new AbortController();
   const { signal } = controller;
-  let buffer = new Uint8Array(0);
+  const blocks: PcmBlock[] = [];
+  let bytes = 0;
   let nextIndex = 0;
   let failed = false;
   let finished = false;
   let finishPromise: Promise<VoiceTranscribeResult | null> | null = null;
   let finalResponse = "";
   const startedAt = Date.now();
-  let queue: Promise<void> = Promise.resolve();
+  let flight: Promise<void> | undefined;
 
-  const enqueue = (pcm: Uint8Array, final: boolean) => {
+  function takeAudio() {
+    const pcm = new Uint8Array(Math.min(bytes, MAX_CHUNK_BYTES));
+    let count = 0;
+    let offset = 0;
+    for (const block of blocks) {
+      if (offset === pcm.length) break;
+      const take = Math.min(block.length, pcm.length - offset);
+      pcm.set(block.subarray(0, take), offset);
+      offset += take;
+      if (take === block.length) count++;
+      else {
+        blocks[count] = block.subarray(take);
+        break;
+      }
+    }
+    blocks.splice(0, count);
+    bytes -= pcm.length;
+    return pcm;
+  }
+
+  const pump = () => {
+    if (flight || failed || signal.aborted) return;
+    const threshold = nextIndex === 1 ? FIRST_CHUNK_BYTES : CLOUD_LIVE_CHUNK_BYTES;
+    if (nextIndex && !finished && bytes < threshold) return;
     const index = nextIndex++;
-    queue = queue
+    const pcm = takeAudio();
+    const final = finished && !bytes;
+    flight = Promise.resolve()
       .then(async () => {
-        if (failed || signal.aborted) return;
+        if (signal.aborted) return;
         const text = (await send({ session, index, pcm, final }, signal)).trim();
         if (signal.aborted) return;
         if (text) {
@@ -59,41 +85,30 @@ export function startCloudLiveDictation(options: CloudLiveDictationOptions): Inc
       })
       .catch(() => {
         failed = true;
+      })
+      .finally(() => {
+        flight = undefined;
+        if (!final) pump();
       });
   };
 
-  // Start the provider handshake as soon as the microphone session begins.
-  // The Host treats an empty non-final Cloud chunk as a prewarm request, so the
-  // first real PCM delta does not pay the WebSocket setup latency.
-  enqueue(new Uint8Array(0), false);
-
-  const drainFullChunks = () => {
-    while (buffer.byteLength >= CLOUD_LIVE_CHUNK_BYTES) {
-      enqueue(buffer.slice(0, CLOUD_LIVE_CHUNK_BYTES), false);
-      buffer = buffer.slice(CLOUD_LIVE_CHUNK_BYTES);
-    }
-  };
+  // Index zero opens the upstream socket while the microphone fills the first block.
+  pump();
 
   return {
     append(pcm: PcmBlock, _rms: number) {
       if (finished || failed || signal.aborted || pcm.byteLength === 0) return;
-      const merged = new Uint8Array(buffer.byteLength + pcm.byteLength);
-      merged.set(buffer, 0);
-      merged.set(pcm, buffer.byteLength);
-      buffer = merged;
-      drainFullChunks();
+      blocks.push(pcm);
+      bytes += pcm.byteLength;
+      pump();
     },
 
     finish() {
       if (finishPromise) return finishPromise;
       finished = true;
-      if (!failed && !signal.aborted) {
-        // An empty final delta commits an exact multiple of 220ms without
-        // replaying audio. A short tail is included in the final request.
-        enqueue(buffer, true);
-        buffer = new Uint8Array(0);
-      }
-      finishPromise = queue.then(() => {
+      pump();
+      finishPromise = (async () => {
+        while (flight) await flight;
         if (failed || signal.aborted || !finalResponse) return null;
         return {
           text: finalResponse,
@@ -104,14 +119,17 @@ export function startCloudLiveDictation(options: CloudLiveDictationOptions): Inc
           cloudProvider: options.provider,
           cloudModel: options.model,
         } satisfies VoiceTranscribeResult;
-      });
+      })();
       return finishPromise;
     },
 
     cancel() {
+      if (signal.aborted) return;
       finished = true;
       controller.abort();
-      if (discard) {
+      blocks.length = bytes = 0;
+      // A confirmed commit has already released the Host session.
+      if (discard && !finalResponse) {
         try {
           void discard(session).catch(() => {});
         } catch {

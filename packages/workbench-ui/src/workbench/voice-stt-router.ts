@@ -10,6 +10,9 @@ import { peekVoiceStatus, readVoiceStatus } from "./voice-status.ts";
 export { invalidateCachedVoiceStatus, notifyVoiceStatusUpdated } from "./voice-status.ts";
 
 const VOICE_STATUS_TTL_MS = 20_000;
+// An expired local preference is only a hint to buffer microphone input on
+// an explicit tap. Never use it to choose a transcription destination.
+const LOCAL_CAPTURE_HINT_MS = 5 * 60_000;
 
 export function peekCachedVoiceStatus(client: HostClient | null | undefined): LocalVoiceStatus | null {
   return client ? (peekVoiceStatus(client, VOICE_STATUS_TTL_MS)?.status ?? null) : null;
@@ -357,6 +360,16 @@ export function peekVoiceDictationPlan(input: {
   return plan.kind === "pending" ? null : plan;
 }
 
+export function peekLocalCaptureHint(input: Parameters<typeof peekVoiceDictationPlan>[0]) {
+  const { primary } = resolveVoiceHostCandidates(input);
+  if (!primary?.local || !primary.online || !primary.client.transcribeVoiceAudio) return null;
+  const status = peekVoiceStatus(primary.client, LOCAL_CAPTURE_HINT_MS)?.status;
+  if (!status || (status.config.sttProvider !== "local_model" && status.config.sttProvider !== "auto")) return null;
+  const readiness = inspectHostSttReadiness(status);
+  if (!readiness.ready || readiness.usesCloud) return null;
+  return { kind: "host_model" as const, candidate: primary, status, readiness };
+}
+
 /** Probe in parallel, awaiting only the preferences and higher-priority candidates needed for selection. */
 export async function resolveVoiceDictationPlan(input: {
   hostStore: HostStore;
@@ -365,16 +378,23 @@ export async function resolveVoiceDictationPlan(input: {
   hostKey?: string | undefined;
   hasBrowserSpeech: boolean;
   force?: boolean;
+  background?: boolean;
 }): Promise<ResolvedVoicePlan> {
   const { candidates, primary } = resolveVoiceHostCandidates(input);
   const options = input.force !== undefined ? { force: input.force } : undefined;
   const probes = new Map<string, Promise<LocalVoiceStatus | null>>();
-  for (const candidate of candidates) {
+  const probe = (candidate: VoiceHostCandidate) => {
+    if (probes.has(candidate.key)) return;
     // A backup may still be running after we return, including when a client throws synchronously.
     probes.set(
       candidate.key,
       primeHostVoiceStatus(candidate.client, options).catch(() => null),
     );
+  };
+  for (const candidate of candidates) {
+    // Opening an editor should not wake every connected Host. On an actual
+    // click keep parallel probes so a cold fallback never waits in series.
+    if (!input.background || candidate.local || candidate.key === primary?.key) probe(candidate);
   }
   const statuses = new Map<string, LocalVoiceStatus | null>();
   for (;;) {
@@ -385,19 +405,7 @@ export async function resolveVoiceDictationPlan(input: {
       hasBrowserSpeech: input.hasBrowserSpeech,
     });
     if (plan.kind !== "pending") return plan;
+    if (!probes.has(plan.key)) candidates.forEach(probe);
     statuses.set(plan.key, (await probes.get(plan.key)) ?? null);
-  }
-}
-
-/** Pre-warms voice status caches for active candidate Hosts in the background without blocking UI. */
-export function prewarmVoiceHosts(input: {
-  hostStore: HostStore;
-  workspaceId?: string | undefined;
-  hostId?: string | undefined;
-  hostKey?: string | undefined;
-}): void {
-  const { candidates } = resolveVoiceHostCandidates(input);
-  for (const cand of candidates) {
-    void primeHostVoiceStatus(cand.client);
   }
 }

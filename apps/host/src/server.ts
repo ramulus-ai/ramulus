@@ -6896,17 +6896,20 @@ export function createApp(
       throw err;
     }
   };
-  const workspaceRoot = (c: Context<HostEnv>) => {
-    const ws = localWorkspace(c.req.param("id") ?? "");
+  const workspaceRoot = (c: Context<HostEnv>, ws = repo.workspaceLocation(c.req.param("id") ?? "")) => {
     const grant = grantOf(c);
-    if (!ws || !allowedWorkspace(c, host, ws.id) || (grant && !usableWorkspace(host, grant, ws.id))) {
+    if (
+      ws?.hostId !== host.hostId ||
+      !allowedWorkspace(c, host, ws.id) ||
+      (grant && !usableWorkspace(host, grant, ws.id))
+    ) {
       throw new FileAccessError(404, "Workspace not found");
     }
     return ws.path;
   };
-  const writableWorkspaceRoot = (c: Context<HostEnv>) => {
+  const writableWorkspaceRoot = (c: Context<HostEnv>, ws = repo.workspaceLocation(c.req.param("id") ?? "")) => {
     const grant = grantOf(c);
-    const root = workspaceRoot(c);
+    const root = workspaceRoot(c, ws);
     if (grant && !grant.capabilities.includes("operate")) {
       throw new FileAccessError(403, "Device grant does not include permission to modify files in this workspace", {
         code: "forbidden",
@@ -7348,7 +7351,7 @@ export function createApp(
   });
   app.on(["GET", "HEAD"], "/api/workspaces/:id/attachments/hash/:sha256", (c) => {
     const wsId = c.req.param("id");
-    if (!localWorkspace(wsId) || !allowedWorkspace(c, host, wsId)) {
+    if (repo.workspaceLocation(wsId)?.hostId !== host.hostId || !allowedWorkspace(c, host, wsId)) {
       return fail(c, 404, "not_found", "Workspace not found");
     }
     const ref = host.attachments.findByHash(wsId, c.req.param("sha256"));
@@ -7395,7 +7398,7 @@ export function createApp(
 
   app.post("/api/workspaces/:id/attachments", limitBody(ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
-    const ws = host.repo.workspace(wsId);
+    const ws = repo.workspaceLocation(wsId);
     if (!ws || ws.archived)
       return fail(
         c,
@@ -7403,7 +7406,7 @@ export function createApp(
         ws?.archived ? "archived" : "not_found",
         ws?.archived ? "Workspace is archived" : "Workspace not found",
       );
-    writableWorkspaceRoot(c);
+    writableWorkspaceRoot(c, ws);
     if (isMultipart(c)) {
       const form = await c.req.formData().catch(() => null);
       if (!form) return fail(c, 400, "bad_request", "Unable to parse upload form");

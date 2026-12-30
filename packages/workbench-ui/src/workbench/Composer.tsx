@@ -1073,7 +1073,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     };
   }, [p.target, ui, updateMaterials]);
 
-  const LOCAL_HASH_DEDUPE_MIN_BYTES = 4 * 1024 * 1024;
   type UploadMaterial = Extract<DraftMaterial, { kind: "image" | "file" | "capture" }>;
   const uploadMaterial = useCallback(
     async (mat: UploadMaterial, picked?: File) => {
@@ -1200,12 +1199,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         }
         if (!connected()) return;
         let ref: AttachmentRef | null = null;
-        // The Host deduplicates on POST. Avoid the extra serial probe on small local media.
-        if (
-          mat.kind === "image" &&
-          (!isLocal || processed.size > LOCAL_HASH_DEDUPE_MIN_BYTES) &&
-          api.host.client.checkAttachmentByHash
-        ) {
+        // POST verifies and deduplicates the bytes. Only probe first to avoid a remote transfer.
+        if (mat.kind === "image" && !isLocal && api.host.client.checkAttachmentByHash) {
           ref = await api.host.client.checkAttachmentByHash(p.workspaceId, processed.sha256, signal).catch(() => null);
         }
         if (!active() || !connected()) return;
