@@ -2226,7 +2226,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (Math.abs(e.deltaY) <= 4 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (e.ctrlKey || Math.abs(e.deltaY) <= 4 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       if (el.dataset.restoringAnchor === "true" || el.dataset.prependSettling === "true") return;
       // Scroll tracking already checks nested elements. Only repeat those
       // layout reads here when a gesture could actually request another page.
@@ -2257,11 +2257,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
     const onTouchStart = (e: TouchEvent) => {
       const touch = e.touches[0];
-      if (!touch || el.scrollTop > 4 || !autoPagingRef.current.canLoadOlder) {
+      if (!touch || e.touches.length !== 1 || el.scrollTop > 4 || !autoPagingRef.current.canLoadOlder) {
         pullStartY = null;
         pullStartX = null;
         pullArmed = false;
         pullReady = false;
+        resetPullVisual();
         return;
       }
       pullStartY = touch.clientY;
@@ -2304,8 +2305,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         if (nextReady) triggerHaptic(api.platform, api.ui, "selection");
       }
     };
-    const onTouchEnd = () => {
-      const shouldTrigger = pullArmed && pullReady && autoPagingRef.current.canLoadOlder;
+    const onTouchEnd = (event: TouchEvent) => {
+      const shouldTrigger = event.type === "touchend" && pullArmed && pullReady && autoPagingRef.current.canLoadOlder;
       pullStartY = null;
       pullStartX = null;
       pullArmed = false;

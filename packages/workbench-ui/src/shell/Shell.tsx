@@ -376,12 +376,12 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const leftFromPeekRef = useRef(false);
   const rightFromPeekRef = useRef(false);
   const stageRef = useRef<HTMLElement>(null);
+  // Workbench tabs restore their own reading position before paint. Sliding
+  // that viewport on every switch looks like an extra scroll after restore.
   useSelectionReveal(
     stageRef,
-    !seats.compact && (destId === "workbench" || destId === "companion") ? key : null,
-    destId === "companion"
-      ? '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .companion-talk-stage > .companion-stream-host'
-      : '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .conv > .scroll-stage',
+    !seats.compact && destId === "companion" ? key : null,
+    '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .companion-talk-stage > .companion-stream-host',
   );
   const hdLeftRowRef = useRef<HTMLDivElement>(null);
   const hdRightInRef = useRef<HTMLDivElement>(null);

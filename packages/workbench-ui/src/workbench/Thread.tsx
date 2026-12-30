@@ -5407,7 +5407,7 @@ const VirtualizedThreadUnits = forwardRef<
   const first = vItems[0];
   const last = vItems.at(-1);
   const tail = units.at(-1);
-  const liveTail = pinned && last?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
+  const followingTail = pinned && last?.index === units.length - 1;
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
   // The final reply replaces the live row before the group finishes
@@ -5477,12 +5477,10 @@ const VirtualizedThreadUnits = forwardRef<
         }
       }}
       style={{
-        // Live previews and closing disclosures shrink between virtual measurements.
-        // Let the mounted tail set the bottom while the thread follows it.
-        minHeight:
-          liveTail || indexes === foldWindow || (foldWindow && pinned && last?.index === units.length - 1)
-            ? undefined
-            : minHeight,
+        // Once the tail is mounted, its rows already set the exact bottom.
+        // An overestimated floor would show a gap on entry or tab reveal
+        // until the next measurement, then move the whole reply down.
+        minHeight: followingTail || indexes === foldWindow ? undefined : minHeight,
         paddingTop: Math.max(0, before),
         paddingBottom: after,
       }}
