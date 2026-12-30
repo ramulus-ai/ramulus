@@ -1,5 +1,5 @@
 import { CommandOutcomeUnknownError, createHostStore, HostRequestError, type HostSourceSummary } from "@ramulus/client";
-import type { Agent, AttachmentRef, FileContent, GraphDag, Item, Turn } from "@ramulus/core";
+import type { Agent, AttachmentRef, FileContent, FileEntry, GraphDag, Item, Turn } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect, useState } from "react";
@@ -1547,6 +1547,52 @@ describe("Pillar 2 — GraphView, DiffView & FileView weak-network resilience", 
 
     await waitFor(() => expect(container.textContent).toContain("Keep editing offline"));
     client.dispose();
+  });
+
+  it("shows the first directory response during continuous writes and coalesces a trailing refresh", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const responses: ((entries: FileEntry[]) => void)[] = [];
+    const list = vi.spyOn(client, "listFiles").mockImplementation(
+      () =>
+        new Promise<FileEntry[]>((resolve) => {
+          responses.push(resolve);
+        }),
+    );
+    let host: ReturnType<typeof createHostStore> | undefined;
+    render(
+      <Harness client={client} onReady={({ store }) => (host = store)}>
+        <FilesPanel
+          wsId="w-renderer"
+          wsPath="/work"
+          archived={false}
+          unavailable={null}
+          activeFilePath={null}
+          overlay={false}
+          visible
+        />
+      </Harness>,
+    );
+    try {
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+      vi.useFakeTimers();
+      await act(async () => {
+        if (!host) throw new Error("Host store did not mount");
+        for (let i = 0; i < 4; i++) {
+          host.invalidateWorkspaceFiles?.("w-renderer", ["build.log"]);
+          await vi.advanceTimersByTimeAsync(300);
+        }
+      });
+      expect(list.mock.calls[0]?.[2]?.aborted).toBe(false);
+      expect(list).toHaveBeenCalledTimes(1);
+      await act(async () => responses[0]!([{ name: "src", path: "src", kind: "dir", size: null }]));
+      expect(screen.getByRole("treeitem", { name: "src" })).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(2);
+      await act(async () => responses[1]!([{ name: "build.log", path: "build.log", kind: "file", size: 5 }]));
+      expect(screen.getByRole("treeitem", { name: "build.log" })).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(2);
+    } finally {
+      client.dispose();
+    }
   });
 
   it("refreshes just the affected directory once after a local file mutation", async () => {
