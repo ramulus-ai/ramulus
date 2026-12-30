@@ -3008,15 +3008,22 @@ function Live({
   const t = useT();
   const a = useSettledActivity(e.activity);
   const showReconnect = useDelayedPending(reconnecting, LIVE_MIN_DWELL_MS);
-  // A held phase may outlive its tool. Don't borrow the next phase's
-  // visibility flag and flash the old path again between calls.
-  const processId = e.detailProcessId;
+  // Keep an already visible command with its settled verb through short gaps.
+  // Its own group still controls disclosure, even after the next call arrives.
+  const current = a === e.activity;
+  const [visibleTool, setVisibleTool] = useState<{ processId: string | undefined } | null>(null);
+  const processId = current ? e.detailProcessId : visibleTool?.processId;
   const processOpen = useUi(
     (s) =>
       processId &&
       (s.open[threadOpenKey(e.turn.agentId, processId)] ?? (!e.computerLive && s.prefs.autoExpandToolGroups)),
   );
-  const showDetail = a === e.activity && !e.detailVisibleAbove && !processOpen;
+  const showDetail = !processOpen && (current ? !e.detailVisibleAbove : visibleTool !== null);
+  if (a.kind === "tool" && showDetail && !showReconnect) {
+    if (!visibleTool || visibleTool.processId !== processId) setVisibleTool({ processId });
+  } else if (visibleTool) {
+    setVisibleTool(null);
+  }
   const reasoning = useStreamingItem(e.reasoning, a.kind === "thinking");
   const waiting = showReconnect || a.kind === "approval" || a.kind === "question";
   const replying = a.kind === "replying";
@@ -3113,7 +3120,6 @@ function Live({
       </span>
       {hasStats ? (
         <span className="live-digest" aria-hidden="true">
-          <span className="live-digest-sep">·</span>
           <span>{t("live.stepsDone", { n: e.stats.stepCount })}</span>
           {hasDiff ? (
             <span className="diffn">
@@ -3121,6 +3127,7 @@ function Live({
               {e.stats.diffStats.del > 0 ? <span className="m">−{e.stats.diffStats.del}</span> : null}
             </span>
           ) : null}
+          <span className="live-digest-sep">·</span>
         </span>
       ) : null}
       {replying || showReconnect ? null : <Elapsed since={e.startedAt} cls="el" />}

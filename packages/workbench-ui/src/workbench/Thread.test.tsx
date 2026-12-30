@@ -1532,9 +1532,17 @@ describe("Conversation stream surface", () => {
       expect(container.querySelector(".live-activity")).toBe(activity);
       expect(container.querySelector(".live-mark")).toBe(iconSlot);
       expect(container.querySelector(".live-mark .ti-read")).toBeTruthy();
+      const idleItems = toolItems.map((it) => (it.kind === "tool_call" ? { ...it, status: "completed" as const } : it));
       if (!autoExpandToolGroups) {
-        expect(activity?.querySelector(".live-detail")?.textContent).toBe("src/workbench/Thread.tsx");
+        const detail = activity?.querySelector(".live-detail");
+        expect(detail?.textContent).toBe("src/workbench/Thread.tsx");
+        // The closed group leaves its detail in the strip until the whole action changes.
+        renderItems(idleItems);
+        act(() => vi.advanceTimersByTime(250));
+        expect(activity?.querySelector(".live-detail")).toBe(detail);
         fireEvent.click(header);
+        expect(activity?.querySelector(".live-detail")).toBeNull();
+        renderItems(toolItems);
         expect(header.parentElement?.hasAttribute("data-promoting")).toBe(false);
       }
       const toolRow = container.querySelector('.proc-body .tool-wrap[data-find-entry="tc1"]');
@@ -1548,7 +1556,6 @@ describe("Conversation stream surface", () => {
       const orbit = container.querySelector(".work-head .ti-cluster.is-live > .ti-orbit");
       const readIcon = iconSlot?.querySelector(".ti-read");
       expect(orbit).toBeTruthy();
-      const idleItems = toolItems.map((it) => (it.kind === "tool_call" ? { ...it, status: "completed" as const } : it));
       renderItems(idleItems);
       expect(container.querySelector(".work-head .ti-orbit")).toBe(orbit);
       expect(iconSlot?.querySelector(".ti-read")).toBe(readIcon);
