@@ -3349,6 +3349,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .get(agentId, turnId)?.n ?? 0
     );
   }
+  /** Consume synchronously inside a read transaction. A budgeted read can stop mid-turn. */
+  *iterateTurnItems(agentId: string, turnId: string): Generator<Item> {
+    const statement = this.db.stmt<[string, string], DataRow>(
+      "SELECT data FROM items WHERE agent_id = ? AND turn_id = ? ORDER BY json_extract(data, '$.order')",
+    );
+    for (const row of statement.iterate(agentId, turnId)) {
+      const item = this.parseRow<Item>(row, "items");
+      if (item) yield item;
+    }
+  }
   itemsForTurns(agentId: string, turnIds: readonly string[], includePendingFollowUps = true): Item[] {
     if (turnIds.length === 0) {
       return includePendingFollowUps ? this.pendingFollowUps(agentId) : [];

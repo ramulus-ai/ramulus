@@ -214,6 +214,7 @@ import {
   type WorkspaceChangesStreamEvent,
   type WorktreeDiscoveryStreamEvent,
 } from "@ramulus/core";
+import type { HangWatchdogHandle } from "@ramulus/host-service/hang-watchdog";
 import type { MaintenancePort } from "@ramulus/host-service/runtime";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -288,6 +289,7 @@ import {
   visibleSpec,
   visibleWorkspace,
 } from "./connections/scope.ts";
+import { compactConversationPage } from "./conversation-page.ts";
 import { checkCommandPolicy, checkRoutePolicy, emitHostAudit } from "./extensions/policy-guard.ts";
 import { registerHistoryRoutes } from "./history-routes.ts";
 import type { HostInstance } from "./host.ts";
@@ -1250,6 +1252,7 @@ export function createApp(
   options: {
     relay?: boolean;
     agentSocket?: boolean;
+    hangWatchdog?: Pick<HangWatchdogHandle, "withBlockingCall"> | null;
     maintenance?: MaintenancePort;
     previousAsset?: (root: string, relative: string) => Promise<Buffer | null>;
   } = {},
@@ -6585,7 +6588,7 @@ export function createApp(
       }
     }
 
-    const payload = repo.db.transaction(() => {
+    const readConversation = repo.db.transaction(() => {
       const currentSeq = repo.lastSeq();
       if (
         aroundTurn === undefined &&
@@ -6694,7 +6697,17 @@ export function createApp(
       }
       if (scopedAgent) page = { ...page, turns: page.turns.map(turnWithoutAccounts) };
       const includePendingFollowUps = beforeTurn === undefined && !page.hasNewer;
-      let items = projectReadItems(
+      if (compact && maxBytes !== undefined && page.turns.length > 1) {
+        const slice = compactConversationPage(host, id, page, anchor, maxBytes, includePendingFollowUps);
+        const preSerializedBody =
+          `{"agentId":${JSON.stringify(id)},"turns":[${slice.turnJson.join(",")}],"items":[${slice.itemJson.join(",")}]` +
+          (includeAgent ? `,"agent":${JSON.stringify(agent)}` : "") +
+          `,"hasMore":${slice.hasMore},"oldestTurnIndex":${JSON.stringify(slice.oldestTurnIndex)}` +
+          `,"hasNewer":${slice.hasNewer},"newestTurnIndex":${JSON.stringify(slice.newestTurnIndex)}` +
+          `,"seq":${currentSeq}}`;
+        return { preSerializedBody, seq: currentSeq };
+      }
+      const items = projectReadItems(
         host.runtimeItemsForTurns(
           id,
           page.turns.map((t) => t.id),
@@ -6702,102 +6715,24 @@ export function createApp(
         ),
         { compact },
       );
-      let preSerializedBody: string | null = null;
-      if (compact && maxBytes !== undefined && page.turns.length > 1) {
-        // Serialize each item and turn once to measure UTF-8 byte sizes, then reuse those strings
-        // for the HTTP response instead of letting `c.json()` run a second full `JSON.stringify`.
-        const itemJson = items.map((item) => JSON.stringify(item));
-        const turnJson = page.turns.map((turn) => JSON.stringify(turn));
-        const bytesByTurn = new Map<string, number>();
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          const raw = itemJson[i];
-          if (!item || raw === undefined) continue;
-          bytesByTurn.set(item.turnId, (bytesByTurn.get(item.turnId) ?? 0) + Buffer.byteLength(raw));
-        }
-        const sizes = page.turns.map(
-          (turn, idx) => Buffer.byteLength(turnJson[idx] ?? "") + (bytesByTurn.get(turn.id) ?? 0),
-        );
-        let start = anchor;
-        let end = anchor;
-        let remaining = maxBytes - (sizes[anchor] ?? 0);
-        while (remaining > 0) {
-          const older = sizes[start - 1] ?? Infinity;
-          const newer = sizes[end + 1] ?? Infinity;
-          if (older > remaining && newer > remaining) break;
-          if (older <= remaining && (newer > remaining || anchor - start <= end - anchor)) {
-            start--;
-            remaining -= older;
-          } else {
-            end++;
-            remaining -= newer;
-          }
-        }
-        let keptTurnJson = turnJson;
-        let keptItemJson = itemJson;
-        if (start > 0 || end + 1 < page.turns.length) {
-          const sliced = page.turns.slice(start, end + 1);
-          keptTurnJson = turnJson.slice(start, end + 1);
-          const keptTurnIds = new Set(sliced.map((t) => t.id));
-          page = {
-            turns: sliced,
-            hasMore: page.hasMore || start > 0,
-            hasNewer: page.hasNewer || end + 1 < page.turns.length,
-            oldestTurnIndex: sliced[0]?.index ?? page.oldestTurnIndex,
-            newestTurnIndex: sliced.at(-1)?.index ?? page.newestTurnIndex,
-          };
-          const keepPending = beforeTurn === undefined && !page.hasNewer;
-          const nextItems: typeof items = [];
-          const nextItemJson: string[] = [];
-          for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            const raw = itemJson[i];
-            if (!item || raw === undefined) continue;
-            if (
-              keptTurnIds.has(item.turnId) ||
-              (keepPending && item.kind === "follow_up" && item.status === "pending")
-            ) {
-              nextItems.push(item);
-              nextItemJson.push(raw);
-            }
-          }
-          items = nextItems;
-          keptItemJson = nextItemJson;
-        }
-        preSerializedBody =
-          `{"agentId":${JSON.stringify(id)},"turns":[${keptTurnJson.join(",")}],"items":[${keptItemJson.join(",")}]` +
-          (includeAgent ? `,"agent":${JSON.stringify(agent)}` : "") +
-          `,"hasMore":${page.hasMore},"oldestTurnIndex":${JSON.stringify(page.oldestTurnIndex)}` +
-          `,"hasNewer":${page.hasNewer},"newestTurnIndex":${JSON.stringify(page.newestTurnIndex)}` +
-          `,"seq":${currentSeq}}`;
-      }
-      return {
-        preSerializedBody,
-        payload: {
-          agentId: id,
-          turns: page.turns,
-          items,
-          ...(includeAgent ? { agent } : {}),
-          hasMore: page.hasMore,
-          oldestTurnIndex: page.oldestTurnIndex,
-          hasNewer: page.hasNewer,
-          newestTurnIndex: page.newestTurnIndex,
-          seq: currentSeq,
-        },
-      };
-    })();
-    const resolvedPayload = "payload" in payload ? payload.payload : payload;
-    const preSerialized = "preSerializedBody" in payload ? payload.preSerializedBody : null;
+      return { agentId: id, ...page, items, ...(includeAgent ? { agent } : {}), seq: currentSeq };
+    });
+    const payload = options.hangWatchdog
+      ? options.hangWatchdog.withBlockingCall(
+          compact && maxBytes !== undefined ? "host.conversation.compactPage" : "host.conversation.read",
+          () => readConversation(),
+        )
+      : readConversation();
     if (convEtag) {
       c.header("etag", convEtag);
-      c.header("x-ramulus-seq", String(resolvedPayload.seq));
+      c.header("x-ramulus-seq", String(payload.seq));
       c.header("cache-control", "private, no-cache");
     }
-    if (preSerialized !== null) {
+    if ("preSerializedBody" in payload) {
       c.header("content-type", "application/json; charset=UTF-8");
-      return c.body(preSerialized, 200);
+      return c.body(payload.preSerializedBody, 200);
     }
-    return c.json(resolvedPayload);
+    return c.json(payload);
   });
 
   app.get("/api/agents/:id/items/:itemId", (c) => {
