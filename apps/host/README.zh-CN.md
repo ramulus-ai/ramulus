@@ -50,6 +50,8 @@ Host 发现兼容的本地 SDK 镜像后，用 `avdmanager` 创建全新设备�
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 主机在提交受信操作前复核有效授权和目标。密钥库保存公钥凭证和有限的审计记录。以 `RAMULUS_DEVICE_MANAGEMENT=0` 重启可关闭受信管理并保留配对。
 
+文件预览和已存附件的完整及区间响应直接使用已授权的文件句柄。每次消费请求最多读取 64 KiB，首次拉取前不预读正文。即使尚未开始读取，终止或取消请求也会释放句柄。文件缩短到请求终点之前时，传输失败。摘要校验可能在正文开始传输之前单独读取文件。
+
 已认证的非计量 Relay 会话启用穿透时，可在符合条件的附件和工作区预览区间 GET 上发送 `Want-Repr-Digest: sha-256=10`。Host 返回整个文件的 [RFC 9530 表示摘要](https://www.rfc-editor.org/rfc/rfc9530#section-3)。附件使用入库时的摘要。工作区预览按需从已授权的文件句柄分块读取，每块 64 KiB，发送前再次检查文件元数据和授权。普通读取不增加文件扫描。
 
 Node Host 可在已认证的 WebSocket 身份应答中声明支持更小的上传回补批次。对每个明确提出请求的文件流，Host 在开始读取请求体时检查当前 Relay 计量策略。计量链路、无法判断或旧客户端使用普通回补。此优化不更改文件大小上限、授权、撤权或存储校验。
@@ -69,6 +71,12 @@ Node Host 可在已认证的 WebSocket 身份应答中声明支持更小的上�
 浏览器 Peer Relay 要求目标 Node Host 和对应的 Relay 同时设置 `RAMULUS_RELAY_PEER_WEBRTC=1`，并使用数字 IPv4 UDP 地址。仅已配对的 WebSocket 可以协商专用 Noise 通道。Host 向该 Relay 注册双方的临时 ICE 凭据，仅接受配置地址作为远端候选。直连会等数据通道打开后再绑定 DTLS 身份，并声明 64 KiB 接收上限。
 
 主 Relay 和 `RAMULUS_RELAY_ADDITIONAL_URLS` 可为同一台 Host 服务。当前配置在这些入口之间共用一对凭据，请只配置同一管理方信任范围内的入口。仅主入口公布配置的 UDP 和浏览器 ICE 地址。对等 Host 启用期间会比较已验证的区域路径，停用后停止探测。
+
+注册状态优先采用在线的主区，主区断开时采用首个在线备用区。每个请求按实际进入的注册连接判断计量档与配额。未知、免费或额度紧张时使用保守的信用批次与媒体限制。存量流不能继承后续连接提升的权限。公共 webhook 与邀请地址探测只走主区。备用区反复被取代后暂停注册，重新加载配置后才会再试。
+
+隔离的 Node 试验可将 `RAMULUS_RELAY_EGRESS` 设为 `observe`、`fair`、`pace` 或 `adaptive`。对等 Host 可分别启用 `RAMULUS_RELAY_UPLOAD_PACING=1` 与 `RAMULUS_RELAY_STANDBY=1`。默认均关闭。可调用 `host.peers.withdrawUploadPacing()` 或 `host.peers.withdrawRelayStandby()` 撤回本次运行中的相应对等连接策略。Node 注册句柄还可调用 `withdrawSecondary(index)` 停用单个备用区，通过 `regionEgressStats()` 查看分区统计。启用前请阅读[试验与恢复指南](../../docs/zh-CN/architecture/relay-modernization.md#注册连接试验)。
+
+Host 按实际接入的注册连接绑定 Relay 请求。客户端提交的请求头无法指定计量档。注册断开、换代或失去非计量资格时，该请求的额外权限立即失效。已连接的 Computer HTTP 查看端会原地切换到 Relay Lite，停用音频并降低关键帧频率，其他注册连接保持各自的媒体策略。恢复非计量档后，只有新请求能获得新权限。
 
 浏览器向有权读取会话所在工作区的查看者发送允许丢弃的 `browser-cursor` SSE 帧。只有成功且位置已知的 Agent 动作才会产生光标帧。Host 不在帧中传递选择器、按键或表单值。电脑控制通过原生控制套接字单独传递光标显示信息，控制权结束时收回光标。
 

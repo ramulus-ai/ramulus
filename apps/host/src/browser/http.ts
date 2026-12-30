@@ -19,6 +19,7 @@ import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { AgentPrincipal } from "../application/agents/access.ts";
+import { relayBudgetSignal } from "../connections/relay-regions.ts";
 import type { HostInstance } from "../host.ts";
 import { type BrowserActor, BrowserError } from "./coordinator.ts";
 
@@ -436,12 +437,15 @@ export function browserHttpRoutes(host: HostInstance, relay = false): Hono<Brows
     if (actor.kind !== "device" || !grant) {
       return fail(c, 403, "forbidden", "Browser HTTP streaming requires a paired device");
     }
-    const allowed = () => !relay || !host.remoteAccess.isFreeRelayTier();
+    const allowed = () => !relay || !host.remoteAccess.isFreeRelayTier(c.req.raw);
     c.header("cache-control", "no-store");
     if (!allowed() || c.req.method === "HEAD") return c.body(null, 204);
     const revoked = new AbortController();
     const release = host.devices.watch(grant, () => revoked.abort());
-    const signal = AbortSignal.any([c.req.raw.signal, revoked.signal]);
+    // A stalled pull may never call allowed() again. Release the capture
+    // on a policy change even when the viewer has no receive credit.
+    const budget = relay ? relayBudgetSignal(c.req.raw) : undefined;
+    const signal = AbortSignal.any([c.req.raw.signal, revoked.signal, ...(budget ? [budget] : [])]);
     try {
       const stream = await browser.openHttpStream(c.req.param("id"), actor, signal, allowed, release, relay);
       if (!stream) {

@@ -44,6 +44,8 @@ HTML、Markdown（含 MDX）、SVG、JSON、CSV 和 TSV 预览响应可携带 `F
 
 `Routes.genuiAssetDownloadTicket` 通过 GenUI 卡片和资源键定位音视频原件，沿用工作区文件的下载上限和票据结构。
 
+`RelayRuntimeStatus.regions` 是可选的注册诊断列表，按配置顺序列出本地序号、连接代次、状态、边缘测量、计量档和配额。被取代的备用注册可能处于暂停状态。旧 Host 可以省略该字段。不得用诊断列表选择凭据、推断权限或生成新地址。
+
 `HostProofRelayCapabilities.unmeteredReprDigest` 用于声明已配对的非计量 Relay 会话的可选能力。符合条件的区间 GET 使用 `RELAY_RESUME_DIGEST_PREFERENCE` 请求完整内容的 SHA-256 `Repr-Digest`。大小限制按整个文件计算（1 至 5 MiB），需要已收到部分内容且剩余超过四分之一。
 
 `HostProofRelayCapabilities.peerRelayUdpRtc` 在已验证的会话中声明原生 UDP 试点能力。`RPD1` 数据报的角色字段标识当前这一跳的端点。每个方向用独立的 256 包窗口去重。丢包时保留绑定，由内层传输协议负责恢复。Relay 和两端分别签署不同的挑战消息。关闭签名通过验证后，该绑定在到期前不能复用。

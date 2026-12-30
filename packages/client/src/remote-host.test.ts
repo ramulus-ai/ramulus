@@ -3769,6 +3769,33 @@ describe("regional Relay handoff", () => {
     expect(probes.slice().sort()).toEqual([0, 0, 1, 1]);
     expect(echo).toHaveBeenCalledTimes(2);
   });
+  it.each([
+    [50, 31, false], // One millisecond short of the absolute gain.
+    [50, 30, true],
+    [90, 61, false], // Enough milliseconds, but less than one third.
+    [90, 60, true],
+    [60, 40, true], // Both boundaries inclusive.
+  ] as const)("requires both regional gains at %i ms vs %i ms", async (base, candidate, switches) => {
+    const { conn, read, replies, handoffs, echo } = await fixture();
+    conn.setNatTraversal(false);
+    replies.splice(0, 2, base, candidate);
+    await conn.recheck(false);
+    await vi.advanceTimersByTimeAsync(1700);
+    if (switches) await vi.waitFor(() => expect(handoffs).toHaveBeenCalledOnce());
+    expect(await read()).toBe(switches ? 1 : 0);
+    expect(handoffs).toHaveBeenCalledTimes(switches ? 1 : 0);
+    expect(echo).toHaveBeenCalledTimes(switches ? 2 : 0);
+  });
+  it("cancels the comparison when a second sample loses the minimum gain", async () => {
+    const { conn, read, replies, handoffs, echo } = await fixture();
+    replies.splice(0, 2, 60, 40);
+    await conn.recheck(false);
+    replies.splice(0, 2, 60, 41);
+    await vi.advanceTimersByTimeAsync(1700);
+    expect(await read()).toBe(0);
+    expect(handoffs).not.toHaveBeenCalled();
+    expect(echo).not.toHaveBeenCalled();
+  });
   it("uses three paired proofs on a legacy Host without mux ping", async () => {
     const { conn, probes, echo, handoffs } = await fixture("auto", 2, false);
     await conn.recheck(false);

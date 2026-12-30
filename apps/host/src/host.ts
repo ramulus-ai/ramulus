@@ -1851,6 +1851,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   });
   let orchestrationRef: OrchestrationService | null = null;
   const peers = new PeerHostManager({
+    relayStandby: env.RAMULUS_RELAY_STANDBY === "1",
+    responsiveDuplex: env.RAMULUS_RELAY_UPLOAD_PACING === "1",
     traversal: { endpoint: env.RAMULUS_RELAY_PEER_UDP_ENDPOINT, policy: () => remoteAccess.natTraversalSignal },
     repo,
     executors,

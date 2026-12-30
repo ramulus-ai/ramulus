@@ -51,6 +51,7 @@ import {
   pingRelayHost,
   probeRelayFetch,
   relayPublicKey,
+  relaySessionLifetime,
   suspendRelayFetch,
   waitForRelayFetchIdle,
 } from "@ramulus/relay-transport";
@@ -151,6 +152,8 @@ function grantAllowsDispatchWorkspace(
 }
 
 export interface PeerHostManagerOptions {
+  relayStandby?: boolean;
+  responsiveDuplex?: boolean;
   repo: CommandStore;
   executors: Executors;
   hostId: string;
@@ -207,6 +210,7 @@ async function loadOrCreatePeerRelayKey(peersDir: string): Promise<string> {
 export function createMemoizedPeerRouteFetch(
   peersDir: string,
   traversal?: PeerHostManagerOptions["traversal"],
+  responsiveDuplex: boolean | AbortSignal = false,
 ): RouteFetch {
   let keyPromise: Promise<string> | null = null;
   const getPrivateKey = () => {
@@ -237,6 +241,7 @@ export function createMemoizedPeerRouteFetch(
       resolved ??= getPrivateKey()
         .then((privateKey) =>
           createRelayFetch({
+            responsiveDuplex,
             relayUrl: route.origin,
             hostId,
             hostPublicKey: route.hostPublicKey,
@@ -271,6 +276,7 @@ export function createMemoizedPeerRouteFetch(
     if (!send) return;
     return {
       connected: () => getRelayFetchTelemetry(send)?.connected === true,
+      lifetime: () => relaySessionLifetime(send),
       pacingLegacyDownloads: () => getRelayFetchTelemetry(send)?.pacingLegacyDownloads === true,
       probe: (ms) => probeRelayFetch(send, ms),
       ping: (ms) => pingRelayHost(send, ms),
@@ -310,6 +316,17 @@ export function createMemoizedPeerRouteFetch(
 }
 
 export class PeerHostManager {
+  private relayStandby: boolean;
+  private readonly uploadPolicy = new AbortController();
+
+  withdrawUploadPacing() {
+    this.uploadPolicy.abort();
+  }
+
+  withdrawRelayStandby() {
+    this.relayStandby = false;
+    for (const peer of this.peers.values()) peer.connection.setRelayStandby(false);
+  }
   private readonly repo: CommandStore;
   private readonly executors: Executors;
   private readonly hostId: string;
@@ -340,6 +357,7 @@ export class PeerHostManager {
   private readonly routeFetch: RouteFetch;
 
   constructor(options: PeerHostManagerOptions) {
+    this.relayStandby = options.relayStandby === true;
     this.repo = options.repo;
     this.executors = options.executors;
     this.hostId = options.hostId;
@@ -358,7 +376,13 @@ export class PeerHostManager {
       this.onRemoteCompanionCatalogChanged = options.onRemoteCompanionCatalogChanged;
     this.now = options.now ?? Date.now;
     this.capacityRefreshMs = Math.max(50, options.capacityRefreshMs ?? DEFAULT_CAPACITY_REFRESH_MS);
-    this.routeFetch = options.routeFetch ?? createMemoizedPeerRouteFetch(this.peersDir, options.traversal);
+    this.routeFetch =
+      options.routeFetch ??
+      createMemoizedPeerRouteFetch(
+        this.peersDir,
+        options.traversal,
+        options.responsiveDuplex ? this.uploadPolicy.signal : false,
+      );
   }
 
   /** Restores saved Peer bindings from `<dataDir>/peers/` (0o600 credentials stay outside SQLite snapshots). */
@@ -453,6 +477,7 @@ export class PeerHostManager {
   private mountPeer(stored: StoredPeerBinding, persist = true): PeerHostSummary {
     this.unmountPeer(stored.binding.hostId);
     const connection = createRemoteHostConnection(stored.binding, this.routeFetch);
+    if (this.relayStandby) connection.setRelayStandby(true);
     const runtime: ActivePeerRuntime = {
       alias: stored.alias,
       enabled: stored.enabled,

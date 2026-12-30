@@ -86,7 +86,21 @@ export type RelayRuntimeState = z.infer<typeof RelayRuntimeState>;
 export const RelayQuotaState = z.enum(["ok", "near_limit", "limited"]);
 export type RelayQuotaState = z.infer<typeof RelayQuotaState>;
 
+const RelayRegionStatus = z.object({
+  index: z.number().int().nonnegative(),
+  generation: z.number().int().nonnegative(),
+  superseded: z.boolean().optional(),
+  state: z.enum(["connecting", "connected", "error", "closed"]),
+  edgeRegion: z.string().max(32).nullable(),
+  edgeRttMs: z.number().int().nonnegative().nullable(),
+  tier: z.string().max(32).nullable(),
+  quotaState: RelayQuotaState.nullable(),
+  quotaResetAt: z.number().int().nullable(),
+});
+
 export const RelayRuntimeStatus = z.object({
+  /** Registration order, primary first. No endpoint URLs or credentials. */
+  regions: z.array(RelayRegionStatus).optional(),
   state: RelayRuntimeState,
   connected: z.boolean(),
   error: z.string().nullable(),

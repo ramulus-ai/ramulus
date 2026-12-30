@@ -6,7 +6,6 @@ import { type BigIntStats, constants, type Dirent } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
-import { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import {
@@ -24,6 +23,7 @@ import {
   type WorkspaceTree,
 } from "@ramulus/core";
 import { isWindowsDeviceName, relativePathInside } from "../util/paths.ts";
+import { fileRangeBody } from "./file-range-body.ts";
 
 export class FileAccessError extends Error {
   readonly status: 400 | 401 | 403 | 404 | 409 | 413 | 503;
@@ -742,8 +742,7 @@ export async function openPreviewRange(
         options.wantReprDigest && resumableBinarySuffix(size, start, end)
           ? await previewReprDigest(fh, size, etag, signal)
           : undefined;
-      const stream = fh.createReadStream({ start, end, signal, autoClose: true });
-      const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+      const body = fileRangeBody(fh, start, end, signal);
       handoff = true;
       return {
         status: 206,
@@ -774,8 +773,7 @@ export async function openPreviewRange(
       });
       return { status: 200, size, length: size, etag, mime: effectiveMime, body };
     }
-    const stream = fh.createReadStream({ start: 0, end: size - 1, signal, autoClose: true });
-    const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+    const body = fileRangeBody(fh, 0, size - 1, signal);
     handoff = true;
     return { status: 200, size, length: size, etag, mime: effectiveMime, body };
   } finally {

@@ -324,6 +324,7 @@ import {
   unstageChanges,
 } from "./workspace/changes.ts";
 import { CheckpointError } from "./workspace/checkpoints.ts";
+import { fileRangeBody } from "./workspace/file-range-body.ts";
 import {
   createEntry,
   deleteEntry,
@@ -1280,7 +1281,7 @@ export function createApp(
     const grant = grantOf(c);
     if (!grant || host.devices.check(c.req.header("authorization") ?? "", true)?.id !== grant.id)
       return fail(c, 401, "device_unauthorized", "Device authorization changed");
-    if (host.remoteAccess.isFreeRelayTier() || host.remoteAccess.natTraversalSignal.aborted)
+    if (host.remoteAccess.isFreeRelayTier(c.req.raw) || host.remoteAccess.natTraversalSignal.aborted)
       return fail(c, 403, "forbidden", "Relay resume unavailable");
   };
   const resolveStudioFile = (c: Context<HostEnv>, root: string, rel: string) => {
@@ -2077,7 +2078,7 @@ export function createApp(
       }
       c.set("access", { authorityId: grant.id, actorKind: "device", grant });
       if (relay) {
-        const metered = !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+        const metered = !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
         c.header("x-ramulus-relay-metered", metered ? "1" : "0");
       }
       c.header("cache-control", "no-store");
@@ -2193,6 +2194,10 @@ export function createApp(
           ? host.devices.check(authorization, relay)
           : null;
       const sessionOk = Boolean(grant);
+      // The cost of an authenticated WSS registration is independent of
+      // consent to negotiate Direct. Keep this out of public probes.
+      if (relay && sessionOk && c.env?.relayPeer && !isDirectPeerRequest(c.req.raw))
+        c.header("x-ramulus-relay-metered", host.remoteAccess.isFreeRelayTier(c.req.raw) ? "1" : "0");
       const shareRoutes = c.req.query("routes") === "1";
       const origin =
         shareRoutes && grant?.paths.includes("tailscale") ? host.devices.tailscaleHttpsOrigin() : undefined;
@@ -2236,7 +2241,7 @@ export function createApp(
           ? {
               relayCapabilities: {
                 muxPing: true,
-                ...(natAllowed && !host.remoteAccess.isFreeRelayTier() ? { unmeteredReprDigest: true } : {}),
+                ...(natAllowed && !host.remoteAccess.isFreeRelayTier(c.req.raw) ? { unmeteredReprDigest: true } : {}),
                 eventsSnapshot: true,
                 terminalDuplex: true,
                 ...(c.env?.relayPeer?.noiseIk ?? {}),
@@ -7484,13 +7489,7 @@ export function createApp(
             headers["repr-digest"] = `sha-256=:${Buffer.from(stored.ref.sha256, "hex").toString("base64")}:`;
           }
         }
-        const stream = fh.createReadStream({
-          start: parsed.start,
-          end: parsed.end,
-          signal: c.req.raw.signal,
-          autoClose: true,
-        });
-        const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+        const body = fileRangeBody(fh, parsed.start, parsed.end, c.req.raw.signal);
         handoff = true;
         return c.body(body, 206, headers);
       }
@@ -7499,13 +7498,7 @@ export function createApp(
         return c.body(null, 200, headers);
       }
       c.req.raw.signal.throwIfAborted();
-      const stream = fh.createReadStream({
-        start: 0,
-        end: size - 1,
-        signal: c.req.raw.signal,
-        autoClose: true,
-      });
-      const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+      const body = fileRangeBody(fh, 0, size - 1, c.req.raw.signal);
       handoff = true;
       return c.body(body, 200, headers);
     } finally {
@@ -7831,7 +7824,7 @@ export function createApp(
       if (query.part !== undefined && (!query.etag || !Number.isInteger(index) || index < 0 || index >= 27000)) {
         return fail(c, 400, "bad_request", "Invalid media part");
       }
-      const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+      const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
       const result = await readMediaPlayback(dirname(asset.filePath), basename(asset.filePath), {
         env: host.runtimeManager.resolveEnv(),
         signal: c.req.raw.signal,
@@ -7987,7 +7980,7 @@ export function createApp(
     const ifNoneMatch = c.req.header("if-none-match") ?? null;
     const rangeHeader = c.req.header("range") ?? null;
     const headOnly = c.req.method === "HEAD";
-    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
 
     const download = c.req.query("download") === "1";
     if (!download && c.req.query("variant") === "thumb") {
@@ -8118,7 +8111,7 @@ export function createApp(
     if (query.part !== undefined && (!query.etag || !Number.isInteger(index) || index < 0 || index >= 27000)) {
       return fail(c, 400, "bad_request", "Invalid media part");
     }
-    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
     const result = await readMediaPlayback(root, query.path ?? "", {
       env: host.runtimeManager.resolveEnv(),
       signal: c.req.raw.signal,
