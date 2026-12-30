@@ -3991,7 +3991,8 @@ button.compact-pill:active {
   display: inline-flex;
   align-items: baseline;
   gap: 7px;
-  flex: 0 1 auto;
+  /* Keep the counters at the trailing edge as the current action changes. */
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -4039,6 +4040,7 @@ section[data-activity="closing"] {
   /* Truncate the current action before clipping step counts or diff badges. */
   flex: none;
   font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
   color: var(--secondary);
   white-space: nowrap;
 }
