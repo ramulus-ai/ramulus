@@ -4005,10 +4005,10 @@ section[data-activity="closing"] {
   --live-animation: none;
 }
 /* A cached tool or reasoning row may still carry its last live status. */
-.conv[data-executing="false"] .shine > [data-label],
 .conv[data-executing="false"] .activity-stack[data-live="true"] > .m.tight:not(:last-child)::before {
   display: none;
 }
+.conv[data-executing="false"] .shine,
 .conv[data-executing="false"] .ti.is-live,
 .conv[data-executing="false"] .ti.is-live > .ti-layer,
 .conv[data-executing="false"] .cm-st.is-running::after,
