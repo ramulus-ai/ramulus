@@ -2816,7 +2816,13 @@ const RightHead = memo(function RightHead({
 
   return (
     <>
-      <div ref={trackRef} role="toolbar" className="rtab-track" aria-label={t("shell.rightSidebar")}>
+      <div
+        ref={trackRef}
+        role="toolbar"
+        className="rtab-track"
+        data-inspector={dest.id}
+        aria-label={t("shell.rightSidebar")}
+      >
         <span ref={thumbRef} className="rtab-thumb" aria-hidden="true" />
         {right.tabs.map((x) => (
           <RightTabButton
@@ -2862,8 +2868,9 @@ function RightTabButton({
       data-act="rtab"
       data-has-count={count > 0 ? "true" : undefined}
       aria-pressed={pressed}
-      data-tip={t(tab.title)}
+      data-tip={count && dest.id === "companion" ? `${t(tab.title)} · ${count}` : t(tab.title)}
       aria-label={t(tab.title)}
+      aria-description={count && dest.id === "companion" ? String(count) : undefined}
       onPointerEnter={() => tab.preload?.()}
       onFocus={() => tab.preload?.()}
       onClick={onClick}

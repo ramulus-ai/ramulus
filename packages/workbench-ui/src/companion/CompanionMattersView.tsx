@@ -1,12 +1,12 @@
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import "./companion-dest-styles.ts";
 import type { Agent, CompanionDelegation, CompanionRef, CompanionWorkerSession } from "@ramulus/core";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
-import { useShell } from "../shell/context.ts";
+import { useShell, useTabHidden } from "../shell/context.ts";
 import { useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { agentKey, graphKey } from "../workbench/keys.ts";
@@ -16,6 +16,7 @@ import { openCompanionDelegationWizard } from "./CompanionDelegationWizard.tsx";
 import { openCompanionMatterDialog } from "./CompanionMatterDialog.tsx";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
 import { WorkerActionsButton } from "./CompanionWorkerCard.tsx";
+import { useWorkerWorkspaces, WorkerWorkspaceLink } from "./CompanionWorkerWorkspace.tsx";
 import { workerDisplayStatus } from "./display-status.ts";
 import { useMatterStatus } from "./matter-status.ts";
 import {
@@ -78,6 +79,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
   const { workers, startWorker, sendWorker, stopWorker, archiveWorker } = useCompanionWorkers(companionId);
   const { delegations, targets, replyDelegation, cancelDelegation } = useCompanionDelegations(companionId);
   const { openMatter, setView, openFile } = useCompanionActions();
+  const workerWorkspaces = useWorkerWorkspaces(companion);
   const matterStatus = useMatterStatus(companionId, workers, delegations);
 
   const selection = useUi((s) => (companionId ? s.matterPreview[companionId] : null));
@@ -174,6 +176,29 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
     return workers.filter((w) => w.matterId === activeMatter.matterId && w.status !== "archived");
   }, [activeMatter, workers]);
 
+  const hidden = useTabHidden();
+  const target = useUi((s) => s.companionWorkerTarget);
+  const targetId =
+    target?.matterId && target.companionId === companionId && target.matterId === activeMatter?.matterId
+      ? target.workerId
+      : null;
+  const targetCard = useRef<HTMLDivElement>(null);
+  // A long note loads above the cards. Wait for its layout before revealing
+  // the requested task and never steal focus from a different tab.
+  const noteReady = Boolean(matterFile.result || matterFile.error || !activeMatter?.fileRelPath);
+  const hasTarget = targetId && linkedWorkers.some((w) => w.workerId === targetId);
+  useEffect(() => {
+    if (hidden || !hasTarget || !noteReady) return;
+    const frame = requestAnimationFrame(() => {
+      const card = targetCard.current;
+      if (!card || api.ui.getState().companionWorkerTarget !== target) return;
+      card.scrollIntoView({ block: "center" });
+      card.focus({ preventScroll: true });
+      api.ui.getState().set(() => ({ companionWorkerTarget: null }));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [api.ui, hidden, hasTarget, noteReady, target]);
+
   const linkedDelegations = useMemo<CompanionDelegation[]>(() => {
     if (!activeMatter) return [];
     return delegations.filter((d) => d.matterId === activeMatter.matterId);
@@ -191,9 +216,10 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
   }, [activeMatter, api.host, linkedDelegations, linkedWorkers]);
 
   const openTaskDialog = (existing?: { matterId: string; title: string; notes: string }) => {
-    if (!companionId) return;
+    if (!companionId || !companion) return;
     setErrorMsg(null);
     openCompanionMatterDialog(api, {
+      companion,
       ...(existing ? { existing } : {}),
       createMatter,
       startWorker,
@@ -484,9 +510,18 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                   ) : (
                     <div className="companion-linked-grid">
                       {linkedWorkers.map((w) => (
-                        <div key={w.workerId} className="companion-linked-card">
+                        <div
+                          key={w.workerId}
+                          ref={targetId === w.workerId ? targetCard : undefined}
+                          tabIndex={-1}
+                          className="companion-linked-card companion-linked-worker"
+                        >
                           <div className="companion-matter-item-head">
-                            <CompanionWorkAvatar companion={companion} status={workerDisplayStatus(w)} />
+                            <CompanionWorkAvatar
+                              companion={companion}
+                              status={workerDisplayStatus(w)}
+                              showMark={false}
+                            />
                             <b>{w.title}</b>
                             <span
                               className={`tag${w.status === "running" ? " run" : w.status === "failed" ? " err" : ""}`}
@@ -498,10 +533,11 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                             {w.executor}
                           </span>
                           {w.workspaceRef ? (
-                            <span className="tag">
-                              {t("companion.worker.readonlyWorkspace")}:{" "}
-                              {w.workspaceRef.branch ?? w.workspaceRef.path ?? w.workspaceRef.workspaceId}
-                            </span>
+                            <WorkerWorkspaceLink
+                              companionId={companion.companionId}
+                              reference={w.workspaceRef}
+                              workspaces={workerWorkspaces}
+                            />
                           ) : null}
                           {w.reportSummary || w.latestProgress ? (
                             <span style={{ fontSize: "var(--text-caption)" }}>

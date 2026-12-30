@@ -5,6 +5,7 @@ it.each([60, 90, 120])("absorbs jitter at %i Hz and removes persistent extra lat
   const queue = new ViewerBacklog();
   const dt = 1000 / hz;
   const tick = (i: number, lag: number) => queue.catchUp(i * dt, (i - lag - 1) * dt, (i - lag) * dt, dt);
+  for (let n = -15; n <= 0; n++) expect(tick(n, 0.4)).toBe(false);
   for (let n = 1; n <= 30; n++) expect(tick(n, n % 4 ? 0.7 : 0.1)).toBe(false);
   expect(queue.catchUp(31 * dt, 30 * dt, undefined, dt)).toBe(false);
   for (let n = 32; n <= 36; n++) expect(tick(n, 0.6)).toBe(false);

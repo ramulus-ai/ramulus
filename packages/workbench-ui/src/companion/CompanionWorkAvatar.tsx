@@ -24,20 +24,22 @@ export function CompanionWorkAvatar({
   companion,
   status,
   size = 30,
+  showMark = true,
 }: {
   companion: Pick<CompanionSummary, "companionId" | "appearance">;
   status: WorkStatus;
   size?: number;
+  showMark?: boolean;
 }) {
   return (
-    <span className="companion-work-avatar" data-status={status} aria-hidden="true">
+    <span className="companion-work-avatar" data-status={showMark ? status : undefined} aria-hidden="true">
       <CompanionAvatar
         companionId={companion.companionId}
         appearance={companion.appearance}
         state={poses[status]}
         size={size}
       />
-      {status === "idle" || status === "resolved" ? (
+      {showMark && (status === "idle" || status === "resolved") ? (
         <span className="companion-work-done">
           <Icon name="check" />
         </span>

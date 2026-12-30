@@ -396,6 +396,20 @@ export function ComputerStageView({
   const viewing = !isHidden && !!session && !sessionClosed;
   const viewerAvailable = canView && viewing && hostConnection === "live" && !stopped;
   const streamActive = viewerAvailable && !pageHidden;
+  // The event feed and the media socket recover independently. Keep the
+  // existing viewer through a brief SSE gap while controls remain paused.
+  const [connectedView, setConnectedView] = useState<string | null>(null);
+  const retainingMedia =
+    hostConnection === "reconnecting" && canView && viewing && !pageHidden && !stopped && connectedView === viewKey;
+  useEffect(() => {
+    if (!retainingMedia) {
+      setConnectedView(streamActive ? viewKey : null);
+      return;
+    }
+    const deadline = setTimeout(() => setConnectedView(null), 8_000);
+    return () => clearTimeout(deadline);
+  }, [retainingMedia, streamActive, viewKey]);
+  const mediaActive = streamActive || retainingMedia;
   const livePicture = streamActive && streamStatus === "live" && pictureFitsTarget;
   const isLiveSession = session?.mode === "live";
   const projectedLeaseId = session?.controller.kind === "human" ? session.controller.leaseId : null;
@@ -875,7 +889,7 @@ export function ComputerStageView({
   // biome-ignore lint/correctness/useExhaustiveDependencies: streamEpoch forces manual stream reconnection
   useEffect(() => {
     setLiveRttMs(null);
-    if (!streamActive) return;
+    if (!mediaActive) return;
     setLiveFps(0);
     canvasRef.current?.mergeTelemetry({ rttMs: null });
     let active = true;
@@ -900,8 +914,15 @@ export function ComputerStageView({
         setStreamStatus("reconnecting");
       },
       refreshAfterInput: () => {
-        if (!active || !refreshLiveWindow.current || !playbackReadyRef.current) return;
-        void streamRef.current?.reconfigure({ roi: { nx: 0, ny: 0, nw: 1, nh: 1 } }).catch(() => {});
+        const media = streamRef.current;
+        if (!active || !media || !playbackReadyRef.current) return;
+        if (refreshLiveWindow.current) {
+          void media.reconfigure({ roi: { nx: 0, ny: 0, nw: 1, nh: 1 } }).catch(() => {});
+        } else if (media.transport === "webrtc" || (media.transport === "relay_abr" && !media.relayLite)) {
+          // Static video is normal. Only ask for a fresh picture if an
+          // interaction was followed by silence, without pausing input.
+          void media.requestIdr("loss").catch(() => {});
+        }
       },
       requestKeyframe: () => {
         const media = streamRef.current;
@@ -973,6 +994,7 @@ export function ComputerStageView({
     frameRecovery.current = recovery;
     recovery.wait();
     function pausePlayback(keepVideo = false) {
+      if (playbackReadyRef.current) gestureRef.current?.releaseHeldInput();
       playbackReadyRef.current = false;
       liveInput.release();
       if (!keepVideo) video = null;
@@ -1207,7 +1229,7 @@ export function ComputerStageView({
     preferVideoTrack,
     sessionId,
     settings.advanced.transportLock,
-    streamActive,
+    mediaActive,
     streamEpoch,
     targetId,
     targetKind,
@@ -1267,7 +1289,8 @@ export function ComputerStageView({
       if (action.kind === "pointer_move" && targetKind === "window") return;
       const dispatch = (leaseId: string, action: ComputerInputAction) => {
         if (conn !== streamRef.current || !playbackReadyRef.current) return;
-        if (refreshLiveWindow.current && action.kind !== "pointer_move") frameRecovery.current?.afterInput();
+        if (action.kind !== "pointer_move" && (refreshLiveWindow.current || conn.transport !== "local_ws"))
+          frameRecovery.current?.afterInput();
         void conn
           .sendControl({
             type: "input",

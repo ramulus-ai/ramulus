@@ -9828,6 +9828,11 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "companion.delegate.loadFailed": "Não foi possível verificar quais parceiros estão disponíveis.",
   "companion.delegate.unavailable": "Indisponível",
   "companion.delegate.briefPlaceholder": "Descreva o objetivo, contexto e entrega esperada…",
+  "companion.worker.workspaceRef": "Espaço de trabalho de referência",
+  "companion.worker.noWorkspaceRef": "Nenhum espaço vinculado",
+  "companion.worker.workspaceRefHint":
+    "Só esta tarefa em segundo plano recebe a referência de leitura. Ela continua no próprio diretório temporário.",
+  "companion.worker.workspaceChanged": "O espaço mudou ou está indisponível. Escolha-o novamente ou remova o vínculo.",
   "companion.worker.readonlyWorkspace": "Ref. somente leitura",
   "companion.triggers.plansBoundary": "Seu parceiro envia lembretes no chat. Pause os lembretes agendados em Planos.",
   "companion.triggers.starterTitle": "Quando quer receber um lembrete?",
@@ -11219,6 +11224,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "companion.ws.summaryPrompt":
     'Verifique o status mais recente do Agente "{agent}" e resuma o que precisa da minha atenção.',
   "companion.ws.switchWorktree": "Trocar worktree",
+  "companion.ws.tab.work": "Tarefas",
   "companion.ws.tab.agents": "Agentes",
   "companion.ws.tab.changes": "Alterações",
   "companion.ws.tab.files": "Arquivos",

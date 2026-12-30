@@ -1,7 +1,7 @@
 ---
 name: ramulus-library
-version: "1.2.0"
-description: "Create and manage Skills and Profiles. Validate, assign, import or export Library packages and Suites."
+version: "1.3.0"
+description: "Create, assign, pin or bulk-manage Library resources. Validate, import and export packages and Suites."
 domain: library
 ---
 
@@ -27,10 +27,23 @@ Resolve the exact entry and Host before changes. Use `library list --search <tex
 | Assign or disable | `library target <entryId> --executor <exec> --workspace <wsId> [--disable]` |
 | Restore inheritance | `library target <entryId> --executor <exec> --workspace <wsId> --inherit` |
 | Change the global default | Replace `--workspace <wsId>` with `--global` only when requested |
-| Pause or resume | `library pause <entryId>` or `library resume <entryId>` |
-| Remove | `library remove <entryId> [--put-back]` |
+| Pin or follow latest | Add `--pin <revision>` or `--pin 0` to an enable action |
+| One entry, several executors | `library assign <entryId> --workspace <wsId> --input - --if-revision <n>` |
+| Several entries, one executor | `library target-batch --input -` with reviewed IDs and revisions |
+| Pause or resume | `library pause <entryId> --if-revision <n>` or `library resume <entryId> --if-revision <n>` |
+| Remove | `library remove <entryId> --if-revision <n>` or `library remove-batch --input -` |
 | Read a Skill | `skills get <name> [--ref <file.md>]` |
 | Check Suite routing | `suite preview <name> --workspace <wsId>` |
+
+For batch input, run `schema library target-batch --json` (or substitute `assign` or `remove-batch`). Example for two entries in one workspace:
+
+```json
+{"entries":[{"entryId":"lib-a","revision":1},{"entryId":"lib-b","revision":2}],"workspaceId":"w-demo","executor":"codex","enabled":true}
+```
+
+Read the [assignment and recovery recipes](references/library-management.md) for other shapes and selections over 200. Preview with `--dry-run --json`. Commit the reviewed input without `--dry-run` using one unique `--command-id`. For uncertain outcomes, run `receipt get <command-id> --json` before any retry. Recheck the current state if no receipt remains. Never change the request under a reused ID.
+
+Ordinary enable preserves pins. Use `--inherit` only in a workspace. A paused entry stays paused after assignment. Check `library effective --workspace current --executor <exec> --compare-agent current --json` for your own session or pass exact workspace and Agent IDs. Distinguish a future assignment (`next_only`) from an adopted revision. Choose Suites at launch.
 
 With the originating Agent and workspace bound, `library effective --json` defaults to this session's executor. For a read in that workspace, `--workspace current` is supported. Use the exact workspace ID for writes. If authentication or Native Sync needs attention, name the affected item and let the operator review it. Never supply an approval revision for a Hook, share sign-in links or request credential values. Suites are selected at launch. Do not assign them as individual resources. Verify changes against the Library and the affected target. Use `library effective --workspace <wsId> --executor <exec> --compare-agent <agentId> --json` to compare scoped assignments and the recorded adoption. Use `adoptedRevision` and `comparison` for the frozen assignment. Older sessions can return `unknown`. A native write timestamp confirms delivery to a managed file. Name matches and file writes cannot prove which version a running native process has loaded. On older Hosts use `agent context <agentId> --json` for adoption alone. For edits inspect `library show <entryId>`, preview `library update <entryId> --if-revision <n> --input - --dry-run`, then commit only the requested fields at the reviewed revision. Treat native file management, history restoration and Hook approval as operator actions.
 

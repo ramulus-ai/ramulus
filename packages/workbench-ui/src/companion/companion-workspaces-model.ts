@@ -1,9 +1,11 @@
 // Pure view-model helpers for Companion's right-sidebar Workspaces / Projects territory tab:
 // keeps the workspace access resolver available for compatibility tests while the browsing view uses the
 // Companion's full Host workspace context and presents one Workbench-style project hierarchy.
+
 import type {
   Agent,
   CompanionDefaultWorkspacePolicy,
+  CompanionWorkerSession,
   CompanionWorkspaceAccess,
   CompanionWorkspaceGrant,
   HostCompanionDefaults,
@@ -11,14 +13,8 @@ import type {
   Workspace,
   WorkspaceChanges,
 } from "@ramulus/core";
-import {
-  agentStatusFilter,
-  indexAgents,
-  orderWorkspacesAsFamilies,
-  sortProjects,
-  workspaceSignals,
-  workspacesOf,
-} from "../model/tree.ts";
+import { splitHostScope, unscopeIdentifier } from "@ramulus/core";
+import { type AgentIndex, indexAgents, orderWorkspacesAsFamilies, sortProjects, workspacesOf } from "../model/tree.ts";
 import { sidebarAgentWorktrees } from "../workbench/model/agent-ownership.ts";
 
 export type EffectiveCompanionWorkspaceAccess = CompanionWorkspaceAccess | "none";
@@ -37,11 +33,11 @@ export interface CompanionWorkspaceEntry {
   project: Project;
   isFamilyChild: boolean;
   depth: number;
+  parentWsId: string | null;
   parentBranch: string | null;
   access: ResolvedCompanionWorkspaceAccess;
   agentCount: number;
-  runningCount: number;
-  attentionCount: number;
+  workers: readonly CompanionWorkerSession[];
   changedFilesCount: number;
 }
 
@@ -54,15 +50,6 @@ export interface CompanionAccessGroup {
   tier: EffectiveCompanionWorkspaceAccess;
   projects: CompanionProjectBucket[];
   workspaceCount: number;
-  attentionCount: number;
-  runningCount: number;
-}
-
-export interface CompanionAttentionAgentItem {
-  agent: Agent;
-  workspace: Workspace;
-  project: Project;
-  access: ResolvedCompanionWorkspaceAccess;
 }
 
 export interface CompanionWorkspacesModel {
@@ -70,7 +57,7 @@ export interface CompanionWorkspacesModel {
   totalWorkspaces: number;
   authorizedCount: number;
   groups: CompanionAccessGroup[];
-  attentionAgents: CompanionAttentionAgentItem[];
+  agentIndex: AgentIndex;
 }
 
 function defaultPolicyAccess(policy: CompanionDefaultWorkspacePolicy): EffectiveCompanionWorkspaceAccess {
@@ -121,13 +108,16 @@ function uniqueChangedFilesCount(changes: WorkspaceChanges | null | undefined): 
   return paths.size;
 }
 
-function workspaceMatchesQuery(entry: CompanionWorkspaceEntry, needle: string): boolean {
-  if (!needle) return true;
-  return (
-    entry.ws.name.toLowerCase().includes(needle) ||
-    (entry.ws.branch?.toLowerCase().includes(needle) ?? false) ||
-    entry.ws.path.toLowerCase().includes(needle) ||
-    entry.project.name.toLowerCase().includes(needle)
+/** HostDirectory scopes workspace and Companion IDs, but nested Worker refs
+ * are Host-local. Never resolve them by path, branch, or another source. */
+export function companionProjectWorkspaces(workspaces: readonly Workspace[], hostId: string, companionId?: string) {
+  const source = companionId ? splitHostScope(companionId).sourceKey : null;
+  return workspaces.filter(
+    (w) =>
+      !w.archived &&
+      w.role !== "companion" &&
+      (!w.hostId || w.hostId === hostId) &&
+      (!companionId || splitHostScope(w.id).sourceKey === source),
   );
 }
 
@@ -138,6 +128,8 @@ function workspaceMatchesQuery(entry: CompanionWorkspaceEntry, needle: string): 
  */
 export function buildCompanionWorkspacesModel(input: {
   companionHostId: string;
+  companionId?: string;
+  workers?: readonly CompanionWorkerSession[];
   projects: readonly Project[];
   workspaces: readonly Workspace[];
   agents: readonly Agent[];
@@ -146,38 +138,39 @@ export function buildCompanionWorkspacesModel(input: {
   hostDefaults?: Pick<HostCompanionDefaults, "defaultWorkspacePolicy"> | null;
   projectOrder?: readonly string[];
   workspaceOrder?: Readonly<Record<string, readonly string[]>>;
-  query?: string;
 }): CompanionWorkspacesModel {
   const defaultPolicy: CompanionDefaultWorkspacePolicy = input.hostDefaults?.defaultWorkspacePolicy ?? "all_workspaces";
-  const needle = (input.query ?? "").trim().toLowerCase();
 
-  // Filter to non-archived, non-companion workspaces belonging to this Companion's owning Host.
-  const hostWorkspaces = input.workspaces.filter(
-    (w) => !w.archived && w.role !== "companion" && (!w.hostId || w.hostId === input.companionHostId),
-  );
-  const hostWsById = new Map(hostWorkspaces.map((w) => [w.id, w]));
+  const hostWorkspaces = companionProjectWorkspaces(input.workspaces, input.companionHostId, input.companionId);
+  const workersByWorkspace = new Map<string, CompanionWorkerSession[]>();
+  for (const worker of input.workers ?? []) {
+    if (
+      worker.companionId !== input.companionId ||
+      !worker.workspaceRef ||
+      worker.status === "archived" ||
+      worker.status === "stopped"
+    )
+      continue;
+    const id = worker.workspaceRef.workspaceId;
+    const list = workersByWorkspace.get(id) ?? [];
+    list.push(worker);
+    workersByWorkspace.set(id, list);
+  }
+  const hostWsIds = new Set(hostWorkspaces.map((w) => w.id));
   const hostProjectIds = new Set(hostWorkspaces.map((w) => w.projectId));
 
   const orderedProjects = sortProjects(
     input.projects.filter((p) => hostProjectIds.has(p.id)),
     input.projectOrder,
   );
-  const projectById = new Map(orderedProjects.map((p) => [p.id, p]));
 
   // A top-level Agent keeps its original checkout as `workspaceId`. When it
   // creates or owns a Worktree, the Workbench presents the conversation tree
   // under that Worktree through this display projection. Companion must use
-  // the same projection so counts, live signals, and attention links stay
-  // attached to the workspace row users can see.
+  // the same projection so counts follow the visible row.
   const displayWorktrees = sidebarAgentWorktrees(input.agents, hostWorkspaces);
-  const agentIdx = indexAgents(input.agents, undefined, undefined, undefined, undefined, displayWorktrees);
-  const activeAgentCountByWs = new Map<string, number>();
-  for (const a of input.agents) {
-    if (a.archived || a.parentId || !hostWsById.has(a.workspaceId)) continue;
-    const displayWorkspaceId = displayWorktrees.get(a.id) ?? a.workspaceId;
-    if (!hostWsById.has(displayWorkspaceId)) continue;
-    activeAgentCountByWs.set(displayWorkspaceId, (activeAgentCountByWs.get(displayWorkspaceId) ?? 0) + 1);
-  }
+  const visibleAgents = input.agents.filter((a) => !a.archived && hostWsIds.has(a.workspaceId));
+  const agentIndex = indexAgents(visibleAgents, "attention", undefined, undefined, undefined, displayWorktrees);
 
   const tierBuckets: Record<EffectiveCompanionWorkspaceAccess, CompanionProjectBucket[]> = {
     workspace: [],
@@ -187,7 +180,6 @@ export function buildCompanionWorkspacesModel(input: {
 
   let totalWorkspaces = 0;
   let authorizedCount = 0;
-  const accessByWsId = new Map<string, ResolvedCompanionWorkspaceAccess>();
 
   for (const project of orderedProjects) {
     const projectWs = workspacesOf(project.id, hostWorkspaces, input.workspaceOrder?.[project.id]);
@@ -200,24 +192,21 @@ export function buildCompanionWorkspacesModel(input: {
 
     for (const fam of familyEntries) {
       const access = resolveCompanionWorkspaceAccess(fam.ws, input.grants, defaultPolicy);
-      accessByWsId.set(fam.ws.id, access);
       totalWorkspaces += 1;
       if (access.effective !== "none") authorizedCount += 1;
 
-      const sig = workspaceSignals(agentIdx, fam.ws.id);
       const entry: CompanionWorkspaceEntry = {
         ws: fam.ws,
         project,
         isFamilyChild: fam.isFamilyChild,
         depth: fam.depth,
+        parentWsId: fam.parentWsId,
         parentBranch: fam.parentBranch,
         access,
-        agentCount: activeAgentCountByWs.get(fam.ws.id) ?? 0,
-        runningCount: sig.running,
-        attentionCount: sig.attention,
+        workers: workersByWorkspace.get(unscopeIdentifier(fam.ws.id)) ?? [],
+        agentCount: agentIndex.roots.get(fam.ws.id)?.length ?? 0,
         changedFilesCount: uniqueChangedFilesCount(input.changesByWorkspace?.[fam.ws.id]?.data),
       };
-      if (!workspaceMatchesQuery(entry, needle)) continue;
       byTierInProject[access.effective].push(entry);
     }
 
@@ -233,39 +222,15 @@ export function buildCompanionWorkspacesModel(input: {
   for (const tier of ["workspace", "read-only", "none"] as const) {
     const projects = tierBuckets[tier];
     if (projects.length === 0) continue;
-    let workspaceCount = 0;
-    let attentionCount = 0;
-    let runningCount = 0;
-    for (const bucket of projects) {
-      for (const entry of bucket.workspaces) {
-        workspaceCount += 1;
-        attentionCount += entry.attentionCount;
-        runningCount += entry.runningCount;
-      }
-    }
-    groups.push({ tier, projects, workspaceCount, attentionCount, runningCount });
+    const workspaceCount = projects.reduce((n, bucket) => n + bucket.workspaces.length, 0);
+    groups.push({ tier, projects, workspaceCount });
   }
-
-  const attentionAgents: CompanionAttentionAgentItem[] = [];
-  for (const agent of input.agents) {
-    if (agent.archived) continue;
-    if (agentStatusFilter(agent) !== "needs") continue;
-    const displayWorkspaceId = displayWorktrees.get(agent.id) ?? agent.workspaceId;
-    const ws = hostWsById.get(displayWorkspaceId);
-    if (!ws) continue;
-    const project = projectById.get(ws.projectId);
-    if (!project) continue;
-    const access = accessByWsId.get(ws.id) ?? resolveCompanionWorkspaceAccess(ws, input.grants, defaultPolicy);
-    if (access.effective === "none") continue;
-    attentionAgents.push({ agent, workspace: ws, project, access });
-  }
-  attentionAgents.sort((a, b) => b.agent.updatedAt - a.agent.updatedAt);
 
   return {
     defaultPolicy,
     totalWorkspaces,
     authorizedCount,
     groups,
-    attentionAgents,
+    agentIndex,
   };
 }

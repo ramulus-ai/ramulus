@@ -574,7 +574,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           }
         }
       }
-      const res = changeLibrary(repo, cmd, now, ctx.skillStore);
+      const res = changeLibrary(repo, cmd, now, (executor) => !!ctx.executors.info(executor), ctx.skillStore);
       if (removedSkills.length > 0 && ctx.onLibrarySkillRemoved) {
         repo.afterCommit(() => {
           for (const item of removedSkills) {

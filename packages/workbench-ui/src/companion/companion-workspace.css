@@ -121,6 +121,12 @@
   gap: 10px;
 }
 
+.companion-linked-worker:focus {
+  border-color: var(--brand-accent);
+  outline: 2px solid color-mix(in oklab, var(--brand-accent) 22%, transparent);
+  outline-offset: 2px;
+}
+
 .companion-linked-card {
   display: flex;
   flex-direction: column;
@@ -681,6 +687,16 @@
 }
 
 /* ── 6. Responsive Tiers & Motion Safety ──────────────────────────────────── */
+/* Keep the owning matter visible when a Worker link scrolls a long note away. */
+@media (width > 820px) {
+  @container pane (width > 680px) {
+    .companion-matter-list {
+      position: sticky;
+      top: 12px;
+    }
+  }
+}
+
 @container pane (max-width: 680px) {
   .companion-matters-layout {
     grid-template-columns: minmax(0, 1fr);

@@ -194,6 +194,7 @@ import {
   LibraryPluginProbeResult,
   LibraryResolution,
   LibraryRevisionItem,
+  LibrarySkillStorage,
   type LibrarySyncKind,
   type LibraryTarget,
   type LocalSttModelId,
@@ -1202,6 +1203,7 @@ export interface HostClient {
   agentIdentity?(id: string, request: IdentityRequest, signal?: AbortSignal): Promise<SessionIdentity>;
   agentConfig?(id: string, signal?: AbortSignal): Promise<SessionConfig>;
   libraryConsumers?(entryId: string, signal?: AbortSignal): Promise<LibraryConsumers>;
+  librarySkillStorage?(signal?: AbortSignal): Promise<LibrarySkillStorage>;
   libraryResolution?(
     workspaceId: string,
     executor: string,
@@ -4083,6 +4085,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
     agentConfig: (id, signal) => json(SessionConfig, Routes.agentConfig(id), { signal: signal ?? null }),
     libraryConsumers: (entryId, signal) =>
       json(LibraryConsumers, Routes.libraryConsumers(entryId), { signal: signal ?? null, cache: "no-store" }),
+    librarySkillStorage: (signal) =>
+      json(LibrarySkillStorage, Routes.librarySkillStorage, { signal: signal ?? null, cache: "no-store" }),
     libraryResolution: (workspaceId, executor, agentId, signal) =>
       json(
         LibraryResolution,

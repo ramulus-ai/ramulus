@@ -27,6 +27,12 @@ ramulus schema settings manage --json
 
 ```sh
 ramulus library show <entryId> --json
+ramulus library target <entryId> --workspace <workspaceId> --executor codex --pin 0 --if-revision 3 --dry-run
+ramulus schema library target-batch --json
+ramulus library target-batch --input '{"entries":[{"entryId":"lib-a","revision":3}],"workspaceId":"w-demo","executor":"codex","enabled":true}' --dry-run
+ramulus library assign <entryId> --workspace <workspaceId> --input '[{"executor":"codex","enabled":true}]' --if-revision 3 --dry-run
+ramulus library remove <entryId> --if-revision 3 --dry-run
+ramulus library storage --json
 ramulus library update <entryId> --input ./patch.json --if-revision <revision> --dry-run
 ramulus library revisions <entryId>
 ramulus library restore <entryId> --revision <old> --if-revision <current> --dry-run
@@ -38,6 +44,10 @@ ramulus agent resolve --workspace <workspaceId> --executor codex
 ramulus agent workspace-defaults --workspace <workspaceId> --profile reviewer --dry-run
 ramulus executors models codex
 ```
+
+先核对预览中的 ID、修订和作用域。确认后去掉 `--dry-run`，用唯一的 `--command-id` 提交。按名删除要求名称唯一，带 `--if-revision` 时必须用 ID。批量分配和删除每批最多 200 项。结果不确定时先查 `receipt get <commandId> --json`，重试沿用原请求和命令 ID。回执已过期时先核对现状。
+
+普通启用保留已固定的修订。`--pin 0` 显式跟随最新版，工作区的 `--inherit` 恢复全局默认。使用相同版本的 Host 和 CLI 以确保这些语义以及 `pause` 和 `resume` 的可选修订校验。会话内用 `library effective --workspace current --compare-agent current --json` 核对已采用的修订。只有本机操作者能查 `library storage`。历史以外的快照可能仍用于恢复。
 
 原窗口未返回读取或预览结果时，CLI 会报告 `workbench_unavailable`（退出码 4）。重新连接原窗口后再次核对当前值。若提交变更后丢失确认（退出码 6），重试前先用 `receipt get <commandId> --json` 查询原命令。联合计划需要逐步核对。
 

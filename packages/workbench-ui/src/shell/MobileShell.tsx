@@ -4213,7 +4213,7 @@ export function MobileInspectorSheet({
 
   const header = (
     <div className="mob-insp-head" style={{ flex: 1, minWidth: 0, padding: 0, borderBottom: 0 }}>
-      <div ref={tabsThumb.trackRef} className="mob-insp-tabs" role="tablist">
+      <div ref={tabsThumb.trackRef} className="mob-insp-tabs" data-inspector={dest.id} role="tablist">
         <span ref={tabsThumb.thumbRef} className="mob-insp-thumb" aria-hidden="true" />
         {right.tabs.map((tab) => (
           <MobileRightTabButton
@@ -4295,9 +4295,21 @@ function MobileRightTabButton({
   const t = useT();
   const count = dest.right?.useCount?.(tab.id) ?? 0;
   return (
-    <button ref={buttonRef} type="button" className="mob-rtab" data-act="rtab" aria-pressed={pressed} onClick={onClick}>
-      <span>{t(tab.title)}</span>
-      {count > 0 ? <span className="num">{count}</span> : null}
+    <button
+      ref={buttonRef}
+      type="button"
+      className="mob-rtab"
+      data-act="rtab"
+      aria-pressed={pressed}
+      onClick={onClick}
+      aria-label={dest.id === "companion" ? t(tab.title) : undefined}
+      aria-description={count && dest.id === "companion" ? String(count) : undefined}
+    >
+      {dest.id === "companion" ? <Icon name={tab.icon} cls="sm" /> : null}
+      {dest.id !== "companion" || pressed ? (
+        <span className={dest.id === "companion" ? "ell" : undefined}>{t(tab.title)}</span>
+      ) : null}
+      {count > 0 ? <span className="num">{dest.id === "companion" && count > 99 ? "99+" : count}</span> : null}
     </button>
   );
 }

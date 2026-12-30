@@ -204,7 +204,13 @@ Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts a
 
 The [viewer clock](src/viewer-timing.ts) keeps frame deadlines on the same cadence through small timing variations. It starts a fresh schedule after a stall or rate change. A complete single-frame WebSocket message can supply its payload directly to `BrowserFrameReader.pushMessage`. An immutable Desktop bridge read passed to `pushOwnedJpeg` keeps its header for forwarding. A split packet is assembled once. Callers must keep the backing buffer intact until all consumers finish.
 
-Desktop and Host use the same `BrowserFramePump` to retain just the newest pending image per connection. An upstream rate limit can disable local pacing while keeping backpressure handling. Only independently decodable images may enter this queue.
+Desktop and Host use the same `BrowserFramePump` to retain just the newest pending image per connection. An optional capture timestamp lets the pump follow the source cadence through variable encoding delays. Local time bounds bursts and releases the trailing frame. An upstream rate limit can disable local pacing while keeping backpressure handling. Only independently decodable images may enter this queue.
+
+The optional `BrowserControlReceipt` on a Browser lease or input request pairs a live stream ID with a positive request number. It identifies the return path for a single write. It grants no access and cannot be used to retry the operation.
+
+The [Browser input contracts](src/browser.ts) keep driver actions relative. A viewer can negotiate `wheel_position` on a live stream. It carries cumulative distances for one gesture, its starting sequence and the current sequence. The Host converts each new position to a relative wheel action before driver dispatch.
+
+When the Host advertises `wheelSamples`, an HTTP position can include up to two earlier samples. They use the same gesture start and consecutive sequence numbers ending just before the final position. Each sample carries its own coordinates, cumulative distances and a 0–17 ms interval to the next sample.
 
 `ComputerOpenSession` requires an existing target ID. `ComputerTargetKind` accepts windows and displays, and `BrowserBackendKind` identifies the Desktop bridge, headless CDP or an unavailable backend. Legacy `smart` input resolves to `background_only`. See [target selection and upgrades](../../docs/en/architecture/computer-control.md#target-selection-and-upgrades).
 
@@ -308,6 +314,8 @@ A punch-in through an existing fade can retain its original duration and offset 
 The curves and colors for built-in Studio backgrounds live in `src/studio-art.ts`. Cursor appearance, smoothing and idle hiding are optional timeline fields. Existing timelines keep their original behavior when these fields are absent.
 
 ## Configuration contracts
+
+Single, row and batch Library assignments share `changeLibraryTarget`. Enabling without `pinnedRevision` preserves the existing pin and order. An explicit `0` tracks the latest revision even under a pinned global default. Only a workspace can use `inherit` to clear its override. Disabling and inheriting exclude revision selection. Pausing is independent of assignment.
 
 Library contracts distinguish the assignment revision, verified native delivery and session adoption. Optional revision file metadata reports availability, file count and digest. Project bundle v2 carries portable resources, disabled targets and pins. The Host returns per-resource actions and a review version. A missing field on an older Host leaves the evidence unknown.
 

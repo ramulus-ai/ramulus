@@ -9904,6 +9904,12 @@ export const es: Record<keyof typeof zhCN, string> = {
   "companion.delegate.loadFailed": "No se pudo comprobar qué compañeros están disponibles.",
   "companion.delegate.unavailable": "No disponible",
   "companion.delegate.briefPlaceholder": "Describe el objetivo, contexto y entregable esperado…",
+  "companion.worker.workspaceRef": "Espacio de trabajo de referencia",
+  "companion.worker.noWorkspaceRef": "Sin espacio vinculado",
+  "companion.worker.workspaceRefHint":
+    "Solo esta tarea en segundo plano recibe la referencia de solo lectura. Se ejecuta en su propio directorio temporal.",
+  "companion.worker.workspaceChanged":
+    "El espacio ha cambiado o no está disponible. Vuelve a elegirlo o quita el vínculo.",
   "companion.worker.readonlyWorkspace": "Ref. solo lectura",
   "companion.triggers.plansBoundary":
     "Tu compañero te recuerda las cosas en el chat. Puedes pausar los recordatorios programados en Planes.",
@@ -11316,6 +11322,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "companion.ws.summaryPrompt":
     'Por favor, comprueba el último estado del Agente "{agent}" y resume qué requiere mi atención.',
   "companion.ws.switchWorktree": "Cambiar de Worktree",
+  "companion.ws.tab.work": "Tareas",
   "companion.ws.tab.agents": "Agentes",
   "companion.ws.tab.changes": "Cambios",
   "companion.ws.tab.files": "Archivos",

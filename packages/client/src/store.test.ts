@@ -2147,6 +2147,27 @@ describe("store", () => {
     ];
     const rows = () => store.getState().library;
     const original = rows();
+    const repeat = store.command(
+      "library.assign",
+      { entryId: "a", workspaceId: null, revision: 1, changes: [{ executor: "codex", enabled: true }] },
+      "repeat-assign",
+    );
+    expect(rows()[0]).toBe(original[0]);
+    await reject("repeat-assign", repeat);
+    const latest = store.command(
+      "library.target",
+      { entryId: "a", target: { workspaceId: "w1", executor: "codex", pinnedRevision: 0 }, enabled: true, revision: 1 },
+      "explicit-latest",
+    );
+    expect(rows()[0]?.targets).toEqual([
+      ...original[0]!.targets,
+      { workspaceId: "w1", executor: "codex", pinnedRevision: 0 },
+    ]);
+    await reject("explicit-latest", latest);
+    expect(rows()).toEqual(original);
+    const stale = store.command("library.setDisabled", { entryId: "a", revision: 9, disabled: true }, "stale-pause");
+    expect(rows()[0]).toBe(original[0]);
+    await reject("stale-pause", stale);
     const pendingTargets = store.command(
       "library.targetBatch",
       { entryIds: ["a", "b"], executor: "codex", workspaceId: null, enabled: true, revisions: { a: 1, b: 1 } },
@@ -2188,6 +2209,98 @@ describe("store", () => {
     expect(rows().map((e) => e.group)).toEqual(["authoritative", "pending", undefined]);
     await reject("group", group);
     expect(rows().map((e) => e.group)).toEqual(["authoritative", undefined, undefined]);
+  });
+
+  it("keeps a stale built-in catalog refresh alive through assignments and rechecks shadowed names", async () => {
+    const stream = eventStream();
+    const resource = { kind: "skill", name: "guide", description: "Guide", text: "Read" } as const;
+    const entry = { id: "guide", revision: 1, resource, createdAt: 1, targets: [] };
+    const store = makeStore(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/snapshot") return Response.json({ ...snapshot, library: [entry] });
+      if (path === "/api/events") return stream.response();
+      return new Response(null, { status: 404 });
+    });
+    await waitForState(store, (state) => state.connection === "live");
+    const key = "library:builtinSkills";
+    const pending = deferred<string[]>();
+    const fetchCatalog = vi.fn((_signal: AbortSignal) => pending.promise);
+    store.resources.prime(key, ["old"], { staleTimeMs: 0 });
+    store.resources.prime("library:skills", []);
+    await expect(store.resources.read(key, fetchCatalog, { staleTimeMs: 0 })).resolves.toEqual(["old"]);
+    const target = { workspaceId: "w1", executor: "codex", pinnedRevision: 1 };
+    stream.send({ seq: 4, type: "library.upserted", entry: { ...entry, targets: [target], revision: 2 } });
+    await waitForState(store, (state) => state.seq >= 4);
+    expect(store.resources.peek("library:skills")?.stale).toBe(true);
+    expect(fetchCatalog.mock.calls[0]?.[0].aborted).toBe(false);
+    await store.resources.read(key, fetchCatalog, { staleTimeMs: 0 });
+    expect(fetchCatalog).toHaveBeenCalledOnce();
+    pending.resolve(["new"]);
+    await pending.promise;
+    expect(store.resources.peek(key)?.data).toEqual(["new"]);
+
+    let seq = 4;
+    const renamed = { ...entry, resource: { ...resource, name: "other" } };
+    for (const [next, stale] of [
+      [renamed, true],
+      [{ ...renamed, disabled: true }, true],
+      [{ ...renamed, offHere: true }, false], // Still hidden.
+      [renamed, true],
+      [{ ...renamed, resource: { ...renamed.resource, source: "builtin" } }, true],
+    ] as const) {
+      store.resources.prime(key, []);
+      seq++;
+      stream.send({ seq, type: "library.upserted", entry: { ...next, revision: seq - 2 } });
+      await waitForState(store, (state) => state.seq >= seq);
+      expect(store.resources.peek(key)?.stale).toBe(stale);
+    }
+    store.resources.prime(key, []);
+    seq++;
+    stream.send({ seq, type: "library.removed", entryId: entry.id });
+    await waitForState(store, (state) => state.seq >= seq);
+    expect(store.resources.peek(key)?.stale).toBe(true);
+  });
+
+  it("refreshes the affected catalog and handles removals before the deferred Library arrives", async () => {
+    const stream = eventStream();
+    const store = makeStore(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/snapshot") return Response.json(snapshot);
+      if (path === "/api/events") return stream.response();
+      return new Response(null, { status: 404 });
+    });
+    await waitForState(store, (state) => state.connection === "live");
+    const keys = ["library:profiles", "library:suites", "library:builtinSkills", "library:skills"];
+    const check = async (event: HostEvent, stale: string[]) => {
+      for (const key of keys) store.resources.prime(key, []);
+      stream.send(event);
+      await waitForState(store, (state) => state.seq >= event.seq);
+      expect(keys.filter((key) => store.resources.peek(key)?.stale)).toEqual(stale);
+    };
+    const profile = { kind: "profile", name: "writer", description: "Writer", text: "Write" } as const;
+    const entry = { id: "writer", createdAt: 1, revision: 1, resource: profile, targets: [] };
+    await check({ seq: 4, type: "library.upserted", entry }, ["library:profiles"]);
+    await check({ seq: 5, type: "library.removed", entryId: entry.id }, ["library:profiles"]);
+    const suite = {
+      kind: "suite" as const,
+      name: "writing",
+      description: "Writing",
+      text: "Draft",
+      profiles: [profile],
+      orchestration: {
+        schemaVersion: 1 as const,
+        mode: "single" as const,
+        entryProfile: "writer",
+        worktreePolicy: "optional" as const,
+        delegationRules: [],
+        acceptanceGates: [],
+      },
+    };
+    await check({ seq: 6, type: "library.upserted", entry: { ...entry, id: "team", resource: suite } }, [
+      "library:suites",
+    ]);
+    await check({ seq: 7, type: "library.removed", entryId: "team" }, ["library:suites"]);
+    await check({ seq: 8, type: "library.removed", entryId: "not-yet-loaded" }, keys);
   });
 
   it("invalidates cached native tool declarations when Skills change or disappear", async () => {

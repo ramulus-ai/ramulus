@@ -274,6 +274,7 @@ import {
   type FixtureFile,
   type FixtureNativeSession,
   type FixtureState,
+  fixtureArtifactSvg,
   minimalFiles,
   TOOL_TRICKLE_LINES,
   WIKI_STREAM_SCRIPT,
@@ -4572,6 +4573,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           taskId,
           matterId: cmd.matterId ?? null,
           coordinationId: cmd.coordinationId ?? null,
+          ...(cmd.workspaceRef ? { workspaceRef: cmd.workspaceRef } : {}),
           title: cmd.title,
           brief: cmd.brief,
           scratchRelDir: `scratch/${taskId}/${workerId}/`,
@@ -9006,7 +9008,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       },
       async artifact(_companionId: string, artifactId: string): Promise<Blob> {
         await wait(20);
-        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><rect width="640" height="320" rx="22" fill="#2f6b55"/><rect x="24" y="24" width="592" height="272" rx="14" fill="#fcfcf9" fill-opacity="0.94"/><text x="48" y="84" font-family="system-ui,sans-serif" font-size="22" font-weight="600" fill="#1e2420">Companion Artifact · ${artifactId}</text><text x="48" y="122" font-family="system-ui,sans-serif" font-size="14" fill="#4f5953">Synthetic SVG preview served via Fixture CompanionClient</text></svg>`;
+        const svg = fixtureArtifactSvg(artifactId);
         return new Blob([svg], { type: "image/svg+xml" });
       },
       async uploadAvatar(

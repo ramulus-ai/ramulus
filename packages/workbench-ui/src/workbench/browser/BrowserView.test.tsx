@@ -777,6 +777,7 @@ describe("BrowserView end-to-end interactions", () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const hostStore = createHostStore(client, { reconnectDelayMs: 50 });
     const sentInputs: unknown[] = [];
+    const prepareInput = vi.fn();
     let frameHandler:
       | ((frame: { mime: string; dataBase64?: string; jpeg?: Uint8Array; width: number; height: number }) => void)
       | null = null;
@@ -790,6 +791,7 @@ describe("BrowserView end-to-end interactions", () => {
               frameHandler = cbs.onFrame ?? null;
               cbs.onReady?.();
               return {
+                prepareInput,
                 sendInput: async (action: unknown) => {
                   sentInputs.push(action);
                 },
@@ -959,6 +961,13 @@ describe("BrowserView end-to-end interactions", () => {
       });
       expect(renders).toBe(rendersAfterFirstFrame);
       expect(closeSpy).toHaveBeenCalled();
+      const decoded = vi.mocked(createImageBitmap).mock.calls.length;
+      await act(async () => {
+        frameHandler?.({ mime: "image/jpeg", dataBase64: btoa("f11"), width: 1280, height: 800 });
+        await Promise.resolve();
+        flushRaf();
+      });
+      expect(createImageBitmap).toHaveBeenCalledTimes(decoded);
 
       // Native non-passive wheel coalesces multiple rapid deltas into 1 wheel action per rAF and calls preventDefault()
       vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
@@ -993,13 +1002,84 @@ describe("BrowserView end-to-end interactions", () => {
       expect(sentInputs).toEqual([{ kind: "wheel", nx: 0.5, ny: 0.5, deltaX: 0, deltaY: 75 }]);
       const finger = (clientY: number) => ({ clientX: 640, clientY, identifier: 77 });
       expect(stage.getAttribute("data-gesture-lock")).toBe("all");
+      // Browser-generated dblclick and contextmenu notifications accompany
+      // real presses. Neither should generate a third remote press.
+      sentInputs.length = 0;
+      const mouse = { pointerType: "mouse", pointerId: 1, button: 0, clientX: 640, clientY: 400 };
+      await act(async () => {
+        stage.dispatchEvent(makeWheel(40));
+        for (let i = 0; i < 2; i++) {
+          fireEvent.pointerDown(stage, mouse);
+          fireEvent.pointerUp(stage, mouse);
+        }
+        fireEvent.doubleClick(stage, mouse);
+        const right = { ...mouse, button: 2 };
+        fireEvent.pointerDown(stage, right);
+        fireEvent.contextMenu(stage, right);
+        fireEvent.pointerUp(stage, right);
+        flushRaf();
+      });
+      expect(sentInputs).toEqual([
+        expect.objectContaining({ kind: "wheel", deltaY: 40 }),
+        ...[1, 2, 1].flatMap((clicks, index) =>
+          ["pointer_down", "pointer_up"].map((kind) =>
+            expect.objectContaining({ kind, clicks, button: index === 2 ? "right" : "left" }),
+          ),
+        ),
+      ]);
+      sentInputs.length = 0;
+      expect(prepareInput).not.toHaveBeenCalled();
+      await act(async () => {
+        for (let i = 0; i < 2; i++) {
+          fireEvent.touchStart(stage, { touches: [finger(400)] });
+          expect(prepareInput).toHaveBeenCalledTimes(i + 1);
+          fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(400)] });
+        }
+        fireEvent.doubleClick(stage, mouse);
+      });
+      expect(sentInputs).toEqual([
+        expect.objectContaining({ kind: "click", clicks: 1 }),
+        expect.objectContaining({ kind: "pointer_down", clicks: 2 }),
+        expect.objectContaining({ kind: "pointer_up", clicks: 2 }),
+      ]);
+      fireEvent.touchCancel(stage, { touches: [], changedTouches: [finger(400)] });
+      const touchClock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 100);
+      try {
+        // Adjacent refreshes can both deliver input before the next rAF.
+        // Forward the first immediately, combining faster samples only.
+        sentInputs.length = 0;
+        fireEvent.touchStart(stage, { touches: [finger(400)] });
+        fireEvent.touchMove(stage, { touches: [finger(380)] });
+        await Promise.resolve();
+        expect(sentInputs).toEqual([expect.objectContaining({ kind: "wheel", deltaY: 28 })]);
+        touchClock.mockReturnValue(performance.now() + 2);
+        fireEvent.touchMove(stage, { touches: [finger(375)] });
+        flushRaf();
+        expect(sentInputs).toHaveLength(1);
+        touchClock.mockReturnValue(performance.now() + 15);
+        fireEvent.touchMove(stage, { touches: [finger(370)] });
+        await Promise.resolve();
+        expect(sentInputs).toHaveLength(2);
+        expect(sentInputs.at(-1)).toMatchObject({ kind: "wheel", deltaY: 14 });
+        fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(370)] });
+        flushRaf();
+        expect(sentInputs).toHaveLength(2);
+      } finally {
+        touchClock.mockRestore();
+      }
       for (const moves of [[], [350, 300, 250], [380, 350, 300, 250, 400]]) {
         sentInputs.length = 0;
         fireEvent.touchStart(stage, { touches: [finger(400)] });
-        for (const y of moves) {
-          fireEvent.touchMove(stage, { touches: [finger(y)] });
-          flushRaf();
-          await Promise.resolve();
+        const clock = vi.spyOn(performance, "now");
+        try {
+          for (const y of moves) {
+            clock.mockReturnValue(performance.now() + 17);
+            fireEvent.touchMove(stage, { touches: [finger(y)] });
+            flushRaf();
+            await Promise.resolve();
+          }
+        } finally {
+          clock.mockRestore();
         }
         fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(moves.at(-1) ?? 400)] });
         flushRaf();
@@ -1010,9 +1090,27 @@ describe("BrowserView end-to-end interactions", () => {
             : [expect.objectContaining({ kind: "click" })],
         );
       }
+      // The same gesture can arrive as fractional moves, a coalesced
+      // frame or only the release. It should always travel 20 * 1.4.
+      for (const samples of [[], [390, 385], Array.from({ length: 26 }, (_, i) => 390 - i / 5)]) {
+        sentInputs.length = 0;
+        fireEvent.touchStart(stage, { touches: [finger(400)] });
+        for (const y of samples) {
+          fireEvent.touchMove(stage, { touches: [finger(y)] });
+          if (samples.length > 2) flushRaf();
+          await Promise.resolve();
+        }
+        fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(380)] });
+        await Promise.resolve();
+        const distance = () =>
+          sentInputs.reduce<number>((total, input) => total + (input as { deltaY: number }).deltaY, 0);
+        expect(distance()).toBe(28);
+        flushRaf();
+        expect(distance()).toBe(28);
+      }
       sentInputs.length = 0;
       fireEvent.touchStart(stage, { touches: [finger(400)] });
-      fireEvent.touchCancel(stage, { touches: [], changedTouches: [finger(400)] });
+      fireEvent.touchCancel(stage, { touches: [], changedTouches: [finger(380)] });
       fireEvent.touchStart(stage, { touches: [finger(400), finger(500)] });
       fireEvent.touchEnd(stage, { touches: [finger(400)], changedTouches: [finger(500)] });
       fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(400)] });
@@ -1266,6 +1364,12 @@ describe("BrowserView end-to-end interactions", () => {
       act(() => streamCbs?.onStreamMode?.({ mode: "dynamic_h264", fps: 60 }));
       expect(container.querySelector('[data-testid="browser-stream-codec"]')).toBeNull();
 
+      const canvas = container.querySelector<HTMLCanvasElement>("canvas.wbb-remote-frame")!;
+      // Happy DOM drops container units when serializing width. Observe
+      // the CSS writes to catch any refit on a decoder resolution change.
+      const styles = vi.spyOn(canvas.style, "setProperty");
+      const widths = () => styles.mock.calls.filter(([name]) => name === "width").map(([, value]) => value);
+
       // 1. Escalate to H.264 video stream: decodes IDR + delta and lights up subtle H.264 badge
       await act(async () => {
         streamCbs?.onStreamMode?.({ mode: "dynamic_h264", fps: 60 });
@@ -1282,9 +1386,9 @@ describe("BrowserView end-to-end interactions", () => {
         flushRaf();
       });
 
-      const canvas = container.querySelector<HTMLCanvasElement>("canvas.wbb-remote-frame")!;
       expect(canvas.dataset.ready).toBe("true");
       expect(canvas.dataset.streamMode).toBe("dynamic_h264");
+      expect(widths()).toEqual([expect.stringContaining("1280px")]);
       expect(container.querySelector('[data-testid="browser-stream-codec"]')?.textContent).toBe("H.264");
       expect(decodedCount).toBe(1);
       expect(vfClose).toHaveBeenCalledTimes(1);
@@ -1330,6 +1434,7 @@ describe("BrowserView end-to-end interactions", () => {
         expect(canvas.dataset.streamMode).toBe("webrtc");
         expect(canvas.style.aspectRatio).toBe("1280 / 720");
         expect(canvas.width).toBe(640);
+        expect(widths()).toHaveLength(1);
         expect(presented).toHaveBeenCalledOnce();
         expect(failed).not.toHaveBeenCalled();
       } finally {
@@ -1339,6 +1444,66 @@ describe("BrowserView end-to-end interactions", () => {
       }
       expect(cancel).toHaveBeenCalledWith(1);
       expect(video.srcObject).toBeNull();
+
+      // A decoded WebRTC frame must survive the last in-flight JPEG. Only
+      // an actual draw confirms the upgrade. Aborting releases pending frames.
+      const processorLifetime = new AbortController();
+      const cancelRead = vi.fn();
+      let push!: (image: VideoFrame) => void;
+      const source = new ReadableStream<VideoFrame>({
+        start(controller) {
+          push = (image) => controller.enqueue(image);
+        },
+        cancel: cancelRead,
+      });
+      const processor = class {
+        readable = source;
+      };
+      const originalProcessor = Reflect.get(window, "MediaStreamTrackProcessor");
+      vi.stubGlobal("MediaStreamTrackProcessor", processor);
+      const first = { displayWidth: 800, displayHeight: 450, close: vi.fn() };
+      const pending = { ...first, close: vi.fn() };
+      const late = { ...first, close: vi.fn() };
+      presented.mockClear();
+      try {
+        await act(async () => {
+          streamCbs?.onVideoTrack({
+            track: {} as MediaStreamTrack,
+            width: 1280,
+            height: 720,
+            signal: processorLifetime.signal,
+            presented,
+            failed,
+          });
+          push(first as unknown as VideoFrame);
+          await Promise.resolve();
+          streamCbs?.onFrame({ mime: "image/jpeg", jpeg: new Uint8Array([1]), width: 640, height: 360 });
+        });
+        expect(presented).not.toHaveBeenCalled();
+        expect(first.close).not.toHaveBeenCalled();
+        act(flushRaf);
+        expect(canvas.width).toBe(800);
+        expect(widths()).toHaveLength(1);
+        expect(canvas.style.aspectRatio).toBe("1280 / 720");
+        expect(first.close).toHaveBeenCalledOnce();
+        expect(presented).toHaveBeenCalledOnce();
+        await act(async () => {
+          push(pending as unknown as VideoFrame);
+          await Promise.resolve();
+          push(late as unknown as VideoFrame);
+          processorLifetime.abort();
+        });
+        act(flushRaf);
+        expect(pending.close).toHaveBeenCalledOnce();
+        expect(late.close).toHaveBeenCalledOnce();
+        styles.mockRestore();
+        expect(cancelRead).toHaveBeenCalledOnce();
+        expect(presented).toHaveBeenCalledOnce();
+        expect(failed).not.toHaveBeenCalled();
+      } finally {
+        processorLifetime.abort();
+        vi.stubGlobal("MediaStreamTrackProcessor", originalProcessor);
+      }
 
       // 2. De-escalate to crisp static JPEG settle frame on the exact same canvas (zero blanking)
       await act(async () => {
@@ -1693,6 +1858,88 @@ describe("BrowserView end-to-end interactions", () => {
     }
   });
 
+  it.each(["restart", "idle", "grant", "epoch", "page", "agent", "hidden", "cold"])(
+    "only resumes the same previously painted foreground page after a verified Host restart (%s)",
+    async (scenario) => {
+      const context = mockRemoteCanvas();
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const store = createHostStore(client);
+      const i18n = createI18n("en");
+      const host = {
+        id: "host",
+        kind: "remote" as const,
+        name: "Test",
+        status: "online" as const,
+        dataEpoch: "epoch",
+        instanceId: "first",
+        version: "1.0.0",
+      };
+      let grantId = "device";
+      const state = store.getState();
+      store.getState = () => ({ ...state, host });
+      store.scopeForResource = () => ({ hostId: host.id, dataEpoch: host.dataEpoch, grantId });
+      const session = BrowserSession.parse({
+        id: "session",
+        workspaceId: "workspace",
+        agentId: null,
+        backend: "headless_cdp",
+        ownerKind: scenario === "agent" ? "agent" : "user",
+        url: "https://example.com/",
+        createdAt: 1,
+        updatedAt: 1,
+        lastActivityAt: 1,
+        state: "ready",
+      });
+      const close = vi.fn();
+      const wake = vi.fn();
+      let paint!: () => void;
+      const connectStream = vi.fn((_id: string, callbacks: { onFrame: (frame: unknown) => void }) => {
+        paint = () => callbacks.onFrame({ mime: "image/jpeg", jpeg: Uint8Array.of(1), width: 800, height: 600 });
+        return { close };
+      });
+      const shell = { host: { client: { browser: { connectStream } } }, platform: webPlatform() };
+      const tree = (page: BrowserSession, hidden = false) => (
+        <I18nProvider i18n={i18n}>
+          <HostProvider store={store}>
+            <ShellContext.Provider value={shell as never}>
+              <BrowserRemoteCanvas session={page} hidden={hidden} onWakeSession={wake} />
+            </ShellContext.Provider>
+          </HostProvider>
+        </I18nProvider>
+      );
+      vi.stubGlobal("ImageDecoder", undefined);
+      vi.stubGlobal("createImageBitmap", async () => ({ width: 800, height: 600, close: vi.fn() }));
+      try {
+        const { container, rerender } = render(tree(session));
+        if (scenario !== "cold") {
+          await act(async () => paint());
+          await waitFor(() => expect(container.querySelector(".wbb-remote-pill.is-live")).toBeTruthy());
+        }
+        if (scenario === "hidden") rerender(tree(session, true));
+        if (scenario === "grant") grantId = "other";
+        if (scenario === "epoch") host.dataEpoch = "other";
+        if (scenario !== "idle") host.instanceId = "second";
+        const restored = { ...session, state: "hibernated" as const };
+        if (scenario === "page") restored.url += "other";
+        rerender(tree(restored));
+        expect(wake).not.toHaveBeenCalled();
+        if (scenario === "restart") {
+          expect(container.querySelector(".wbb-remote-frame")).toBeTruthy();
+          rerender(tree(session));
+          expect(container.querySelector(".wbb-remote-frame")).toBeTruthy();
+        } else {
+          expect(container.querySelector(".wbb-remote-frame")).toBeNull();
+          expect(close).toHaveBeenCalledOnce();
+        }
+      } finally {
+        context.mockRestore();
+        vi.unstubAllGlobals();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("BrowserRemoteCanvas holds the last painted frame across hide/reveal and auto-reconnects on transient close", async () => {
     const context = mockRemoteCanvas();
     vi.useFakeTimers();
@@ -1704,10 +1951,14 @@ describe("BrowserView end-to-end interactions", () => {
     let latestCbs: {
       onReady?: () => void;
       onReconnecting?: () => void;
+      onInputError?: (error: Error) => void;
       onFrame?: (frame: { mime: string; jpeg?: Uint8Array; width: number; height: number }) => void;
       onClose?: () => void;
     } | null = null;
     const sentInputs: unknown[] = [];
+    const takeControl = vi.fn(async () => ({ id: "lease-1" }));
+    const releaseControl = vi.fn(async () => {});
+    const toast = vi.fn();
 
     const fakeShell = {
       platform: webPlatform(),
@@ -1725,12 +1976,12 @@ describe("BrowserView end-to-end interactions", () => {
                 close: () => {},
               };
             },
-            takeControl: async () => ({ id: "lease-1" }),
-            releaseControl: async () => {},
+            takeControl,
+            releaseControl,
           },
         },
       },
-      overlays: { toast: () => {} },
+      overlays: { toast },
     };
 
     const origBitmap = globalThis.createImageBitmap;
@@ -1941,6 +2192,28 @@ describe("BrowserView end-to-end interactions", () => {
       expect(sentInputs).toHaveLength(1);
       sentInputs.length = 0;
 
+      // A rejected burst retires the grant and any unfinished gesture, but
+      // the next deliberate action can take control on the same picture.
+      const pendingTap = { clientX: 50, clientY: 50 };
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 250));
+      fireEvent.touchStart(stage, { touches: [pendingTap] });
+      act(() => {
+        latestCbs?.onInputError?.(new Error("busy"));
+        latestCbs?.onInputError?.(new Error("busy"));
+      });
+      expect(toast).toHaveBeenCalledOnce();
+      expect(releaseControl).toHaveBeenCalledOnce();
+      await act(async () => {
+        fireEvent.touchEnd(stage, { touches: [], changedTouches: [pendingTap] });
+      });
+      expect(sentInputs).toHaveLength(0);
+      await act(async () => {
+        fireEvent.keyDown(stage, { key: "Enter" });
+      });
+      expect(takeControl).toHaveBeenCalledTimes(2);
+      expect(sentInputs).toHaveLength(1);
+      sentInputs.length = 0;
+
       const group = within(screen.getByRole("group", { name: "Stream zoom" }));
       expect(group.getByRole<HTMLButtonElement>("button", { name: "Zoom out" }).disabled).toBe(true);
       Object.defineProperties(stage, { clientWidth: { value: 400 }, clientHeight: { value: 600 } });
@@ -1973,9 +2246,7 @@ describe("BrowserView end-to-end interactions", () => {
       expect(screen.getByText("Last frame · Input paused")).toBeTruthy();
       expect(screen.getByText("Reconnecting…")).toBeTruthy();
       // A touch that starts on the frozen picture must not click after recovery.
-      const finger = { clientX: 50, clientY: 50 };
-      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 250));
-      fireEvent.touchStart(stage, { touches: [finger] });
+      fireEvent.touchStart(stage, { touches: [pendingTap] });
       expect(screen.getByRole<HTMLButtonElement>("button", { name: "Keyboard & IME" }).disabled).toBe(true);
       await act(async () => {
         latestCbs?.onFrame?.({ mime: "image/jpeg", jpeg: new Uint8Array([4]), width: 1280, height: 800 });
@@ -1985,7 +2256,7 @@ describe("BrowserView end-to-end interactions", () => {
       expect(container.querySelector(".wbb-remote-pill.is-live")).toBeTruthy();
 
       expect(toolbar.current?.querySelector<HTMLButtonElement>(".voice-btn")?.disabled).toBe(false);
-      fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger] });
+      fireEvent.touchEnd(stage, { touches: [], changedTouches: [pendingTap] });
       expect(sentInputs).toHaveLength(0);
       expect(screen.queryByText("Last frame · Input paused")).toBeNull();
       expect(screen.getByRole<HTMLButtonElement>("button", { name: "Keyboard & IME" }).disabled).toBe(false);

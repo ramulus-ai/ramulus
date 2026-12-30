@@ -9714,6 +9714,12 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "companion.delegate.loadFailed": "依頼できる相棒を確認できませんでした。",
   "companion.delegate.unavailable": "利用不可",
   "companion.delegate.briefPlaceholder": "目的・前提・期待する成果物を記入…",
+  "companion.worker.workspaceRef": "参照先のワークスペース",
+  "companion.worker.noWorkspaceRef": "リンクなし",
+  "companion.worker.workspaceRefHint":
+    "このバックグラウンドタスクにのみ読み取り専用の参照を追加します。実行場所は専用の一時ディレクトリのままです。",
+  "companion.worker.workspaceChanged":
+    "ワークスペースが変更されたか、利用できません。選び直すかリンクを解除してください。",
   "companion.worker.readonlyWorkspace": "読み取り参照",
   "companion.triggers.plansBoundary":
     "相棒がチャットでお知らせします。定時リマインダーは「プラン」で一時停止できます。",
@@ -11079,6 +11085,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "companion.ws.reviewPrompt": "{workspace} の未コミットの変更をレビューしてください。",
   "companion.ws.summaryPrompt": "Agent「{agent}」の最新状況を確認し、対応が必要な点を要約してください。",
   "companion.ws.switchWorktree": "Worktree を切り替え",
+  "companion.ws.tab.work": "タスク",
   "companion.ws.tab.agents": "Agent",
   "companion.ws.tab.changes": "変更",
   "companion.ws.tab.files": "ファイル",
