@@ -2893,6 +2893,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   const companionLoadingOlder = new Map<string, CompanionPageRead>();
   const companionLoadingNewer = new Map<string, CompanionPageRead>();
   const companionDetailReads = new Map<string, { draftChanged: boolean }>();
+  const companionConfigReads = new Map<string, AbortController>();
   const companionMemoryReads = new Map<string, Promise<CompanionMemoryOverview | null>>();
   // A Talk view, inspector and turn details can all mount on the same frame.
   // Share overlapping reads and overlay the durable events observed while each GET is in flight.
@@ -4848,6 +4849,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return;
     }
     companionDetailReads.clear();
+    for (const read of companionConfigReads.values()) read.abort();
+    companionConfigReads.clear();
     companionMemoryReads.clear();
     for (const timer of awaitingCompanionEcho.values()) clearTimeout(timer);
     awaitingCompanionEcho.clear();
@@ -6645,6 +6648,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               ) {
                 if (e.type === "companion.removed") {
                   cancelCompanionReads(e.companionId);
+                  companionConfigReads.get(e.companionId)?.abort();
+                  companionConfigReads.delete(e.companionId);
                   companionMemoryReads.delete(e.companionId);
                   companionTurnReads.delete(e.companionId);
                   companionWorkerReads.delete(e.companionId);
@@ -8846,13 +8851,25 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     loadOlderCompanionMessages,
     loadNewerCompanionMessages,
     async loadCompanionConfig(companionId) {
-      if (!client.companion) return null;
-      const cfg = await client.companion.get(companionId);
-      set(
-        { ...state, companionConfigs: { ...(state.companionConfigs ?? {}), [companionId]: cfg } },
-        { companionIds: [companionId], treeChanged: false },
-      );
-      return cfg;
+      if (disposed || !client.companion) return null;
+      const before = state.companionConfigs?.[companionId];
+      const read = new AbortController();
+      companionConfigReads.get(companionId)?.abort();
+      companionConfigReads.set(companionId, read);
+      try {
+        const cfg = await client.companion.get(companionId, read.signal);
+        // A retry or a configuration event may have overtaken this snapshot.
+        if (read.signal.aborted || disposed) return null;
+        const current = state.companionConfigs?.[companionId];
+        if (current !== before) return current ?? null;
+        set(
+          { ...state, companionConfigs: { ...(state.companionConfigs ?? {}), [companionId]: cfg } },
+          { companionIds: [companionId], treeChanged: false },
+        );
+        return cfg;
+      } finally {
+        if (companionConfigReads.get(companionId) === read) companionConfigReads.delete(companionId);
+      }
     },
     async loadCompanionMatters(companionId) {
       const api = client.companion;
