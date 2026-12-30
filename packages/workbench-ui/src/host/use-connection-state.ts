@@ -573,6 +573,8 @@ export function buildConnectionGuidance(
           : hasTailscaleOnly
             ? t("conn.guide.unreachableTailscale")
             : t("conn.guide.unreachableRemote");
+      } else if (localCtrl.diagnostics?.issue === "unresponsive") {
+        body = localCtrl.describeStatus(null);
       } else {
         body = t("conn.guide.unreachableWeb");
       }
@@ -746,8 +748,8 @@ export function useConnectionOverview(): ConnectionOverview {
     displayConn !== "unauthorized" &&
     (!displaySource || displaySource.local);
   const localCtrl = useLocalHostControl({ enabled: localStoppedOrDown });
-  // A single missed local observation can be reported as a stale lock when a
-  // managed process exists. Keep checking while the SDK establishes the stream.
+  // Recheck an inconclusive observation while the SDK establishes the stream.
+  // An expired retry window alone cannot establish a stale lock.
   const issue = localCtrl.diagnostics?.issue;
   const unconfirmed =
     localStoppedOrDown &&
@@ -841,7 +843,7 @@ export function useConnectionOverview(): ConnectionOverview {
     isLoopbackHost,
     localSupported: localCtrl.supported,
     localStarting: localCtrl.starting || localCtrl.recovering,
-    localBlocked: localBlocked || (unconfirmed && tracker.stalled && !tracker.manualRetrying),
+    localBlocked: localBlocked || (unconfirmed && issue === "stale_lock" && tracker.stalled && !tracker.manualRetrying),
     localFailed,
     localStoppedCleanly: stopped && (!verifyingStop || (tracker.stalled && !tracker.manualRetrying)),
     stalled: tracker.stalled,

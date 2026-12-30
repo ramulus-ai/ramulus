@@ -362,7 +362,7 @@ The Host scans spilled tool logs at startup. Its ten-minute retention check skip
 
 Both inline and spilled tool output pages end on UTF-8 character boundaries. A request shorter than one character can return that whole character. The Host returns the byte cursor for the next read in `nextOffset`.
 
-Conversation pages accept an optional `maxBytes` target for stored JSON rows. They keep a contiguous range of whole turns starting nearest the requested boundary or centered turn. A single oversized anchor turn, live updates, and pending follow-ups can exceed the target. The response cursors cover the returned range.
+Conversation pages accept an optional `maxBytes` target. Regular reads measure stored JSON rows. Compact reads measure projected items and stop reading in each direction as soon as the next turn exceeds the remaining budget. Both keep a contiguous range of whole turns starting nearest the requested boundary or centered turn. A single oversized anchor turn, live updates, and pending follow-ups can exceed the target. The response cursors cover the returned range.
 
 For direct connections, the Host echoes the signed process ID in `x-ramulus-instance-id` on the credential-free identity challenge. Authorized device conversation pages also carry this header, including conditional `304` responses. This lets a client verify that a concurrent cold read came from the process selected by the authenticated proof. Each request still checks its own grant and Workspace visibility.
 
@@ -440,6 +440,8 @@ The Host stores each command receipt under its `commandId` and binds it to the o
 At startup the Host checks older Codex conversations for duplicate child cards. When a completed placeholder contains only the original brief and matches a real child in the same parent turn, the Host archives the placeholder and removes its redundant card in one transaction. The real thread keeps its ID, transcript, result and any user-assigned name. Pinned or renamed placeholders and uncertain matches stay unchanged.
 
 The Host stays available when idle. After 30 seconds without activity, the next five-second window pauses event loop sampling if no Agent, Companion or live diagnostics session needs it. Authenticated API work, scheduled runs and new turns resume sampling. Health probes leave it paused. The independent watchdog stays active.
+
+When the watchdog samples a synchronous local status check or conversation read during a stall, the report identifies the operation with a fixed label (`host.localObservation`, `host.conversation.compactPage` or `host.conversation.read`). These labels omit request parameters and conversation data.
 
 An empty PTY or Agent Holder can retire while the Host stays online. Retained terminals, replay records and children still exiting keep it alive. The next launch reconnects on demand.
 
