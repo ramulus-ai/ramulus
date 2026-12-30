@@ -63,6 +63,46 @@ describe("Stage 1 Companion Core (M1A)", () => {
     return { dir, host, app, agentApp, adapter, cmd, http, operatorHeaders };
   }
 
+  it("recovers directory-scoped executors from older Companion settings only for the owning Host and epoch", async () => {
+    const { host, adapter, cmd } = await setup({ adapters: [createControlledAdapter("codex")] });
+    const { repo } = host;
+    const companion = repo.primaryCompanion()!;
+    const { companionId, hostId, dataEpoch } = companion;
+    const scoped = (id: string, epoch: string, executor: string, grant: string | null = null) =>
+      `${encodeURIComponent(JSON.stringify([id, epoch, grant]))}~${encodeURIComponent(executor)}`;
+    const main = scoped(hostId, dataEpoch, "codex");
+    const worker = scoped(hostId, dataEpoch, "custom:worker", "device");
+    const foreign = scoped("other", dataEpoch, "codex");
+    const stale = scoped(hostId, "other", "codex");
+    repo.write(() => {
+      repo.db
+        .stmt(`UPDATE companions SET data = json_set(data,
+        '$.mainExec.mode', 'override', '$.mainExec.executor', ?, '$.workerExec.executor', ?)
+        WHERE companion_id = ?`)
+        .run(main, worker, companionId);
+      repo.db
+        .stmt(`UPDATE companion_defaults SET data = json_set(data,
+        '$.mainExecutor', ?, '$.workerExecutor', ?) WHERE slot = 1`)
+        .run(foreign, stale);
+    });
+    expect(repo.companion(companionId)).toMatchObject({
+      mainExec: { mode: "override", executor: "codex" },
+      workerExec: { mode: "inherit", executor: "custom:worker" },
+    });
+    expect(repo.companionDefaults()).toMatchObject({ mainExecutor: foreign, workerExecutor: stale });
+    repo.write(() => {
+      repo.saveCompanionDefaults({ ...repo.companionDefaults()!, mainExecutor: main, workerExecutor: worker });
+    });
+    expect(repo.companionDefaults()).toMatchObject({ mainExecutor: "codex", workerExecutor: "custom:worker" });
+    const sent = await cmd("companion.send", { companionId, text: "test", mode: "queue" });
+    expect(sent.status).toBe("accepted");
+    const session = await adapter.waitForSend(1);
+    expect(session.sent[0]?.text).toBe("test");
+    session.emit({ type: "text.done", key: "answer", text: "OK" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await viWaitFor(() => repo.companionTurn(sent.result!.turnId!)?.status === "completed");
+  });
+
   it("uses full Companion defaults when a legacy Host has no permission field or needs to recover its defaults", async () => {
     const { host } = await setup();
     const { repo } = host;

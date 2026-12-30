@@ -1,4 +1,4 @@
-import type { CompanionUpload } from "@ramulus/client";
+import { type CompanionUpload, SILENT_RECONNECT_GRACE_MS } from "@ramulus/client";
 import "./companion-dest-styles.ts";
 import { resolveCompanionPalette } from "@ramulus/companion";
 import type {
@@ -31,6 +31,7 @@ import { canAnimateStage } from "../shell/stage-motion.ts";
 import { panes } from "../state/layout.ts";
 import { useUi } from "../state/ui-store.ts";
 import { motionTime } from "../ui/gesture-motion.ts";
+import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { computerKey } from "../workbench/keys.ts";
 import { CompanionBackdropLayer } from "./CompanionBackdropLayer.tsx";
@@ -66,6 +67,20 @@ import {
   useCompanionVoice,
   useSelectedCompanionConfig,
 } from "./use-companion.ts";
+
+function CompanionConfigNotice({ error, retry }: { error: string | null; retry: () => void }) {
+  const t = useT();
+  const slow = useDelayedPending(!error, SILENT_RECONNECT_GRACE_MS);
+  if (!error && !slow) return t("common.loading");
+  return (
+    <>
+      <span>{error ?? t("conn.directStage.signaling")}</span>
+      <button type="button" className="btn xs" onClick={retry}>
+        {t("common.retry")}
+      </button>
+    </>
+  );
+}
 
 export interface CompanionTalkViewProps {
   companionRef?: CompanionRef | null;
@@ -883,16 +898,11 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         notices={
           isEmptyChat && !selectedConfig.config && !notices ? (
             <div className="companion-notice" role="status">
-              {selectedConfig.error ? (
-                <>
-                  <span>{selectedConfig.error}</span>
-                  <button type="button" className="btn xs" onClick={() => void selectedConfig.refresh()}>
-                    {t("common.retry")}
-                  </button>
-                </>
-              ) : (
-                t("common.loading")
-              )}
+              <CompanionConfigNotice
+                key={selectedConfig.pendingRequest}
+                error={selectedConfig.error}
+                retry={() => void selectedConfig.refresh()}
+              />
             </div>
           ) : (
             notices

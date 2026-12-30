@@ -1602,6 +1602,33 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
   });
 });
 
+it("keeps the retried Companion config when the cancelled read finishes late", async () => {
+  const client = createHostClient({ baseUrl: "https://a.invalid" });
+  const store = createHostStore(client);
+  const stale = makeCompanionConfig("h1", "p1");
+  const fresh = { ...stale, memoryRevision: "new" };
+  let release!: (config: CompanionInstanceConfig) => void;
+  const reads = vi
+    .spyOn(client.companion!, "get")
+    .mockImplementationOnce(
+      () =>
+        new Promise<CompanionInstanceConfig>((resolve) => {
+          release = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(fresh);
+  try {
+    const first = store.loadCompanionConfig!("p1");
+    await expect(store.loadCompanionConfig!("p1")).resolves.toBe(fresh);
+    expect(reads.mock.calls[0]![1]?.aborted).toBe(true);
+    release(stale);
+    await first;
+    expect(store.getState().companionConfigs?.p1).toBe(fresh);
+  } finally {
+    store.dispose!();
+  }
+});
+
 describe("Companion message window ownership", () => {
   const id = "companion-h";
   const page = (matterId: string | null, first: number, count = 2): CompanionMessagesPage => ({
