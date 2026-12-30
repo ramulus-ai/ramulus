@@ -43,6 +43,7 @@ import {
 import { z } from "zod";
 import type { Db } from "../storage/db.ts";
 import { loadOrCreateRelayKey } from "./relay-key.ts";
+import { relayRequestMetered } from "./relay-regions.ts";
 
 const execFileAsync = promisify(execFileCb);
 const TAILSCALE_CACHE_TTL_MS = 15_000;
@@ -526,6 +527,7 @@ export class RemoteAccessService {
   private readonly pathWatchers = new Set<() => void>();
   private nextPathHintAt = 0;
   private relayStatus: {
+    regions?: RelayRuntimeStatus["regions"];
     state: RelayRuntimeState;
     connected: boolean;
     error: string | null;
@@ -644,6 +646,7 @@ export class RemoteAccessService {
 
   setRelayStatus(
     next: Partial<{
+      regions: RelayRuntimeStatus["regions"];
       state: RelayRuntimeState;
       connected: boolean;
       error: string | null;
@@ -658,6 +661,17 @@ export class RemoteAccessService {
   ): void {
     this.relayStatus = {
       ...this.relayStatus,
+      ...(next.hostPublicKey === null
+        ? {
+            regions: [],
+            edgeRegion: null,
+            edgeRttMs: null,
+            webAppUrl: null,
+            tier: null,
+            quotaState: null,
+            quotaResetAt: null,
+          }
+        : {}),
       ...next,
     };
   }
@@ -711,6 +725,7 @@ export class RemoteAccessService {
         : this.relayStatus.state;
     return {
       state: effectiveState,
+      ...(this.relayStatus.regions ? { regions: this.relayStatus.regions } : {}),
       connected: this.relayStatus.connected,
       error: this.relayStatus.error,
       hostId: this.hostId,
@@ -725,7 +740,11 @@ export class RemoteAccessService {
   }
 
   /** True when the Host is connected via a free-tier Relay (e.g. official Cloudflare Free Tier) requiring bandwidth/frame guardrails. */
-  isFreeRelayTier(): boolean {
+  isFreeRelayTier(request?: Request): boolean {
+    // An authenticated registration's current policy wins over a cached
+    // account entitlement. A grant does not change the carrier's quota.
+    const metered = request && relayRequestMetered(request);
+    if (metered !== undefined) return metered;
     if (this.isProRelayEntitledFn?.()) return false;
     if (this.relayStatus.tier) return this.relayStatus.tier === "free";
     return this.getConfig().relayMode === "official";

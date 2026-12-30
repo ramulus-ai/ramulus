@@ -1479,6 +1479,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           if (raw.type === "keepalive" || raw.type === "ping") return;
           if (raw.type === "stream.relay_lite") {
             activeRelayLite = raw.active !== false;
+            if (activeRelayLite && activeTransport === "relay_abr") stopRttProbes();
             callbacks.onRelayLite?.({
               active: activeRelayLite,
               maxFps: typeof raw.maxFps === "number" && Number.isFinite(raw.maxFps) ? raw.maxFps : 0.5,

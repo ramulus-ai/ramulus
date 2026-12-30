@@ -1704,6 +1704,53 @@ describe("ComputerClient weak-network & direct LAN/Tailscale optimizations", () 
     relayConn.close();
   });
 
+  it("stops RTT requests on a midstream Lite notice without reopening the viewer", async () => {
+    vi.useFakeTimers();
+    let producer!: ReadableStreamDefaultController<Uint8Array>;
+    let opened = 0,
+      probes = 0;
+    const client = createComputerClient({
+      baseUrl: "https://relay.ramulus.invalid/r/host-1",
+      getRouteKind: () => "relay",
+      request: async (path, init) => {
+        if (path.endsWith("/stream-http")) {
+          opened++;
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                producer = c;
+              },
+            }),
+          );
+        }
+        if (path.endsWith("/control") && typeof init?.body === "string" && JSON.parse(init.body).type === "stream.ping")
+          probes++;
+        return Response.json({ ok: true });
+      },
+    });
+    const conn = client.connectStream("cs-lite", { onFrame: () => {} }, { reconnect: false });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(probes).toBe(1);
+      producer.enqueue(
+        encodeComputerStreamPacket(
+          COMPUTER_STREAM_PACKET_CONTROL,
+          new TextEncoder().encode(
+            JSON.stringify({ type: "stream.relay_lite", active: true, maxFps: 0.5, audioMuted: true }),
+          ),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(12000);
+      expect(conn.relayLite).toBe(true);
+      expect(conn.transport).toBe("relay_abr");
+      expect(opened).toBe(1);
+      expect(probes).toBe(1);
+    } finally {
+      conn.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("detects x-ramulus-relay-lite header, exposes relayLite state, and skips active RTT POST probes", async () => {
     const sentControls: unknown[] = [];
     const relayLiteEvents: Array<{ active: boolean; maxFps: number; audioMuted: boolean }> = [];

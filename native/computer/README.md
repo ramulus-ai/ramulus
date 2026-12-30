@@ -4,6 +4,20 @@
 
 Cross-platform native desktop observation and background input daemon for Ramulus, licensed under the **MIT License**.
 
+## Relay bridge compatibility
+
+Each native device session has at most 8 MiB and 4,096 frames queued before encryption. Exceeding either limit retires that session. Discard its queued writes before handing new traffic to a reused session ID. An IPC loss closes bridge connections and blocks dispatch until configuration is acknowledged again. During recovery the registration outcome can be unknown. Avoid a parallel registration with the same identity.
+
+Each native registration groups authenticated sessions by their Noise peer key. A single WebSocket writer selects plaintext with control priority, a burst limit of eight interactive or media records, and a 32 KiB bulk quantum per key. It charges encoded Mux bytes including the header. The HTTP bridge can hold at most eight concurrent bulk reads and 512 KiB in bulk body reservations. Each bulk stream holds one slice at a time, from reservation until dequeue or cancellation. The limits exclude HTTP headers, socket buffers, and the record being encrypted or written.
+
+The writer maintains one send deadline for bulk data. Only consumed bytes confirmed by ordinary Mux credits count toward `deliveredBulkBytes`. It samples elapsed time at complete grant boundaries, uses the registration's ping RTT, and forgets the estimate after 1.2 seconds without feedback. A bounded startup allowance renews even when no single stream has earned its first grant. Control and interactive records can run while bulk waits. A stream ending or resetting releases its outstanding flight. Uncredited tails are excluded from the delivery counter.
+
+The optional `egress` field of `media.relay.status` reports registration-local counters and live gauges on demand. Tier arrays run from control to bulk. Dequeued bytes measure admission to encryption. Delivery and application acknowledgement require separate client evidence. Reconnection starts a fresh set of counters. Notifications omit these counters.
+
+The optional single-region Rust Relay requires the `relayMuxBridgeAuth` and `relayMuxProbe` IPC capabilities and a per-start secret for the Host loopback HTTP bridge. The bridge removes transport headers before dispatch. Host device checks still apply. The Rust registration supports Noise XX. Older daemons, multiple regions, registration scheduling trials and configured peer services stay on the Node path at startup. Keep `RAMULUS_RUST_RELAY_MUX` unset for the default Node implementation.
+
+The Host requests an active edge check with `media.relay.probe`. Concurrent checks share one ping and the earliest deadline. Only a pong on the same registration confirms connectivity. During reconnect backoff the check wakes the retry and reports no acknowledgement.
+
 ## Android emulator video on macOS
 
 The Host can start a short-lived encoder child independently of the desktop daemon. It derives a read-only shared memory name from the verified emulator port, checks ownership and geometry, and waits for a new publication. Closing stdin ends the session. This path needs no desktop screen capture or Accessibility access.

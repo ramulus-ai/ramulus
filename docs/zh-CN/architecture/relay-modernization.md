@@ -4,6 +4,93 @@
 
 Cloudflare WSS 443 负责配对、信令和兜底。第一条通过验证的路径可立即使用。自动模式下，已配对的设备随后可将日常业务切换到直连，无需安装 Tailscale。视频和托管 TURN 单独控制。下文的区域中继和媒体试点指标仍是 2026-12-12 设计评审的建议。
 
+## 注册连接试验
+
+备用地址与主区共用凭据，必须属于同一管理域。主区的 webhook、UDP 入口或邀请地址探测不可用时，在线备用区仍可处理普通请求。排查差异时逐区检查连接代次和计量档。反复被取代的备用区暂停重试，恢复前先确认两个域名是否指向同一注册表。
+
+| 负责人 | 隔离试验设置 | 恢复操作 |
+| --- | --- | --- |
+| Host 运维 | `RAMULUS_RELAY_EGRESS=observe`、`fair`、`pace` 或 `adaptive` | 先调用连接器的 `withdrawEgress("pacing")`，再调用 `withdrawEgress("all")`。下次重启 Host 前清除设置。现有邀请和 SQLite 数据无需迁移。 |
+| 对等 Host 运维 | `RAMULUS_RELAY_UPLOAD_PACING=1` | 调用 `host.peers.withdrawUploadPacing()`，重启前清除设置。按回执和摘要复查上传。 |
+| 客户端或对等 Host 运维 | `setRelayStandby(true)` 或 `RAMULUS_RELAY_STANDBY=1` | 移除路由前先调用 `setRelayStandby(false)` 或 `host.peers.withdrawRelayStandby()`，核对剩余路径与最后已应用的事件游标。 |
+| 自托管 Relay 运维 | `RAMULUS_RELAY_FAIR_INGRESS=1`，可配 `RAMULUS_RELAY_INGRESS_MBPS` | 在服务进程内调用 `withdrawIngress()` 取消限速。已有队列按序排空，新注册直接转发。重启前清除两项设置。 |
+| 原生 Host 运维 | `RAMULUS_RUST_RELAY_MUX=1` | 停用试验并确认旧注册已停止，再用 Node 重连。 |
+
+对同一运营方的额外注册，Host 运行时可按诊断索引读取 `regionEgressStats()` 并调用 `withdrawSecondary(index)`。索引 0 保留给主区。撤回后，新邀请移除该备用区，连接停止至运行时重启。若需持续停用，请在重启前删除对应配置地址。唤醒时并行探测剩余注册，首个有效回复即可完成探测。
+
+试验默认均关闭。硬断可能打断响应。重新提交相同载荷前先用原命令 ID 查询回执。外部效果无法确认时保留待确认状态。事件从最后已应用的游标继续。仅满足已验证的范围恢复契约时可续传，否则从头读取文件。计量未知或额度紧张时保持保守的信用与媒体设置。未启用跨运营方凭据交换、QUIC 传输或托管服务变更。
+
+以下命令需在使用全新身份的临时环境中运行。共享出口基准模拟有序 TCP 的传播和序列化延迟。已知容量仅作实验对照。真实丢包、独立物理出口、服务商休眠与计费需要分别验证。
+
+```sh
+pnpm exec node scripts/bench-relay-liveness.ts
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --modes=off,observe,fair,pace,adaptive,known
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --files=0 --devices=1 --layouts=same --modes=off,adaptive
+pnpm exec node scripts/bench-peer-relay.ts --bidirectional --duplex --parallel=3 --delay=60 --mbps=30 --egress=adaptive --payload-windows --withdraw-upload
+pnpm exec node scripts/bench-peer-relay.ts --bidirectional --duplex --parallel=3 --delay=35 --mbps=30 --host-delay=25 --host-mbps=20 --host-down-mbps=16 --dip-location=host --dip-mbps=4 --egress=adaptive
+pnpm exec node scripts/bench-relay-shared.ts --upload --layouts=other,split --fair-ingress --ingress-mbps=7.6
+pnpm exec node scripts/bench-relay-soak.ts --mode=adaptive --seconds=1800 --idle=300
+pnpm exec node scripts/check-relay-registrations.ts --hold-ms=61000 --policy-switch
+pnpm exec node scripts/bench-relay-regions.ts --startup --runs=50
+pnpm exec node scripts/bench-relay-regions.ts --startup --cold-backup --runs=50
+pnpm exec node scripts/bench-relay-regions.ts --fault=hard --runs=100
+pnpm exec node scripts/bench-relay-regions.ts --withdraw
+pnpm exec node scripts/check-relay-compat.ts --release-dir="$RELEASE_CHECKOUT"
+```
+
+混合版本试验需将 `RELEASE_CHECKOUT` 指向已备好依赖的可信发行版。八种组合各用新身份。分别加 `--cut=before`、`--cut=commit`、`--cut=body` 和 `--cut=file` 注入不同断点。用 `--cut=event` 在事件解码后、应用前中断，用 `--cut=effect` 模拟受控执行器丢失确认。后者重开 SQLite 后仍须保留 `outcome_unknown`，适配器执行次数必须为一次。附加 `--check-scope` 可检查 HTTP 410 后的重新同步，在隔离 Host 停机时更改临时库的数据代次，验证旧绑定失效以及媒体内存缓存按代次与授权隔离。派发前断线时，旧 Host 在关闭后返回 503。可另加 `--reject-on-close` 复现旧版未处理的异常。可选的 `--row=7 --test-rust-socket=...` 会重新配置隔离测试守护进程，切断控制连接并核对恢复，再通过 Node 重开 Host，验证回执、冲突、文件内容及撤权。测试还会同时暂停两个已认证密钥下的三个 HTTP 响应，取消其中一个，核对另两个文件内容以及预约释放情况。
+
+在 POSIX Host 上加 `--check-terminal`，关停前和关闭出站试验并重开 Host 后各用已配对的 SDK 检查一次。临时终端禁用本地回显并运行 `cat`。等就绪行出现后依次发两条不同的输入。每次都要通过一条双向流按序收到两条回显。夹具在 Host 端统计双向流打开次数，出现 SSE 或单独的 HTTP 输入就判定失败。此项报告只保留传输计数、模式和回显耗时。
+
+混合版本夹具可选加 `--check-handshakes`。每行使用独立的临时身份，先用 XX 建连，再由另一连接使用 Node 签发的缓存 IK 公告。分别记录真实 WebSocket 升级数与认证后的 Host 回显时间。单区 Rust 仅支持 XX，首次使用缓存公告应失败，随后在同一适配器上显式重拨一次并验证 XX。切回 Node 后再次验证两条路径。此项不会发送早期业务请求或重试写入。
+
+使用 `--policy-switch` 在两个独立 Relay 进程间交换计量档并复原。每区的 SDK 保持同一条已配对连接，三轮分别检查 1 MiB 附件的上传信用、返回的计量标记、回读内容和旧权限失效。两个进程仍共用同一台机器及 Host。
+
+在 `bench-relay-shared.ts` 中加 `--host-process`，单独在子进程运行合成 Host 处理器，以进程 CPU 时间对照活跃传输和空闲阶段。计数不含整形器、Relay 和设备开销。`threadCpuMs` 单列主线程耗时，开销复核仍以整个 Host 子进程的 `cpuMs` 为准。用 `--idle-ms=3000` 增加空闲观察时间，核对发送消息、处理器调用、读取和调度唤醒。
+
+用 `pnpm exec node scripts/bench-relay-shared.ts --workspace-host --layouts=split --runs=5 --modes=off,adaptive --trace-files --idle-ms=1000` 验证磁盘文件。子进程启动临时 Host 并使用配置的 Relay 注册连接。每个受整形的客户端验证 Host 身份，分别兑换仅限该工作区的只读邀请并核对自己的授权。夹具在 Relay 端统计 Host 与设备的 WebSocket 升级次数，和整形器接受的 TCP 连接数逐项核对，单列 Host 访问 `/v1/info` 的发现连接。出现第二条注册连接即判失败。计时期间，每次探针都读取当前授权，文件通过授权下载接口传输。Host 统计成功的授权响应数、文件响应数和文件声明字节数，由客户端逐字节核验。夹具没有给文件系统读操作加计数，因此 `pulls` 为 null。真实工作区、合成处理器和计量组（`--metered`）须分别汇总。受控回环试验无法覆盖广域网丢包和设备耗电。
+
+计量工作区试验使用自动下载。夹具无法交互确认大文件传输，因此在启动前按 Host 的自动下载上限（当前为每份 5 MiB）检查文件大小。在上面的磁盘文件命令中追加 `--metered --mbps=30 --mib=5 --probes=30` 可运行三份文件的短测。该组结果与 30 Mbps 延长组分开报告。
+
+共享试验记录 `probeIntervalMs` 和带正负号的发起偏移。`shared` 和 `fairness` 报表中，`probeCoverage.byPendingFiles[n]` 表示恰有 n 个文件请求尚未结束时发起的探针数，包含暂停读取的请求。刻意延后的文件从发起请求时才计入。`duringCommonInterval` 统计最后一份文件开始收到有效负载后、第一份文件完成前发起的探针数，不含完成时刻。这两个计数只用来判断重叠情况，延迟分位数仍包含全部样本。没有文件或没有记录探针间隔时省略该项。不同间隔的试验和旧版记录分别对照。
+
+Node 双向试验默认在设备端整形。单独加 `--host-leg` 可将同一限速移至共享注册连接。若要同时控制两端，在设备整形参数外加 `--host-mbps`，并可用 `--host-down-mbps` 和 `--host-delay` 指定 Host 侧的下行速率与单程时延。方向以设备为准。`--dip-location=device|host|both` 选择受影响的链路，`--dip-leg=up|down|both` 单独指定方向。分别记录两段排队峰值与每秒字节，禁止相加后当成文件吞吐。
+
+在单进程 Node 双向试验中，用 `--stall-ms=32` 模拟本机调度延迟。夹具在计时开始后 600、1200、1800 和 2400 毫秒各暂停当前进程 32 毫秒。两个端点、探针和两段整形器同时暂停。仅使用持续时间足以覆盖四次暂停的负载。查看 `interruptions` 中的实际起始时刻，只比较暂停配置相同的配对。此场景无法模拟单端故障或网络丢包。
+
+用 `--jitter=60 --jitter-seed=17` 为每个方向分别加入最长 60 毫秒的突发延迟。同一 150 毫秒区间共用延迟，字节顺序保持不变。指定降速时可加 `--saw-count=3 --dip-duration=1200`，连续三个周期从低谷分八步恢复，每个周期 1200 毫秒。单独报告每次恢复周期，勿与单次降速或真实丢包合并。
+
+多设备上传试验使用 `--upload-devices=1` 让单台设备上传三个文件，使用 `--upload-devices=3` 让三台独立配对的设备各上传一个文件。另一台设备负责双工终端、命令和事件订阅。默认分别限制每台设备的链路。附加 `--host-leg` 后将瓶颈移至 Relay 与 Host 之间的共享连接。用 `--pause-upload-ms=2000` 让首个附件处理器暂停两秒，再比较单独使用 `--fair-ingress` 以及叠加实验限速 `--ingress-mbps=7.6` 的效果。每种组合单独保存为一个 JSONL 文件。`uploads` 报告核对已校验的文件大小、回显、读取和信用计数。`receivedByStream` 从上传开始逐秒统计应用收到的文件字节。Jain 指数只计算所有流首字节到齐至最早一条流收到末字节之间的完整秒。重叠时间过短或有接收方暂停时，不能据此判断是否达到 30 秒公平性要求。原始 4 MiB 延迟组和 `--mib=16` 延长组分开统计。
+
+离线双区配额演练使用同一时钟和单一计量单位。每行包含非递减的整数 `at`、区域序号 `region`（0 或 1）和 `action`。`offline`、`online` 只切换账本连接状态。`issue` 增加整数分配号 `lease`、额度 `units` 和到期时刻 `until`。`spend` 按该分配号记录本次增量，`report` 和 `close` 记录累计值，均使用 `units`。过期且对账完成后才释放剩余额度。演练要求两区都发生消费且全部分配已结清。此工具只复核合成记录，不能证明运营方账本、故障恢复或计费准确。
+
+在上述三设备共享出口试验中，另用 `--fair-ingress --ingress-mbps=2.5 --withdraw-ingress`。命令到达时撤回限速，检查排空耗时、原连接、回执、事件和文件校验。回退试验单独汇总。
+
+原生调度试验使用专属空闲测试守护进程，执行 `scripts/bench-relay-shared.ts --test-rust-socket=... --modes=off,rust --layouts=split --devices=9 --shared-sessions=8 --mib=18 --probes=360 --delay=40 --mbps=8`。八条文件会话共用一个已认证密钥，第九条使用第二个密钥，另设一台设备发起交互读取。按密钥报告共同饱和时段的公平性。该夹具使用合成 HTTP 源，Host 授权及 SQLite 恢复另用混合版本夹具验证。
+
+共享试验附加 `--idle-ms=5000` 后，在最后一次读取校验完成后再记录一段静默期。`nodeUsage` 统计同一 Node 进程内的收发端、整形、校验和 Relay，不包含原生守护进程。记录 CPU 时间、事件循环活跃与空闲时间、上下文切换及区间结束时的内存占用。上下文切换次数不能衡量设备唤醒次数。`idleWindow.traffic` 减去 `traffic` 即为静默期会话流量。`egress.timerFires` 统计调度器定时器回调次数，包括未发放预约的回调。
+
+**解读试验结果。** 每个 JSONL 文件只保留一种负载，保存失败记录及原始样本顺序。对照组使用 `off`，与试验组交替运行。报告使用最近秩分位数，按运行顺序配对吞吐，分开列出逐轮和合并时延。回环有序代理不包含真实 TCP 重传。双向报告单列降速首秒的终端回显。线路计数包含封装与控制流量。
+
+要检查持续恢复，给两组 Node 双向试验都加上 `--payload-windows --mib=16`。保持时延、链路速率、并发度与模式相同，仅在恢复组启用降速。将交替运行的配对数据存成 `stable.jsonl` 和 `recovery.jsonl`。接收端只统计文件字节，并与完成校验的总字节核对。`payloadBins` 的第 0 项汇总恢复前的字节数，后续每项对应从恢复时刻起的一秒，稳定组从传输开始计时。各方向的目标取相同模式下稳定有效吞吐中位数的 85%。恢复后五秒内须有连续两秒达到目标。两个方向在恢复后前十秒的每一秒都须交付文件数据，十秒后也要有实际交付。扣除启动时实测的计时偏移和取整误差，若某一方向完成后才开始的窗口里仍有数据，报表将拒绝该记录。另查持续负载和整段吞吐保留比例。
+
+单独核对共同传输期时，在试验前指定 `--probe-offset-ms=1000`。第一个探针计划在文件请求开始后 1,100 毫秒发出，后续仍每 100 毫秒发起一次，不等待前一条响应。配对各轮和稳定参照必须使用相同偏移。用 `probeCoverage.duringCommonInterval` 核对实际有多少探针在最后一份文件开始返回字节后、第一份完成前发出。所有探针都计入延迟统计。原工作负载仍使用默认的零偏移。
+
+共享下载可用 `bench-relay-shared.ts --workspace-host --layouts=split --modes=off,adaptive --runs=5 --mbps=30 --delay=60 --mib=18 --probes=165 --payload-windows --trace-files`。第二组追加 `--dip-leg=down --dip-mbps=4 --dip-from=1000 --dip-until=4000`。把第一组作为稳定参照，执行 `report-relay-trials.ts shared --stable=stable.jsonl < recovery.jsonl`。各模式保持拓扑、文件、采样及设置一致。报表按查询实际发起时间分段，即使在非整秒恢复也从恢复时刻开始统计接收字节。下载沿用 85% 门槛，恢复后前十秒每秒和十秒后均须有文件数据。另查共同传输区间。此项只测共享下载和授权读取，同时上传与终端回显使用双向试验。
+
+费用输入按 UTC 已结束的自然日汇总，每天为 `control` 与 `trial` 各提供一行，至少连续七天。字段仅有 `day`（YYYY-MM-DD）、`arm`、`activeSeconds`、`eligibleSeconds`、`hotSeconds`、`messages`、`billableUnits` 和 `totalMicros`。同一设备和 Host 在前台的重叠时间在本地去重。币种与计费单位须一致，费用包含闲置和热备。未试用热备的组将合格秒数填零。绝对预算覆盖整个试验期。无法比较单位费用、单位增幅超过 10%、合格热备覆盖低于 90% 或总支出超预算时停止扩量。费用检查通过后仍需独立运营复核。
+
+```sh
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --modes=off,adaptive --layouts=split > shared.jsonl
+pnpm exec node scripts/report-relay-trials.ts shared < shared.jsonl
+pnpm exec node scripts/report-relay-trials.ts quota --quota-units=100 < exercise.jsonl
+pnpm exec node scripts/bench-peer-relay.ts --upload --duplex --parallel=3 --upload-devices=3 --delay=40 --mbps=8 --host-leg --egress=adaptive > uploads.jsonl
+pnpm exec node scripts/report-relay-trials.ts uploads < uploads.jsonl
+pnpm exec node scripts/report-relay-trials.ts duplex < duplex.jsonl
+pnpm exec node scripts/report-relay-trials.ts duplex --stable=stable.jsonl < recovery.jsonl
+pnpm exec node scripts/report-relay-trials.ts costs --budget-micros="$TRIAL_BUDGET_MICROS" < daily.jsonl
+```
+
 ## 工作树验证结果
 
 后文的部署观察与对照实验记录改造起点。授权和切换见 [Viewer 实施状态](viewer-streaming.md)。

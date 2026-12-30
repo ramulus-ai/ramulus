@@ -1677,6 +1677,60 @@ describe("MediaBroker Path C weak-network resilience", () => {
     await reader.cancel();
   });
 
+  it("downgrades a live regional viewer in place and keeps its full sibling's capture independent", async () => {
+    let clock = 10000;
+    const { broker, coordinator, actor, session, ipc } = await setupBroker({ now: () => clock });
+    const settings = coordinator.getSettings();
+    coordinator.updateSettings({ ...settings, streaming: { ...settings.streaming, audioEnabled: true } }, actor);
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const primary = new AbortController(),
+      secondary = new AbortController();
+    const revoke = vi.spyOn(coordinator, "revokeOnDisconnect");
+    const full = broker.openHttpStream(session.id, actor, ac.signal, { budget: primary.signal }).getReader();
+    const limited = broker.openHttpStream(session.id, actor, ac.signal, { budget: secondary.signal }).getReader();
+    await vi.waitFor(() => expect(ipc.openCalls).toHaveLength(1));
+    const read = async (reader: typeof full) => {
+      const { value } = await reader.read();
+      expect(value).toBeDefined();
+      return decodeComputerStreamPacket(value!);
+    };
+    secondary.abort();
+    const notice = await read(limited);
+    expect(notice?.packetType).toBe(COMPUTER_STREAM_PACKET_CONTROL);
+    expect(JSON.parse(new TextDecoder().decode(notice!.payload))).toMatchObject({
+      type: "stream.relay_lite",
+      active: true,
+      audioMuted: true,
+    });
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true, 120));
+    clock += 30;
+    ipc.emitMedia("stream-1", makeMediaFrame(2, true, 120));
+    clock += 2000;
+    ipc.emitMedia("stream-1", makeMediaFrame(3, true, 120));
+    const seq = async (reader: typeof full) => decodeComputerFrameHeader((await read(reader))!.payload)!.frameSeq;
+    expect([await seq(full), await seq(full), await seq(full)]).toEqual([1, 2, 3]);
+    expect([await seq(limited), await seq(limited)]).toEqual([1, 3]);
+    expect(ipc.reconfigureCalls.some((c) => c.maxFps === 1)).toBe(false);
+    primary.abort();
+    await vi.waitFor(() =>
+      expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 1, maxBitrateBps: 250000, audioEnabled: false }),
+    );
+    expect(revoke).not.toHaveBeenCalled();
+    await full.cancel();
+    await limited.cancel();
+  });
+
+  it("removes a cancelled viewer's registration listener", async () => {
+    const { broker, actor, session } = await setupBroker();
+    const budget = new AbortController();
+    const remove = vi.spyOn(budget.signal, "removeEventListener");
+    const ac = new AbortController();
+    await broker.openHttpStream(session.id, actor, ac.signal, { budget: budget.signal }).cancel();
+    expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+    budget.abort();
+  });
+
   it("enforces Free Relay Lite guardrails (0.5 FPS keyframes, muted audio, 1 FPS capture cap) on openHttpStream", async () => {
     let nowMs = 10_000;
     const { ipc, broker, actor, session } = await setupBroker({ now: () => nowMs });

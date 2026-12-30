@@ -291,6 +291,8 @@ On Relay, `setPublicDirect` and `setManagedTurn` represent separate per-view con
 
 `client.computer` exposes Computer Control V2 REST APIs and 3-path adaptive streaming (`local_ws`, `webrtc`, `relay_abr`) with deterministic error/abort teardown of `RTCPeerConnection` and `WebSocket` handles, bounded compacted 32 MiB HTTP relay buffers with read timeouts, and ~20 Hz latest-wins cursor pose throttling on `relay_abr`.
 
+A live `relay_abr` stream can receive a Relay Lite notice when its registration loses the unmetered tier. The SDK stops RTT probes on that stream without closing the viewer or relinquishing its input lease.
+
 When opening a Computer or Live session through the Host directory, the selected Host and any scoped workspace and Agent IDs must agree. The primary Host is the default only when none is specified. After re-pairing, obtain a fresh `computerForHost(key)` client and select the target again.
 
 When supported, `getAiVisionFrame` includes `captureMetrics`. Live status exposes the most recent measured pull in `lastCaptureMetrics`. Omitted measurements are unknown. A connected viewer alone cannot establish a cache hit.
@@ -328,6 +330,24 @@ When the verified Host instance reports that its Computer daemon is unavailable,
 `HostClient` and `HostDirectory` also expose typed GenUI surface APIs (`publishAgentGenui`, `listAgentGenui`, `publishCompanionGenui`, `listCompanionGenui`, `getGenui` with conditional ETag/`304` caching and multi-Host ID routing).
 
 [Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)
+
+## Regional standby
+
+`createRemoteHostConnection` exposes `setRelayStandby(true)` for an opt-in foreground trial on an automatic, unmetered Relay path. It keeps at most one authenticated WSS alternate, verifies the same Host instance and current session, and retires it after 60 seconds of business inactivity. A proof expires after 30 seconds. The adapter must expose its live session lifetime. A Direct connection, background idle, cellular network, low-bandwidth mode or an expired grant disqualifies the alternate.
+
+A verification attempt has four seconds at most, shortened by the remaining grant and idle limits. The SDK retires a timed-out attempt even when an adapter ignores cancellation. A late result or a backward clock jump during verification cannot warm the route.
+
+An authenticated alternate from the same opening attempt can reuse its original proof until its original deadline. Reuse requires the same network generation, socket lifetime, instance and unmetered authorization. A verified grant or receipt response on that alternate can renew freshness. A suspended client receives no hot-time credit beyond expiry.
+
+`relayStandbyStatus()` reports eligible and hot time in milliseconds, pending checks and promotions. New business activity can extend the active interval while the existing proof keeps its original expiry. Hot time counts only the overlap of active usage, valid authorization and a fresh proof. While a file is active, eligible grant and receipt reads can use the verified alternate. Commands stay on a single route. Recover an interrupted write through its original receipt. Call `setRelayStandby(false)` to stop refreshes, or `stop()` to end the connection.
+
+When an alternate read falls back because the Relay is metered or unavailable, only that standby is retired. Updates to the same foreground connection preserve the retry deadline. A subsequent verification timeout increases the delay.
+
+Run `pnpm exec node scripts/bench-relay-regions.ts --projection --runs=50` from the repository root to compare cold SDK starts with a fresh connection that can reuse a scoped in-memory tree. Each pair alternates standby on and off with traversal disabled. The fixture records the first usable projection separately from the verified grant and the live event stream. It checks request and subscription counts while a failed preference write and an explicit Relay-only selection leave an existing Relay stream in place. Add `--cold-backup` to make the alternate unreachable. This loopback check does not cover browser storage or a physical network change.
+
+Run `pnpm exec node scripts/bench-relay-regions.ts --runs=50` for repeated slow-read comparisons. Each run starts a new connection and holds a file open while the SDK compares both routes. With `--transient`, the first route recovers between the two signed measurements. The check expects that route to retain its event stream. With sustained delay it expects one switch, a resumed event stream and an intact file from the original route.
+
+Use `--fault=process --runs=100` to stop the Relay process carrying the current event stream. Both Relays run in separate local children. The harness waits for the SDK to apply a newly committed change before restarting the stopped Relay for the next run. It records child exit, session loss, handoff, successful subscription and catch-up separately. With `--fault=outage`, both device connections are unavailable for at least 1.2 seconds. The local projection must remain usable, then converge when only the alternate returns. All these trials share a machine and a Host.
 
 ## Video Studio
 

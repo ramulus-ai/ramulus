@@ -9,6 +9,7 @@ import {
   createDirectMuxFetch,
   createRelayFetch,
   decodeSessionFrame,
+  encodeRelayControlMessage,
   encodeSessionFrame,
   generateRelayKey,
   getRelayFetchTelemetry,
@@ -32,6 +33,7 @@ import {
   RelayIdentityError,
   RelayMux,
   relayPublicKey,
+  relaySessionLifetime,
   SocketStream,
   setRelayNoiseIkKey,
   signNoiseIkAdvertisement,
@@ -55,9 +57,12 @@ async function connectedRelay(
   fetch: Parameters<typeof startRelayHost>[0]["fetch"],
   extra?: {
     server?: Omit<RelayServerOptions, "routes">;
-    host?: Partial<Pick<RelayHostOptions, "connectTimeoutMs" | "inactivityTimeoutMs">>;
+    host?: Partial<Pick<RelayHostOptions, "connectTimeoutMs" | "inactivityTimeoutMs" | "onStateChange" | "egressMode">>;
     client?: Partial<
-      Pick<RelayFetchOptions, "connectTimeoutMs" | "inactivityTimeoutMs" | "idleSessionTimeoutMs" | "pingIntervalMs">
+      Pick<
+        RelayFetchOptions,
+        "connectTimeoutMs" | "inactivityTimeoutMs" | "idleSessionTimeoutMs" | "pingIntervalMs" | "responsiveDuplex"
+      >
     >;
   },
 ) {
@@ -240,6 +245,84 @@ it("shares one edge ping and honors the earliest caller deadline from each probe
   }
 });
 
+it("rechecks after a wall clock jump, remains passive when disabled and retires expired suspension", async () => {
+  const link = await connectedRelay(() => new Response("ok"));
+  const disabled = createRelayFetch({ ...link.options, pingIntervalMs: 0 });
+  cleanups.push(async () => closeRelayFetch(disabled));
+  const open = async (send: typeof fetch) => prepareRelayFetch(send, new AbortController().signal);
+  await Promise.all([open(link.fetch), open(disabled)]);
+  await vi.waitFor(() => expect(getRelayFetchTelemetry(link.fetch)?.edgeRttMs).not.toBeNull());
+  const real = Date.now();
+  const date = vi.spyOn(Date, "now").mockReturnValue(real + 120_000);
+  const sends = vi.spyOn(WebSocket.prototype, "send");
+  try {
+    await open(disabled);
+    expect(sends.mock.calls.filter(([frame]) => frame === RELAY_PING)).toHaveLength(0);
+    await open(link.fetch);
+    expect(sends.mock.calls.filter(([frame]) => frame === RELAY_PING)).toHaveLength(1);
+    expect(suspendRelayFetch(link.fetch, 500)).toBe(true);
+    const upgrades = vi.fn();
+    link.server.server.on("upgrade", upgrades);
+    date.mockReturnValue(real + 121_000);
+    await open(link.fetch);
+    expect(upgrades).toHaveBeenCalledOnce();
+  } finally {
+    date.mockRestore();
+    sends.mockRestore();
+  }
+});
+
+it("drains an ingress backlog before handing a live encrypted session back to ordinary forwarding", async () => {
+  const data = new Uint8Array(randomBytes(1024 * 1024));
+  let requests = 0;
+  const link = await connectedRelay(
+    async (req) => {
+      if (req.method === "GET") return new Response("ready");
+      requests++;
+      const body = Buffer.from(await req.arrayBuffer());
+      return new Response(body.equals(data) ? "ok" : "mismatch");
+    },
+    { server: { fairIngress: true, ingressMbps: 1 } },
+  );
+  await (await link.fetch(`${requestOrigin}/api/host/identity`)).text();
+  const signal = relaySessionLifetime(link.fetch);
+  expect(signal?.aborted).toBe(false);
+  const transfer = link.fetch(`${requestOrigin}/api/workspaces/w/attachments`, {
+    method: "POST",
+    headers: { "content-type": "application/octet-stream" },
+    body: data,
+  });
+  void transfer.catch(() => {});
+  await vi.waitFor(() => expect(link.server.ingressStats()[0]?.queuedBytes).toBeGreaterThan(32768), { timeout: 2500 });
+  link.server.withdrawIngress();
+  link.server.withdrawIngress();
+  expect(await (await transfer).text()).toBe("ok");
+  expect(link.server.ingressStats()).toEqual([]);
+  expect(await (await link.fetch(`${requestOrigin}/api/snapshot`)).text()).toBe("ready");
+  expect(relaySessionLifetime(link.fetch)).toBe(signal);
+  expect(requests).toBe(1);
+});
+
+it("withdraws upload pacing in a live session and keeps the policy across reconnects", async () => {
+  const policy = new AbortController();
+  const link = await connectedRelay(() => new Response("ok"), { client: { responsiveDuplex: policy.signal } });
+  const read = async () => expect(await (await link.fetch(`${requestOrigin}/api/snapshot`)).text()).toBe("ok");
+  await read();
+  const first = relaySessionLifetime(link.fetch);
+  expect(first?.aborted).toBe(false);
+  expect(getRelayFetchTelemetry(link.fetch)?.responsiveDuplex).toBe(true);
+  policy.abort();
+  await read();
+  expect(first?.aborted).toBe(false);
+  expect(relaySessionLifetime(link.fetch)).toBe(first);
+  expect(getRelayFetchTelemetry(link.fetch)?.responsiveDuplex).toBeUndefined();
+  closeRelayFetch(link.fetch);
+  expect(first?.aborted).toBe(true);
+  await read();
+  expect(relaySessionLifetime(link.fetch)?.aborted).toBe(false);
+  expect(getRelayFetchTelemetry(link.fetch)?.responsiveDuplex).toBeUndefined();
+});
+
 it("defers routine edge pings during authenticated traffic and resumes them on silence", async () => {
   const link = await connectedRelay(() => new Response("ready"), { client: { pingIntervalMs: 300 } });
   const read = async () => (await link.fetch(`${requestOrigin}/api/test`)).text();
@@ -253,6 +336,37 @@ it("defers routine edge pings during authenticated traffic and resumes them on s
   expect(getRelayFetchTelemetry(link.fetch)?.lastPongAt).toBe(initial);
   await vi.waitFor(() => expect(getRelayFetchTelemetry(link.fetch)?.lastPongAt).not.toBe(initial));
   await expect(probeRelayFetch(link.fetch, 500)).resolves.toBeGreaterThanOrEqual(0);
+});
+
+it("renews a receive-only stream even when every message postpones the idle ping", async () => {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const link = await connectedRelay(
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            timer = setInterval(() => controller.enqueue(new TextEncoder().encode(": heartbeat\n\n")), 35);
+          },
+          cancel() {
+            clearInterval(timer);
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+    { client: { pingIntervalMs: 160 } },
+  );
+  const response = await link.fetch(`${requestOrigin}/api/events`);
+  const reader = response.body!.getReader();
+  try {
+    await vi.waitFor(() => expect(getRelayFetchTelemetry(link.fetch)?.edgeRttMs).not.toBeNull());
+    const initial = getRelayFetchTelemetry(link.fetch)?.lastPongAt;
+    for (let i = 0; i < 17; i++) expect((await reader.read()).value?.length).toBe(13);
+    expect(getRelayFetchTelemetry(link.fetch)?.lastPongAt).not.toBe(initial);
+    expect(getRelayFetchTelemetry(link.fetch)?.connected).toBe(true);
+  } finally {
+    clearInterval(timer);
+    await reader.cancel();
+  }
 });
 
 it("prepares a shared Noise session without sending a speculative Host request", async () => {
@@ -383,6 +497,24 @@ it("forwards HTTP requests and large streamed bodies to the authenticated Host",
   expect(handler).toHaveBeenCalledTimes(1);
   expect(handler.mock.calls[0]?.[1]).toBe(link.client.publicKey);
   expect(relayPublicKey(link.host.privateKey)).toBe(link.host.publicKey);
+});
+
+it("publishes live policy changes without re-registering or inheriting a sibling tier", async () => {
+  const statuses: (string | null | undefined)[] = [];
+  const link = await connectedRelay(() => new Response("ok"), {
+    host: {
+      onStateChange: (s) => {
+        if (s.connected) statuses.push(s.tier);
+      },
+    },
+  });
+  await vi.waitFor(() => expect(statuses.at(-1)).toBe("self_hosted"));
+  link.server.setMetered(true);
+  await vi.waitFor(() => expect(statuses.at(-1)).toBe("free"));
+  expect(await (await link.fetch(`${requestOrigin}/api/health`)).text()).toBe("ok");
+  link.server.setMetered(false);
+  await vi.waitFor(() => expect(statuses.at(-1)).toBe("self_hosted"));
+  expect(link.connector.connected).toBe(true);
 });
 
 it("reuses only completed responses and authorizes each request on the warm channel", async () => {
@@ -638,6 +770,95 @@ async function openSignedHostControlWs(
   return ws;
 }
 
+it("drains a real paused TCP receiver in order while a second device remains writable", async () => {
+  const hostId = "slow-host";
+  const route = { registrationToken: accessToken(), accessToken: accessToken() };
+  const cap = 2 * 1024 * 1024;
+  const relay = createRelayServer({
+    routes: new Map([[hostId, route]]),
+    highWaterMark: 4096,
+    lowWaterMark: 1024,
+    hardBufferCap: cap,
+    backpressureTimeoutMs: 5000,
+  });
+  cleanups.push(() => relay.close());
+  relay.server.listen(0, "127.0.0.1");
+  await once(relay.server, "listening");
+  const address = relay.server.address();
+  if (!address || typeof address === "string") throw new Error("Missing test address");
+  const url = `ws://127.0.0.1:${address.port}`;
+  const key = await generateRelayKey();
+  const host = await openSignedHostControlWs(url, hostId, route.registrationToken, key.privateKey);
+  cleanups.push(async () => host.terminate());
+  const device = async () => {
+    const socket = new WsClient(`${url}${RELAY_PATH}?host=${hostId}&role=device`, [
+      RELAY_PROTOCOL,
+      `${RELAY_TOKEN_PROTOCOL}${route.accessToken}`,
+    ]);
+    cleanups.push(async () => socket.terminate());
+    await once(socket, "open");
+    const session = new Promise<number>((resolve) => {
+      const first = (data: Buffer, binary: boolean) => {
+        if (!binary) return;
+        host.off("message", first);
+        const frame = decodeSessionFrame(data);
+        if (frame) resolve(frame.sid);
+      };
+      host.on("message", first);
+    });
+    const seen: number[] = [];
+    socket.on("message", (data: Buffer, binary) => {
+      if (binary) seen.push(data.readUInt32BE(0));
+    });
+    socket.send(Uint8Array.of(1));
+    return { socket, seen, sid: await session };
+  };
+  const slow = await device();
+  const fast = await device();
+  slow.socket.pause();
+  const frame = Buffer.alloc(48 * 1024);
+  let count = 0;
+  // Stop at actual backpressure. The OS receive window depends on the
+  // platform. Yield between batches to let the registration make progress.
+  while (count < 1024) {
+    if (relay.deviceWriterStats().paused) {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      if (relay.deviceWriterStats().paused) break;
+    }
+    for (let n = 0; n < 4; n++) {
+      frame.writeUInt32BE(count++);
+      host.send(encodeSessionFrame(slow.sid, frame));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  expect(relay.deviceWriterStats().paused).toBe(1);
+  for (let n = 0; n < 6; n++) {
+    frame.writeUInt32BE(count++);
+    host.send(encodeSessionFrame(slow.sid, frame));
+  }
+  host.send(encodeSessionFrame(fast.sid, Uint8Array.of(0, 0, 0, 99)));
+  await vi.waitFor(() => expect(fast.seen).toEqual([99]));
+  const held = relay.deviceWriterStats();
+  expect(held.paused).toBe(1);
+  expect(held.queuedBytes).toBeGreaterThan(0);
+  expect(held.queuedBytes + held.socketBytes).toBeLessThanOrEqual(cap);
+  expect(held.scheduled).toBe(1);
+  expect(slow.seen).toHaveLength(0);
+  slow.socket.resume();
+  await vi.waitFor(() => expect(slow.seen).toHaveLength(count), { timeout: 4000 });
+  expect(slow.seen).toEqual(Array.from({ length: count }, (_, i) => i));
+  await vi.waitFor(() =>
+    expect(relay.deviceWriterStats()).toEqual({
+      devices: 2,
+      paused: 0,
+      queuedBytes: 0,
+      socketBytes: 0,
+      oldestMs: 0,
+      scheduled: 0,
+    }),
+  );
+}, 12000);
+
 it("counts only routed binary payloads once per direction and excludes the Host session ID", async () => {
   const hostId = "traffic-host";
   const route = { registrationToken: accessToken(), accessToken: accessToken() };
@@ -684,7 +905,47 @@ it("counts only routed binary payloads once per direction and excludes the Host 
     fromDeviceBytes: 3,
     fromHostBytes: 2,
   });
+  const before = server.sessionEndStats();
+  const ended = once(device, "close");
+  for (const reason of ["writer_bytes", route.registrationToken]) {
+    host.send(encodeRelayControlMessage({ type: "session.close", sid: frame.sid, reason }));
+  }
+  await ended;
+  expect(before.counts.host_closed).toBe(0);
+  const after = server.sessionEndStats();
+  expect(after.counts.host_closed).toBe(1);
+  expect(Object.values(after.writerSocketCauses).every((n) => n === 0)).toBe(true);
+  expect(Object.values(after.counts).reduce((n, value) => n + value, 0)).toBe(1);
+  expect(JSON.stringify(after)).not.toContain(route.registrationToken);
+  after.counts.writer_bytes++;
+  expect(server.sessionEndStats().counts.writer_bytes).toBe(0);
 });
+
+it("parks only a conflicting optional registration after two real supersessions", async () => {
+  const link = await connectedRelay(() => new Response("original"));
+  let parked = false;
+  let attempts = 0;
+  const duplicate = startRelayHost({
+    relayUrl: link.relayUrl,
+    hostId: link.hostId,
+    registrationToken: link.registrationToken,
+    privateKey: link.host.privateKey,
+    secondary: true,
+    fetch: () => new Response("temporary"),
+    onStateChange(snapshot) {
+      parked ||= snapshot.superseded === true;
+      attempts = Math.max(attempts, snapshot.generation ?? 0);
+    },
+  });
+  cleanups.push(() => duplicate.close());
+  await vi.waitFor(() => expect(parked).toBe(true), { timeout: 6000 });
+  expect(duplicate.connected).toBe(false);
+  expect(duplicate.state).toBe("error");
+  expect(await duplicate.probeNow()).toBe(false);
+  expect(await (await link.fetch(`${requestOrigin}/api/test`)).text()).toBe("original");
+  expect(attempts).toBe(2);
+  expect(link.connector.connected).toBe(true);
+}, 10000);
 
 it("allows authenticated Host takeover without 409 Conflict and rejects takeover with wrong Ed25519 key", async () => {
   const hostId = "takeover-host";
@@ -856,6 +1117,187 @@ it("recovers automatically after a Host control-WS takeover and serves subsequen
   expect(await (await link.fetch(`${requestOrigin}/api/after`)).json()).toEqual({ ok: true });
 });
 
+it.each([512 * 1024, 512 * 1024 + 1])(
+  "holds the first frame at %i and drains without another enqueue",
+  async (high) => {
+    const sent = vi.spyOn(WsClient.prototype, "send");
+    try {
+      let push!: (n: number) => void;
+      const link = await connectedRelay((req) =>
+        new URL(req.url).pathname === "/api/control"
+          ? new Response("ok")
+          : new Response(
+              new ReadableStream({
+                start(controller) {
+                  push = (n) => controller.enqueue(Uint8Array.of(n));
+                  push(0);
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            ),
+      );
+      const response = await link.fetch(`${requestOrigin}/api/events`);
+      const reader = response.body!.getReader();
+      expect((await reader.read()).value).toEqual(Uint8Array.of(0));
+      const ready = sent.mock.calls.findLastIndex(([data]) => data === RELAY_READY);
+      const device = sent.mock.contexts[ready] as WsClient;
+      expect(device).toBeTruthy();
+      let buffered = high;
+      Object.defineProperty(device, "bufferedAmount", { get: () => buffered, configurable: true });
+      sent.mockClear();
+      const sibling = createRelayFetch({ ...link.options, privateKey: (await generateRelayKey()).privateKey });
+      try {
+        for (let i = 1; i <= 10; i++) {
+          push(i);
+          await new Promise((resolve) => setTimeout(resolve, 4));
+        }
+        expect(await (await sibling(`${requestOrigin}/api/control`)).text()).toBe("ok");
+        buffered = 256 * 1024 + 1;
+        await new Promise((resolve) => setTimeout(resolve, 45));
+        expect(
+          sent.mock.contexts.filter((s, index) => s === device && typeof sent.mock.calls[index]?.[0] !== "string"),
+        ).toHaveLength(0);
+        buffered = 256 * 1024;
+        for (let i = 1; i <= 10; i++) expect((await reader.read()).value).toEqual(Uint8Array.of(i));
+      } finally {
+        Reflect.deleteProperty(device, "bufferedAmount");
+        closeRelayFetch(sibling);
+        await reader.cancel();
+      }
+    } finally {
+      sent.mockRestore();
+    }
+  },
+);
+
+it.each(["device_closing", "device_unavailable", "send_callback", "pump_exception"] as const)(
+  "attributes a writer socket close to %s once and leaves other devices online",
+  async (cause) => {
+    const sent = vi.spyOn(WsClient.prototype, "send");
+    try {
+      let push!: () => void;
+      const link = await connectedRelay((req) =>
+        new URL(req.url).pathname === "/api/control"
+          ? new Response("ok")
+          : new Response(
+              new ReadableStream({
+                start(controller) {
+                  push = () => controller.enqueue(Uint8Array.of(1));
+                  push();
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            ),
+      );
+      const reader = (await link.fetch(`${requestOrigin}/api/events`)).body!.getReader();
+      expect((await reader.read()).value).toEqual(Uint8Array.of(1));
+      const ready = sent.mock.calls.findLastIndex(([data]) => data === RELAY_READY);
+      const device = sent.mock.contexts[ready] as WsClient;
+      expect(device.readyState).toBe(WsClient.OPEN);
+      const sibling = createRelayFetch({ ...link.options, privateKey: (await generateRelayKey()).privateKey });
+      const message = "private exception details";
+      try {
+        if (cause === "device_closing" || cause === "device_unavailable") {
+          Object.defineProperty(device, "readyState", {
+            configurable: true,
+            value: cause === "device_closing" ? WsClient.CLOSING : WsClient.CLOSED,
+          });
+        } else {
+          Object.defineProperty(device, "send", {
+            configurable: true,
+            value(_wire: unknown, _options: unknown, callback: (error: Error) => void) {
+              if (cause === "pump_exception") throw new Error(message);
+              callback(new Error(message));
+              // A late failure on the same link must not be counted again.
+              queueMicrotask(() => callback(new Error(message)));
+            },
+          });
+        }
+        push();
+        await vi.waitFor(() => expect(link.server.sessionEndStats().counts.writer_socket).toBe(1));
+        const stats = link.server.sessionEndStats();
+        expect(stats.writerSocketCauses[cause]).toBe(1);
+        expect(Object.values(stats.writerSocketCauses).reduce((a, b) => a + b, 0)).toBe(1);
+        expect(JSON.stringify(stats)).not.toContain(message);
+        stats.writerSocketCauses[cause]++;
+        expect(link.server.sessionEndStats().writerSocketCauses[cause]).toBe(1);
+        expect(link.server.deviceWriterStats()).toMatchObject({ devices: 0, queuedBytes: 0, scheduled: 0 });
+        expect(await (await sibling(`${requestOrigin}/api/control`)).text()).toBe("ok");
+        expect(link.connector.connected).toBe(true);
+      } finally {
+        Reflect.deleteProperty(device, "readyState");
+        Reflect.deleteProperty(device, "send");
+        device.terminate();
+        closeRelayFetch(sibling);
+        await reader.cancel().catch(() => {});
+      }
+    } finally {
+      sent.mockRestore();
+    }
+  },
+);
+
+it.each(["writer_timeout", "writer_bytes"] as const)("isolates a stalled device and counts %s once", async (cause) => {
+  const sent = vi.spyOn(WsClient.prototype, "send");
+  try {
+    let push!: () => void;
+    const link = await connectedRelay(
+      (req) =>
+        new URL(req.url).pathname === "/api/control"
+          ? new Response("ok")
+          : new Response(
+              new ReadableStream({
+                start(c) {
+                  push = () => c.enqueue(Uint8Array.of(1));
+                  push();
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            ),
+      { server: { highWaterMark: 4096, lowWaterMark: 4096, backpressureTimeoutMs: 100 } },
+    );
+    const response = await link.fetch(`${requestOrigin}/api/events`);
+    const reader = response.body!.getReader();
+    await reader.read();
+    const ready = sent.mock.calls.findLastIndex(([data]) => data === RELAY_READY);
+    const device = sent.mock.contexts[ready] as WsClient;
+    const startWrites = sent.mock.calls.length;
+    Object.defineProperty(device, "bufferedAmount", {
+      configurable: true,
+      get: () =>
+        sent.mock.contexts.slice(startWrites).includes(device) ? (cause === "writer_bytes" ? 1_048_576 : 4096) : 4095,
+    });
+    const sibling = createRelayFetch({ ...link.options, privateKey: (await generateRelayKey()).privateKey });
+    try {
+      push();
+      expect((await reader.read()).value).toEqual(Uint8Array.of(1));
+      if (cause === "writer_bytes") push();
+      await vi.waitFor(() => expect(device.readyState).toBe(WsClient.CLOSED));
+      await expect(reader.read()).rejects.toThrow();
+      expect(await (await sibling(`${requestOrigin}/api/control`)).text()).toBe("ok");
+      expect(link.connector.connected).toBe(true);
+      // Re-delivering the failed device's last send callback cannot
+      // overwrite the primary reason or add a socket failure.
+      const last = sent.mock.contexts.lastIndexOf(device);
+      expect(last).toBeGreaterThanOrEqual(startWrites);
+      const callback = sent.mock.calls[last]?.at(-1);
+      if (typeof callback !== "function") throw new Error("Missing send callback");
+      callback(new Error("late callback"));
+      const { counts, maxSocketBytes, writerSocketCauses } = link.server.sessionEndStats();
+      expect(Object.values(writerSocketCauses).every((n) => n === 0)).toBe(true);
+      expect(counts[cause]).toBe(1);
+      expect(Object.values(counts).reduce((n, value) => n + value, 0)).toBe(1);
+      expect(maxSocketBytes).toBe(cause === "writer_bytes" ? 1_048_576 : 4096);
+      expect(link.server.deviceWriterStats()).toMatchObject({ devices: 1, scheduled: 0, queuedBytes: 0 });
+    } finally {
+      Reflect.deleteProperty(device, "bufferedAmount");
+      closeRelayFetch(sibling);
+    }
+  } finally {
+    sent.mockRestore();
+  }
+});
+
 it("applies bridge backpressure pause/resume instead of terminating under slow consumer load", async () => {
   const payload = randomBytes(320_000);
   const link = await connectedRelay(
@@ -1021,7 +1463,11 @@ it("completes 0-RTT Noise IK with early GET payload, supports E2E mux ping and f
   // Fast edge probe + on-demand end-to-end mux ping + Host probeNow() all succeed cleanly.
   const edgeRtt = await probeRelayFetch(ikFetch, 2_000);
   expect(edgeRtt).toBeGreaterThanOrEqual(0);
+  expect(getRelayFetchTelemetry(ikFetch)?.hostRttMs).toBeUndefined();
   const hostE2eRtt = await pingRelayHost(ikFetch, 2_000);
+  expect(getRelayFetchTelemetry(ikFetch)?.hostRttMs).toBe(hostE2eRtt);
+  expect(getRelayFetchTelemetry(ikFetch)?.hostSampleAgeMs).toBeGreaterThanOrEqual(0);
+  expect(getRelayFetchTelemetry(link.fetch)?.hostRttMs).toBeUndefined();
   expect(hostE2eRtt).toBeGreaterThanOrEqual(0);
   expect(await link.connector.probeNow(2_000)).toBe(true);
 });

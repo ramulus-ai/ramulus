@@ -291,6 +291,8 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 
 `client.computer` 暴露 Computer Control V2 REST API 以及三路径自适应流媒体（`local_ws`、`webrtc`、`relay_abr`），具备确定性的 `RTCPeerConnection` 与 `WebSocket` 错误/中止销毁机制、带读超时的有界压缩 32 MiB HTTP Relay 缓冲区，以及在 `relay_abr` 上约 20 Hz 的最新值优先光标位姿节流。
 
+注册连接失去非计量资格时，已建立的 `relay_abr` 流可在传输中收到 Relay Lite 通知。SDK 停止该流的往返时延探测，保留查看端连接和输入控制租约。
+
 通过 Host 目录打开电脑控制或实时协同会话时，所选 Host 必须与工作区和 Agent 标识中的 Host 一致。只有未指定任何归属时才默认使用主 Host。重新配对后，请重新获取 `computerForHost(key)` 客户端并再次选择目标。
 
 支持分段计时的组合会在 `getAiVisionFrame` 结果中提供 `captureMetrics`，实时协同状态以 `lastCaptureMetrics` 给出最近一次取图的测量值。缺失的指标表示未知。查看者已连接并不能证明缓存命中。
@@ -328,6 +330,24 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 `HostClient` 与 `HostDirectory` 还暴露类型化的 GenUI 界面 API（`publishAgentGenui`、`listAgentGenui`、`publishCompanionGenui`、`listCompanionGenui`，以及支持条件 ETag/`304` 缓存与多 Host ID 路由的 `getGenui`）。
 
 [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)
+
+## 区域热备
+
+`createRemoteHostConnection` 提供手动启用的前台试验开关 `setRelayStandby(true)`。自动模式下，非计量 Relay 路径最多保留一条通过同一 Host 运行实例与当前会话校验的 WSS 备用连接。业务空闲 60 秒后退回冷备，证明有效期为 30 秒。适配器须提供实际会话的存活信号。直连已生效、后台空闲、蜂窝网络、低带宽模式或授权到期时停用额外热备。
+
+单次校验最长四秒，实际期限取授权与业务空闲剩余时间中的更短值。即使适配器忽略取消，SDK 也会在到期时结束本次校验。迟到的结果和校验期间的时钟回拨都无法使该路径进入热备。
+
+初次选路中已认证的备用连接可复用尚未到期的证明，保留原到期时间。复用要求网络代次、套接字生命周期、实例和非计量授权均匹配。经核验的备用授权或回执响应可以刷新有效期。挂起期间超出有效期的时间不计入热备时长。
+
+`relayStandbyStatus()` 返回符合条件和已热备的毫秒数、校验状态及接管次数。新的业务活动可延长活跃时段，原有校验的到期时间保持不变。热备时长只计算授权、活跃时段与校验同时有效的时间。文件传输期间，符合条件的授权与回执读取可走已验证的备用连接。命令只交给一条路径。写入中断后使用原命令回执确认结果。调用 `setRelayStandby(false)` 停止刷新，调用 `stop()` 结束连接。
+
+备用读请求遇到计量路径或不可用的 Relay 而回退时，只撤回该备用连接。同一前台连接更新状态时保留重试期限。后续验证超时会延长退避时间。
+
+在仓库根目录运行 `pnpm exec node scripts/bench-relay-regions.ts --projection --runs=50`，对比 SDK 冷启动与新连接复用授权范围内的内存缓存。每对交替启用和停用热备，关闭穿透。分别记录首份可用投影、授权校验完成和事件流上线时间。模拟偏好写入失败，再手动选择仅用 Relay，核对请求数、订阅数及原 Relay 事件流的连续性。追加 `--cold-backup` 可模拟备用区不可达。该回环检查不覆盖浏览器持久存储或真实网络切换。
+
+运行 `pnpm exec node scripts/bench-relay-regions.ts --runs=50` 重复测量慢读触发的选路。每轮新建连接，在文件传输过程中比较两条路径。加上 `--transient` 后，原路径在两次签名测量之间恢复，预期原事件流保持不变。持续变慢时，预期只切换一次，事件流续订，原路径上的文件完整传完。
+
+用 `--fault=process --runs=100` 终止承载当前事件流的 Relay 进程。两个 Relay 分别运行在本地子进程中。夹具等到 SDK 应用新提交的变更后，才重新启动被终止的 Relay 供下一轮使用。分别记录进程退出、会话失效、接管、订阅成功与追平积压的时间。加上 `--fault=outage` 后，两条设备连接同时中断至少 1.2 秒。本地投影必须仍可用，仅恢复备用区后要能追上最新状态。这些试验都共用一台机器和一个 Host。
 
 ## 视频工作室
 
