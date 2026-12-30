@@ -10,6 +10,7 @@
   --device-hit: 36px;
   --device-gap: var(--space-3);
   --device-gutter: var(--space-4);
+  --device-list-width: 640px;
   --device-rail: calc(var(--device-hit) + 2 * var(--space-1) + 2px);
 }
 :root:is([data-pointer="coarse"], [data-tier="mobile"]) .device-workbench {
@@ -36,17 +37,17 @@
   min-height: var(--device-hit);
 }
 .devices-body {
-  display: flex;
   flex: 1;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
   padding: var(--device-gutter);
+  /* Keep the first row anchored as the list grows or the split pane resizes. */
+  padding-block-start: clamp(var(--space-2), 6cqmin - var(--device-gutter), var(--space-6));
 }
 .devices-nav {
-  width: min(100%, 420px);
-  min-width: 0;
-  margin: auto;
+  max-width: var(--device-list-width);
+  margin-inline: auto;
 }
 .device-broken-note {
   padding: var(--space-2);
@@ -71,17 +72,10 @@
 }
 .devices-nav .device-toolbar {
   padding-inline: var(--space-1) 0;
+  padding-block-end: clamp(var(--space-1), 1cqmin, var(--space-2));
 }
-@container devices (max-width: 520px) {
-  .devices-body {
-    padding-block-start: var(--space-2);
-  }
-  .devices-nav {
-    margin-block: 0 auto;
-  }
-  .devices-nav .device-toolbar strong {
-    font-size: var(--text-title);
-  }
+.devices-nav .device-toolbar strong {
+  font-size: clamp(var(--text-title), 3cqmin * var(--stage-eff-scale, var(--text-scale, 1)), var(--text-heading));
 }
 .device-toolbar strong {
   flex: 1;
@@ -567,7 +561,7 @@
   margin: var(--space-1) var(--device-gutter) var(--device-gutter);
 }
 .device-apps {
-  width: min(640px, calc(100% - 2 * var(--device-gutter)));
+  width: min(var(--device-list-width), calc(100% - 2 * var(--device-gutter)));
   align-self: center;
 }
 .device-file-target {
