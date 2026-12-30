@@ -1,6 +1,8 @@
 import type { NativeDevice } from "@ramulus/core";
 import type { CSSProperties, ReactNode } from "react";
+import { useT } from "../i18n.tsx";
 import { BrandEmblem, Icon, type IconName } from "../icons.tsx";
+import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { tabletDevice } from "./device-selection.ts";
 
 export function DeviceMark({ device, children }: { device?: NativeDevice | undefined; children?: ReactNode }) {
@@ -13,6 +15,76 @@ export function DeviceMark({ device, children }: { device?: NativeDevice | undef
     >
       {children}
     </span>
+  );
+}
+
+/** Reserve the same space as the rows even before the delayed shimmer appears. */
+export function DeviceLoading({ kind }: { kind: "devices" | "apps" | "files" | "snapshots" | "logs" }) {
+  const t = useT();
+  const inventory = kind === "devices";
+  const layout = inventory ? "" : kind === "logs" ? "device-logs" : "device-app-scroll";
+  return (
+    <div className={`device-loading ${layout}`} role="status">
+      {kind === "logs" ? (
+        <div aria-hidden="true" className="device-log-lines">
+          {[0, 1, 2, 3, 4].map((line) => (
+            <div key={line} className="skel" />
+          ))}
+        </div>
+      ) : (
+        <div className="device-choices" aria-hidden="true">
+          {(inventory ? [0, 1] : [0, 1, 2]).map((row) => (
+            <div key={row} className="device-entry">
+              <div className="device-choice">
+                {inventory ? (
+                  <DeviceMark />
+                ) : (
+                  <span className="skel device-artwork" data-kind={kind === "snapshots" ? "snapshotImage" : kind} />
+                )}
+                <span className="device-loading-text">
+                  <b>
+                    <span className="skel" />
+                  </b>
+                  <small>
+                    <span className="skel" />
+                  </small>
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      <span className={inventory ? "device-discovery" : "sr-only"}>
+        {t(inventory ? "mobileTools.discovering" : "common.loading")}
+      </span>
+    </div>
+  );
+}
+
+type RefreshProps = {
+  pending: boolean;
+  hasData: boolean;
+  disabled?: boolean;
+  retry?: boolean;
+  onRefresh: () => void;
+};
+
+export function DeviceRefresh({ pending, hasData, disabled, retry, onRefresh }: RefreshProps) {
+  const t = useT();
+  const label = t(retry ? "common.retry" : "right.refresh");
+  const refreshing = useDelayedPending(pending && hasData);
+  return (
+    <button
+      type="button"
+      className="ibtn device-refresh"
+      aria-label={label}
+      aria-busy={refreshing || undefined}
+      data-tip={refreshing ? t("right.refreshing") : label}
+      disabled={pending || disabled}
+      onClick={onRefresh}
+    >
+      <Icon name="reload" />
+    </button>
   );
 }
 

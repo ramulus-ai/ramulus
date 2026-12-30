@@ -4,6 +4,7 @@ import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { copyClientText } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
+import { DeviceLoading, DeviceRefresh } from "./DeviceStatus.tsx";
 
 type Props = {
   devices: NonNullable<HostClient["nativeDevices"]>;
@@ -51,7 +52,6 @@ export const DeviceLogs = memo(function DeviceLogs({ devices, id, active, visibl
   );
   const output = useMemo(() => matches.join("\n"), [matches]);
   const copyLabel = t(needle ? "mobileTools.copyMatches" : "mobileTools.copyLogs");
-  const refreshLabel = t(status === "error" ? "common.retry" : "right.refresh");
   const clear = () => {
     setQuery("");
     input.current?.focus({ preventScroll: true });
@@ -85,7 +85,7 @@ export const DeviceLogs = memo(function DeviceLogs({ devices, id, active, visibl
               clear();
             }}
           />
-          {needle && (
+          {needle && text !== null && (
             <output aria-live="polite">
               {t("term.searchCount", {
                 current: matches.length.toLocaleString(locale),
@@ -109,29 +109,27 @@ export const DeviceLogs = memo(function DeviceLogs({ devices, id, active, visibl
         >
           <Icon name="copy" />
         </button>
-        <button
-          type="button"
-          className="ibtn"
-          aria-label={refreshLabel}
-          data-tip={refreshLabel}
-          disabled={status === "loading"}
-          onClick={() => setStatus("loading")}
-        >
-          {status === "loading" ? <span className="spin" /> : <Icon name="reload" />}
-        </button>
+        <DeviceRefresh
+          pending={status === "loading"}
+          hasData={text !== null}
+          retry={status === "error"}
+          onRefresh={() => setStatus("loading")}
+        />
       </div>
       {status === "error" && (
         <div className="device-issue" role="alert">
           {t(text === null ? "mobileTools.failed" : "mobileTools.logsStale")}
         </div>
       )}
-      {output ? (
+      {text === null && status === "loading" ? (
+        <DeviceLoading kind="logs" />
+      ) : output ? (
         <pre className="device-logs" aria-busy={status === "loading"}>
           {output}
         </pre>
-      ) : status !== "error" || text !== null ? (
+      ) : text !== null ? (
         <div className="device-message" role="status">
-          {t(text === null ? "right.refreshing" : lines.length ? "term.searchNoMatch" : "mobileTools.noLogs")}
+          {t(lines.length ? "term.searchNoMatch" : "mobileTools.noLogs")}
         </div>
       ) : null}
     </section>

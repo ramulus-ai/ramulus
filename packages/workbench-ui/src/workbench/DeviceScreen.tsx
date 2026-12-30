@@ -31,8 +31,7 @@ type Props = {
   workspace: string | null;
   capture: number;
   session?: DeviceSession;
-  initialLogs?: boolean;
-  initialApps?: boolean;
+  initialPanel?: DevicePanel | undefined;
   snapshots?: boolean;
   management?: boolean;
   androidKeyboard?: boolean;
@@ -51,6 +50,41 @@ type Props = {
   perform: (action: NativeDeviceAction | ApkInstall, onSuccess?: (opened?: boolean) => void) => Promise<void>;
 };
 
+export const panelIcons = {
+  screen: "phone",
+  apps: "panels",
+  files: "folder",
+  snapshots: "clock",
+  logs: "term",
+} as const;
+export type DevicePanel = keyof typeof panelIcons;
+
+// The list and preview must agree on which panels can open without a screen read.
+export function devicePanels({
+  devices,
+  device,
+  management,
+  snapshots,
+  fileInstance,
+}: Pick<Props, "devices" | "device" | "management" | "snapshots" | "fileInstance">) {
+  const modes: DevicePanel[] = ["screen"];
+  if (management && devices.apps) modes.push("apps");
+  if (device.kind === "android" && device.avd) {
+    if (
+      fileInstance &&
+      devices.files &&
+      devices.upload &&
+      devices.download &&
+      devices.cancelUpload &&
+      globalThis.crypto?.subtle
+    )
+      modes.push("files");
+    if (management && snapshots && devices.snapshots) modes.push("snapshots");
+  }
+  modes.push("logs");
+  return modes;
+}
+
 export function DeviceMenu({ items, busy, name }: { items: MenuItem[]; busy: boolean; name?: string }) {
   const api = useShell();
   const t = useT();
@@ -62,7 +96,17 @@ export function DeviceMenu({ items, busy, name }: { items: MenuItem[]; busy: boo
       aria-label={name ? `${t("common.more")} · ${name}` : t("common.more")}
       data-tip={t("common.more")}
       aria-haspopup="menu"
-      onClick={(e) => api.overlays.menu(e.currentTarget, items, { align: "end", toggle: true, focus: e.detail === 0 })}
+      onClick={(e) => {
+        // Estimate vertical room in the same hit targets as the trigger, including touch and zoom.
+        const { top, bottom, height } = e.currentTarget.getBoundingClientRect();
+        const beside = name && Math.max(top, window.innerHeight - bottom) < items.length * height;
+        api.overlays.menu(e.currentTarget, items, {
+          side: beside ? "left" : "bottom",
+          align: beside ? "center" : "end",
+          toggle: true,
+          focus: e.detail === 0,
+        });
+      }}
     >
       <Icon name="more" />
     </button>
@@ -116,8 +160,7 @@ export function DeviceScreen({
   perform,
   heading,
   session,
-  initialLogs = false,
-  initialApps = false,
+  initialPanel = "screen",
   snapshots = false,
   management = false,
   androidKeyboard = false,
@@ -134,30 +177,12 @@ export function DeviceScreen({
 }: Props) {
   const t = useT();
   const api = useShell();
-  const [panel, setPanel] = useState<"apps" | "logs" | "screen" | "snapshots" | "files">(
-    initialApps && management && devices.apps ? "apps" : initialLogs ? "logs" : "screen",
-  );
-  const snapshotReader =
-    management && snapshots && device.kind === "android" && device.avd ? devices.snapshots : undefined;
-  const transfers = !!(
-    fileInstance &&
-    device.avd &&
-    device.kind === "android" &&
-    devices.files &&
-    devices.upload &&
-    devices.download &&
-    devices.cancelUpload &&
-    globalThis.crypto?.subtle
-  );
+  const modes = devicePanels({ devices, device, management, snapshots, fileInstance });
+  const [panel, setPanel] = useState<DevicePanel>(initialPanel);
+  const snapshotReader = modes.includes("snapshots") ? devices.snapshots : undefined;
+  const transfers = modes.includes("files");
   const [dropped, setDropped] = useState<File | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
-  const modes = [
-    "screen",
-    ...(management && devices.apps ? ["apps" as const] : []),
-    ...(transfers ? ["files" as const] : []),
-    ...(snapshotReader ? ["snapshots" as const] : []),
-    "logs",
-  ] as const;
   const tabs = useSlidingThumb<HTMLDivElement>(panel, { measureDeps: modes.length });
   const logs = panel === "logs";
   const apps = panel === "apps";
@@ -746,19 +771,7 @@ export function DeviceScreen({
                   if (mode !== panel) show(mode);
                 }}
               >
-                <Icon
-                  name={
-                    mode === "screen"
-                      ? "phone"
-                      : mode === "apps"
-                        ? "panels"
-                        : mode === "files"
-                          ? "folder"
-                          : mode === "snapshots"
-                            ? "clock"
-                            : "term"
-                  }
-                />
+                <Icon name={panelIcons[mode]} />
               </button>
             );
           })}
