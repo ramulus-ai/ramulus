@@ -100,7 +100,7 @@ The Host indicator and connection menu use the selected Host’s live session ev
 
 `preloadSavedConversation(store, storageKey)` lets Web and Mobile start a single conversation read before the Workbench mounts. It follows the focused pane in the selected workspace (`workbench@…`) or Companion (`companion@…`), including split layouts and legacy unscoped tabs. Other destinations and non-conversation tabs skip the read.
 
-While an automatic reconnection is in progress, the Workbench keeps cached conversations and drafts visible. After five seconds the Host control shows progress. Desktop rechecks an inconclusive observation or a closed local service after a previously live connection. If the interruption lasts 15 seconds, the control offers recovery actions. A draft stays unsent until the user sends it after recovery. Confirmed conflicts, failed starts and authorization failures remain actionable immediately.
+While an automatic reconnection is in progress, the Workbench keeps cached conversations and drafts visible. After five seconds the Host control shows progress. Desktop rechecks an inconclusive observation or a closed local service after a previously live connection. After 15 seconds a local observation timeout offers a retry. Lock reset requires a separate diagnosis. A draft stays unsent until the user sends it after recovery. Confirmed conflicts, failed starts and authorization failures remain actionable immediately.
 
 If the stream closes while the page is hidden, the connection indicator starts its retry window when the page becomes visible. A connection failure that began before the page was hidden keeps its original timer. Deliberate background suspension does not trigger a Host offline notification.
 
