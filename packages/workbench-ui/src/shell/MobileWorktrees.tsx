@@ -141,7 +141,7 @@ export function MobileWorktrees({
                         type="button"
                         className="mob-ibtn"
                         data-act="new-in-worktree"
-                        aria-label={`${t("wb.view.start")} · ${label}`}
+                        aria-label={t("ws.newAgentIn", { name: label })}
                         onClick={() => onCreate(ws.id)}
                       >
                         <Icon name="plus" cls="sm" />

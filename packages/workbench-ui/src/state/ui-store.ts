@@ -130,7 +130,7 @@ function isAgentSort(v: unknown): v is AgentSort {
   return typeof v === "string" && (AGENT_SORTS as readonly string[]).includes(v);
 }
 
-export const DEFAULT_SIDEBAR_SORT: AgentSort = "recent";
+export const DEFAULT_THREAD_SORT: AgentSort = "recent";
 
 export const DISPLAY_ZOOM_MIN = 0.5;
 export const DISPLAY_ZOOM_MAX = 2.5;
@@ -194,7 +194,7 @@ export interface SidebarOrderPrefs {
   projects: string[];
   /** Custom display order of Workspace IDs keyed by Project ID. */
   workspaces: Record<string, string[]>;
-  /** Custom display order of sibling Agent IDs keyed by container (`p:<projectId>`, `w:<workspaceId>` or `a:<parentId>`). */
+  /** Threads use p:project and t:parent. Worktrees use w:workspace and a:parent. */
   agents: Record<string, string[]>;
 }
 
@@ -995,6 +995,7 @@ export interface UiState {
   changeTab: Record<string, "changes" | "commits">;
   wbStatus: StatusFilter;
   wbSort: AgentSort;
+  threadSort: AgentSort;
   showArchived: boolean;
   drafts: Record<string, string>;
   /** Persisted inline mention tokens keyed by composer target so atomic pills survive tab switches & reloads. */
@@ -1200,9 +1201,13 @@ function belongsToSyncScope(id: string, scope?: SyncHostScope): boolean {
   return id.startsWith(`${scope.hostPrefix}~`);
 }
 
+function isAgentOrderKey(key: string): boolean {
+  return /^[pwta]:/.test(key);
+}
+
 function stripContainerKeyForSyncScope(key: string, scope?: SyncHostScope): string | null {
   if (!scope) return key;
-  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
+  if (isAgentOrderKey(key)) {
     const raw = stripIdForSyncScope(key.slice(2), scope);
     return raw ? `${key.slice(0, 2)}${raw}` : null;
   }
@@ -1211,7 +1216,7 @@ function stripContainerKeyForSyncScope(key: string, scope?: SyncHostScope): stri
 
 function qualifyContainerKeyForSyncScope(key: string, scope?: SyncHostScope): string {
   if (!scope || scope.hostPrefix === null) return key;
-  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
+  if (isAgentOrderKey(key)) {
     return `${key.slice(0, 2)}${qualifyIdForSyncScope(key.slice(2), scope)}`;
   }
   return qualifyIdForSyncScope(key, scope);
@@ -1219,7 +1224,7 @@ function qualifyContainerKeyForSyncScope(key: string, scope?: SyncHostScope): st
 
 function containerKeyBelongsToSyncScope(key: string, scope?: SyncHostScope): boolean {
   if (!scope) return true;
-  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
+  if (isAgentOrderKey(key)) {
     return belongsToSyncScope(key.slice(2), scope);
   }
   return belongsToSyncScope(key, scope);
@@ -1910,6 +1915,7 @@ const PERSISTED_KEY_MAP: Record<PersistedKey, true> = {
   changeTab: true,
   wbStatus: true,
   wbSort: true,
+  threadSort: true,
   showArchived: true,
   submissions: true,
   planSubmissions: true,
@@ -2004,9 +2010,10 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   const p = Object.fromEntries(
     PERSISTED_KEYS.filter((key) => Object.hasOwn(persisted, key)).map((key) => [key, persisted[key]]),
   ) as Partial<PersistedUiState>;
-  // Older windows saved one sort per view. Start with the last visible list's choice.
-  const legacySort = "threadSort" in persisted ? persisted.threadSort : undefined;
-  const sort = p.prefs?.workbenchView !== "worktrees" && isAgentSort(legacySort) ? legacySort : p.wbSort;
+  // Builds with a shared sort saved only wbSort. Restore the Worktrees default
+  // for the shared default, and retain non-default choices in both views.
+  const sharedSort = !("threadSort" in p) && isAgentSort(p.wbSort);
+  const threadSort = sharedSort ? p.wbSort : p.threadSort;
   const rawBrowserData = p.browserData;
   const { portraitTrackpad, ...computerPrefs } = (p.computerPrefs ?? {}) as Partial<ComputerLocalPrefs> & {
     portraitTrackpad?: boolean;
@@ -2085,12 +2092,12 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       ([k]) => !k.startsWith("goals:") && !k.startsWith("goalx:") && !k.startsWith("wiki:"),
     ),
   );
-  // Agent disclosures follow the conversation. Project and directory folds still belong to each list.
-  for (const [key, expanded] of Object.entries(cleanedOpen)) {
-    if (!key.startsWith("threads:a:") && !key.startsWith("threads:asess:")) continue;
-    const shared = `workbench:${key.slice("threads:".length)}`;
-    if (p.prefs?.workbenchView !== "worktrees" || !(shared in cleanedOpen)) cleanedOpen[shared] = expanded;
-    delete cleanedOpen[key];
+  if (sharedSort) {
+    for (const [key, expanded] of Object.entries(cleanedOpen)) {
+      if (key.startsWith("workbench:a:") || key.startsWith("workbench:asess:")) {
+        cleanedOpen[`threads:${key.slice("workbench:".length)}`] ??= expanded;
+      }
+    }
   }
   const rawGroups = p.groups && typeof p.groups === "object" && !Array.isArray(p.groups) ? p.groups : current.groups;
   const groups = Object.fromEntries(
@@ -2144,7 +2151,8 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       p.changeTab && typeof p.changeTab === "object" && !Array.isArray(p.changeTab)
         ? Object.fromEntries(Object.entries(p.changeTab).filter(([, v]) => v === "changes" || v === "commits"))
         : current.changeTab,
-    wbSort: isAgentSort(sort) ? sort : current.wbSort,
+    wbSort: isAgentSort(p.wbSort) && !(sharedSort && p.wbSort === DEFAULT_THREAD_SORT) ? p.wbSort : current.wbSort,
+    threadSort: isAgentSort(threadSort) ? threadSort : current.threadSort,
     sbw: typeof p.sbw === "number" && Number.isFinite(p.sbw) ? Math.max(232, p.sbw) : current.sbw,
     rbw: typeof p.rbw === "number" && Number.isFinite(p.rbw) ? Math.max(248, p.rbw) : current.rbw,
     dest,
@@ -2278,7 +2286,8 @@ export function createUiStore(
     filter: {},
     changeTab: {},
     wbStatus: "all",
-    wbSort: DEFAULT_SIDEBAR_SORT,
+    wbSort: DEFAULT_AGENT_SORT,
+    threadSort: DEFAULT_THREAD_SORT,
     showArchived: false,
     drafts: loadPersistedDrafts(storageKey),
     draftTokens: loadPersistedDraftTokens(storageKey),
@@ -2446,8 +2455,7 @@ export function createUiStore(
       const basePayload: Record<string, unknown> = existing
         ? { ...extractPersistedUiState(state), ...existing }
         : { ...extractPersistedUiState(state) };
-      if ("threadSort" in basePayload) {
-        delete basePayload.threadSort;
+      if (existing && !("threadSort" in existing)) {
         basePayload.wbSort = state.wbSort;
         basePayload.open = boundOpenMap(state.open);
       }

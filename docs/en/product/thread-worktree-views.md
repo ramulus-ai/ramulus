@@ -35,15 +35,18 @@ Orbit                                    Orbit
 | Surface | Threads | Worktrees |
 | --- | --- | --- |
 | Project | See top-level conversations with their branch labels directly under the project. | Expand folders and nested worktrees to find the same conversations. Empty folders remain visible. |
-| Manual order | Move a conversation within its project, even across branch labels. | Move it within its directory. Conversations in other directories keep their slots in Threads. |
+| Project count | Visible top-level conversations. | Visible workspaces, including empty ones. |
+| Project plus | Start a thread, or add a workspace to an empty project. | Add a workspace to this project. |
+| Default order | Most recently active first. Subtasks and tools start collapsed. | Newest Agents first in each directory. Subtasks and tools start expanded. |
+| Manual order | Move a conversation within its project, even across branch labels. | Move it within its directory. |
 
-In both views, the number beside a project counts visible top-level conversations. The plus beside the list heading creates a project or opens a folder. To add a workspace to a specific project, use its menu. An empty project offers this action directly.
+The plus beside the list heading creates a project or opens a folder. Both views also let you add a workspace from the project menu.
 
 In **Threads**, the project plus and **Start a new thread** open a draft in the current execution directory if it belongs to that project and is available. Otherwise the draft uses an available primary checkout, then the first available workspace. You can change the directory above the message box before sending.
 
-In **Worktrees** or when a project groups multiple Hosts, the project plus asks you to choose among multiple directories if none is in focus. The plus beside a folder always targets that folder.
+For a Threads project spanning multiple Hosts, you may need to choose a directory. In **Worktrees**, use **New Agent** to start a draft or the plus beside a folder to target that directory. The project menu includes worktree auto-discovery settings.
 
-Both lists start with pinned conversations first, then recent activity. Changing the sort or expanding a conversation carries over when you switch views. Subtasks and attached tools start collapsed. On desktop, drag a row or press Alt + ↑ or ↓. On touch tablets, hold the row and choose a move action. Reordering is available without a filter, among siblings with the same pinned and archive status. It leaves execution directories unchanged.
+Both lists keep pinned conversations first and share the project order. Each view remembers its own sort, manual conversation order and expanded rows. On desktop, drag a row or press Alt + ↑ or ↓. On touch tablets, hold the row and choose a move action. Reordering is available without a filter, among siblings with the same pinned and archive status. It leaves execution directories unchanged.
 
 In Threads, **Collapse all projects** hides conversations under their project headings and folds the Host sessions group. Click again to restore the previous expansion state. The reading pane stays open. If you manually closed every group, the same button opens them without expanding subtasks. A new filter reveals matches. You can fold those results separately. Clearing the filter restores the previous list.
 
@@ -51,7 +54,7 @@ The views share search, status filters and archive visibility. When multiple Hos
 
 ## Quick actions
 
-In either view, hover over a top-level conversation or focus the row with the keyboard to reveal **Archive** and **More**. Touchscreen tablets keep both buttons visible. On a phone, swipe a card left to reveal Pin and Archive. The conversation header also has an Archive button next to More.
+In either view, hover over a top-level conversation or focus the row with the keyboard to reveal **Archive** and **More**. On touch tablets, Threads keeps both buttons visible. In Worktrees, open the Agent actions menu to archive a conversation. On a phone, swipe a card left to reveal Pin and Archive. The conversation header also has an Archive button next to More.
 
 Right-click or hold a conversation to act on it without switching away from the current thread. With a row focused, press `Shift+F10`. Click a tab to switch conversations, drag it to reorder it or move it to a split, and use its close button to close only that tab. Right-click or hold a tab for more actions.
 
