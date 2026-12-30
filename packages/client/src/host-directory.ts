@@ -579,6 +579,7 @@ const resourceKeys = new Set([
   "executor",
   "targetExecutor",
   "mainExecutor",
+  "workerExecutor",
   "matterExecutor",
   "entryId",
   "scheduleId",
@@ -677,6 +678,8 @@ function mapResourceFields(
         (key === "spec" ||
           key === "target" ||
           key === "patch" ||
+          key === "mainExec" ||
+          key === "workerExec" ||
           key === "behavior" ||
           key === "nativeRef" ||
           key === "carriedContext" ||
@@ -3447,7 +3450,6 @@ export function createHostDirectoryStore(
         field === "executor"
       )
         return ref;
-      if ((field === "mainExecutor" || field === "matterExecutor") && !ref.includes("~")) return ref;
       if (!ref.includes("~")) return ref;
       const containerTargetHost =
         typeof container.targetHostId === "string"
