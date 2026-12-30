@@ -1518,6 +1518,9 @@ describe("Conversation stream surface", () => {
         expect(container.querySelector("[data-find-entry=tc1]")?.getAttribute("data-fresh")).toBe("true");
       } else {
         expect(container.querySelector(".proc-body")).toBeNull();
+        const summary = header.querySelector(".work-dur .shine");
+        expect(summary?.textContent).toBeTruthy();
+        expect(summary?.childElementCount).toBe(0);
       }
       // The settled phase holds briefly instead of flipping on every raw activity change.
       expect(container.querySelector(".live-mark .ti-think")).toBeTruthy();
@@ -1567,7 +1570,7 @@ describe("Conversation stream surface", () => {
       expect(container.querySelector(".live .ti-chrono-rotor")).toBeNull();
       const label = container.querySelector(".live .shine");
       expect(label?.textContent).toBe("正在思考");
-      expect(label?.querySelector('[aria-hidden="true"]')?.getAttribute("data-label")).toBe(label?.textContent);
+      expect(label?.childElementCount).toBe(0);
       act(() => {
         vi.advanceTimersByTime(1000);
       });
