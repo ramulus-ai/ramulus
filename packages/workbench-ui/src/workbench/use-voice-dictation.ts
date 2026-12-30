@@ -93,6 +93,8 @@ export interface VoiceDictationController {
   elapsedMs: number;
   meter: ReturnType<typeof createVoiceMeter>;
   interimText: string;
+  /** Live speech received while the offline recognizer was still decoding. */
+  interimCatchingUp?: boolean;
   bargeInActive: boolean;
   silenceWarning: boolean;
   error: VoiceDictationErrorState | null;
@@ -344,7 +346,12 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   const [isRemoteTarget, setIsRemoteTarget] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [meter] = useState(createVoiceMeter);
-  const [interimText, setInterimText] = useState("");
+  const [{ text: interimText, catchingUp: interimCatchingUp }, setInterim] = useState({ text: "", catchingUp: false });
+  const setInterimText = useCallback((text: string, catchingUp = false) => {
+    setInterim((current) =>
+      current.text === text && current.catchingUp === catchingUp ? current : { text, catchingUp },
+    );
+  }, []);
   const [bargeInActive, setBargeInActive] = useState(false);
   const [silenceWarning, setSilenceWarning] = useState(false);
   const [error, setError] = useState<VoiceDictationErrorState | null>(null);
@@ -576,7 +583,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     setInterimText("");
     setBargeInActive(false);
     setSilenceWarning(false);
-  }, [meter]);
+  }, [meter, setInterimText]);
 
   // Pre-warm Host voice status so clicking Mic starts synchronously inside user activation (critical for Safari/iOS/remote).
   const hidden = useStreamHidden(prewarm && !disabled && !streaming);
@@ -963,7 +970,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
 
       return launchSegment(false);
     },
-    [api.platform, api.ui, failWith, resetVisuals, t],
+    [api.platform, api.ui, failWith, resetVisuals, setInterimText, t],
   );
 
   const startHostAudioCapture = useCallback(
@@ -1324,7 +1331,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
                 } else if (kind === "interim") {
                   if (typeof msg.text === "string") {
                     hadVoiceActivityRef.current = true;
-                    setInterimText(msg.text);
+                    setInterimText(msg.text, msg.catchingUp === true);
                   }
                 } else if (kind === "final") {
                   const committed = typeof msg.text === "string" ? msg.text.trim() : "";
@@ -1551,6 +1558,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
       meter,
       pushAudioLevel,
       resetVisuals,
+      setInterimText,
       startBrowserRecognition,
       streaming,
       submitRecording,
@@ -1989,6 +1997,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     elapsedMs,
     meter,
     interimText,
+    interimCatchingUp,
     bargeInActive,
     silenceWarning,
     error,

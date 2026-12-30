@@ -435,7 +435,7 @@ impl Tool for ScrollTool {
             };
             let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
             let live_viewer = super::px_frame::is_live_viewer_input(&args, &cursor_key);
-            match super::px_frame::resolve_input_frame(pid, wid, live_viewer).await {
+            match super::px_frame::resolve_input_frame(&args, pid, wid, live_viewer).await {
                 Ok(frame) => {
                     let (sx, sy, lx, ly) = frame.to_screen(cx, cy);
                     Some(WheelTarget {

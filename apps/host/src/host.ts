@@ -103,7 +103,7 @@ import { WorktreeDiscoveryService } from "./application/worktree-discovery.ts";
 import { Auth, loadToken } from "./auth.ts";
 import { BrowserCoordinator } from "./browser/coordinator.ts";
 import type { BrowserDriver } from "./browser/driver.ts";
-import { ComputerCoordinator } from "./computer/coordinator.ts";
+import { ComputerCoordinator, type ComputerCoordinatorOptions } from "./computer/coordinator.ts";
 import { PersistentIpcClient } from "./computer/ipc-client.ts";
 import { MediaBroker } from "./computer/media-broker.ts";
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from "./config.ts";
@@ -353,6 +353,8 @@ export interface HostOptions {
     | readonly ComputerExtension[]
     | ((deps: { ipcClient: PersistentIpcClient }) => readonly ComputerExtension[]);
   computerIpc?: PersistentIpcClient;
+  /** Optional adapter factory for isolated Live transport checks. */
+  computerLiveAdapterFactory?: ComputerCoordinatorOptions["liveAdapterFactory"];
   /** Optional resolved control socket path for the native `ramulus-computer` daemon. */
   computerSocketPath?: string | null;
   /** Optional resolved media socket path for the native `ramulus-computer` daemon. */
@@ -1591,7 +1593,18 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const computer = new ComputerCoordinator({
     repo,
     ipc: computerIpc,
+    liveAdapterFactory: options.computerLiveAdapterFactory,
     isAgentWorkspaceVisible: (principal, workspaceId) => agentAccess.workspaceVisible(principal, workspaceId),
+    canContinueLiveAction: (prior) => {
+      const current = agentAccess.principalForAgent(prior.agentId);
+      return (
+        !!current &&
+        current.permissionMode === prior.permissionMode &&
+        current.workspaceId === prior.workspaceId &&
+        current.rootAgentId === prior.rootAgentId &&
+        agentAccess.canActComputer(current)
+      );
+    },
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     ...(options.ensureComputerDaemon ? { ensureDaemon: options.ensureComputerDaemon } : {}),
     ...(options.isComputerDaemonStarting ? { isDaemonStarting: options.isComputerDaemonStarting } : {}),

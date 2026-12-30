@@ -233,6 +233,8 @@ Desktop 与操作者 CLI 共用本机 Host 服务持有的已配对连接记录�
 
 Linux 下的后台输入取决于目标应用支持的输入通道；当终端模拟器拒绝后台 GUI 输入时，请改用 `ramulus terminal` 执行 shell 命令。
 
+标准模式下，绑定的 Agent 可在实时操作会话中运行 `ramulus computer live plan <sessionId> --input <file|-> --json`，一次提交 [1 至 8 步](../../builtins/skills/ramulus-computer-live/references/cli-reference.md#standard-live-act-plans)。请提供当前的 `liveRunId`、唯一的 `planId`、`observedFrameSeq` 和 `expectedGeometryEpoch`。也可直接传入 JSON。继续前请检查 `data.results`、`data.stopped` 和 `data.verificationPending`。退出码为 6 时，保留原计划并检查共享目标。实时输入没有可供 `receipt get` 查询的持久化命令 ID。切勿重放结果不确定的步骤。
+
 ## 录屏
 
 在 macOS 上，先通过 `ramulus computer status --json` 确认 `data.capabilities.targetedRecording`。从 `ramulus computer targets --json` 中选取准确的 ID，或使用已有会话。主屏为 `primary`，其他已连接的屏幕为 `display:<id>`，窗口为 `window:<id>`。

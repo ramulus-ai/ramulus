@@ -2257,6 +2257,10 @@ it("routes multi-Host Computer sessions, computerForHost, sourceForComputerSessi
       });
       return Response.json({ ok: true, sessionId: remoteSession.id, paused: false });
     }
+    if (url.pathname === "/api/computer/sessions/cs-remote-1/input/live-plan" && init?.method === "POST") {
+      expect(JSON.parse(String(init.body))).toEqual(plan);
+      return Response.json({ error: { code: "agent_scope_forbidden", message: "Agent only" } }, { status: 403 });
+    }
     if (url.pathname === "/api/computer/sessions/cs-remote-1/live-loop/instruction" && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
       expect(body).toMatchObject({ liveRunId: "run-remote", commandId: "instruction-remote", text: "Explain" });
@@ -2396,11 +2400,21 @@ it("routes multi-Host Computer sessions, computerForHost, sourceForComputerSessi
   expect(remoteCalls).toContain("GET /api/computer/sessions/cs-remote-1/clipboard");
   expect(localCalls).not.toContain("/api/computer/sessions/cs-remote-1/clipboard");
   const input = { liveRunId: "run-remote", commandId: "instruction-remote", text: "Explain" };
+  const plan = {
+    liveRunId: "run-remote",
+    planId: "plan-remote",
+    observedFrameSeq: 8,
+    expectedGeometryEpoch: 1,
+    steps: [{ kind: "pointer_move", nx: 0.5, ny: 0.5 }],
+  };
   for (const target of [scopedComp!, store.client.computer]) {
     const sent = await target.sendLiveInstruction!(scopedSess.id, input);
     expect(sent).toMatchObject({ sessionId: scopedSess.id, liveRunId: input.liveRunId, instructionsSent: 1 });
+    await expect(target.executeLivePlan!(scopedSess.id, plan)).rejects.toMatchObject({ code: "agent_scope_forbidden" });
   }
   expect(localCalls.some((path) => path.includes("/live-loop/instruction"))).toBe(false);
+  expect(localCalls.some((path) => path.includes("/input/live-plan"))).toBe(false);
+  expect(remoteCalls.filter((call) => call.endsWith("/input/live-plan"))).toHaveLength(2);
 });
 
 it("supports remoteOnly mode without local 401 leakage, routes fallbacks to primary remote, exposes safe summary fields, and manages aliases across re-pairs", async () => {

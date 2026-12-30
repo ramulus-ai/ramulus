@@ -72,6 +72,51 @@ function makeMediaPacket(seq: number, epoch: number): Uint8Array<ArrayBuffer> {
 }
 
 describe("ComputerClient REST & stream negotiation", () => {
+  it("validates Live plan anchors locally and reports a lost acknowledgement without replay", async () => {
+    const plan = {
+      liveRunId: "live-run",
+      planId: "plan-1",
+      observedFrameSeq: 9,
+      expectedGeometryEpoch: 3,
+      steps: [{ kind: "pointer_move", nx: 0.5, ny: 0.2 }],
+    };
+    const result = {
+      completedSteps: 1,
+      results: [{ kind: "pointer_move", status: "sent" }],
+      verificationPending: true,
+    };
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(result))
+      .mockRejectedValueOnce(new TypeError("connection lost"))
+      .mockResolvedValueOnce(Response.json({ ...result, completedSteps: 2 }));
+    const client = createComputerClient({ baseUrl: "http://localhost", request });
+    for (const invalid of [{ observedFrameSeq: -1 }, { expectedGeometryEpoch: 0.5 }, { steps: [] }])
+      await expect(client.executeLivePlan!("cs-1", { ...plan, ...invalid })).rejects.toThrow();
+    await expect(client.executeLivePlan!("cs-1", plan, AbortSignal.abort())).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(request).not.toHaveBeenCalled();
+    const signal = new AbortController().signal;
+    await expect(client.executeLivePlan!("cs/1", plan, signal)).resolves.toEqual(result);
+    expect(request).toHaveBeenCalledWith(
+      "/api/computer/sessions/cs%2F1/input/live-plan",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify(plan),
+        signal,
+        retry: false,
+      }),
+    );
+    for (const expected of [2, 3]) {
+      await expect(client.executeLivePlan!("cs-1", plan)).rejects.toMatchObject({
+        code: "outcome_unknown",
+        detail: { sessionId: "cs-1", liveRunId: "live-run", planId: "plan-1" },
+      });
+      expect(request).toHaveBeenCalledTimes(expected);
+    }
+  });
+
   it("preserves Linux startup blockers and accepts older Hosts without them", async () => {
     const unavailable = {
       ready: false,

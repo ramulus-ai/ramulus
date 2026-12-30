@@ -33,7 +33,7 @@ import { executeCommand } from "../application/commands.ts";
 import type { HostConfig } from "../config.ts";
 import { createHost, type HostInstance } from "../host.ts";
 import { attachServerUpgrade, createApp } from "../server.ts";
-import { encodeControlRpcFrame, PersistentIpcClient } from "./ipc-client.ts";
+import { encodeControlRpcFrame, IpcCallTimeout, PersistentIpcClient } from "./ipc-client.ts";
 import { ComputerLoopTelemetryStore } from "./telemetry.ts";
 
 const cleanup: (() => Promise<void> | void)[] = [];
@@ -535,6 +535,11 @@ describe("PersistentIpcClient", () => {
     ac.abort(new Error("user_aborted"));
     await expect(pending).rejects.toThrow("user_aborted");
     await vi.waitFor(() => expect(daemon.rpcCalls.some((c) => c.method === "$/cancel")).toBe(true));
+
+    const read = ipc.agentTool({ name: "get_window_state", args: {} }, undefined, 25);
+    await expect(read).rejects.toBeInstanceOf(IpcCallTimeout);
+    await expect(read).rejects.toThrow("Control RPC 'agent.tool' timed out after 25ms");
+    await vi.waitFor(() => expect(daemon.rpcCalls.filter((c) => c.method === "$/cancel")).toHaveLength(2));
 
     // Media Binary Pipe receives 32B RMC2 frames
     const receivedFrames: { seq: number; payload: Uint8Array }[] = [];

@@ -87,6 +87,15 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
           incrementalDictation: hasBundledLibs,
           livePreviewReady: hasBundledLibs,
         });
+        expect(await manager.prepareDictation({ modelId: "x-asr-160ms", language: "zh" })).toBe(false);
+        expect(run).not.toHaveBeenCalled();
+        expect(await manager.prepareDictation({ modelId: "sensevoice-small-int8", language: "zh" })).toBe(
+          hasBundledLibs,
+        );
+        if (hasBundledLibs) {
+          expect(run.mock.calls[0]?.[0].config).toMatchObject({ modelConfig: { senseVoice: { language: "zh" } } });
+          expect(run.mock.calls[0]?.[1]).toBeUndefined();
+        }
         expect(await manager.prepareDictation()).toBe(hasBundledLibs);
         const preview = manager.previewDictation(
           "owner",
@@ -99,7 +108,7 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
           (await manager.transcribeAudio({ bytes: wrapPcm16kMonoWav(Buffer.alloc(128, 1)), mime: "audio/wav" })).text,
         ).toBe("fallback");
         expect((await manager.synthesizeSpeech({ text: "hello" })).bytes).toHaveLength(80);
-        expect(run).toHaveBeenCalledTimes(hasBundledLibs ? 4 : 0);
+        expect(run).toHaveBeenCalledTimes(hasBundledLibs ? 5 : 0);
         for (const [options] of run.mock.calls) {
           expect(options.addon).toBe(path);
           expect(options.env.DYLD_LIBRARY_PATH).toBe(`${dir}:other`);
@@ -107,6 +116,49 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
         expect(cli).toEqual(
           ["sherpa-onnx-offline", "sherpa-onnx-offline-tts"].map((name) => join(runtime, "bin", name)),
         );
+        const pcm = Buffer.from([0, 128, 0, 0, 255, 127]);
+        const input = { bytes: wrapPcm16kMonoWav(pcm), mime: "audio/wav", livePcm: true as const };
+        if (hasBundledLibs) {
+          const onTokenTiming = vi.fn();
+          run.mockResolvedValueOnce(
+            JSON.stringify({ text: "往上滚", lang: "<|zh|>", tokens: ["往"], timestamps: [0], durations: [0.2] }),
+          );
+          expect(await manager.transcribeAudio({ ...input, onTokenTiming })).toMatchObject({
+            text: "往上滚",
+            language: "zh",
+          });
+          expect(onTokenTiming).toHaveBeenCalledWith(["往"], [0], [0.2]);
+          expect(run.mock.calls.at(-1)?.[1]).toEqual({ pcm16: pcm.toString("base64") });
+          expect(cli).toHaveLength(2);
+          const wrongSize = Buffer.from(input.bytes);
+          wrongSize.writeUInt32LE(2, 40);
+          for (const bytes of [
+            wrongSize,
+            wrapPcm16kMonoWav(Buffer.alloc(160002)),
+            wrapPcm16kMonoWav(Buffer.alloc(3)),
+          ]) {
+            run.mockResolvedValueOnce('{"text":"file"}');
+            await manager.transcribeAudio({ ...input, bytes });
+            expect(run.mock.calls.at(-1)?.[1]).toMatchObject({ wav: expect.any(String) });
+          }
+        }
+        const count = run.mock.calls.length;
+        expect((await manager.transcribeAudio(input)).text).toBe("fallback");
+        expect(run).toHaveBeenCalledTimes(count + (hasBundledLibs ? 1 : 0));
+        if (hasBundledLibs) expect(run.mock.calls.at(-1)?.[1]).toEqual({ pcm16: pcm.toString("base64") });
+        expect(cli).toHaveLength(3);
+        expect(cli.at(-1)).toBe(join(runtime, "bin", "sherpa-onnx-offline"));
+        if (hasBundledLibs) {
+          manager.updateConfig({ activeModelId: "x-asr-160ms" });
+          run.mockResolvedValueOnce('{"text":"online"}');
+          expect((await manager.transcribeAudio(input)).modelId).toBe("x-asr-160ms");
+          expect(run.mock.calls.at(-1)?.[1]).toMatchObject({ wav: expect.any(String) });
+          // Selection is checked again on the next decode if the model disappeared.
+          rmSync(sttDir("x-asr-160ms"), { recursive: true });
+          run.mockResolvedValueOnce('{"text":"offline"}');
+          expect((await manager.transcribeAudio(input)).modelId).toBe("sensevoice-small-int8");
+          expect(run.mock.calls.at(-1)?.[1]).toEqual({ pcm16: pcm.toString("base64") });
+        }
         expect(fetchFn).not.toHaveBeenCalled();
       } finally {
         await manager.close();

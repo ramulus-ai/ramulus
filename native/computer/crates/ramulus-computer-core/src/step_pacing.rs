@@ -52,6 +52,43 @@ pub enum StepPacing {
 
 tokio::task_local! {
     static CURRENT: StepPacing;
+    static LIVE_GLIDE: LiveGlide;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveGlide {
+    Feedback,
+    Point,
+}
+
+/// The Live Host already observes window effects. A click or scroll only
+/// needs a brief visual cue. Pointing still waits for actual arrival on a
+/// shorter path timeline. Never shorten a human gesture or a normal batch.
+pub async fn live_window<F: Future>(glide: LiveGlide, future: F) -> F::Output {
+    if resolve(StepPacing::Batched, std::env::var(BATCH_PACING_ENV).ok().as_deref()) == StepPacing::Single {
+        return future.await;
+    }
+    if glide == LiveGlide::Feedback {
+        LIVE_GLIDE.scope(glide, scope(StepPacing::Batched, future)).await
+    } else {
+        LIVE_GLIDE.scope(glide, future).await
+    }
+}
+
+/// The Host observes the next protected frame itself only for this
+/// scoped move. A normal cursor tool must report the hover result.
+pub fn live_pointing() -> bool {
+    LIVE_GLIDE.try_with(|mode| *mode == LiveGlide::Point).unwrap_or(false)
+}
+
+/// Carried with a single MoveTo through the platform's render queue.
+pub fn live_glide_limit() -> Option<Duration> {
+    LIVE_GLIDE
+        .try_with(|mode| match mode {
+            LiveGlide::Feedback => Duration::from_millis(48),
+            LiveGlide::Point => Duration::from_millis(100),
+        })
+        .ok()
 }
 
 /// Run `future` with `pacing` as the pacing of every action it dispatches.
@@ -102,6 +139,40 @@ pub fn report_window(direct: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_window_limits_are_scoped_and_pointing_keeps_the_arrival_wait() {
+        assert_eq!(live_glide_limit(), None);
+        assert!(!live_pointing());
+        for feedback in [true, false] {
+            live_window(
+                if feedback {
+                    LiveGlide::Feedback
+                } else {
+                    LiveGlide::Point
+                },
+                async {
+                    let direct = Duration::from_secs(8);
+                    assert_eq!(
+                        live_glide_limit(),
+                        Some(Duration::from_millis(if feedback { 48 } else { 100 }))
+                    );
+                    assert_eq!(
+                        glide_wait_limit(direct),
+                        if feedback { BATCH_GLIDE_WAIT } else { direct }
+                    );
+                    assert_eq!(in_batch(), feedback);
+                    assert_eq!(live_pointing(), !feedback);
+                    assert!(!tokio::spawn(async { live_pointing() }).await.unwrap());
+                    assert_eq!(tokio::spawn(async { live_glide_limit() }).await.unwrap(), None);
+                },
+            )
+            .await;
+        }
+        scope(StepPacing::Batched, async { assert_eq!(live_glide_limit(), None) }).await;
+        assert_eq!(live_glide_limit(), None);
+        assert!(!live_pointing());
+    }
 
     #[tokio::test]
     async fn a_direct_call_keeps_the_full_waits() {

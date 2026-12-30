@@ -54,6 +54,7 @@ export function inspectSherpaAddon(path: string, platform: NodeJS.Platform): She
 type Job =
   | { key: string; index: number; pcm: string; final: boolean }
   | { wav: string }
+  | { pcm16: string }
   | { output: string; text: string; sid: number };
 interface WorkerOptions {
   addon: string;
@@ -82,6 +83,11 @@ function decode(stream, audio, final) {
   while (api.isOnlineStreamReady(model,stream)) api.decodeOnlineStream(model,stream);
   return api.getOnlineStreamResultAsJson(model,stream);
 }
+function pcm16(bytes) {
+  const samples=new Float32Array(bytes.length/2);
+  for(let i=0;i<samples.length;i++) samples[i]=bytes.readInt16LE(i*2)/32768;
+  return {sampleRate:16000,samples};
+}
 function preview(job) {
   const now=Date.now();
   if (job.index===0 && !streams.has(job.key) && streams.size<8) {
@@ -92,12 +98,11 @@ function preview(job) {
   const bytes=Buffer.from(job.pcm,"base64");
   s.count+=bytes.length;
   if (s.count>32000*60) {streams.delete(job.key);return "";}
-  const samples=new Float32Array(bytes.length/2);
-  for(let i=0;i<samples.length;i++) samples[i]=bytes.readInt16LE(i*2)/32768;
+
   s.index++;
   s.last=now;
   if(job.final) streams.delete(job.key);
-  return decode(s.handle,{sampleRate:16000,samples},job.final);
+  return decode(s.handle,pcm16(bytes),job.final);
 }
 process.on("message", (job) => {
   if (job.discard) {
@@ -114,9 +119,10 @@ process.on("message", (job) => {
       if (!model) throw Error();
     } else if(online) {
       result = job.wav ? decode(api.createOnlineStream(model),api.readWave(job.wav,false),true) : preview(job);
-    } else if (job.wav) {
+    } else if (job.wav || job.pcm16) {
       const stream = api.createOfflineStream(model);
-      api.acceptWaveformOffline(stream, api.readWave(job.wav, false));
+      const audio = job.wav ? api.readWave(job.wav, false) : pcm16(Buffer.from(job.pcm16, "base64"));
+      api.acceptWaveformOffline(stream, audio);
       api.decodeOfflineStream(model, stream);
       result = api.getOfflineStreamResultAsJson(stream);
     } else {
@@ -202,6 +208,7 @@ function exchange(child: ChildProcess, message: object, signal: AbortSignal): Pr
 export class SherpaWorker {
   #session: Session | null = null;
   #idle?: NodeJS.Timeout;
+  readonly #retained = new Map<string, number>();
   #tail: Promise<unknown> = Promise.resolve();
   #count = 0;
   #retryAt = 0;
@@ -209,6 +216,38 @@ export class SherpaWorker {
 
   get available() {
     return Date.now() >= this.#retryAt && !this.#lifetime.signal.aborted;
+  }
+
+  // A silent microphone is still a live consumer. Keep only a matching
+  // resident model. A configuration change, reset or shutdown always wins.
+  retain(config: WorkerOptions["config"], lifetime: AbortSignal): boolean {
+    lifetime.throwIfAborted();
+    const key = JSON.stringify(config);
+    this.#retained.set(key, (this.#retained.get(key) ?? 0) + 1);
+    lifetime.addEventListener(
+      "abort",
+      () => {
+        const count = this.#retained.get(key) ?? 0;
+        if (count > 1) this.#retained.set(key, count - 1);
+        else {
+          this.#retained.delete(key);
+          if (this.#session?.key === key && !this.#count) this.#scheduleIdle();
+        }
+      },
+      { once: true },
+    );
+    if (this.#session?.key !== key) return false;
+    clearTimeout(this.#idle);
+    return this.available && !this.#count && this.#session.child.connected;
+  }
+
+  #scheduleIdle() {
+    clearTimeout(this.#idle);
+    if (!this.#session || this.#retained.has(this.#session.key)) return;
+    this.#idle = setTimeout(() => {
+      void this.#terminate();
+    }, 60_000);
+    this.#idle.unref();
   }
 
   discardPreview(key: string): void {
@@ -254,12 +293,7 @@ export class SherpaWorker {
             await exchange(child, { config: options.config }, stop);
           }
           phase = "execution";
-          const value = job && !signal?.aborted ? await exchange(this.#session.child, job, stop) : "";
-          this.#idle = setTimeout(() => {
-            void this.#terminate();
-          }, 60_000);
-          this.#idle.unref();
-          return value;
+          return job && !signal?.aborted ? await exchange(this.#session.child, job, stop) : "";
         } catch {
           const session = this.#session;
           await this.#terminate();
@@ -274,7 +308,7 @@ export class SherpaWorker {
         }
       })
       .finally(() => {
-        this.#count--;
+        if (--this.#count === 0) this.#scheduleIdle();
       });
     this.#tail = task.catch(() => {});
     const value = await task;

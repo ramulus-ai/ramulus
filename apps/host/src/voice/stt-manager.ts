@@ -121,6 +121,8 @@ export interface StreamingVoiceReadiness {
 export type LocalVoiceStatusWithStreaming = LocalVoiceStatus & StreamingVoiceReadiness;
 
 export interface TranscribeAudioInput {
+  /** Short WAV windows produced internally by the retained Live recognizer. */
+  livePcm?: true;
   /** Internal opt-in for Studio captions. Keep timings out of dictation responses. */
   onTokenTiming?: (tokens: unknown, timestamps: unknown, durations: unknown) => void;
   bytes: Buffer;
@@ -168,6 +170,21 @@ function isCanonical16kMonoWav(bytes: Buffer): boolean {
   if (bytes.readUInt16LE(34) !== 16) return false; // 16-bit
   if (bytes.toString("ascii", 36, 40) !== "data") return false;
   return bytes.readUInt32LE(40) > 0;
+}
+
+// Bound the extra base64 IPC allocation to five seconds of mono speech.
+// Only strip the precise header produced by wrapPcm16kMonoWav. Other
+// containers and longer recordings retain the file decoder's semantics.
+function livePcm16({ bytes, livePcm }: TranscribeAudioInput) {
+  if (!livePcm || bytes.length > 44 + 5 * 32_000 || bytes.length % 2 || !isCanonical16kMonoWav(bytes)) return null;
+  if (
+    bytes.readUInt32LE(4) !== bytes.length - 8 ||
+    bytes.readUInt32LE(28) !== 32_000 ||
+    bytes.readUInt16LE(32) !== 2 ||
+    bytes.readUInt32LE(40) !== bytes.length - 44
+  )
+    return null;
+  return bytes.toString("base64", 44);
 }
 
 function extractWavDataChunk(bytes: Buffer): Buffer | null {
@@ -1272,12 +1289,17 @@ export class LocalVoiceManager {
   }
 
   #activeStt(config: VoiceConfig) {
-    const installedSpecs = this.#catalog.filter((spec) => this.#isSttInstalledOnDisk(spec).installed);
-    return (
-      (config.activeModelId ? installedSpecs.find((m) => m.id === config.activeModelId) : undefined) ??
-      installedSpecs.find((m) => m.engine === "sherpa_onnx") ??
-      installedSpecs[0]
-    );
+    // Short Live windows resolve this on every decode. Check the configured
+    // model first without walking the other installed model directories.
+    const selected = this.#catalog.find((spec) => spec.id === config.activeModelId);
+    if (selected && this.#isSttInstalledOnDisk(selected).installed) return selected;
+    let fallback: LocalSttModelSpec | undefined;
+    for (const spec of this.#catalog) {
+      if (spec === selected || !this.#isSttInstalledOnDisk(spec).installed) continue;
+      if (spec.engine === "sherpa_onnx") return spec;
+      fallback ??= spec;
+    }
+    return fallback;
   }
 
   #workerAddon(binary: string | null) {
@@ -1338,18 +1360,30 @@ export class LocalVoiceManager {
     return true;
   }
 
-  async prepareDictation(): Promise<boolean> {
+  async prepareDictation(request?: {
+    modelId: string;
+    language?: string | undefined;
+    lifetime?: AbortSignal;
+  }): Promise<boolean> {
     const config = this.getConfig();
-    return this.#prepareRecognizer(this.#activeStt(config), config) ?? false;
+    const model = this.#activeStt(config);
+    // Never load a different installed fallback for a speculative request.
+    if (request && (request.modelId !== model?.id || request.modelId !== config.activeModelId)) return false;
+    return this.#prepareRecognizer(model, config, request?.language, request?.lifetime) ?? false;
   }
 
-  #prepareRecognizer(model: LocalSttModelSpec | undefined, config: VoiceConfig) {
+  #prepareRecognizer(
+    model: LocalSttModelSpec | undefined,
+    config: VoiceConfig,
+    language: string = config.language,
+    lifetime?: AbortSignal,
+  ) {
     const worker = this.#workerOptions(this.#sherpa.resolveAsrBinary()?.path ?? null);
     if (!model || model.engine !== "sherpa_onnx" || !worker) return null;
-    const recognizer = this.#recognizer(model, config.language, config.terms);
-    return this.#recognitionWorker(model)
-      .run({ ...worker, config: recognizer.config })
-      .then((result) => result !== null);
+    const recognizer = this.#recognizer(model, language.trim(), config.terms);
+    const recognizerWorker = this.#recognitionWorker(model);
+    if (lifetime && recognizerWorker.retain(recognizer.config, lifetime)) return Promise.resolve(true);
+    return recognizerWorker.run({ ...worker, config: recognizer.config }).then((result) => result !== null);
   }
 
   async transcribeAudio(input: TranscribeAudioInput): Promise<VoiceTranscribeResult> {
@@ -1446,23 +1480,49 @@ export class LocalVoiceManager {
       );
     }
 
-    const workDir = mkdtempSync(join(tmpdir(), "ramulus-stt-"));
+    let workDir: string | undefined;
     try {
-      const wavPath = await this.#ensureWavInput(input, workDir, true);
+      input.signal?.throwIfAborted();
       const { args, config: recognizer } = this.#recognizer(activeSpec, language, config.terms);
       const worker = this.#workerOptions(sherpaBin);
+      const finish = (text: string, detectedLanguage: string | null): VoiceTranscribeResult => {
+        return {
+          text: this.#normalizeDictation(text, config.terms),
+          language: detectedLanguage ?? (language === "auto" ? null : language),
+          durationMs: Math.max(0, this.#now() - startedAt),
+          engine: "sherpa_onnx",
+          modelId: activeSpec.id,
+        };
+      };
+      const pcm16 = worker && activeSpec.id === "sensevoice-small-int8" ? livePcm16(input) : null;
+      if (worker && pcm16) {
+        const result = await this.#recognitionWorker(activeSpec).run(
+          { ...worker, config: recognizer },
+          { pcm16 },
+          input.signal,
+        );
+        input.signal?.throwIfAborted();
+        if (result !== null) {
+          const parsed = parseSherpaAsrOutput(result, "", input.onTokenTiming);
+          return finish(parsed.text, parsed.language);
+        }
+      }
+      workDir = mkdtempSync(join(tmpdir(), "ramulus-stt-"));
+      const wavPath = await this.#ensureWavInput(input, workDir, true);
       let text = "";
       let detectedLanguage: string | null = null;
       const segments = activeSpec.modelKind === "qwen_asr" ? qwenWavSegments(wavPath, workDir) : [wavPath];
       for (const segment of segments) {
         input.signal?.throwIfAborted();
-        const json = worker
-          ? await this.#recognitionWorker(activeSpec).run(
-              { ...worker, config: recognizer },
-              { wav: segment },
-              input.signal,
-            )
-          : null;
+        // A failed PCM job goes directly to the CLI without a second worker attempt.
+        const json =
+          worker && !pcm16
+            ? await this.#recognitionWorker(activeSpec).run(
+                { ...worker, config: recognizer },
+                { wav: segment },
+                input.signal,
+              )
+            : null;
         input.signal?.throwIfAborted();
         const executable = activeSpec.modelKind === "x_asr" ? this.#sherpa.resolveOnlineAsrBinary()?.path : sherpaBin;
         if (json === null && !executable)
@@ -1482,13 +1542,7 @@ export class LocalVoiceManager {
         if (/[\p{Script=Latin}\d.!?]$/u.test(text) && /^[\p{Script=Latin}\d]/u.test(parsed.text)) text += " ";
         text += parsed.text;
       }
-      return {
-        text: this.#normalizeDictation(text, config.terms),
-        language: detectedLanguage ?? (language === "auto" ? null : language),
-        durationMs: Math.max(0, this.#now() - startedAt),
-        engine: "sherpa_onnx",
-        modelId: activeSpec.id,
-      };
+      return finish(text, detectedLanguage);
     } catch (err) {
       if (err instanceof VoiceError) throw err;
       throw new VoiceError(
@@ -1497,7 +1551,7 @@ export class LocalVoiceManager {
         `Local offline transcription failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
-      rmSync(workDir, { recursive: true, force: true });
+      if (workDir) rmSync(workDir, { recursive: true, force: true });
     }
   }
 

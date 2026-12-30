@@ -59,6 +59,15 @@ rusty-opus = "1.2"
 [profile.dev.package.image]
 opt-level = 3
 
+# The generic JPEG writer is instantiated by the caller in image_utils.
+# Keep its per-pixel loop optimized for changed frames in development.
+[profile.dev.package.ramulus-computer-core]
+opt-level = 1
+
+# A debug hash of a full protected RGBA frame can cost more than JPEG.
+[profile.dev.package."sha2@0.10"]
+opt-level = 3
+
 [profile.release]
 # Optimize control-plane/IPC/handshake crates for binary size ("s") while keeping
 # hot media, codec, audio, and packet-crypto crates at full -O3 below.

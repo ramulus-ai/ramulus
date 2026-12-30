@@ -41,6 +41,8 @@ import {
   ComputerLiveInstruction,
   ComputerLiveModeTransferRequest,
   ComputerLiveOverlayUpsertRequest,
+  ComputerLivePlanRequest,
+  ComputerLivePlanResult,
   ComputerLiveRunnerStartRequest,
   ComputerLiveRunnerStatus,
   type ComputerLiveSubMode,
@@ -71,6 +73,7 @@ import {
   type RuntimeSessionLifecycle,
 } from "@ramulus/core";
 import { z } from "zod";
+import { HostRequestError } from "./errors.ts";
 import { viewerSocketBase, viewerSocketUrl } from "./viewer-websocket.ts";
 
 export const ComputerStatus = z.object({
@@ -514,6 +517,12 @@ export interface ComputerClient {
     input: ComputerLiveInstruction,
     signal?: AbortSignal,
   ): Promise<ComputerLiveRunnerStatus>;
+  /** Only the Standard Agent bound to this Live Act session can submit a plan. */
+  executeLivePlan?(
+    sessionId: string,
+    request: ComputerLivePlanRequest,
+    signal?: AbortSignal,
+  ): Promise<ComputerLivePlanResult>;
   stopLiveLoop?(sessionId: string, signal?: AbortSignal): Promise<ComputerLiveRunnerStatus>;
   getLiveLoopStatus?(sessionId: string, signal?: AbortSignal): Promise<ComputerLiveRunnerStatus>;
   getLiveCredentials?(signal?: AbortSignal): Promise<ComputerLiveCredentialsStatus>;
@@ -1032,6 +1041,35 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         ComputerLiveInstruction.parse(input),
         signal,
       ),
+    async executeLivePlan(sessionId, request, signal) {
+      const plan = ComputerLivePlanRequest.parse(request);
+      const body = JSON.stringify(plan);
+      signal?.throwIfAborted();
+      try {
+        return await json(ComputerLivePlanResult, ComputerRoutes.livePlan(sessionId), {
+          method: "POST",
+          body,
+          signal: signal ?? null,
+          retry: false,
+          timeoutMs: 65_000,
+        });
+      } catch (error) {
+        // No durable command receipt exists for Live input. A lost or
+        // malformed response may follow a successful native dispatch.
+        if (
+          error instanceof HostRequestError &&
+          ((error.status < 500 && error.status !== 408) ||
+            error.code === "input_unknown" ||
+            error.code === "outcome_unknown")
+        )
+          throw error;
+        throw new HostRequestError(503, "outcome_unknown", "Unable to confirm the Live plan result.", undefined, {
+          sessionId,
+          liveRunId: plan.liveRunId,
+          planId: plan.planId,
+        });
+      }
+    },
     stopLiveLoop: (sessionId, signal) =>
       postJson(ComputerLiveRunnerStatus, ComputerRoutes.liveLoopStop(sessionId), {}, signal),
 

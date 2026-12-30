@@ -11,6 +11,7 @@ import {
   ComputerLiveInstruction,
   ComputerLiveModeTransferRequest,
   ComputerLiveOverlayUpsertRequest,
+  ComputerLivePlanRequest,
   ComputerLiveRunnerStartRequest,
   ComputerLoopTelemetryEntry,
   ComputerObserveAfterOptions,
@@ -829,6 +830,12 @@ export function computerHttpRoutes(host: HostInstance, opts?: { relay?: boolean 
     const parsed = ComputerLiveInstruction.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "bad_request", "Invalid Live instruction");
     return c.json(await computer.sendLiveInstruction(c.req.param("id"), parsed.data, actorFrom(c)));
+  });
+
+  app.post("/sessions/:id/input/live-plan", limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const parsed = ComputerLivePlanRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "bad_request", "Invalid Live plan");
+    return c.json(await computer.executeLivePlan(c.req.param("id"), parsed.data, actorFrom(c), c.req.raw.signal));
   });
 
   app.post("/sessions/:id/live-loop/stop", async (c) => {

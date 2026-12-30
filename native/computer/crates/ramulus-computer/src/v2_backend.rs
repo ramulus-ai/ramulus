@@ -95,6 +95,7 @@ pub struct DaemonIpcV2Backend {
     #[cfg(target_os = "macos")]
     safety_tap: Mutex<Option<ramulus_computer_macos::input::GlobalSafetyTap>>,
     target_vision_hubs: Mutex<HashMap<String, Arc<AiVisionHub>>>,
+    window_jpegs: Arc<WindowJpegs>,
     vision_frame_seq: AtomicU64,
     last_ax_trees: Mutex<HashMap<String, AxNode>>,
     annotation_ids: Mutex<HashMap<String, HashSet<String>>>,
@@ -148,6 +149,7 @@ impl DaemonIpcV2Backend {
             #[cfg(target_os = "macos")]
             safety_tap: Mutex::new(None),
             target_vision_hubs: Mutex::new(HashMap::new()),
+            window_jpegs: Arc::default(),
             vision_frame_seq: AtomicU64::new(1),
             last_ax_trees: Mutex::new(HashMap::new()),
             annotation_ids: Mutex::new(HashMap::new()),
@@ -879,11 +881,10 @@ impl DaemonIpcV2Backend {
         )
     }
 
-    fn target_xy(target: &TargetSummary, nx: f64, ny: f64) -> (f64, f64) {
+    fn target_xy(target: &TargetSummary, nx: f64, ny: f64, scale: f64) -> (f64, f64) {
         let offset = |unit: f64, length: f64| (unit.clamp(0.0, 1.0) * length).min((length - 0.5).max(0.0));
         let x = offset(nx, target.bounds.width);
         let y = offset(ny, target.bounds.height);
-        let scale = Self::coord_scale(target);
         if target.window_id.is_some() {
             (x * scale, y * scale)
         } else {
@@ -1014,6 +1015,45 @@ impl DaemonIpcV2Backend {
         Some(self.target_from_hit_window(hit, target.display_id))
     }
 
+    // Only the validated Live path can carry the native conversion into
+    // the tool. A standalone pixel tool still has to measure its screenshot.
+    async fn invoke_pointer_gesture(
+        &self,
+        target: &TargetSummary,
+        params: &InputPointerParams,
+        scale: f64,
+        tool: &str,
+        args: serde_json::Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        let dispatch = self.invoke_gesture(
+            target,
+            params.session_id.as_deref(),
+            params.actor_kind.as_deref(),
+            tool,
+            args,
+        );
+        #[cfg(target_os = "macos")]
+        if ramulus_computer_core::step_pacing::live_glide_limit().is_some()
+            && params.actor_kind.as_deref() == Some("agent")
+            && params.expected_pid == target.pid
+            && params.expected_width == Some(target.bounds.width)
+            && params.expected_height == Some(target.bounds.height)
+        {
+            if let (Some(pid), Some(wid)) = (target.pid, target.window_id) {
+                let bounds = ramulus_computer_macos::windows::WindowBounds {
+                    x: target.bounds.x,
+                    y: target.bounds.y,
+                    width: target.bounds.width,
+                    height: target.bounds.height,
+                };
+                return ramulus_computer_macos::tools::with_live_window_pixels(pid, wid, bounds, scale, dispatch).await;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = scale;
+        dispatch.await
+    }
+
     async fn invoke_gesture(
         &self,
         target: &TargetSummary,
@@ -1057,6 +1097,26 @@ impl DaemonIpcV2Backend {
             return Err(RpcError::internal(format!("{tool}: {reason}")));
         }
         Ok(value)
+    }
+}
+
+// For the Host's frame-anchored Live input, a protected frame pump already
+// observes the effect. The cursor is feedback for clicks and scrolls. A
+// standalone move still waits for arrival because the move itself was requested.
+fn live_window_glide(params: &Value, action: &str) -> Option<ramulus_computer_core::step_pacing::LiveGlide> {
+    use ramulus_computer_core::step_pacing::LiveGlide;
+    let anchored = params.get("actorKind").and_then(Value::as_str) == Some("agent")
+        && params
+            .get("targetId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("window:"))
+        && params.get("expectedPid").and_then(Value::as_i64).is_some()
+        && params.get("observedFrameSeq").and_then(Value::as_u64).is_some()
+        && params.pointer("/observeAfter/mode").and_then(Value::as_str) == Some("none");
+    match action {
+        "click" | "wheel" if anchored => Some(LiveGlide::Feedback),
+        "pointer_move" if anchored => Some(LiveGlide::Point),
+        _ => None,
     }
 }
 
@@ -1694,7 +1754,8 @@ impl IpcV2Backend for DaemonIpcV2Backend {
             });
         }
 
-        let (x, y) = Self::target_xy(&target, params.nx, params.ny);
+        let scale = Self::coord_scale(&target);
+        let (x, y) = Self::target_xy(&target, params.nx, params.ny, scale);
         let mods = parse_modifiers(&params.modifiers);
         let btn = parse_button(params.button.as_deref());
 
@@ -2186,7 +2247,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                     if cfg!(target_os = "macos") && actor_opt == Some("human") {
                         map.insert("delivery_mode".into(), json!("foreground"));
                     }
-                    self.invoke_gesture(&target, params.session_id.as_deref(), actor_opt, "move_cursor", map)
+                    self.invoke_pointer_gesture(&target, &params, scale, "move_cursor", map)
                         .await?;
                 }
             }
@@ -2201,10 +2262,10 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                 } else {
                     params.click_count.unwrap_or(1)
                 };
-                self.invoke_gesture(
+                self.invoke_pointer_gesture(
                     &target,
-                    params.session_id.as_deref(),
-                    actor_opt,
+                    &params,
+                    scale,
                     "click",
                     click_args(x, y, button, count.into(), &mods),
                 )
@@ -2213,7 +2274,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
             "drag" => {
                 let to_nx = params.to_nx.unwrap_or(params.nx);
                 let to_ny = params.to_ny.unwrap_or(params.ny);
-                let (to_x, to_y) = Self::target_xy(&target, to_nx, to_ny);
+                let (to_x, to_y) = Self::target_xy(&target, to_nx, to_ny, scale);
                 let mut map = serde_json::Map::new();
                 map.insert("from_x".into(), json!(x));
                 map.insert("from_y".into(), json!(y));
@@ -2244,7 +2305,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                 map.insert("amount".into(), json!(clicks));
                 map.insert("x".into(), json!(x));
                 map.insert("y".into(), json!(y));
-                self.invoke_gesture(&target, params.session_id.as_deref(), actor_opt, "scroll", map)
+                self.invoke_pointer_gesture(&target, &params, scale, "scroll", map)
                     .await?;
             }
             "down" | "pointer_down" | "up" | "pointer_up" => {
@@ -2279,7 +2340,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                             button,
                             modifiers,
                         } => {
-                            let (px, py) = Self::target_xy(&target, gx, gy);
+                            let (px, py) = Self::target_xy(&target, gx, gy, scale);
                             self.invoke_gesture(
                                 &target,
                                 params.session_id.as_deref(),
@@ -2290,8 +2351,8 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                             .await?;
                         }
                         Gesture::Drag { from, to, .. } => {
-                            let (fx, fy) = Self::target_xy(&target, from.0, from.1);
-                            let (tx, ty) = Self::target_xy(&target, to.0, to.1);
+                            let (fx, fy) = Self::target_xy(&target, from.0, from.1, scale);
+                            let (tx, ty) = Self::target_xy(&target, to.0, to.1, scale);
                             let mut map = serde_json::Map::new();
                             map.insert("from_x".into(), json!(fx));
                             map.insert("from_y".into(), json!(fy));
@@ -3073,7 +3134,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
 
         self.blackout_masker.update_config(cfg.clone());
         sync_platform_blackout_config(cfg);
-        self.blackout_changed_us.store(monotonic_now_us(), Ordering::Release);
+        self.window_jpegs.clear(&self.blackout_changed_us);
 
         Ok(json!({
             "ok": true,
@@ -3234,6 +3295,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
 
         let captured = self
             .capture_masked_vision_frame(
+                params.get("sessionId").and_then(Value::as_str),
                 stream_id,
                 target_id,
                 params.get("expectedPid").and_then(Value::as_i64),
@@ -3420,6 +3482,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
             let max_edge = observe_params.max_edge.unwrap_or(1024).clamp(64, 4096);
             if let Ok(captured) = self
                 .capture_masked_vision_frame(
+                    None,
                     stream_id.as_deref(),
                     &target_id,
                     target_summary.as_ref().and_then(|t| t.pid),
@@ -3601,11 +3664,18 @@ impl DaemonIpcV2Backend {
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                 .unwrap_or_default(),
         };
-        self.input_pointer(pointer).await
+        let dispatch = self.input_pointer(pointer);
+        if cfg!(target_os = "macos") {
+            if let Some(glide) = live_window_glide(params, raw_kind) {
+                return ramulus_computer_core::step_pacing::live_window(glide, dispatch).await;
+            }
+        }
+        dispatch.await
     }
 
     async fn capture_masked_vision_frame(
         &self,
+        session_id: Option<&str>,
         stream_id: Option<&str>,
         target_id: &str,
         expected_pid: Option<i64>,
@@ -3725,8 +3795,34 @@ impl DaemonIpcV2Backend {
 
         // Keep image processing off the control socket's executor. Publish
         // the anchor only after the worker returned and the policy still matches.
-        let (frame_base64, width, height, mut metrics) = tokio::task::spawn_blocking(move || {
-            encode_vision_still(captured_img, &blackout, display_id, max_edge, encoding, acquired)
+        let scope = match (session_id, expected_pid, encoding) {
+            (Some(session), Some(pid), ScreenshotEncoding::Jpeg { quality })
+                if !session.is_empty() && pid > 0 && target.window_id.is_some() && source == "fresh" =>
+            {
+                Some(WindowJpegScope {
+                    session: session.to_owned(),
+                    target: target_id.to_owned(),
+                    pid,
+                    epoch,
+                    display_id,
+                    policy_since,
+                    max_edge,
+                    quality,
+                })
+            }
+            _ => None,
+        };
+        let jpegs = Arc::clone(&self.window_jpegs);
+        let (frame_base64, width, height, mut metrics, miss) = tokio::task::spawn_blocking(move || {
+            encode_vision_still(
+                captured_img,
+                &blackout,
+                display_id,
+                max_edge,
+                encoding,
+                acquired,
+                scope.map(|s| (&*jpegs, s)),
+            )
         })
         .await
         .map_err(|e| RpcError::internal(format!("vision worker failed: {e}")))??;
@@ -3738,6 +3834,10 @@ impl DaemonIpcV2Backend {
             ));
         }
 
+        if let Some(key) = miss {
+            self.window_jpegs
+                .remember(key, &frame_base64, &self.blackout_changed_us);
+        }
         let anchor = FrameAnchor {
             frame_seq,
             capture_ts_us,
@@ -3765,6 +3865,77 @@ impl DaemonIpcV2Backend {
     }
 }
 
+// Only memoize the deterministic conversion from protected pixels to JPEG.
+// Neither a capture, an action anchor nor an unmasked buffer lives here.
+#[derive(Clone, PartialEq, Eq)]
+struct WindowJpegScope {
+    session: String,
+    target: String,
+    pid: i64,
+    epoch: u32,
+    display_id: Option<u32>,
+    policy_since: u64,
+    max_edge: u32,
+    quality: u8,
+}
+
+#[derive(PartialEq, Eq)]
+struct WindowJpegKey {
+    scope: WindowJpegScope,
+    width: u32,
+    height: u32,
+    pixels: [u8; 32],
+}
+
+struct WindowJpeg {
+    key: WindowJpegKey,
+    data: zeroize::Zeroizing<String>,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct WindowJpegs(Mutex<Option<WindowJpeg>>);
+
+impl WindowJpegs {
+    fn clear(&self, policy: &AtomicU64) {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        policy.store(monotonic_now_us(), Ordering::Release);
+        *slot = None;
+    }
+
+    fn lookup(&self, key: &WindowJpegKey) -> Option<String> {
+        let slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = slot.as_ref()?;
+        (entry.expires > Instant::now() && entry.key == *key).then(|| entry.data.to_string())
+    }
+
+    fn remember(self: &Arc<Self>, key: WindowJpegKey, data: &str, policy: &AtomicU64) {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if data.len() > 1024 * 1024 || key.scope.policy_since != policy.load(Ordering::Acquire) {
+            return;
+        }
+        let expires = Instant::now() + Duration::from_secs(1);
+        *slot = Some(WindowJpeg {
+            key,
+            data: zeroize::Zeroizing::new(data.to_owned()),
+            expires,
+        });
+        // Do not keep a picture alive when the operator stops observing.
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires.into()).await;
+            if let Some(cache) = weak.upgrade() {
+                let mut slot = cache.0.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.as_ref().is_some_and(|entry| entry.expires <= Instant::now()) {
+                    *slot = None;
+                }
+            }
+        });
+    }
+}
+
+type EncodedStill = (String, u32, u32, Value, Option<WindowJpegKey>);
+
 fn encode_vision_still(
     image: CapturedImage,
     blackout: &BlackoutMasker,
@@ -3772,8 +3943,10 @@ fn encode_vision_still(
     max_edge: u32,
     encoding: ScreenshotEncoding,
     submitted: Instant,
-) -> Result<(String, u32, u32, Value), RpcError> {
+    memo: Option<(&WindowJpegs, WindowJpegScope)>,
+) -> Result<EncodedStill, RpcError> {
     use base64::Engine as _;
+    use sha2::{Digest, Sha256};
     let begin = Instant::now();
     let mut frame = match image {
         CapturedImage::Rgba(f) => f,
@@ -3803,10 +3976,30 @@ fn encode_vision_still(
     let scaled = frame.resized(max_edge);
     let scaled = scaled.map_err(|e| RpcError::internal(format!("ai.vision.frame resize failed: {e}")))?;
     let resized = Instant::now();
-    let (bytes, width, height) = CapturedImage::Rgba(scaled)
-        .encode(0, encoding)
-        .map_err(|e| RpcError::internal(format!("ai.vision.frame encode failed: {e}")))?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let (width, height) = (scaled.width, scaled.height);
+    let (hit, miss) = if let Some((cache, scope)) = memo {
+        let key = WindowJpegKey {
+            scope,
+            width,
+            height,
+            pixels: Sha256::digest(&scaled.rgba).into(),
+        };
+        match cache.lookup(&key) {
+            Some(data) => (Some(data), None),
+            None => (None, Some(key)),
+        }
+    } else {
+        (None, None)
+    };
+    let reused = hit.is_some();
+    let encoded = if let Some(data) = hit {
+        data
+    } else {
+        let (bytes, _, _) = CapturedImage::Rgba(scaled)
+            .encode(0, encoding)
+            .map_err(|e| RpcError::internal(format!("ai.vision.frame encode failed: {e}")))?;
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    };
     let metrics = json!({
         "sourceWidth": source_width, "sourceHeight": source_height,
         "workerWaitUs": begin.duration_since(submitted).as_micros() as u64,
@@ -3814,8 +4007,9 @@ fn encode_vision_still(
         "maskUs": masked.duration_since(decoded).as_micros() as u64,
         "resizeUs": resized.duration_since(masked).as_micros() as u64,
         "encodeUs": resized.elapsed().as_micros() as u64,
+        "reusedJpeg": reused,
     });
-    Ok((encoded, width, height, metrics))
+    Ok((encoded, width, height, metrics, miss))
 }
 
 fn parse_display_id_value(v: &Value) -> Option<u32> {
@@ -4605,6 +4799,39 @@ mod permissions_status_tests {
     }
 
     #[test]
+    fn only_anchored_agent_window_glides_use_live_timing() {
+        use super::live_window_glide;
+        use ramulus_computer_core::step_pacing::LiveGlide;
+        use serde_json::json;
+
+        let params = json!({
+            "actorKind":"agent", "targetId":"window:81", "expectedPid":42,
+            "observedFrameSeq":1, "observeAfter":{"mode":"none"}
+        });
+        for action in ["click", "wheel"] {
+            assert_eq!(live_window_glide(&params, action), Some(LiveGlide::Feedback));
+        }
+        assert_eq!(live_window_glide(&params, "pointer_move"), Some(LiveGlide::Point));
+        for action in ["pointer_down", "drag", "hotkey"] {
+            assert_eq!(live_window_glide(&params, action), None);
+        }
+        for (field, other) in [
+            ("actorKind", json!("human")),
+            ("targetId", json!("display:81")),
+            ("expectedPid", json!(null)),
+            ("observedFrameSeq", json!(null)),
+            ("observeAfter", json!({"mode":"frame"})),
+            ("observeAfter", json!(null)),
+        ] {
+            let mut changed = params.clone();
+            changed[field] = other;
+            for action in ["click", "wheel", "pointer_move"] {
+                assert_eq!(live_window_glide(&changed, action), None);
+            }
+        }
+    }
+
+    #[test]
     fn preserves_agent_input_origin_and_detects_window_chrome_drag_zones() {
         assert_eq!(super::gesture_input_origin(Some("agent")), "agent");
         assert_eq!(super::gesture_input_origin(Some("human")), "human");
@@ -4910,6 +5137,110 @@ mod vision_still_tests {
     use super::*;
     use base64::Engine as _;
 
+    #[tokio::test]
+    async fn only_identical_protected_window_pixels_share_encoding() {
+        let cache = Arc::new(WindowJpegs::default());
+        let policy = AtomicU64::new(1);
+        let scope = WindowJpegScope {
+            session: "session".into(),
+            target: "window:7".into(),
+            pid: 11,
+            epoch: 3,
+            display_id: Some(2),
+            quality: 78,
+            max_edge: 1024,
+            policy_since: 1,
+        };
+        let masker = BlackoutMasker::new(BlackoutConfig {
+            mode: BlackoutMode::MaskOnly,
+            blocked_apps: vec![],
+            custom_rects: vec![BlackoutRect {
+                x: 0.25,
+                y: 0.25,
+                width: 0.5,
+                height: 0.5,
+                display_id: Some(2),
+                normalized: true,
+                label: None,
+            }],
+        });
+        let frame = RgbaFrame {
+            width: 32,
+            height: 32,
+            rgba: [210, 20, 35, 255].repeat(32 * 32),
+        };
+        let encode = |frame: RgbaFrame, scope: WindowJpegScope| {
+            encode_vision_still(
+                CapturedImage::Rgba(frame),
+                &masker,
+                scope.display_id,
+                scope.max_edge,
+                ScreenshotEncoding::Jpeg { quality: scope.quality },
+                Instant::now(),
+                Some((&cache, scope)),
+            )
+            .unwrap()
+        };
+        let (data, _, _, metrics, miss) = encode(frame.clone(), scope.clone());
+        assert_eq!(metrics["reusedJpeg"], false);
+        cache.remember(miss.unwrap(), &data, &policy);
+        let mut masked_change = frame.clone();
+        masked_change.rgba[4 * (32 * 16 + 16)] ^= 1;
+        for sample in [frame.clone(), masked_change] {
+            let (again, _, _, metrics, miss) = encode(sample, scope.clone());
+            assert_eq!(again, data);
+            assert!(miss.is_none());
+            assert_eq!(metrics["reusedJpeg"], true);
+        }
+        // A one-bit change outside the mask invalidates even a lossy JPEG
+        // that could encode to identical bytes.
+        let mut changed = frame.clone();
+        changed.rgba[0] ^= 1;
+        assert!(encode(changed, scope.clone()).4.is_some());
+        for other in [
+            WindowJpegScope {
+                session: "other".into(),
+                ..scope.clone()
+            },
+            WindowJpegScope {
+                target: "window:9".into(),
+                ..scope.clone()
+            },
+            WindowJpegScope {
+                pid: 12,
+                ..scope.clone()
+            },
+            WindowJpegScope {
+                epoch: 4,
+                ..scope.clone()
+            },
+            WindowJpegScope {
+                display_id: None,
+                ..scope.clone()
+            },
+            WindowJpegScope {
+                quality: 79,
+                ..scope.clone()
+            },
+            WindowJpegScope {
+                max_edge: 512,
+                ..scope.clone()
+            },
+            WindowJpegScope {
+                policy_since: 2,
+                ..scope.clone()
+            },
+        ] {
+            assert!(encode(frame.clone(), other).4.is_some());
+        }
+        cache.0.lock().unwrap().as_mut().unwrap().expires = Instant::now();
+        let late = encode(frame, scope).4.unwrap();
+        cache.clear(&policy);
+        assert!(cache.0.lock().unwrap().is_none());
+        cache.remember(late, &data, &policy);
+        assert!(cache.0.lock().unwrap().is_none());
+    }
+
     #[test]
     fn vision_preserves_pixels_and_dimensions_after_masking() {
         let masker = BlackoutMasker::new(BlackoutConfig {
@@ -4939,8 +5270,8 @@ mod vision_still_tests {
                     CapturedImage::Rgba(raw.clone()),
                     CapturedImage::Png(CapturedImage::Rgba(raw.clone()).into_png().unwrap()),
                 ] {
-                    let (data, width, height, metrics) =
-                        encode_vision_still(input, &masker, Some(1), edge, encoding, Instant::now()).unwrap();
+                    let (data, width, height, metrics, _) =
+                        encode_vision_still(input, &masker, Some(1), edge, encoding, Instant::now(), None).unwrap();
                     assert_eq!((width, height), (w, h));
                     assert_eq!(base64::engine::general_purpose::STANDARD.decode(data).unwrap(), bytes);
                     assert_eq!(metrics["sourceHeight"], 104);

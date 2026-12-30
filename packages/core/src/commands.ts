@@ -356,6 +356,8 @@ export const Command = z
       computerLiveRunId: Id.optional(),
       /** Opt in to protected changes during this native Live turn. Older clients send explicit stills only. */
       computerLiveFollow: z.boolean().optional(),
+      /** Recognizer phase on a negotiated Standard Live run. Omitted for typed input. */
+      computerLiveSpeechPhase: z.enum(["preview", "final"]).optional(),
       /** Optional explicit peer Host IDs this Agent may dispatch cross-Host tasks to (operator only). */
       allowedPeerHostIds: z.array(Id).max(16).optional(),
       /** Optional coordination/assignment linkage when created through orchestration. */
@@ -504,6 +506,8 @@ export const Command = z
       computerLiveRunId: Id.optional(),
       /** Opt in to protected changes during this native Live turn. Older clients send explicit stills only. */
       computerLiveFollow: z.boolean().optional(),
+      /** Recognizer phase on a negotiated Standard Live run. Omitted for typed input. */
+      computerLiveSpeechPhase: z.enum(["preview", "final"]).optional(),
       /** A transfer may steer only the original, still-running turn. */
       computerBackgroundTurnId: Id.optional(),
       computerBackgroundTargetId: z.string().min(1).max(160).optional(),

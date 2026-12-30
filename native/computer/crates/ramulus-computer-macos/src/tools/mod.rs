@@ -43,6 +43,7 @@ mod move_cursor;
 mod page;
 mod pixel_route;
 pub(crate) mod px_frame;
+pub use px_frame::with_live_window_pixels;
 mod set_config;
 mod zoom;
 

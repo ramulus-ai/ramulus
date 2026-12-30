@@ -4550,6 +4550,11 @@ export function createHostDirectoryStore(
         const res = await target.sendLiveInstruction(rawId, input, signal);
         return src ? { ...res, sessionId: scoped(src, res.sessionId) } : res;
       },
+      async executeLivePlan(sessionId, request, signal) {
+        const { target, rawId } = unwrapForEntry(sessionId);
+        if (!target.executeLivePlan) throw new HostRequestError(501, "unsupported", "Live plans are unavailable.");
+        return target.executeLivePlan(rawId, request, signal);
+      },
       async stopLiveLoop(sessionId, signal) {
         const { target, rawId, src } = unwrapForEntry(sessionId);
         if (!target.stopLiveLoop) {
@@ -4908,6 +4913,11 @@ export function createHostDirectoryStore(
         throw new HostRequestError(501, "unsupported", "Live text is unavailable.");
       const res = await resolved.computer.sendLiveInstruction(resolved.sessionId, input, signal);
       return resolved.source ? { ...res, sessionId: scoped(resolved.source, res.sessionId) } : res;
+    },
+    async executeLivePlan(sessionId, request, signal) {
+      const { computer, sessionId: rawId } = resolveComputerSession(sessionId);
+      if (!computer.executeLivePlan) throw new HostRequestError(501, "unsupported", "Live plans are unavailable.");
+      return computer.executeLivePlan(rawId, request, signal);
     },
     async stopLiveLoop(sessionId, signal) {
       const resolved = resolveComputerSession(sessionId);

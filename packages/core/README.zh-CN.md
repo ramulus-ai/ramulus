@@ -216,6 +216,14 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 
 可选的实时运行字段用于区分电脑会话和某一次模型连接。`ComputerLiveInstruction` 将文字绑定到运行标识和命令标识。`live.audio.*` 控制消息携带通道标识和运行标识。音频包独立于视频编号。实时耗时统计显示近期样本数、P50 和 P95，没有样本时省略对应序列。可选的操作速度只影响自动操作间隔，逐次点击确认单独控制。
 
+在标准模式实时操作会话中，`ComputerLivePlanRequest` 将 1 至 8 个有序步骤绑定到 `liveRunId`、`planId`、`observedFrameSeq` 和 `expectedGeometryEpoch`。`ComputerLivePlanResult` 返回 `completedSteps`，并按顺序在 `results` 中列出对应的 `sent`、`confirmed` 或 `matched` 状态。请通过 `stopped` 检查提前终止原因，通过 `verificationPending` 判断是否仍需观察实际效果。
+
+可选的 `AgentLivePlan` 由 `AgentSession.send` 在内存中交给适配器，仅用于当前受保护的操作者回合。适配器可把增量参数交给只读观察逻辑，并确认原生回执中携带的画面。`AgentLiveObservation.duringInput` 标识输入期间采到的变化画面。持久化回合输入、HTTP 命令和会话恢复均不包含这些回调和提示。 `planInput` 表示当前原生计划中从 1 开始计数的输入序号。`controlReady` 标记控件变为可用时主动请求的画面。可选回调 `prepared` 仅可提前唤醒一次帧号和输入序号均匹配的只读查询。回调不携带坐标或操作权限。对于已提交的本地动作，Pi 和 Codex 还可通过 `AgentSession.send` 接收一次性 `openingReceipt` 回调。该回调返回受保护的 `AgentLiveObservation` 或空结果，不写入持久化输入。
+
+`AgentLivePlan.upcomingWait` 绑定序列化受保护视图的摘要。可选的 `index` 从零开始，指向控件列表中的等待目标。若指令明确指定两个按钮且采用默认的五秒等待上限，`firstIndex` 还可指向首步要点击的已启用按钮。此时可在发出原请求的同时进行一次只读定位。两个名称及其顺序都必须与获批的原生调用一致。没有索引时，适配器须等已批准的计划指定目标。使用提示前，适配器必须核对当前发出的请求中的视图和绑定图像。提示不授予输入权限，适配器可以忽略它。
+
+`AgentLivePlan.upcomingPoints` 包含受保护视图摘要和二至八个从零开始且互不相同的控件索引，顺序与操作者要求一致。该可选提示仅供同一模型提前进行一次只读定位，不携带名称或坐标。输入仍须对相同目标取得原生批准并经主机校验。
+
 可选的 `timings.readyToStart` 记录实时工具调用就绪入队至处理函数开始之间的等待时间。执行前取消的调用不计入样本。原有 `tool` 单独统计执行耗时。两者都不能证明应用已经完成绘制。
 
 可选的 `ComputerVisionCaptureMetrics` 描述一次成功取图。来源包括近期窗口像素（`window_stream`）、完整编码静帧（`stream_still`）和重新采集（`fresh`）。各进程独立测量时长，单位为微秒。Host 的 IPC 往返已包含原生处理时间。
@@ -226,7 +234,7 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 
 声明支持 `ComputerLiveRunnerStatus.standardFollow` 的 Host 允许在 `agent.create` 和 `agent.send` 中为指定的实时协同会话及运行传入可选的 `computerLiveFollow`。仅支持图片输入和回合内追加消息的 Codex 与 Pi 可用。活动回合的 `AgentSession.observeLive` 接收内嵌的受保护图片和不可信上下文，可附带操作结果优先标记。返回 false 表示暂时忙碌，Host 会重新采样，不排队积压旧画面。Host 未声明该能力时客户端省略此字段，旧客户端仍然仅随明确指令发送截图。
 
-实时协同的新回合和回合内纠正回执均可包含用户消息的 `itemId`。会话声明 `expectsSteerEcho` 时，Host 须收到原生确认和匹配的 `turn.steerEcho` 才允许自动操作在纠正后恢复。适配器可以在 `steer` 时接收 `inputItemId`，在原生会话回传匹配的标识时发出 `turn.steerEcho`，在助手文字事件中返回 `afterInputId`。值为 `null` 表示未确认输入边界。Host 可将核实后的关联写入助手消息的 `computerLiveInputId`。这些字段均可省略。
+实时协同的新回合和回合内纠正回执均可包含用户消息的 `itemId`。会话声明 `expectsSteerEcho` 时，Host 须收到原生确认和匹配的 `turn.steerEcho` 才允许自动操作在纠正后恢复。适配器可以在 `steer` 时接收 `inputItemId`，在原生会话回传匹配的标识时发出 `turn.steerEcho`，在助手文字事件中返回 `afterInputId`。值为 `null` 表示未确认输入边界。Host 可将核实后的关联写入助手消息的 `computerLiveInputId`。这些字段均可省略。 若适配器确认原生回合已无法接收这条输入，可在拒绝修订前调用可选的 `onTurnUnavailable` 回调。缺少确认或超时无法提供这一保证。
 
 急停可以携带请求标识。只有 `ComputerEmergencyStopResult` 的请求、目标和确认状态都匹配时，才能确认停止。用户消息上的可选 `computerLiveInput` 标记用于阻止自动恢复重放受保护的回合。旧消息仍可读取。
 

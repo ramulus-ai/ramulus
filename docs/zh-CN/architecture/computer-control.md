@@ -114,6 +114,8 @@ Ramulus Computer V2 严格避免多端、多网络割裂实现，收口为四个
 
 ## 双模式架构：后台模式与实时共在模式（Live Co-Presence）
 
+语音修订、流式计划、并发推理及测量边界见[实时协作执行与基准](../engineering/computer-live-performance.md)。
+
 Ramulus Computer 在同一套 Host 权威契约下，将无人值守的桌面自动化与面向用户的实时共在协作清晰划分为两种会话模式：
 
 | 维度 | 后台模式（`ramulus-computer`，默认） | 实时共在模式（`ramulus-computer-live`，显式开启） |

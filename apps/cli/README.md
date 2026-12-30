@@ -233,6 +233,8 @@ Operators and paired devices with `computer.control` acquire control for one tar
 
 Linux background input depends on the target application's supported input route. Use `ramulus terminal` for shell commands when a terminal emulator refuses background GUI input.
 
+In Standard Live Act, the bound Agent can run `ramulus computer live plan <sessionId> --input <file|-> --json` with [one to eight steps](../../builtins/skills/ramulus-computer-live/references/cli-reference.md#standard-live-act-plans). Supply the current `liveRunId`, a unique `planId`, `observedFrameSeq` and `expectedGeometryEpoch`. Inline JSON is also supported. Inspect `data.results`, `data.stopped` and `data.verificationPending` before continuing. On exit 6, keep the original plan and check the shared target. Live input has no durable command ID for `receipt get`. Never replay uncertain steps.
+
 ## Screen recording
 
 On macOS, check `ramulus computer status --json` for `data.capabilities.targetedRecording`. Choose the exact ID from `ramulus computer targets --json` or use an existing session. Targets include `primary`, `display:<id>` for another connected display, and `window:<id>`.

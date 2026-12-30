@@ -4206,8 +4206,11 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     const command = vi.spyOn(host, "command");
     if (stream) {
       const mic = await screen.findByTestId("computer-live-mic");
+      expect(mic.getAttribute("data-tip")).toBeTruthy();
       fireEvent.click(mic);
       await waitFor(() => expect(mic.getAttribute("aria-pressed")).toBe("true"));
+      expect(mic.getAttribute("data-tip")).toBeNull();
+      expect(mic.getAttribute("aria-label")).toBeTruthy();
       expect(within(task).getByRole("textbox")).toBeTruthy();
       expect(screen.getByTestId("computer-live-voice-readout").textContent).toMatch(/protected image/);
       const socket = stream.createdSockets.at(-1)!;
@@ -6175,7 +6178,9 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
           </button>
           <span data-testid="voice-phase">{voice.phase}</span>
           <span data-testid="voice-mode">{voice.mode ?? "none"}</span>
-          <span data-testid="voice-interim">{voice.interimText}</span>
+          <span data-testid="voice-interim" data-behind={voice.interimCatchingUp}>
+            {voice.interimText}
+          </span>
           <span data-testid="voice-barge">{String(voice.bargeInActive)}</span>
         </div>
       );
@@ -6270,6 +6275,12 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     expect(onCommit).not.toHaveBeenCalled();
     expect(createdSockets).toHaveLength(1);
 
+    act(() =>
+      socket.onmessage?.({ data: JSON.stringify({ type: "interim", text: "stop clicking", catchingUp: true }) }),
+    );
+    expect(screen.getByTestId("voice-interim").getAttribute("data-behind")).toBe("true");
+    expect(onCommit).not.toHaveBeenCalled();
+
     // Emit streaming barge-in + interim + final messages
     act(() => {
       createdSockets[0]?.onmessage?.({
@@ -6287,6 +6298,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
 
     await waitFor(() => expect(screen.getByTestId("voice-barge").textContent).toBe("true"));
     expect(screen.getByTestId("voice-interim").textContent).toBe("stop clicking");
+    expect(screen.getByTestId("voice-interim").getAttribute("data-behind")).toBe("false");
     expect(onBargeIn).toHaveBeenCalledWith(
       expect.objectContaining({ computerSessionId: "cs-live-42", reason: "vad_speech_onset" }),
     );

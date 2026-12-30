@@ -41,6 +41,8 @@ import {
   type ComputerLiveInstruction,
   type ComputerLiveModeTransferRequest,
   type ComputerLiveOverlayUpsertRequest,
+  type ComputerLivePlanRequest,
+  type ComputerLivePlanResult,
   type ComputerLiveRunnerStartRequest,
   type ComputerLiveRunnerStatus,
   type ComputerLiveSubMode,
@@ -78,17 +80,19 @@ import { VoiceActivityDetector } from "../voice/vad.ts";
 import {
   type AgentToolContentBlock,
   type AgentToolResult,
+  type DaemonCursorPoseNotify,
   type DaemonHelloInfo,
   type DaemonMediaAuditBatchNotify,
   type DaemonPermissionsStatus,
   type DaemonPhysicalPreemptNotify,
+  IpcCallTimeout,
   IpcRpcError,
   type PersistentIpcClient,
 } from "./ipc-client.ts";
-import { visibleLiveControls } from "./live-context.ts";
+import { LiveControlReadTimeout, visibleLiveControls } from "./live-context.ts";
 import { ComputerLiveCredentialsStore } from "./live-credentials.ts";
 import { inputLocation, type LiveActivity } from "./live-observation.ts";
-import { ComputerLiveRunnerManager, type LiveRealtimeAdapterFactory } from "./live-runner.ts";
+import { ComputerLiveRunnerManager, type LiveFrameOptions, type LiveRealtimeAdapterFactory } from "./live-runner.ts";
 import { studioInputs } from "./studio-input.ts";
 import {
   type ComputerLoopTelemetryQueryResult,
@@ -179,8 +183,19 @@ export function computerStreamRate(preset: ComputerQualityPreset, settings: Comp
 
 type StreamLimit = Partial<ComputerStreamRate> & { muteAudio?: boolean };
 
+interface RetiredFrame {
+  retired: true;
+  frameSeq: number;
+  // The initiating operator has interrupted the old turn. A spoken wheel
+  // may join only a protected frame captured after that interruption.
+  speech?: { runId: string; stream: SessionStream; afterUs: number };
+}
+
+const STREAM_FRAME_MAX_AGE_MS = 180;
+
 interface SessionStream {
   id: string;
+  speechAnchor?: ComputerFrameAnchor;
   requiresH264: boolean;
   rate: ComputerStreamRate;
   limit: StreamLimit | null;
@@ -239,6 +254,7 @@ export interface ComputerCoordinatorOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   isAgentWorkspaceVisible?: (principal: AgentPrincipal, workspaceId: string) => boolean;
+  canContinueLiveAction?: (principal: AgentPrincipal) => boolean;
   now?: () => number;
   ensureDaemon?: (signal?: AbortSignal) => Promise<boolean>;
   isDaemonStarting?: () => boolean;
@@ -504,6 +520,7 @@ export class ComputerCoordinator {
   private readonly probeFallback: ComputerCoordinatorOptions["probeFallback"];
   private readonly onAgentActivity: ComputerCoordinatorOptions["onAgentActivity"];
   private readonly isAgentWorkspaceVisibleFn: ((principal: AgentPrincipal, workspaceId: string) => boolean) | undefined;
+  private readonly canContinueLiveAction: ComputerCoordinatorOptions["canContinueLiveAction"];
   private readonly probeCache: CachedFetcher<string, ProbeFallbackResult>;
   private readonly targetsCache: CachedFetcher<string, ComputerTarget[]>;
   private readonly permissionsCache: CachedFetcher<string, DaemonPermissionsStatus>;
@@ -547,7 +564,7 @@ export class ComputerCoordinator {
     string,
     (ComputerLiveAnnotation & { automatic: boolean; expiresAt: number })[]
   >();
-  private readonly latestFrameAnchors = new Map<string, ComputerFrameAnchor | { retired: true; frameSeq: number }>();
+  private readonly latestFrameAnchors = new Map<string, ComputerFrameAnchor | RetiredFrame>();
   private readonly lastLiveAction = new Map<string, number>();
   private readonly telemetry: ComputerLoopTelemetryStore;
   readonly liveCredentials: ComputerLiveCredentialsStore;
@@ -847,6 +864,10 @@ export class ComputerCoordinator {
       throw new ComputerError(409, "privacy_changed", "Screen privacy settings changed.");
   }
 
+  private readonly onLiveClick = (pose: DaemonCursorPoseNotify) => {
+    if (pose?.actorKind === "agent" && pose.action === "click") this.liveRunner.notifyClick(pose.sessionId);
+  };
+
   private readonly onDamageListener = (event: { targetId: string; geometryEpoch: number }) => {
     if (event?.targetId) this.liveRunner.notifyDamage(event.targetId, event.geometryEpoch);
   };
@@ -913,6 +934,7 @@ export class ComputerCoordinator {
     this.probeFallback = options.probeFallback;
     this.onAgentActivity = options.onAgentActivity;
     this.isAgentWorkspaceVisibleFn = options.isAgentWorkspaceVisible;
+    this.canContinueLiveAction = options.canContinueLiveAction;
     const repoDbName = (options.repo as { db?: { name?: unknown } }).db?.name;
     const resolvedDataDir =
       options.dataDir !== undefined
@@ -940,7 +962,7 @@ export class ComputerCoordinator {
         getSettings: () => this.getSettings(),
         takeControl: (sessionId, actor) => this.takeControl(sessionId, actor),
         getAiVisionFrame: (sessionId, opts, actor, signal) => this.getAiVisionFrame(sessionId, opts, actor, signal),
-        getLiveControls: (id, actor, signal) => this.getLiveControls(id, actor, signal),
+        getLiveControls: (id, actor, signal, complete) => this.getLiveControls(id, actor, signal, complete),
         upsertAnnotations: (sessionId, body, actor, signal) => this.upsertAnnotations(sessionId, body, actor, signal),
         clearAnnotations: (sessionId, ids, actor, signal) => this.clearAnnotations(sessionId, ids, actor, signal),
         dispatchInput: (sessionId, body, actor, signal, onDispatch) =>
@@ -998,6 +1020,7 @@ export class ComputerCoordinator {
 
     this.ipc.on("targets.changed", this.onTargetsChangedListener);
     this.ipc.on("damage.event", this.onDamageListener);
+    this.ipc.on("cursor.pose", this.onLiveClick);
     this.ipc.on("permissions.changed", this.onPermissionsChangedListener);
     this.ipc.on("connected", this.onIpcConnectedListener);
     this.ipc.on("disconnected", this.onIpcDisconnectedListener);
@@ -2433,9 +2456,9 @@ export class ComputerCoordinator {
 
   // Preserve the high-water mark for Host-issued sequences. A new marker
   // also invalidates a first capture still in flight before any frame exists.
-  private retireFrame(sessionId: string) {
+  private retireFrame(sessionId: string, speech?: RetiredFrame["speech"]) {
     const frameSeq = this.latestFrameAnchors.get(sessionId)?.frameSeq ?? 0;
-    this.latestFrameAnchors.set(sessionId, { retired: true, frameSeq });
+    this.latestFrameAnchors.set(sessionId, { retired: true, frameSeq, ...(speech && { speech }) });
   }
 
   private retirePeerViews(sessionId: string, targetId: string) {
@@ -2630,6 +2653,10 @@ export class ComputerCoordinator {
   private assertLiveAgentActionAllowed(session: ComputerSession, actor: ComputerActor): void {
     if (!isAutonomousComputerActor(actor)) return;
     if (session.mode !== "live") return;
+    // Plans can outlive their original authorization while awaiting a control
+    // or approval. Recheck both before acquiring the lease and before IPC.
+    if (actor.agentPrincipal && this.canContinueLiveAction && !this.canContinueLiveAction(actor.agentPrincipal))
+      throw new ComputerError(403, "agent_scope_forbidden", "Live action authority changed.");
     if (session.state === "stopped" || session.state === "closed") {
       throw new ComputerError(409, "session_stopped", "The operator stopped this session.");
     }
@@ -2645,6 +2672,13 @@ export class ComputerCoordinator {
         409,
         "physical_preempt",
         "Live session was preempted by user input or voice barge-in; wait for human resumption before acting",
+      );
+    }
+    if (!this.liveRunner.ownsStandardInput(session.id, actor)) {
+      throw new ComputerError(
+        409,
+        "live_preview_handled",
+        "The Host already owns this speech action. Wait for the next instruction.",
       );
     }
     if (!actor.liveModel && session.agentId && session.agentId !== autonomousComputerActorId(actor)) {
@@ -2806,7 +2840,7 @@ export class ComputerCoordinator {
           : code === "control_busy" || code === "lease_inactive" || code === "user_busy"
             ? "busy"
             : outcome;
-      this.liveRunner.recordActivity(session.id, {
+      this.liveRunner.recordInput(session.id, actor, {
         by: isAutonomousComputerActor(actor) ? "agent" : "human",
         kind: actionKind,
         result,
@@ -2838,7 +2872,7 @@ export class ComputerCoordinator {
       const result = await this.performInput(session, body, actor, signal, onDispatch);
       if (body.action.kind !== "pointer_move") this.retirePeerViews(session.id, session.targetId);
       if (session.mode === "live")
-        this.liveRunner.recordActivity(sessionId, {
+        this.liveRunner.recordInput(sessionId, actor, {
           by: isAutonomousComputerActor(actor) ? "agent" : "human",
           kind: `input.${body.action.kind}`,
           result: result.status,
@@ -2865,7 +2899,7 @@ export class ComputerCoordinator {
     const release = body.action.kind === "pointer_up" || body.action.kind === "key_up";
     const preflight =
       session.mode === "live" && !release && isAutonomousComputerActor(actor)
-        ? this.liveRunner.standardActionSignal(session.id, signal)
+        ? this.liveRunner.standardActionSignal(session.id, signal, actor)
         : signal;
 
     return this.withControlLease(
@@ -2904,6 +2938,9 @@ export class ComputerCoordinator {
       active.timer = nextTimer;
     }
 
+    const action = body.action;
+    const observedFrameSeq =
+      body.observedFrameSeq ?? ("observedFrameSeq" in action ? action.observedFrameSeq : undefined);
     const safetyStart = performance.now();
     if (isAutonomousComputerActor(actor)) {
       this.enforceAgentActionRateAndFence(session, actor);
@@ -2936,16 +2973,17 @@ export class ComputerCoordinator {
         const confirmClick = isLive && click && (reviewTarget || settings.live.clickPacing === "confirm");
         await this.maybeAwaitHighRiskApproval(session, input, actor, preflight, confirmClick);
       }
+      if (isLive && observedFrameSeq !== undefined && input.kind !== "key_up" && input.kind !== "pointer_up") {
+        const sample = this.liveRunner.pendingVisionSample(sessionId, preflight);
+        if (sample) await sample;
+      }
       this.recheckLiveInput(session, actor, preflight);
       this.assertValidLease(sessionId, leaseId, actor);
     }
     const safetyWaitMs = Math.max(0, Math.round((performance.now() - safetyStart) * 100) / 100);
 
-    const action = body.action;
     const expectedGeometryEpoch =
       body.expectedGeometryEpoch ?? ("expectedGeometryEpoch" in action ? action.expectedGeometryEpoch : undefined);
-    const observedFrameSeq =
-      body.observedFrameSeq ?? ("observedFrameSeq" in action ? action.observedFrameSeq : undefined);
     this.assertObservedFrame(session, actor, observedFrameSeq);
     if (
       expectedGeometryEpoch !== undefined &&
@@ -2978,12 +3016,32 @@ export class ComputerCoordinator {
       try {
         let rpcResult: unknown;
         const actorKind: "agent" | "human" = isAutonomousComputerActor(actor) ? "agent" : "human";
+        // Frame-anchored IPC otherwise waits for a second, unconsumed
+        // screenshot. The Host already runs the requested observeAfter
+        // below or delivers changes through the protected Live frame pump.
+        const liveAnchor =
+          session.mode === "live" && actorKind === "agent" && observedFrameSeq !== undefined
+            ? {
+                observedFrameSeq: this.liveRunner.driverFrameSeq(sessionId, observedFrameSeq),
+                expectedGeometryEpoch: expectedGeometryEpoch ?? session.target.geometryEpoch,
+                observeAfter: { mode: "none" },
+              }
+            : {
+                ...(observedFrameSeq !== undefined ? { observedFrameSeq } : {}),
+                ...(expectedGeometryEpoch !== undefined ? { expectedGeometryEpoch } : {}),
+              };
         // Start the Live observation clock only after approval, lease and
         // frame checks. It must not include the operator's decision time.
         onDispatch?.();
         if (action.kind === "text") {
           rpcResult = await this.ipc.inputText(
-            { targetId: session.targetId, sessionId, text: action.text, actorKind },
+            {
+              targetId: session.targetId,
+              sessionId,
+              text: action.text,
+              actorKind,
+              ...("observeAfter" in liveAnchor ? liveAnchor : {}),
+            },
             bounded,
           );
         } else if (
@@ -3011,8 +3069,7 @@ export class ComputerCoordinator {
               ...("repeat" in action && action.repeat !== undefined ? { repeat: action.repeat } : {}),
               ...("keys" in action ? { keys: action.keys } : {}),
               ...("modifiers" in action && action.modifiers ? { modifiers: action.modifiers } : {}),
-              ...(observedFrameSeq !== undefined ? { observedFrameSeq } : {}),
-              ...(expectedGeometryEpoch !== undefined ? { expectedGeometryEpoch } : {}),
+              ...liveAnchor,
             },
             bounded,
           );
@@ -3039,8 +3096,7 @@ export class ComputerCoordinator {
               ...("dx" in action ? { dx: action.dx, dy: action.dy } : {}),
               ...("smooth" in action && action.smooth !== undefined ? { smooth: action.smooth } : {}),
               ...("modifiers" in action && action.modifiers ? { modifiers: action.modifiers } : {}),
-              ...(observedFrameSeq !== undefined ? { observedFrameSeq } : {}),
-              ...(expectedGeometryEpoch !== undefined ? { expectedGeometryEpoch } : {}),
+              ...liveAnchor,
             },
             bounded,
           );
@@ -3223,12 +3279,21 @@ export class ComputerCoordinator {
 
   // Keep background reads out of both the caller's native snapshot namespace
   // and the Host's inspection baselines, password and approval token tables.
-  private async getLiveControls(sessionId: string, actor: ComputerActor, signal: AbortSignal) {
+  private async getLiveControls(sessionId: string, actor: ComputerActor, signal: AbortSignal, complete = false) {
     const session = this.getSession(sessionId, actor);
     this.assertCanInspect(session, actor);
     const { target } = session;
+    const canRead = (current: ComputerSession) =>
+      !!actor.liveModel ||
+      (actor.kind === "agent" &&
+        !!actor.agentPrincipal &&
+        actor.agentPrincipal.agentId === current.agentId &&
+        current.mode === "live" &&
+        current.liveSubMode === "act" &&
+        this.getSettings().live.enabled &&
+        this.agentCanAct(actor.agentPrincipal));
     if (
-      !actor.liveModel ||
+      !canRead(session) ||
       target.kind !== "window" ||
       target.pid === null ||
       target.windowId === null ||
@@ -3251,6 +3316,7 @@ export class ComputerCoordinator {
       const updated = this.getSession(sessionId, actor);
       this.assertCanInspect(updated, actor);
       return (
+        canRead(updated) &&
         !updated.preempted &&
         generation === this.ipcGeneration &&
         policy === this.privacySync &&
@@ -3261,24 +3327,29 @@ export class ComputerCoordinator {
     if (!current()) return;
     const { advanced } = this.getSettings();
     return this.runTrackedSessionCall(sessionId, signal, async (bounded) => {
-      const raw = await this.ipc.agentTool<AgentToolResult>(
-        {
-          name: "get_window_state",
-          session: `live-view-${sessionId}`,
-          args: {
-            pid: target.pid,
-            window_id: target.windowId,
-            tree_format: "elements",
-            include_accessibility_tree: true,
-            include_screenshot: false,
-            max_elements: Math.min(160, advanced.axMaxElements),
-            max_depth: Math.min(12, advanced.axMaxDepth),
-            ...(this.platform === "darwin" ? { timeout_ms: 120 } : {}),
+      const raw = await this.ipc
+        .agentTool<AgentToolResult>(
+          {
+            name: "get_window_state",
+            session: `live-view-${sessionId}`,
+            args: {
+              pid: target.pid,
+              window_id: target.windowId,
+              tree_format: "elements",
+              include_accessibility_tree: true,
+              include_screenshot: false,
+              max_elements: Math.min(160, advanced.axMaxElements),
+              max_depth: Math.min(12, advanced.axMaxDepth),
+              ...(this.platform === "darwin" ? { timeout_ms: 120 } : {}),
+            },
           },
-        },
-        bounded,
-        350,
-      );
+          bounded,
+          350,
+        )
+        .catch((error: unknown) => {
+          if (error instanceof IpcCallTimeout) throw new LiveControlReadTimeout(error.message, { cause: error });
+          throw error;
+        });
       bounded.throwIfAborted();
       if (!current()) return;
       const { structured } = unwrapAgentToolResult(raw, "get_window_state");
@@ -3292,7 +3363,9 @@ export class ComputerCoordinator {
         !Array.isArray(structured.elements)
       )
         return;
-      return visibleLiveControls(structured.elements, target.bounds);
+      const truncated = !!structured.truncated || structured.elements.length >= Math.min(160, advanced.axMaxElements);
+      if (complete && truncated) return;
+      return visibleLiveControls(structured.elements, target.bounds, truncated);
     });
   }
 
@@ -5825,7 +5898,13 @@ export class ComputerCoordinator {
         this.assertCanControl(session, actor);
         const signal =
           session.agentId || speech?.pendingCommandId
-            ? this.beginStandardCorrection(sessionId, status.liveRunId, actor, speech?.pendingCommandId)
+            ? this.beginStandardCorrection(
+                sessionId,
+                status.liveRunId,
+                actor,
+                speech?.pendingCommandId,
+                speech ? "onset" : undefined,
+              )
             : this.liveRunner.standardPreparationSignal(sessionId, status.liveRunId, actor.actorId);
         // A final still checks the permission cache and privacy policy. A
         // failed or expired probe cannot admit the instruction by itself.
@@ -5922,7 +6001,7 @@ export class ComputerCoordinator {
 
   async getAiVisionFrame(
     sessionId: string,
-    opts: { maxEdge?: number; forceFresh?: boolean; passive?: boolean } = {},
+    opts: LiveFrameOptions = {},
     actor: ComputerActor,
     signal?: AbortSignal,
   ): Promise<{
@@ -5975,12 +6054,45 @@ export class ComputerCoordinator {
 
     if (this.ipc.isConnected() && typeof this.ipc.aiVisionFrame === "function") {
       try {
+        const retired = previous && "retired" in previous ? previous : undefined;
+        const speech = retired?.speech;
+        const stream = this.sessionStreams.get(sessionId);
+        const canStream = !opts.forceFresh && this.ipc.helloInfo?.()?.capabilities?.scopedVisionFrames;
+        const liveWindow =
+          session.mode === "live" &&
+          session.liveSubMode === "act" &&
+          session.target.kind === "window" &&
+          session.target.pid != null;
+        const afterOnset =
+          liveWindow && speech?.runId === opts.speechWheelRunId && speech?.stream === stream ? speech : undefined;
+        const receipt = opts.wheelReceipt;
+        // An input receipt isn't a rendered frame. Allow one producer interval
+        // for a subsequent sample, only on the stream that supplied this wheel.
+        const afterWheel =
+          canStream &&
+          stream &&
+          liveWindow &&
+          session.isolationMode === "background_only" &&
+          opts.passive &&
+          receipt &&
+          receipt.anchor === previous &&
+          stream.speechAnchor === previous
+            ? receipt
+            : undefined;
+        const period = stream
+          ? Math.ceil(1000 / Math.min(stream.rate.maxFps, stream.limit?.maxFps ?? Infinity))
+          : Infinity;
+        const sampleWheel = afterWheel && period <= STREAM_FRAME_MAX_AGE_MS ? afterWheel : undefined;
+        if (sampleWheel) {
+          const waitMs = sampleWheel.time + period + 1 - this.now();
+          if (waitMs > 0) await delay(Math.min(waitMs, period + 1), undefined, { signal });
+          assertLatest();
+        }
         const streamId =
-          !opts.forceFresh &&
-          !(previous && "retired" in previous) &&
-          this.ipc.helloInfo?.()?.capabilities?.scopedVisionFrames
-            ? this.getSessionStreamId(sessionId)
-            : null;
+          canStream && (receipt ? sampleWheel && this.sessionStreams.get(sessionId) === stream : !retired || afterOnset)
+            ? stream?.id
+            : undefined;
+        const requestedAtUs = this.now() * 1000;
         const sent = performance.now();
         const res = await this.ipc.aiVisionFrame(
           {
@@ -5998,6 +6110,36 @@ export class ComputerCoordinator {
         }
         const received = performance.now();
         assertLatest(res.anchor.frameSeq);
+        const afterUs = sampleWheel ? (sampleWheel.time + 1) * 1000 : afterOnset?.afterUs;
+        if (streamId && afterUs !== undefined && previous) {
+          // The driver and Host both use Unix microseconds. Exclude the
+          // interruption or receipt millisecond and enforce the driver's 180 ms window at
+          // request time. A slow encode must not make an older sample new.
+          const { captureTsUs, frameSeq, geometryEpoch, displayId } = res.anchor;
+          if (
+            this.sessionStreams.get(sessionId) !== stream ||
+            !Number.isSafeInteger(captureTsUs) ||
+            captureTsUs < afterUs ||
+            captureTsUs < requestedAtUs - STREAM_FRAME_MAX_AGE_MS * 1000 ||
+            captureTsUs >= (this.now() + 1) * 1000 ||
+            !Number.isSafeInteger(frameSeq) ||
+            frameSeq <= previous.frameSeq ||
+            geometryEpoch !== session.target.geometryEpoch ||
+            // The window-scoped macOS driver may omit the display. Match
+            // the observed-frame check when both sides name a display.
+            (displayId !== null && session.target.displayId !== null && displayId !== session.target.displayId)
+          ) {
+            // A still window may not have produced a frame. Reacquire the
+            // observation once. A failed or denied capture never reaches here.
+            if (sampleWheel)
+              return this.getAiVisionFrame(sessionId, { maxEdge, passive: true, forceFresh: true }, actor, signal);
+            throw new ComputerError(
+              409,
+              "stale_frame_nack",
+              "The window stream did not supply a current speech frame.",
+            );
+          }
+        }
         // Diagnostics are optional on older drivers. Only expose the known
         // numeric fields and the driver's explicit source, never IPC details.
         const metrics =
@@ -6014,6 +6156,7 @@ export class ComputerCoordinator {
         const admit = () => {
           assertLatest(res.anchor.frameSeq);
           this.latestFrameAnchors.set(sessionId, res.anchor);
+          if (stream && streamId && afterOnset) stream.speechAnchor = res.anchor;
         };
         if (!opts.passive) admit();
         return {
@@ -6169,11 +6312,23 @@ export class ComputerCoordinator {
     liveRunId: string,
     actor: ComputerActor,
     pendingCommandId?: string,
+    source?: "onset" | "speech-wheel",
   ): AbortSignal {
     this.assertHumanOnly(actor, "Only an operator can correct a Live instruction.");
     this.assertCanControl(this.getSession(sessionId, actor), actor);
     const signal = this.liveRunner.beginStandardCorrection(sessionId, liveRunId, actor.actorId, pendingCommandId);
-    this.retireFrame(sessionId);
+    const prior = this.latestFrameAnchors.get(sessionId);
+    const retired = prior && "retired" in prior ? prior : undefined;
+    const stream = this.sessionStreams.get(sessionId);
+    // Never turn a viewer gesture or peer invalidation into a stream read.
+    // Re-retire the old anchor on steer, retaining only the onset boundary.
+    let speech: RetiredFrame["speech"];
+    if (source === "onset" && stream && (!retired || retired.speech)) {
+      speech = { runId: liveRunId, stream, afterUs: (this.now() + 1) * 1000 };
+    } else if (source === "speech-wheel" && retired?.speech?.runId === liveRunId) {
+      speech = retired.speech;
+    }
+    this.retireFrame(sessionId, speech);
     this.lastLiveAction.delete(sessionId);
     const old = this.activeAnnotations(sessionId)
       .filter((a) => a.automatic)
@@ -6192,6 +6347,50 @@ export class ComputerCoordinator {
     const result = await this.liveRunner.sendInstruction(sessionId, input, actor);
     this.touchActivity(sessionId);
     return result;
+  }
+
+  private assertStandardPlan(sessionId: string, liveRunId: string, actor: ComputerActor) {
+    if (actor.kind !== "agent" || !actor.agentPrincipal || actor.liveModel) {
+      throw new ComputerError(403, "agent_scope_forbidden", "Only the bound Agent may submit a Live plan.");
+    }
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    if (session.agentId !== actor.agentPrincipal.agentId) {
+      throw new ComputerError(403, "live_task_mismatch", "This Live session is not bound to the calling Agent.");
+    }
+    this.assertLiveAgentActionAllowed(session, actor);
+    if (session.mode !== "live" || session.liveSubMode !== "act") {
+      throw new ComputerError(403, "live_act_required", "A Live Act session is required.");
+    }
+    const status = this.liveRunner.getStatus(sessionId);
+    if (!status.running || status.liveRunId !== liveRunId) {
+      throw new ComputerError(409, "live_loop_not_running", "Live changed or stopped. Check the selected session.");
+    }
+    if (status.effectiveProvider !== "standard_agent") {
+      throw new ComputerError(409, "live_provider_changed", "The selected session uses a realtime provider.");
+    }
+  }
+
+  prepareLivePlan(
+    sessionId: string,
+    request: Omit<ComputerLivePlanRequest, "steps">,
+    actor: ComputerActor,
+    signal: AbortSignal,
+  ) {
+    this.assertStandardPlan(sessionId, request.liveRunId, actor);
+    return this.liveRunner.prepareStandardPlan(sessionId, request, actor, signal);
+  }
+
+  async executeLivePlan(
+    sessionId: string,
+    request: ComputerLivePlanRequest,
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerLivePlanResult> {
+    this.assertStandardPlan(sessionId, request.liveRunId, actor);
+    // A recovered plan may have advanced the frame. The runner checks the
+    // original receipt first, then dispatches new steps as this same Agent.
+    return this.liveRunner.executeStandardPlan(sessionId, request, actor, signal);
   }
 
   async stopLiveLoop(sessionId: string, actor: ComputerActor): Promise<ComputerLiveRunnerStatus> {
@@ -6503,6 +6702,7 @@ export class ComputerCoordinator {
     this.cancelStudioPoll();
     this.ipc.off("targets.changed", this.onTargetsChangedListener);
     this.ipc.off("damage.event", this.onDamageListener);
+    this.ipc.off("cursor.pose", this.onLiveClick);
     this.ipc.off("permissions.changed", this.onPermissionsChangedListener);
     this.ipc.off("connected", this.onIpcConnectedListener);
     this.ipc.off("disconnected", this.onIpcDisconnectedListener);

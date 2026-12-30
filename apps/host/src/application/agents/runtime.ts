@@ -15,6 +15,7 @@ import {
   type AgentEvent,
   AgentFailure,
   type AgentLiveObservation,
+  type AgentLivePlan,
   type AgentSession,
   type AttachmentRef,
   type AttentionKind,
@@ -182,6 +183,13 @@ export class RuntimeError extends Error {
   }
 }
 
+/** A known refusal with no input echo, never a transport error. */
+export class LiveSteerUnavailable extends RuntimeError {
+  constructor() {
+    super("live_input_cancelled", "The native turn ended before accepting this correction.");
+  }
+}
+
 class SessionCleanupError extends Error {
   constructor(cause: unknown) {
     super("Unable to confirm that the native Agent session closed", { cause });
@@ -342,6 +350,24 @@ interface Run {
   idleTimer: ReturnType<typeof setTimeout> | null;
 }
 
+interface LiveSpeechWheel {
+  sessionId: string;
+  runId: string;
+  dx: number;
+  dy: number;
+}
+
+function reversesPreview(preview: LiveSpeechWheel | undefined, wheel: LiveSpeechWheel | undefined) {
+  return !!(
+    wheel &&
+    preview &&
+    wheel.sessionId === preview.sessionId &&
+    wheel.runId === preview.runId &&
+    wheel.dx === -preview.dx &&
+    wheel.dy === -preview.dy
+  );
+}
+
 export interface TurnStartMeta {
   accountTransferCommandId?: string;
   /** Answering one message does not dismiss the other questions on the same thread. */
@@ -350,6 +376,15 @@ export interface TurnStartMeta {
    * visual input when resuming a native session. */
   protectedInput?: {
     guideRunId?: string;
+    plan?: AgentLivePlan;
+    /** The original operator image is historical, not a result for the model. */
+    localSpeechAction?: true;
+    /** Only the provisional, continuous Act scroll that opened this turn. */
+    previewWheel?: LiveSpeechWheel;
+    /** The wheel proposed for a protected correction, before any local input. */
+    correctionWheel?: LiveSpeechWheel;
+    openingReceipt?: () => Promise<AgentLiveObservation | undefined>;
+    preparePlanView?: () => Promise<void>;
     admission?: { signal: AbortSignal; waitMs: number };
     context: string;
     verify: () => void;
@@ -782,21 +817,31 @@ export class AgentRuntime {
 
   /** An undispatched Guide turn can still accept a correction in its first
    * prompt. Otherwise wait outside the transaction for native steering. */
-  async prepareLiveSteer(agentId: string, signal: AbortSignal, guideRunId?: string): Promise<() => void> {
+  async prepareLiveSteer(agentId: string, signal: AbortSignal, guideRunId?: string) {
     const run = this.runs.get(agentId);
     const active = run?.turn;
     if (!run || !active) throw new RuntimeError("not_running", "Agent is not currently running");
-    const verify = () => {
-      if (
-        this.closing ||
-        this.draining ||
-        run.turn !== active ||
-        active.stopping ||
-        active.stopTimer ||
-        signal.aborted
-      ) {
-        throw new RuntimeError("live_input_cancelled", "Live sharing or the original turn ended.");
+    const verify = (wheel?: LiveSpeechWheel): "active" | "completed" => {
+      if (!this.closing && !this.draining && !active.stopping && !active.stopTimer && !signal.aborted) {
+        if (run.turn === active) return "active";
+        // A preview can finish during capture or explicitly refuse a
+        // reversal as it closes. Never transfer an uncertain native input.
+        // A replacement turn, even one that has already finished, wins.
+        const preview = active.protectedInput?.previewWheel;
+        if (
+          reversesPreview(preview, wheel) &&
+          active.nativeDelivered &&
+          !active.liveSteers?.length &&
+          !active.pendingSteers?.size &&
+          this.runs.get(agentId) === run &&
+          !run.starting &&
+          !this.isActive(agentId)
+        ) {
+          const last = this.repo.latestTurn(agentId);
+          if (last?.id === active.turn.id && last.status === "completed") return "completed";
+        }
       }
+      throw new RuntimeError("live_input_cancelled", "Live sharing or the original turn ended.");
     };
     verify();
     if (active.protectedInput && !active.nativeDelivered && !this.canJoinGuide(active, guideRunId)) {
@@ -826,6 +871,7 @@ export class AgentRuntime {
     active.liveObservation?.lifetime.abort();
     const controller = new AbortController();
     const pace = new LivePacing();
+    const nativePlan = !!input.plan && session.executor === "pi";
     active.liveObservation = { lifetime: controller, pace };
     input.follow(controller.signal, async (view) => {
       const activity = !!view.hasActionResult;
@@ -834,9 +880,14 @@ export class AgentRuntime {
         return false;
       }
       const now = performance.now();
-      if (run.requests.size || !pace.ready(now, activity)) return false;
+      const step = nativePlan && (view.duringInput || activity) ? view.planInput : undefined;
+      // Each explicit wait can request one changed view as the control
+      // becomes enabled. Do not drop it behind an earlier click receipt.
+      const readyView = nativePlan && view.controlReady;
+      if (run.requests.size || (!readyView && !pace.planReady(step, activity) && !pace.ready(now, activity)))
+        return false;
       if (!(await send(view))) return false;
-      pace.accepted(now, activity);
+      pace.accepted(now, activity, step);
       return true;
     });
   }
@@ -3254,7 +3305,10 @@ export class AgentRuntime {
       // Overlap attachment extraction with native CLI boot & protocol handshake.
       const timing = active.protectedInput?.timing;
       const preparing = timing ? performance.now() : 0;
-      const attachmentsPromise = this.resolveAttachmentsFor(agentId, input.attachments);
+      const attachmentsPromise = this.resolveAttachmentsFor(
+        agentId,
+        active.protectedInput?.localSpeechAction ? undefined : input.attachments,
+      );
       if (timing)
         void attachmentsPromise.then(
           () => timing("attachmentResolve", performance.now() - preparing),
@@ -3419,6 +3473,11 @@ export class AgentRuntime {
         }
       }
       active.committedPendingSwitch = latestAgentBeforeSend.pendingExecutorSwitch ?? null;
+      if (active.protectedInput?.preparePlanView && !active.guideCorrection) {
+        active.protectedInput.verify();
+        await active.protectedInput.preparePlanView();
+        if (this.closing || this.draining || r.turn !== active || r.session !== session || active.stopTimer) return;
+      }
       const correction = active.guideCorrection;
       if (active.protectedInput) {
         active.protectedInput.verify();
@@ -3437,7 +3496,12 @@ export class AgentRuntime {
       verifyAccount();
       if (timing) active.liveSendStarted = performance.now();
       active.dispatched = true;
-      await session.send(turnInput);
+      const plan = active.protectedInput?.plan;
+      const opening = active.protectedInput?.openingReceipt;
+      if (plan && !correction) await session.send(turnInput, plan);
+      else if (opening && !correction && (session.executor === "pi" || session.executor === "codex"))
+        await session.send(turnInput, undefined, opening);
+      else await session.send(turnInput);
       if (this.closing) return;
       if (r.turn !== active) {
         const persisted = this.repo.turns(agentId).find((t) => t.id === active.turn.id);
@@ -4173,7 +4237,10 @@ export class AgentRuntime {
     const agent = this.agent(agentId);
     const attachmentRefs = this.validateAttachments(agent.workspaceId, agent.executor, input.attachments);
     const resolving = protectedInput ? performance.now() : 0;
-    const resolvedAttachments = await this.resolveAttachmentsFor(agentId, attachmentRefs);
+    const resolvedAttachments = await this.resolveAttachmentsFor(
+      agentId,
+      protectedInput?.localSpeechAction ? undefined : attachmentRefs,
+    );
     protectedInput?.timing?.("attachmentResolve", performance.now() - resolving);
     const join = preparingGuide && this.canJoinGuide(active, protectedInput?.guideRunId);
     // Native dispatch can win the race while the new frame is being
@@ -4194,22 +4261,26 @@ export class AgentRuntime {
     }
     protectedInput?.verify();
     verify?.();
-    // Commit each instruction separately, even if they share one native send.
-    const recordInput = () =>
+    // Reserve order before native output. An exact speech reversal can
+    // cross a turn boundary on a definitive refusal, so write its single
+    // history item only once the owning turn is known.
+    const identity = this.itemIdentity(agentId, active);
+    let recorded = false;
+    const recordInput = () => {
+      if (recorded) return;
       this.repo.write(() => {
         if (attachmentRefs?.length) this.attachments?.bindToAgent(agent.workspaceId, agentId, attachmentRefs);
-        return this.addItem(
-          agentId,
-          {
-            kind: "user_message",
-            ...(protectedInput ? { computerLiveInput: true } : {}),
-            text: input.text,
-            mentions: input.mentions,
-            ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
-          },
-          active,
-        );
+        this.saveItem({
+          ...identity,
+          kind: "user_message",
+          ...(protectedInput ? { computerLiveInput: true } : {}),
+          text: input.text,
+          mentions: input.mentions,
+          ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
+        });
       });
+      recorded = true;
+    };
     if (join && protectedInput) {
       const image = resolvedAttachments?.[0];
       if (!image || image.kind !== "image" || resolvedAttachments?.length !== 1)
@@ -4221,7 +4292,15 @@ export class AgentRuntime {
     }
     if (!active.dispatched || !session) throw new RuntimeError("not_running", "Agent is not currently running");
     if (!session.steer) throw new RuntimeError("unsupported", "This Agent does not support mid-turn steering");
-    const itemId = recordInput().id;
+    const itemId = identity.id;
+    const reversal =
+      !active.liveSteers?.length &&
+      reversesPreview(active.protectedInput?.previewWheel, protectedInput?.correctionWheel);
+    let refused = false;
+    const onTurnUnavailable = () => {
+      refused = true;
+    };
+    if (!reversal) recordInput();
     // Register before steer(), as an adapter may emit output before its ACK.
     // Only the latest accepted steer and newer pending ones need to stay alive.
     const sentAt = protectedInput ? performance.now() : 0;
@@ -4236,8 +4315,9 @@ export class AgentRuntime {
           mentions: input.mentions,
           ...(resolvedAttachments?.length ? { attachments: resolvedAttachments } : {}),
         },
-        protectedInput ? { inputItemId: itemId } : undefined,
+        protectedInput ? { inputItemId: itemId, ...(reversal ? { onTurnUnavailable } : {}) } : undefined,
       );
+      if (reversal) recordInput();
       if (protectedInput && active.liveSteers) {
         const index = active.liveSteers.findIndex((entry) => entry.itemId === itemId);
         if (index > 0) active.liveSteers.splice(0, index);
@@ -4252,7 +4332,11 @@ export class AgentRuntime {
     } catch (err) {
       if (protectedInput && active.liveSteers) {
         const index = active.liveSteers.findIndex((entry) => entry.itemId === itemId);
+        const unobserved = index >= 0 && active.liveSteers[index]?.echoedAt === undefined;
         if (index >= 0) active.liveSteers.splice(index, 1);
+        if (refused && unobserved && !active.liveSteers.length && r.session === session && err instanceof AgentFailure)
+          throw new LiveSteerUnavailable();
+        if (reversal) recordInput();
         protectedInput.failed();
       }
       if (!this.closing && r.turn === active) {

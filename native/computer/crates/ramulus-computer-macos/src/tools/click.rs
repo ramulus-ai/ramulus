@@ -1531,7 +1531,7 @@ impl ClickTool {
             let live_viewer =
                 capture_id.is_none() && !from_zoom && super::px_frame::is_live_viewer_input(&args, &cursor_key);
             let (screen_x, screen_y, win_local_x, win_local_y) = if let Some(wid) = window_id {
-                match super::px_frame::resolve_input_frame(pid, wid, live_viewer).await {
+                match super::px_frame::resolve_input_frame(&args, pid, wid, live_viewer).await {
                     Ok(frame) => {
                         let (sx, sy, lx, ly) = frame.to_screen(cx, cy);
                         // A window-local point outside the live frame would

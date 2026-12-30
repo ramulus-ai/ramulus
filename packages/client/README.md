@@ -285,6 +285,8 @@ For temporary human input in Live Act, call `takeControl(sessionId, signal, { li
 
 Live clients keep `sessionId` scoped to the owning Host and use the opaque `liveRunId` returned by `startLiveLoop`. Standard instructions use `agent.create` or `agent.send` with `computerSessionId` and `computerLiveRunId`. Realtime instructions use `sendLiveInstruction` with the original command ID on retries. Text and audio never fall back to a different Host. A missing run ID on an older Host leaves Live task submission unavailable. After a target change, reconnect with a fresh stream ticket. Audio uses the authenticated Computer control channel and closes on interruption of the connection.
 
+The optional `computer.executeLivePlan(sessionId, request, signal?)` sends one Standard Live Act plan to the owning Host under the bound Agent's credentials. Keep the run and plan IDs unchanged. An older Host may reject the route. The SDK never falls back to individual actions or retries a write automatically. If the result is unknown, inspect the shared target before any further input.
+
 For `vad_speech_onset`, `triggerBargeIn` accepts an optional fourth argument `{ liveRunId, pendingCommandId? }`. Use the original command ID while a Standard instruction awaits its receipt. Both directory routes forward these opaque values to the session owner. Older Hosts ignore the extra fields and cannot distinguish an overtaken command from a new instruction.
 
 Pass the optional fourth argument `requestId` to `computer.emergencyStop` to correlate a response with one gesture. Use the owning Host client for a Host-wide stop. Older Hosts may return only a count, so keep the result unconfirmed. Retry a new stop gesture with a new identifier.
