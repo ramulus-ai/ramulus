@@ -28,15 +28,18 @@ async function setup() {
   const fixture = createFixtureClient({ script: false, latencyMs: 0 });
   const session = await fixture.browser!.openSession({ url: "https://example.com" });
   const store = createHostStore(fixture);
-  const browser = createBrowserClient({ getRouteKind: () => "relay", request: vi.fn() });
+  const shot = { base64: "AA==", mime: "image/jpeg", width: 400, height: 200 };
+  const screenshot = vi.fn(async () => shot);
+  const browser = createBrowserClient({
+    getRouteKind: () => "relay",
+    request: async () => Response.json(await screenshot()),
+  });
   let stream!: BrowserStreamCallbacks;
   const connect = browser.connectStream!;
   browser.connectStream = (id, callbacks, options) => {
     stream = callbacks;
     return connect(id, callbacks, options);
   };
-  const shot = { base64: "AA==", mime: "image/jpeg", width: 400, height: 200 };
-  const screenshot = vi.spyOn(browser, "screenshot").mockResolvedValue(shot);
   const lease: BrowserInputLease = {
     id: "test-lease",
     sessionId: session.id,
@@ -295,7 +298,8 @@ it("synthesizes touch taps once and keeps the menu from also tapping the page", 
     }
     expect(actions).toMatchObject([
       { kind: "click", button: "left", clicks: 1 },
-      { kind: "click", button: "left", clicks: 2 },
+      { kind: "pointer_down", button: "left", clicks: 2 },
+      { kind: "pointer_up", button: "left", clicks: 2 },
       { kind: "click", button: "right", clicks: 1 },
     ]);
   } finally {

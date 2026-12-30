@@ -69,6 +69,8 @@ export interface GestureCursorHandle {
   pushPose(pose: CursorPoseBinary | Extract<ComputerControlEnvelope, { type: "cursor.pose" }>): void;
   /** Clears all rendered Agent cursors (e.g. on session switch or Emergency Stop). */
   clearAgentCursors(): void;
+  /** End held input while the current control grant is still usable. */
+  releaseHeldInput(): void;
   /** Updates cached hit_test result for native cursor morphing & target magnetism. */
   pushHitResult(result: CursorHitResult): void;
   /** Focuses the hidden IME / virtual keyboard input. */
@@ -1095,6 +1097,10 @@ export const GestureCursorEngine = forwardRef<GestureCursorHandle, GestureCursor
           actorDirectoryRef.current.clear();
           setAgentCursors([]);
         },
+        releaseHeldInput() {
+          releasePressedKeys();
+          releaseActiveLivePress();
+        },
         pushHitResult(result) {
           lastHitResultRef.current = result;
           setCursorShape(result.shape);
@@ -1160,6 +1166,8 @@ export const GestureCursorEngine = forwardRef<GestureCursorHandle, GestureCursor
       [
         cursorSettings.rotate,
         moveView,
+        releaseActiveLivePress,
+        releasePressedKeys,
         retireCursor,
         scheduleIdle,
         ensureLoopRunning,

@@ -110,10 +110,19 @@ wss.on("connection", (ws) => {
           ws.send(JSON.stringify({ method: "Page.screencastFrame", sessionId: msg.sessionId,
             params: { data: Buffer.from("live").toString("base64"), sessionId: 9 } }));
         }
+        if (currentUrl.endsWith("/reordered")) {
+          for (const timestamp of [10, 10.033, 10.017, 10.05, 1]) {
+            ws.send(JSON.stringify({ method: "Page.screencastFrame", sessionId: msg.sessionId,
+              params: { data: Buffer.from(String(timestamp)).toString("base64"), sessionId: 9, metadata: { timestamp } } }));
+          }
+        }
         reply({});
         return;
       case "Page.getNavigationHistory":
         reply({ currentIndex: 0, entries: [{ id: 1, url: currentUrl, title: currentTitle }] });
+        return;
+      case "Input.dispatchMouseEvent":
+        if (!currentUrl.endsWith("/input-timeout")) reply({});
         return;
       case "Runtime.evaluate": {
         const expr = String(msg.params?.expression ?? "");
@@ -354,6 +363,32 @@ it("reuses validated Desktop packets and corrects missing viewport metadata befo
 });
 
 describe.skipIf(process.platform === "win32")("HeadlessCdpDriver & macOS session launcher", { timeout: 15_000 }, () => {
+  it("releases the stream's abort listener on CDP timeout and skips canceled input", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ramulus-input-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const browser = writeExecutableScript(root, "fake-chrome", buildFakeChromeScript());
+    const driver = new HeadlessCdpDriver({ dataDir: root, env: { ...process.env, RAMULUS_BROWSER_BIN: browser } });
+    cleanups.push(() => driver.shutdown());
+    await driver.ensureSession("br", { profileId: "cast", url: "http://127.0.0.1:4173/input-timeout" });
+    const controller = new AbortController();
+    const move = () =>
+      driver.dispatchRawInput("br", { kind: "wheel", nx: 0.5, ny: 0.5, deltaX: 0, deltaY: 8 }, controller.signal);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = move();
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
+      vi.advanceTimersByTime(20_000);
+      await expect(pending).rejects.toThrow("timed out");
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+      controller.abort();
+      const canceled = move();
+      vi.advanceTimersByTime(20_000);
+      await expect(canceled).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shares a quiet page seed, skips screenshots once CDP sends a frame and cancels the last waiter", async () => {
     const root = mkdtempSync(join(tmpdir(), "ramulus-cast-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -401,6 +436,10 @@ describe.skipIf(process.platform === "win32")("HeadlessCdpDriver & macOS session
     expect(screenshot).toHaveBeenCalledOnce();
     c.close();
     d.close();
+    await driver.navigate("br", "http://127.0.0.1:4173/reordered");
+    const ordered = await subscribe();
+    expect(ordered.frames.map((bytes) => bytes.toString())).toEqual(["10", "10.033", "10.05", "1"]);
+    ordered.close();
   });
 
   it("lets Snap discover the systemd user bus only for a virtual desktop with a user bus", () => {

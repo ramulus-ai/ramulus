@@ -5,9 +5,11 @@ import {
   type BrowserStreamCallbacks,
   type BrowserStreamConnection,
   type BrowserStreamFrame,
+  cacheScopeKey,
   HostRequestError,
 } from "@ramulus/client";
 import type { BrowserRawInputAction, BrowserSession, BrowserStreamMode } from "@ramulus/core";
+import { ViewerFramePacer } from "@ramulus/core/viewer-timing";
 import {
   type KeyboardEvent,
   memo,
@@ -21,6 +23,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { formatUserError } from "../../errors.ts";
+import { useHostStore, useVisibleHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useShell } from "../../shell/context.ts";
@@ -77,8 +80,7 @@ function probeBrowserH264Codec(): Promise<string | null> {
 const AUTO_RECONNECT_DELAYS_MS = [800, 1600, 3200] as const;
 const H264_FIRST_OUTPUT_MS = 2_000;
 
-import { ViewerFramePacer } from "@ramulus/core/viewer-timing";
-import { ViewerBacklog } from "../../viewer-backlog.ts";
+import { ViewerFrameQueue } from "../../viewer-frame-queue.ts";
 import { ViewerRefresh } from "../../viewer-refresh.ts";
 
 type PaintedMode = BrowserStreamMode | "webrtc";
@@ -103,6 +105,36 @@ function clickCount(previous: BrowserClick | null, source: BrowserClick["source"
     Math.hypot(x - previous.clientX, y - previous.clientY) <= 6
     ? Math.min(previous.clicks + 1, 3)
     : 1;
+}
+
+type TrackProcessor = new (options: {
+  track: MediaStreamTrack;
+  maxBufferSize: number;
+}) => { readable: ReadableStream<VideoFrame> };
+
+function openVideoReader(track: MediaStreamTrack) {
+  const Processor = (window as Window & { MediaStreamTrackProcessor?: TrackProcessor }).MediaStreamTrackProcessor;
+  try {
+    return Processor && new Processor({ track, maxBufferSize: 1 }).readable.getReader();
+  } catch {
+    // Some WebViews expose the processor but reject remote tracks.
+    return undefined;
+  }
+}
+
+interface ReadyPaint {
+  source: CanvasImageSource | null;
+  readyAt: number;
+  mediaTimeMs?: number;
+  mode: PaintedMode;
+  srcW: number;
+  srcH: number;
+  cssViewportW?: number | undefined;
+  cssViewportH?: number | undefined;
+  screenshot?: string | undefined;
+  gen: number;
+  inputExpiresAt?: number | undefined;
+  onPainted?: (() => void) | undefined;
 }
 
 export interface BrowserViewportHandle {
@@ -136,6 +168,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     ratioW: number;
     ratioH: number;
     ctx: CanvasRenderingContext2D;
+    screenshot?: string | undefined;
   } | null>(null);
   const inputRef = useRef<ReturnType<typeof remoteInputQueue> | null>(null);
   const frameDeadline = useRef<ReturnType<typeof remoteFrameDeadline> | null>(null);
@@ -157,28 +190,25 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
 
   // Keep only the newest compressed JPEG. A second decoded surface can absorb arrival jitter.
   const refresh = useRef(new ViewerRefresh());
-  const paintPacer = useRef(new ViewerFramePacer());
   const pendingFrameRef = useRef<BrowserStreamFrame | null>(null);
-  const readyPaintRef = useRef<{
-    source: CanvasImageSource | null;
-    readyAt: number;
-    mode: PaintedMode;
-    srcW: number;
-    srcH: number;
-    cssViewportW?: number | undefined;
-    cssViewportH?: number | undefined;
-    gen: number;
-    inputExpiresAt?: number | undefined;
-    onPainted?: (() => void) | undefined;
-  } | null>(null);
-  const backlog = useRef(new ViewerBacklog());
-  const queuedJpeg = useRef<typeof readyPaintRef.current>(null);
+  const [paints] = useState(
+    () =>
+      new ViewerFrameQueue<ReadyPaint>(
+        (item) => item.onPainted?.(),
+        (a, b) =>
+          a.gen === b.gen &&
+          a.mode === b.mode &&
+          a.srcW === b.srcW &&
+          a.srcH === b.srcH &&
+          a.cssViewportW === b.cssViewportW &&
+          a.cssViewportH === b.cssViewportH,
+      ),
+  );
   const decodingRef = useRef(false);
   const jpegStartedAt = useRef(-Infinity);
   const jpegDecoder = useRef<ImageDecoder | null>(null);
   const useBitmapFallback = useRef(false);
   const decodeGenRef = useRef(0);
-  const paintRafRef = useRef<number | null>(null);
   const imageUrlRef = useRef<string | null>(null);
   const h264DecoderRef = useRef<VideoDecoder | null>(null);
   const firstOutputTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -197,6 +227,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   const moveRafRef = useRef<number | null>(null);
   const wheelPendingRef = useRef<{ nx: number; ny: number; dx: number; dy: number } | null>(null);
   const wheelRafRef = useRef<number | null>(null);
+  const [touchPacer] = useState(() => new ViewerFramePacer());
   const transformRafRef = useRef<number | null>(null);
 
   const [hasFrame, setHasFrame] = useState(false);
@@ -219,7 +250,48 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   const imeComposingRef = useRef(false);
   const imeInputRef = useRef<HTMLInputElement>(null);
 
-  const isHibernated = session.state === "hibernated" || session.backend === "unavailable";
+  // After a Host restart, resume only the foreground page that actually
+  // painted here. Reopen its authenticated stream, never replay navigation,
+  // a control lease or an input. Ordinary idle hibernation stays manual.
+  const store = useHostStore();
+  const owner = useVisibleHostTree((s) =>
+    store.directory ? store.directory.sourceForWorkspace(session.workspaceId ?? session.id)?.host : s.host,
+  );
+  const scope = store.scopeForResource?.(session.id);
+  const identity =
+    !hidden &&
+    !pageHidden &&
+    session.backend === "headless_cdp" &&
+    session.ownerKind === "user" &&
+    session.lifecycle === "workspace" &&
+    !session.agentId &&
+    !session.handoff &&
+    session.controller.kind !== "agent" &&
+    session.url &&
+    owner?.instanceId &&
+    owner.dataEpoch &&
+    scope?.hostId === owner.id &&
+    scope.dataEpoch === owner.dataEpoch
+      ? JSON.stringify([cacheScopeKey(scope), session.id, session.workspaceId, session.profileId, session.url])
+      : null;
+  const [lastLive, setLastLive] = useState<{ identity: string; instance: string } | null>(null);
+  const resume =
+    session.state === "hibernated" &&
+    !!identity &&
+    lastLive?.identity === identity &&
+    lastLive.instance !== owner?.instanceId;
+  const isHibernated = (session.state === "hibernated" && !resume) || session.backend === "unavailable";
+  useEffect(() => {
+    if (!identity || !owner?.instanceId || isHibernated || streamClosed || streamError) {
+      setLastLive(null);
+    } else if (resume || (!connected && lastLive)) {
+      // Do not wake a page after a long absence or keep trying on an older Host.
+      const timeout = setTimeout(() => setLastLive(null), 15_000);
+      return () => clearTimeout(timeout);
+    } else if (connected && (lastLive?.identity !== identity || lastLive.instance !== owner.instanceId)) {
+      setLastLive({ identity, instance: owner.instanceId });
+    }
+  }, [connected, identity, isHibernated, lastLive, owner?.instanceId, resume, streamClosed, streamError]);
 
   // Measure only on resize or gesture start. Client events include Workbench CSS zoom,
   // whereas the canvas transform, object-fit letterboxing and agent overlay use layout pixels.
@@ -301,7 +373,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   );
   useImperativeHandle(viewportRef, () => ({ zoom: () => zoomRef.current, step: stepZoom }), [stepZoom]);
 
-  const paint = useCallback((ready: NonNullable<typeof readyPaintRef.current>) => {
+  const paint = useCallback((ready: ReadyPaint) => {
     if (decodeGenRef.current !== ready.gen || frameDeadline.current?.expired()) {
       ready.onPainted?.();
       return;
@@ -324,13 +396,17 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       if (previous?.canvas !== canvas || previous.ratioW !== ratioW || previous.ratioH !== ratioH) {
         cachedRectRef.current = null;
         canvas.style.aspectRatio = `${ratioW} / ${ratioH}`;
+        // Motion can use fewer pixels than the page. Keep the same fitted
+        // viewport and hit targets across quality changes and idle refreshes.
+        canvas.style.width = `min(${ratioW}px, 100cqw, ${(100 * ratioW) / ratioH}cqh)`;
         const ctx = canvas.getContext("2d", { alpha: false });
         if (!ctx) return;
         surfaceRef.current = { canvas, ratioW, ratioH, ctx };
       }
-      const ctx = surfaceRef.current?.ctx;
-      if (!ctx) return;
-      ctx.drawImage(ready.source, 0, 0, w, h);
+      const surface = surfaceRef.current;
+      if (!surface) return;
+      surface.ctx.drawImage(ready.source, 0, 0, w, h);
+      surface.screenshot = ready.screenshot;
       frameDeadline.current?.painted(ready.inputExpiresAt);
     } finally {
       ready.onPainted?.();
@@ -351,31 +427,6 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     return true;
   }, []);
 
-  const flushReadyPaint = useCallback(() => {
-    paintRafRef.current = null;
-    let ready = readyPaintRef.current;
-    const following = queuedJpeg.current;
-    readyPaintRef.current = null;
-    queuedJpeg.current = null;
-    if (!ready) return;
-    const catchUp = backlog.current.catchUp(
-      performance.now(),
-      ready.readyAt,
-      following?.readyAt,
-      refresh.current.interval,
-    );
-    if (following && catchUp) {
-      ready.onPainted?.();
-      ready = following;
-    } else if (following) {
-      readyPaintRef.current = following;
-      paintRafRef.current = requestAnimationFrame(flushReadyPaint);
-    }
-    if (paint(ready)) {
-      paintPacer.current.advance(ready.readyAt, refresh.current.interval);
-    }
-  }, [paint]);
-
   const commitSharedDrawable = useCallback(
     (
       source: CanvasImageSource | null,
@@ -386,39 +437,28 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       cssViewportW?: number,
       cssViewportH?: number,
       onPainted?: () => void,
+      screenshot?: string,
       inputExpiresAt?: number,
     ) => {
       const readyAt = performance.now();
       refresh.current.sample();
-      const ready = { source, readyAt, mode, srcW, srcH, cssViewportW, cssViewportH, gen, onPainted, inputExpiresAt };
-      // JPEGs can finish either side of a vsync. Keep a second, adjacent frame
-      // for the following refresh, but replace stale frames after a stall.
-      const first = readyPaintRef.current;
-      if (
-        mode === "still_jpeg" &&
-        first?.mode === mode &&
-        first.gen === gen &&
-        readyAt - first.readyAt < refresh.current.interval * 1.5
-      ) {
-        queuedJpeg.current = ready;
-        return;
-      }
-      first?.onPainted?.();
-      readyPaintRef.current = ready;
-      // After reconnect, keep input disabled until a refresh can replace the retained picture.
-      if (
-        (mode === "dynamic_h264" &&
-          connectedRef.current &&
-          paintRafRef.current === null &&
-          !paintPacer.current.remainingMs(readyAt, refresh.current.interval)) ||
-        typeof requestAnimationFrame !== "function"
-      ) {
-        flushReadyPaint();
-      } else if (paintRafRef.current === null) {
-        paintRafRef.current = requestAnimationFrame(flushReadyPaint);
-      }
+      const ready = {
+        source,
+        readyAt,
+        mode,
+        srcW,
+        srcH,
+        cssViewportW,
+        cssViewportH,
+        gen,
+        onPainted,
+        screenshot,
+        inputExpiresAt,
+      };
+      // After reconnect, wait for a display tick before enabling input on the retained picture.
+      paints.push(ready, refresh.current.interval, paint, mode === "dynamic_h264" && connectedRef.current);
     },
-    [flushReadyPaint],
+    [paint, paints],
   );
 
   const closeH264Decoder = useCallback(() => {
@@ -509,12 +549,27 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       decodingRef.current = false;
       return;
     }
+    // HTTP polling often returns the very same image. Only skip an exact
+    // match with the painted surface, never a pending or failed decode.
+    const surface = surfaceRef.current;
+    if (
+      next.dataBase64 &&
+      !("inputExpiresAt" in next && next.inputExpiresAt !== undefined) &&
+      surface?.screenshot === next.dataBase64 &&
+      !paints.latest &&
+      !h264DecoderRef.current &&
+      surface.ratioW === (next.viewportWidth || next.width) &&
+      surface.ratioH === (next.viewportHeight || next.height)
+    ) {
+      pendingFrameRef.current = null;
+      return;
+    }
     // Allow the next decode to overlap a pending paint. During a burst, keep
     // replacing compressed bytes until the next refresh can use another image.
     const now = performance.now();
     if (
-      queuedJpeg.current ||
-      (readyPaintRef.current?.mode === "still_jpeg" && now - jpegStartedAt.current < refresh.current.interval / 4)
+      paints.size === 2 ||
+      (paints.latest?.mode === "still_jpeg" && now - jpegStartedAt.current < refresh.current.interval / 4)
     )
       return;
     jpegStartedAt.current = now;
@@ -548,6 +603,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
           release?.();
           if (decodeGenRef.current === gen && !decodingRef.current && pendingFrameRef.current) drainNextFrame();
         },
+        next.dataBase64,
         "inputExpiresAt" in next ? next.inputExpiresAt : undefined,
       );
       finish();
@@ -639,7 +695,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       }
     }
     decodeBitmap();
-  }, [closeH264Decoder, commitSharedDrawable]);
+  }, [closeH264Decoder, commitSharedDrawable, paints]);
 
   const clearAutoReconnect = useCallback(() => {
     if (autoReconnectTimerRef.current !== null) {
@@ -653,39 +709,20 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     jpegDecoder.current?.close();
     jpegDecoder.current = null;
     jpegStartedAt.current = -Infinity;
-    backlog.current.reset();
-    if (readyPaintRef.current?.mode === "still_jpeg") {
-      readyPaintRef.current.onPainted?.();
-      readyPaintRef.current = null;
-    }
-    queuedJpeg.current?.onPainted?.();
-    queuedJpeg.current = null;
+    paints.clear();
     pendingFrameRef.current = null;
     decodingRef.current = false;
-  }, []);
+  }, [paints]);
 
   // Pause in-flight decode/paint work without erasing the last painted canvas frame so hiding a tab,
   // switching windows, or transiently reconnecting never flashes a blank loading screen.
   const pauseStreamDecoding = useCallback(() => {
     refresh.current.cancel();
-    paintPacer.current.reset();
     cancelJpeg();
     closeH264Decoder();
-    if (paintRafRef.current !== null) {
-      cancelAnimationFrame(paintRafRef.current);
-      paintRafRef.current = null;
-    }
-    readyPaintRef.current?.onPainted?.();
-    readyPaintRef.current = null;
     if (imageUrlRef.current) URL.revokeObjectURL(imageUrlRef.current);
     imageUrlRef.current = null;
     surfaceRef.current = null;
-    cachedRectRef.current = null;
-    movePendingRef.current = null;
-    wheelPendingRef.current = null;
-    pointerDownRef.current = null;
-    lastClick.current = null;
-    menuSource.current = null;
     if (streamModeRef.current !== "still_jpeg") {
       streamModeRef.current = "still_jpeg";
       setStreamMode("still_jpeg");
@@ -720,7 +757,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         // Layer replacement can finish several refreshes after the resize event.
         // Collapse a drag into one repaint, including on high-refresh displays.
         redraw = setTimeout(() => {
-          if (paintRafRef.current === null && !document.hidden)
+          if (!paints.latest && !document.hidden)
             canvas.getContext("2d", { alpha: false })?.drawImage(canvas, 0, 0, 1, 1, 0, 0, 1, 1);
         }, 80);
       }
@@ -732,7 +769,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       observer.disconnect();
       clearTimeout(redraw);
     };
-  }, [commitViewport, hasFrame, measureViewport, moveViewport]);
+  }, [commitViewport, hasFrame, measureViewport, moveViewport, paints]);
 
   // Reset zoom when switching sessions. Never present a previous subscription's pending decode.
   const prevSessionIdRef = useRef(session.id);
@@ -807,6 +844,24 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     setStreamClosed(false);
     let disposed = false;
     const browser = api.host.client.browser;
+    // An unfinished gesture must never acquire a new grant on release.
+    const resetInput = () => {
+      pointerDownRef.current = null;
+      lastClick.current = null;
+      menuSource.current = null;
+      if (touchStateRef.current.didTransform || transformRafRef.current !== null) commitViewport();
+      touchStateRef.current.mode = "none";
+      touchStateRef.current.didTransform = false;
+      cachedRectRef.current = null;
+      movePendingRef.current = null;
+      wheelPendingRef.current = null;
+      inputRef.current?.dispose();
+      inputRef.current = null;
+      if (stageRef.current) {
+        stageRef.current.style.cursor = "";
+        stageRef.current.removeAttribute("aria-busy");
+      }
+    };
     const suspend = () => {
       frameDeadline.current?.clear();
       pauseStreamDecoding();
@@ -815,21 +870,8 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       imeComposingRef.current = false;
       setImeText("");
       setImeOpen(false);
-      // Drop unfinished gestures and queued input at this connection boundary.
-      pointerDownRef.current = null;
-      if (touchStateRef.current.didTransform || transformRafRef.current !== null) commitViewport();
-      touchStateRef.current.mode = "none";
-      touchStateRef.current.didTransform = false;
-      cachedRectRef.current = null;
-      movePendingRef.current = null;
-      wheelPendingRef.current = null;
       setPanning(false);
-      inputRef.current?.dispose();
-      inputRef.current = null;
-      if (stageRef.current) {
-        stageRef.current.style.cursor = "";
-        stageRef.current.removeAttribute("aria-busy");
-      }
+      resetInput();
     };
     const deadline = remoteFrameDeadline(suspend);
     frameDeadline.current = deadline;
@@ -843,48 +885,85 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       });
     };
     let conn: BrowserStreamConnection;
+    const inputFailed = (error: unknown) => {
+      if (disposed || !inputRef.current) return;
+      resetInput();
+      reportError.current(error);
+    };
     const callbacks: BrowserStreamCallbacks = {
       getDisplayHz: () => refresh.current.sample(),
+      hasPendingInput: () => inputRef.current?.busy === true,
       onVideoTrack: ({ track, width, height, signal, presented, failed }) => {
         if (disposed || signal.aborted) return;
+        let started = false;
+        const frame = (source: CanvasImageSource, srcW: number, srcH: number): ReadyPaint => {
+          if (!started) {
+            started = true;
+            deadline.expired();
+            cancelJpeg();
+            closeH264Decoder();
+          }
+          return {
+            source,
+            readyAt: performance.now(),
+            mode: "webrtc",
+            srcW,
+            srcH,
+            cssViewportW: width,
+            cssViewportH: height,
+            gen: decodeGenRef.current,
+          };
+        };
+        const display = (ready: ReadyPaint) => {
+          try {
+            if (paint(ready)) presented(refresh.current.sample());
+            else failed();
+          } catch {
+            failed();
+          }
+        };
+        // Read decoded pictures before a second, independent video compositor
+        // can skip one. Only acknowledge frames actually painted on the canvas.
+        const reader = openVideoReader(track);
+        if (reader) {
+          signal.addEventListener(
+            "abort",
+            () => {
+              if (paints.latest?.mode === "webrtc") paints.clear();
+              void reader.cancel().catch(() => {});
+            },
+            { once: true },
+          );
+          const read = async () => {
+            while (!signal.aborted && !disposed) {
+              const { done, value } = await reader.read();
+              if (signal.aborted || disposed) {
+                value?.close();
+                return;
+              }
+              if (done) return failed();
+              const ready = frame(value, value.displayWidth, value.displayHeight);
+              ready.mediaTimeMs = value.timestamp / 1000;
+              ready.onPainted = () => value.close();
+              paints.push(ready, refresh.current.interval, display, false);
+            }
+          };
+          void read().catch(() => {
+            if (!signal.aborted && !disposed) failed();
+          });
+          return;
+        }
         const video = document.createElement("video");
         if (typeof video.requestVideoFrameCallback !== "function") return failed();
         video.muted = true;
         video.playsInline = true;
         video.srcObject = new MediaStream([track]);
         let callback: number;
-        let started = false;
         const draw = () => {
           if (signal.aborted || disposed) return;
-          try {
-            if (!started) {
-              started = true;
-              deadline.expired();
-              cancelJpeg();
-              readyPaintRef.current?.onPainted?.();
-              readyPaintRef.current = null;
-              closeH264Decoder();
-            }
-            if (
-              !video.videoWidth ||
-              !video.videoHeight ||
-              !paint({
-                source: video,
-                readyAt: performance.now(),
-                mode: "webrtc",
-                srcW: video.videoWidth,
-                srcH: video.videoHeight,
-                cssViewportW: width,
-                cssViewportH: height,
-                gen: decodeGenRef.current,
-              })
-            )
-              return failed();
-            presented(refresh.current.sample());
-            callback = video.requestVideoFrameCallback(draw);
-          } catch {
-            failed();
-          }
+          if (!video.videoWidth || !video.videoHeight) return failed();
+          display(frame(video, video.videoWidth, video.videoHeight));
+          if (!signal.aborted) callback = video.requestVideoFrameCallback(draw);
         };
         signal.addEventListener(
           "abort",
@@ -905,6 +984,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         // A failed push stream can leave a static picture with no polling deadline.
         if (!disposed && info?.backend === "http_fallback") suspend();
       },
+      onInputError: inputFailed,
       onFrame: (next) => {
         if (disposed) return;
         clearAutoReconnect();
@@ -918,12 +998,15 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         }
         if ("h264" in next && next.h264) {
           if (videoFailed) return;
-          if (next.isKeyframe && (decodingRef.current || readyPaintRef.current?.mode === "still_jpeg")) {
+          if (next.isKeyframe && (decodingRef.current || paints.latest?.mode === "still_jpeg")) {
             cancelJpeg();
           }
           feedH264Frame(next, fallbackToJpeg);
           return;
         }
+        // JPEG remains live until the first video paint. A late preview
+        // must not displace that decoded picture just before its display tick.
+        if (paints.latest?.mode === "webrtc") return;
         pendingFrameRef.current = next;
         if (!decodingRef.current) {
           drainNextFrame();
@@ -977,21 +1060,20 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     }
     inputFactoryRef.current = () =>
       remoteInputQueue({
-        take: () => browser.takeControl(session.id),
+        take: () => conn.takeControl?.() ?? browser.takeControl(session.id),
+        renew: (id, signal) => browser.renewLease(session.id, id, signal),
         release: (id) => browser.releaseControl(session.id, id),
-        send: (action) => (deadline.expired() ? Promise.resolve() : conn.sendInput(action)),
+        prepareInput: () => conn.prepareInput?.(),
+        canPipelineWheel: () => conn.canPipelineWheel === true,
+        canBatchWheel: () => conn.canBatchWheel === true,
+        send: (action, signal) => (deadline.expired() ? Promise.resolve() : conn.sendInput(action, signal)),
         waiting: (active) => {
           if (stageRef.current) {
             stageRef.current.style.cursor = active ? "progress" : "";
             stageRef.current.setAttribute("aria-busy", String(active));
           }
         },
-        error: (reason) => {
-          pointerDownRef.current = null;
-          lastClick.current = null;
-          menuSource.current = null;
-          reportError.current(reason);
-        },
+        error: inputFailed,
       });
     return () => {
       disposed = true;
@@ -1013,17 +1095,19 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     isHibernated,
     pageHidden,
     paint,
+    paints,
     pauseStreamDecoding,
     reconnectSeq,
     session.id,
   ]);
 
-  const sendRawInput = useCallback((action: BrowserRawInputAction) => {
+  const inputQueue = useCallback(() => {
     if (!connectedRef.current || document.hidden || !inputFactoryRef.current || frameDeadline.current?.expired())
       return;
     inputRef.current ??= inputFactoryRef.current();
-    inputRef.current.send(action);
+    return inputRef.current;
   }, []);
+  const sendRawInput = useCallback((action: BrowserRawInputAction) => inputQueue()?.send(action), [inputQueue]);
 
   const flushPendingMove = useCallback(() => {
     if (moveRafRef.current !== null) {
@@ -1052,6 +1136,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   }, [flushPendingMove, sendRawInput]);
 
   const flushPendingWheel = useCallback(() => {
+    if (wheelRafRef.current !== null) cancelAnimationFrame(wheelRafRef.current);
     wheelRafRef.current = null;
     const pending = wheelPendingRef.current;
     if (!pending) return;
@@ -1068,8 +1153,30 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
     });
   }, [sendRawInput]);
 
+  // Touch events can straddle a paint and then arrive together before
+  // the next rAF. Send a due sample now. Faster moves share one pending
+  // delta, including when a refresh follows immediately after dispatch.
+  const flushTouch = useCallback(
+    function flush() {
+      if (!wheelPendingRef.current) return;
+      const now = performance.now();
+      const interval = 1000 / (refresh.current.rate ?? 60);
+      if (!touchPacer.remainingMs(now, interval)) {
+        touchPacer.advance(now, interval);
+        flushPendingWheel();
+      } else if (wheelRafRef.current === null) {
+        wheelRafRef.current = requestAnimationFrame(() => {
+          wheelRafRef.current = null;
+          flush();
+        });
+      }
+    },
+    [flushPendingWheel, touchPacer],
+  );
+
   const queueWheelDelta = useCallback(
-    (nx: number, ny: number, deltaX: number, deltaY: number) => {
+    (nx: number, ny: number, deltaX: number, deltaY: number, touch = false) => {
+      lastClick.current = null;
       const pending = wheelPendingRef.current;
       if (pending) {
         pending.nx = nx;
@@ -1081,11 +1188,13 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       }
       if (typeof requestAnimationFrame !== "function") {
         flushPendingWheel();
+      } else if (touch) {
+        flushTouch();
       } else if (wheelRafRef.current === null) {
         wheelRafRef.current = requestAnimationFrame(flushPendingWheel);
       }
     },
-    [flushPendingWheel],
+    [flushPendingWheel, flushTouch],
   );
 
   const voice = useVoiceDictation({
@@ -1152,6 +1261,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       if (!pt) return;
       e.currentTarget.setPointerCapture?.(e.pointerId);
       stageRef.current?.focus();
+      flushPendingWheel();
 
       const { clientX, clientY, pointerId } = e;
       const right = e.button === 2 || (e.button === 0 && e.ctrlKey && isMacPlatform());
@@ -1161,7 +1271,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       pointerDownRef.current = { clientX, clientY, pointerId, button, clicks, moved: false };
       sendRawInput({ kind: "pointer_down", ...pt, button, clicks });
     },
-    [sendRawInput, toNorm],
+    [flushPendingWheel, sendRawInput, toNorm],
   );
 
   const handlePointerMove = useCallback(
@@ -1232,6 +1342,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       cachedRectRef.current = canvas ? canvas.getBoundingClientRect() : null;
       if (e.touches.length === 2 || zoomRef.current > 1) measureViewport();
       if (e.touches.length === 2) {
+        lastClick.current = null;
         const a = e.touches[0];
         const b = e.touches[1];
         if (!a || !b) return;
@@ -1246,6 +1357,11 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
       } else if (e.touches.length === 1) {
         const a = e.touches[0];
         if (!a) return;
+        if (zoomRef.current <= 1) {
+          flushPendingWheel();
+          touchPacer.reset();
+          inputQueue()?.prepareInput();
+        }
         touchStateRef.current = {
           mode: "single",
           lastX: a.clientX,
@@ -1256,7 +1372,23 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         };
       }
     },
-    [measureViewport],
+    [flushPendingWheel, inputQueue, measureViewport, touchPacer],
+  );
+
+  const scrollTouch = useCallback(
+    (x: number, y: number) => {
+      const st = touchStateRef.current;
+      // Round endpoints instead of individual deltas. Slow subpixel moves
+      // and coalesced touch events then cover the same distance.
+      const dx = Math.round(st.lastX * 1.4) - Math.round(x * 1.4);
+      const dy = Math.round(st.lastY * 1.4) - Math.round(y * 1.4);
+      st.lastX = x;
+      st.lastY = y;
+      if (!dx && !dy) return;
+      const pt = toNorm(x, y, true);
+      if (pt) queueWheelDelta(pt.nx, pt.ny, dx, dy, true);
+    },
+    [queueWheelDelta, toNorm],
   );
 
   const handleTouchMove = useCallback(
@@ -1284,43 +1416,50 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         const dx = a.clientX - st.lastX;
         const dy = a.clientY - st.lastY;
         if (st.mode === "scroll" || Math.hypot(dx, dy) > 8) {
+          lastClick.current = null;
           st.mode = "scroll";
-          st.lastX = a.clientX;
-          st.lastY = a.clientY;
           if (zoomRef.current > 1) {
+            st.lastX = a.clientX;
+            st.lastY = a.clientY;
             st.didTransform = true;
             moveViewport(dx / bounds.current.scale, dy / bounds.current.scale);
             scheduleTransformPaint();
           } else {
-            const pt = toNorm(a.clientX, a.clientY, true);
-            if (pt) {
-              queueWheelDelta(pt.nx, pt.ny, -dx * 1.4, -dy * 1.4);
-            }
+            scrollTouch(a.clientX, a.clientY);
           }
         }
       }
     },
-    [moveViewport, queueWheelDelta, scheduleTransformPaint, toNorm],
+    [moveViewport, scheduleTransformPaint, scrollTouch],
   );
 
   const handleTouchEnd = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
       const st = touchStateRef.current;
-      const previous = lastClick.current;
-      lastClick.current = null;
-      if (e.type === "touchend" && !e.touches.length && st.mode === "single" && e.changedTouches.length === 1) {
+      if (e.type === "touchend" && !e.touches.length && e.changedTouches.length === 1) {
         const a = e.changedTouches[0];
-        if (a && Math.hypot(a.clientX - st.lastX, a.clientY - st.lastY) <= 8) {
+        if (a && st.mode === "single" && Math.hypot(a.clientX - st.lastX, a.clientY - st.lastY) <= 8) {
           const pt = toNorm(a.clientX, a.clientY, true);
           if (pt) {
+            flushPendingWheel();
             const { clientX, clientY } = a;
-            const clicks = clickCount(previous, "touch", clientX, clientY);
+            const clicks = clickCount(lastClick.current, "touch", clientX, clientY);
             lastClick.current = { source: "touch", clientX, clientY, clicks, at: performance.now() };
-            sendRawInput({ kind: "click", ...pt, button: "left", clicks });
+            if (clicks === 1) sendRawInput({ kind: "click", ...pt, button: "left", clicks });
+            else {
+              // A BiDi click with clicks=2 would synthesize two more presses.
+              sendRawInput({ kind: "pointer_down", ...pt, button: "left", clicks });
+              sendRawInput({ kind: "pointer_up", ...pt, button: "left", clicks });
+            }
           }
+        } else if (a && (st.mode === "scroll" || st.mode === "single") && !st.didTransform && zoomRef.current <= 1) {
+          // The release can carry the last movement before the next paint.
+          scrollTouch(a.clientX, a.clientY);
+          flushPendingWheel();
         }
       }
       if (e.type === "touchcancel" || e.touches.length === 0) {
+        if (e.type === "touchcancel") lastClick.current = null;
         cachedRectRef.current = null;
         if (st.didTransform) {
           if (zoomRef.current <= 1.02) moveViewport(0, 0, 1);
@@ -1330,7 +1469,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         touchStateRef.current.didTransform = false;
       }
     },
-    [commitViewport, moveViewport, sendRawInput, toNorm],
+    [commitViewport, flushPendingWheel, moveViewport, scrollTouch, sendRawInput, toNorm],
   );
 
   const handleKeyDown = useCallback(
