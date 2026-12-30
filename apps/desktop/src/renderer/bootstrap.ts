@@ -196,8 +196,8 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     return refreshing;
   }
 
-  function refreshBindingsInBackground(): void {
-    void refreshBindings().catch((error: unknown) => {
+  function refreshBindingsInBackground(): Promise<void> {
+    return refreshBindings().catch((error: unknown) => {
       // The Host connection state already presents this during startup or a deliberate stop.
       if (error instanceof HostRequestError && error.code === "local_host_unavailable") return;
       console.error("[desktop:host-connections] Could not refresh saved Hosts:", error);
@@ -597,11 +597,11 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   if (priorityHost) store.directory.setPriorityHostKey?.(priorityHost);
   store.start();
   preloadSavedConversation(store, storageKey);
-  refreshBindingsInBackground();
   mountWorkbench(root, {
     store,
     platform,
     storageKey,
+    initialHostBindings: refreshBindingsInBackground(),
     autoOnboard: !identity || identity.id === "initial",
     manageStore: false,
   });
