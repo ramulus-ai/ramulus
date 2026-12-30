@@ -3,6 +3,7 @@ import type { VoiceTranscribeResult } from "@ramulus/core";
 import { type PcmBlock, wavFromPcm } from "./audio-wav.ts";
 import { appendText, BYTES_PER_MS, type IncrementalDictation, MAX_PHRASE_BYTES } from "./incremental-dictation.ts";
 
+const FIRST_PREVIEW_BYTES = 160 * BYTES_PER_MS;
 const PREVIEW_BYTES = 240 * BYTES_PER_MS;
 const MAX_CHUNK = 4000 * BYTES_PER_MS;
 const MAX_CONSECUTIVE_PREVIEW_FAILURES = 3;
@@ -20,6 +21,7 @@ export function startLiveDictation(
   language: string,
   modelId: string,
   show: (text: string) => void,
+  preparing?: Promise<boolean>,
 ): IncrementalDictation | null {
   const send = client.previewVoiceDictation;
   const transcribe = client.transcribeVoiceAudio;
@@ -57,7 +59,8 @@ export function startLiveDictation(
   let current = phrase();
   function previewCurrent() {
     if (stopped || signal.aborted || !current.lastVoice) return;
-    if (current.bytes - current.sentBytes >= PREVIEW_BYTES) enqueuePreview(current, false);
+    const threshold = current.sentBytes ? PREVIEW_BYTES : FIRST_PREVIEW_BYTES;
+    if (current.bytes - current.sentBytes >= threshold) enqueuePreview(current, false);
   }
   const enqueuePreview = (p: typeof current, seal: boolean) => {
     if (previewUnavailable || p.previewFailed || (!seal && previewPending)) return;
@@ -147,7 +150,7 @@ export function startLiveDictation(
         finalFailed = true;
       });
   };
-  void client.prepareVoiceDictation?.(signal).catch(() => {});
+  if (!preparing) void client.prepareVoiceDictation?.(signal).catch(() => {});
   return {
     append(pcm, rms) {
       if (stopped || signal.aborted || (onlyLive && previewUnavailable)) return;

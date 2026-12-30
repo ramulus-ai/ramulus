@@ -756,6 +756,7 @@ export const FilesPanel = memo(function FilesPanel({
   dirsRef.current = dirs;
   const [dirScope, setDirScope] = useState({ host, wsId, unavailable });
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
+  const refreshAfterRead = useRef(new Set<string>());
   const subsRef = useRef<Map<string, () => void>>(new Map());
   const mountedRef = useRef(true);
   const [q, setQ] = useState("");
@@ -782,6 +783,8 @@ export const FilesPanel = memo(function FilesPanel({
   const search = useWorkspaceFiles(wsId, visible && !!needle && !unavailable);
   const dirtyPaths = useDirtyFilePaths(wsId);
   const connection = useHostTree((s) => host.connectionForWorkspace?.(wsId) ?? s.connection);
+  const isPanelActive = visible && !unavailable && connection === "live";
+  const wasPanelActiveRef = useRef(isPanelActive);
   const changedFiles = useHostTree((s) => s.changesByWorkspace[wsId]?.data?.files ?? null);
   const hasWriteAccess = !unavailable && !archived && (host.canWriteWorkspace?.(wsId) ?? true);
   const canWrite = hasWriteAccess && connection === "live";
@@ -823,6 +826,7 @@ export const FilesPanel = memo(function FilesPanel({
 
   const load = useCallback(
     (path: string, opts?: { force?: boolean; manual?: boolean }): Promise<boolean> => {
+      refreshAfterRead.current.delete(path);
       controllersRef.current.get(path)?.abort();
       const controller = new AbortController();
       controllersRef.current.set(path, controller);
@@ -856,15 +860,13 @@ export const FilesPanel = memo(function FilesPanel({
           })
         : readDirectory(controller.signal);
 
-      return readPromise.then(
+      const result = readPromise.then(
         (entries) => {
-          if (controllersRef.current.get(path) === controller) controllersRef.current.delete(path);
           if (controller.signal.aborted || !mountedRef.current) return false;
           setDirs((prev) => applyListing(prev, path, entries));
           return true;
         },
         (err: unknown) => {
-          if (controllersRef.current.get(path) === controller) controllersRef.current.delete(path);
           if (controller.signal.aborted || !mountedRef.current) return false;
           const message = formatUserError(err, t);
           const transient = !opts?.manual && isTransientHostReadError(err);
@@ -879,15 +881,34 @@ export const FilesPanel = memo(function FilesPanel({
           return false;
         },
       );
+      return result.finally(() => {
+        if (controllersRef.current.get(path) !== controller) return;
+        controllersRef.current.delete(path);
+        if (
+          refreshAfterRead.current.has(path) &&
+          wasPanelActiveRef.current &&
+          isExpandedPath(path, api.ui.getState().open, dirPrefix)
+        ) {
+          void load(path, { force: true });
+        }
+      });
     },
-    [ensureDirSub, host.client, host.resources, t, wsId],
+    [api.ui, dirPrefix, ensureDirSub, host.client, host.resources, t, wsId],
   );
 
   const refreshLoadedDirs = useCallback(
     (changedPaths?: readonly string[], manual = false): Promise<boolean> => {
       if (unavailable) return Promise.resolve(false);
       const openState = api.ui.getState().open;
-      const reload = (dir: string) => load(dir, { force: true, manual });
+      const reload = (dir: string) => {
+        // A busy checkout can invalidate listings faster than they arrive. Let the
+        // current response paint and fold all intervening writes into one more read.
+        if (!manual && controllersRef.current.has(dir)) {
+          refreshAfterRead.current.add(dir);
+          return true;
+        }
+        return load(dir, { force: true, manual });
+      };
       if (changedPaths?.length) {
         const unique = new Set(changedPaths.map(parentDirOf));
         const changed = new Set(changedPaths);
@@ -948,8 +969,6 @@ export const FilesPanel = memo(function FilesPanel({
     void refreshLoadedDirs(paths);
   }, [refreshLoadedDirs]);
 
-  const isPanelActive = visible && !unavailable && connection === "live";
-  const wasPanelActiveRef = useRef(isPanelActive);
   const previousOpen = useRef(open);
 
   // Release the old readers during the commit, before subscribing to the
@@ -960,6 +979,7 @@ export const FilesPanel = memo(function FilesPanel({
     readers.current = dirScope;
     if (previous.host !== dirScope.host || previous.wsId !== dirScope.wsId) {
       pendingRefresh.current = { all: false, paths: new Set() };
+      refreshAfterRead.current.clear();
       wasPanelActiveRef.current = false;
       closing.current = null;
     }
@@ -983,7 +1003,11 @@ export const FilesPanel = memo(function FilesPanel({
       for (const path of paths) {
         if (controllersRef.current.has(path)) continue;
         const state = listings[path];
-        if (state?.status === "error" || (state?.status === "ready" && state.refreshError)) {
+        if (
+          refreshAfterRead.current.has(path) ||
+          state?.status === "error" ||
+          (state?.status === "ready" && state.refreshError)
+        ) {
           void load(path, { force: true });
         } else if (state?.status !== "ready" || host.resources?.peek<FileEntry[]>(`dir:${wsId}:${path}`)?.stale) {
           void load(path);
@@ -1102,7 +1126,9 @@ export const FilesPanel = memo(function FilesPanel({
       const listing = dirsRef.current[dirPath];
       // Opening one branch must not refresh every expired sibling. Check the
       // full path so reopening a parent still refreshes its expanded children.
-      if (
+      if (refreshAfterRead.current.has(dirPath)) {
+        void load(dirPath, { force: true });
+      } else if (
         !listing ||
         (revalidateStale &&
           listing.status === "ready" &&

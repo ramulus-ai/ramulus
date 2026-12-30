@@ -1238,6 +1238,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const r = this.db.stmt<[string], WorkspaceRow>("SELECT * FROM workspaces WHERE id = ?").get(id);
     return r ? this.toWorkspace(r) : null;
   }
+  // File and attachment routes need the current registration, not synchronous
+  // checkout discovery (including .git, HEAD, refs and config on external disks).
+  workspaceLocation(id: string): Pick<Workspace, "id" | "hostId" | "path" | "archived"> | null {
+    const row = this.db
+      .stmt<[string], Pick<WorkspaceRow, "host_id" | "path" | "archived">>(
+        "SELECT host_id, path, archived FROM workspaces WHERE id = ?",
+      )
+      .get(id);
+    return row ? { id, hostId: row.host_id, path: row.path, archived: !!row.archived } : null;
+  }
   workspaceByPath(hostId: string, path: string): Workspace | null {
     const r = this.db
       .stmt<[string, string], WorkspaceRow>("SELECT * FROM workspaces WHERE host_id = ? AND path = ?")

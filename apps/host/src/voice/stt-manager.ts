@@ -59,6 +59,7 @@ import type { Repo } from "../storage/repo.ts";
 import {
   CLOUD_STT_VAULT_NAMESPACE,
   type CloudSttRealtimeSession,
+  type CloudSttRealtimeSessionOptions,
   type CloudSttSecretsStore,
   cloudSttApiKeySecretName,
   cloudSttAppIdSecretName,
@@ -302,7 +303,9 @@ function isArchiveFilename(fileName: string): boolean {
   return lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") || lower.endsWith(".tar.gz") || lower.endsWith(".tgz");
 }
 
-function directoryByteSize(dir: string): { hasOnnx: boolean; hasTokens: boolean; bytes: number } {
+// Status needs the full size. Recognition only needs to establish that required
+// files exist, without walking unrelated subdirectories such as test_wavs.
+function inspectModelDirectory(dir: string, probe?: "onnx" | "onnx_and_tokens") {
   let bytes = 0;
   let hasOnnx = false;
   let hasTokens = false;
@@ -326,6 +329,7 @@ function directoryByteSize(dir: string): { hasOnnx: boolean; hasTokens: boolean;
           bytes += st.size;
           if (st.size > 0 && name.endsWith(".onnx")) hasOnnx = true;
           if (st.size > 0 && name === "tokens.txt") hasTokens = true;
+          if (probe && hasOnnx && (probe === "onnx" || hasTokens)) return { hasOnnx, hasTokens, bytes: 0 };
         }
       } catch {
         // ignore
@@ -658,14 +662,23 @@ export class LocalVoiceManager {
   }
 
   getStreamingReadiness(): StreamingVoiceReadiness {
-    const onlineModel = this.#sherpa.resolveOnlineModel(this.#modelsDir);
-    const sileroVadPath = this.#sherpa.resolveSileroVadModel(this.#modelsDir);
-    const whisperCliAvailable = this.#resolveWhisperBinary() !== null;
-    const sherpaAvailable = this.#sherpa.resolveAsrBinary() !== null;
+    let whisper: boolean | undefined;
+    let sherpa: boolean | undefined;
     const offlineFallbackReady = this.#catalog.some((spec) => {
       if (!this.#isSttInstalledOnDisk(spec).installed) return false;
-      return spec.engine === "whisper_cpp" ? whisperCliAvailable : sherpaAvailable;
+      if (spec.engine === "whisper_cpp") {
+        whisper ??= !!this.#resolveWhisperBinary();
+        return whisper;
+      }
+      sherpa ??= !!this.#sherpa.resolveAsrBinary();
+      return sherpa;
     });
+    return this.#streamingReadiness(offlineFallbackReady);
+  }
+
+  #streamingReadiness(offlineFallbackReady: boolean): StreamingVoiceReadiness {
+    const onlineModel = this.#sherpa.resolveOnlineModel(this.#modelsDir);
+    const sileroVadPath = this.#sherpa.resolveSileroVadModel(this.#modelsDir);
     return {
       streamingSupported: true,
       onlineModelReady: onlineModel !== null,
@@ -692,7 +705,7 @@ export class LocalVoiceManager {
       this.#vault?.readInternalSecret(CLOUD_STT_VAULT_NAMESPACE, cloudSttApiKeySecretName(preset))?.trim() || "";
     const appId =
       this.#vault?.readInternalSecret(CLOUD_STT_VAULT_NAMESPACE, cloudSttAppIdSecretName(preset))?.trim() || "";
-    return { preset, def, baseUrl, model, apiKey, appId };
+    return { preset, baseUrl, model, apiKey, appId, ready: Boolean(apiKey && baseUrl && model) };
   }
 
   #buildCloudSttStatus(config: VoiceConfig): CloudSttStatus {
@@ -700,18 +713,18 @@ export class LocalVoiceManager {
     const configuredPresets: CloudSttPresetId[] = [];
     if (this.#vault) {
       for (const preset of CLOUD_STT_PRESETS) {
-        const storedKey = this.#vault
-          .readInternalSecret(CLOUD_STT_VAULT_NAMESPACE, cloudSttApiKeySecretName(preset.id))
-          ?.trim();
+        const storedKey =
+          preset.id === resolved.preset
+            ? resolved.apiKey
+            : this.#vault.readInternalSecret(CLOUD_STT_VAULT_NAMESPACE, cloudSttApiKeySecretName(preset.id))?.trim();
         if (storedKey) configuredPresets.push(preset.id);
       }
     }
     const configured = Boolean(resolved.apiKey);
-    const ready = configured && Boolean(resolved.baseUrl) && Boolean(resolved.model);
     return {
       supported: true,
       configured,
-      ready,
+      ready: resolved.ready,
       apiKeyHint: maskCloudSttSecret(resolved.apiKey),
       appIdHint: maskCloudSttSecret(resolved.appId),
       appIdConfigured: Boolean(resolved.appId),
@@ -870,12 +883,13 @@ export class LocalVoiceManager {
     return join(this.#ttsModelsDir, spec.dirName);
   }
 
-  #isSttInstalledOnDisk(spec: LocalSttModelSpec, target = this.#sttTargetPath(spec)) {
+  #isSttInstalledOnDisk(spec: LocalSttModelSpec, target = this.#sttTargetPath(spec), measureSize = false) {
     if (spec.dirName) {
       try {
         const st = statSync(target);
         if (st.isDirectory()) {
-          const info = directoryByteSize(target);
+          const probe = spec.modelKind === "sense_voice" ? "onnx_and_tokens" : "onnx";
+          const info = inspectModelDirectory(target, measureSize ? undefined : probe);
           if (
             info.hasOnnx &&
             (spec.modelKind !== "sense_voice" || info.hasTokens) &&
@@ -908,7 +922,7 @@ export class LocalVoiceManager {
     try {
       const st = statSync(target);
       if (st.isDirectory()) {
-        const info = directoryByteSize(target);
+        const info = inspectModelDirectory(target);
         if (info.hasOnnx && info.hasTokens && (spec.kind !== "kokoro" || kokoroModelFiles(target))) {
           return { installed: true, bytes: info.bytes, path: target };
         }
@@ -946,7 +960,7 @@ export class LocalVoiceManager {
   }
 
   #buildSttStatus(spec: LocalSttModelSpec, config: VoiceConfig): LocalSttModelStatus {
-    const disk = this.#isSttInstalledOnDisk(spec);
+    const disk = this.#isSttInstalledOnDisk(spec, this.#sttTargetPath(spec), true);
     const dl = this.#downloads.get(`stt:${spec.id}`);
     if (dl?.downloading) {
       return {
@@ -1009,7 +1023,13 @@ export class LocalVoiceManager {
     const sherpaRuntime = this.#sherpa.getStatus();
     const models = this.#catalog.map((spec) => this.#buildSttStatus(spec, config));
     const ttsModels = this.#ttsCatalog.map((spec) => this.#buildTtsStatus(spec, config));
-    const streaming = this.getStreamingReadiness();
+    // Reuse this request's model listings and binary lookups. A second pass
+    // through the model directories and PATH would block every Host request.
+    const streaming = this.#streamingReadiness(
+      models.some(
+        (model) => model.installed && (model.engine === "whisper_cpp" ? !!whisperCliPath : !!sherpaRuntime.asrPath),
+      ),
+    );
     const bridge = Boolean(this.#workerAddon(sherpaRuntime.asrPath));
     return {
       config,
@@ -1604,11 +1624,13 @@ export class LocalVoiceManager {
   }
 
   #activeStt(config: VoiceConfig) {
-    const installedSpecs = this.#catalog.filter((spec) => this.#isSttInstalledOnDisk(spec).installed);
+    const selected = this.#catalog.find((spec) => spec.id === config.activeModelId);
+    const installed = (spec: LocalSttModelSpec) => this.#isSttInstalledOnDisk(spec).installed;
+    if (selected && installed(selected)) return selected;
+    const available = (spec: LocalSttModelSpec) => spec !== selected && installed(spec);
     return (
-      (config.activeModelId ? installedSpecs.find((m) => m.id === config.activeModelId) : undefined) ??
-      installedSpecs.find((m) => m.engine === "sherpa_onnx") ??
-      installedSpecs[0]
+      this.#catalog.find((m) => m.engine === "sherpa_onnx" && available(m)) ??
+      this.#catalog.find((m) => m.engine !== "sherpa_onnx" && available(m))
     );
   }
 
@@ -1636,6 +1658,7 @@ export class LocalVoiceManager {
     chunk: DictationChunk,
     signal: AbortSignal,
     config: VoiceConfig,
+    resolved: CloudSttRealtimeSessionOptions,
   ): Promise<string> {
     const key = CloudRealtimeSessionStore.key(owner, chunk.session);
     let session: CloudSttRealtimeSession | undefined;
@@ -1649,7 +1672,6 @@ export class LocalVoiceManager {
     signal.addEventListener("abort", onAbort, { once: true });
     try {
       if (chunk.index === 0) {
-        const resolved = this.#resolveCloudSttSettings(config);
         this.#cloudRealtimeSessions.open(key, {
           preset: resolved.preset,
           baseUrl: resolved.baseUrl,
@@ -1692,11 +1714,12 @@ export class LocalVoiceManager {
     const length = Buffer.byteLength(chunk.pcm, "base64");
     if (length % 2) throw new VoiceError(400, "invalid_pcm", "Expected mono 16 kHz PCM16");
 
-    const activeSpec = this.#activeStt(config);
-    const cloudStatus = this.#buildCloudSttStatus(config);
-    const useCloudRealtime =
-      cloudStatus.ready && (config.sttProvider === "cloud_api" || (config.sttProvider === "auto" && !activeSpec));
-    if (useCloudRealtime) return this.#previewCloudDictation(owner, chunk, signal, config);
+    // Recheck the current selection on every delta. The full status also reads
+    // credentials for unrelated presets and is only needed by Settings.
+    if (config.sttProvider === "cloud_api" || (config.sttProvider === "auto" && !this.#activeStt(config))) {
+      const cloud = this.#resolveCloudSttSettings(config);
+      if (cloud.ready) return this.#previewCloudDictation(owner, chunk, signal, config, cloud);
+    }
     if (!length && !chunk.final) throw new VoiceError(400, "invalid_pcm", "Expected mono 16 kHz PCM16");
 
     const worker = this.#workerOptions(this.#sherpa.resolveAsrBinary()?.path ?? null);
@@ -1772,8 +1795,8 @@ export class LocalVoiceManager {
     input: TranscribeAudioInput,
     config: VoiceConfig,
     startedAt: number,
+    resolved: CloudSttRealtimeSessionOptions,
   ): Promise<VoiceTranscribeResult> {
-    const resolved = this.#resolveCloudSttSettings(config);
     const language = (input.language ?? config.language ?? "auto").trim();
     const result = await transcribeWithCloudStt({
       preset: resolved.preset,
@@ -1831,13 +1854,13 @@ export class LocalVoiceManager {
     }
 
     const config = this.getConfig();
-    const activeSpec = this.#activeStt(config);
-    const cloudStatus = this.#buildCloudSttStatus(config);
     const startedAt = this.#now();
-
+    let activeSpec: LocalSttModelSpec | undefined;
     if (config.sttProvider === "cloud_api") {
-      if (!cloudStatus.ready) {
-        if (!config.cloudStt.fallbackToLocal || !activeSpec) {
+      const cloud = this.#resolveCloudSttSettings(config);
+      if (!cloud.ready) {
+        if (config.cloudStt.fallbackToLocal) activeSpec = this.#activeStt(config);
+        if (!activeSpec) {
           throw new VoiceError(
             400,
             "cloud_stt_not_configured",
@@ -1846,15 +1869,19 @@ export class LocalVoiceManager {
         }
       } else {
         try {
-          return await this.#transcribeWithCloud(input, config, startedAt);
+          return await this.#transcribeWithCloud(input, config, startedAt, cloud);
         } catch (err) {
-          if (!config.cloudStt.fallbackToLocal || !activeSpec || input.signal?.aborted) {
-            throw err;
-          }
+          if (!config.cloudStt.fallbackToLocal || input.signal?.aborted) throw err;
+          activeSpec = this.#activeStt(config);
+          if (!activeSpec) throw err;
         }
       }
-    } else if (config.sttProvider === "auto" && !activeSpec && cloudStatus.ready) {
-      return await this.#transcribeWithCloud(input, config, startedAt);
+    } else {
+      activeSpec = this.#activeStt(config);
+      if (config.sttProvider === "auto" && !activeSpec) {
+        const cloud = this.#resolveCloudSttSettings(config);
+        if (cloud.ready) return await this.#transcribeWithCloud(input, config, startedAt, cloud);
+      }
     }
 
     if (!activeSpec) {

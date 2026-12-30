@@ -75,6 +75,34 @@ const until = async (cond: () => boolean, ms = 2000) => {
 };
 
 describe("Host streaming, pagination, tool spill & attachments", () => {
+  it("lists files and uploads local images without probing checkout metadata", async () => {
+    const { host, wsA, app, authHeaders, cmd } = await setup();
+    const workspace = vi.spyOn(host.repo, "workspace");
+    const base = `/api/workspaces/${wsA}`;
+    const listing = await app.request(`${base}/files`, { headers: authHeaders });
+    expect(listing.status).toBe(200);
+    expect(await listing.json()).toEqual([]);
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array(PNG_1X1)], { type: "image/png" }), "test.png");
+    const post = () => app.request(`${base}/attachments`, { method: "POST", headers: authHeaders, body: form });
+    const upload = await post();
+    expect(upload.status).toBe(201);
+    const ref = (await upload.json()) as AttachmentRef;
+    const dedupe = await app.request(`${base}/attachments/hash/${ref.sha256}`, { headers: authHeaders });
+    expect(await dedupe.json()).toEqual(ref);
+    expect(workspace).not.toHaveBeenCalledWith(wsA);
+    workspace.mockRestore();
+
+    expect((await cmd("workspace.archive", { workspaceId: wsA, archived: true })).status).toBe("accepted");
+    const archived = await post();
+    expect(archived.status).toBe(400);
+    expect(await archived.json()).toMatchObject({ error: { code: "archived" } });
+    expect((await cmd("workspace.archive", { workspaceId: wsA, archived: false })).status).toBe("accepted");
+    const restored = await post();
+    expect(restored.status).toBe(201);
+    expect(await restored.json()).toMatchObject({ id: ref.id });
+  });
+
   it("supports attachment upload, hash dedupe, ETag 304, SVG sandbox CSP, binding, delivery & orphan GC", async () => {
     let clock = 1_000_000;
     const { host, adapter, cmd, wsA, wsB, app, authHeaders } = await setup(() => clock);

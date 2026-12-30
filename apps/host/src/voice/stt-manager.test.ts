@@ -234,8 +234,10 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
       });
       const fetchFn = vi.fn<typeof fetch>();
       const cli: string[] = [];
+      const vault = { readInternalSecret: vi.fn(() => null), setInternalSecret: vi.fn() };
       const manager = new LocalVoiceManager({
         modelsDir,
+        vault,
         repo: createFakeRepo(),
         platform: "darwin",
         fetchFn,
@@ -249,11 +251,16 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
         },
       });
       try {
+        const lookup = vi.spyOn(manager.sherpaRuntime, "resolveAsrBinary");
         expect(manager.getStatus()).toMatchObject({
           sherpaAvailable: true,
+          offlineFallbackReady: true,
           incrementalDictation: hasBundledLibs,
           livePreviewReady: hasBundledLibs,
         });
+        expect(lookup).toHaveBeenCalledTimes(1);
+        vault.readInternalSecret.mockClear();
+        expect(manager.getStreamingReadiness().offlineFallbackReady).toBe(true);
         expect(await manager.prepareDictation()).toBe(hasBundledLibs);
         const preview = manager.previewDictation(
           "owner",
@@ -265,6 +272,7 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
         expect(
           (await manager.transcribeAudio({ bytes: wrapPcm16kMonoWav(Buffer.alloc(128, 1)), mime: "audio/wav" })).text,
         ).toBe("fallback");
+        expect(vault.readInternalSecret).not.toHaveBeenCalled();
         expect((await manager.synthesizeSpeech({ text: "hello" })).bytes).toHaveLength(80);
         expect(run).toHaveBeenCalledTimes(hasBundledLibs ? 4 : 0);
         for (const [options] of run.mock.calls) {
@@ -280,6 +288,49 @@ describe("LocalVoiceManager remote-safe downloads & transcription", () => {
       }
     },
   );
+
+  it("rechecks the selected model before each decode and only measures the full directory for status", async () => {
+    const modelsDir = makeModelsDir();
+    const first = LOCAL_STT_MODELS.find((m) => m.id === "sensevoice-small-int8")!;
+    const second = LOCAL_STT_MODELS.find((m) => m.id === "x-asr-160ms")!;
+    const install = (dir: string, files: string[]) => {
+      mkdirSync(dir, { recursive: true });
+      for (const file of files) writeFileSync(join(dir, file), "1");
+    };
+    const selected = join(modelsDir, first.dirName!);
+    install(selected, ["model.int8.onnx", "tokens.txt"]);
+    install(join(selected, "test_wavs"), ["sample.wav"]);
+    const backup = join(modelsDir, second.dirName!);
+    install(backup, ["encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt"]);
+    install(join(modelsDir, "_runtime", "sherpa-onnx", "bin"), ["sherpa-onnx-offline"]);
+    vi.spyOn(sherpa, "resolveSherpaAddonInfo").mockReturnValue({
+      path: "mock",
+      dir: modelsDir,
+      version: "2.0.4",
+      hasBundledLibs: true,
+    });
+    vi.spyOn(sherpa.SherpaWorker.prototype, "run").mockResolvedValue('{"text":"decoded"}');
+    const manager = new LocalVoiceManager({
+      repo: createFakeRepo(),
+      modelsDir,
+      platform: "darwin",
+      autoInstallRuntime: false,
+    });
+    const decode = () => manager.transcribeAudio({ bytes: wrapPcm16kMonoWav(Buffer.alloc(128, 1)), mime: "audio/wav" });
+    try {
+      manager.updateConfig({ activeModelId: first.id, sttProvider: "local_model" });
+      expect(manager.getStatus().models.find((m) => m.id === first.id)?.downloadedBytes).toBe(3);
+      expect((await decode()).modelId).toBe(first.id);
+      rmSync(join(selected, "tokens.txt"));
+      expect((await decode()).modelId).toBe(second.id);
+      rmSync(join(backup, "joiner.int8.onnx"));
+      await expect(decode()).rejects.toMatchObject({ code: "stt_model_not_installed" });
+      install(selected, ["tokens.txt"]);
+      expect((await decode()).modelId).toBe(first.id);
+    } finally {
+      await manager.close();
+    }
+  });
 
   it("only activates a complete Kokoro pack and preserves saved provider and voice choices", async () => {
     const repo = createFakeRepo();
@@ -873,6 +924,7 @@ describe("CloudRealtimeSessionStore and Host Cloud preview", () => {
         cloudSttApiKey: "sk-proj-preview-handshake-1234",
       });
 
+      const readSecret = vi.spyOn(vault, "readInternalSecret");
       const first = manager.previewDictation("owner-handshake", { session, index: 0, final: false, pcm: "" }, signal);
       const settledBeforeHandshake = await Promise.race([
         first.then(() => true),
@@ -880,6 +932,7 @@ describe("CloudRealtimeSessionStore and Host Cloud preview", () => {
       ]);
       expect(settledBeforeHandshake).toBe(true);
       await expect(first).resolves.toBe("");
+      expect(readSecret.mock.calls.map(([, name]) => name)).toEqual(["apiKey:openai", "appId:openai"]);
       await vi.waitFor(() => expect(mock.frames.some((frame) => frame.type === "session.update")).toBe(true));
       await expect(
         manager.previewDictation(
