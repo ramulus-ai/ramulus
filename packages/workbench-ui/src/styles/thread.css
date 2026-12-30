@@ -5059,6 +5059,8 @@ section[data-activity="closing"] {
   --shelf-row: 28px;
   --shelf-action: 44px;
   --shelf-button: 24px;
+  --shelf-action-gap: 0px;
+  --shelf-clear-shift: calc((var(--shelf-action) - var(--shelf-button)) / 2);
   --shelf-gap: 5px;
   --shelf-font: calc((var(--text-meta) + var(--text-caption)) / 2);
   --shelf-start: 8px;
@@ -5094,7 +5096,7 @@ section[data-activity="closing"] {
     height: 18px;
     margin-inline-end: calc(var(--shelf-label-gap) - var(--shelf-gap));
   }
-  & :is(.goal-summary .goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
+  & :is(.goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
     width: 1em;
     height: 1em;
   }
@@ -5122,8 +5124,34 @@ section[data-activity="closing"] {
     text-align: center;
     background: transparent;
   }
-  /* Center the readings in one column. Let a lone row use its full
-     width, and keep the Plan hit area intact above the composer's rim. */
+  /* The first action's hit padding already separates its icon from the timer. */
+  & .goal-timer:has(+ .goal-icon-acts:not(:empty)) {
+    margin-inline-end: calc(-1 * var(--shelf-gap));
+  }
+  /* Keep the two 44px targets side by side. Move Clear to the inner edge
+     of its target and leave 4px between the two 24px buttons. */
+  @container goal (max-width: 680px) {
+    & .goal-timer {
+      min-inline-size: 0;
+    }
+    & .goal-icon-btn .i {
+      width: var(--icon-sm);
+      height: var(--icon-sm);
+    }
+    & .goal-icon-btn:has(+ [data-goal-action="clear"]) {
+      --button-shift: calc(var(--shelf-clear-shift) - 4px);
+    }
+    & .goal-icon-btn + [data-goal-action="clear"] {
+      --button-shift: calc(-1 * var(--shelf-clear-shift));
+    }
+  }
+  @container plan-dock (max-width: 680px) {
+    & .goal-dock:has(.goal-icon-btn + [data-goal-action="clear"]) + .plan-dock .plan-dock-chev-slot {
+      position: relative;
+      inset-inline-end: var(--shelf-clear-shift);
+    }
+  }
+  /* Center the readings in one column and keep the Plan hit area intact. */
   & .goal-dock:has(+ .plan-dock) .goal-timer,
   & .goal-dock + .plan-dock .plan-dock-count {
     min-inline-size: 3.75em;
@@ -5163,6 +5191,9 @@ section[data-activity="closing"] {
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head) {
   position: relative;
 }
+.dock-in .goal-icon-btn {
+  inset-inline-start: var(--button-shift, 0px);
+}
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head)::after {
   content: "";
   position: absolute;
@@ -5170,13 +5201,14 @@ section[data-activity="closing"] {
   height: var(--shelf-action);
 }
 .dock-in .goal-icon-btn::after {
-  inset-inline: calc((var(--shelf-button) - var(--shelf-action)) / 2);
+  width: var(--shelf-action);
+  inset-inline: calc((var(--shelf-button) - var(--shelf-action)) / 2 - var(--button-shift, 0px)) auto;
   bottom: calc((var(--shelf-button) - var(--shelf-row)) / 2);
 }
-/* A resting capsule has 36px controls. Limit their upper hit padding to its
-   4px inset so tapping the bottom of the summary cannot stop a running turn. */
+/* Keep the resting capsule's hit padding within its 4px inset so it can't
+   intercept taps along the bottom of Goal or Plan. */
 .dock-in > :is(.goal-dock, .plan-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
-  & :is(.send, .stopb)::after,
+  & :is(.voice-btn, .send, .stopb)::after,
   & .chip.icon[data-composer-add]::before {
     top: -4px;
   }
