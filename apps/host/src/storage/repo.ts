@@ -567,6 +567,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.archivedRevision(entryId, revision)?.__skillRevision ?? null;
   }
 
+  /** Count all retained revisions, including pins and older resources, without loading file trees. */
+  skillHistoryReferences() {
+    return this.db
+      .stmt<[], { digest: string; refs: number }>(
+        `SELECT json_extract(data, '$.__skillRevision.digest') AS digest, count(*) AS refs
+         FROM library_entry_revisions WHERE digest IS NOT NULL GROUP BY digest`,
+      )
+      .all();
+  }
+
   libraryEntryRevision(entryId: string, revision: number): LibraryResource | null {
     const archived = this.archivedRevision(entryId, revision);
     if (!archived) return null;

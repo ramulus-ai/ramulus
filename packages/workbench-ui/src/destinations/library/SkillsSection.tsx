@@ -33,6 +33,7 @@ import { extractSkillEmoji, LibraryItemIcon } from "./LibraryItemIcon.tsx";
 import { SkillFilesModal, SkillMarkdownDocument } from "./SkillFilesModal.tsx";
 import { SkillReviewPanel } from "./SkillReviewPanel.tsx";
 import { estimateTokens, LibraryError, promptPathDialog, useLibraryMutation, useLibrarySettings } from "./shared.tsx";
+import { useBuiltinSkills } from "./use-builtin-skills.ts";
 
 export function SkillUpdatesStrip({
   report,
@@ -872,16 +873,8 @@ function builtinSkillCategory(skill: SkillPackage): Exclude<BuiltinCategory, "al
 }
 
 export function useBuiltinSkillSearch(enabled: boolean, search: string) {
-  const host = useHostStore();
   const t = useT();
-  const list = host.client.listSkills;
-  const { data } = useHostResource<SkillPackage[]>(
-    host,
-    enabled && list ? "library:skills" : null,
-    (signal) => (list ? list(signal) : Promise.resolve([])),
-    { staleTimeMs: 60_000, tags: ["library:skills"] },
-  );
-  const builtins = useMemo(() => (data ?? []).filter((s) => s.source === "builtin"), [data]);
+  const builtins = useBuiltinSkills({ visible: enabled });
   const matches = useMemo(
     () =>
       search

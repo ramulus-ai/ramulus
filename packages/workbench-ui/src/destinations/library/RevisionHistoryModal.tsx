@@ -1,7 +1,7 @@
 // Library entry revision history, inline diff vs current, raw content toggle, restore, and per-workspace revision pinning.
 
 import { newCommandId } from "@ramulus/client";
-import type { LibraryEntry, LibraryResource, LibraryRevisionItem } from "@ramulus/core";
+import { changeLibraryTarget, type LibraryEntry, type LibraryResource, type LibraryRevisionItem } from "@ramulus/core";
 import { useMemo, useState } from "react";
 import { useHostStore } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
@@ -68,7 +68,7 @@ function formatRevisionTime(ts: number | null, locale: string): string | null {
 }
 
 export function RevisionHistoryModal({
-  entry,
+  entry: original,
   scopeWorkspaceId,
   close,
 }: {
@@ -80,7 +80,11 @@ export function RevisionHistoryModal({
   const locale = useLocale();
   const api = useShell();
   const host = useHostStore();
-  const { history, loading, error, retry } = useLibraryRevisions(entry);
+  const [entry, review] = useState(original);
+  const [busy, setBusy] = useState(false);
+  const { history, loading, replacement, error, retry } = useLibraryRevisions(entry, busy);
+  const canPin = !!scopeWorkspaceId && entry.resource.kind !== "hook" && entry.resource.kind !== "suite";
+  const canReview = !!replacement && !busy && replacement.resource.name === original.resource.name;
   const revisions = useMemo<LibraryRevisionItem[]>(
     () =>
       history ??
@@ -89,7 +93,6 @@ export function RevisionHistoryModal({
   );
   const [selectedRev, setSelectedRev] = useState<number>();
   const [viewMode, setViewMode] = useState<"diff" | "raw">("diff");
-  const [busy, setBusy] = useState(false);
 
   const selected = revisions.find((r) => r.revision === selectedRev) ?? revisions[1] ?? revisions[0] ?? null;
   const currentText = useMemo(() => resourceToText(entry.resource), [entry.resource]);
@@ -116,7 +119,7 @@ export function RevisionHistoryModal({
   // Check if any target in the current workspace is pinned to a specific revision.
   const currentPinnedRev = useMemo(() => {
     if (!scopeWorkspaceId) return null;
-    const pinned = entry.targets.find((tg) => tg.workspaceId === scopeWorkspaceId && tg.pinnedRevision != null);
+    const pinned = entry.targets.find((tg) => tg.workspaceId === scopeWorkspaceId && (tg.pinnedRevision ?? 0) > 0);
     return pinned?.pinnedRevision ?? null;
   }, [entry.targets, scopeWorkspaceId]);
 
@@ -163,19 +166,18 @@ export function RevisionHistoryModal({
       close();
     } catch (err) {
       api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
       setBusy(false);
     }
   };
 
   const pinRevision = async (pinnedRevision: number | null) => {
-    if (!scopeWorkspaceId || busy) return;
+    if (!scopeWorkspaceId || !canPin || busy || replacement) return;
     const targetList =
       pinnedRevision === null
         ? [
             ...new Set(
               entry.targets
-                .filter((tg) => tg.workspaceId === scopeWorkspaceId && tg.pinnedRevision != null)
+                .filter((tg) => tg.workspaceId === scopeWorkspaceId && (tg.pinnedRevision ?? 0) > 0)
                 .map((tg) => tg.executor),
             ),
           ]
@@ -188,23 +190,21 @@ export function RevisionHistoryModal({
 
     setBusy(true);
     try {
+      let revision = entry.revision;
       for (const executor of targetList) {
+        const target = { workspaceId: scopeWorkspaceId, executor, pinnedRevision: pinnedRevision ?? 0 };
+        if (changeLibraryTarget(entry.targets, target, true) === entry.targets) continue;
         const receipt = await host.command(
           "library.target",
-          {
-            entryId: entry.id,
-            target: {
-              workspaceId: scopeWorkspaceId,
-              executor,
-              ...(pinnedRevision !== null ? { pinnedRevision } : {}),
-            },
-            enabled: true,
-          },
+          { entryId: entry.id, revision, target, enabled: true },
           newCommandId(),
         );
         if (receipt.status !== "accepted") {
+          if (receipt.error?.code === "library_changed") throw new Error(t("library.bulk.reviewAgain"));
           throw new Error(receipt.error?.message ?? t("library.revisions.restoreFailed"));
         }
+        // Older Hosts omit updatedCount. Each changed target advances the entry once.
+        if (receipt.result?.updatedCount !== "0") revision++;
       }
       api.overlays.toast(
         pinnedRevision !== null ? t("library.revisions.pinned", { rev: pinnedRevision }) : t("library.revisions.unpin"),
@@ -213,7 +213,6 @@ export function RevisionHistoryModal({
       close();
     } catch (err) {
       api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
       setBusy(false);
     }
   };
@@ -221,7 +220,11 @@ export function RevisionHistoryModal({
   return (
     <div className="library-editor">
       <div className="library-editor-body lib-rev-body">
-        {loading ? (
+        {replacement && !busy ? (
+          <div className="lib-rev-modal" role="alert">
+            {t("library.bulk.reviewAgain")}
+          </div>
+        ) : loading ? (
           <div className="lib-rev-loading">
             <SurfacePending variant="lines" labelKey="library.loading" />
           </div>
@@ -255,11 +258,8 @@ export function RevisionHistoryModal({
                         <span className="lib-rev-badges">
                           {isCurrent ? <span className="orch-pill is-ok">{t("library.revisions.current")}</span> : null}
                           {isPinned ? (
-                            <span
-                              className="orch-pill is-warn"
-                              title={t("library.revisions.pinned", { rev: item.revision })}
-                            >
-                              {t("agent.pinned")}
+                            <span className="orch-pill is-warn">
+                              {t("library.revisions.pinned", { rev: item.revision })}
                             </span>
                           ) : null}
                         </span>
@@ -304,7 +304,7 @@ export function RevisionHistoryModal({
                             ]}
                           />
                         ) : null}
-                        {scopeWorkspaceId ? (
+                        {canPin ? (
                           currentPinnedRev === selected.revision ? (
                             <button
                               type="button"
@@ -373,9 +373,22 @@ export function RevisionHistoryModal({
 
       <div className="dlg-f">
         <span className="sp" />
-        <button type="button" className="btn primary" onClick={close}>
+        <button type="button" className={canReview ? "btn ghost" : "btn primary"} onClick={close}>
           {t("wizard.done")}
         </button>
+        {canReview ? (
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => {
+              review(replacement);
+              setSelectedRev(entry.revision);
+              setViewMode("diff");
+            }}
+          >
+            {t("library.bulk.preview")}
+          </button>
+        ) : null}
       </div>
     </div>
   );

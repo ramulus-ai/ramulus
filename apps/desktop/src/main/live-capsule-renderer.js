@@ -10,7 +10,7 @@ function mountLiveCapsule(copy, initial, material) {
   const send = get("btn-send");
   const summary = get("summary");
   const caption = get("caption");
-  const captionText = get("caption-text");
+  const captionContent = get("caption-content");
   let previousControls;
   let clearCaption;
   const controls = get("controls");
@@ -98,6 +98,9 @@ function mountLiveCapsule(copy, initial, material) {
       state.canSelectAgent,
       state.canTalk,
       state.micOpen,
+      state.micPending,
+      state.micMetered,
+      state.captionSource,
       state.liveRunId,
       editing,
       expanded,
@@ -142,7 +145,16 @@ function mountLiveCapsule(copy, initial, material) {
     get("btn-task").disabled = !state.liveRunId || inactive || locked;
     label(get("dock-top"), c.dockTop);
     label(get("dock-bottom"), c.dockBottom);
-    root.dataset.listening = String(!!state.micOpen && !locked);
+    const listening = !!state.micOpen && !locked;
+    const preparing = !!state.micPending && !locked;
+    root.dataset.listening = String(listening);
+    root.dataset.metered = String(listening && state.micMetered !== false);
+    const source = state.captionSource || "status";
+    caption.dataset.source = source;
+    caption.setAttribute(
+      "aria-label",
+      source === "user" ? c.userCaption : source === "assistant" ? c.assistantCaption : c.whisperAria,
+    );
     setText(
       "receipt-label",
       state.status === "stopped"
@@ -162,8 +174,9 @@ function mountLiveCapsule(copy, initial, material) {
     send.setAttribute("aria-busy", String(!!pending));
     label(send, pending ? c.sending : c.send);
     mic.disabled = locked || !state.canTalk;
-    mic.setAttribute("aria-pressed", String(!!state.micOpen));
-    label(mic, state.micOpen ? c.mute : c.unmute);
+    mic.setAttribute("aria-pressed", String(listening));
+    mic.setAttribute("aria-busy", String(preparing));
+    label(mic, preparing ? c.cancelMic : listening ? c.mute : c.unmute);
     stop.disabled = state.status === "stopping" || state.status === "stopped";
     label(stop, state.status === "unconfirmed" ? c.retryStop : c.emergencyStopTitle);
     stop.dataset.retry = c.retryAction;
@@ -322,7 +335,7 @@ function mountLiveCapsule(copy, initial, material) {
     if (!entry || !entry.contentRect.width) return;
     caption.style.setProperty("--bubble-width", `${Math.ceil(entry.contentRect.width) + 32}px`);
     caption.style.setProperty("--bubble-height", `${Math.ceil(entry.contentRect.height) + 14}px`);
-  }).observe(captionText);
+  }).observe(captionContent);
   applyMaterial(material);
   render();
   api?.onState?.((payload) => {

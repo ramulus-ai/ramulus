@@ -3670,8 +3670,8 @@ div.companion-worker-card .companion-worker-name {
 }
 
 .companion-del-card[data-tone="attention"] {
-  border-color: color-mix(in oklab, var(--status-attention) 52%, var(--border));
-  background: color-mix(in oklab, var(--status-attention) 6%, var(--raised));
+  border-color: color-mix(in oklab, var(--status-attention) 18%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 4%, var(--raised));
 }
 
 .companion-del-card[data-tone="working"] {
@@ -3680,6 +3680,7 @@ div.companion-worker-card .companion-worker-name {
 
 .companion-del-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -3688,6 +3689,7 @@ div.companion-worker-card .companion-worker-name {
 
 .companion-del-pair {
   display: flex;
+  flex: 1 1 10em;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -3726,6 +3728,12 @@ div.companion-worker-card .companion-worker-name {
   font-size: var(--text-nav);
   font-weight: 600;
   color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .companion-del-host {
@@ -3737,49 +3745,36 @@ div.companion-worker-card .companion-worker-name {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
   font-size: var(--text-micro);
   font-weight: 500;
   flex: none;
-  background: var(--inset);
+  max-width: 100%;
+  overflow-wrap: anywhere;
   color: var(--secondary);
-  transition:
-    background-color var(--motion-surface) var(--ease-standard),
-    color var(--motion-surface) var(--ease-standard);
+  transition: color var(--motion-surface) var(--ease-standard);
 }
 
 .companion-del-pill[data-tone="working"] {
-  background: color-mix(in oklab, var(--status-running) 14%, transparent);
   color: var(--status-running);
 }
 
 .companion-del-pill[data-tone="attention"] {
-  background: color-mix(in oklab, var(--status-attention) 16%, transparent);
   color: var(--status-attention);
 }
 
 .companion-del-pill[data-tone="ok"] {
-  background: color-mix(in oklab, var(--status-accepted) 14%, transparent);
   color: var(--status-accepted);
 }
 
 .companion-del-pill[data-tone="error"] {
-  background: color-mix(in oklab, var(--status-error) 14%, transparent);
   color: var(--status-error);
-}
-
-.companion-del-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-round);
-  background: currentColor;
 }
 
 .companion-del-body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow-wrap: anywhere;
 }
 
 .companion-del-title {
@@ -3803,9 +3798,7 @@ div.companion-worker-card .companion-worker-name {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  padding: 7px 10px;
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--status-accepted) 8%, var(--stage-panel));
+  overflow-wrap: anywhere;
   font-size: var(--text-caption);
   color: var(--text);
   line-height: 1.48;
@@ -3821,10 +3814,6 @@ div.companion-worker-card .companion-worker-name {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 9px 10px;
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--status-attention) 9%, var(--surface));
-  border: 1px solid color-mix(in oklab, var(--status-attention) 28%, transparent);
 }
 
 .companion-del-needs-prompt {
@@ -3832,12 +3821,21 @@ div.companion-worker-card .companion-worker-name {
   font-size: var(--text-caption);
   color: var(--text);
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .companion-del-reply-form {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 6px;
+}
+
+.companion-del-reply-form > .btn {
+  flex: none;
+  aspect-ratio: 1;
+  padding: 0;
+  height: var(--input-h);
+  border-radius: var(--radius-round);
 }
 
 .companion-del-reply-input {

@@ -1,5 +1,5 @@
 import { type BrowserStreamCallbacks, createBrowserClient, createHostStore, HostRequestError } from "@ramulus/client";
-import type { BrowserInputLease, BrowserRawInputAction } from "@ramulus/core";
+import { type BrowserInputLease, type BrowserRawInputAction, BrowserRoutes } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -28,15 +28,26 @@ async function setup() {
   const fixture = createFixtureClient({ script: false, latencyMs: 0 });
   const session = await fixture.browser!.openSession({ url: "https://example.com" });
   const store = createHostStore(fixture);
-  const browser = createBrowserClient({ getRouteKind: () => "relay", request: vi.fn() });
+  const shot = { base64: "AA==", mime: "image/jpeg", width: 400, height: 200 };
+  const screenshot = vi.fn(async () => shot);
+  const actions: BrowserRawInputAction[] = [];
+  const browser = createBrowserClient({
+    getRouteKind: () => "relay",
+    request: async (path, init) => {
+      if (path.startsWith(BrowserRoutes.screenshot(session.id))) return Response.json(await screenshot());
+      if (path === BrowserRoutes.input(session.id) && init?.method === "POST" && typeof init.body === "string") {
+        actions.push(JSON.parse(init.body));
+        return Response.json({ ok: true });
+      }
+      throw new Error(`Unexpected browser request ${path}`);
+    },
+  });
   let stream!: BrowserStreamCallbacks;
   const connect = browser.connectStream!;
   browser.connectStream = (id, callbacks, options) => {
     stream = callbacks;
     return connect(id, callbacks, options);
   };
-  const shot = { base64: "AA==", mime: "image/jpeg", width: 400, height: 200 };
-  const screenshot = vi.spyOn(browser, "screenshot").mockResolvedValue(shot);
   const lease: BrowserInputLease = {
     id: "test-lease",
     sessionId: session.id,
@@ -46,11 +57,6 @@ async function setup() {
   };
   const take = vi.spyOn(browser, "takeControl").mockResolvedValue(lease);
   const release = vi.spyOn(browser, "releaseControl").mockResolvedValue(undefined);
-  const actions: BrowserRawInputAction[] = [];
-  browser.rawInput = async (_, action) => {
-    actions.push(action);
-    return { ok: true as const };
-  };
   const drawImage = vi.fn();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
     drawImage,
@@ -295,7 +301,8 @@ it("synthesizes touch taps once and keeps the menu from also tapping the page", 
     }
     expect(actions).toMatchObject([
       { kind: "click", button: "left", clicks: 1 },
-      { kind: "click", button: "left", clicks: 2 },
+      { kind: "pointer_down", button: "left", clicks: 2 },
+      { kind: "pointer_up", button: "left", clicks: 2 },
       { kind: "click", button: "right", clicks: 1 },
     ]);
   } finally {

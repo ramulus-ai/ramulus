@@ -94,7 +94,12 @@ import {
   saveDesktopUpdateHistory,
   validateQuickEntryShortcut,
 } from "./preferences.ts";
-import type { QuickEntryController, QuickEntryThemeState, QuickEntryVoiceResult } from "./quick-entry.ts";
+import type {
+  QuickEntryController,
+  QuickEntryThemeState,
+  QuickEntryVoiceInput,
+  QuickEntryVoiceResult,
+} from "./quick-entry.ts";
 import { developmentRendererUrl, matchesRenderer, webLink } from "./renderer-url.ts";
 import { createDesktopRuntimePowerController } from "./runtime-power.ts";
 import { createSandboxFrameStore, SANDBOX_FRAME_SCHEME } from "./sandbox-frame.ts";
@@ -509,11 +514,7 @@ function quickEntryThemePatchFromTray(state: DesktopTrayState): Partial<QuickEnt
   };
 }
 
-async function transcribeQuickEntryAudio(input: {
-  audio: Uint8Array;
-  mime: string;
-  fileName: string;
-}): Promise<QuickEntryVoiceResult> {
+async function transcribeQuickEntryAudio(input: QuickEntryVoiceInput): Promise<QuickEntryVoiceResult> {
   try {
     const [connection, status] = await Promise.all([localHost.connection(true), localHost.status()]);
     if (!connection.token || status.connection !== "connected") {
@@ -527,26 +528,26 @@ async function transcribeQuickEntryAudio(input: {
     const activeModel =
       voiceStatus.models.find((m) => m.installed && (m.active || m.id === voiceStatus.config.activeModelId)) ??
       voiceStatus.models.find((m) => m.installed);
-    const localReady = Boolean(voiceStatus.sherpaRuntime?.installed && activeModel);
+    const localReady = Boolean(
+      activeModel &&
+        (activeModel.engine === "sherpa_onnx"
+          ? voiceStatus.sherpaRuntime?.installed || voiceStatus.sherpaAvailable
+          : voiceStatus.whisperCliAvailable),
+    );
     const cloudReady = Boolean(voiceStatus.cloudStt?.ready);
     const provider = voiceStatus.config.sttProvider;
     const canFallbackLocal = voiceStatus.config.cloudStt?.fallbackToLocal !== false;
 
-    if (provider === "cloud_api") {
-      if (!cloudReady && !(canFallbackLocal && localReady)) {
-        return { ok: false, code: "no_model" };
-      }
-    } else if (provider === "auto") {
-      if (!localReady && !cloudReady) {
-        return { ok: false, code: voiceStatus.sherpaRuntime?.installed ? "no_model" : "no_engine" };
-      }
-    } else {
-      if (!voiceStatus.sherpaRuntime?.installed) {
-        return { ok: false, code: "no_engine" };
-      }
-      if (!activeModel) {
-        return { ok: false, code: "no_model" };
-      }
+    if (provider === "os_dictation" || (provider === "cloud_api" && !cloudReady && !(canFallbackLocal && localReady))) {
+      return { ok: false, code: "provider_unavailable" };
+    }
+    if (provider === "auto" && !activeModel && cloudReady) {
+      // The Host can select a service when no local model is installed.
+      // Re-check the service on every attempt, including retries.
+      const service = voiceStatus.cloudStt?.effectivePreset ?? voiceStatus.config.cloudStt.preset;
+      if (input.confirmedService !== service) return { ok: false, confirmService: service };
+    } else if (provider !== "cloud_api" && !localReady) {
+      return { ok: false, code: activeModel ? "no_engine" : "no_model" };
     }
     const result = await client.transcribeVoiceAudio(
       {

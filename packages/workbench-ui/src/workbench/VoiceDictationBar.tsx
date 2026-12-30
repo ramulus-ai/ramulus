@@ -2,9 +2,9 @@
 // - `VoiceDictationButton`: circular composer mic button with starting/listening/transcribing states
 // - `VoiceDictationBar`: concentric recording, live waveform, transcribing, and error-recovery dock
 //   shared by Workbench Composer, Companion Composer, and Settings › Voice live test.
-import { useLayoutEffect, useRef } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
-import { Icon, Kbd } from "../icons.tsx";
+import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { useDeviceEnvironment } from "../shell/environment.ts";
 import { formatChordText } from "../state/shortcuts.ts";
@@ -33,7 +33,7 @@ export function VoiceDictationButton({
   voice,
   disabled,
 }: {
-  voice: VoiceDictationController;
+  voice: VoiceDictationController & { undo?: (() => void) | undefined };
   disabled?: boolean | undefined;
 }) {
   const t = useT();
@@ -51,32 +51,50 @@ export function VoiceDictationButton({
         : t("chat.dictateStart");
 
   return (
-    <button
-      type="button"
-      className={`chip icon voice-btn${listening ? " on is-listening" : busy ? " is-transcribing" : voice.phase === "error" ? " is-error" : ""}`}
-      data-voice-state={voice.phase}
-      disabled={listening ? false : disabled || busy}
-      aria-pressed={listening}
-      aria-busy={busy || undefined}
-      aria-label={label}
-      aria-keyshortcuts={voiceKbd ? formatChordText(voiceKbd) : undefined}
-      data-tip={listening ? undefined : label}
-      data-kbd={isVirtualKb ? undefined : voiceKbd}
-      onMouseDown={(e) => e.preventDefault()}
-      onClick={voice.toggle}
-    >
-      {busy ? <span className="spin" aria-hidden="true" /> : <Icon name={listening ? "stop" : "mic"} />}
-    </button>
+    <>
+      {voice.undo ? (
+        <button
+          type="button"
+          className="chip icon voice-undo"
+          aria-label={t("chat.dictateUndo")}
+          data-tip={t("chat.dictateUndo")}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={voice.undo}
+        >
+          <Icon name="undo" />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className={`chip icon voice-btn${listening ? " on is-listening" : busy ? " is-transcribing" : voice.phase === "error" ? " is-error" : ""}`}
+        data-voice-state={voice.phase}
+        disabled={!listening && (disabled || busy || voice.phase === "review" || voice.phase === "confirming")}
+        aria-pressed={listening}
+        aria-busy={busy || undefined}
+        aria-label={label}
+        aria-keyshortcuts={voiceKbd ? formatChordText(voiceKbd) : undefined}
+        data-tip={listening ? undefined : label}
+        data-kbd={isVirtualKb ? undefined : voiceKbd}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={voice.toggle}
+      >
+        {busy ? <span className="spin" aria-hidden="true" /> : <Icon name={listening ? "stop" : "mic"} />}
+      </button>
+    </>
   );
 }
 
 export function VoiceDictationBar({
   voice,
   compact = false,
+  inlinePreview = false,
+  stopButton,
   hideSettingsAction = false,
 }: {
   voice: VoiceDictationController;
   compact?: boolean | undefined;
+  inlinePreview?: boolean;
+  stopButton?: ReactNode;
   /** Hide the "Voice" settings jump button when already mounted inside Settings › Voice. */
   hideSettingsAction?: boolean | undefined;
 }) {
@@ -86,313 +104,235 @@ export function VoiceDictationBar({
   const voiceKbd = useShortcutChord("voice-dictate");
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const audioFileInputRef = useRef<HTMLInputElement>(null);
-
   const captionRef = useRef<HTMLSpanElement>(null);
+  const [details, setDetails] = useState(false);
   const levels = useVoiceLevels(voice);
+  const { phase, error, interimText } = voice;
   useLayoutEffect(() => {
+    if (phase === "idle") setDetails(false);
     const caption = captionRef.current;
-    if (!caption || !voice.interimText) return;
-    caption.scrollLeft = caption.scrollWidth;
-    caption.scrollTop = caption.scrollHeight;
-  }, [voice.interimText]);
+    if (caption && interimText) caption.scrollTop = caption.scrollHeight;
+  }, [interimText, phase]);
 
-  if (voice.phase === "idle") return null;
+  const listening = phase === "listening";
+  const reviewing = phase === "review";
+  const confirmAction = reviewing || phase === "confirming";
+  const [confirmationReady, setConfirmationReady] = useState(false);
+  useLayoutEffect(() => {
+    if (!confirmAction) {
+      setConfirmationReady(false);
+      return;
+    }
+    // The previous mic or Done button can occupy the same hit target.
+    // A second tap must never authorize an upload or remote input.
+    const id = window.setTimeout(() => setConfirmationReady(true), 400);
+    return () => window.clearTimeout(id);
+  }, [confirmAction]);
 
-  const isListening = voice.phase === "listening";
-  const isStarting = voice.phase === "starting";
-  const isTranscribing = voice.phase === "transcribing";
-  const isError = voice.phase === "error";
-
-  const targetBadge = voice.isRemoteTarget && voice.targetHostName ? voice.targetHostName : null;
-
-  const statusText = isStarting
-    ? t("chat.dictateStarting")
-    : isTranscribing
-      ? voice.isRemoteTarget && voice.targetHostName
-        ? t("chat.dictateTranscribingHost", { host: voice.targetHostName })
-        : t("chat.dictateTranscribing")
-      : isListening
-        ? voice.interimText ||
-          (!voice.isStreaming ? (voice.silenceWarning ? t("chat.dictateSilenceHint") : t("chat.dictating")) : "")
-        : (voice.error?.message ?? "");
-
-  const doneLabel = voice.mode === "os_dictation" ? t("chat.dictateStop") : t("chat.dictateDone");
-
-  const waveNode = (
-    <span className="voice-wave" aria-hidden="true">
-      {BAR_SLOTS.map((slot, idx) => {
-        const lvl = levels[idx] ?? 0;
-        const scaled = Math.max(0.18, Math.min(1, 0.18 + lvl * slot.weight * 0.92));
-        return (
-          <span
-            key={slot.id}
-            className="voice-wave-bar"
-            style={{ "--bar-level": scaled.toFixed(3) } as React.CSSProperties}
-          />
-        );
-      })}
-    </span>
+  const busy = phase === "starting" || phase === "transcribing";
+  if (phase === "idle") return null;
+  const browser = voice.mode === "os_dictation";
+  const quiet = listening && voice.silenceWarning && !interimText;
+  const route = browser
+    ? t("voice.mode.os_dictation")
+    : voice.usesCloud
+      ? t("voice.cloud.externalMode")
+      : t("voice.mode.local_model");
+  const routeLabel = [route, voice.targetHostName, !browser && voice.targetModelLabel].filter(Boolean).join(" · ");
+  const status =
+    phase === "starting"
+      ? t("chat.dictateStarting")
+      : phase === "transcribing"
+        ? t("chat.dictateTranscribing")
+        : t("chat.dictating");
+  const doneLabel = reviewing
+    ? t("chat.dictateRemote")
+    : phase === "confirming"
+      ? t("common.confirm")
+      : t("chat.dictateDone");
+  const cancelLabel = error || reviewing || voice.confirmation ? t("common.close") : t("chat.dictateCancel");
+  const cancel = (
+    <button
+      type="button"
+      className="voice-dock-cancel"
+      aria-label={cancelLabel}
+      data-tip={cancelLabel}
+      data-kbd={isVirtualKb ? undefined : "Esc"}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={error ? voice.dismissError : voice.cancel}
+    >
+      <Icon name="x" cls="sm" />
+    </button>
   );
-
-  // Mobile / compact active dictation: dedicated single-row acoustic capsule with Cancel on the far left,
-  // live waveform + timer centered, and primary Done pill on the far right (zero accidental cross-taps).
-  if (compact && !isError) {
-    const showCaption = isListening && Boolean(voice.interimText || (!voice.isStreaming && voice.silenceWarning));
-    return (
-      <div
-        className="composer-voice-status voice-dock is-compact is-mobile-stage"
-        data-state={voice.phase}
-        data-silence={voice.silenceWarning ? "true" : undefined}
-        role="status"
-        aria-live="polite"
-      >
-        {showCaption ? (
-          <div className={`voice-dock-caption${voice.interimText ? " is-interim" : ""}`}>
-            <span
-              ref={captionRef}
-              className={`voice-dock-caption-text${voice.interimText ? " voice-dock-text is-interim" : ""}`}
-              style={
-                voice.interimText
-                  ? { overflowX: "auto", overflowY: "hidden", whiteSpace: "nowrap", textOverflow: "clip" }
-                  : undefined
-              }
-            >
-              {statusText}
-            </span>
-          </div>
-        ) : null}
-        <div className="voice-dock-row">
-          <button
-            type="button"
-            className="voice-dock-cancel"
-            aria-label={t("chat.dictateCancel")}
-            data-tip={t("chat.dictateCancel")}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={voice.cancel}
-          >
-            <Icon name="x" cls="sm" />
-          </button>
-
-          <div className="voice-dock-stage">
-            {isListening ? (
-              <>
-                <span className="voice-pulse-dot" aria-hidden="true" />
-                {waveNode}
-                <span className="voice-dock-timer num">{formatDictationDuration(voice.elapsedMs)}</span>
-                <span className="sr-only">{statusText}</span>
-              </>
-            ) : (
-              <>
-                <span className="spin voice-dock-spin" aria-hidden="true" />
-                <span className="voice-dock-text">{statusText}</span>
-                {isTranscribing && voice.elapsedMs >= 1000 ? (
-                  <span className="voice-dock-timer num">{formatDictationDuration(voice.elapsedMs)}</span>
-                ) : null}
-              </>
-            )}
-          </div>
-
-          {isListening ? (
-            <button
-              type="button"
-              className="btn xs primary voice-dock-done"
-              aria-label={doneLabel}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={voice.finish}
-            >
-              <Icon name="check" cls="xs" />
-              <span>{doneLabel}</span>
-            </button>
-          ) : (
-            <span className="voice-dock-spacer" aria-hidden="true" />
-          )}
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div
       className={`composer-voice-status voice-dock${compact ? " is-compact" : ""}`}
-      data-state={voice.phase}
-      data-silence={voice.silenceWarning ? "true" : undefined}
-      role={isError ? "alert" : "status"}
-      aria-live="polite"
+      data-state={phase}
+      data-silence={quiet || undefined}
     >
-      <input
-        ref={audioFileInputRef}
-        type="file"
-        accept="audio/*"
-        hidden
-        style={{ display: "none" }}
-        tabIndex={-1}
-        aria-hidden="true"
-        onChange={(ev) => {
-          const file = ev.currentTarget.files?.[0];
-          ev.currentTarget.value = "";
-          if (file) voice.transcribeFile(file);
-        }}
-      />
-
-      <div
-        className="voice-dock-lead"
-        style={
-          isListening && voice.isStreaming && !voice.interimText
-            ? { borderInlineEnd: "none", paddingInlineEnd: 0 }
-            : undefined
-        }
-      >
-        {isListening ? (
-          <>
-            <span className="voice-pulse-dot" aria-hidden="true" />
-            {waveNode}
-            <span className="voice-dock-timer num">{formatDictationDuration(voice.elapsedMs)}</span>
-          </>
-        ) : isStarting || isTranscribing ? (
-          <>
-            <span className="spin voice-dock-spin" aria-hidden="true" />
-            {isTranscribing && voice.elapsedMs >= 1000 ? (
-              <span className="voice-dock-timer num">{formatDictationDuration(voice.elapsedMs)}</span>
+      {error ? (
+        <>
+          <div className="voice-dock-row">
+            <span className="voice-dock-text" role="alert">
+              {error.message}
+            </span>
+            {stopButton}
+            {cancel}
+          </div>
+          <div className="voice-dock-acts">
+            {error.canUploadFile ? (
+              <>
+                <input
+                  ref={audioFileInputRef}
+                  type="file"
+                  accept="audio/*"
+                  hidden
+                  tabIndex={-1}
+                  onChange={(event) => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = "";
+                    if (file) voice.transcribeFile(file);
+                  }}
+                />
+                <button type="button" className="btn sm" onClick={() => audioFileInputRef.current?.click()}>
+                  <Icon name="clip" cls="xs" />
+                  {t("chat.dictateUploadAudio")}
+                </button>
+              </>
             ) : null}
-          </>
-        ) : (
-          <span className="voice-dock-err-icon" aria-hidden="true">
-            <Icon name="info" cls="xs" />
-          </span>
-        )}
-      </div>
-
-      {statusText ? (
-        <span
-          ref={captionRef}
-          className={`voice-dock-text${isListening && voice.interimText ? " is-interim" : ""}`}
-          style={
-            isListening && voice.interimText
-              ? { overflowX: "auto", overflowY: "hidden", whiteSpace: "nowrap", textOverflow: "clip" }
-              : undefined
-          }
-        >
-          {statusText}
-        </span>
-      ) : null}
-
-      {!isError && targetBadge ? (
-        <span className="voice-dock-target" title={targetBadge}>
-          {voice.isRemoteTarget ? <Icon name="server" cls="xs" /> : null}
-          <span className="ell">{targetBadge}</span>
-        </span>
-      ) : null}
-
-      <div className="voice-dock-acts">
-        {isListening ? (
-          <>
-            <button
-              type="button"
-              className="voice-dock-cancel"
-              aria-label={t("chat.dictateCancel")}
-              data-tip={t("chat.dictateCancel")}
-              data-kbd={isVirtualKb ? undefined : "Esc"}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={voice.cancel}
-            >
-              <Icon name="x" cls="xs" />
-            </button>
-            <button
-              type="button"
-              className="btn xs primary voice-dock-done"
-              aria-label={doneLabel}
-              aria-keyshortcuts={voiceKbd ? formatChordText(voiceKbd) : undefined}
-              data-tip={doneLabel}
-              data-kbd={isVirtualKb ? undefined : voiceKbd}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={voice.finish}
-            >
-              <Icon name="check" cls="xs" />
-              <span>{doneLabel}</span>
-              {!compact && !isVirtualKb && voiceKbd ? (
-                <span aria-hidden="true">
-                  <Kbd k={voiceKbd} size="sm" />
-                </span>
-              ) : null}
-            </button>
-          </>
-        ) : isStarting || isTranscribing ? (
-          <button
-            type="button"
-            className="voice-dock-cancel"
-            aria-label={t("chat.dictateCancel")}
-            data-tip={t("chat.dictateCancel")}
-            data-kbd={isVirtualKb ? undefined : "Esc"}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={voice.cancel}
-          >
-            <Icon name="x" cls="xs" />
-          </button>
-        ) : isError && voice.error ? (
-          <>
-            {voice.error.canRetry ? (
+            {error.canOpenMicPermission ? (
               <button
                 type="button"
-                className="btn xs primary voice-dock-action"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={voice.retry}
-              >
-                <Icon name="reload" cls="xs" />
-                <span>{t("common.retry")}</span>
-              </button>
-            ) : null}
-            {voice.error.canUploadFile ? (
-              <button
-                type="button"
-                className={voice.error.canRetry ? "btn xs voice-dock-action" : "btn xs primary voice-dock-action"}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => audioFileInputRef.current?.click()}
-              >
-                <Icon name="clip" cls="xs" />
-                <span>{t("chat.dictateUploadAudio")}</span>
-              </button>
-            ) : null}
-            {voice.error.canOpenMicPermission ? (
-              <button
-                type="button"
-                className="btn xs voice-dock-action"
-                onMouseDown={(e) => e.preventDefault()}
+                className="btn sm"
                 onClick={() => {
                   voice.dismissError();
                   api.openSettings("systemPermissions", "sysPerm.microphone");
                 }}
               >
                 <Icon name="lock" cls="xs" />
-                <span>{t("voice.micPermissionLink")}</span>
+                {t("voice.micPermissionLink")}
               </button>
             ) : null}
-            {voice.error.canOpenSettings && !hideSettingsAction ? (
+            {error.canOpenSettings && !hideSettingsAction ? (
               <button
                 type="button"
-                className="btn xs voice-dock-action"
-                onMouseDown={(e) => e.preventDefault()}
+                className="btn sm"
                 onClick={() => {
                   voice.dismissError();
                   api.openSettings("voice", "voice.sttSection");
                 }}
               >
                 <Icon name="sliders" cls="xs" />
-                <span>{t("voice.title")}</span>
+                {t("voice.title")}
               </button>
             ) : null}
+            {!error.canUploadFile && (!error.canOpenSettings || error.canRetry) ? (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={voice.toggle}
+                data-tip={error.canRetry ? t("chat.dictateReplace") : undefined}
+              >
+                <Icon name="mic" cls="xs" />
+                {t("chat.dictateRecordAgain")}
+              </button>
+            ) : null}
+            {error.canRetry ? (
+              <button type="button" className="btn sm primary" onClick={voice.retry}>
+                <Icon name="reload" cls="xs" />
+                {t("common.retry")}
+              </button>
+            ) : null}
+          </div>
+        </>
+      ) : (
+        <>
+          {!inlinePreview && interimText ? (
+            <span ref={captionRef} className={`voice-dock-text${reviewing ? "" : " is-interim"}`}>
+              {interimText}
+            </span>
+          ) : null}
+          {voice.confirmation ? (
+            <span role="status" className="voice-dock-text">
+              {voice.confirmation}
+            </span>
+          ) : null}
+          {quiet ? (
+            <span role="status" className="voice-dock-text">
+              {t("chat.dictateSilenceHint")}
+            </span>
+          ) : null}
+          {details && voice.mode ? <span className="voice-dock-text">{routeLabel}</span> : null}
+          <div className="voice-dock-row">
+            {cancel}
+            {listening || busy ? (
+              <>
+                {!quiet ? (
+                  <span role="status" className="sr-only">
+                    {status}
+                  </span>
+                ) : null}
+                {listening && voice.hasMeter ? (
+                  <span className="voice-wave" aria-hidden="true">
+                    {BAR_SLOTS.map((slot, idx) => (
+                      <span
+                        key={slot.id}
+                        className="voice-wave-bar"
+                        style={
+                          {
+                            "--bar-level": Math.min(1, 0.16 + (levels[idx] ?? 0) * slot.weight).toFixed(3),
+                          } as React.CSSProperties
+                        }
+                      />
+                    ))}
+                  </span>
+                ) : listening ? (
+                  <span className="voice-dock-mic" aria-hidden="true">
+                    <Icon name="mic" />
+                  </span>
+                ) : null}
+                <span className="voice-dock-timer num" aria-hidden="true">
+                  {formatDictationDuration(voice.elapsedMs)}
+                </span>
+              </>
+            ) : null}
+            <span className="voice-dock-space" />
+            {voice.mode ? (
+              <button
+                type="button"
+                className="voice-dock-target"
+                aria-label={routeLabel}
+                data-tip={routeLabel}
+                aria-expanded={details}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setDetails(!details)}
+              >
+                <Icon
+                  name={browser ? "globe" : voice.usesCloud ? "cloud" : voice.isRemoteTarget ? "server" : "monitor"}
+                />
+                {voice.isRemoteTarget && voice.targetHostName ? (
+                  <span className="ell">{voice.targetHostName}</span>
+                ) : null}
+              </button>
+            ) : null}
+            {stopButton}
             <button
               type="button"
-              className="voice-dock-cancel"
-              aria-label={t("common.close")}
-              data-tip={t("common.close")}
+              className="voice-dock-done"
+              disabled={busy || (confirmAction && !confirmationReady)}
+              aria-label={busy ? status : doneLabel}
+              data-tip={busy ? status : doneLabel}
+              data-kbd={!isVirtualKb && listening ? voiceKbd : undefined}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={voice.dismissError}
+              onClick={listening ? voice.finish : voice.accept}
             >
-              <Icon name="x" cls="xs" />
+              {busy ? <span className="spin" aria-hidden="true" /> : <Icon name={reviewing ? "keyboard" : "check"} />}
+              {!listening && !busy ? <span>{doneLabel}</span> : null}
             </button>
-          </>
-        ) : null}
-      </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

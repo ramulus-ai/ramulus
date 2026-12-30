@@ -101,6 +101,37 @@ const liveFixtureFrame = (frameSeq: number) => ({
   payload: new Uint8Array([1]),
 });
 
+// DOM tests have no screen decoder. Give Live controls a painted frame
+// so slow interactions cannot race the viewer's first-frame timeout.
+function provideLiveFixtureFrame(
+  client: ReturnType<typeof createFixtureClient>,
+  drawImage = vi.fn(),
+  ready = Promise.resolve(),
+) {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    drawImage,
+  } as unknown as CanvasRenderingContext2D);
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1440, height: 900, close: vi.fn() }));
+  vi.spyOn(client.computer, "connectStream").mockImplementation((_id, callbacks) => {
+    let active = true;
+    void ready.then(() => {
+      if (!active) return;
+      callbacks.onTransportChange?.("local_ws");
+      callbacks.onFrame(liveFixtureFrame(1));
+    });
+    return {
+      transport: "local_ws",
+      sendControl: vi.fn(async () => {}),
+      sendPose: vi.fn(),
+      reconfigure: vi.fn(async () => {}),
+      requestIdr: vi.fn(async () => {}),
+      close: () => {
+        active = false;
+      },
+    };
+  });
+}
+
 function TestHarness({
   children,
   onReady,
@@ -362,11 +393,14 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     expect(configureSpy).toHaveBeenLastCalledWith(expect.objectContaining({ hardwareAcceleration: "prefer-software" }));
     expect(drawImage).toHaveBeenCalledTimes(drawsBeforeStall + 1);
 
-    // Decode completion can arrive a few milliseconds early in a 60 Hz
-    // interval. Present that frame immediately, then coalesce a true burst.
+    // The recovery keyframe is immediate. Align motion with the next refresh,
+    // then keep only the newest frame in a burst.
     now.mockReturnValue(639);
     act(() => push(14, 0));
+    expect(drawImage).toHaveBeenCalledTimes(drawsBeforeStall + 1);
+    present(639);
     expect(drawImage).toHaveBeenCalledTimes(drawsBeforeStall + 2);
+    expect(drawImage.mock.lastCall?.[0]).toMatchObject({ timestamp: 14000 });
     now.mockReturnValue(640);
     act(() => {
       push(15, 0);
@@ -378,10 +412,12 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     expect(drawImage).toHaveBeenCalledTimes(drawsBeforeStall + 3);
     expect(drawImage.mock.lastCall?.[0]).toMatchObject({ timestamp: 16000 });
 
-    // The following frame is due by decoder cadence, even though the last
-    // queued frame just drew in a refresh callback.
+    // Do not overwrite frame 16 three milliseconds into the same refresh.
     now.mockReturnValue(656);
     act(() => push(17, 0));
+    expect(drawImage).toHaveBeenCalledTimes(drawsBeforeStall + 3);
+    now.mockReturnValue(670);
+    present(670);
     expect(drawImage).toHaveBeenCalledTimes(drawsBeforeStall + 4);
     expect(drawImage.mock.lastCall?.[0]).toMatchObject({ timestamp: 17000 });
   });
@@ -2640,6 +2676,61 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     expect(open).not.toHaveBeenCalled();
   });
 
+  it("retains media across a brief event reconnect and immediately retires it on authorization loss", async () => {
+    const close = vi.fn();
+    const connect = vi.fn(() => ({
+      transport: "local_ws" as const,
+      sendControl: vi.fn(async () => {}),
+      sendPose: vi.fn(),
+      reconfigure: vi.fn(async () => {}),
+      requestIdr: vi.fn(async () => {}),
+      close,
+    }));
+    let host!: ShellApi["host"];
+    let refresh!: () => void;
+    function View() {
+      const [, update] = useState(0);
+      refresh = () => update((v) => v + 1);
+      return <ComputerTabView sessionId="cs-fx-1" />;
+    }
+    render(
+      <TestHarness
+        customizeClient={({ computer }) => {
+          vi.spyOn(computer, "connectStream").mockImplementation(connect);
+        }}
+        onReady={(api) => {
+          host = api.host;
+        }}
+      >
+        <View />
+      </TestHarness>,
+    );
+    await waitFor(() => expect(connect).toHaveBeenCalledOnce());
+    const state = host.getState();
+    const read = vi.spyOn(host, "getState");
+    const change = (connection: "live" | "reconnecting" | "unauthorized") => {
+      read.mockReturnValue({
+        ...state,
+        connection,
+        hostSources: state.hostSources?.map((s) => ({ ...s, connection })) ?? [],
+      });
+      act(refresh);
+    };
+    vi.useFakeTimers();
+    change("reconnecting");
+    act(() => vi.advanceTimersByTime(3000));
+    change("live");
+    expect(connect).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    change("reconnecting");
+    act(() => vi.advanceTimersByTime(8000));
+    expect(close).toHaveBeenCalledOnce();
+    change("live");
+    expect(connect).toHaveBeenCalledTimes(2);
+    change("unauthorized");
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
   it("ComputerTabView shows frosted .comp-reconnect-veil on stream error/close with Retry and renders human-readable telemetry", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
     let capturedCallbacks: Parameters<NonNullable<typeof client.computer>["connectStream"]>[1] | null = null;
@@ -3063,6 +3154,112 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       expect(subscriptions).toHaveLength(1);
     },
   );
+
+  it("recovers stale geometry on the same WebRTC track and releases held keys before pausing", async () => {
+    let device!: ReturnType<typeof createFixtureClient>["computer"];
+    let stream!: Parameters<ReturnType<typeof createFixtureClient>["computer"]["connectStream"]>[1];
+    const requestIdr = vi.fn(async () => {});
+    const sendControl = vi.fn(async (message: ComputerControlEnvelope) => {
+      if (message.type === "input" && message.action.kind === "wheel") {
+        throw Object.assign(new Error("Target resized"), { code: "stale_epoch" });
+      }
+    });
+    const { container } = render(
+      <TestHarness
+        customizeClient={({ computer }) => {
+          device = computer;
+          vi.spyOn(computer, "connectStream").mockImplementation((_id, callbacks) => {
+            stream = callbacks;
+            return {
+              transport: "webrtc",
+              sendControl,
+              sendPose: vi.fn(),
+              reconfigure: vi.fn(),
+              requestIdr,
+              close: vi.fn(),
+            };
+          });
+        }}
+      >
+        <ComputerTabView sessionId="cs-fx-1" />
+      </TestHarness>,
+    );
+    const takeover = await screen.findByRole("button", { name: "Take Over & Resolve" });
+    act(() => stream.onTransportChange?.("webrtc"));
+    const video = container.querySelector("video")!;
+    let present!: VideoFrameRequestCallback;
+    Object.defineProperties(video, {
+      srcObject: { value: null, writable: true },
+      play: { value: async () => {} },
+      requestVideoFrameCallback: {
+        value: (cb: VideoFrameRequestCallback) => {
+          present = cb;
+          return 1;
+        },
+      },
+      cancelVideoFrameCallback: { value: vi.fn() },
+      readyState: { value: 4 },
+      videoWidth: { value: 1440 },
+      videoHeight: { value: 900 },
+    });
+    const remote = { id: "remote-video" } as MediaStream;
+    const paint = () => act(() => present(performance.now(), {} as VideoFrameCallbackMetadata));
+    act(() => stream.onTrack?.({ kind: "video" } as MediaStreamTrack, remote));
+    paint();
+    fireEvent.click(takeover);
+    await screen.findByRole("toolbar", { name: "You have control" });
+    const surface = container.querySelector<HTMLElement>(".comp-gesture-surface")!;
+    vi.spyOn(surface, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1440, 900));
+    const updated = await device.getSession("cs-fx-1");
+    updated.target.geometryEpoch++;
+    vi.spyOn(device, "getSession").mockResolvedValue(updated);
+    const inspect = vi.spyOn(device, "inspect").mockResolvedValue({
+      sessionId: updated.id,
+      targetId: updated.targetId,
+      geometryEpoch: updated.target.geometryEpoch,
+      revision: 1,
+      appName: null,
+      screenshotMime: "image/jpeg",
+      screenshotBase64: "AA==",
+    });
+    vi.stubGlobal(
+      "Image",
+      class {
+        naturalWidth = 1440;
+        naturalHeight = 900;
+        onload?: () => void;
+        set src(_value: string) {
+          this.onload?.();
+        }
+      },
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.keyDown(surface, { key: "Shift", code: "ShiftLeft", shiftKey: true });
+    act(() => vi.advanceTimersByTime(350));
+    expect(requestIdr).toHaveBeenCalledWith("loss");
+    expect(video.srcObject).toBe(remote);
+    const wheel = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 81 });
+    Object.defineProperties(wheel, { clientX: { value: 720 }, clientY: { value: 450 } });
+    await act(async () => {
+      fireEvent(surface, wheel);
+    });
+    expect(video.srcObject).toBeNull();
+    expect(surface.classList.contains("is-interactive")).toBe(false);
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(inspect).toHaveBeenCalledOnce();
+    expect(requestIdr).toHaveBeenCalledWith("reconnect");
+    expect(video.srcObject).toBe(remote);
+    expect(surface.classList.contains("is-interactive")).toBe(false);
+    expect(sendControl.mock.calls.flatMap(([m]) => (m.type === "input" ? [m.action.kind] : []))).toEqual([
+      "key_down",
+      "wheel",
+      "key_up",
+    ]);
+    paint();
+    expect(surface.classList.contains("is-interactive")).toBe(true);
+    fireEvent.keyUp(surface, { key: "Shift", code: "ShiftLeft" });
+    expect(sendControl.mock.calls.filter(([m]) => m.type === "input")).toHaveLength(3);
+  });
 
   it("ComputerTabView clears pixels and deck thumbnails on terminal denial, ignores late packets and permits explicit retry", async () => {
     const subscriptions: Parameters<ReturnType<typeof createFixtureClient>["computer"]["connectStream"]>[1][] = [];
@@ -4125,13 +4322,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       resumeEvents = resolve;
     });
     let holdEvents = false;
-    // The DOM fixture has no screen decoder. Deliver one real frame event
-    // so slow model selection cannot race the viewer's first-frame timeout.
     const drawImage = vi.fn();
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-      drawImage,
-    } as unknown as CanvasRenderingContext2D);
-    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1440, height: 900, close: vi.fn() }));
     let api: ShellApi | undefined;
     let setSession!: (id: string) => void;
     function Stage() {
@@ -4153,20 +4344,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
               }
             };
           }
-          vi.spyOn(client.computer, "connectStream").mockImplementation((_id, callbacks) => {
-            const timer = setTimeout(() => {
-              callbacks.onTransportChange?.("local_ws");
-              callbacks.onFrame(liveFixtureFrame(1));
-            }, 0);
-            return {
-              transport: "local_ws",
-              sendControl: vi.fn(async () => {}),
-              sendPose: vi.fn(),
-              reconfigure: vi.fn(async () => {}),
-              requestIdr: vi.fn(async () => {}),
-              close: () => clearTimeout(timer),
-            };
-          });
+          provideLiveFixtureFrame(client, drawImage);
         }}
         onReady={(s) => {
           api = s;
@@ -4424,7 +4602,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
           at: Date.now(),
         }));
       fireEvent.change(field, { target: { value: "Point to the chart" } });
-      expect(!!within(panel).queryByText(/view changes and action results/)).toBe(continuous);
+      const notice = within(panel).getByText(/may resend earlier images/);
+      expect(notice.textContent?.includes("screen changes and action results")).toBe(continuous);
       fireEvent.click(send);
       expect(await within(panel).findByRole("alert")).toBeTruthy();
       fireEvent.click(send);
@@ -5438,6 +5617,10 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     const startLoopSpy = vi.fn();
     const stopLoopSpy = vi.fn();
     const upsertAnnotationsSpy = vi.fn();
+    let revealFrame!: () => void;
+    const firstFrame = new Promise<void>((resolve) => {
+      revealFrame = resolve;
+    });
     const emergencyStopSpy = vi.fn();
     let activeApi: ShellApi | null = null;
 
@@ -5486,6 +5669,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
           activeApi = api;
         }}
         customizeClient={(client) => {
+          provideLiveFixtureFrame(client, undefined, firstFrame);
           const origTransfer = client.computer.transferMode.bind(client.computer);
           client.computer.transferMode = async (id, req) => {
             transferSpy(id, req);
@@ -5574,6 +5758,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     expect(within(liveBar).getByText("Stop Live")).toBeTruthy();
     expect(engineStatus.getAttribute("data-runner-state")).toBe("listening");
     expect(within(engineStatus).getByText("Connecting")).toBeTruthy();
+    await act(async () => revealFrame());
+    await within(engineStatus).findByText("Sharing");
     expect(within(engineStatus).queryByText("Listening")).toBeNull();
     expect(engineStatus.getAttribute("aria-description")).toBe("Standard Live");
     expect(engineStatus.closest("button")).toBeNull();
@@ -5996,15 +6182,17 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     // The handoff strip starts compact. Use the same expand path as the operator.
     fireEvent.click(await screen.findByRole("button", { name: "Expand toolbar" }));
     const start = await screen.findByRole("button", { name: "Start Live" });
-    expect(screen.queryByRole("button", { name: "Microphone" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Turn on Live microphone" })).toBeNull();
     fireEvent.click(start);
     await screen.findByText("Sharing");
-    const mic = await screen.findByRole("button", { name: "Microphone" });
+    const mic = await screen.findByRole("button", { name: "Turn on Live microphone" });
     expect(getUserMedia).not.toHaveBeenCalled();
     expect(mic.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(mic);
     await waitFor(() => expect(mic.getAttribute("aria-pressed")).toBe("true"));
     expect(mic.getAttribute("data-state")).toBe("listening");
+    expect(mic.getAttribute("aria-label")).toBe("Mute Live microphone");
+    expect(mic.querySelectorAll(".comp-voice-trace i")).toHaveLength(7);
     const socket = createdSockets.find((s) => s.url.includes("computerSessionId=cs-fx-1"));
     expect(socket).toBeDefined();
     sendControl.mockClear();
@@ -6078,6 +6266,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       expect.any(String),
     );
     expect(screen.getByTestId("computer-live-whisper").textContent).toBe("Which button?");
+    expect(screen.getByTestId("computer-live-whisper").getAttribute("data-source")).toBe("user");
     act(() => {
       for (const text of ["Show the next row", "Show the next row"])
         socket?.onmessage?.({ data: JSON.stringify({ type: "final", text }) });
@@ -6118,7 +6307,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     await screen.findByText("Sharing");
     expect(screen.queryByTestId("computer-live-whisper")).toBeNull();
     expect(getUserMedia).toHaveBeenCalledTimes(1);
-    const newMic = screen.getByRole("button", { name: "Microphone" });
+    const newMic = screen.getByRole("button", { name: "Turn on Live microphone" });
     fireEvent.click(newMic);
     await waitFor(() => expect(newMic.getAttribute("aria-pressed")).toBe("true"));
     const last = pendingReceipt();

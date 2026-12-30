@@ -93,7 +93,7 @@ function WorkerActions({ companion, worker, onSend, onStop, close }: WorkerCardP
       }}
     >
       <div className="companion-worker-head">
-        <CompanionWorkAvatar companion={owner ?? companion} status={status} size={34} />
+        <CompanionWorkAvatar companion={owner ?? companion} status={status} showMark={false} size={34} />
         <div className="grow">
           <strong>{worker.title}</strong>
           <WorkerStatus status={status} />
@@ -165,7 +165,7 @@ export function WorkerActionsButton({ variant, ...props }: WorkerCardProps & { v
   return (
     <button
       type="button"
-      className={variant === "chat" ? "ibtn companion-worker-more" : variant === "panel" ? "ibtn sm" : "btn xs"}
+      className={variant === "chat" ? "ibtn companion-worker-more" : variant === "panel" ? "ibtn sm" : "btn sm"}
       aria-haspopup="dialog"
       aria-label={label}
       data-tip={variant === "matter" ? undefined : label}
@@ -179,8 +179,8 @@ export function WorkerActionsButton({ variant, ...props }: WorkerCardProps & { v
         })
       }
     >
-      <Icon name={variant === "chat" ? "more" : "reply"} cls={variant === "chat" ? "sm" : "xs"} />
-      {variant === "matter" ? label : null}
+      <Icon name={variant === "chat" ? "more" : "reply"} cls={variant === "panel" ? "xs" : "sm"} />
+      {variant === "matter" ? <span>{label}</span> : null}
     </button>
   );
 }
@@ -194,7 +194,7 @@ export function CompanionWorkerCard(props: WorkerCardProps) {
   const status = workerDisplayStatus(worker);
   const label = (
     <>
-      <CompanionWorkAvatar companion={props.companion} status={status} />
+      <CompanionWorkAvatar companion={props.companion} status={status} showMark={false} />
       <span className="companion-worker-copy">
         <span className="companion-worker-name ell" title={title}>
           {title}

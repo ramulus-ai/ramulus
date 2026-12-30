@@ -8,7 +8,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function viewer(hz: 60 | 90 | 120 | null) {
+function viewer(hz: 60 | 90 | 120 | null, remote = false) {
   const sent: Uint8Array[] = [];
   const callbacks: (() => void)[] = [];
   const socket = {
@@ -19,7 +19,7 @@ function viewer(hz: 60 | 90 | 120 | null) {
       callbacks.push(done);
     },
   };
-  const frames = new BrowserSocketFrames(socket as unknown as WebSocket);
+  const frames = new BrowserSocketFrames(socket as unknown as WebSocket, remote);
   frames.setRate(hz);
   return { frames, sent, socket, callbacks };
 }
@@ -33,6 +33,19 @@ function frame(seq: number): BrowserScreencastFrame {
     dataBase64: Buffer.from([seq]).toString("base64"),
   };
 }
+
+it("keeps a smaller pending write budget for a paired socket", () => {
+  const local = viewer(null);
+  const paired = viewer(null, true);
+  local.socket.bufferedAmount = paired.socket.bufferedAmount = 100_000;
+  expect(local.frames.push(frame(1))).toBe(true);
+  expect(paired.frames.push(frame(1))).toBe(false);
+  paired.frames.push(frame(2));
+  paired.frames.push(frame(3));
+  paired.socket.bufferedAmount = 0;
+  paired.callbacks[0]!();
+  expect(paired.sent.map((packet) => packet[8])).toEqual([1, 3]);
+});
 
 it("shares framing, defers conversion and sends the most recent JPEG when only the slow viewer drains", () => {
   vi.useFakeTimers();

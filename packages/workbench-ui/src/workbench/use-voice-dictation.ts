@@ -8,7 +8,7 @@
 // - Diagnoses insecure HTTP, missing model/engine, denied mic, and Chrome cloud `network` errors cleanly
 // - Offers audio-file upload/capture fallback even when plain HTTP blocks live getUserMedia
 import type { VoiceTranscribeResult } from "@ramulus/core";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostStore } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -26,6 +26,7 @@ import {
 import { startCloudLiveDictation } from "./cloud-live-dictation.ts";
 import { type IncrementalDictation, startIncrementalDictation } from "./incremental-dictation.ts";
 import { startLiveDictation } from "./live-dictation.ts";
+import { joinSpeech } from "./speech-text.ts";
 import { useStreamHidden } from "./use-now.ts";
 import { stopSpeechIfActive } from "./voice-player.ts";
 import {
@@ -37,11 +38,14 @@ import {
   type VoiceHostCandidate,
 } from "./voice-stt-router.ts";
 
-export type VoiceDictationPhase = "idle" | "starting" | "listening" | "transcribing" | "error";
+export type VoiceDictationPhase =
+  "idle" | "confirming" | "starting" | "listening" | "transcribing" | "review" | "error";
 
 export type VoiceDictationErrorCode =
   | "insecure_context"
   | "no_model"
+  | "cloud_not_configured"
+  | "browser_unavailable"
   | "no_engine"
   | "mic_denied"
   | "host_offline"
@@ -82,6 +86,8 @@ export interface VoiceDictationOptions {
   computerSessionId?: string | undefined;
   /** Called immediately when Host VAD emits a `barge_in` event on the streaming voice channel. */
   onBargeIn?: ((event: VoiceBargeInEvent) => void) | undefined;
+  /** A remote keyboard must show the recognized text before sending input. */
+  reviewBeforeInput?: boolean;
   onCommitText: (text: string, meta?: VoiceTranscribeResult | { engine: "os_dictation" }) => void;
 }
 
@@ -92,6 +98,10 @@ export interface VoiceDictationController {
   targetModelLabel: string | null;
   isRemoteTarget: boolean;
   elapsedMs: number;
+  hasMeter?: boolean;
+  usesCloud?: boolean;
+  confirmation?: string | undefined;
+  accept?: () => void;
   meter: ReturnType<typeof createVoiceMeter>;
   interimText: string;
   isStreaming: boolean;
@@ -193,6 +203,7 @@ interface OsRecognitionSession {
   Ctor: SpeechRecognitionCtor;
   prefLang: string;
   sessionId: number;
+  confirmed: string;
   lastInterim: string;
   rapidEnds: number[];
   restartTimer: number | null;
@@ -334,6 +345,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     prewarm = true,
     streaming = false,
     computerSessionId,
+    reviewBeforeInput = false,
     onBargeIn,
     onCommitText,
   } = options;
@@ -346,6 +358,9 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   const [targetHostName, setTargetHostName] = useState<string | null>(null);
   const [targetModelLabel, setTargetModelLabel] = useState<string | null>(null);
   const [isRemoteTarget, setIsRemoteTarget] = useState(false);
+  const [usesCloud, setUsesCloud] = useState(false);
+  const [confirmation, setConfirmation] = useState<string>();
+  const pendingAction = useRef<(() => void) | null>(null);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [meter] = useState(createVoiceMeter);
   const [interimText, setInterimText] = useState("");
@@ -577,6 +592,13 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   );
 
   const resetVisuals = useCallback(() => {
+    pendingAction.current = null;
+    setConfirmation(undefined);
+    setUsesCloud(false);
+    setTargetHostName(null);
+    setTargetModelLabel(null);
+    setIsRemoteTarget(false);
+    hasRealMeterRef.current = false;
     meter.update();
     setInterimText("");
     setIsStreaming(false);
@@ -585,7 +607,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   }, [meter]);
 
   // Pre-warm Host voice status so clicking Mic starts synchronously inside user activation (critical for Safari/iOS/remote).
-  const hidden = useStreamHidden(prewarm && !disabled && !streaming);
+  const hidden = useStreamHidden(!streaming && (prewarm || phase !== "idle"));
   useEffect(() => {
     if (!prewarm || disabled || hidden) return;
     const scope = { hostStore, workspaceId, hostId, hostKey };
@@ -628,8 +650,8 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     api.platform.kind,
   ]);
 
-  // Clean up on unmount.
-  useEffect(() => {
+  // Retire callbacks synchronously when the visible editor goes away.
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -640,21 +662,19 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
 
   // Reset active session when switching composer target tab.
   const prevTargetKeyRef = useRef(targetKey);
-  useEffect(() => {
-    if (prevTargetKeyRef.current === targetKey) return;
+  useLayoutEffect(() => {
+    const offscreen = !streaming && (disabled || hidden);
+    if (prevTargetKeyRef.current === targetKey && (!offscreen || phase === "idle")) return;
     prevTargetKeyRef.current = targetKey;
     sessionSeqRef.current += 1;
     cleanupHardware(true);
     retainedRef.current = null;
     setPhase("idle");
     setMode(null);
-    setTargetHostName(null);
-    setTargetModelLabel(null);
-    setIsRemoteTarget(false);
     setElapsedMs(0);
     setError(null);
     resetVisuals();
-  }, [cleanupHardware, resetVisuals, targetKey]);
+  }, [cleanupHardware, resetVisuals, targetKey, disabled, hidden, phase, streaming]);
 
   // Tick elapsed timer & silence detection while listening, and keep Screen Wake Lock alive.
   useEffect(() => {
@@ -702,6 +722,26 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     setPhase("error");
     setSilenceWarning(false);
   }, []);
+
+  const deliver = useCallback(
+    (text: string, meta: Parameters<VoiceDictationOptions["onCommitText"]>[1]) => {
+      setPhase("idle");
+      setMode(null);
+      resetVisuals();
+      if (reviewBeforeInput) {
+        setInterimText(text);
+        setPhase("review");
+        pendingAction.current = () => {
+          resetVisuals();
+          setPhase("idle");
+          onCommitRef.current(text, meta);
+        };
+      } else {
+        onCommitRef.current(text, meta);
+      }
+    },
+    [resetVisuals, reviewBeforeInput],
+  );
 
   const submitRecording = useCallback(
     (rec: RetainedRecording, sessionId: number, dictation?: IncrementalDictation | null) => {
@@ -766,12 +806,9 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
             return;
           }
           retainedRef.current = null;
-          onCommitRef.current(text, res);
+          deliver(text, res);
           triggerHaptic(api.platform, api.ui, "light");
-          setPhase("idle");
-          setMode(null);
           setElapsedMs(0);
-          resetVisuals();
         })
         .catch((err) => {
           if (!mountedRef.current || sessionSeqRef.current !== sessionId) return;
@@ -798,7 +835,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           });
         });
     },
-    [api.platform, api.ui, failWith, resetVisuals, t],
+    [api.platform, api.ui, deliver, failWith, resetVisuals, t],
   );
 
   const startBrowserRecognition = useCallback(
@@ -808,6 +845,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
         Ctor,
         prefLang,
         sessionId,
+        confirmed: "",
         lastInterim: "",
         rapidEnds: [],
         restartTimer: null,
@@ -839,15 +877,17 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
                   committedCount = i + 1;
                 }
               } else {
-                interim += (interim ? " " : "") + transcript;
+                interim = joinSpeech(interim, transcript);
               }
             }
             if (finals.length > 0) {
               hadVoiceActivityRef.current = true;
-              onCommitRef.current(finals.join(" "), { engine: "os_dictation" });
+              const phrase = finals.reduce(joinSpeech, "");
+              if (computerSessionIdRef.current) onCommitRef.current(phrase, { engine: "os_dictation" });
+              else osSession.confirmed = joinSpeech(osSession.confirmed, phrase);
             }
             osSession.lastInterim = interim;
-            setInterimText(interim);
+            setInterimText(joinSpeech(osSession.confirmed, interim));
           };
 
           rec.onerror = (ev) => {
@@ -860,7 +900,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
             if (code === "not-allowed" || code === "service-not-allowed") {
               failWith({
                 code: "mic_denied",
-                message: t("chat.dictateMicDenied"),
+                message: t(api.platform.kind === "web" ? "chat.dictateSiteDenied" : "chat.dictateMicDenied"),
                 canRetry: false,
                 canUploadFile: false,
                 canOpenSettings: false,
@@ -898,11 +938,11 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
             if (osSession.lastInterim) {
               const trailing = osSession.lastInterim.trim();
               osSession.lastInterim = "";
-              setInterimText("");
               if (trailing && !computerSessionIdRef.current) {
                 hadVoiceActivityRef.current = true;
-                onCommitRef.current(trailing, { engine: "os_dictation" });
+                osSession.confirmed = joinSpeech(osSession.confirmed, trailing);
               }
+              setInterimText(osSession.confirmed);
             }
 
             // Browsers (especially Safari/iOS/mobile Chrome) fire `onend` after natural pauses even when
@@ -924,6 +964,10 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
 
             osSession.active = false;
             if (osSessionRef.current === osSession) osSessionRef.current = null;
+            if (osSession.confirmed) {
+              deliver(osSession.confirmed, { engine: "os_dictation" });
+              return;
+            }
             setPhase("idle");
             setMode(null);
             resetVisuals();
@@ -952,7 +996,9 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           osSession.active = false;
           if (osSessionRef.current === osSession) osSessionRef.current = null;
           if (mountedRef.current && sessionSeqRef.current === sessionId) {
-            if (isRestart) {
+            if (isRestart && osSession.confirmed) {
+              deliver(osSession.confirmed, { engine: "os_dictation" });
+            } else if (isRestart) {
               setPhase("idle");
               setMode(null);
               resetVisuals();
@@ -960,7 +1006,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
               failWith({
                 code: isMicPermissionDenied(err) ? "mic_denied" : "transcribe_failed",
                 message: isMicPermissionDenied(err)
-                  ? t("chat.dictateMicDenied")
+                  ? t(api.platform.kind === "web" ? "chat.dictateSiteDenied" : "chat.dictateMicDenied")
                   : t("chat.dictateFailed", { message: formatUserError(err, t) }),
                 canRetry: false,
                 canUploadFile: false,
@@ -975,7 +1021,30 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
 
       return launchSegment(false);
     },
-    [api.platform, api.ui, failWith, resetVisuals, t],
+    [api.platform, api.ui, deliver, failWith, resetVisuals, t],
+  );
+
+  // Ask before an automatic choice sends audio to another service. The
+  // second gesture also gives us a fresh audio context on mobile Safari.
+  const askToUse = useCallback((message: string, start: () => void) => {
+    pendingAction.current = () => {
+      setConfirmation(undefined);
+      setPhase("starting");
+      start();
+    };
+    setConfirmation(message);
+    setPhase("confirming");
+  }, []);
+
+  const hostNotice = useCallback(
+    (plan: Extract<ResolvedVoicePlan, { kind: "host_model" }>) => {
+      if (streaming) return;
+      if (plan.readiness.usesCloud && plan.readiness.provider === "auto") {
+        return t("chat.dictateAskCloud", { service: plan.readiness.cloudPreset ?? t("voice.cloud.externalMode") });
+      }
+      if (plan.borrowed && !plan.candidate.local) return t("chat.dictateAskHost", { host: plan.candidate.label });
+    },
+    [streaming, t],
   );
 
   const startHostAudioCapture = useCallback(
@@ -1019,6 +1088,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
         ? shortModelName(plan.readiness.cloudModel)
         : shortModelName(plan.readiness.activeModel?.id);
       const language = plan.readiness.language || "auto";
+      setUsesCloud(plan.readiness.usesCloud);
       setTargetHostName(plan.candidate.label || null);
       setTargetModelLabel(modelLabel);
       setIsRemoteTarget(!plan.candidate.local);
@@ -1031,7 +1101,9 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
             audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
           });
         } catch (constraintErr) {
-          if (isMicPermissionDenied(constraintErr)) throw constraintErr;
+          if (isMicPermissionDenied(constraintErr) || !mountedRef.current || sessionSeqRef.current !== sessionId) {
+            throw constraintErr;
+          }
           stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         }
       } catch (err) {
@@ -1039,13 +1111,18 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
         if (!mountedRef.current || sessionSeqRef.current !== sessionId) return;
         const speechCtor = getBrowserSpeechRecognitionCtor(api.platform.kind);
         if (plan.readiness.provider === "auto" && speechCtor && !isMicPermissionDenied(err)) {
-          startBrowserRecognition(speechCtor, language, sessionId);
+          const start = () => {
+            setUsesCloud(false);
+            startBrowserRecognition(speechCtor, language, sessionId);
+          };
+          if (streaming) start();
+          else askToUse(t("chat.dictateAskBrowser"), start);
           return;
         }
         failWith({
           code: isMicPermissionDenied(err) ? "mic_denied" : "transcribe_failed",
           message: isMicPermissionDenied(err)
-            ? t("chat.dictateMicDenied")
+            ? t(api.platform.kind === "web" ? "chat.dictateSiteDenied" : "chat.dictateMicDenied")
             : t("chat.dictateFailed", { message: formatUserError(err, t) }),
           canRetry: false,
           canUploadFile: false,
@@ -1425,7 +1502,8 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
         const model = plan.readiness.activeModel;
         if (plan.readiness.usesCloud && plan.candidate.client.previewVoiceDictation) {
           const show = (text: string) => {
-            if (mountedRef.current && sessionSeqRef.current === sessionId) setInterimText(text);
+            if (mountedRef.current && sessionSeqRef.current === sessionId && (text || phaseRef.current === "listening"))
+              setInterimText(text);
           };
           const cloudDictation = startCloudLiveDictation({
             client: plan.candidate.client,
@@ -1444,7 +1522,8 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           plan.candidate.client.getRouteKind?.() !== "relay"
         ) {
           const show = (text: string) => {
-            if (mountedRef.current && sessionSeqRef.current === sessionId) setInterimText(text);
+            if (mountedRef.current && sessionSeqRef.current === sessionId && (text || phaseRef.current === "listening"))
+              setInterimText(text);
           };
           const live = plan.status.livePreviewReady && /^(auto|zh|en)(-|$)/i.test(language);
           const liveDictation = live ? startLiveDictation(plan.candidate.client, language, model.id, show) : null;
@@ -1513,6 +1592,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           });
         };
         recorder.onstop = () => {
+          if (!mountedRef.current || sessionSeqRef.current !== sessionId) return;
           const stoppedStream = mediaStreamRef.current;
           mediaStreamRef.current = null;
           mediaRecorderRef.current = null;
@@ -1523,7 +1603,6 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
 
           const captured = chunks.slice();
           chunks.length = 0;
-          if (!mountedRef.current || sessionSeqRef.current !== sessionId) return;
           const effectiveMime = recorder.mimeType || preferredMime || "audio/webm";
           const audioBlob = new Blob(captured, { type: effectiveMime });
           if (audioBlob.size === 0) {
@@ -1573,6 +1652,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     },
     [
       api.overlays,
+      askToUse,
       api.platform,
       api.ui,
       attachTrackEndedGuard,
@@ -1592,6 +1672,20 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   const reportUnavailablePlan = useCallback(
     (plan: Extract<ResolvedVoicePlan, { kind: "unavailable" }>) => {
       const hostLabel = plan.primary?.label;
+      if (plan.reason === "cloud_not_configured" || plan.reason === "browser_unavailable") {
+        failWith({
+          code: plan.reason,
+          message: t(
+            plan.reason === "browser_unavailable" ? "chat.dictateBrowserUnavailable" : "chat.dictateCloudSetup",
+          ),
+          canRetry: false,
+          canOpenSettings: true,
+          canUploadFile: false,
+          canOpenMicPermission: false,
+          ...(plan.primary?.key ? { targetHostKey: plan.primary.key } : {}),
+        });
+        return;
+      }
       if (plan.reason === "host_offline") {
         failWith({
           code: "host_offline",
@@ -1630,12 +1724,14 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   );
 
   const begin = useCallback(() => {
-    if (disabled || phaseRef.current === "starting" || phaseRef.current === "transcribing") return;
+    if (disabled || hidden || (phaseRef.current !== "idle" && phaseRef.current !== "error")) return;
 
     const sessionId = ++sessionSeqRef.current;
     cleanupHardware(true);
     retainedRef.current = null;
     setError(null);
+    setMode(null);
+    setElapsedMs(0);
     resetVisuals();
 
     const hasMicApi = typeof navigator !== "undefined" && typeof navigator.mediaDevices?.getUserMedia === "function";
@@ -1666,15 +1762,34 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
       hasBrowserSpeech: Boolean(speechCtor),
     });
 
-    if (warmPlan?.kind === "os_dictation" && speechCtor) {
+    const startPlan = (plan: ResolvedVoicePlan) => {
+      if (!mountedRef.current || sessionSeqRef.current !== sessionId) {
+        closeAudioContextQuietly(preAudioCtx);
+        return;
+      }
+      if (plan.kind === "host_model") {
+        const notice = hostNotice(plan);
+        if (notice) {
+          closeAudioContextQuietly(preAudioCtx);
+          askToUse(notice, () => void startHostAudioCapture(plan, createUnlockedAudioContext(), sessionId));
+        } else {
+          setPhase("starting");
+          void startHostAudioCapture(plan, preAudioCtx, sessionId);
+        }
+        return;
+      }
       closeAudioContextQuietly(preAudioCtx);
-      startBrowserRecognition(speechCtor, warmPlan.language, sessionId);
-      return;
-    }
+      if (plan.kind === "os_dictation" && speechCtor) {
+        const start = () => startBrowserRecognition(speechCtor, plan.language, sessionId);
+        if (streaming || plan.status?.config.sttProvider === "os_dictation") start();
+        else askToUse(t("chat.dictateAskBrowser"), start);
+      } else if (plan.kind === "unavailable") {
+        reportUnavailablePlan(plan);
+      }
+    };
 
-    if (warmPlan?.kind === "host_model") {
-      setPhase("starting");
-      void startHostAudioCapture(warmPlan, preAudioCtx, sessionId);
+    if (warmPlan && warmPlan.kind !== "unavailable") {
+      startPlan(warmPlan);
       return;
     }
 
@@ -1687,34 +1802,12 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
       hostKey,
       hasBrowserSpeech: Boolean(speechCtor),
       force: warmPlan?.kind === "unavailable",
-    }).then((plan) => {
-      if (!mountedRef.current || sessionSeqRef.current !== sessionId) {
-        closeAudioContextQuietly(preAudioCtx);
-        return;
-      }
-      if (plan.kind === "host_model") {
-        void startHostAudioCapture(plan, preAudioCtx, sessionId);
-        return;
-      }
-      closeAudioContextQuietly(preAudioCtx);
-      if (plan.kind === "os_dictation" && speechCtor) {
-        startBrowserRecognition(speechCtor, plan.language, sessionId);
-        return;
-      }
-      if (plan.kind === "unavailable") {
-        reportUnavailablePlan(plan);
-      } else {
-        failWith({
-          code: "no_model",
-          message: t("chat.dictateUnavailable"),
-          canRetry: false,
-          canUploadFile: false,
-          canOpenSettings: true,
-          canOpenMicPermission: false,
-        });
-      }
-    });
+    }).then(startPlan);
   }, [
+    askToUse,
+    hostNotice,
+    hidden,
+    streaming,
     api.platform.kind,
     cleanupHardware,
     disabled,
@@ -1858,11 +1951,6 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           window.clearTimeout(osSess.restartTimer);
           osSess.restartTimer = null;
         }
-        const trailing = osSess.lastInterim.trim();
-        osSess.lastInterim = "";
-        if (trailing && !computerSessionIdRef.current) {
-          onCommitRef.current(trailing, { engine: "os_dictation" });
-        }
       }
       const rec = speechRecRef.current;
       speechRecRef.current = null;
@@ -1876,9 +1964,23 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           // ignore
         }
       }
-      setPhase("idle");
-      setMode(null);
-      resetVisuals();
+      const text = osSess && joinSpeech(osSess.confirmed, osSess.lastInterim.trim());
+      if (text && !computerSessionIdRef.current) {
+        deliver(text, { engine: "os_dictation" });
+      } else if (!computerSessionIdRef.current) {
+        failWith({
+          code: "empty_transcript",
+          message: t("chat.dictateEmptyTranscript"),
+          canRetry: false,
+          canOpenSettings: false,
+          canUploadFile: false,
+          canOpenMicPermission: false,
+        });
+      } else {
+        setPhase("idle");
+        setMode(null);
+        resetVisuals();
+      }
       return;
     }
 
@@ -1891,6 +1993,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     api.ui,
     cleanupHardware,
     detachTrackEndedGuard,
+    deliver,
     failWith,
     releaseWakeLock,
     resetVisuals,
@@ -1963,20 +2066,30 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           if (plan.kind === "unavailable") reportUnavailablePlan(plan);
           return;
         }
-        submitRecording(
-          {
-            blob: file,
-            mime: file.type || "audio/wav",
-            fileName: file.name || "recording.wav",
-            language: plan.readiness.language || "auto",
-            candidate: plan.candidate,
-            modelLabel: shortModelName(plan.readiness.activeModel?.id),
-          },
-          sessionId,
-        );
+        const start = () => {
+          setUsesCloud(plan.readiness.usesCloud);
+          submitRecording(
+            {
+              blob: file,
+              mime: file.type || "audio/wav",
+              fileName: file.name || "recording.wav",
+              language: plan.readiness.language || "auto",
+              candidate: plan.candidate,
+              modelLabel: shortModelName(
+                plan.readiness.usesCloud ? plan.readiness.cloudModel : plan.readiness.activeModel?.id,
+              ),
+            },
+            sessionId,
+          );
+        };
+        const notice = hostNotice(plan);
+        if (notice) askToUse(notice, start);
+        else start();
       });
     },
     [
+      askToUse,
+      hostNotice,
       cleanupHardware,
       disabled,
       hostId,
@@ -2020,6 +2133,14 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     elapsedMs,
     meter,
     interimText,
+    hasMeter: hasRealMeterRef.current,
+    usesCloud,
+    confirmation,
+    accept: () => {
+      const action = pendingAction.current;
+      pendingAction.current = null;
+      if (!disabled && !hidden) action?.();
+    },
     isStreaming,
     bargeInActive,
     silenceWarning,

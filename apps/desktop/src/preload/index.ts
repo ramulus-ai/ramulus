@@ -117,10 +117,18 @@ export interface RamulusDesktopBrowserBridge {
 }
 
 export interface QuickEntryVoiceTranscribeResult {
+  confirmService?: string;
   ok: boolean;
   text?: string;
   modelLabel?: string | null;
-  code?: "host_offline" | "no_model" | "no_engine" | "empty_audio" | "empty_transcript" | "transcribe_failed";
+  code?:
+    | "host_offline"
+    | "no_model"
+    | "no_engine"
+    | "provider_unavailable"
+    | "empty_audio"
+    | "empty_transcript"
+    | "transcribe_failed";
   message?: string;
 }
 
@@ -133,6 +141,7 @@ export interface RamulusQuickEntryBridge {
   close(): Promise<void>;
   snapScreen(): Promise<DesktopScreenCaptureResult | null>;
   transcribeAudio(input: {
+    confirmedService?: string;
     audio: Uint8Array;
     mime: string;
     fileName: string;

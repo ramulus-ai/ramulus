@@ -160,7 +160,7 @@ function MatterTaskDialog({
   };
 
   return (
-    <div className="wiz-form">
+    <div className="wiz-form companion-task-form">
       <div className="wiz-body">
         <WizardSection title={t("common.name")}>
           <input

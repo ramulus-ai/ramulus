@@ -396,6 +396,20 @@ export function ComputerStageView({
   const viewing = !isHidden && !!session && !sessionClosed;
   const viewerAvailable = canView && viewing && hostConnection === "live" && !stopped;
   const streamActive = viewerAvailable && !pageHidden;
+  // The event feed and the media socket recover independently. Keep the
+  // existing viewer through a brief SSE gap while controls remain paused.
+  const [connectedView, setConnectedView] = useState<string | null>(null);
+  const retainingMedia =
+    hostConnection === "reconnecting" && canView && viewing && !pageHidden && !stopped && connectedView === viewKey;
+  useEffect(() => {
+    if (!retainingMedia) {
+      setConnectedView(streamActive ? viewKey : null);
+      return;
+    }
+    const deadline = setTimeout(() => setConnectedView(null), 8_000);
+    return () => clearTimeout(deadline);
+  }, [retainingMedia, streamActive, viewKey]);
+  const mediaActive = streamActive || retainingMedia;
   const livePicture = streamActive && streamStatus === "live" && pictureFitsTarget;
   const isLiveSession = session?.mode === "live";
   const projectedLeaseId = session?.controller.kind === "human" ? session.controller.leaseId : null;
@@ -875,7 +889,7 @@ export function ComputerStageView({
   // biome-ignore lint/correctness/useExhaustiveDependencies: streamEpoch forces manual stream reconnection
   useEffect(() => {
     setLiveRttMs(null);
-    if (!streamActive) return;
+    if (!mediaActive) return;
     setLiveFps(0);
     canvasRef.current?.mergeTelemetry({ rttMs: null });
     let active = true;
@@ -900,8 +914,15 @@ export function ComputerStageView({
         setStreamStatus("reconnecting");
       },
       refreshAfterInput: () => {
-        if (!active || !refreshLiveWindow.current || !playbackReadyRef.current) return;
-        void streamRef.current?.reconfigure({ roi: { nx: 0, ny: 0, nw: 1, nh: 1 } }).catch(() => {});
+        const media = streamRef.current;
+        if (!active || !media || !playbackReadyRef.current) return;
+        if (refreshLiveWindow.current) {
+          void media.reconfigure({ roi: { nx: 0, ny: 0, nw: 1, nh: 1 } }).catch(() => {});
+        } else if (media.transport === "webrtc" || (media.transport === "relay_abr" && !media.relayLite)) {
+          // Static video is normal. Only ask for a fresh picture if an
+          // interaction was followed by silence, without pausing input.
+          void media.requestIdr("loss").catch(() => {});
+        }
       },
       requestKeyframe: () => {
         const media = streamRef.current;
@@ -973,6 +994,7 @@ export function ComputerStageView({
     frameRecovery.current = recovery;
     recovery.wait();
     function pausePlayback(keepVideo = false) {
+      if (playbackReadyRef.current) gestureRef.current?.releaseHeldInput();
       playbackReadyRef.current = false;
       liveInput.release();
       if (!keepVideo) video = null;
@@ -1207,7 +1229,7 @@ export function ComputerStageView({
     preferVideoTrack,
     sessionId,
     settings.advanced.transportLock,
-    streamActive,
+    mediaActive,
     streamEpoch,
     targetId,
     targetKind,
@@ -1267,7 +1289,8 @@ export function ComputerStageView({
       if (action.kind === "pointer_move" && targetKind === "window") return;
       const dispatch = (leaseId: string, action: ComputerInputAction) => {
         if (conn !== streamRef.current || !playbackReadyRef.current) return;
-        if (refreshLiveWindow.current && action.kind !== "pointer_move") frameRecovery.current?.afterInput();
+        if (action.kind !== "pointer_move" && (refreshLiveWindow.current || conn.transport !== "local_ws"))
+          frameRecovery.current?.afterInput();
         void conn
           .sendControl({
             type: "input",
@@ -1991,7 +2014,8 @@ export function ComputerStageView({
     },
   });
   const imeVoice = useVoiceDictation({
-    targetKey: canDictate && imePillOpen ? `computer-ime:${sessionId}` : "inactive",
+    reviewBeforeInput: true,
+    targetKey: canDictate && imePillOpen ? `computer-ime:${sessionId}:${session?.targetId}` : "inactive",
     workspaceId: session?.workspaceId ?? undefined,
     hostKey: hostSource?.key,
     disabled: !canDictate || !imePillOpen,
@@ -2260,21 +2284,22 @@ export function ComputerStageView({
       : t(`computer.liveBar.state.${liveRunnerState}`);
   const liveEngineTier: "standard" | "realtime" =
     liveLoop?.effectiveProvider && liveLoop.effectiveProvider !== "standard_agent" ? "realtime" : "standard";
-  const liveVoiceStatus =
-    voice.phase === "starting"
-      ? t("chat.dictateStarting")
-      : voice.phase === "transcribing"
-        ? t("chat.dictateTranscribing")
-        : voice.phase === "error"
-          ? localVoice.error?.message || t("computer.liveBar.state.error")
-          : null;
+  const micOpen = voice.phase === "listening";
+  const micMetered = micOpen && (realtimeAudio || Boolean(localVoice.hasMeter));
+  const micPending = voice.phase === "starting";
+  const transcribing = voice.phase === "transcribing";
+  const micError = realtimeAudio ? audio.error : localVoice.error?.message;
+  const micLabel =
+    micPending || transcribing
+      ? t("common.cancel")
+      : micError
+        ? t("common.retry")
+        : t(micOpen ? "computer.liveBar.micOff" : "computer.liveBar.micOn");
+  const micHint = micPending ? t("chat.dictateStarting") : transcribing ? t("chat.dictateTranscribing") : undefined;
+  const bufferedVoice = !realtimeAudio && micOpen && localVoice.mode === "host_model";
   const liveSpeech = voice.interimText || (canUseLiveMic && localCaption?.sessionId === sessionId && localCaption.text);
-  const liveTranscriptSnippet = (
-    liveSpeech ||
-    task.reply ||
-    (!task.progressLabel && (liveLoop?.lastAssistantText || liveLoop?.lastTranscript)) ||
-    ""
-  )
+  const liveReply = task.reply || (!task.progressLabel && liveLoop?.lastAssistantText);
+  const liveTranscriptSnippet = (liveSpeech || liveReply || (!task.progressLabel && liveLoop?.lastTranscript) || "")
     .split("\n")
     .map(stripMarkdownLine)
     .filter(Boolean)
@@ -2284,7 +2309,10 @@ export function ComputerStageView({
     : liveLoop?.state === "error"
       ? t("computer.wizard.liveStartFailed")
       : null;
-  const displayedCaption = liveTranscriptSnippet || (!task.hasError && task.progressLabel);
+  const displayedCaption = liveWarning || liveTranscriptSnippet || (!task.hasError && task.progressLabel);
+  const captionSource = liveWarning ? "warning" : liveSpeech ? "user" : liveReply ? "assistant" : "status";
+  const captionLabel =
+    captionSource === "user" ? t("avatar.you") : captionSource === "assistant" ? t("export.assistant") : undefined;
   const taskPanel = !recovering && task.panel;
   const hasLiveStats = sharing && liveLoop?.framesCaptured !== undefined;
   const showDiagnostics = !!liveTelemetry || hasLiveStats;
@@ -2320,14 +2348,8 @@ export function ComputerStageView({
             : "guide";
   const localLevels = useVoiceLevels(localVoice);
   const levels = realtimeAudio ? audio.levels : localLevels;
-  const capsuleVoiceLevel = useMemo(() => {
-    if (voice.phase !== "listening" || levels.length === 0) return 0;
-    let peak = 0;
-    for (const lv of levels) {
-      if (lv > peak) peak = lv;
-    }
-    return Math.round(Math.max(0, Math.min(1, peak)) * 20) / 20;
-  }, [levels, voice.phase]);
+  // An old peak should not hold the native trace high through a pause.
+  const capsuleVoiceLevel = micOpen ? Math.round((levels.at(-1) ?? 0) * 20) / 20 : 0;
   const capsuleVoiceActive =
     liveRunnerState !== "paused" && (voice.phase === "listening" || showBargeInBadge || liveRunnerState === "speaking");
   const capsuleTargetLabel = session?.target.label
@@ -2336,20 +2358,31 @@ export function ComputerStageView({
   const capsuleDisplayId = isRemoteHost ? null : (session?.target.displayId ?? null);
   const capsuleAvoidBounds =
     !isRemoteHost && session?.target.kind === "window" ? (session.target.bounds ?? null) : null;
-  const capsuleWarning = hostConnection === "live" ? liveWarning : t("computer.liveTask.lost");
+  const capsuleWarning =
+    hostConnection === "live" ? liveWarning || (!liveTranscriptSnippet && micError) : t("computer.liveTask.lost");
   const capsuleProgress = stopped || session?.preempted ? null : capsuleWarning || task.progressLabel;
   const capsuleTranscript = stopped || capsuleWarning ? null : liveTranscriptSnippet || null;
   const capsuleProviderLabel = stopped
     ? emergencyReceipt || t("computer.state.stopped")
     : capsuleWarning || (session?.preempted ? t("computer.liveBar.preempted") : liveStatusLabel);
-  const capsuleCanTalk =
-    canUseLiveMic &&
-    (task.ready || voice.phase === "listening") &&
-    !busyModeTransfer &&
-    !busyLiveLoop &&
-    (!realtimeAudio || livePicture);
-  const capsuleMicOpen = voice.phase === "listening";
-  const capsuleAction = { run: liveLoop?.liveRunId, task, voice, capsuleCanTalk, capsuleOwner, isHidden, surface };
+  const canToggleMic =
+    micOpen ||
+    micPending ||
+    transcribing ||
+    (canUseLiveMic &&
+      task.ready &&
+      !busyModeTransfer &&
+      !busyLiveLoop &&
+      (!realtimeAudio || (livePicture && !!liveLoop?.liveRunId)));
+  // Muting must never commit a partial instruction. Keep realtime playback
+  // connected when only the microphone is switched off.
+  function toggleLiveMic() {
+    if (!canToggleMic) return;
+    if (realtimeAudio) void audio.toggle();
+    else if (micOpen || micPending || transcribing) localVoice.cancel();
+    else void localVoice.toggle();
+  }
+  const capsuleAction = { run: liveLoop?.liveRunId, task, toggleLiveMic, capsuleOwner, isHidden, surface };
   const capsuleActionRef = useRef(capsuleAction);
   capsuleActionRef.current = capsuleAction;
 
@@ -2360,8 +2393,11 @@ export function ComputerStageView({
       liveRunId: liveLoop?.liveRunId ?? null,
       canSubmit: task.capsuleReady,
       canSelectAgent: task.canSelectAgent,
-      canTalk: capsuleCanTalk,
-      micOpen: capsuleMicOpen,
+      canTalk: canToggleMic,
+      micOpen,
+      micMetered,
+      micPending: micPending || transcribing,
+      captionSource: capsuleWarning ? "warning" : captionSource,
       status: capsuleStatus,
       subMode: currentLiveSubMode,
       voiceLevel: capsuleVoiceLevel,
@@ -2380,8 +2416,13 @@ export function ComputerStageView({
     liveLoop?.liveRunId,
     task.capsuleReady,
     task.canSelectAgent,
-    capsuleCanTalk,
-    capsuleMicOpen,
+    canToggleMic,
+    micOpen,
+    micMetered,
+    micPending,
+    transcribing,
+    captionSource,
+    capsuleWarning,
     capsuleDisplayId,
     capsuleAvoidBounds,
     capsuleProgress,
@@ -2420,7 +2461,7 @@ export function ComputerStageView({
           current.task.openTask();
         } else if (action.kind === "submit") {
           current.task.submitCapsule(action.text, action.submissionId);
-        } else if (current.capsuleCanTalk) void current.voice.toggle();
+        } else current.toggleLiveMic();
         return;
       }
       if (action.kind === "toggle-submode") {
@@ -3945,8 +3986,8 @@ export function ComputerStageView({
               />
             ) : null}
 
-            {/* Live mode keeps voice feedback inside the single Live control capsule. */}
-            {dictation.phase !== "idle" && !isLiveSession && !annotating ? (
+            {/* Keep the keyboard draft mounted under the voice controls. Live feedback stays in the Live capsule. */}
+            {dictation.phase !== "idle" && (!isLiveSession || imePillOpen) && !annotating ? (
               <div className="comp-voice-wrap" data-computer-swipe-lock="true">
                 <VoiceDictationBar voice={dictation} compact />
               </div>
@@ -4223,56 +4264,89 @@ export function ComputerStageView({
                     ) : null}
                   </div>
                 ) : null}
-                {liveWarning ? (
-                  <div className="comp-live-whisper" role="alert">
-                    {liveWarning}
-                  </div>
-                ) : null}
-                {!liveWarning && displayedCaption ? (
-                  <div className="comp-live-whisper" role="status" data-testid="computer-live-whisper">
-                    <span>{displayedCaption}</span>
+                {displayedCaption ? (
+                  <div
+                    className="comp-live-whisper"
+                    role={captionSource === "warning" ? "alert" : "status"}
+                    data-source={captionSource}
+                    data-testid="computer-live-whisper"
+                  >
+                    {captionSource !== "status" ? (
+                      <span
+                        className="comp-live-caption-icon"
+                        role="img"
+                        aria-label={captionLabel}
+                        aria-hidden={!captionLabel}
+                      >
+                        <Icon
+                          name={captionSource === "user" ? "user" : captionSource === "assistant" ? "spark" : "info"}
+                          cls="sm"
+                        />
+                      </span>
+                    ) : null}
+                    <div className="comp-live-caption-scroll" key={captionSource}>
+                      <span dir="auto">{displayedCaption}</span>
+                    </div>
                   </div>
                 ) : null}
                 <div className="comp-live-control-group comp-live-voice-group">
                   <button
                     type="button"
                     className="comp-live-orb"
-                    data-state={liveOrbState}
+                    data-state={micError ? "error" : liveOrbState}
                     data-testid="computer-live-mic"
-                    aria-label={voice.phase === "listening" ? t("chat.dictateDone") : t("sysPerm.item.microphone")}
-                    data-tip={voice.phase === "listening" ? t("chat.dictateDone") : t("sysPerm.item.microphone")}
-                    aria-description={task.standard ? task.sharingNotice : undefined}
-                    aria-pressed={voice.phase === "listening"}
-                    aria-busy={voice.phase === "starting" || voice.phase === "transcribing" || undefined}
-                    disabled={
-                      !canUseLiveMic ||
-                      (!task.ready && voice.phase !== "listening") ||
-                      busyLiveLoop ||
-                      busyModeTransfer ||
-                      (realtimeAudio && (!livePicture || !liveLoop?.liveRunId))
-                    }
-                    onClick={() => {
-                      if (voice.phase === "listening") {
-                        voice.cancel();
-                      } else if (voice.phase === "idle" || voice.phase === "error") {
-                        void voice.toggle();
-                      }
-                    }}
-                    style={{ ["--comp-orb-level" as string]: String(capsuleVoiceLevel) }}
+                    aria-label={micLabel}
+                    data-tip={micLabel}
+                    aria-description={micHint || (task.standard ? task.sharingNotice : undefined)}
+                    aria-pressed={micOpen}
+                    aria-busy={micPending || transcribing || undefined}
+                    disabled={!canToggleMic}
+                    onClick={toggleLiveMic}
                   >
-                    {voice.phase === "listening" ? (
+                    {micPending || transcribing ? (
+                      <>
+                        <span className="spin" aria-hidden="true" />
+                        <Icon name="x" cls="xs" />
+                      </>
+                    ) : micMetered ? (
                       <span className="comp-voice-trace" aria-hidden="true">
-                        {[4, 3, 2, 1, 0].map((offset) => (
+                        {[6, 5, 4, 3, 2, 1, 0].map((offset) => (
                           <i
                             key={offset}
-                            style={{ transform: `scaleY(${0.2 + 0.8 * Math.min(1, levels.at(-1 - offset) ?? 0)})` }}
+                            style={
+                              { "--bar-level": 0.15 + 0.85 * (levels.at(-1 - offset) ?? 0) } as React.CSSProperties
+                            }
                           />
                         ))}
                       </span>
                     ) : (
-                      <Icon name="mic" cls="sm" />
+                      <Icon name={micOpen ? "mic" : micError ? "reload" : "micOff"} />
                     )}
                   </button>
+                  {bufferedVoice ? (
+                    <button
+                      type="button"
+                      className="comp-live-icon-btn"
+                      aria-label={t("computer.liveBar.sendVoice")}
+                      data-tip={t("computer.liveBar.sendVoice")}
+                      onClick={localVoice.finish}
+                    >
+                      <Icon name="up" />
+                    </button>
+                  ) : null}
+                  {realtimeAudio ? (
+                    <button
+                      type="button"
+                      className="comp-live-icon-btn comp-live-speaker"
+                      aria-label={t("computer.liveTask.speaker")}
+                      aria-pressed={audio.speaker}
+                      data-tip={t(audio.speaker ? "preview.mute" : "computer.liveTask.speaker")}
+                      disabled={!canUseLiveMic || !livePicture || !liveLoop?.liveRunId}
+                      onClick={audio.toggleSpeaker}
+                    >
+                      <Icon name={audio.speaker ? "volume" : "mute"} />
+                    </button>
+                  ) : null}
                 </div>
                 <div className="comp-live-control-group comp-live-status-group">
                   {resumeControl ? (
@@ -4325,18 +4399,28 @@ export function ComputerStageView({
                   ) : null}
                 </div>
                 {taskPanel}
-                {voice.phase === "listening" &&
-                task.standard &&
-                !task.hasDraft &&
-                !liveLoop?.instructionsSent &&
-                !liveSpeech ? (
-                  <span className="comp-live-voice-readout" data-testid="computer-live-voice-readout">
-                    {task.sharingNotice}
+                {micError && !liveWarning ? (
+                  <div className="comp-live-voice-readout is-error">
+                    <Icon name="info" cls="sm" />
+                    <span role="alert">{micError}</span>
+                    <button
+                      type="button"
+                      className="comp-live-icon-btn"
+                      aria-label={t("common.close")}
+                      onClick={realtimeAudio ? audio.dismissError : localVoice.dismissError}
+                    >
+                      <Icon name="x" cls="sm" />
+                    </button>
+                  </div>
+                ) : micOpen && !realtimeAudio && localVoice.silenceWarning && !liveSpeech ? (
+                  <span className="comp-live-voice-readout" role="status" data-testid="computer-live-voice-readout">
+                    <Icon name="info" cls="sm" />
+                    {t("chat.dictateSilenceHint")}
                   </span>
-                ) : liveVoiceStatus && !voice.interimText ? (
+                ) : micOpen && task.standard && !task.hasDraft && !liveLoop?.instructionsSent && !liveSpeech ? (
                   <span className="comp-live-voice-readout" data-testid="computer-live-voice-readout">
-                    <span className="comp-live-voice-dot" aria-hidden="true" />
-                    <span>{liveVoiceStatus}</span>
+                    <Icon name="lock" cls="sm" />
+                    {task.sharingNotice}
                   </span>
                 ) : null}
                 <div className="comp-live-control-group comp-live-tools-group">

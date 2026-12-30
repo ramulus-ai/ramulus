@@ -12,20 +12,18 @@
   min-height: 0;
 }
 
-/* The five destinations must fit even when several counters are live. */
+/* Counts remain in the tooltip and accessible description when they don't fit. */
 @container rbhead (width < 380px) {
   .rtab-track[data-inspector="companion"] .ibtn.rtab-btn .n {
-    position: absolute;
-    top: calc(50% - 12px);
-    right: calc(50% - 12px);
-    min-width: 0;
-    width: 5px;
-    height: 5px;
-    padding: 0;
-    color: transparent;
-    background: var(--brand-accent);
-    overflow: hidden;
+    display: none;
   }
+  .rtab-track[data-inspector="companion"] .ibtn.rtab-btn {
+    height: var(--row-sidebar);
+  }
+}
+
+:root .rtab-track[data-inspector="companion"] .ibtn.rtab-btn::after {
+  content: none;
 }
 
 @container rbhead (width < 285px) {
@@ -54,28 +52,54 @@
   }
 }
 
+/* Stable touch positions while switching tabs or receiving live counts. */
+.mob-insp-tabs[data-inspector="companion"] {
+  container: companion-tabs / inline-size;
+  gap: 0;
+  font-size: var(--text-micro);
+}
+
 .mob-insp-tabs[data-inspector="companion"] .mob-rtab {
-  flex: 1 1 auto;
+  flex: 1 0 0;
+  flex-direction: column;
+  gap: 2px;
   min-width: 44px;
   min-height: 44px;
-  padding-inline: 4px;
+  padding-inline: 0;
+  font-size: var(--text-micro);
+  line-height: var(--leading-control);
 }
 
-.mob-insp-tabs[data-inspector="companion"] .mob-rtab > .i,
-.mob-insp-tabs[data-inspector="companion"] .mob-rtab .num {
-  flex: none;
+.mob-insp-tabs[data-inspector="companion"] .mob-rtab > .i {
+  width: var(--companion-tab-icon, var(--chrome-icon));
+  height: var(--companion-tab-icon, var(--chrome-icon));
 }
 
-.mob-insp-tabs[data-inspector="companion"] .mob-rtab .num {
-  color: var(--brand-accent);
-  font-weight: var(--weight-semibold);
+/* Keep all captions when there's room, including the two-character Chinese
+   set on small phones. Otherwise use the same icons as a narrow dock. */
+@container companion-tabs (width >= 26em) {
+  .mob-insp-tabs[data-inspector="companion"] .mob-rtab {
+    min-width: max-content;
+  }
+  .mob-rtab > span {
+    min-width: 44px;
+    text-align: center;
+  }
+}
+@container companion-tabs (width < 26em) {
+  .mob-rtab:not(:lang(zh)) {
+    --companion-tab-icon: 19px;
+    & > span {
+      display: none;
+    }
+  }
 }
 
 .app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-inspector="companion"] .ibtn.rtab-btn > .i {
   display: inline-block;
 }
 
-.app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-inspector="companion"] .rtab-btn[aria-pressed="true"] .n,
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-inspector="companion"] .rtab-btn .n,
 .app[data-right-seat="sheet"] .rb-tabs .rtab-track[data-inspector="companion"] .rtab-label {
   display: none;
 }
@@ -109,12 +133,6 @@
   gap: 5px;
   color: var(--secondary);
   font-weight: 500;
-}
-
-.companion-top-pill.is-on {
-  background: var(--chrome-selection);
-  color: var(--text);
-  box-shadow: var(--chrome-selection-shadow);
 }
 
 @media (max-width: 960px) {
@@ -214,7 +232,6 @@
 }
 
 .companion-overview-links .companion-orow {
-  background: var(--chrome-well);
   border-radius: var(--radius-pill);
 }
 
@@ -262,93 +279,45 @@
   padding: 6px 10px 22px;
 }
 
-.companion-capability-summary-pane > .companion-activity-body {
-  padding-top: 8px;
+.companion-activity-body.companion-capability-summary {
+  gap: 4px;
 }
 
-.companion-capability-summary-pane {
-  container: companion-summary / inline-size;
-}
-
-.companion-capability-summary-card-head {
+.companion-capability-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.companion-capability-summary-card-head > div {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.companion-capability-summary-card-head b {
-  color: var(--text);
-  font-size: var(--text-nav);
-}
-
-.companion-capability-summary-card p {
-  margin: 0;
+  gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  text-align: start;
+  background: var(--chrome-well);
   color: var(--secondary);
   font-size: var(--text-caption);
-  line-height: 1.45;
+  transition: background var(--motion-feedback) var(--ease-standard);
 }
 
-.companion-capability-summary-grid {
+.companion-capability-row > span {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.companion-capability-summary-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  flex: 1;
   min-width: 0;
+  gap: 3px;
+  overflow-wrap: anywhere;
 }
 
-.companion-capability-summary-card-head > div > span {
-  color: var(--secondary);
-  font-size: var(--text-micro);
+.companion-capability-row b {
+  font-size: var(--text-nav);
+  color: var(--text);
 }
 
-.companion-capability-summary-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  flex: none;
-  border-radius: var(--radius-round);
+.companion-capability-row > .i:first-child {
   color: var(--brand-accent);
-  background: color-mix(in oklab, var(--brand-accent) 12%, var(--surface));
 }
 
-.companion-capability-summary-icon[data-tone="working"] {
-  color: var(--status-running);
-  background: color-mix(in oklab, var(--status-running) 12%, var(--surface));
-}
-
-.companion-capability-summary-icon[data-tone="ok"] {
-  color: var(--status-accepted);
-  background: color-mix(in oklab, var(--status-accepted) 12%, var(--surface));
-}
-
-.companion-capability-summary-icon[data-tone="muted"] {
-  color: var(--secondary);
-  background: color-mix(in oklab, var(--text) 7%, var(--surface));
-}
-
-@container companion-summary (max-width: 560px) {
-  .companion-capability-summary-card > .btn {
-    justify-content: center;
-    width: 100%;
-  }
-
-  .companion-capability-summary-grid {
-    grid-template-columns: minmax(0, 1fr);
+@media (hover: hover) and (pointer: fine) {
+  .companion-capability-row:enabled:hover {
+    background: var(--hover);
   }
 }
 
@@ -357,32 +326,21 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 13px;
-  border-radius: var(--radius-card);
-  border: 1px solid color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 22%, var(--chrome-border));
-  background:
-    radial-gradient(
-      105% 130% at 14% 18%,
-      color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 14%, transparent),
-      transparent 72%
-    ),
-    var(--chrome-card);
-  box-shadow: inset 0 1px 0 var(--chrome-rim);
+  padding: 4px 0;
 }
 
 .companion-hero-top {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 8px;
   min-width: 0;
 }
 
 .companion-hero-face {
   position: relative;
   flex: none;
-  width: 50px;
-  height: 50px;
+  width: 44px;
+  height: 44px;
   display: inline-grid;
   place-items: center;
   cursor: pointer;
@@ -410,7 +368,8 @@
 .companion-hero-name-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 2px 6px;
   min-width: 0;
 }
 
@@ -424,9 +383,12 @@
 
 .companion-hero-status {
   flex: none;
-  padding: 2px 6px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+  max-width: 100%;
+}
+
+.companion-hero-status .companion-status-dot,
+.companion-hero-face .companion-wait-badge {
+  display: none;
 }
 
 .companion-hero-sub {
@@ -441,58 +403,6 @@
   white-space: normal;
   box-shadow: var(--glass-highlight);
   transform-origin: 20px 0;
-}
-
-.companion-hero-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.companion-hero-btn {
-  flex: 1;
-  min-width: 0;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
-  background: color-mix(in srgb, var(--surface) 75%, var(--inset));
-  color: var(--text);
-  font-size: var(--text-caption);
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  cursor: pointer;
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    border-color var(--motion-feedback) var(--ease-standard),
-    transform var(--motion-feedback) var(--ease-spring);
-}
-
-.companion-hero-btn.is-icon,
-.companion-hero-btn.is-accent {
-  flex: none;
-  width: 32px;
-  padding: 0;
-}
-
-.companion-hero-btn.is-accent {
-  background: color-mix(in oklab, var(--status-accepted) 12%, var(--raised));
-  border-color: color-mix(in oklab, var(--status-accepted) 32%, var(--border));
-  color: var(--status-accepted);
-}
-
-.companion-hero-btn:active {
-  transform: scale(0.96);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .companion-hero-btn:hover {
-    background: var(--raised);
-    border-color: color-mix(in oklab, var(--brand-accent) 34%, var(--border));
-  }
 }
 
 /* ── 2×2 Concentric Bento Workspace Grid ──────────────────────────────────── */
@@ -604,26 +514,16 @@
   line-height: 1.3;
 }
 
-/* ── Concentric Panel Cards (Needs you, In progress, Recent turns, Caps) ─── */
+/* Overview, memory and reminders share the Inspector surface. */
 .companion-panel-card {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 10px 10px;
-  border-radius: var(--radius-control);
-  border: 1px solid color-mix(in srgb, var(--border) 74%, transparent);
-  background: var(--stage-card);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 3.5%, transparent);
+  padding: 4px 0 0;
 }
 
-.companion-panel-card.is-attention {
-  border-color: color-mix(in oklab, var(--status-attention) 34%, var(--border));
-  background: color-mix(in oklab, var(--status-attention) 5%, var(--raised));
-}
-
-.companion-panel-card.is-working {
-  border-color: color-mix(in oklab, var(--status-running) 32%, var(--border));
-  background: color-mix(in oklab, var(--status-running) 4.5%, var(--raised));
+.companion-panel-card.is-attention .companion-panel-card-title {
+  color: var(--status-attention);
 }
 
 .companion-panel-card-head {
@@ -634,10 +534,23 @@
   padding: 0 4px 2px;
 }
 
+.companion-turns-card {
+  gap: 2px;
+  border-top: 1px solid var(--hairline);
+}
+
+.companion-turns-card .companion-panel-card-head {
+  flex-wrap: wrap;
+  min-height: var(--row-sidebar);
+  padding: 4px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
 .companion-panel-card-head-side {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -655,38 +568,11 @@
   color: var(--secondary);
 }
 
-.companion-panel-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-round);
-  flex: none;
-}
-
-.companion-panel-dot.is-attention {
-  background: var(--status-attention);
-}
-
-.companion-panel-dot.is-working {
-  background: var(--status-running);
-}
-
 .companion-panel-card-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  font-size: var(--text-micro);
-  font-weight: 500;
-  color: var(--secondary);
-  cursor: pointer;
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard);
+  border-radius: var(--radius-nav);
+  transition: background var(--motion-feedback) var(--ease-standard);
 }
 
-.companion-panel-window,
 .companion-page-window {
   display: inline-flex;
   align-items: center;
@@ -1260,6 +1146,16 @@ button.companion-orow-main:focus-visible {
   margin-inline: auto;
 }
 
+.companion-workspace-stage .companion-ws-drill-bar {
+  border: 0;
+}
+
+.companion-workspace-stage :is(.companion-ws-branch-btn, .companion-ws-branch-pill) {
+  font-size: var(--text-caption);
+  padding-inline: 4px;
+  gap: 6px;
+}
+
 .companion-project-tree .row.companion-project-worker[data-branch-active="true"] > .row-pill {
   background: var(--chrome-selection);
 }
@@ -1287,12 +1183,15 @@ button.companion-orow-main:focus-visible {
   transition: background var(--motion-feedback) var(--ease-standard);
 }
 
-.companion-worker-ref > :last-child {
-  flex: none;
+.companion-worker-access {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: var(--text-micro);
+  color: var(--secondary);
 }
 
 button.companion-worker-ref {
+  min-height: var(--ctl-h-sm);
   color: var(--brand-accent);
 }
 
@@ -1314,12 +1213,6 @@ button.companion-worker-ref:focus-visible {
 .companion-related-row > .companion-worker-ref {
   margin-left: 40px;
   max-width: calc(100% - 48px);
-}
-
-@media (pointer: coarse) {
-  button.companion-worker-ref {
-    min-height: 34px;
-  }
 }
 
 .companion-worker-picker.btn {
@@ -1371,6 +1264,18 @@ button.companion-worker-ref:focus-visible {
   overflow: hidden;
 }
 
+@container companion-inspector (width < 20em) {
+  .companion-ws-subtabs-seg {
+    grid-template-columns: repeat(3, auto);
+  }
+  .companion-ws-subtabs-seg > button {
+    padding-inline: 4px;
+  }
+  .companion-ws-subtabs-seg > button > .i {
+    display: none;
+  }
+}
+
 .companion-ws-drill {
   flex: 1;
   min-height: 0;
@@ -1380,6 +1285,9 @@ button.companion-worker-ref:focus-visible {
 
 .companion-ws-drill-bar {
   gap: 6px;
+  height: auto;
+  min-height: 44px;
+  padding-block: 4px;
 }
 
 .companion-ws-drill-id {
@@ -1410,11 +1318,14 @@ button.companion-worker-ref:focus-visible {
   font-size: var(--text-micro);
   font-family: var(--font-mono);
   color: var(--secondary);
-  background: color-mix(in oklab, var(--text) 5.5%, transparent);
+  background: transparent;
 }
 
 .companion-ws-branch-btn {
   cursor: pointer;
+  height: auto;
+  min-height: var(--ctl-h-xs);
+  padding-inline: 9px;
   transition: background var(--motion-feedback) var(--ease-standard);
 }
 
@@ -1425,11 +1336,18 @@ button.companion-worker-ref:focus-visible {
   }
 }
 
-.companion-ws-drill-acts {
+.companion-ws-drill-acts,
+.companion-ws-agent-acts {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   flex: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .companion-ws-agent-acts {
+    transition: opacity var(--motion-feedback) var(--ease-standard);
+  }
 }
 
 .companion-ws-ungranted-banner {
@@ -1488,6 +1406,11 @@ button.companion-worker-ref:focus-visible {
 }
 
 @media (hover: hover) and (pointer: fine) {
+  :root:not([data-pointer="coarse"]) .companion-ws-agent-row:not(:hover, :focus-within) .companion-ws-agent-acts {
+    opacity: 0;
+    pointer-events: none;
+  }
+
   .companion-ws-agent-row:hover {
     background: color-mix(in oklab, var(--text) 6%, var(--chrome-card));
   }
@@ -1530,25 +1453,97 @@ button.companion-worker-ref:focus-visible {
   line-height: 1.25;
 }
 
-.companion-ws-agent-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
+/* The same actions can live in a dock, a sheet or one half of a split pane.
+   Let each group set its own density and share the space between present actions. */
+.companion-action-grid {
+  container: companion-actions / inline-size;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 6px;
+  font-size: var(--text-caption);
+}
+
+.companion-action-grid > .btn {
+  min-width: 0;
+  height: auto;
+  min-height: var(--row-sidebar);
+  padding: 6px;
+  gap: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+  text-wrap: balance;
+  line-height: 1.25;
+}
+
+.companion-action-grid > .btn:where(:not(.primary)) {
+  border-color: transparent;
+  box-shadow: none;
+  background: var(--chrome-track);
+}
+
+.companion-action-grid > .btn:not(.primary, .danger) > .i {
+  color: var(--brand-accent);
+}
+
+.companion-action-grid > .btn.danger {
+  background: color-mix(in oklab, var(--status-error) 7%, transparent);
+}
+
+.companion-action-grid > .btn.sm::after {
+  content: none;
+}
+
+.companion-action-grid > .btn:only-child {
+  justify-self: start;
+  padding-inline: 12px;
 }
 
 .companion-ws-drill-footer {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  padding-top: 8px;
   border-top: 1px solid var(--hairline);
+  padding-top: 10px;
 }
 
-.companion-ws-drill-footer > .btn {
-  flex: 1 1 auto;
-  justify-content: center;
+/* Wide stage actions should size to their text. Keep the grid in narrow splits and the dock. */
+@container companion-inspector (width >= 36em) {
+  .companion-workspace-stage .companion-ws-drill-footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .companion-workspace-stage .companion-ws-drill-footer > .btn {
+    padding-inline: 12px;
+  }
+}
+
+@container companion-actions (width < 34em) {
+  :is(.companion-ws-drill-footer, .companion-quick-strip) > .btn {
+    display: grid;
+    grid-template-rows: auto 1fr;
+    justify-items: center;
+    padding: 9px 2px;
+    border-radius: var(--radius-nav);
+  }
+}
+
+/* Break multi-word shortcuts together while keeping short CJK labels intact. */
+@container companion-actions (width < 27em) {
+  .companion-quick-strip > .btn > span,
+  .companion-ws-drill-footer:has(> :nth-child(3)) > .btn > span {
+    inline-size: min-content;
+    max-inline-size: 100%;
+    word-break: keep-all;
+    overflow-wrap: break-word;
+  }
+}
+
+@container companion-actions (width < 23em) {
+  .companion-action-grid:not(.companion-ws-drill-footer, .companion-quick-strip) > .btn:not(:only-child) {
+    flex-direction: column;
+    padding-inline: 2px;
+    border-radius: var(--radius-nav);
+  }
 }
 
 .companion-ws-changes-pane {
@@ -1603,16 +1598,6 @@ button.companion-worker-ref:focus-visible {
 }
 
 /* ── Flat Redesigned Right-Panel Surfaces (Compact Header, Work, Memory & Watches) ─ */
-.companion-hero-card.is-compact {
-  padding: 10px;
-  gap: 0;
-}
-
-.companion-hero-face.is-compact {
-  width: 38px;
-  height: 38px;
-}
-
 .companion-hero-compact-acts {
   display: inline-flex;
   align-items: center;
@@ -1620,61 +1605,16 @@ button.companion-worker-ref:focus-visible {
   flex: none;
 }
 
-.companion-all-clear-card {
-  gap: 10px;
+.companion-all-clear-card > .companion-panel-card-title {
+  padding-inline: 4px;
 }
 
-.companion-all-clear-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-}
-
-.companion-all-clear-ic {
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-round);
-  background: color-mix(in oklab, var(--status-accepted) 14%, var(--surface));
+.companion-all-clear-card > .companion-panel-card-title > .i {
   color: var(--status-accepted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
 }
 
-.companion-all-clear-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.companion-all-clear-copy b {
-  font-size: var(--text-nav);
-  color: var(--text);
-}
-
-.companion-all-clear-copy span {
-  font-size: var(--text-caption);
-  color: var(--secondary);
-  line-height: 1.45;
-}
-
-.companion-quick-strip {
-  display: grid;
-  gap: 2px;
-  border-top: 1px solid var(--hairline);
-  padding-top: 6px;
-}
-
-.companion-quick-strip .btn {
-  justify-content: flex-start;
-  min-height: var(--row-sidebar);
-  white-space: normal;
-  text-align: left;
-}
-
-@container companion-inspector (max-width: 340px) {
+/* Touch controls need more room in a narrow dock. */
+@container companion-inspector (width <= 300px) {
   .companion-hero-top {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
@@ -1683,11 +1623,6 @@ button.companion-worker-ref:focus-visible {
 
   .companion-hero-id {
     display: contents;
-  }
-
-  .companion-hero-name-row {
-    flex-wrap: wrap;
-    gap: 3px 6px;
   }
 
   .companion-hero-meta-row {
@@ -1702,19 +1637,6 @@ button.companion-worker-ref:focus-visible {
   align-items: center;
   gap: 6px;
   min-width: 0;
-}
-
-.companion-pane-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.companion-pane-toolbar.is-inline {
-  padding-top: 6px;
-  border-top: 1px solid var(--hairline);
 }
 
 .companion-del-stack {
@@ -1827,9 +1749,12 @@ button.companion-worker-ref:focus-visible {
 
 /* ── Reduced Transparency, Reduced Motion & Touch Targets ─────────────────── */
 @media (pointer: coarse) {
+  .companion-action-grid > .btn.sm,
+  button.companion-worker-ref,
+  .companion-ws-branch-btn,
   .companion-orow,
   .companion-sec-head,
-  .companion-hero-btn,
+  .companion-turns-card .companion-panel-card-link,
   .companion-ws-row,
   .companion-ws-agent-row,
   .companion-watch-row {
@@ -1837,9 +1762,12 @@ button.companion-worker-ref:focus-visible {
   }
 }
 
+:root[data-pointer="coarse"] .companion-action-grid > .btn.sm,
+:root[data-pointer="coarse"] button.companion-worker-ref,
+:root[data-pointer="coarse"] .companion-ws-branch-btn,
 :root[data-pointer="coarse"] .companion-orow,
 :root[data-pointer="coarse"] .companion-sec-head,
-:root[data-pointer="coarse"] .companion-hero-btn,
+:root[data-pointer="coarse"] .companion-turns-card .companion-panel-card-link,
 :root[data-pointer="coarse"] .companion-ws-row,
 :root[data-pointer="coarse"] .companion-ws-agent-row,
 :root[data-pointer="coarse"] .companion-watch-row {
@@ -1852,19 +1780,37 @@ button.companion-worker-ref:focus-visible {
     .companion-orow-main,
     .companion-ws-agent-main,
     .companion-sec-toggle,
-    .companion-quick-strip .btn,
     .companion-ws-drill-bar,
     .companion-ws-subtabs-seg > button
   ) {
   min-height: 44px;
 }
 
-:root[data-pointer="coarse"]
-  .companion-panel
-  :is(.companion-hero-compact-acts, .companion-project-tools, .companion-ws-drill-bar)
+/* Grouped controls use their own target, never a neighbour's hit area. */
+.companion-panel
+  :is(.companion-hero-compact-acts, .companion-project-tools, .companion-ws-drill-bar, .companion-ws-agent-acts)
   .ibtn {
-  width: 44px;
-  height: 44px;
+  width: var(--companion-icon-target, var(--ibtn-size));
+  height: var(--companion-icon-target, var(--ibtn-size));
+
+  & > .i {
+    width: var(--chrome-icon);
+    height: var(--chrome-icon);
+  }
+
+  &::after {
+    content: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .companion-panel {
+    --companion-icon-target: 44px;
+  }
+}
+
+:root[data-pointer="coarse"] .companion-panel {
+  --companion-icon-target: 44px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1876,7 +1822,7 @@ button.companion-worker-ref:focus-visible {
   .companion-pill-switch,
   .companion-pill-switch-knob,
   .companion-hero-face,
-  .companion-hero-btn,
+  .companion-panel-card-link,
   .companion-rctx-av,
   .companion-orow,
   .companion-ws-row,

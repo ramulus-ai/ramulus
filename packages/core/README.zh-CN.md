@@ -204,7 +204,13 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 共享的[帧调度器](src/viewer-timing.ts)会在小幅抖动时保持原有节奏，遇到停顿或速率变化时重新计时。`BrowserFrameReader.pushMessage` 可直接使用完整单帧 WebSocket 消息中的载荷。`pushOwnedJpeg` 可以直接转发桌面桥接读取的不可变 JPEG 包及帧头。分段数据只组装一次。所有使用方处理完成前，调用方须保持底层缓冲区不变。
 
-Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。提供采集时间戳后，即使编码耗时变化，调度器也能按采集节奏发送。突发帧限速和末帧发送使用本地时钟。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+
+浏览器控制权申请和输入请求可携带 `BrowserControlReceipt`，其中包含活动连接标识和正整数请求序号。它仅指定单次写入的确认路径，不授予访问权限，也不能用于重试操作。
+
+[浏览器输入协议](src/browser.ts)保留驱动使用的相对滚动量。查看器可以在活动连接上协商使用 `wheel_position`，发送一次手势的累计滚动量、起始序号和当前序号。Host 在调用驱动前将每个新位置转换为相对滚动量。
+
+Host 声明支持 `wheelSamples` 后，HTTP 请求可附带最多两个较早的采样点。这些采样点属于同一手势，序号连续且紧邻最终位置之前。每个点都包含自己的坐标、累计滚动量和距下一点的间隔，范围为 0 至 17 毫秒。
 
 `ComputerOpenSession` 要求传入已有目标的 ID。`ComputerTargetKind` 支持窗口和显示器，`BrowserBackendKind` 标识桌面桥接、无头 CDP 或后端不可用。旧版 `smart` 输入模式解析为 `background_only`。参见[目标选择与升级](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)。
 
@@ -308,6 +314,8 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 内置背景的曲线和色彩定义位于 `src/studio-art.ts`。鼠标外观、平滑和静止隐藏均为可选时间线字段。未设置这些字段的旧时间线保留原有行为。
 
 ## 配置契约
+
+资源库的单目标、整行和批量分配共用 `changeLibraryTarget`。省略 `pinnedRevision` 的启用操作保留现有固定修订和顺序。显式指定 `0` 表示跟随最新修订，即使全局目标已固定也一样。只有工作区能用 `inherit` 清除覆盖。停用或继承不能同时指定修订。暂停状态独立于分配。
 
 Library 契约分别表达分配修订、核验后的原生写入和会话采纳。可选的修订文件信息包含可用状态、文件数量与摘要。项目包 v2 携带可迁移资源、停用目标及固定修订。Host 会返回逐项操作和复核版本。旧 Host 缺少字段时，相应状态为未知。
 

@@ -14,7 +14,7 @@ import {
   ProjectExportBundle,
   RoleArchetype,
 } from "@ramulus/core";
-import { flagBool, flagInt, flagStr, readJsonInput } from "../framework/args.ts";
+import { flagBool, flagStr, readJsonInput } from "../framework/args.ts";
 import { isAgentMode, requireHostMethod, resolveSingleTarget } from "../framework/client.ts";
 import { assertReceiptAccepted, CliError, EXIT_AUTH, EXIT_NOT_FOUND, EXIT_USAGE } from "../framework/envelope.ts";
 import { listing, preview } from "../framework/output.ts";
@@ -23,6 +23,7 @@ import { selectWorkspace } from "../framework/workspace-selector.ts";
 import { cliText } from "../i18n.ts";
 import { terminalText } from "../terminal-text.ts";
 import { registerLibraryManagement } from "./library-management.ts";
+import { removalEntry, reviewSelection, reviewTarget, revisionFlag } from "./library-review.ts";
 import {
   checked,
   invalid,
@@ -84,8 +85,17 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
     family: "library",
     subcommand: "remove",
     summary: "Remove a Library resource entry (supports --put-back for handed-over skills)",
-    usage: "ramulus library remove <entryId|name> [--put-back]",
+    usage: "ramulus library remove <entryId|unique-name> [--if-revision <n>] [--dry-run] [--put-back]",
+    examples: ["ramulus library remove <entryId> --if-revision 3 --dry-run --json"],
     flags: [
+      { name: "id", type: "string", description: cliText("Exact entry ID", "精确条目 ID") },
+      {
+        name: "if-revision",
+        type: "integer",
+        description: cliText("Reviewed revision for this ID", "此 ID 已核对的修订"),
+      },
+      { name: "revision", type: "integer", description: cliText("Alias for --if-revision", "等同于 --if-revision") },
+      ...switches("dry-run"),
       {
         name: "put-back",
         type: "boolean",
@@ -96,28 +106,40 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
     requiredCapabilities: ["library.manage"],
     handler: async ({ parsed, args, env }) => {
       const ref = args[0] ?? flagStr(parsed, "id");
-      if (!ref)
-        throw new CliError({
-          exitCode: EXIT_USAGE,
-          code: "missing_argument",
-          message: "Usage: ramulus library remove <entryId|name> [--put-back]",
-        });
+      if (!ref || args.length > 1 || (args.length && parsed.flags.has("id"))) invalid("entryId");
       const putBack = flagBool(parsed, "put-back");
+      const dry = flagBool(parsed, "dry-run");
+      const commandId = flagStr(parsed, "command-id");
+      if (parsed.flags.has("if-revision") && parsed.flags.has("revision")) invalid("--if-revision");
+      const expected = revisionFlag(parsed) ?? revisionFlag(parsed, "revision");
       const target = await resolveSingleTarget(parsed, env);
       try {
         const snap = await target.client.snapshot();
-        const existing = snap.library.find((e) => e.id === ref || e.resource.name === ref);
+        const existing = removalEntry(snap.library, ref, parsed.flags.has("id") || expected !== undefined);
+        await reviewSelection(target.client, [{ entry: existing, revision: expected }], dry ? undefined : commandId);
         const entryId = existing?.id ?? ref;
-        const revision = flagInt(parsed, "revision") ?? existing?.revision ?? 1;
+        const revision = expected ?? existing?.revision ?? missing("entry");
+        if (dry && existing)
+          return {
+            data: {
+              entryId,
+              revision,
+              kind: existing.resource.kind,
+              name: existing.resource.name,
+              targets: existing.targets,
+              putBack,
+              result: "preview",
+            },
+          };
         const receipt = assertReceiptAccepted(
           await target.client.command(
             "library.remove",
             { entryId, revision, ...(putBack ? { putBack: true } : {}) },
-            flagStr(parsed, "command-id"),
+            commandId,
           ),
           "library remove",
         );
-        return { data: { entryId, removed: true, putBack }, receipt };
+        return { data: { entryId, revision, removed: true, putBack }, receipt };
       } finally {
         target.close();
       }
@@ -154,7 +176,10 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
     family: "library",
     subcommand: "target",
     view: "summary",
-    examples: ["ramulus library target <id> --executor <executor> --workspace <workspaceId>"],
+    examples: [
+      "ramulus library target <id> --executor codex --workspace <workspaceId> --dry-run --json",
+      "ramulus library target <id> --executor codex --workspace <workspaceId> --pin 0 --if-revision 3 --command-id <idempotencyKey>",
+    ],
     flags: [
       { name: "id", type: "string", description: "Resource ID" },
       { name: "executor", type: "string", description: "Executor ID" },
@@ -167,7 +192,8 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
       { name: "disable", type: "boolean", description: "Disable the target" },
     ],
     summary: "Enable, disable, or reset (inherit) a Library entry target for an executor globally or in a workspace",
-    usage: "ramulus library target <entryId> --executor <exec> [--workspace <wsId> | --global] [--disable | --inherit]",
+    usage:
+      "ramulus library target <entryId> --executor <exec> [--workspace <wsId> | --global] [--disable | --inherit | --pin <n>] [--if-revision <n>] [--dry-run]",
     mutating: true,
     requiredCapabilities: ["library.manage"],
     handler: async ({ parsed, args, env }) => {
@@ -181,7 +207,10 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
         });
       }
       const isGlobal = flagBool(parsed, "global");
-      if ((isGlobal && parsed.flags.has("workspace")) || (flagBool(parsed, "inherit") && flagBool(parsed, "disable"))) {
+      if (
+        (isGlobal && (parsed.flags.has("workspace") || flagBool(parsed, "inherit"))) ||
+        (flagBool(parsed, "inherit") && flagBool(parsed, "disable"))
+      ) {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "conflicting_flags",
@@ -201,30 +230,25 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
         });
       const inherit = flagBool(parsed, "inherit");
       const enabled = !flagBool(parsed, "disable");
+      const pin = revisionFlag(parsed, "pin");
+      const expected = revisionFlag(parsed);
+      const dry = flagBool(parsed, "dry-run");
+      const commandId = flagStr(parsed, "command-id");
+      if (pin !== undefined && (inherit || !enabled)) invalid("--pin");
+      const selection = { workspaceId, executor, ...(pin !== undefined ? { pinnedRevision: pin } : {}) };
       const target = await resolveSingleTarget(parsed, env);
       try {
         const snap = await target.client.snapshot();
         const existing = snap.library.find((e) => e.id === entryId);
-        const pin = flagInt(parsed, "pin");
-        const expected = flagInt(parsed, "if-revision");
-        if (parsed.flags.has("if-revision") && (!expected || expected < 1 || !Number.isSafeInteger(expected)))
-          throw new CliError({ exitCode: EXIT_USAGE, code: "invalid_revision", message: "--if-revision <revision>" });
-        if (flagBool(parsed, "dry-run") && !existing)
-          throw new CliError({
-            exitCode: EXIT_NOT_FOUND,
-            code: "not_found",
-            message: cliText("Entry unavailable", "条目不可用", env),
-          });
-        if (expected !== undefined && existing?.revision !== expected)
-          throw new CliError({
-            exitCode: 5,
-            code: "library_changed",
-            message: cliText("Review the latest revision", "请核对最新修订", env),
-          });
-        if (parsed.flags.has("pin") && (!Number.isSafeInteger(pin) || Number(pin) < 0 || inherit || !enabled))
-          throw new CliError({ exitCode: EXIT_USAGE, code: "invalid_pin", message: "--pin <revision>" });
+        const replay = await reviewSelection(
+          target.client,
+          [{ entry: existing, revision: expected }],
+          dry ? undefined : commandId,
+        );
+        const review =
+          existing && !replay ? reviewTarget(existing, selection, enabled, inherit, snap.executors) : undefined;
         const approvingHook = existing?.resource.kind === "hook" && enabled;
-        if (approvingHook && !flagBool(parsed, "dry-run") && expected === undefined)
+        if (approvingHook && !dry && expected === undefined)
           throw new CliError({
             exitCode: EXIT_USAGE,
             code: "review_required",
@@ -234,9 +258,10 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
               env,
             ),
           });
-        if (flagBool(parsed, "dry-run"))
+        if (dry)
           return {
             data: {
+              ...review,
               ...(approvingHook ? { requiresOperator: true, review: "library show" } : {}),
               entryId,
               workspaceId,
@@ -254,16 +279,25 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
             "library.target",
             {
               entryId,
-              target: { workspaceId, executor, ...(pin !== undefined ? { pinnedRevision: pin } : {}) },
+              target: selection,
               enabled,
               ...(inherit ? { inherit: true } : {}),
               ...(expected !== undefined ? { revision: expected } : {}),
             },
-            flagStr(parsed, "command-id"),
+            commandId,
           ),
           "library target",
         );
-        const data = { entryId, workspaceId, executor, enabled, inherit };
+        const data = {
+          ...review,
+          entryId,
+          workspaceId,
+          executor,
+          enabled,
+          inherit,
+          pin,
+          ...(replay ? { replay: true } : {}),
+        };
         return {
           data,
           receipt,
@@ -277,7 +311,7 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
                 inherit
                   ? cliText("inherit", "继承", env)
                   : enabled
-                    ? cliText("enabled", "已启用", env)
+                    ? cliText("assigned", "已分配", env)
                     : cliText("disabled", "已停用", env),
                 receipt.commandId,
               ].join(" · "),
@@ -290,69 +324,41 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
     },
   });
 
-  registry.register({
-    family: "library",
-    subcommand: "pause",
-    flags: [{ name: "id", type: "string", description: "Resource ID" }],
-    summary: "Pause a Library entry without losing its Agent target matrix",
-    mutating: true,
-    requiredCapabilities: ["library.manage"],
-    handler: async ({ parsed, args, env }) => {
-      const entryId = args[0] ?? flagStr(parsed, "id");
-      if (!entryId)
-        throw new CliError({
-          exitCode: EXIT_USAGE,
-          code: "missing_argument",
-          message: "Usage: ramulus library pause <entryId>",
-        });
-      const target = await resolveSingleTarget(parsed, env);
-      try {
-        const receipt = assertReceiptAccepted(
-          await target.client.command(
-            "library.setDisabled",
-            { entryId, disabled: true },
-            flagStr(parsed, "command-id"),
-          ),
-          "library pause",
-        );
-        return { data: { entryId, disabled: true }, receipt };
-      } finally {
-        target.close();
-      }
-    },
-  });
-
-  registry.register({
-    family: "library",
-    subcommand: "resume",
-    flags: [{ name: "id", type: "string", description: "Resource ID" }],
-    summary: "Resume a paused Library entry",
-    mutating: true,
-    requiredCapabilities: ["library.manage"],
-    handler: async ({ parsed, args, env }) => {
-      const entryId = args[0] ?? flagStr(parsed, "id");
-      if (!entryId)
-        throw new CliError({
-          exitCode: EXIT_USAGE,
-          code: "missing_argument",
-          message: "Usage: ramulus library resume <entryId>",
-        });
-      const target = await resolveSingleTarget(parsed, env);
-      try {
-        const receipt = assertReceiptAccepted(
-          await target.client.command(
-            "library.setDisabled",
-            { entryId, disabled: false },
-            flagStr(parsed, "command-id"),
-          ),
-          "library resume",
-        );
-        return { data: { entryId, disabled: false }, receipt };
-      } finally {
-        target.close();
-      }
-    },
-  });
+  for (const action of ["pause", "resume"] as const) {
+    const disabled = action === "pause";
+    registry.register({
+      family: "library",
+      subcommand: action,
+      flags: [
+        { name: "id", type: "string", description: "Resource ID" },
+        { name: "if-revision", type: "integer", description: cliText("Expected entry revision", "预期条目修订") },
+      ],
+      summary: disabled
+        ? "Pause a Library entry without losing its Agent target matrix"
+        : "Resume a paused Library entry",
+      mutating: true,
+      requiredCapabilities: ["library.manage"],
+      handler: async ({ parsed, args, env }) => {
+        const entryId = args[0] ?? flagStr(parsed, "id");
+        if (!entryId) invalid("entryId");
+        const revision = revisionFlag(parsed);
+        const target = await resolveSingleTarget(parsed, env);
+        try {
+          const receipt = assertReceiptAccepted(
+            await target.client.command(
+              "library.setDisabled",
+              { entryId, disabled, ...(revision !== undefined ? { revision } : {}) },
+              flagStr(parsed, "command-id"),
+            ),
+            `library ${action}`,
+          );
+          return { data: { entryId, disabled }, receipt };
+        } finally {
+          target.close();
+        }
+      },
+    });
+  }
 
   registry.register({
     family: "library",
@@ -365,7 +371,7 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
     ],
     summary: "Preview effective Instructions, Skills, MCP servers, and Hooks for a Workspace and executor",
     usage:
-      "ramulus library effective --workspace <wsId|current|branch:name> --executor <exec> [--compare-agent <agentId>]",
+      "ramulus library effective --workspace <wsId|current|branch:name> --executor <exec> [--compare-agent <agentId|current>]",
     requiredCapabilities: ["library.read"],
     handler: async ({ parsed, env }) => {
       const selector = flagStr(parsed, "workspace") ?? env.RAMULUS_WORKSPACE_ID;
@@ -375,9 +381,13 @@ export function registerLibraryCommands(registry: CommandRegistry): void {
       const target = await resolveSingleTarget(parsed, env);
       try {
         const wsId = await selectWorkspace(selector, target, env);
+        const current =
+          target.local && isAgentMode(env) && env.RAMULUS_WORKSPACE_ID === wsId ? env.RAMULUS_AGENT_ID : undefined;
+        const selected = flagStr(parsed, "compare-agent");
         const compare =
-          flagStr(parsed, "compare-agent") ??
-          (!requested && isAgentMode(env) && env.RAMULUS_WORKSPACE_ID === wsId ? env.RAMULUS_AGENT_ID : undefined);
+          selected === "current"
+            ? (current ?? invalid("--compare-agent <agentId>"))
+            : (selected ?? (!requested ? current : undefined));
         const executor =
           requested ?? (compare ? (await requireHostMethod(target.client, "agentConfig")(compare)).executor : "claude");
         if (isAgentMode(env) || compare) {

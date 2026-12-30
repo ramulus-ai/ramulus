@@ -219,6 +219,35 @@ it.each(["wide", "medium-dock", "mobile"] as const)("keeps one primary Memory de
   }
 });
 
+it("keeps desktop Talk controls in the selected tab and secondary destinations in More", async () => {
+  const { ui, api, mount, menu } = await setup("wide", "zh-CN");
+  mockTranscriptSize();
+  const key = companionTalkKey(owner);
+  ui.getState().set(() => ({ groups: { [`companion@${owner}`]: createGroup([key]) } }));
+  const { container } = mount(
+    <>
+      <CompanionTopActions tabKey={key} />
+      <Stage dest={companionDestination} />
+    </>,
+  );
+  const tab = await screen.findByRole("tab", { name: "Ramulus", selected: true });
+  await waitFor(() => expect(container.querySelector("[data-talk-in-tab] .companion-stream-scroll")).toBeTruthy());
+  expect(container.querySelector(".companion-talk-capsule")).toBeNull();
+  expect(tab.getAttribute("aria-haspopup")).toBe("menu");
+  fireEvent.keyDown(tab, { key: "ArrowDown" });
+  expect(menu.mock.calls[0]?.[1].some((item) => item.label === "搜索对话")).toBe(true);
+
+  const actions = within(container.querySelector<HTMLElement>(".companion-top-acts")!);
+  expect(actions.getAllByRole("button")).toHaveLength(1);
+  fireEvent.click(actions.getByRole("button", { name: "更多操作" }));
+  const items = menu.mock.calls.at(-1)![1];
+  for (const label of ["形象工坊", "能力", "设置"]) {
+    expect(items.filter((item) => item.label === label)).toHaveLength(1);
+  }
+  act(() => items.find((item) => item.label === "能力")!.run?.());
+  expect(api.activeKey()).toBe(`companion-capabilities:${owner}`);
+});
+
 it("dismisses the navigation sheet for both rows and pins, preserving each group and draft", async () => {
   const { ui, api, mount } = await setup("medium-sheet");
   const groups = {

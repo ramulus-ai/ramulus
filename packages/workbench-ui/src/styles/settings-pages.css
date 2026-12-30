@@ -4066,6 +4066,7 @@
   align-items: center;
   gap: 10px;
 }
+.voice-page .composer-voice-status.voice-dock,
 .voice-stt-preview-inline {
   margin: 12px 16px 0;
 }
@@ -4547,6 +4548,17 @@
     padding: 11px 14px;
   }
 }
+.voice-mode-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+@media (pointer: coarse) {
+  .voice-page .set-row .voice-mode > button {
+    min-height: 44px;
+  }
+}
 @container settings (max-width: 460px) {
   .voice-page .set-row .seg:has(> button:nth-of-type(3)) {
     display: grid;
@@ -4560,6 +4572,19 @@
     padding: 5px 7px;
     white-space: normal;
     line-height: 1.25;
+  }
+  .voice-page .set-row .seg.voice-mode:has(> button:nth-of-type(4)) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .voice-page .set-row .seg.voice-mode:has(> button:nth-of-type(2)) > button {
+    min-height: 50px;
+    padding: 6px 2px;
+  }
+  .voice-mode-option {
+    flex-direction: column;
+    gap: 3px;
+    max-width: 100%;
+    vertical-align: middle;
   }
 }
 @container settings (max-width: 400px) {

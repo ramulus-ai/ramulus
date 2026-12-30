@@ -283,9 +283,10 @@
   padding-inline: 0;
 }
 
-/* The portrait carries the motion. Keep the status word and badge still. */
+/* The portrait and status text already show the Companion's state. */
 .companion-list .companion-work-dots,
-.companion-list .companion-status[data-tone="working"] .companion-status-dot::after {
+.companion-list :is(.companion-row-status, .companion-pin-status) .companion-status-dot,
+.companion-list .companion-pin-face .companion-wait-badge {
   display: none;
 }
 
@@ -1509,6 +1510,11 @@
   display: inline-grid;
   place-items: center;
   flex: none;
+}
+
+/* The adjacent status text already describes these tasks. */
+:is(.companion-orow-main, .companion-matter-item-head) .companion-work-avatar[data-status]::after {
+  content: none;
 }
 
 .companion-work-avatar .companion-work-dots {
@@ -2778,6 +2784,22 @@
   max-width: 860px;
 }
 
+.companion-capabilities-page .companion-cfg-section {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.companion-capabilities-page .companion-page-head {
+  align-items: center;
+}
+
+.companion-capabilities-page .companion-page-head h1 {
+  font-size: var(--text-heading);
+  overflow-wrap: anywhere;
+}
+
 .companion-capability-list {
   display: grid;
   gap: 8px;
@@ -2799,8 +2821,7 @@
 }
 
 .companion-capability-item[data-enabled="true"] {
-  border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--border));
-  background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
+  background: var(--chrome-well);
 }
 
 .companion-capability-item-copy {

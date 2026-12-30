@@ -231,7 +231,10 @@ describe("workbench UI performance invariants", () => {
     expect(keyframeBlock(goal, "goal-sweep")).toContain("translate3d(");
     expect(keyframeBlock(workbench, "thread-skel-wave")).toContain("translate3d(");
     expect(keyframeBlock(workbench, "thread-skel-wave")).not.toContain("background-position");
-    expect(keyframeBlock(workbench, "voice-dot-pulse")).not.toContain("box-shadow");
+    const voiceEntry = keyframeBlock(workbench, "voice-dock-in");
+    expect(voiceEntry).toContain("opacity:");
+    expect(voiceEntry).not.toMatch(/box-shadow|filter:|background/);
+    expect(workbench).toMatch(/\.voice-wave-bar\s*\{[^}]*transition:\s*transform /);
     expect(keyframeBlock(base, "shimmer")).toContain("translate3d(");
     expect(keyframeBlock(base, "shimmer")).not.toContain("background-position");
     expect(keyframeBlock(read("computer/computer.css"), "comp-breath")).not.toContain("box-shadow");

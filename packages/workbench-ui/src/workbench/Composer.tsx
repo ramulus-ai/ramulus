@@ -181,13 +181,13 @@ import { useMediaPicker } from "./rich/use-media-picker.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
 import { UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
+import { useComposerDictation } from "./use-composer-dictation.ts";
 import { type LinkedControlState, type TriggerCandidate, useComposerTriggers } from "./use-composer-triggers.ts";
 import { useDraftSubmission } from "./use-draft-submission.ts";
 import { useEffortShortcut } from "./use-effort-shortcut.ts";
 import { useActiveExecutorCatalog, useExecutorInventory } from "./use-executor-catalog.ts";
 import { useNow } from "./use-now.ts";
 import { useSlashCommands } from "./use-slash-commands.ts";
-import { useVoiceDictation } from "./use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "./VoiceDictationBar.tsx";
 
 const ComposerOrchChip = deferredSurface(
@@ -1610,28 +1610,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   };
 
   // ── Shared Multi-Host Voice Dictation (Host offline Sherpa/Whisper STT + Web fallback) ──
-  const appendDictatedText = useCallback(
-    (incoming: string) => {
-      const trimmed = incoming.trim();
-      if (!trimmed) return;
-      const cur = ui.getState().drafts[p.target] ?? "";
-      const spacer = cur.length > 0 && !/\s$/.test(cur) ? " " : "";
-      if (editorRef.current) {
-        editorRef.current.focus();
-        editorRef.current.insertText(`${spacer}${trimmed}`);
-      } else {
-        setDraft(`${cur}${spacer}${trimmed}`);
-      }
-    },
-    [p.target, setDraft, ui],
-  );
-
-  const voiceDictation = useVoiceDictation({
+  const voiceDictation = useComposerDictation(editorRef, {
     targetKey: p.target,
     workspaceId: p.workspaceId,
-    disabled: hardBlocked,
+    disabled: hardBlocked || hidden,
     prewarm: !hidden,
-    onCommitText: appendDictatedText,
   });
 
   const [launchingLive, setLaunchingLive] = useState(false);
@@ -1730,17 +1713,17 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 
   // ── Send flow (routes Host actions & linked UI controls, or submits text + mentions + attachments) ──
   const send = async (override?: "queue" | "steer") => {
+    if (voiceDictation.phase === "listening") {
+      voiceDictation.finish();
+      return;
+    }
+    if (voiceDictation.phase !== "idle" || voiceDictation.justFinished()) return;
+
     if (preparing) {
       if (hasSendablePayload) setAttemptedTarget(p.target);
       return;
     }
     if (!canSend || !execId || preparingTarget.current) return;
-    if (voiceDictation.phase === "listening") {
-      voiceDictation.finish();
-      return;
-    }
-    if (voiceDictation.phase === "starting" || voiceDictation.phase === "transcribing") return;
-
     const draft = ui.getState().drafts[p.target] ?? "";
     const trimmedSlash = draft.trim();
     // Native command-only runtimes accept different stop verbs. Staging never sends
@@ -2537,6 +2520,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     !goalMode &&
     !controls.hasReference &&
     voiceDictation.phase === "idle" &&
+    !voiceDictation.undo &&
     !hasBlockedBanner &&
     materials.length === 0;
   compactExpandStateRef.current = {
@@ -2692,7 +2676,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           data-armed-command={armedCommand ? armedCommand.name : undefined}
           data-goal-mode={goalMode ? "true" : undefined}
           data-start={p.startLabel ? "label" : undefined}
-          data-compact={compact && !goalMode && voiceDictation.phase === "idle" ? "auto" : "off"}
+          data-compact={
+            compact && !goalMode && voiceDictation.phase === "idle" && !voiceDictation.undo ? "auto" : "off"
+          }
           data-expanded={compact && (expanded || controls.hasReference) ? "true" : undefined}
           data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
           data-has-draft={controls.hasText ? "true" : undefined}
@@ -3082,7 +3068,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             />
           ) : null}
 
-          {editorExpanded && previewMode ? (
+          {editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
             <div className="composer-preview-pane composer-pane-in">
               <UserMessageContent
                 text={[
@@ -3110,8 +3096,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             selectionTarget={api.platform.desktop?.windows ? p.target : undefined}
             workspaceId={p.workspaceId}
             tokens={editorMentions}
-            className={editorExpanded && previewMode ? "is-hidden" : undefined}
-            placeholder={goalMode && !hardBlocked ? t("goal.placeholder") : placeholder}
+            className={editorExpanded && previewMode && voiceDictation.phase === "idle" ? "is-hidden" : undefined}
+            placeholder={
+              voiceDictation.phase !== "idle"
+                ? voiceDictation.placeholder
+                : goalMode && !hardBlocked
+                  ? t("goal.placeholder")
+                  : placeholder
+            }
             ariaLabel={t("composer.input")}
             disabled={hardBlocked}
             expanded={editorExpanded}
@@ -3246,6 +3238,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               // Configurable Enter vs ⌘Enter send (virtual keyboards always insert newline on Enter)
               if (e.key === "Enter") {
                 if (isVirtualKb) return false;
+                if (e.repeat && voiceDictation.undo) {
+                  e.preventDefault();
+                  return true;
+                }
                 const mod = e.metaKey || e.ctrlKey;
                 if (sendKeyPref === "mod-enter") {
                   if (!mod) return false; // Enter inserts newline in mod-enter mode
@@ -3581,6 +3577,39 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 {...(p.onCompact ? { onCompact: p.onCompact } : {})}
               />
             );
+            const stopButton = p.running ? (
+              <button
+                type="button"
+                className="stopb"
+                data-stopping={stopping ? "true" : undefined}
+                disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
+                data-tip={
+                  stopping
+                    ? t("composer.stopping")
+                    : preparing
+                      ? t("composer.preparing")
+                      : gates.stop.enabled
+                        ? t("composer.stop")
+                        : t(gates.stop.reason ?? "composer.stop.unsupported")
+                }
+                aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
+                onClick={() => {
+                  if (stopping || !p.onStop) return;
+                  triggerHaptic(api.platform, api.ui, "light");
+                  setStopping(true);
+                  void Promise.resolve(p.onStop()).then(
+                    (ok) => {
+                      if (ok === false && mountedRef.current) setStopping(false);
+                    },
+                    () => {
+                      if (mountedRef.current) setStopping(false);
+                    },
+                  );
+                }}
+              >
+                {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
+              </button>
+            ) : null;
             const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
             const runningPrimarySend = (
               <button
@@ -3599,8 +3628,12 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             );
             return (
               <>
-                <VoiceDictationBar voice={voiceDictation} compact={isMobile} />
-                <div className="cbar" data-mobile={isMobile ? "true" : undefined}>
+                <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
+                <div
+                  className="cbar"
+                  hidden={voiceDictation.phase !== "idle"}
+                  data-mobile={isMobile ? "true" : undefined}
+                >
                   <div className="l">
                     {attachNode}
                     {isMobile ? (
@@ -3682,37 +3715,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                             runningPrimarySend
                           )
                         ) : null}
-                        <button
-                          type="button"
-                          className="stopb"
-                          data-stopping={stopping ? "true" : undefined}
-                          disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
-                          data-tip={
-                            stopping
-                              ? t("composer.stopping")
-                              : preparing
-                                ? t("composer.preparing")
-                                : gates.stop.enabled
-                                  ? t("composer.stop")
-                                  : t(gates.stop.reason ?? "composer.stop.unsupported")
-                          }
-                          aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
-                          onClick={() => {
-                            if (stopping || !p.onStop) return;
-                            triggerHaptic(api.platform, api.ui, "light");
-                            setStopping(true);
-                            void Promise.resolve(p.onStop()).then(
-                              (ok) => {
-                                if (ok === false && mountedRef.current) setStopping(false);
-                              },
-                              () => {
-                                if (mountedRef.current) setStopping(false);
-                              },
-                            );
-                          }}
-                        >
-                          {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
-                        </button>
+                        {stopButton}
                       </>
                     ) : (
                       <button
