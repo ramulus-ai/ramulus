@@ -133,7 +133,7 @@ class FakeMediaRecorder {
   }
 }
 
-function installFakePcmAudioContext(suspended = false) {
+function installFakePcmAudioContext(suspended = false): { pushAudio(): void } {
   let processor: {
     onaudioprocess: ((event: { inputBuffer: { getChannelData: (channel: number) => Float32Array } }) => void) | null;
     connect: () => void;
