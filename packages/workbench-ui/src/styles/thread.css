@@ -2463,6 +2463,11 @@ button.compact-pill:active {
   overflow: clip;
   user-select: none;
 }
+.work-exit-rows[data-pinned] {
+  mask-image: linear-gradient(transparent var(--work-cover), #000 calc(var(--work-cover) + 1lh));
+  mask-size: 100% calc(100% + var(--work-cover));
+  mask-repeat: no-repeat;
+}
 .work-exit[data-replaces-text] .work-exit-rows > :first-child {
   animation: work-fade-out var(--motion-feedback) var(--ease-theme) both;
 }
@@ -2483,55 +2488,6 @@ button.compact-pill:active {
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  /* Reveal the earlier turns at their settled positions. Neither the
-     answer nor the composer participates in this transition. */
-  [data-work-fold] > :has(~ [data-work-reveal]) {
-    animation: work-history-in var(--motion-sheet) linear both;
-  }
-  [data-work-fold] > :has(+ * + [data-work-reveal]) {
-    animation-duration: var(--motion-overlay);
-  }
-  [data-work-fold] > :has(+ [data-work-reveal]) {
-    animation-duration: var(--motion-surface);
-  }
-  /* Clear the area behind the title and history from the bottom up.
-     Below the title, let the reply clip the remaining steps as it rises. */
-  [data-work-reveal] .work-exit-rows {
-    mask-image:
-      linear-gradient(#000 36%, transparent 64%),
-      linear-gradient(transparent var(--work-cover), #000 calc(var(--work-cover) + 1lh));
-    mask-size:
-      100% calc(3 * var(--work-cover)),
-      100% 100%;
-    mask-repeat: no-repeat;
-    animation: work-clear var(--motion-surface) linear both;
-  }
-  @keyframes work-clear {
-    to {
-      mask-position:
-        0 calc(-2.4 * var(--work-cover)),
-        0 0;
-    }
-  }
-  [data-work-reveal] > .work-head,
-  [data-work-reveal] > .turn-group > .work-head {
-    animation: work-title-in var(--motion-overlay) var(--ease-standard) both;
-  }
-  @keyframes work-history-in {
-    from {
-      translate: 0 var(--work-previous-y);
-      animation-timing-function: var(--ease-theme);
-    }
-    45% {
-      translate: 0 var(--work-previous-y);
-      opacity: 0;
-    }
-    50% {
-      translate: 0 -8px;
-      opacity: 0;
-      animation-timing-function: var(--ease-standard);
-    }
-  }
   .turn-group[data-work-summary][data-fresh] > .work-head :is(.work-dur, .work-digest) {
     animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
   }

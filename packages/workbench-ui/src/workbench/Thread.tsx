@@ -2281,6 +2281,18 @@ function ProcessSteps({
             </DeferredTool>
           );
         }
+        if (step.k === "compact") {
+          return (
+            <CompactNote
+              key={step.id}
+              id={step.id}
+              compact={step.compaction}
+              actions={actions}
+              findState={findState}
+              autoExpandKey={autoExpandKey}
+            />
+          );
+        }
         if (step.k === "prose") {
           return (
             <ProseEntry
@@ -2336,6 +2348,7 @@ function isStepOpen(step: ProcessStep, agentId: string, choices: Record<string, 
 }
 
 function isWorkOpen(entry: Entry, agentId: string, choices: Record<string, boolean>) {
+  if (entry.k === "note" && entry.compaction) return choices[threadOpenKey(agentId, `compact:${entry.id}`)];
   if (entry.k === "process") {
     // Closing the parent releases the group even if an inner choice is saved.
     return choices[threadOpenKey(agentId, entry.id)] ?? entry.steps.some((step) => isStepOpen(step, agentId, choices));
@@ -2357,11 +2370,9 @@ export function useReadingWork(
     const previous = shown.current;
     if (timeline === projected || previous?.agentId !== agentId) return null;
     const runs = new Map<string, Entry[]>();
-    for (const [i, entry] of timeline.entries()) {
-      const work = entry.k === "prose" && entry.completedWork;
-      if (!work || previous.ids.has(work.group.id)) continue;
-      const first = timeline[i - work.count];
-      if (first && previous.ids.has(first.id)) runs.set(work.group.id, timeline.slice(i - work.count, i));
+    for (const entry of projected) {
+      if (entry.k !== "process" || !entry.sourceRows || previous.ids.has(entry.id)) continue;
+      if (entry.sourceRows.some((row) => previous.ids.has(row.id))) runs.set(entry.id, entry.sourceRows);
     }
     return runs.size ? runs : null;
   }, [agentId, timeline, projected]);
@@ -2935,7 +2946,7 @@ function QuestionEntry({
   );
 }
 
-/** A compaction is a chapter boundary, even if the runtime provided no summary. */
+/** Show the same token counts and optional summary in the timeline and inside completed work. */
 function CompactNote({
   id,
   compact,
@@ -4350,6 +4361,7 @@ const EntryView = memo(
         return (
           <div
             className="decided turn-end-row"
+            data-find-entry={e.id}
             data-outcome={e.turn.status === "failed" ? "fail" : "stop"}
             data-fresh={fresh ? "true" : undefined}
           >

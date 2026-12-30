@@ -340,7 +340,7 @@ function collectLocalFindHits(
       }
       case "process": {
         for (const step of e.steps) {
-          if (step.k === "prose") {
+          if (step.k === "prose" || step.k === "compact") {
             if (allowMsg && test(step.item, () => step.item.text)) {
               out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
             }
