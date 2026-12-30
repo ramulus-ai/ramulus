@@ -280,8 +280,7 @@
    The resting phone row is reserved for composing actions and the draft. */
 
 .app[data-companion-talk] .companion-composer[data-compact="auto"] {
-  & .cbar .r:has(.voice-btn) > .send.morph:disabled:not(:has(.spin)),
-  &:has(.send:not(:disabled), .stopb) .voice-btn:not(.on, .is-transcribing) {
+  & .cbar .r:has(.voice-btn) > .send.morph:disabled:not(:has(.spin)) {
     display: none;
   }
   & .cbar-strip .chip.model {

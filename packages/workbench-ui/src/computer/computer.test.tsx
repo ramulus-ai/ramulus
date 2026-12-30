@@ -5996,15 +5996,17 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     // The handoff strip starts compact. Use the same expand path as the operator.
     fireEvent.click(await screen.findByRole("button", { name: "Expand toolbar" }));
     const start = await screen.findByRole("button", { name: "Start Live" });
-    expect(screen.queryByRole("button", { name: "Microphone" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Turn on Live microphone" })).toBeNull();
     fireEvent.click(start);
     await screen.findByText("Sharing");
-    const mic = await screen.findByRole("button", { name: "Microphone" });
+    const mic = await screen.findByRole("button", { name: "Turn on Live microphone" });
     expect(getUserMedia).not.toHaveBeenCalled();
     expect(mic.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(mic);
     await waitFor(() => expect(mic.getAttribute("aria-pressed")).toBe("true"));
     expect(mic.getAttribute("data-state")).toBe("listening");
+    expect(mic.getAttribute("aria-label")).toBe("Mute Live microphone");
+    expect(mic.querySelectorAll(".comp-voice-trace i")).toHaveLength(7);
     const socket = createdSockets.find((s) => s.url.includes("computerSessionId=cs-fx-1"));
     expect(socket).toBeDefined();
     sendControl.mockClear();
@@ -6078,6 +6080,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       expect.any(String),
     );
     expect(screen.getByTestId("computer-live-whisper").textContent).toBe("Which button?");
+    expect(screen.getByTestId("computer-live-whisper").getAttribute("data-source")).toBe("user");
     act(() => {
       for (const text of ["Show the next row", "Show the next row"])
         socket?.onmessage?.({ data: JSON.stringify({ type: "final", text }) });
@@ -6118,7 +6121,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     await screen.findByText("Sharing");
     expect(screen.queryByTestId("computer-live-whisper")).toBeNull();
     expect(getUserMedia).toHaveBeenCalledTimes(1);
-    const newMic = screen.getByRole("button", { name: "Microphone" });
+    const newMic = screen.getByRole("button", { name: "Turn on Live microphone" });
     fireEvent.click(newMic);
     await waitFor(() => expect(newMic.getAttribute("aria-pressed")).toBe("true"));
     const last = pendingReceipt();

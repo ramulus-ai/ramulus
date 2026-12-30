@@ -34,11 +34,12 @@ import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { usePanelVisible } from "../ui/KeepAlivePanels.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { writeClipboardText } from "../workbench/actions.tsx";
-import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
+import { getBrowserSpeechRecognitionCtor, useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { VoiceDictationBar } from "../workbench/VoiceDictationBar.tsx";
 import {
   isNoveltySystemVoice,
@@ -218,10 +219,11 @@ export function VoiceSettingsPage({
   const statusRef = useRef(status);
   statusRef.current = status;
 
+  const panelVisible = usePanelVisible();
   const sttTest = useVoiceDictation({
     targetKey: `voice-settings-test:${effectiveKey}`,
     hostKey: sources && sources.length > 0 ? effectiveKey : undefined,
-    disabled: !available || readOnly,
+    disabled: !panelVisible || !available || readOnly,
     prewarm: false,
     onCommitText: (text, meta) => {
       const full = meta && "durationMs" in meta ? (meta as VoiceTranscribeResult) : null;
@@ -776,7 +778,13 @@ export function VoiceSettingsPage({
     activeSttModel && (activeSttModel.engine === "sherpa_onnx" ? runtimeReady : Boolean(status?.whisperCliAvailable)),
   );
   const sttReady = Boolean(activeSttModel && sttEngineReady);
-  const sttTestReady = isCloudMode ? Boolean(status?.cloudStt?.ready) : sttReady;
+  const browserReady = Boolean(getBrowserSpeechRecognitionCtor(api.platform.kind));
+  const sttTestReady = isCloudMode
+    ? Boolean(status?.cloudStt?.ready)
+    : config.sttProvider === "os_dictation"
+      ? browserReady
+      : sttReady ||
+        (config.sttProvider === "auto" && (browserReady || (!activeSttModel && Boolean(status?.cloudStt?.ready))));
 
   // Resolve current TTS labels cleanly for the summary and Ramulus menu pickers.
   const clampedRate = Number(Math.min(1.75, Math.max(0.75, config.ttsRate)).toFixed(2));
@@ -833,7 +841,17 @@ export function VoiceSettingsPage({
     config.language === "en" ? "en" : config.language === "zh" ? "zh" : locale.startsWith("en") ? "en" : "zh";
   const activeCloudPreset = getCloudSttPreset(config.cloudStt.preset);
   const cloudSupportsLanguage = activeCloudPreset.supportsLanguage;
-  const localSupportsLanguage = activeSttModel?.id === "sensevoice-small-int8" || config.sttProvider === "os_dictation";
+  const localSupportsLanguage = activeSttModel?.id === "sensevoice-small-int8";
+
+  const modeOption = (icon: "sparkles" | "server" | "cloud" | "globe", label: string, short: string) => (
+    <>
+      <span aria-hidden="true" className="voice-mode-option" data-tip={label}>
+        <Icon name={icon} cls="sm" />
+        {short}
+      </span>
+      <span className="sr-only">{label}</span>
+    </>
+  );
 
   const renderLanguageRow = (englishBiasNote: boolean) => (
     <Row
@@ -991,39 +1009,20 @@ export function VoiceSettingsPage({
             title={t("voice.sttSection")}
             actions={
               <div className="voice-sec-actions">
-                {sttTestReady ? (
+                {sttTest.phase !== "idle" ? null : sttTestReady ? (
                   isInsecureOrigin ? (
-                    <button
-                      type="button"
-                      className="btn xs primary"
-                      disabled={sttTest.phase === "transcribing"}
-                      onClick={() => sttAudioFileRef.current?.click()}
-                    >
+                    <button type="button" className="btn xs primary" onClick={() => sttAudioFileRef.current?.click()}>
                       <Icon name="clip" cls="xs" />
                       <span>{t("chat.dictateUploadAudio")}</span>
                     </button>
                   ) : (
-                    <button
-                      type="button"
-                      className={`btn xs${sttTest.phase === "listening" ? " danger" : " primary"}`}
-                      disabled={sttTest.phase === "transcribing"}
-                      aria-pressed={sttTest.phase === "listening"}
-                      onClick={sttTest.toggle}
-                    >
-                      {sttTest.phase === "transcribing" || sttTest.phase === "starting" ? (
-                        <span className="spin" />
-                      ) : (
-                        <Icon name={sttTest.phase === "listening" ? "stop" : "mic"} cls="xs" />
-                      )}
-                      <span>
-                        {sttTest.phase === "listening"
-                          ? t("voice.sttTestStopBtn")
-                          : sttTest.phase === "transcribing"
-                            ? t("chat.dictateTranscribing")
-                            : t("voice.sttTestBtn")}
-                      </span>
+                    <button type="button" className="btn xs primary" onClick={sttTest.toggle}>
+                      <Icon name="mic" cls="xs" />
+                      <span>{t("voice.sttTestBtn")}</span>
                     </button>
                   )
+                ) : config.sttProvider === "os_dictation" ? (
+                  <span className="voice-sec-hint is-warn">{t("chat.dictateBrowserUnavailable")}</span>
                 ) : !isCloudMode && !anySttDownloading ? (
                   <span className="voice-sec-hint is-warn">
                     <span className="voice-status-dot is-warn" aria-hidden="true" />
@@ -1091,17 +1090,33 @@ export function VoiceSettingsPage({
 
             {/* ── STT source and provider-specific configuration ── */}
             <Row title={t("voice.sttMode")}>
-              <Seg<"local" | "cloud">
+              <Seg<typeof config.sttProvider>
+                className="voice-mode"
                 label={t("voice.sttMode")}
-                value={isCloudMode ? "cloud" : "local"}
-                disabled={!canEdit || savingKey === "sttProvider"}
+                value={config.sttProvider}
+                disabled={!canEdit || savingKey === "sttProvider" || sttTest.phase !== "idle"}
                 options={[
-                  ["local", t("voice.mode.local_model")],
-                  ...(cloudSupported ? [["cloud", t("voice.cloud.externalMode")] as const] : []),
+                  ["auto", modeOption("sparkles", t("voice.mode.auto"), t("voice.mode.auto"))],
+                  ["local_model", modeOption("server", t("voice.mode.local_model"), t("voice.mode.offlineShort"))],
+                  ...(cloudSupported
+                    ? [
+                        [
+                          "cloud_api",
+                          modeOption("cloud", t("voice.cloud.externalMode"), t("voice.mode.serviceShort")),
+                        ] as const,
+                      ]
+                    : []),
+                  ...(browserReady || config.sttProvider === "os_dictation"
+                    ? [
+                        [
+                          "os_dictation",
+                          modeOption("globe", t("voice.mode.os_dictation"), t("voice.mode.browserShort")),
+                          !browserReady,
+                        ] as const,
+                      ]
+                    : []),
                 ]}
-                onChange={(mode) => {
-                  void patchConfig({ sttProvider: mode === "cloud" ? "cloud_api" : "auto" }, "sttProvider");
-                }}
+                onChange={(sttProvider) => void patchConfig({ sttProvider }, "sttProvider")}
               />
             </Row>
 
@@ -1121,6 +1136,11 @@ export function VoiceSettingsPage({
                 languageRow={cloudSupportsLanguage ? renderLanguageRow(false) : null}
                 vocabularyRow={vocabularyRow}
               />
+            ) : config.sttProvider === "os_dictation" ? (
+              <>
+                {renderLanguageRow(false)}
+                {vocabularyRow}
+              </>
             ) : (
               <>
                 {installedSttModels.length >= 2 && activeSttModel ? (

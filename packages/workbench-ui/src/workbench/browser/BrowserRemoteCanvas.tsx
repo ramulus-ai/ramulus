@@ -1089,12 +1089,13 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
   );
 
   const voice = useVoiceDictation({
-    targetKey: `browser-remote:${session.id}:${connected}`,
+    reviewBeforeInput: true,
+    targetKey: `browser-remote:${session.id}:${session.url}:${connected}`,
     workspaceId: session.workspaceId ?? undefined,
     disabled: isHibernated || hidden || !connected,
     onCommitText: (committed) => {
       const clean = committed.trim();
-      if (!clean) return;
+      if (!clean || !connected || hidden || isHibernated) return;
 
       sendRawInput({ kind: "text", text: clean });
     },
@@ -1497,7 +1498,7 @@ export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
         <div className="wbb-remote-bar-acts">
           <button
             type="button"
-            disabled={!connected}
+            disabled={!connected || voice.phase !== "idle"}
             className={`ibtn sm${imeOpen ? " is-on" : ""}`}
             aria-pressed={imeOpen}
             aria-label={t("browser.remote.keyboard")}

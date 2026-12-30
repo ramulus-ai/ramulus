@@ -84,10 +84,10 @@ import { useMediaPicker } from "../workbench/rich/use-media-picker.ts";
 import { SnippetPopover } from "../workbench/SnippetPopover.tsx";
 import { UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "../workbench/use-compact-composer.ts";
+import { useComposerDictation } from "../workbench/use-composer-dictation.ts";
 import type { TriggerCandidate, TriggerSection } from "../workbench/use-composer-triggers.ts";
 import { useEffortShortcut } from "../workbench/use-effort-shortcut.ts";
 import { useActiveExecutorCatalog } from "../workbench/use-executor-catalog.ts";
-import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "../workbench/VoiceDictationBar.tsx";
 import { useCompanionAccess } from "./companion-access.ts";
 import { useCompanionCapsuleMotion } from "./companion-capsule-motion.ts";
@@ -839,24 +839,11 @@ export const CompanionComposer = memo(function CompanionComposer({
     [api.platform.desktop, ingestFiles, t],
   );
 
-  const appendDictatedText = useCallback(
-    (incoming: string) => {
-      const trimmed = incoming.trim();
-      if (!trimmed) return;
-      const cur = textRef.current;
-      const joined = cur.trim() ? `${cur.trimEnd()} ${trimmed}` : trimmed;
-      updateText(joined);
-      requestAnimationFrame(() => editorRef.current?.focus());
-    },
-    [updateText],
-  );
-
-  const voiceDictation = useVoiceDictation({
+  const voiceDictation = useComposerDictation(editorRef, {
     targetKey: companion.companionId,
     hostId: companion.hostId,
-    disabled: disabled || !hostOnline || !voice.sttEnabled,
+    disabled: disabled || hidden || !hostOnline || !voice.sttEnabled,
     prewarm: voice.sttEnabled && hostOnline,
-    onCommitText: appendDictatedText,
   });
 
   const hasExplicitMaterials = Boolean(
@@ -902,6 +889,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       editorExpanded ||
       dragging ||
       trigger ||
+      voiceDictation.undo ||
       voiceDictation.phase !== "idle",
   );
   const { expanded: companionCapsuleExpanded, interruptMotion: interruptCapsule } = useCompanionCapsuleMotion(
@@ -918,6 +906,7 @@ export const CompanionComposer = memo(function CompanionComposer({
     compact &&
     !compactExpanded &&
     voiceDictation.phase === "idle" &&
+    !voiceDictation.undo &&
     !hasExplicitMaterials &&
     !hasReference &&
     !composerError;
@@ -975,16 +964,16 @@ export const CompanionComposer = memo(function CompanionComposer({
   }, []);
 
   const handleSubmit = useCallback(() => {
-    const trimmed = text.trim();
-    const bodyText = [trimmed, ...snippets.map(formatSnippetForPrompt)].filter(Boolean).join("\n\n");
-    const composedText = replyQuote ? formatQuotedMessage(replyQuote, bodyText) : bodyText;
-    if (!canSend) return;
     if (voiceDictation.phase === "listening") {
       voiceDictation.finish();
       return;
     }
-    if (voiceDictation.phase === "starting" || voiceDictation.phase === "transcribing") return;
+    if (voiceDictation.phase !== "idle" || voiceDictation.justFinished()) return;
 
+    const trimmed = text.trim();
+    const bodyText = [trimmed, ...snippets.map(formatSnippetForPrompt)].filter(Boolean).join("\n\n");
+    const composedText = replyQuote ? formatQuotedMessage(replyQuote, bodyText) : bodyText;
+    if (!canSend) return;
     setComposerError(null);
     try {
       // Resolve structured CompanionMessageRef[] from inline editor tokens, explicitly attached refs, and user-selected side-pane context
@@ -1099,6 +1088,7 @@ export const CompanionComposer = memo(function CompanionComposer({
 
     voiceDictation.finish,
     voiceDictation.phase,
+    voiceDictation.justFinished,
   ]);
 
   const onDragEnter = (e: DragEvent) => {
@@ -1424,6 +1414,27 @@ export const CompanionComposer = memo(function CompanionComposer({
     };
   }, [composerRef, disabled, companion.companionId]);
 
+  const stopButton =
+    running && hostOnline ? (
+      <button
+        type="button"
+        className="stopb"
+        data-stopping={stopping ? "true" : undefined}
+        disabled={!onStop || stopping}
+        data-tip={stopping ? t("composer.stopping") : t("composer.stop")}
+        aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
+        onClick={() => {
+          if (stopping || !onStop) return;
+          triggerHaptic(api.platform, api.ui, "light");
+          setStoppingTurnId(runningTurnId);
+          void Promise.resolve(onStop()).catch(() => {
+            if (mountedRef.current) setStoppingTurnId((id) => (id === runningTurnId ? null : id));
+          });
+        }}
+      >
+        {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
+      </button>
+    ) : null;
   const voiceNode = voice.sttEnabled ? (
     <VoiceDictationButton voice={voiceDictation} disabled={disabled || !hostOnline} />
   ) : null;
@@ -1470,7 +1481,7 @@ export const CompanionComposer = memo(function CompanionComposer({
           data-companion-capsule={companionCapsuleEnabled ? "true" : undefined}
           data-companion-expanded={companionCapsuleEnabled && companionCapsuleExpanded ? "true" : undefined}
           data-empty={isEmpty ? "true" : undefined}
-          data-compact={compact && voiceDictation.phase === "idle" ? "auto" : "off"}
+          data-compact={compact && voiceDictation.phase === "idle" && !voiceDictation.undo ? "auto" : "off"}
           data-expanded={compact && (compactExpanded || hasReference) ? "true" : undefined}
           data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
           data-has-draft={text.trim().length > 0 ? "true" : undefined}
@@ -1913,7 +1924,7 @@ export const CompanionComposer = memo(function CompanionComposer({
             />
           ) : null}
 
-          {editorExpanded && previewMode ? (
+          {editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
             <div className="composer-preview-pane composer-pane-in">
               <UserMessageContent text={text} foldable={false} />
             </div>
@@ -1923,10 +1934,14 @@ export const CompanionComposer = memo(function CompanionComposer({
             ref={editorRef}
             workspaceId={companionFsWorkspaceId(companion.companionId)}
             value={text}
-            className={editorExpanded && previewMode ? "is-hidden" : undefined}
-            placeholder={t(isMobile ? "companion.composer.mobilePlaceholder" : "companion.composer.placeholder", {
-              name: companion.name,
-            })}
+            className={editorExpanded && previewMode && voiceDictation.phase === "idle" ? "is-hidden" : undefined}
+            placeholder={
+              voiceDictation.phase !== "idle"
+                ? voiceDictation.placeholder
+                : t(isMobile ? "companion.composer.mobilePlaceholder" : "companion.composer.placeholder", {
+                    name: companion.name,
+                  })
+            }
             ariaLabel={t("composer.input")}
             disabled={disabled}
             expanded={editorExpanded}
@@ -2058,6 +2073,10 @@ export const CompanionComposer = memo(function CompanionComposer({
               }
               if (e.key === "Enter") {
                 if (isVirtualKb) return false;
+                if (e.repeat && voiceDictation.undo) {
+                  e.preventDefault();
+                  return true;
+                }
                 const mod = e.metaKey || e.ctrlKey;
                 if (sendKeyPref === "mod-enter") {
                   if (!mod) return false;
@@ -2107,9 +2126,11 @@ export const CompanionComposer = memo(function CompanionComposer({
             />
           ) : null}
 
-          {voice.sttEnabled ? <VoiceDictationBar voice={voiceDictation} compact={isMobile} /> : null}
+          {voice.sttEnabled ? (
+            <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
+          ) : null}
 
-          <div className="cbar" data-mobile={isMobile ? "true" : undefined}>
+          <div className="cbar" hidden={voiceDictation.phase !== "idle"} data-mobile={isMobile ? "true" : undefined}>
             <div className="l">
               {attachNode}
               {isMobile ? (
@@ -2138,25 +2159,8 @@ export const CompanionComposer = memo(function CompanionComposer({
                 </>
               ) : null}
               {voiceNode}
-              {running && hostOnline && !hasSendablePayload ? (
-                <button
-                  type="button"
-                  className="stopb"
-                  data-stopping={stopping ? "true" : undefined}
-                  disabled={!onStop || stopping}
-                  data-tip={stopping ? t("composer.stopping") : t("composer.stop")}
-                  aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
-                  onClick={() => {
-                    if (stopping || !onStop) return;
-                    triggerHaptic(api.platform, api.ui, "light");
-                    setStoppingTurnId(runningTurnId);
-                    void Promise.resolve(onStop()).catch(() => {
-                      if (mountedRef.current) setStoppingTurnId((id) => (id === runningTurnId ? null : id));
-                    });
-                  }}
-                >
-                  {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
-                </button>
+              {running && hostOnline && (!hasSendablePayload || voiceDictation.phase !== "idle") ? (
+                stopButton
               ) : (
                 <button
                   type="button"

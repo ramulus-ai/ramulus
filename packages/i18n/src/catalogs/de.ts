@@ -8553,7 +8553,10 @@ export const de: Record<keyof typeof zhCN, string> = {
   "voice.status.ready": "Ready",
   "voice.sttTip":
     "Transkribiere Mikrofonaufnahmen offline auf diesem Host ohne Cloud-Uploads an Drittanbieter – lokal oder von gekoppelten Remote-Geräten.",
-  "voice.mode.auto": "Smart-Automatik",
+  "voice.mode.auto": "Auto",
+  "voice.mode.offlineShort": "Offline",
+  "voice.mode.serviceShort": "Dienst",
+  "voice.mode.browserShort": "Browser",
   "voice.mode.autoDesc":
     "Nutzt zuerst ein verfügbares Offline-Modell des Hosts; weicht im Web bei Bedarf auf die Browser-Diktierfunktion aus.",
   "voice.mode.local_model": "Lokales Offline-Modell",
@@ -9103,7 +9106,18 @@ export const de: Record<keyof typeof zhCN, string> = {
   "chat.dictateCancel": "Diktat abbrechen",
   "chat.dictating": "Aufnahme läuft…",
   "chat.dictateSilenceHint": "Kein Ton erkannt – prüfe dein Mikrofon",
-  "chat.dictateTranscribing": "Wird offline transkribiert…",
+  "chat.dictateSpeak": "Jetzt sprechen",
+  "chat.dictateUndo": "Diktat rückgängig machen",
+  "chat.dictateRemote": "Remote eingeben",
+  "chat.dictateRecordAgain": "Neu aufnehmen",
+  "chat.dictateReplace": "Diese Aufnahme ersetzen",
+  "chat.dictateSiteDenied": "Mikrofon in den Website-Einstellungen zulassen.",
+  "chat.dictateBrowserUnavailable": "Browser-Diktat ist hier nicht verfügbar.",
+  "chat.dictateCloudSetup": "Dienst und API-Schlüssel prüfen.",
+  "chat.dictateAskCloud": "Audio zur Transkription an {service} senden?",
+  "chat.dictateAskBrowser": "Browserdiktat verwenden? Audio kann in die Cloud gelangen.",
+  "chat.dictateAskHost": "Audio zur Transkription an {host} senden?",
+  "chat.dictateTranscribing": "Transkription läuft…",
   "chat.dictateTranscribingHost": "Wird auf {host} transkribiert…",
   "chat.dictateUnavailable":
     "Lade zuerst unter Einstellungen › Sprache ein lokales Offline-Sprachmodell (z. B. SenseVoice) herunter.",
@@ -13346,8 +13360,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "computer.settings.live.subMode.guide": "Führen",
   "computer.settings.live.subMode.guideDesc":
     "Der Agent zeichnet nur Hinweise und Kreise auf dem Bildschirm, während du die Kontrolle behältst.",
-  "computer.settings.live.voiceBargeIn": "Sprach-Unterbrechung",
-  "computer.settings.live.voiceBargeInDesc": "Pausiert Agent-Aktionen sofort, sobald du zu sprechen beginnst.",
+  "computer.settings.live.voiceBargeIn": "Durch Sprechen unterbrechen",
+  "computer.settings.live.voiceBargeInDesc": "Bei aktivem Mikrofon pausiert der Agent, sobald du sprichst.",
   "computer.settings.mode.background.badge": "Standard · ramulus-computer",
   "computer.settings.mode.background.desc":
     "Stille Hintergrundautomatisierung, Skripte und Aufnahmen ohne deinen Cursor zu stören.",
@@ -13443,11 +13457,14 @@ export const de: Record<keyof typeof zhCN, string> = {
   "computer.liveWizard.factEngineStandard": "Standard Live (ohne Key)",
   "computer.liveWizard.factEngineRealtime": "Realtime ({provider})",
   "computer.liveBar.startLive": "Live starten",
+  "computer.liveBar.micOn": "Live-Mikrofon einschalten",
+  "computer.liveBar.micOff": "Live-Mikrofon stummschalten",
+  "computer.liveBar.sendVoice": "Sprachanweisung senden",
   "computer.liveBar.stopLive": "Live stoppen",
   "computer.liveBar.testGuide": "Führung testen",
   "computer.liveBar.testGuideAnnotation": "Hier schauen – Klick-durch-Führung funktioniert!",
   "computer.liveBar.testGuideSent": "Führungsring für 3 Sekunden auf dem Bildschirm angezeigt",
-  "computer.liveTask.placeholder": "Frage zu diesem Fenster…",
+  "computer.liveTask.placeholder": "Anweisung eingeben…",
   "computer.liveTask.follow":
     "Jede Anfrage speichert ein geschütztes Bild im Chat. Ältere Bilder können erneut gesendet werden. Während der Aufgabe erhält Codex oder Pi auch Bildänderungen und Aktionsergebnisse.",
   "computer.liveTask.saved":

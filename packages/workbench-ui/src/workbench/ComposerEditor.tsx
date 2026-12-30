@@ -23,6 +23,7 @@ import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboa
 import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
 import { composerSelection, rememberSelection } from "../state/composer-selection.ts";
 import { isSystemShortcut } from "../state/shortcuts.ts";
+import { commitSpeech, DictationExtension, previewSpeech } from "./composer-dictation.ts";
 import { createInlineTokenSvgElement, tokenIconKind } from "./inline-token-icons.tsx";
 import {
   analyzeComposerDoc,
@@ -73,6 +74,9 @@ export interface LeadingCommandState {
 export interface ComposerEditorHandle {
   focus: () => void;
   blur: () => void;
+  previewDictation: (text: string | null) => void;
+  commitDictation: (text: string, onEdit: () => void) => void;
+  undoDictation: () => void;
   insertToken: (spec: InlineTokenSpec, replaceRange?: { from: number; to: number }) => void;
   /** Inserts or replaces an anchored leading `/command` pill at the start of the document. */
   armCommand: (spec: InlineTokenSpec, replaceRange?: { from: number; to: number }) => void;
@@ -918,6 +922,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
   const editorRef = useRef<Editor | null>(null);
   const lastSerializedRef = useRef<string>(value);
   const lastLeadingRef = useRef<LeadingCommandState | null>(null);
+  const lastDictation = useRef<{ doc: PMNode; onEdit: () => void } | null>(null);
   const isComposingRef = useRef(false);
   const triggerOpenRef = useRef(triggerOpen);
   const markdownDecorationsRef = useRef(markdownDecorations);
@@ -974,7 +979,16 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     const ed = new Editor({
       element: host,
       editable: !disabled,
-      extensions: [DocNode, ParagraphNode, TextNode, HardBreakNode, InlineTokenNode, HistoryExtension, decorationsExt],
+      extensions: [
+        DocNode,
+        ParagraphNode,
+        TextNode,
+        HardBreakNode,
+        InlineTokenNode,
+        HistoryExtension,
+        decorationsExt,
+        DictationExtension,
+      ],
       content: buildContent(value, tokensRef.current),
       editorProps: {
         attributes: {
@@ -1179,6 +1193,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
         },
       },
       onUpdate({ editor }) {
+        lastDictation.current?.onEdit();
+        lastDictation.current = null;
         const { text, tokens: nextTokens } = serializeEditorDoc(editor.state.doc);
         lastSerializedRef.current = text;
         const dom = editor.view.dom as HTMLElement;
@@ -1306,6 +1322,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       return;
     }
     lastSerializedRef.current = value;
+    lastDictation.current?.onEdit();
+    lastDictation.current = null;
     ed.commands.setContent(buildContent(value, tokensRef.current), { emitUpdate: false });
     const dom = ed.view.dom as HTMLElement;
     dom.setAttribute("data-empty", value.length === 0 ? "true" : "false");
@@ -1439,6 +1457,21 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
         const needsSpace = textBefore.length > 0 && !/\s$/.test(textBefore);
         const tr = state.tr.insertText(`${needsSpace ? " " : ""}@`, state.selection.from, state.selection.to);
         dispatch(tr);
+      },
+      previewDictation(text) {
+        const editor = editorRef.current;
+        if (editor) previewSpeech(editor, text);
+      },
+      commitDictation(text, onEdit) {
+        const editor = editorRef.current;
+        if (!editor || !text.trim()) return;
+        commitSpeech(editor, text);
+        lastDictation.current = { doc: editor.state.doc, onEdit };
+      },
+      undoDictation() {
+        const editor = editorRef.current;
+        if (editor && editor.state.doc === lastDictation.current?.doc) undo(editor.state, editor.view.dispatch);
+        lastDictation.current = null;
       },
       insertText(text, replaceRange) {
         const ed = editorRef.current;

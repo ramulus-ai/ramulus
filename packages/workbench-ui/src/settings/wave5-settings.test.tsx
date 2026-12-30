@@ -459,7 +459,7 @@ describe("Wave 5 Settings Pages (Voice, Usage, Data Portability & About)", () =>
 
       // Switch STT provider to local_model and mirror to cn_mirror
       fireEvent.click(within(dlg).getByRole("button", { name: /^本地离线模型/ }));
-      await waitFor(() => expect(updateSpy).toHaveBeenCalledWith({ sttProvider: "auto" }));
+      await waitFor(() => expect(updateSpy).toHaveBeenCalledWith({ sttProvider: "local_model" }));
 
       const cnMirrorBtn = within(dlg).getByRole("button", { name: "国内加速镜像" });
       fireEvent.click(cnMirrorBtn);
@@ -1035,6 +1035,8 @@ describe("Wave 5 Settings Pages (Voice, Usage, Data Portability & About)", () =>
       await waitFor(() => expect(cloud.updateVoiceConfig).toHaveBeenCalledWith({ sttProvider: "cloud_api" }));
       expect(within(dlg).getByRole("button", { name: "服务商: OpenAI" })).toBeTruthy();
       fireEvent.click(localMode);
+      await waitFor(() => expect(cloud.updateVoiceConfig).toHaveBeenCalledWith({ sttProvider: "local_model" }));
+      fireEvent.click(within(dlg).getByRole("button", { name: "自动" }));
       await waitFor(() => expect(cloud.updateVoiceConfig).toHaveBeenCalledWith({ sttProvider: "auto" }));
     } finally {
       app.dispose();

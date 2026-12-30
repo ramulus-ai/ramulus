@@ -1068,6 +1068,9 @@ export interface ComputerLiveCapsuleState {
   canSelectAgent?: boolean;
   canTalk?: boolean;
   micOpen?: boolean;
+  micPending?: boolean;
+  micMetered?: boolean;
+  captionSource?: "user" | "assistant" | "status" | "warning";
   status: ComputerLiveCapsuleStatus;
   subMode: ComputerLiveCapsuleSubMode;
   voiceLevel: number;

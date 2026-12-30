@@ -673,6 +673,14 @@ describe("Desktop Quick Entry controller: vibrancy, secure mic protocol, and voi
         fileName: "..dictation.wav",
       });
 
+      await transcribeHandler?.(trustedEvent, { audio: validAudio, confirmedService: "volcengine" });
+      expect(transcribeAudio).toHaveBeenLastCalledWith({
+        audio: validAudio,
+        mime: "audio/wav",
+        fileName: "dictation.wav",
+        confirmedService: "volcengine",
+      });
+
       // Settings deep-link IPC strictly allowlists "voice" and "systemPermissions"
       const openSettingsHandler = state.ipcHandlers.get("ramulus:quick-entry-open-settings");
       openSettingsHandler?.(trustedEvent, "voice");

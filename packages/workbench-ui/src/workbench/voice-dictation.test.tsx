@@ -3,6 +3,7 @@ import { createHostStore, type HostClient, type HostDirectory, type HostSourceSu
 import type { LocalVoiceStatus } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { HostProvider } from "../host.tsx";
@@ -14,7 +15,11 @@ import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
 import { Composer } from "./Composer.tsx";
+import { ComposerEditor, type ComposerEditorHandle } from "./ComposerEditor.tsx";
 import { workbenchDest } from "./index.tsx";
+import { speechAtCaret } from "./speech-text.ts";
+import { useVoiceDictation } from "./use-voice-dictation.ts";
+import { VoiceDictationBar, VoiceDictationButton } from "./VoiceDictationBar.tsx";
 import { primeVoiceConfig } from "./voice-player.ts";
 import {
   invalidateCachedVoiceStatus,
@@ -157,7 +162,25 @@ function installFakePcmAudioContext() {
   };
 }
 
-function renderComposer(client: HostClient, opts: { locale?: "en" | "zh-CN"; workspaceId?: string } = {}) {
+function RemoteInput({ insert }: { insert: (text: string) => void }) {
+  const voice = useVoiceDictation({
+    targetKey: "remote",
+    workspaceId: "w-main",
+    reviewBeforeInput: true,
+    onCommitText: insert,
+  });
+  return (
+    <>
+      <VoiceDictationButton voice={voice} />
+      <VoiceDictationBar voice={voice} />
+    </>
+  );
+}
+
+function renderComposer(
+  client: HostClient,
+  opts: { locale?: "en" | "zh-CN"; workspaceId?: string; remote?: (text: string) => void } = {},
+) {
   const store = createHostStore(client, { reconnectDelayMs: 50 });
   const ui = createUiStore(null);
   const i18n = createI18n(opts.locale ?? "zh-CN");
@@ -179,21 +202,25 @@ function renderComposer(client: HostClient, opts: { locale?: "en" | "zh-CN"; wor
     capturedApi = api;
     return (
       <ShellContext.Provider value={api}>
-        <Composer
-          target="agent:a1"
-          workspaceId={opts.workspaceId ?? "w-main"}
-          fixedExecutor="codex"
-          running={false}
-          blocked={null}
-          prepareSend={(r, commandId) => ({
-            type: "agent.send",
-            commandId,
-            agentId: "a1",
-            text: r.text,
-            mentions: r.mentions,
-            mode: r.how,
-          })}
-        />
+        {opts.remote ? (
+          <RemoteInput insert={opts.remote} />
+        ) : (
+          <Composer
+            target="agent:a1"
+            workspaceId={opts.workspaceId ?? "w-main"}
+            fixedExecutor="codex"
+            running={false}
+            blocked={null}
+            prepareSend={(r, commandId) => ({
+              type: "agent.send",
+              commandId,
+              agentId: "a1",
+              text: r.text,
+              mentions: r.mentions,
+              mode: r.how,
+            })}
+          />
+        )}
         <OverlayLayer />
       </ShellContext.Provider>
     );
@@ -375,6 +402,32 @@ describe("Remote & Multi-Host Voice Dictation", () => {
       expect(plan.candidate.local).toBe(false);
       expect(plan.candidate.label).toBe("Mac Studio");
     }
+    const status = makeVoiceStatus();
+    const input = { hostStore: fakeStore as never, workspaceId: "remote-studio~w1", hasBrowserSpeech: true };
+    notifyVoiceStatusUpdated(localClient, makeCloudVoiceStatus());
+    notifyVoiceStatusUpdated(remoteClient, { ...status, config: { ...status.config, sttProvider: "local_model" } });
+    expect(peekVoiceDictationPlan(input)).toMatchObject({
+      kind: "host_model",
+      candidate: { key: "remote-studio" },
+      readiness: { usesCloud: false },
+    });
+    notifyVoiceStatusUpdated(remoteClient, {
+      ...status,
+      models: [],
+      config: { ...status.config, sttProvider: "local_model" },
+    });
+    expect(peekVoiceDictationPlan(input)).toMatchObject({ kind: "unavailable", reason: "no_model" });
+    notifyVoiceStatusUpdated(remoteClient, {
+      ...status,
+      models: [],
+      config: { ...status.config, sttProvider: "cloud_api" },
+    });
+    expect(peekVoiceDictationPlan(input)).toMatchObject({ kind: "unavailable", reason: "cloud_not_configured" });
+    notifyVoiceStatusUpdated(remoteClient, { ...status, config: { ...status.config, sttProvider: "os_dictation" } });
+    expect(peekVoiceDictationPlan({ ...input, hasBrowserSpeech: false })).toMatchObject({
+      kind: "unavailable",
+      reason: "browser_unavailable",
+    });
 
     localClient.dispose();
     remoteClient.dispose();
@@ -524,6 +577,91 @@ describe("Remote & Multi-Host Voice Dictation", () => {
     }
   });
 
+  it("keeps previews out of the draft, preserves mentions and undoes only the final insertion", () => {
+    const ref = createRef<ComposerEditorHandle>();
+    const changed = vi.fn();
+    const edited = vi.fn();
+    const { container } = render(
+      <ComposerEditor
+        ref={ref}
+        value=""
+        workspaceId="w-main"
+        ariaLabel="Input"
+        placeholder="Type"
+        onChange={changed}
+      />,
+    );
+    const editor = ref.current!;
+    const file = { kind: "file", ref: "src/a.ts", label: "a.ts" } as const;
+    editor.insertToken({ ...file, token: "@src/a.ts" });
+    editor.insertText("请检查");
+    const original = changed.mock.lastCall?.[0];
+    changed.mockClear();
+    editor.previewDictation("取消");
+    expect(container.querySelector(".composer-dictation-preview")?.textContent).toBe("取消");
+    editor.previewDictation(null);
+    expect(changed).not.toHaveBeenCalled();
+    editor.previewDictation("接口");
+    editor.commitDictation("接口\n再补测试", edited);
+    expect(container.querySelector(".composer-dictation-preview")).toBeNull();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed.mock.lastCall?.[0]).toBe(`${original}接口\n再补测试`);
+    expect(editor.getTokens()).toEqual([file]);
+    editor.undoDictation();
+    expect(changed.mock.lastCall?.[0]).toBe(original);
+    expect(editor.getTokens()).toEqual([file]);
+    editor.commitDictation("接口", edited);
+    editor.insertText("手动");
+    editor.undoDictation();
+    expect(changed.mock.lastCall?.[0]).toBe(`${original}接口手动`);
+  });
+
+  it("spaces English at either edge of an insertion without splitting Chinese phrases", () => {
+    expect(speechAtCaret("check", "the", "build")).toBe(" the ");
+    expect(speechAtCaret("check ", "the", " build")).toBe("the");
+    expect(speechAtCaret("检查", "登录", "接口")).toBe("登录");
+  });
+
+  it("holds the transcript for a separate remote input action, rejects a double tap and permits cancellation", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const status = makeVoiceStatus({ config: { ...makeVoiceStatus().config, sttProvider: "os_dictation" } });
+    vi.spyOn(client, "getVoiceStatus").mockResolvedValue(status);
+    const insert = vi.fn();
+    class Recognition {
+      onresult?: (ev: unknown) => void;
+      start() {
+        this.onresult?.({ resultIndex: 0, results: [{ 0: { transcript: "hello" }, isFinal: true }] });
+      }
+      stop() {}
+    }
+    vi.stubGlobal("SpeechRecognition", Recognition);
+    const { container, dispose } = renderComposer(client, { remote: insert });
+    const button = (selector: string) => container.querySelector<HTMLButtonElement>(selector)!;
+    try {
+      for (const action of ["cancel", "accept"]) {
+        fireEvent.click(button(".voice-btn"));
+        await waitFor(() => expect(button(".voice-dock-text").textContent).toBe("hello"));
+        fireEvent.click(button(".voice-dock-done"));
+        expect(button(".voice-dock").dataset.state).toBe("review");
+        const accept = button(".voice-dock-done");
+        expect(accept.disabled).toBe(true);
+        fireEvent.click(accept);
+        expect(insert).not.toHaveBeenCalled();
+        if (action === "cancel") fireEvent.click(button(".voice-dock-cancel"));
+        else {
+          await waitFor(() => expect(accept.disabled).toBe(false));
+          fireEvent.click(accept);
+          fireEvent.click(accept);
+        }
+        expect(container.querySelector(".voice-dock")).toBeNull();
+      }
+      expect(insert).toHaveBeenCalledTimes(1);
+      expect(insert.mock.calls[0]?.[0]).toBe("hello");
+    } finally {
+      dispose();
+    }
+  });
+
   it("auto-resumes browser speech dictation across natural pauses instead of cutting off mid-sentence", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     invalidateCachedVoiceStatus(client);
@@ -576,7 +714,8 @@ describe("Remote & Multi-Host Voice Dictation", () => {
 
       // Partial words are preserved and recognition automatically spins up a fresh segment.
       await waitFor(() => expect(instances).toHaveLength(2));
-      expect(ui.getState().drafts["agent:a1"]).toContain("前半句话");
+      expect(ui.getState().drafts["agent:a1"] ?? "").toBe("");
+      expect(container.querySelector(".composer-dictation-preview")?.textContent).toBe("前半句话");
       expect(screen.getByRole("status")).toBeTruthy();
 
       // Continue speaking after the pause, then explicitly tap Stop.
@@ -589,7 +728,22 @@ describe("Remote & Multi-Host Voice Dictation", () => {
       const doneBtn = container.querySelector<HTMLButtonElement>(".voice-dock-done");
       expect(doneBtn).not.toBeNull();
       fireEvent.click(doneBtn!);
-      expect(ui.getState().drafts["agent:a1"]).toContain("后半句话");
+      expect(ui.getState().drafts["agent:a1"]).toBe("前半句话后半句话");
+      fireEvent.click(screen.getByRole("button", { name: "撤销听写" }));
+      expect(ui.getState().drafts["agent:a1"] ?? "").toBe("");
+
+      fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+      await waitFor(() => expect(instances).toHaveLength(3));
+      act(() => {
+        instances[2]?.onresult?.({
+          resultIndex: 0,
+          results: [{ isFinal: true, 0: { transcript: "不要写入草稿" } }],
+        });
+      });
+      expect(container.querySelector(".composer-dictation-preview")?.textContent).toBe("不要写入草稿");
+      fireEvent.click(screen.getByRole("button", { name: "取消录音" }));
+      expect(ui.getState().drafts["agent:a1"] ?? "").toBe("");
+      expect(container.querySelector(".composer-dictation-preview")).toBeNull();
     } finally {
       dispose();
       client.dispose();
@@ -722,11 +876,11 @@ describe("Remote & Multi-Host Voice Dictation", () => {
     try {
       fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
       await waitFor(() => expect(container.querySelector('.voice-dock[data-state="listening"]')).toBeTruthy());
-      expect(screen.queryByText("正在录音…")).toBeNull();
+      expect(container.querySelector(".voice-dock-text")).toBeNull();
 
       audio.pushAudio();
       await waitFor(() => expect(screen.getByText("云端预览")).toBeTruthy());
-      expect(container.querySelector(".voice-dock-text.is-interim")?.textContent).toBe("云端预览");
+      expect(container.querySelector(".composer-dictation-preview")?.textContent).toBe("云端预览");
 
       fireEvent.click(screen.getByRole("button", { name: "完成" }));
       await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("云端最终"));

@@ -25,6 +25,7 @@ function makeVoice(overrides: Partial<VoiceDictationController> = {}): VoiceDict
     },
     interimText: "",
     isStreaming: true,
+    hasMeter: true,
     bargeInActive: false,
     silenceWarning: false,
     error: null,
@@ -61,7 +62,7 @@ describe("VoiceDictationBar streaming captions", () => {
       const dock = container.querySelector<HTMLElement>(".voice-dock");
 
       expect(dock?.dataset.state).toBe("listening");
-      expect(dock?.querySelector(".voice-pulse-dot")).toBeTruthy();
+      expect(dock?.querySelector(".kbd")).toBeNull();
       expect(dock?.querySelectorAll(".voice-wave-bar")).toHaveLength(15);
       expect(dock?.querySelector(".voice-dock-timer")?.textContent).toBe("00:01");
       const interim = dock?.querySelector(".voice-dock-text.is-interim, .voice-dock-caption-text.is-interim");
@@ -73,56 +74,22 @@ describe("VoiceDictationBar streaming captions", () => {
     }
   });
 
-  it("keeps the regular bar free of recording or silence text until interim text arrives", () => {
-    const voice = makeVoice({ silenceWarning: true });
-    const { container, rerender } = renderBar(voice);
-    const lead = container.querySelector<HTMLElement>(".voice-dock-lead");
-
-    expect(container.querySelector(".voice-dock-text")).toBeNull();
-    expect(lead?.style.borderInlineEnd).toBe("none");
-    expect(lead?.style.paddingInlineEnd).toBe("0");
-    expect(screen.queryByText("Recording…")).toBeNull();
-    expect(screen.queryByText("No audio detected — check your mic")).toBeNull();
-
-    voice.interimText = "hello";
-    rerender(
-      <I18nProvider i18n={createI18n("en")}>
-        <ShellContext.Provider value={{ openSettings: vi.fn() } as unknown as ShellApi}>
-          <VoiceDictationBar voice={voice} />
-        </ShellContext.Provider>
-      </I18nProvider>,
-    );
-    expect(screen.getByText("hello")).toBeTruthy();
-
-    voice.interimText = "";
-    voice.isStreaming = false;
-    rerender(
-      <I18nProvider i18n={createI18n("en")}>
-        <ShellContext.Provider value={{ openSettings: vi.fn() } as unknown as ShellApi}>
-          <VoiceDictationBar voice={voice} />
-        </ShellContext.Provider>
-      </I18nProvider>,
-    );
-    expect(screen.getByText("No audio detected — check your mic")).toBeTruthy();
+  it("shows a quiet microphone warning for metered recordings, even with streaming enabled", () => {
+    for (const compact of [false, true]) {
+      const { unmount } = renderBar(makeVoice({ silenceWarning: true }), compact);
+      expect(screen.getByText("No sound. Check your mic.")).toBeTruthy();
+      unmount();
+    }
   });
-
-  it("keeps the compact bar free of a silence caption while streaming and preserves local silence feedback", () => {
-    const voice = makeVoice({ silenceWarning: true });
-    const { container, rerender } = renderBar(voice, true);
-
-    expect(container.querySelector(".voice-dock-caption")).toBeNull();
-    expect(container.querySelector(".voice-dock-text")).toBeNull();
-    expect(screen.queryByText("Recording…")).toBeNull();
-    expect(screen.queryByText("No audio detected — check your mic")).toBeNull();
-
-    voice.isStreaming = false;
-    rerender(
-      <I18nProvider i18n={createI18n("en")}>
-        <ShellContext.Provider value={{ openSettings: vi.fn() } as unknown as ShellApi}>
-          <VoiceDictationBar voice={voice} compact />
-        </ShellContext.Provider>
-      </I18nProvider>,
-    );
-    expect(container.querySelector(".voice-dock-caption")?.textContent).toBe("No audio detected — check your mic");
+  it("does not draw an audio meter when the browser supplies only text", () => {
+    const { container } = renderBar(makeVoice({ mode: "os_dictation", hasMeter: false }));
+    expect(container.querySelector(".voice-wave")).toBeNull();
+    expect(container.querySelector(".voice-dock-mic")).toBeTruthy();
+  });
+  it("leaves finalization cancellable and keeps the preview visible", () => {
+    const { container } = renderBar(makeVoice({ phase: "transcribing", usesCloud: true, interimText: "check this" }));
+    expect(container.querySelector(".voice-dock-text")?.textContent).toBe("check this");
+    expect(screen.getByRole("button", { name: "Cancel dictation" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("Transcribing…");
   });
 });

@@ -121,8 +121,7 @@ svg {
   padding: 0 6px 0 15px;
   gap: 5px;
 }
-:root[data-editing="true"] .capsule,
-:root[data-listening="true"] .capsule {
+:root[data-editing="true"] .capsule {
   border-color: color-mix(in srgb, var(--p-accent) 58%, var(--edge));
   box-shadow:
     var(--shadow),
@@ -233,40 +232,68 @@ svg {
   height: 17px;
 }
 #btn-mic {
+  position: relative;
   color: var(--p-text);
+  background: var(--p-inset);
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
 }
 #btn-mic svg {
-  width: 19px;
-  height: 19px;
+  width: 17px;
+  height: 17px;
 }
 #btn-mic[aria-pressed="true"] {
-  color: var(--positive);
+  color: var(--p-button-text);
+  background: var(--p-button);
 }
+#btn-mic .mic-on,
+#btn-mic .mic-cancel,
+#btn-mic:is([aria-pressed="true"], [aria-busy="true"]) .mic-off,
+:root[data-metered="true"] #btn-mic svg,
 #wave {
   display: none;
+}
+#btn-mic[aria-pressed="true"] .mic-on,
+#btn-mic[aria-busy="true"] .mic-cancel {
+  display: block;
+}
+#btn-mic[aria-busy="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border: 2px solid var(--edge);
+  border-top-color: currentColor;
+  border-radius: var(--radius-round);
+  animation: mic-spin calc(6 * var(--motion-feedback)) linear infinite;
+}
+@keyframes mic-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+:root[data-metered="true"] #wave {
+  display: inline-flex;
   align-items: center;
   gap: 2px;
 }
 #wave i {
   width: 2px;
+  height: 18px;
   border-radius: var(--radius-pill);
-  height: calc(9px + var(--level, 0) * 11px);
   background: currentColor;
-  transition: height var(--motion-feedback) linear;
+  transform: scaleY(calc(0.18 + var(--level, 0) * 0.82));
+  transition: transform var(--motion-feedback) linear;
 }
 #wave i:nth-child(2n) {
-  height: calc(6px + var(--level, 0) * 8px);
+  transform: scaleY(calc(0.18 + var(--level, 0) * 0.55));
 }
 #wave i:first-child,
 #wave i:last-child {
-  height: calc(4px + var(--level, 0) * 4px);
+  transform: scaleY(calc(0.18 + var(--level, 0) * 0.32));
 }
-#btn-mic[aria-pressed="true"] #wave {
-  display: flex;
-}
-#btn-mic[aria-pressed="true"] svg {
-  display: none;
-}
+
 .stop svg {
   width: 22px;
   height: 22px;
@@ -420,13 +447,49 @@ button[aria-busy="true"] svg {
   translate: 0 var(--menu-shift);
 }
 /* Constrain the text to the canvas, independent of the easing bubble. */
-#caption-text {
+#caption-content {
   display: flex;
   flex: none;
-  flex-direction: column;
-  justify-content: flex-end;
+  align-items: flex-start;
+  gap: 7px;
   width: max-content;
   max-width: calc(100vw - 52px);
+}
+#caption-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border-radius: var(--radius-round);
+  background: var(--p-inset);
+  color: var(--p-accent);
+}
+#caption-icon svg {
+  display: none;
+  width: 13px;
+  height: 13px;
+}
+.caption:is([data-source="status"], :not([data-source])) #caption-icon {
+  display: none;
+}
+.caption[data-source="user"] #caption-icon {
+  background: var(--p-button);
+  color: var(--p-button-text);
+}
+.caption[data-source="warning"] #caption-icon {
+  color: var(--stop-ink, var(--danger));
+}
+.caption[data-source="assistant"] #caption-icon .assistant,
+.caption[data-source="user"] #caption-icon .user,
+.caption[data-source="warning"] #caption-icon .warning {
+  display: block;
+}
+#caption-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: flex-end;
   max-height: 38px;
   overflow: hidden;
   text-align: start;
@@ -497,6 +560,9 @@ button[aria-busy="true"] svg {
   display: none;
 }
 @media (prefers-reduced-motion: reduce) {
+  #wave {
+    --level: 0.7;
+  }
   *,
   *::after,
   *::before {

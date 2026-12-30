@@ -91,16 +91,25 @@ function qeIcon(name: QuickEntryIconName, size = 14, strokeWidth = 1.9): string 
 }
 
 export interface QuickEntryVoiceInput {
+  confirmedService?: string;
   audio: Uint8Array;
   mime: string;
   fileName: string;
 }
 
 export interface QuickEntryVoiceResult {
+  confirmService?: string;
   ok: boolean;
   text?: string;
   modelLabel?: string | null;
-  code?: "host_offline" | "no_model" | "no_engine" | "empty_audio" | "empty_transcript" | "transcribe_failed";
+  code?:
+    | "host_offline"
+    | "no_model"
+    | "no_engine"
+    | "provider_unavailable"
+    | "empty_audio"
+    | "empty_transcript"
+    | "transcribe_failed";
   message?: string;
 }
 
@@ -169,25 +178,6 @@ function resolveOpaqueBg(state: QuickEntryThemeState, dark: boolean): string {
   return dark ? PALETTE_OPAQUE_BG[palette].dark : PALETTE_OPAQUE_BG[palette].light;
 }
 
-function formatChordForHtml(chord: string, isMac: boolean): string {
-  const trimmed = chord.trim();
-  if (!trimmed) return "";
-  if (isMac) return trimmed;
-  const mods: string[] = [];
-  let rest = trimmed;
-  while (rest.length > 0 && "⌃⌥⇧⌘".includes(rest[0] as string)) {
-    mods.push(rest[0] as string);
-    rest = rest.slice(1);
-  }
-  const out: string[] = [];
-  if (mods.includes("⌘") || mods.includes("⌃")) out.push("Ctrl");
-  if (mods.includes("⌘") && mods.includes("⌃")) out.push("Win");
-  if (mods.includes("⌥")) out.push("Alt");
-  if (mods.includes("⇧")) out.push("Shift");
-  out.push(rest);
-  return out.join("+");
-}
-
 function buildQuickEntryCsp(nonce: string): string {
   return [
     "default-src 'none'",
@@ -222,7 +212,6 @@ export function buildQuickEntryHtml(options: {
   const initCopy = QUICK_ENTRY_COPY[initialLocale];
   const initialVoiceChord =
     options.voiceDictateShortcut === undefined ? DEFAULT_VOICE_SHORTCUT : options.voiceDictateShortcut;
-  const initialVoiceKbd = formatChordForHtml(initialVoiceChord, isMac);
   const csp = buildQuickEntryCsp(options.nonce);
 
   return `<!doctype html>
@@ -253,13 +242,8 @@ export function buildQuickEntryHtml(options: {
     display: none;
     align-items: center;
     gap: 8px;
-    min-height: 30px;
-    margin: 4px 0 8px;
-    padding: 4px 6px 4px 10px;
-    border-radius: var(--radius-pill);
-    background: var(--seg-bg);
-    border: 1px solid var(--border-hairline);
-    box-shadow: inset 0 1px 0 var(--edge);
+    height: 50px;
+    padding: 6px 12px 12px;
     font-size: 12px;
     color: var(--p-text);
     -webkit-app-region: no-drag;
@@ -267,10 +251,10 @@ export function buildQuickEntryHtml(options: {
   }
   .voice-bar.visible {
     display: flex;
+    margin: 0;
   }
+  .voice-bar.visible + .toolbar { display: none; }
   .voice-bar[data-state="error"] {
-    background: var(--err-soft);
-    border-color: var(--err-border);
     color: var(--status-err);
   }
   @keyframes voice-bar-in {
@@ -283,22 +267,6 @@ export function buildQuickEntryHtml(options: {
     gap: 7px;
     flex-shrink: 0;
   }
-  .voice-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: var(--radius-round);
-    background: var(--status-err);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-err) 22%, transparent);
-    animation: voice-pulse 1.2s ease-in-out infinite;
-  }
-  .voice-bar[data-silence="true"] .voice-dot {
-    opacity: 0.55;
-    animation: none;
-  }
-  @keyframes voice-pulse {
-    0%, 100% { transform: scale(1); opacity: 1; }
-    50% { transform: scale(0.84); opacity: 0.65; }
-  }
   .voice-wave {
     display: inline-flex;
     align-items: center;
@@ -308,12 +276,15 @@ export function buildQuickEntryHtml(options: {
   .voice-wave-bar {
     width: 2.5px;
     height: 14px;
-    border-radius: 99px;
-    background: var(--p-accent);
+    border-radius: var(--radius-pill);
+    background: var(--status-err);
     opacity: 0.85;
     transform-origin: center;
     transform: scaleY(var(--lvl, 0.2));
-    transition: transform 65ms linear;
+    transition: transform var(--motion-feedback) var(--ease-standard);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .voice-wave-bar { transition: none; transform: scaleY(0.35); }
   }
   .voice-timer {
     font-size: 11.5px;
@@ -328,11 +299,18 @@ export function buildQuickEntryHtml(options: {
     white-space: nowrap;
     color: var(--p-secondary);
   }
+  .voice-bar:not([data-silence], [data-state="error"], [data-state="confirming"]) .voice-msg {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
   .voice-bar[data-state="error"] .voice-msg {
     color: var(--status-err);
   }
   .voice-acts {
     display: inline-flex;
+    margin-inline-start: auto;
     align-items: center;
     gap: 4px;
     flex-shrink: 0;
@@ -341,7 +319,7 @@ export function buildQuickEntryHtml(options: {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 22px;
+    height: 32px;
     padding: 0 8px;
     border: 1px solid var(--border-hairline);
     border-radius: var(--radius-pill);
@@ -356,6 +334,9 @@ export function buildQuickEntryHtml(options: {
     background: var(--hover);
   }
   .voice-mini-btn.primary {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
     border-color: transparent;
     background: var(--p-button);
     color: var(--p-button-text);
@@ -364,11 +345,11 @@ export function buildQuickEntryHtml(options: {
     opacity: 0.92;
   }
   .voice-mini-btn.icon-only {
-    width: 22px;
+    width: 32px;
     padding: 0;
     justify-content: center;
     border-color: transparent;
-    background: transparent;
+    background: var(--seg-bg);
     color: var(--p-secondary);
   }
   .voice-mini-btn.icon-only:hover {
@@ -400,8 +381,10 @@ export function buildQuickEntryHtml(options: {
       </div>
 
       <div id="voice-bar" class="voice-bar" data-state="idle" role="status" aria-live="polite">
-        <div id="voice-lead" class="voice-lead">
-          <span id="voice-dot" class="voice-dot" aria-hidden="true"></span>
+        <button type="button" id="voice-cancel-btn" class="voice-mini-btn icon-only" aria-label="${initCopy.voiceCancel}" title="${initCopy.voiceCancel} (Esc)">
+          ${qeIcon("x", 16)}
+        </button>
+        <div id="voice-lead" class="voice-lead" aria-hidden="true">
           <span id="voice-spin" class="spin" aria-hidden="true" hidden></span>
           <span id="voice-err-ic" aria-hidden="true" hidden>${qeIcon("info", 13)}</span>
           <span id="voice-wave" class="voice-wave" aria-hidden="true">
@@ -421,13 +404,9 @@ export function buildQuickEntryHtml(options: {
             <span id="voice-settings-ic" aria-hidden="true">${qeIcon("sliders", 12)}</span>
             <span id="voice-settings-lbl">${initCopy.voiceOpenSettings}</span>
           </button>
-          <button type="button" id="voice-cancel-btn" class="voice-mini-btn icon-only" aria-label="${initCopy.voiceCancel}" title="${initCopy.voiceCancel} (Esc)">
-            ${qeIcon("x", 12)}
-          </button>
+          <button type="button" id="voice-resume-btn" class="voice-mini-btn" hidden></button>
           <button type="button" id="voice-done-btn" class="voice-mini-btn primary" aria-label="${initCopy.voiceDone}" hidden>
-            ${qeIcon("check", 12)}
-            <span id="voice-done-lbl">${initCopy.voiceDone}</span>
-            <kbd id="voice-done-kbd" class="kbd-chip" aria-hidden="true"${initialVoiceKbd ? "" : " hidden"}>${initialVoiceKbd}</kbd>
+            ${qeIcon("check", 18)}
           </button>
         </div>
       </div>
@@ -541,7 +520,6 @@ export function buildQuickEntryHtml(options: {
       const voiceBtnIc = document.getElementById("voice-btn-ic");
       const voiceBtnSpin = document.getElementById("voice-btn-spin");
       const voiceBar = document.getElementById("voice-bar");
-      const voiceDot = document.getElementById("voice-dot");
       const voiceSpin = document.getElementById("voice-spin");
       const voiceErrIc = document.getElementById("voice-err-ic");
       const voiceWave = document.getElementById("voice-wave");
@@ -552,9 +530,8 @@ export function buildQuickEntryHtml(options: {
       const voiceSettingsIc = document.getElementById("voice-settings-ic");
       const voiceSettingsLbl = document.getElementById("voice-settings-lbl");
       const voiceCancelBtn = document.getElementById("voice-cancel-btn");
+      const voiceResumeBtn = document.getElementById("voice-resume-btn");
       const voiceDoneBtn = document.getElementById("voice-done-btn");
-      const voiceDoneLbl = document.getElementById("voice-done-lbl");
-      const voiceDoneKbd = document.getElementById("voice-done-kbd");
       const sendBtn = document.getElementById("send-btn");
       const tplMic = document.getElementById("tpl-mic");
       const tplStop = document.getElementById("tpl-stop");
@@ -594,11 +571,13 @@ export function buildQuickEntryHtml(options: {
       let lastState = null;
 
       // Voice dictation state
-      let voicePhase = "idle"; // idle | starting | listening | transcribing | error
+      let voicePhase = "idle"; // idle | starting | listening | transcribing | confirming | error
+      let pendingAudio = null;
       let voiceErrCode = null;
       let voiceErrText = "";
       let voiceSessionSeq = 0;
       let voiceStartedAt = 0;
+      let voiceFinishedAt = -Infinity;
       let voiceElapsedMs = 0;
       let voicePeak = 0;
       let voiceSilence = false;
@@ -752,12 +731,10 @@ export function buildQuickEntryHtml(options: {
         snapBtn.title = c.snapTitle;
         sendBtn.title = c.openDraft + " (↵)";
         sendBtn.setAttribute("aria-label", c.openDraft);
-        voiceDoneLbl.textContent = c.voiceDone;
         voiceDoneBtn.setAttribute("aria-label", c.voiceDone);
         voiceCancelBtn.title = c.voiceCancel + " (Esc)";
         voiceCancelBtn.setAttribute("aria-label", c.voiceCancel);
-        voiceDoneKbd.textContent = kbdText;
-        voiceDoneKbd.hidden = !kbdText;
+        voiceDoneBtn.title = kbdText ? c.voiceDone + " (" + kbdText + ")" : c.voiceDone;
       }
 
       function syncVoiceUi() {
@@ -797,7 +774,6 @@ export function buildQuickEntryHtml(options: {
         else delete voiceBar.dataset.silence;
         voiceBar.setAttribute("role", isErr ? "alert" : "status");
 
-        voiceDot.hidden = !listening;
         voiceWave.hidden = !listening;
         voiceSpin.hidden = !busyVoice;
         voiceErrIc.hidden = !isErr;
@@ -822,11 +798,14 @@ export function buildQuickEntryHtml(options: {
               ? c.voiceTranscribing
               : voiceErrText;
 
+        if (voicePhase !== "confirming") voiceResumeBtn.disabled = false;
+        voiceResumeBtn.hidden = !pendingAudio || (!isErr && voicePhase !== "confirming");
+        voiceResumeBtn.textContent = isErr ? c.retry : c.voiceConfirm;
         voiceDoneBtn.hidden = !listening;
         voiceCancelBtn.hidden = !showBar;
 
         const showMicPerm = isErr && voiceErrCode === "mic_denied";
-        const showVoiceSet = isErr && (voiceErrCode === "no_model" || voiceErrCode === "no_engine");
+        const showVoiceSet = isErr && (voiceErrCode === "no_model" || voiceErrCode === "no_engine" || voiceErrCode === "provider_unavailable");
         voiceSettingsBtn.hidden = !(showMicPerm || showVoiceSet);
         if (showMicPerm) {
           swapIcon(voiceSettingsIc, tplLock);
@@ -857,7 +836,7 @@ export function buildQuickEntryHtml(options: {
           snapThumb.classList.remove("visible");
           snapIc.hidden = false;
         }
-        const canSend = !busy && voicePhase !== "transcribing" && (promptEl.value.trim().length > 0 || hasSnap);
+        const canSend = !busy && voicePhase === "idle" && (promptEl.value.trim().length > 0 || hasSnap);
         sendBtn.disabled = !canSend || !picker.canOpen();
         promptEl.readOnly = busy;
         syncVoiceUi();
@@ -893,6 +872,7 @@ export function buildQuickEntryHtml(options: {
       }
 
       function cancelVoice() {
+        pendingAudio = null;
         voiceSessionSeq += 1;
         cleanupVoiceHardware();
         voicePhase = "idle";
@@ -913,6 +893,7 @@ export function buildQuickEntryHtml(options: {
           mic_denied: c.voiceMicDenied,
           no_mic: c.voiceNoMic,
           host_offline: c.voiceHostOffline,
+          provider_unavailable: c.voiceCheckProvider,
           no_model: c.voiceNoModel,
           no_engine: c.voiceNoEngine,
           empty_audio: c.voiceEmptyAudio,
@@ -980,18 +961,17 @@ export function buildQuickEntryHtml(options: {
         const end = typeof promptEl.selectionEnd === "number" ? promptEl.selectionEnd : cur.length;
         const before = cur.slice(0, start);
         const after = cur.slice(end);
-        const needSpaceBefore = before.length > 0 && !/[\\s\\n([{“‘「『（【]$/.test(before);
-        const needSpaceAfter = after.length > 0 && !/^[\\s\\n.,!?;:)\\]}”’」』）】]/.test(after);
-        const insert = (needSpaceBefore ? " " : "") + clean + (needSpaceAfter ? " " : "");
-        promptEl.value = before + insert + after;
-        const caret = before.length + insert.length;
-        promptEl.setSelectionRange(caret, caret);
+        const prefix = start === end && /[\\p{Script=Latin}\\d.,!?)]$/u.test(before) && /^[\\p{Script=Latin}\\d]/u.test(clean);
+        const suffix = start === end && /[\\p{Script=Latin}\\d]$/u.test(clean) && /^[\\p{Script=Latin}\\d]/u.test(after);
+        const insert = (prefix ? " " : "") + clean + (suffix ? " " : "");
         promptEl.focus();
+        promptEl.setSelectionRange(start, end);
+        // Chromium preserves native undo for a single insertText edit.
+        if (!document.execCommand?.("insertText", false, insert)) promptEl.setRangeText(insert, start, end, "end");
       }
 
       async function finishVoice() {
         if (voicePhase !== "listening") return;
-        const seq = voiceSessionSeq;
         const chunks = voiceChunks.slice();
         const total = voiceTotalSamples;
         const rate = voiceSampleRate;
@@ -1004,18 +984,30 @@ export function buildQuickEntryHtml(options: {
           return;
         }
 
-        voicePhase = "transcribing";
         voiceElapsedMs = elapsed;
-        syncState();
+        pendingAudio = { audio: encodeWav16k(chunks, total, rate), mime: "audio/wav", fileName: "dictation.wav" };
+        await transcribePending();
+      }
 
+      async function transcribePending() {
+        if (!pendingAudio || voicePhase === "transcribing") return;
+        const seq = voiceSessionSeq;
+        voicePhase = "transcribing";
+        syncState();
         try {
-          const wavBytes = encodeWav16k(chunks, total, rate);
-          const res = await api?.transcribeAudio?.({
-            audio: wavBytes,
-            mime: "audio/wav",
-            fileName: "dictation.wav",
-          });
+          const res = await api?.transcribeAudio?.(pendingAudio);
           if (seq !== voiceSessionSeq) return;
+          if (res?.confirmService) {
+            pendingAudio.confirmedService = res.confirmService;
+            voicePhase = "confirming";
+            voiceResumeBtn.disabled = true;
+            window.setTimeout(() => {
+              if (seq === voiceSessionSeq) voiceResumeBtn.disabled = false;
+            }, 400);
+            voiceErrText = currentCopy().voiceAskService.replace("{service}", res.confirmService);
+            syncState();
+            return;
+          }
           if (!res || !res.ok) {
             setVoiceError(res?.code || "transcribe_failed", res?.message);
             return;
@@ -1025,10 +1017,12 @@ export function buildQuickEntryHtml(options: {
             setVoiceError("empty_transcript");
             return;
           }
+          pendingAudio = null;
           voicePhase = "idle";
           voiceErrCode = null;
           voiceErrText = "";
           voiceElapsedMs = 0;
+          voiceFinishedAt = performance.now();
           insertTranscript(text);
           syncState();
         } catch (err) {
@@ -1039,6 +1033,7 @@ export function buildQuickEntryHtml(options: {
 
       async function startVoice() {
         if (busy || !api?.transcribeAudio) return;
+        pendingAudio = null;
         const seq = ++voiceSessionSeq;
         cleanupVoiceHardware();
         voiceErrCode = null;
@@ -1087,12 +1082,17 @@ export function buildQuickEntryHtml(options: {
           if (ctx.state === "suspended") {
             await ctx.resume().catch(() => {});
           }
+          if (seq !== voiceSessionSeq) {
+            for (const track of stream.getTracks()) track.stop();
+            void ctx.close().catch(() => {});
+            return;
+          }
           voiceStream = stream;
           voiceCtx = ctx;
           voiceSampleRate = ctx.sampleRate || 48000;
           voiceChunks = [];
           voiceTotalSamples = 0;
-          const maxSamples = voiceSampleRate * 180; // 3 min cap
+          const maxSamples = voiceSampleRate * 300; // Match Workbench WAV capture.
           let lastEmit = 0;
 
           voiceSource = ctx.createMediaStreamSource(stream);
@@ -1163,12 +1163,13 @@ export function buildQuickEntryHtml(options: {
           cancelVoice();
           return;
         }
-        if (voicePhase === "transcribing") return;
+        if (voicePhase === "transcribing" || voicePhase === "confirming") return;
         void startVoice();
       }
 
       function setTarget(next) {
         if (busy) return;
+        if (target !== next && voicePhase !== "idle") cancelVoice();
         target = next === "companion" ? "companion" : "new";
         picker.target(target);
         syncState();
@@ -1190,13 +1191,12 @@ export function buildQuickEntryHtml(options: {
       }
 
       async function submit() {
-        if (busy || !api || !picker.canOpen()) return;
         if (voicePhase === "listening") {
           await finishVoice();
           return;
         }
-        if (voicePhase === "transcribing") return;
-        if (voicePhase === "starting") cancelVoice();
+        if (voicePhase !== "idle" || performance.now() - voiceFinishedAt < 350) return;
+        if (busy || !api || !picker.canOpen()) return;
         const text = promptEl.value.trim();
         if (!text && !imageDataUrl) return;
         busy = true;
@@ -1243,6 +1243,7 @@ export function buildQuickEntryHtml(options: {
       voiceBtn.addEventListener("click", () => toggleVoice());
       voiceCancelBtn.addEventListener("mousedown", (e) => e.preventDefault());
       voiceCancelBtn.addEventListener("click", () => cancelVoice());
+      voiceResumeBtn.addEventListener("click", () => void transcribePending());
       voiceDoneBtn.addEventListener("mousedown", (e) => e.preventDefault());
       voiceDoneBtn.addEventListener("click", () => void finishVoice());
       voiceSettingsBtn.addEventListener("click", () => {
@@ -1292,15 +1293,15 @@ export function buildQuickEntryHtml(options: {
         }
         if (event.target === promptEl && event.key === "Enter" && !event.shiftKey) {
           event.preventDefault();
-          void submit();
+          if (!event.repeat) void submit();
         }
       }
 
       window.addEventListener("keydown", handleKeyDown, true);
-      window.addEventListener("pagehide", () => cleanupVoiceHardware());
+      window.addEventListener("pagehide", () => cancelVoice());
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) picker.close(false);
-        if (document.hidden && (voicePhase === "listening" || voicePhase === "starting")) {
+        if (document.hidden && voicePhase !== "idle") {
           cancelVoice();
         }
       });
@@ -1405,7 +1406,8 @@ function sanitizeVoiceInput(raw: unknown): QuickEntryVoiceInput | null {
   const mime = /^audio\/[a-z0-9.+-]{1,32}$/.test(rawMime) ? rawMime : "audio/wav";
   const rawName = typeof rec.fileName === "string" ? rec.fileName.trim() : "dictation.wav";
   const fileName = rawName.replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 64) || "dictation.wav";
-  return { audio: bytes, mime, fileName };
+  const confirmedService = typeof rec.confirmedService === "string" ? rec.confirmedService.slice(0, 128) : undefined;
+  return { audio: bytes, mime, fileName, ...(confirmedService ? { confirmedService } : {}) };
 }
 
 function isMicOnlyPermission(permission: string, details?: { mediaTypes?: readonly string[] }): boolean {
