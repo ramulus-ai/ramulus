@@ -4,7 +4,7 @@ import { avdHome, deviceFiles, installApk } from "./android-devices.ts";
 import { manageAvd } from "./device-avds.ts";
 import { uploadFile } from "./device-files.ts";
 import type { RuntimeManager } from "./manager.ts";
-import { controlDevice, inventory, SimulatorScreens } from "./native-devices.ts";
+import { controlDevice, createSimulator, inventory, SimulatorScreens } from "./native-devices.ts";
 import { type InstallProgress, installNative } from "./native-installer.ts";
 
 type Key = Pick<NativeRequest, "instance" | "commandId">;
@@ -200,7 +200,9 @@ export function nativeOperations(manager: Manager) {
           ? manageAvd(manager.resolveEnv(), avdHome(manager.resolveEnv()), action, () =>
               inventory(manager.resolveEnv(), ""),
             )
-          : controlDevice(manager.resolveEnv(), action, screens),
+          : action.kind === "simCreate"
+            ? createSimulator(manager.resolveEnv(), action)
+            : controlDevice(manager.resolveEnv(), action, screens),
     );
     sessions.set(manager, existing);
   }

@@ -13,6 +13,7 @@ import { DeviceLoading, DeviceRefresh } from "./DeviceStatus.tsx";
 
 type Props = {
   artwork?: ArtworkReader;
+  developerOnly?: boolean;
   devices: NonNullable<HostClient["nativeDevices"]>;
   id: string;
   active: boolean;
@@ -24,7 +25,18 @@ type Props = {
 };
 
 export const DeviceApps = memo(
-  function DeviceApps({ devices, id, active, visible, busy, revision, perform, install, artwork }: Props) {
+  function DeviceApps({
+    devices,
+    id,
+    active,
+    visible,
+    busy,
+    revision,
+    perform,
+    install,
+    artwork,
+    developerOnly,
+  }: Props) {
     const t = useT();
     const api = useShell();
     const input = useRef<HTMLInputElement>(null);
@@ -97,8 +109,12 @@ export const DeviceApps = memo(
             api.overlays.toast(t(ok ? "preview.copied" : "common.copyFailed"));
           },
         },
-        { sep: true },
-        { label: t("mobileTools.terminate"), icon: "stop", run: () => act(appId, "terminate") },
+        ...(developerOnly
+          ? []
+          : [
+              { sep: true as const },
+              { label: t("mobileTools.terminate"), icon: "stop" as const, run: () => act(appId, "terminate") },
+            ]),
         ...(install
           ? [{ label: t("mobileTools.clear"), icon: "reset" as const, danger: true, run: () => act(appId, "clear") }]
           : []),
@@ -111,10 +127,10 @@ export const DeviceApps = memo(
       <section
         hidden={!active}
         className="device-journal device-apps"
-        aria-label={active ? t("mobileTools.apps") : undefined}
+        aria-label={active ? t(developerOnly ? "mobileTools.developerApps" : "mobileTools.apps") : undefined}
       >
         <div className="device-app-heading">
-          <strong>{t("mobileTools.apps")}</strong>
+          <strong>{t(developerOnly ? "mobileTools.developerApps" : "mobileTools.apps")}</strong>
           <output aria-hidden={!list || undefined}>{new Intl.NumberFormat(locale).format(matches.length)}</output>
         </div>
         <div className="device-log-tools">
@@ -171,7 +187,9 @@ export const DeviceApps = memo(
         {list && state !== "error" && !matches.length && (
           <div className="device-app-empty" role="status">
             <Icon name={needle ? "search" : "panels"} />
-            <strong>{t(needle ? "term.searchNoMatch" : "mobileTools.noApps")}</strong>
+            <strong>
+              {t(needle ? "term.searchNoMatch" : developerOnly ? "mobileTools.noDeveloperApps" : "mobileTools.noApps")}
+            </strong>
             {!needle && install && <span>{t("mobileTools.dropApk")}</span>}
           </div>
         )}

@@ -1,11 +1,14 @@
+import type { NativeSimulatorCreate, NativeSimulatorRuntime } from "@ramulus/core";
 import { type NativeAvdAction, type NativeAvdManager, NativeAvdName, type NativeDevice } from "@ramulus/core";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { type T, useT } from "../i18n.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { WizardFooter, WizardHead, WizardOptionCard, WizardOptionGroup, WizardStep } from "../ui/Wizard.tsx";
+import { CreateSimulator } from "./CreateSimulator.tsx";
+import { type DevicePlatform, PlatformPicker } from "./DeviceConnection.tsx";
 
 type Submit = (action: NativeAvdAction) => Promise<string | null>;
 type Options = { tools: NativeAvdManager; devices: NativeDevice[]; submit: Submit };
@@ -18,13 +21,36 @@ function validate(name: string, list: NativeDevice[], t: T) {
   )
     return t("mobileTools.avdDuplicate");
 }
-export function createDevice(api: ShellApi, options: Options) {
+type CreateOptions = {
+  android: Options | null;
+  runtimes: NativeSimulatorRuntime[] | undefined;
+  devices: NativeDevice[];
+  submit: (action: NativeSimulatorCreate) => Promise<string | null>;
+};
+export function createDevice(api: ShellApi, options: CreateOptions, onClose: () => void) {
   api.overlays.dialog((close) => <CreateDevice {...options} close={close} />, {
     title: api.t("mobileTools.avdCreate"),
     cls: "wiz",
+    onClose,
   });
 }
-function CreateDevice({ tools, devices, submit, close }: Options & { close: () => void }) {
+function CreateDevice({ android, runtimes, devices, submit, close }: CreateOptions & { close: () => void }) {
+  const [platform, change] = useState<DevicePlatform>(android ? "android" : "apple");
+  const picker = (busy: boolean) =>
+    android && runtimes ? <PlatformPicker value={platform} change={change} disabled={busy} /> : null;
+  return platform === "android" && android ? (
+    <CreateAndroid {...android} picker={picker} close={close} />
+  ) : (
+    <CreateSimulator runtimes={runtimes ?? []} devices={devices} submit={submit} close={close} picker={picker} />
+  );
+}
+function CreateAndroid({
+  tools,
+  devices,
+  submit,
+  close,
+  picker,
+}: Options & { close: () => void; picker: (busy: boolean) => ReactNode }) {
   const t = useT();
   const api = useShell();
   const [name, setName] = useState("");
@@ -64,13 +90,14 @@ function CreateDevice({ tools, devices, submit, close }: Options & { close: () =
       }}
     >
       <WizardStep stepKey="android">
+        {picker(busy)}
         <WizardHead title={t("mobileTools.avdProfile")} />
         <WizardOptionGroup layout="grid" label={t("mobileTools.avdProfile")}>
           {(["pixel_6", "pixel_tablet"] as const).map((id) => (
             <WizardOptionCard
               key={id}
               selected={profile === id}
-              icon="phone"
+              icon={id === "pixel_tablet" ? "tablet" : "phone"}
               title={t(id === "pixel_6" ? "mobileTools.avdPhone" : "mobileTools.avdTablet")}
               onSelect={() => select(id)}
               disabled={busy}

@@ -69,6 +69,7 @@ export function devicePanels({
 }: Pick<Props, "devices" | "device" | "management" | "snapshots" | "fileInstance">) {
   const modes: DevicePanel[] = ["screen"];
   if (management && devices.apps) modes.push("apps");
+  if (device.kind === "apple") return modes;
   if (device.kind === "android" && device.avd) {
     if (
       fileInstance &&
