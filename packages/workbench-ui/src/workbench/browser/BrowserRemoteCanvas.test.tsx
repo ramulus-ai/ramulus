@@ -1,5 +1,5 @@
 import { type BrowserStreamCallbacks, createBrowserClient, createHostStore, HostRequestError } from "@ramulus/client";
-import type { BrowserInputLease, BrowserRawInputAction } from "@ramulus/core";
+import { type BrowserInputLease, type BrowserRawInputAction, BrowserRoutes } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -30,9 +30,17 @@ async function setup() {
   const store = createHostStore(fixture);
   const shot = { base64: "AA==", mime: "image/jpeg", width: 400, height: 200 };
   const screenshot = vi.fn(async () => shot);
+  const actions: BrowserRawInputAction[] = [];
   const browser = createBrowserClient({
     getRouteKind: () => "relay",
-    request: async () => Response.json(await screenshot()),
+    request: async (path, init) => {
+      if (path.startsWith(BrowserRoutes.screenshot(session.id))) return Response.json(await screenshot());
+      if (path === BrowserRoutes.input(session.id) && init?.method === "POST" && typeof init.body === "string") {
+        actions.push(JSON.parse(init.body));
+        return Response.json({ ok: true });
+      }
+      throw new Error(`Unexpected browser request ${path}`);
+    },
   });
   let stream!: BrowserStreamCallbacks;
   const connect = browser.connectStream!;
@@ -49,11 +57,6 @@ async function setup() {
   };
   const take = vi.spyOn(browser, "takeControl").mockResolvedValue(lease);
   const release = vi.spyOn(browser, "releaseControl").mockResolvedValue(undefined);
-  const actions: BrowserRawInputAction[] = [];
-  browser.rawInput = async (_, action) => {
-    actions.push(action);
-    return { ok: true as const };
-  };
   const drawImage = vi.fn();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
     drawImage,
