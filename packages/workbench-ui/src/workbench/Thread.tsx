@@ -290,6 +290,7 @@ export interface ThreadActions {
 
 interface ThreadEntryScrollOptions {
   instant?: boolean;
+  align?: "start" | "center";
   scrollToMatch?: (entry: HTMLElement) => boolean;
 }
 
@@ -2281,6 +2282,18 @@ function ProcessSteps({
             </DeferredTool>
           );
         }
+        if (step.k === "note") {
+          return (
+            <CompactNote
+              key={step.id}
+              id={step.id}
+              compact={step.compaction}
+              actions={actions}
+              findState={findState}
+              autoExpandKey={autoExpandKey}
+            />
+          );
+        }
         if (step.k === "prose") {
           return (
             <ProseEntry
@@ -2336,6 +2349,7 @@ function isStepOpen(step: ProcessStep, agentId: string, choices: Record<string, 
 }
 
 function isWorkOpen(entry: Entry, agentId: string, choices: Record<string, boolean>) {
+  if (entry.k === "note" && entry.compaction) return choices[threadOpenKey(agentId, `compact:${entry.id}`)];
   if (entry.k === "process") {
     // Closing the parent releases the group even if an inner choice is saved.
     return choices[threadOpenKey(agentId, entry.id)] ?? entry.steps.some((step) => isStepOpen(step, agentId, choices));
@@ -2357,11 +2371,9 @@ export function useReadingWork(
     const previous = shown.current;
     if (timeline === projected || previous?.agentId !== agentId) return null;
     const runs = new Map<string, Entry[]>();
-    for (const [i, entry] of timeline.entries()) {
-      const work = entry.k === "prose" && entry.completedWork;
-      if (!work || previous.ids.has(work.group.id)) continue;
-      const first = timeline[i - work.count];
-      if (first && previous.ids.has(first.id)) runs.set(work.group.id, timeline.slice(i - work.count, i));
+    for (const entry of projected) {
+      if (entry.k !== "process" || !entry.sourceRows || previous.ids.has(entry.id)) continue;
+      if (entry.sourceRows.some((row) => previous.ids.has(row.id))) runs.set(entry.id, entry.sourceRows);
     }
     return runs.size ? runs : null;
   }, [agentId, timeline, projected]);
@@ -2935,7 +2947,7 @@ function QuestionEntry({
   );
 }
 
-/** A compaction is a chapter boundary, even if the runtime provided no summary. */
+/** Show the same token counts and optional summary in the timeline and inside completed work. */
 function CompactNote({
   id,
   compact,
@@ -3008,15 +3020,22 @@ function Live({
   const t = useT();
   const a = useSettledActivity(e.activity);
   const showReconnect = useDelayedPending(reconnecting, LIVE_MIN_DWELL_MS);
-  // A held phase may outlive its tool. Don't borrow the next phase's
-  // visibility flag and flash the old path again between calls.
-  const processId = e.detailProcessId;
+  // Keep an already visible command with its settled verb through short gaps.
+  // Its own group still controls disclosure, even after the next call arrives.
+  const current = a === e.activity;
+  const [visibleTool, setVisibleTool] = useState<{ processId: string | undefined } | null>(null);
+  const processId = current ? e.detailProcessId : visibleTool?.processId;
   const processOpen = useUi(
     (s) =>
       processId &&
       (s.open[threadOpenKey(e.turn.agentId, processId)] ?? (!e.computerLive && s.prefs.autoExpandToolGroups)),
   );
-  const showDetail = a === e.activity && !e.detailVisibleAbove && !processOpen;
+  const showDetail = !processOpen && (current ? !e.detailVisibleAbove : visibleTool !== null);
+  if (a.kind === "tool" && showDetail && !showReconnect) {
+    if (!visibleTool || visibleTool.processId !== processId) setVisibleTool({ processId });
+  } else if (visibleTool) {
+    setVisibleTool(null);
+  }
   const reasoning = useStreamingItem(e.reasoning, a.kind === "thinking");
   const waiting = showReconnect || a.kind === "approval" || a.kind === "question";
   const replying = a.kind === "replying";
@@ -3113,7 +3132,6 @@ function Live({
       </span>
       {hasStats ? (
         <span className="live-digest" aria-hidden="true">
-          <span className="live-digest-sep">·</span>
           <span>{t("live.stepsDone", { n: e.stats.stepCount })}</span>
           {hasDiff ? (
             <span className="diffn">
@@ -3121,6 +3139,7 @@ function Live({
               {e.stats.diffStats.del > 0 ? <span className="m">−{e.stats.diffStats.del}</span> : null}
             </span>
           ) : null}
+          <span className="live-digest-sep">·</span>
         </span>
       ) : null}
       {replying || showReconnect ? null : <Elapsed since={e.startedAt} cls="el" />}
@@ -4343,6 +4362,7 @@ const EntryView = memo(
         return (
           <div
             className="decided turn-end-row"
+            data-find-entry={e.id}
             data-outcome={e.turn.status === "failed" ? "fail" : "stop"}
             data-fresh={fresh ? "true" : undefined}
           >
@@ -4854,7 +4874,7 @@ function scrollDomTargetIntoView(targetEl: HTMLElement, opts?: ThreadEntryScroll
   const reduced =
     opts?.instant ||
     (typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
-  targetEl.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+  targetEl.scrollIntoView({ block: opts?.align ?? "center", behavior: reduced ? "auto" : "smooth" });
 }
 
 function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor): number | undefined {
@@ -5340,9 +5360,16 @@ const VirtualizedThreadUnits = forwardRef<
           cancelAnimationFrame(refineRafRef.current);
           refineRafRef.current = null;
         }
-        virtualizer.scrollToIndex(unitIndex, { align: "center" });
         const selector = `[data-find-entry="${escapeFindAttr(entryId)}"]`;
-        const refine = (remainingAttempts: number) => {
+        // Nearby turns can scroll directly without a preliminary virtual jump.
+        const mounted = opts?.align === "start" && scrollRef.current?.querySelector<HTMLElement>(selector);
+        if (mounted) {
+          virtualizer.cancelScroll();
+          scrollDomTargetIntoView(mounted, opts);
+          return true;
+        }
+        virtualizer.scrollToIndex(unitIndex, { align: opts?.align ?? "center" });
+        const refine = (remainingAttempts: number, measured = false) => {
           refineRafRef.current = null;
           const scroller = scrollRef.current;
           if (!scroller) return;
@@ -5350,7 +5377,13 @@ const VirtualizedThreadUnits = forwardRef<
           if (targetEl) {
             // The mounted text can now take over from the estimated virtual row.
             virtualizer.cancelScroll();
-            scrollDomTargetIntoView(targetEl, opts);
+            // ResizeObserver corrects the estimated offset after this frame.
+            // Apply the header inset once those writes have settled.
+            if (opts?.align === "start" && !measured && typeof requestAnimationFrame === "function") {
+              refineRafRef.current = requestAnimationFrame(() => refine(remainingAttempts, true));
+              return;
+            }
+            scrollDomTargetIntoView(targetEl, opts?.align === "start" ? { ...opts, instant: true } : opts);
             return;
           }
           if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
@@ -5407,7 +5440,7 @@ const VirtualizedThreadUnits = forwardRef<
   const first = vItems[0];
   const last = vItems.at(-1);
   const tail = units.at(-1);
-  const liveTail = pinned && last?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
+  const followingTail = pinned && last?.index === units.length - 1;
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
   // The final reply replaces the live row before the group finishes
@@ -5477,12 +5510,10 @@ const VirtualizedThreadUnits = forwardRef<
         }
       }}
       style={{
-        // Live previews and closing disclosures shrink between virtual measurements.
-        // Let the mounted tail set the bottom while the thread follows it.
-        minHeight:
-          liveTail || indexes === foldWindow || (foldWindow && pinned && last?.index === units.length - 1)
-            ? undefined
-            : minHeight,
+        // Once the tail is mounted, its rows already set the exact bottom.
+        // An overestimated floor would show a gap on entry or tab reveal
+        // until the next measurement, then move the whole reply down.
+        minHeight: followingTail || indexes === foldWindow ? undefined : minHeight,
         paddingTop: Math.max(0, before),
         paddingBottom: after,
       }}

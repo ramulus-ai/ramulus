@@ -286,14 +286,19 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
         const sum = builtinDetails.querySelector("summary");
         fireEvent.click(sum ?? builtinLabel);
       }
-      await waitFor(
+      const skillTargets = await waitFor(
         () => {
           const builtin = document.querySelector<HTMLElement>('[data-builtin-skill="ramulus-orchestration"]');
           expect(builtin && within(builtin).getByRole("button", { name: /ramulus-orchestration/ })).toBeTruthy();
-          expect(screen.getByRole("switch", { name: "release-checklist" })).toBeTruthy();
+          return screen.getByRole("button", { name: /^release-checklist 的 Agent ·/ });
         },
         { timeout: 10_000 },
       );
+      fireEvent.click(skillTargets);
+      const picker = within(await screen.findByRole("dialog", { name: "release-checklist 的 Agent" }));
+      expect(picker.getByRole("button", { name: /^全部启用/ })).toBeTruthy();
+      expect(picker.getByRole("button", { name: /^全部关闭/ })).toBeTruthy();
+      fireEvent.click(picker.getByRole("button", { name: "关闭" }));
 
       // Agent files lives inside the Instructions section via the segmented tab.
       fireEvent.click(within(sidebar).getByText("指令"));

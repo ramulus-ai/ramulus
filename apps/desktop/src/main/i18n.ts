@@ -592,6 +592,9 @@ export interface QuickEntryCopy {
   voiceMicDenied: string;
   voiceNoMic: string;
   voiceHostOffline: string;
+  voiceAskService: string;
+  voiceCheckProvider: string;
+  voiceConfirm: string;
   voiceNoModel: string;
   voiceNoEngine: string;
   voiceEmptyAudio: string;
@@ -635,6 +638,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "Microphone permission denied",
     voiceNoMic: "No microphone found",
     voiceHostOffline: "Local Host is offline",
+    voiceAskService: "Transcribe with {service}?",
+    voiceCheckProvider: "Check the recognition mode or service key",
+    voiceConfirm: "Confirm",
     voiceNoModel: "Download an offline voice model in Voice settings",
     voiceNoEngine: "Install the offline voice engine in Voice settings",
     voiceEmptyAudio: "No speech detected",
@@ -676,6 +682,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "麦克风权限被拒绝",
     voiceNoMic: "未检测到麦克风",
     voiceHostOffline: "本地 Host 未连接",
+    voiceAskService: "将录音交给 {service} 转写？",
+    voiceCheckProvider: "请检查识别模式或服务密钥",
+    voiceConfirm: "确认",
     voiceNoModel: "请先在「语音」设置中下载离线语音模型",
     voiceNoEngine: "请先在「语音」设置中安装离线语音引擎",
     voiceEmptyAudio: "未录到有效声音",
@@ -717,6 +726,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "麥克風權限被拒絕",
     voiceNoMic: "未偵測到麥克風",
     voiceHostOffline: "本機 Host 未連線",
+    voiceAskService: "要交給 {service} 轉寫錄音嗎？",
+    voiceCheckProvider: "請檢查辨識模式或服務金鑰",
+    voiceConfirm: "確認",
     voiceNoModel: "請先在「語音」設定中下載離線語音模型",
     voiceNoEngine: "請先在「語音」設定中安裝離線語音引擎",
     voiceEmptyAudio: "未錄到有效聲音",
@@ -758,6 +770,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "マイクの権限が拒否されました",
     voiceNoMic: "マイクが見つかりません",
     voiceHostOffline: "ローカル Host がオフラインです",
+    voiceAskService: "{service} で文字起こししますか？",
+    voiceCheckProvider: "認識モードまたはサービスキーを確認してください",
+    voiceConfirm: "確認",
     voiceNoModel: "音声設定でオフライン音声モデルをダウンロードしてください",
     voiceNoEngine: "音声設定でオフライン音声エンジンをインストールしてください",
     voiceEmptyAudio: "音声が録音されませんでした",
@@ -799,6 +814,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "마이크 권한이 거부되었습니다",
     voiceNoMic: "마이크를 찾을 수 없습니다",
     voiceHostOffline: "로컬 Host가 오프라인입니다",
+    voiceAskService: "{service}에서 녹음을 변환할까요?",
+    voiceCheckProvider: "인식 모드나 서비스 키를 확인하세요",
+    voiceConfirm: "확인",
     voiceNoModel: "음성 설정에서 오프라인 음성 모델을 다운로드하세요",
     voiceNoEngine: "음성 설정에서 오프라인 음성 엔진을 설치하세요",
     voiceEmptyAudio: "녹음된 음성이 없습니다",
@@ -840,6 +858,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "Permiso de micrófono denegado",
     voiceNoMic: "No se encontró micrófono",
     voiceHostOffline: "El Host local está sin conexión",
+    voiceAskService: "¿Transcribir con {service}?",
+    voiceCheckProvider: "Revisa el modo de reconocimiento o la clave del servicio",
+    voiceConfirm: "Confirmar",
     voiceNoModel: "Descarga un modelo de voz sin conexión en Ajustes de voz",
     voiceNoEngine: "Instala el motor de voz sin conexión en Ajustes de voz",
     voiceEmptyAudio: "No se detectó voz",
@@ -881,6 +902,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "Accès au microphone refusé",
     voiceNoMic: "Aucun microphone détecté",
     voiceHostOffline: "Le Host local est hors ligne",
+    voiceAskService: "Transcrire avec {service} ?",
+    voiceCheckProvider: "Vérifiez le mode de reconnaissance ou la clé du service",
+    voiceConfirm: "Confirmer",
     voiceNoModel: "Téléchargez un modèle vocal hors ligne dans Paramètres vocaux",
     voiceNoEngine: "Installez le moteur vocal hors ligne dans Paramètres vocaux",
     voiceEmptyAudio: "Aucune voix détectée",
@@ -922,6 +946,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "Mikrofonzugriff verweigert",
     voiceNoMic: "Kein Mikrofon gefunden",
     voiceHostOffline: "Lokaler Host ist offline",
+    voiceAskService: "Mit {service} transkribieren?",
+    voiceCheckProvider: "Erkennungsmodus oder Dienstschlüssel prüfen",
+    voiceConfirm: "Bestätigen",
     voiceNoModel: "Offline-Sprachmodell in den Spracheinstellungen herunterladen",
     voiceNoEngine: "Offline-Sprach-Engine in den Spracheinstellungen installieren",
     voiceEmptyAudio: "Keine Sprache erkannt",
@@ -963,6 +990,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "Permissão do microfone negada",
     voiceNoMic: "Nenhum microfone encontrado",
     voiceHostOffline: "O Host local está offline",
+    voiceAskService: "Transcrever com {service}?",
+    voiceCheckProvider: "Confira o modo de reconhecimento ou a chave do serviço",
+    voiceConfirm: "Confirmar",
     voiceNoModel: "Baixe um modelo de voz offline nas configurações de Voz",
     voiceNoEngine: "Instale o motor de voz offline nas configurações de Voz",
     voiceEmptyAudio: "Nenhuma fala detectada",
@@ -1004,6 +1034,9 @@ export const QUICK_ENTRY_COPY: Record<Locale, QuickEntryCopy> = {
     voiceMicDenied: "Нет доступа к микрофону",
     voiceNoMic: "Микрофон не найден",
     voiceHostOffline: "Локальный Host не в сети",
+    voiceAskService: "Расшифровать в {service}?",
+    voiceCheckProvider: "Проверьте режим распознавания или ключ сервиса",
+    voiceConfirm: "Подтвердить",
     voiceNoModel: "Скачайте офлайн-модель в настройках «Голос»",
     voiceNoEngine: "Установите офлайн-движок в настройках «Голос»",
     voiceEmptyAudio: "Речь не обнаружена",
@@ -2113,6 +2146,9 @@ export interface LiveCapsuleCopy {
   microphone: string;
   mute: string;
   unmute: string;
+  cancelMic: string;
+  userCaption: string;
+  assistantCaption: string;
   send: string;
 }
 
@@ -2151,6 +2187,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "Toggle microphone",
     mute: "Mute microphone",
     unmute: "Turn on microphone",
+    cancelMic: "Cancel",
+    userCaption: "You",
+    assistantCaption: "Assistant",
     send: "Send",
   },
   "zh-CN": {
@@ -2187,6 +2226,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "开关麦克风",
     mute: "关闭麦克风",
     unmute: "打开麦克风",
+    cancelMic: "取消",
+    userCaption: "你",
+    assistantCaption: "助手",
     send: "发送",
   },
   "zh-TW": {
@@ -2223,6 +2265,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "開關麥克風",
     mute: "關閉麥克風",
     unmute: "開啟麥克風",
+    cancelMic: "取消",
+    userCaption: "你",
+    assistantCaption: "助理",
     send: "傳送",
   },
   ja: {
@@ -2259,6 +2304,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "マイクの切り替え",
     mute: "マイクをオフ",
     unmute: "マイクをオン",
+    cancelMic: "キャンセル",
+    userCaption: "あなた",
+    assistantCaption: "アシスタント",
     send: "送信",
   },
   ko: {
@@ -2295,6 +2343,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "마이크 전환",
     mute: "마이크 끄기",
     unmute: "마이크 켜기",
+    cancelMic: "취소",
+    userCaption: "나",
+    assistantCaption: "어시스턴트",
     send: "보내기",
   },
   es: {
@@ -2331,6 +2382,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "Activar o silenciar el micrófono",
     mute: "Silenciar micrófono",
     unmute: "Activar micrófono",
+    cancelMic: "Cancelar",
+    userCaption: "Tú",
+    assistantCaption: "Asistente",
     send: "Enviar",
   },
   fr: {
@@ -2367,6 +2421,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "Activer ou couper le micro",
     mute: "Couper le micro",
     unmute: "Activer le micro",
+    cancelMic: "Annuler",
+    userCaption: "Vous",
+    assistantCaption: "Assistant",
     send: "Envoyer",
   },
   de: {
@@ -2403,6 +2460,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "Mikrofon umschalten",
     mute: "Mikrofon stummschalten",
     unmute: "Mikrofon einschalten",
+    cancelMic: "Abbrechen",
+    userCaption: "Du",
+    assistantCaption: "Assistent",
     send: "Senden",
   },
   "pt-BR": {
@@ -2439,6 +2499,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "Alternar microfone",
     mute: "Silenciar microfone",
     unmute: "Ativar microfone",
+    cancelMic: "Cancelar",
+    userCaption: "Você",
+    assistantCaption: "Assistente",
     send: "Enviar",
   },
   ru: {
@@ -2475,6 +2538,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     microphone: "Переключить микрофон",
     mute: "Выключить микрофон",
     unmute: "Включить микрофон",
+    cancelMic: "Отмена",
+    userCaption: "Вы",
+    assistantCaption: "Ассистент",
     send: "Отправить",
   },
 };

@@ -5,8 +5,10 @@ import {
   type NativeAvdAction,
   type NativeAvdManager,
   NativeAvdName,
+  type NativeDevice,
   type NativeInventory,
   type NativeResult,
+  unidentifiedEmulator,
 } from "@ramulus/core";
 import { androidSdkRoot } from "./android-sdk.ts";
 import { nativeBinary, nativeRun } from "./native-tools.ts";
@@ -47,24 +49,30 @@ const exists = async (path: string) =>
     () => true,
     (e: NodeJS.ErrnoException) => e.code !== "ENOENT",
   );
-async function stoppedProfile(home: string, name: string) {
+// Share the checks with inventory, but always re-read the index before a write.
+export async function inspectAvdProfile(
+  home: string,
+  name: string,
+  index?: string,
+): Promise<{ config: string } | { issue: NonNullable<NativeDevice["avdProfileIssue"]> }> {
+  if (!NativeAvdName.safeParse(name).success) return { issue: "unavailable" };
   const root = await realpath(home);
   const ini = join(root, `${name}.ini`);
-  if ((await realpath(ini)) !== ini) throw new Error("unavailable");
-  const path = (await readFile(ini, "utf8")).match(/^path=(.+)$/m)?.[1]?.trim();
+  if ((await realpath(ini)) !== ini) return { issue: "external" };
+  const path = (index ?? (await readFile(ini, "utf8"))).match(/^path=(.+)$/m)?.[1]?.trim();
+  if (!path) return { issue: "unavailable" };
   const expected = join(root, `${name}.avd`);
   // The configured home can itself be an alias (for example on macOS).
   // Only accept its direct child and still reject redirected profiles.
   if (
-    !path ||
     (resolve(path) !== expected && resolve(path) !== resolve(home, `${name}.avd`)) ||
     (await realpath(path)) !== expected
   )
-    throw new Error("unavailable");
+    return { issue: "external" };
   const config = join(expected, "config.ini");
-  if ((await realpath(config)) !== config || (await exists(join(expected, "hardware-qemu.ini.lock"))))
-    throw new Error("unavailable");
-  return readFile(config, "utf8");
+  if ((await realpath(config)) !== config) return { issue: "external" };
+  if (await exists(join(expected, "hardware-qemu.ini.lock"))) return { issue: "locked" };
+  return { config };
 }
 
 export async function manageAvd(
@@ -94,10 +102,7 @@ export async function manageAvd(
   if (!NativeAvdName.safeParse(source).success) return "unavailable";
   const before = await discover();
   // An offline or unidentified emulator could be the one about to change.
-  if (
-    before.issues.some((i) => i === "adb" || i === "emulator") ||
-    before.devices.some((d) => d.kind === "android" && /^emulator-\d+$/.test(d.detail) && !d.avd)
-  )
+  if (before.issues.some((i) => i === "adb" || i === "emulator") || unidentifiedEmulator(before.devices))
     return "unavailable";
   const destination = action.kind === "avdCreate" ? source : action.kind === "avdDelete" ? null : action.name;
   if (
@@ -116,7 +121,9 @@ export async function manageAvd(
       before.devices.some((d) => d.avd === source)
     )
       return "unavailable";
-    config = await stoppedProfile(home, source).catch(() => "");
+    const profile = await inspectAvdProfile(home, source).catch(() => null);
+    if (!profile || "issue" in profile) return "unavailable";
+    config = await readFile(profile.config, "utf8").catch(() => "");
     if (!config) return "unavailable";
   }
   let args: string[];

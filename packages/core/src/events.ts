@@ -73,10 +73,26 @@ export const UserPreferencesPatch = z.object({
 export type UserPreferencesPatch = z.infer<typeof UserPreferencesPatch>;
 
 export const LibraryRevisionItem = z.object({
+  skillFiles: z
+    .object({ available: z.boolean(), count: z.number().int().nonnegative(), digest: z.string() })
+    .optional(),
   revision: z.number().int().positive(),
   resource: LibraryResource,
 });
 export type LibraryRevisionItem = z.infer<typeof LibraryRevisionItem>;
+
+/** Aggregate inventory only. Archives outside current Library history can still belong to a backup. */
+export const LibrarySkillStorage = z.object({
+  revisionReferences: z.number().int().nonnegative(),
+  referencedSnapshots: z.number().int().nonnegative(),
+  storedSnapshots: z.number().int().nonnegative(),
+  storedBytes: z.number().int().nonnegative(),
+  outsideHistorySnapshots: z.number().int().nonnegative(),
+  outsideHistoryBytes: z.number().int().nonnegative(),
+  missingSnapshots: z.number().int().nonnegative().nullable(),
+  complete: z.boolean(),
+});
+export type LibrarySkillStorage = z.infer<typeof LibrarySkillStorage>;
 
 /** Compact pending approval or question preview projected onto Snapshot so Mobile Hub renders 1-tap actions in 0 extra HTTP requests. */
 export const AgentPendingPreview = z.discriminatedUnion("kind", [
@@ -533,9 +549,11 @@ export type FileEntry = z.infer<typeof FileEntry>;
 export const FileContent = z.object({
   path: z.string(),
   size: z.number(),
-  /** Null when the file is binary or larger than the read limit. */
+  /** Editor text, limited to a prefix for large files. Null for binary files. */
   text: z.string().nullable(),
   truncated: z.boolean(),
+  /** Append only to this response's text for a complete preview. The editor prefix remains read-only. */
+  previewTail: z.string().optional(),
   /** Content/stat fingerprint used for optimistic concurrency on writes. */
   version: z.string(),
 });
@@ -753,6 +771,7 @@ export const Routes = {
   suitePreview: (name: string) => `/api/suites/${encodeURIComponent(name)}/preview`,
   launchResolution: "/api/agents/launch-resolution",
   libraryConsumers: (entryId: string) => `/api/library/consumers/${encodeURIComponent(entryId)}`,
+  librarySkillStorage: "/api/library/skill-storage",
   libraryResolution: "/api/library/resolution",
   agentIdentity: (id: string) => `/api/agents/${encodeURIComponent(id)}/identity`,
   agentConfig: (id: string) => `/api/agents/${encodeURIComponent(id)}/config`,
@@ -765,6 +784,8 @@ export const Routes = {
   hostWorktreeDiscovery: "/api/host/worktree-discovery",
   libraryNativeStatus: "/api/library/native-sync/status",
   libraryNativeSyncRun: "/api/library/native-sync/run",
+  librarySkillRevisionExport: "/api/library/skills/export-revision",
+  libraryProjectSkillComparison: "/api/library/native-sync/project-comparison",
   libraryNativeSyncResolve: "/api/library/native-sync/resolve",
   libraryNativeSyncRestore: "/api/library/native-sync/restore",
   libraryNativeSyncTakeEdits: "/api/library/native-sync/take-edits",
@@ -775,6 +796,7 @@ export const Routes = {
   libraryNativeRemoveFound: "/api/library/native-inventory/remove",
   libraryMcpHealth: "/api/library/mcp/health",
   libraryProjectMcpPreview: "/api/library/mcp/project-preview",
+  libraryCommandDiscovery: "/api/library/commands/discover",
   libraryInstructionSetPreview: "/api/library/instruction-sets/preview",
   libraryMcpCheck: "/api/library/mcp/check",
   libraryMcpMarket: "/api/library/mcp/market",

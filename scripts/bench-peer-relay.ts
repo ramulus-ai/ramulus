@@ -1,7 +1,7 @@
 /**
  * Isolated native Peer Relay acceptance. Run with pnpm exec node scripts/bench-peer-relay.ts.
- * Both transports use real loopback sockets. Delay is injected only on the
- * device WebSocket leg. No public STUN, external Hosts, or saved credentials.
+ * Both transports use real loopback sockets. Uploads and duplex trials can
+ * move the bottleneck to the Host leg or add a second duplex shaper. No public STUN or external Hosts.
  */
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
@@ -29,18 +29,28 @@ import {
   encodeHostInvitation,
   inspectHostInvitation,
   prepareDeviceRedemption,
+  type RouteFetch,
   redeemHostInvitation,
 } from "../packages/client/src/remote-host.ts";
 import { DIRECT_STUN_URLS, DirectFailureReason } from "../packages/core/src/index.ts";
-import { relayPublicKey } from "../packages/relay-transport/src/index.ts";
+import {
+  closeRelayFetch,
+  createRelayFetch,
+  generateRelayKey,
+  getRelayFetchTelemetry,
+  relayPublicKey,
+} from "../packages/relay-transport/src/index.ts";
 import { measureDownloads } from "./peer-download-fixture.ts";
 import { localIceAddresses, localPeerNat } from "./peer-nat-fixture.ts";
 import { measureUploads } from "./peer-upload-fixture.ts";
+import { burstDelay, serializedAt } from "./relay-link-fixture.ts";
 
 const browser = process.argv.includes("--browser");
 const bidirectional = process.argv.includes("--bidirectional");
 const upload = bidirectional || process.argv.includes("--upload");
 const duplex = upload && process.argv.includes("--duplex");
+const countPayload = process.argv.includes("--payload-windows");
+if (countPayload) assert(bidirectional && duplex && !browser, "Payload windows require the Node duplex fixture");
 const twoHosts = process.argv.includes("--hosts");
 const direct = process.argv.includes("--direct");
 const reclaim = process.argv.includes("--reclaim");
@@ -110,7 +120,42 @@ const host = createHost(
   },
 );
 const provisioning = new RelayProvisioning({ masterSecret: randomBytes(32).toString("base64url") });
+const metered = process.argv.includes("--metered");
+function optionalNumber(name: string, limit: number, fraction = false) {
+  const flags = process.argv.filter((v) => v === `--${name}` || v.startsWith(`--${name}=`));
+  if (!flags.length) return 0;
+  const raw = flags[0]?.slice(name.length + 3);
+  assert(flags.length === 1 && raw && /^\d+(?:\.\d+)?$/.test(raw), "Invalid trial option");
+  const v = Number(raw);
+  assert((fraction || Number.isInteger(v)) && v > 0 && v <= limit, "Invalid trial option");
+  return v;
+}
+const uploadDevices = optionalNumber("upload-devices", 8);
+const hostLeg = process.argv.includes("--host-leg");
+const fairIngress = process.argv.includes("--fair-ingress");
+const ingressMbps = optionalNumber("ingress-mbps", 1000, true);
+const pauseUploadMs = optionalNumber("pause-upload-ms", 15000);
+const withdrawIngress = process.argv.includes("--withdraw-ingress");
+let ingressRollback: { queuedBytes: number; atMs: number; elapsedMs: number } | undefined;
+if (withdrawIngress) assert(fairIngress && ingressMbps > 0);
+assert(!ingressMbps || fairIngress);
+if (fairIngress || pauseUploadMs) assert(uploadDevices);
+if (hostLeg && !uploadDevices) assert(bidirectional && duplex && !browser);
+if (uploadDevices)
+  assert(
+    upload &&
+      duplex &&
+      !browser &&
+      !bidirectional &&
+      !twoHosts &&
+      !nat &&
+      !directAvailable &&
+      !process.argv.includes("--repeat"),
+  );
 const relay = createRelayServer({
+  fairIngress,
+  ingressMbps,
+  metered,
   provisioning,
   peerRelayUdp: directOnly ? null : { host: ip, port: 0, webRtc: browser },
 });
@@ -122,10 +167,9 @@ const equal = process.argv.includes("--equal");
 const bulk = upload || process.argv.includes("--bulk");
 const wsOnly = upload || process.argv.includes("--ws-only");
 const parallel = Number(process.argv.find((arg) => arg.startsWith("--parallel="))?.slice(11) ?? (upload ? 3 : 0));
-if (upload) assert(parallel > 0);
+if (upload) assert(parallel > 0 && uploadDevices <= parallel);
 assert(Number.isInteger(parallel) && parallel >= 0 && parallel <= 8);
 if (parallel) assert(bulk && wsOnly && !twoHosts);
-const metered = process.argv.includes("--metered");
 const fixedCadence = upload || process.argv.includes("--fixed-cadence");
 const resetChannel = process.argv.includes("--reset-channel");
 const useAttachment = process.argv.includes("--attachment");
@@ -144,39 +188,186 @@ const dipMbps = Number(process.argv.find((v) => v.startsWith("--dip-mbps="))?.sl
 const dipLeg = process.argv.find((v) => v.startsWith("--dip-leg="))?.slice(10) ?? "both";
 assert(dipLeg === "up" || dipLeg === "down" || dipLeg === "both");
 assert(Number.isFinite(dipMbps) && dipMbps >= 0);
+const hostMbps = optionalNumber("host-mbps", 1000, true);
+const hostDownMbps = optionalNumber("host-down-mbps", 1000, true) || hostMbps;
+const hostDelay = optionalNumber("host-delay", 250);
+const jitter = optionalNumber("jitter", 250);
+const jitterSeed = optionalNumber("jitter-seed", 2147483647);
+const sawCount = optionalNumber("saw-count", 8);
+// Stall the isolated trial process, never a production endpoint. The
+// same observer, both directions and their shapers pause together.
+const stallMs = optionalNumber("stall-ms", 100);
+const interruptions: number[] = [];
+if (stallMs) assert(bidirectional && duplex && !browser && !twoHosts && !process.argv.includes("--repeat"));
+const dipLocation =
+  process.argv.find((v) => v.startsWith("--dip-location="))?.split("=")[1] ?? (hostLeg ? "host" : "device");
+if (hostMbps || hostDownMbps || hostDelay)
+  assert(hostMbps && !hostLeg && limitMbps && downMbps, "Use --host-mbps with a shaped device leg");
+if (hostMbps || jitter || sawCount || jitterSeed) assert(bidirectional && duplex && !browser);
+if (jitterSeed) assert(jitter);
+if (sawCount) assert(dipMbps);
 if (dipMbps) {
-  assert(bidirectional && (dipLeg === "down" || dipMbps < limitMbps) && (dipLeg === "up" || dipMbps < downMbps));
-} else assert(dipLeg === "both");
-let dipStart = Infinity;
-function armDip() {
-  dipStart = performance.now() + 1000;
-}
-// Integrate the available bytes across both rate changes. This includes
-// records queued before a transition whose transmission crosses it.
-function finishAt(at: number, bytes: number, rate: number, useDip: boolean) {
-  if (!rate) return at;
-  const normal = rate * 125;
-  if (useDip && at < dipStart + 3000) {
-    const before = Math.min(bytes, Math.max(0, dipStart - at) * normal);
-    at += before / normal;
-    bytes -= before;
-    const slow = dipMbps * 125;
-    const during = Math.min(bytes, Math.max(0, dipStart + 3000 - at) * slow);
-    at += during / slow;
-    bytes -= during;
+  assert(bidirectional && (dipLocation === "device" || dipLocation === "host" || dipLocation === "both"));
+  if (dipLocation !== "host") assert(!hostLeg);
+  if (dipLocation !== "device") assert(hostLeg || hostMbps);
+  function checkRates(up: number, down: number) {
+    assert((dipLeg === "down" || dipMbps < up) && (dipLeg === "up" || dipMbps < down));
   }
-  return at + bytes / normal;
+  if (hostLeg || dipLocation !== "host") checkRates(limitMbps, downMbps);
+  if (hostMbps && dipLocation !== "device") checkRates(hostMbps, hostDownMbps);
+} else {
+  assert(dipLeg === "both" && !process.argv.some((v) => v.startsWith("--dip-location=")));
+}
+const numberArg = (key: string, fallback: number, limit: number) => {
+  const value = Number(process.argv.find((v) => v.startsWith(`--${key}=`))?.split("=")[1] ?? fallback);
+  assert(Number.isInteger(value) && value > 0 && value <= limit);
+  return value;
+};
+const startOffset = numberArg("dip-at", 1000, 30000);
+const dipDuration = numberArg("dip-duration", 3000, 30000);
+const affectedMs = dipDuration * Math.max(sawCount, 1);
+assert(affectedMs <= 30000 && (!sawCount || dipDuration >= 1000));
+const fileMiB = numberArg("mib", 4, 16);
+const withdrawUpload = process.argv.includes("--withdraw-upload");
+const uploadPolicy = new AbortController();
+let withdrewAtMs: number | undefined;
+const egress = process.argv.find((v) => v.startsWith("--egress="))?.split("=")[1] ?? "off";
+assert(["off", "fair", "pace", "observe", "adaptive"].includes(egress));
+if (withdrawUpload) assert(egress === "adaptive" && countPayload && !process.argv.includes("--repeat"));
+let dipStart = Infinity;
+let windowStart = Infinity;
+const wireBins: { up: number[]; down: number[] } = { up: [], down: [] };
+const hostBins: { up: number[]; down: number[] } = { up: [], down: [] };
+const legPeaks = { device: { up: 0, down: 0 }, host: { up: 0, down: 0 } };
+// Count at each receiving application in this process. Keep the
+// observer out of both controllers and out of uninstrumented trials.
+const payloadBins = { up: [] as number[], down: [] as number[] };
+const receivedByStream: number[][] = [];
+let pausedStream: number | null = null;
+function measureFile(direction: "up" | "down", stalled = false) {
+  let reception: number[] | undefined;
+  let header = direction === "up" ? Buffer.alloc(0) : null;
+  let left = fileMiB * 1024 * 1024;
+  return new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(chunk, controller) {
+      controller.enqueue(chunk);
+      let bytes = chunk.byteLength;
+      if (header) {
+        // The SDK puts the file first in this fixture. Handle headers
+        // split at any byte. Metadata following the file is excluded.
+        const previous = header.length;
+        header = Buffer.concat([header, chunk.subarray(0, 4096 - previous)]);
+        const end = header.indexOf("\r\n\r\n");
+        if (end < 0) {
+          assert(header.length < 4096, "Invalid fixture multipart header");
+          return;
+        }
+        assert(header.subarray(0, end).includes('name="file"; filename='));
+        bytes -= end + 4 - previous;
+        if (uploadDevices) {
+          const id = header
+            .subarray(0, end)
+            .toString("ascii")
+            .match(/filename="upload-1-(\d+)\.bin"/)?.[1];
+          const stream = Number(id);
+          assert(
+            Number.isInteger(stream) && stream >= 0 && stream < parallel && !receivedByStream[stream],
+            "Unexpected upload stream",
+          );
+          if (stalled) pausedStream = stream;
+          reception = [];
+          receivedByStream[stream] = reception;
+        }
+        header = null;
+      }
+      const payload = Math.min(bytes, left);
+      if (!payload) return;
+      const origin = dipMbps ? dipStart + affectedMs : windowStart;
+      const bin = Math.floor((performance.now() - origin) / 1000);
+      if (reception) {
+        assert(Number.isSafeInteger(bin) && bin >= 0 && bin <= 90);
+        while (reception.length <= bin) reception.push(0);
+        reception[bin] = (reception[bin] ?? 0) + payload;
+      }
+      const bins = payloadBins[direction];
+      // Index 0 collects the entire pre-recovery phase.
+      const index = Math.max(0, bin + 1);
+      while (bins.length <= index) bins.push(0);
+      bins[index] = (bins[index] ?? 0) + payload;
+      left -= payload;
+    },
+    flush() {
+      assert.equal(left, 0, "Missing payload bytes");
+    },
+  });
+}
+function measureResponses(routes: RouteFetch): RouteFetch {
+  const originals = new WeakMap<Response, Response>();
+  const observed: RouteFetch = (route, hostId) => {
+    const send = routes(route, hostId);
+    return async (input, init) => {
+      const response = await send(input, init);
+      const url = input instanceof Request ? input.url : String(input);
+      if (response.status !== 200 || !response.body || !new URL(url).pathname.endsWith("/file-preview"))
+        return response;
+      assert.equal(Number(response.headers.get("content-length")), fileMiB * 1024 * 1024);
+      const copy = new Response(response.body.pipeThrough(measureFile("down")), response);
+      originals.set(copy, response);
+      return copy;
+    };
+  };
+  Object.assign(observed, routes);
+  observed.relayResponseTime = (response) => routes.relayResponseTime?.(originals.get(response) ?? response);
+  return observed;
+}
+function armDip() {
+  payloadBins.up.length = payloadBins.down.length = 0;
+  windowStart = performance.now();
+  dipStart = windowStart + startOffset;
+  wireBins.up.length = wireBins.down.length = hostBins.up.length = hostBins.down.length = 0;
+  for (const peak of Object.values(legPeaks)) peak.up = peak.down = 0;
+  if (stallMs) {
+    const barrier = new Int32Array(new SharedArrayBuffer(4));
+    for (const at of [600, 1200, 1800, 2400]) {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        interruptions.push(performance.now() - windowStart);
+        Atomics.wait(barrier, 0, 0, stallMs);
+      }, at);
+      timers.add(timer);
+    }
+  }
 }
 let upstreamMs = 0;
 let downstreamMs = 0;
 const queuePeaks = () => {
+  if (stallMs) assert(interruptions.length === 4, "File ended before all four scheduled stalls");
   if (dipMbps)
-    assert(Number.isFinite(dipStart) && performance.now() >= dipStart + 3000, "Transfer ended before recovery");
+    assert(Number.isFinite(dipStart) && performance.now() >= dipStart + affectedMs, "Transfer ended before recovery");
+  for (const bins of hostMbps ? [wireBins, hostBins] : [wireBins]) {
+    if (Number.isFinite(windowStart))
+      assert(bins.up.some(Boolean) && bins.down.some(Boolean), "Missing traffic on a shaped leg");
+  }
   return {
     downMbps,
+    ...(Number.isFinite(windowStart) ? { wireBytesPerSecond: wireBins } : {}),
+    ...(countPayload ? { payloadBins } : {}),
     maxUpMs: Math.round(upstreamMs),
     maxDownMs: Math.round(downstreamMs),
-    ...(dipMbps ? { dipMbps, dipLeg, dipAtMs: 1000, restoredAtMs: 4000 } : {}),
+    ...(Number.isFinite(windowStart) ? { pathLeg: hostMbps ? "both" : hostLeg ? "host" : "device", legPeaks } : {}),
+    ...(hostMbps ? { hostMbps, hostDownMbps, hostDelay, hostWireBytesPerSecond: hostBins } : {}),
+    ...(jitter ? { jitter, jitterSeed: jitterSeed || 17 } : {}),
+    ...(stallMs ? { stallMs, interruptions } : {}),
+    ...(dipMbps
+      ? {
+          dipMbps,
+          dipLeg,
+          dipLocation,
+          dipAtMs: startOffset,
+          restoredAtMs: startOffset + affectedMs,
+          ...(sawCount ? { dipSawCount: sawCount, dipDurationMs: dipDuration } : {}),
+        }
+      : {}),
   };
 };
 let queueMs = 0;
@@ -229,51 +420,79 @@ function deliverDatagram(data: Buffer, send: () => void) {
   timers.add(timer);
 }
 nat?.setDelivery(deliverDatagram);
-const proxy = createServer((client) => {
-  const remote = connect(port(relay.server), ip);
-  for (const [a, b] of [
-    [client, remote],
-    [remote, client],
-  ] as const) {
-    sockets.add(a);
-    a.on("error", () => a.destroy());
-    a.on("close", () => {
-      sockets.delete(a);
-      b.destroy();
-    });
-    const rate = a === client ? limitMbps : downMbps;
-    const useDip = dipMbps > 0 && (dipLeg === "both" || dipLeg === (a === client ? "up" : "down"));
-    let next = 0;
-    // Timers with different delays can fire in the same tick in either
-    // order. Drain the TCP byte stream in arrival order, even under load.
-    const queued: { data: Buffer; due: number }[] = [];
-    const pump = () => {
-      const now = performance.now();
-      while (queued[0] && queued[0].due <= now) {
-        const chunk = queued.shift();
-        if (chunk && !b.destroyed) b.write(chunk.data);
-      }
-      if (!queued[0]) return;
-      const timer = setTimeout(
-        () => {
-          timers.delete(timer);
-          pump();
-        },
-        Math.max(1, Math.ceil(queued[0].due - now)),
-      );
-      timers.add(timer);
-    };
-    a.on("data", (data: Buffer) => {
-      const now = performance.now();
-      next = finishAt(Math.max(now, next), data.length, rate, useDip);
-      if (a === client) upstreamMs = Math.max(upstreamMs, next - now);
-      else downstreamMs = Math.max(downstreamMs, next - now);
-      queueMs = Math.max(queueMs, next - now);
-      queued.push({ data, due: next + latency });
-      if (queued.length === 1) pump();
-    });
-  }
-});
+const makeProxy = (side: "host" | "device", extra: boolean) =>
+  createServer((client) => {
+    const remote = connect(port(relay.server), ip);
+    for (const [a, b] of [
+      [client, remote],
+      [remote, client],
+    ] as const) {
+      sockets.add(a);
+      a.on("error", () => a.destroy());
+      a.on("close", () => {
+        sockets.delete(a);
+        b.destroy();
+      });
+      const upstream = (a === client) !== (side === "host");
+      const direction = upstream ? "up" : "down";
+      const rate = extra ? (upstream ? hostMbps : hostDownMbps) : upstream ? limitMbps : downMbps;
+      const isAffected =
+        dipMbps > 0 && (dipLeg === "both" || dipLeg === direction) && (dipLocation === "both" || dipLocation === side);
+      const bins = (extra ? hostBins : wireBins)[direction];
+      const peak = legPeaks[side];
+      const stream = (side === "host" ? 2 : 0) + Number(upstream);
+      let latest = 0;
+      let next = 0;
+      // Timers with different delays can fire in the same tick in either
+      // order. Drain the TCP byte stream in arrival order, even under load.
+      const queued: { data: Buffer; due: number }[] = [];
+      const pump = () => {
+        const now = performance.now();
+        while (queued[0] && queued[0].due <= now) {
+          const chunk = queued.shift();
+          if (chunk && !b.destroyed) {
+            b.write(chunk.data);
+            if (Number.isFinite(windowStart)) {
+              const bin = Math.floor((now - windowStart) / 1000);
+              bins[bin] = (bins[bin] ?? 0) + chunk.data.length;
+            }
+          }
+        }
+        if (!queued[0]) return;
+        const timer = setTimeout(
+          () => {
+            timers.delete(timer);
+            pump();
+          },
+          Math.max(1, Math.ceil(queued[0].due - now)),
+        );
+        timers.add(timer);
+      };
+      a.on("data", (data: Buffer) => {
+        const now = performance.now();
+        next = serializedAt(
+          Math.max(now, next),
+          data.length,
+          rate,
+          dipStart,
+          dipDuration,
+          isAffected ? dipMbps : 0,
+          sawCount,
+        );
+        peak[direction] = Math.max(peak[direction], next - now);
+        if (upstream) upstreamMs = Math.max(upstreamMs, next - now);
+        else downstreamMs = Math.max(downstreamMs, next - now);
+        queueMs = Math.max(queueMs, next - now);
+        // A shorter propagation delay cannot overtake bytes already queued.
+        const extraDelay = burstDelay(next - windowStart, jitterSeed || 17, stream, jitter);
+        latest = Math.max(latest, next + (extra ? hostDelay : latency) + extraDelay);
+        queued.push({ data, due: latest });
+        if (queued.length === 1) pump();
+      });
+    }
+  });
+const proxy = makeProxy(hostLeg ? "host" : "device", false);
+const secondProxy = hostMbps ? makeProxy("host", true) : undefined;
 function port(server: ReturnType<typeof createServer>) {
   const addr = server.address();
   assert(addr && typeof addr !== "string");
@@ -287,6 +506,9 @@ async function until(check: () => boolean, timeoutMs = 10_000) {
   throw new Error("Peer path transition timed out");
 }
 let connector: Awaited<ReturnType<typeof startConfiguredRelay>> = null;
+const senders: ReturnType<typeof createRemoteHostConnection>[] = [];
+const transports: (typeof fetch)[] = [];
+let paused = false;
 let conn: ReturnType<typeof createRemoteHostConnection> | undefined;
 try {
   const udp = relay.peerRelayUdp;
@@ -298,6 +520,10 @@ try {
   await listen;
   proxy.listen(0, ip);
   await once(proxy, "listening");
+  if (secondProxy) {
+    secondProxy.listen(0, ip);
+    await once(secondProxy, "listening");
+  }
   if (tap && udp) {
     const udpPort = udp.address().port;
     const bound = once(tap, "listening");
@@ -340,8 +566,9 @@ try {
   connector = await startConfiguredRelay(
     host,
     {
-      RAMULUS_RELAY_URL: `ws://${ip}:${port(relay.server)}`,
+      RAMULUS_RELAY_URL: `ws://${ip}:${port(secondProxy ?? (hostLeg ? proxy : relay.server))}`,
       RAMULUS_RELAY_ACCESS_TOKEN: tokens.accessToken,
+      RAMULUS_RELAY_EGRESS: egress,
       RAMULUS_RELAY_REGISTRATION_TOKEN: tokens.registrationToken,
       ...(endpoint ? { RAMULUS_RELAY_PEER_UDP_ENDPOINT: endpoint } : {}),
       ...(browser ? { RAMULUS_RELAY_PEER_WEBRTC: "1" } : {}),
@@ -361,7 +588,14 @@ try {
           writeFileSync(join(folder, "replacement.png"), replacement);
           renameSync(join(folder, "replacement.png"), join(folder, "unseen.png"));
         }
-        if (meterOnResume) host.remoteAccess.setRelayStatus({ tier: "free" });
+        if (meterOnResume) {
+          relay.setMetered(true);
+          const deadline = performance.now() + 3000;
+          while (!host.remoteAccess.isFreeRelayTier(req)) {
+            assert(performance.now() < deadline, "Missing registration policy update");
+            await sleep(10);
+          }
+        }
       }
       paths.push((peer ? "ws" : isDirectPeerRequest(req) ? "direct" : "udp") + path);
       if (!directAvailable && path.endsWith("/session/direct")) return new Response(null, { status: 403 });
@@ -376,7 +610,45 @@ try {
         } else if (noTrickle && !(await req.clone().json()).trickle) fullOffers++;
         return nat.response(await app.fetch(await nat.request(req), { relayPeer: peer }));
       }
-      const response = await app.fetch(req, { relayPeer: peer });
+      if (withdrawUpload && Number.isFinite(windowStart) && path === "/api/commands" && !uploadPolicy.signal.aborted) {
+        assert(peer && payloadBins.up.some(Boolean) && payloadBins.down.some(Boolean));
+        assert(payloadBins.up.reduce((sum, n) => sum + n, 0) < fileMiB * 1024 * 1024 * parallel);
+        assert(payloadBins.down.reduce((sum, n) => sum + n, 0) < fileMiB * 1024 * 1024 * parallel);
+        withdrewAtMs = performance.now() - windowStart;
+        uploadPolicy.abort();
+      }
+      if (withdrawIngress && !ingressRollback && Number.isFinite(windowStart) && path === "/api/commands") {
+        const queuedBytes = relay.ingressStats()[0]?.queuedBytes;
+        const at = performance.now();
+        const received = payloadBins.up.reduce((sum, n) => sum + n, 0);
+        assert(
+          peer && queuedBytes && received > 0 && received < fileMiB * 1024 * 1024 * parallel,
+          "No upload backlog at withdrawal",
+        );
+        relay.withdrawIngress();
+        while (relay.ingressStats().length) {
+          assert(performance.now() - at < 3000, "Withdrawal did not drain");
+          await sleep(2);
+        }
+        ingressRollback = { queuedBytes, atMs: at - windowStart, elapsedMs: performance.now() - at };
+      }
+      const isUpload = req.method === "POST" && path.endsWith("/attachments");
+      const stall = !!pauseUploadMs && !paused && isUpload;
+      if (stall) {
+        paused = true;
+        await sleep(pauseUploadMs);
+      }
+      let request = req;
+      if ((countPayload || uploadDevices) && isUpload) {
+        assert(peer && req.body && req.headers.get("content-type")?.startsWith("multipart/form-data"));
+        const init: RequestInit & { duplex: "half" } = {
+          body: req.body.pipeThrough(measureFile("up", stall)),
+          duplex: "half",
+        };
+        request = new Request(req, init);
+        assert.equal(host.remoteAccess.isFreeRelayTier(request), host.remoteAccess.isFreeRelayTier(req));
+      }
+      const response = await app.fetch(request, { relayPeer: peer });
       // A one-off delay outside Server-Timing models a slow first proof
       // without slowing the mux echoes on the authenticated data channel.
       if (path === "/api/host/identity" && !peer && isDirectPeerRequest(req)) {
@@ -433,14 +705,6 @@ try {
     },
   );
   await until(() => !!connector?.connected);
-  if ((parallel || repeatDirect) && metered) {
-    // The loopback Relay advertises self-hosting. Its initial metadata
-    // and edge RTT callbacks may arrive after connected. Keep the test
-    // Host on the selected tier through those updates and later pings.
-    const publishStatus = host.remoteAccess.setRelayStatus.bind(host.remoteAccess);
-    host.remoteAccess.setRelayStatus = (status) => publishStatus({ ...status, tier: "free" });
-    host.remoteAccess.setRelayStatus({ tier: "free" });
-  }
   const project = await executeCommand(host, {
     type: "project.create",
     commandId: "peer-trial-project",
@@ -450,7 +714,7 @@ try {
   assert(projectId);
   const folder = join(root, "fixture");
   mkdirSync(folder);
-  const binary = randomBytes(repeatDirect ? 768 * 1024 : 4 * 1024 * 1024);
+  const binary = randomBytes(repeatDirect ? 768 * 1024 : fileMiB * 1024 * 1024);
   writeFileSync(join(folder, "fixture.png"), binary);
   const batch = Array.from({ length: upload && !bidirectional ? 0 : parallel }, (_, index) => {
     const name = `sample-${index}.png`;
@@ -518,7 +782,7 @@ try {
   assert(invitation);
   invitation.routes = invitation.routes
     .filter((r) => r.kind === "relay")
-    .map((r) => ({ ...r, origin: `ws://${ip}:${port(proxy)}` }));
+    .map((r) => ({ ...r, origin: `ws://${ip}:${port(hostLeg ? relay.server : proxy)}` }));
   assert.equal(invitation.routes.length, 1);
   if (twoHosts) {
     const home = join(root, "source");
@@ -1050,10 +1314,14 @@ try {
     }
   } else {
     let policy = new AbortController();
-    const adapter = createMemoizedPeerRouteFetch(join(root, "client"), {
-      ...(!directOnly ? { endpoint } : {}),
-      policy: () => policy.signal,
-    });
+    const adapter = createMemoizedPeerRouteFetch(
+      join(root, "client"),
+      {
+        ...(!directOnly ? { endpoint } : {}),
+        policy: () => policy.signal,
+      },
+      withdrawUpload ? uploadPolicy.signal : egress === "adaptive" || egress === "pace",
+    );
     if (resetChannel) {
       assert(nat && directOnly && adapter.nativeDirect);
       const create = adapter.nativeDirect.create;
@@ -1068,7 +1336,7 @@ try {
     const inspected = await inspectHostInvitation(invitation, adapter);
     const redemption = await prepareDeviceRedemption(inspected, "UDP test peer");
     const binding = await redeemHostInvitation(invitation, redemption, adapter);
-    conn = createRemoteHostConnection(binding, adapter);
+    conn = createRemoteHostConnection(binding, countPayload ? measureResponses(adapter) : adapter);
     const active = conn;
     active.setNatTraversal(false);
     active.start();
@@ -1086,11 +1354,50 @@ try {
     };
     if (parallel) {
       if (upload) {
+        const route = invitation.routes[0];
+        assert(route?.kind === "relay");
+        for (let i = 0; i < uploadDevices; i++) {
+          const invite = host.devices.issue({
+            scope: "full",
+            workspaceIds: [],
+            capabilities: ["read", "operate"],
+            relay: true,
+          });
+          assert(invite);
+          invite.routes = [route];
+          const key = await generateRelayKey();
+          const send = createRelayFetch({
+            hostId: host.hostId,
+            relayUrl: route.origin,
+            hostPublicKey: route.hostPublicKey,
+            accessToken: route.accessToken,
+            privateKey: key.privateKey,
+            measureUpload: true,
+            responsiveDuplex: egress === "adaptive" || egress === "pace",
+          });
+          transports.push(send);
+          const onlyRelay: RouteFetch = (r, id) => {
+            assert(id === host.hostId && r.kind === "relay" && r.origin === route.origin);
+            return send;
+          };
+          const info = await inspectHostInvitation(invite, onlyRelay);
+          const proof = await prepareDeviceRedemption(info, "Upload client");
+          const peer = await redeemHostInvitation(invite, proof, onlyRelay);
+          const sender = createRemoteHostConnection(peer, onlyRelay);
+          senders.push(sender);
+          sender.setNatTraversal(false);
+          sender.start();
+          assert.equal((await sender.client.snapshot()).host.id, host.hostId);
+        }
+        if (uploadDevices) assert.equal(relay.deviceWriterStats().devices, uploadDevices + 1);
         latency = delayMs;
         const run = async (round: number) => {
           const offset = paths.length;
           queueMs = 0;
           upstreamMs = downstreamMs = 0;
+          const route = binding.routes.find((candidate) => candidate.kind === "relay");
+          const lifetime = () => route && adapter.relaySession?.(route, binding.hostId)?.lifetime?.();
+          const before = withdrawUpload || withdrawIngress ? lifetime() : undefined;
           const { stored, ...metrics } = await measureUploads(
             active.client,
             wsId,
@@ -1101,9 +1408,45 @@ try {
             round,
             duplex,
             batch.map(({ name, bytes }) => ({ name, hash: createHash("sha256").update(bytes).digest("hex") })),
-            dipMbps ? armDip : undefined,
+            bidirectional || uploadDevices ? armDip : undefined,
+            fileMiB,
+            senders.map((s) => s.client),
           );
           checkUploads(stored, offset);
+          const uploadStats = transports.map((send) => {
+            const stats = getRelayFetchTelemetry(send);
+            assert(stats?.connected && stats.upload && stats.upload.grants > 0 && stats.upload.grantBytes > 0);
+            return stats.upload;
+          });
+          if (uploadDevices) {
+            assert.equal(relay.deviceWriterStats().devices, uploadDevices + 1);
+            assert.equal(paused, !!pauseUploadMs);
+            assert.equal(pausedStream !== null, paused);
+            assert.equal(receivedByStream.length, parallel);
+            for (const stream of receivedByStream)
+              assert.equal(
+                stream.reduce((sum, n) => sum + n, 0),
+                fileMiB * 1024 * 1024,
+              );
+          }
+          if (withdrawIngress) {
+            assert(before && !before.aborted && before === lifetime());
+            assert(ingressRollback && ingressRollback.atMs < metrics.totalMs && !relay.ingressStats().length);
+          }
+          if (withdrawUpload) {
+            assert(before && !before.aborted && before === lifetime());
+            assert(uploadPolicy.signal.aborted && withdrewAtMs !== undefined && withdrewAtMs < metrics.totalMs);
+          }
+          if (countPayload) {
+            assert.equal(
+              payloadBins.up.reduce((sum, v) => sum + v, 0),
+              metrics.verifiedBytes,
+            );
+            assert.equal(
+              payloadBins.down.reduce((sum, v) => sum + v, 0),
+              metrics.downloadBytes,
+            );
+          }
           assert.equal(paths.slice(offset).filter((p) => p.endsWith("/device-session/grant")).length, metrics.reads);
           console.log(
             JSON.stringify({
@@ -1113,6 +1456,27 @@ try {
               delayMs,
               limitMbps,
               ...metrics,
+              ...(uploadDevices
+                ? {
+                    uploadDevices,
+                    ...(ingressRollback ? { ingressRollback, sessionPreserved: true } : {}),
+                    receivedByStream,
+                    pausedStream,
+                    downMbps,
+                    leg: hostLeg ? "host" : "device",
+                    pauseUploadMs,
+                    fairIngress,
+                    ingressMbps,
+                    ingress: relay.ingressStats(),
+                    uploadStats,
+                    connections: relay.deviceWriterStats().devices,
+                    maxUpMs: Math.round(upstreamMs),
+                    maxDownMs: Math.round(downstreamMs),
+                  }
+                : {}),
+              ...(withdrawUpload ? { withdrewAtMs, sessionPreserved: true } : {}),
+              egress,
+              egressStats: connector?.egressStats?.(),
               sessionTraffic: relay.sessionTraffic(),
               ...(bidirectional ? queuePeaks() : {}),
               maxQueueMs: Math.round(queueMs),
@@ -1546,13 +1910,16 @@ try {
 } finally {
   eventsStop.abort();
   await observation?.catch(() => {});
+  for (const sender of senders) sender.stop();
+  for (const send of transports) closeRelayFetch(send);
   conn?.stop();
   await connector?.close();
   for (const timer of timers) clearTimeout(timer);
   for (const socket of sockets) socket.destroy();
   for (const leg of legs.values()) leg.close();
-  tap?.close();
+  if (tap) tap.close();
   proxy.close();
+  secondProxy?.close();
   nat?.close();
   silentStun?.close();
   await relay.close();

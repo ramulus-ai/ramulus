@@ -34,6 +34,11 @@ for (const path of targets) {
       assert(!("ITSAppUsesNonExemptEncryption" in info), "Leave export classification to App Store Connect");
     }
   }
+  if (app.endsWith(".aab")) {
+    // R8 keeps the plugin name for Capacitor. Check the packaged DEX, including secondary files.
+    const dex = execFileSync("unzip", ["-p", app, "base/dex/*.dex"], { maxBuffer: 128 * 1024 * 1024 });
+    assert(!dex.includes("Ldev/ramulus/mobile/RamulusApkUpdatePlugin;"), "Play bundle contains the direct APK updater");
+  }
   const prefix = app.endsWith(".aab") ? "base/assets" : "assets";
   for (const file of [
     "LICENSE",

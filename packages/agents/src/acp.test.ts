@@ -1820,6 +1820,223 @@ describe("ACP adapter", () => {
     }
   });
 
+  it("reads Grok model context windows and handles _x.ai auto-compact notifications", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-grok-compact-"));
+    const fakeAcp = join(dir, "fake-grok-acp.mjs");
+    writeFileSync(
+      fakeAcp,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("close", () => process.exit(0));
+const send = (f) => process.stdout.write(JSON.stringify(f) + "\\n");
+const notify = (update, sessionId = "grok-cmp-1", method = "_x.ai/session_notification") =>
+  send({ jsonrpc: "2.0", method, params: { sessionId, update } });
+const done = { sessionUpdate: "auto_compact_completed", tokens_before: 21500, tokens_after: 8200, summary_preview: "kept auth work" };
+const start = { sessionUpdate: "auto_compact_started", tokens_used: 21500, context_window: 1000000 };
+const models = (currentModelId, sessionId = "grok-cmp-1") => send({ jsonrpc: "2.0", method: "_x.ai/models/update",
+  params: { sessionId, currentModelId, availableModels: [
+    { modelId: "small", _meta: { totalContextTokens: 64000 } }, { modelId: "unknown" }
+  ] } });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const f = JSON.parse(line);
+  if (f.method === "initialize") {
+    send({ jsonrpc: "2.0", id: f.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (f.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "grok-cmp-1",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "Compress conversation history" }],
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: f.id,
+      result: {
+        sessionId: "grok-cmp-1",
+        models: {
+          currentModelId: "test/large-context-model",
+          availableModels: [
+            { modelId: "test/large-context-model", name: "Test Large", _meta: { totalContextTokens: 1000000 } },
+            { modelId: "test/smaller-context-model", name: "Test Smaller", _meta: { totalContextTokens: 983040 } },
+          ],
+        },
+      },
+    });
+  } else if (f.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: f.id, result: {} });
+  } else if (f.method === "session/prompt") {
+    const txt = f.params?.prompt?.[0]?.text || "";
+    if (txt.startsWith("/compact")) {
+      if (txt.endsWith("foreign")) {
+        notify(start, "other");
+        notify(done, "other");
+      } else if (txt.endsWith("invalid")) {
+        notify({ ...done, tokens_after: -1 });
+      } else if (txt.endsWith("missing")) {
+        notify(done, null);
+      } else if (txt.endsWith("wrong-session") || txt.endsWith("error-meta")) {
+        notify(done);
+        const _meta = txt.endsWith("wrong-session") ? { sessionId: "other" } : { error: "failed" };
+        send({ jsonrpc: "2.0", id: f.id, result: { stopReason: "end_turn", _meta } });
+        return;
+      } else if (txt.endsWith("cancelled")) {
+        notify(done);
+        send({ jsonrpc: "2.0", id: f.id, result: { stopReason: "cancelled" } });
+        return;
+      } else {
+        notify(start);
+        notify(start, "grok-cmp-1", "_x.ai/session/update");
+        notify(done);
+        notify(done, "grok-cmp-1", "_x.ai/session/update");
+      }
+      send({
+        jsonrpc: "2.0",
+        id: f.id,
+        result: { stopReason: "end_turn", _meta: { sessionId: "grok-cmp-1", totalTokens: 0 } },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "grok-cmp-1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "grok ok" } },
+      },
+    });
+    if (txt === "auto") {
+      for (let i = 0; i < 2; i++) {
+        notify(start);
+        notify(done);
+        notify(done, "grok-cmp-1", "_x.ai/session/update");
+      }
+    }
+    if (txt === "mirrored") {
+      for (const method of ["_x.ai/session/update", "_x.ai/session_notification"]) {
+        notify(start, "grok-cmp-1", method);
+        notify(done, "grok-cmp-1", method);
+      }
+    }
+    if (txt === "goals") {
+      notify({ sessionUpdate: "goal_updated", status: "active", objective: "keep" }, "grok-cmp-1", "_x.ai/session/update");
+      notify({ sessionUpdate: "goal_updated", phase: "cleared" }, null);
+      notify({ sessionUpdate: "goal_updated", phase: "cleared" });
+    }
+    if (txt === "small") models("small");
+    if (txt === "unknown") models("unknown");
+    if (txt === "config") notify({sessionUpdate: "config_option_update", configOptions: [
+      { id: "model", category: "model", type: "select", name: "Model", currentValue: "small", options: [] }
+    ]}, "grok-cmp-1", "session/update");
+    models("unknown", "other");
+    if (txt !== "meta-only") notify({
+      sessionUpdate: "turn_completed",
+      stop_reason: "end_turn",
+      usage: { inputTokens: 41000, outputTokens: 500, totalTokens: 41500, cachedReadTokens: 5000 },
+    });
+    notify({ sessionUpdate: "turn_completed", usage: { inputTokens: 777, outputTokens: 1 } }, "other");
+    send({
+      jsonrpc: "2.0",
+      id: f.id,
+      result: { stopReason: "end_turn", _meta: { sessionId: "grok-cmp-1", totalTokens: 21500 } },
+    });
+  }
+});
+`,
+    );
+    chmodSync(fakeAcp, 0o755);
+
+    const adapter = createAcpAdapter(requireAcpAgent("grok"), {
+      env: { ...process.env, GROK_HOME: join(dir, "grok-home"), [binaryOverrideVar("grok")]: fakeAcp },
+    });
+    const session = await adapter.start(startOptions(dir, { permissionMode: "auto" }));
+    const log = new EventLog(session);
+    try {
+      await session.send({ text: "hello", mentions: [] });
+      await log.waitFor("turn.done");
+      expect(log.of("usage")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            scope: "turn",
+            inputTokens: 41000,
+            outputTokens: 500,
+            contextTokens: 21500,
+            contextWindow: 1_000_000,
+          }),
+        ]),
+      );
+
+      log.events.length = 0;
+      for (const scenario of ["foreign", "missing", "invalid", "wrong-session", "error-meta"]) {
+        await expect(session.compact!(scenario), scenario).rejects.toThrow(/did not confirm/);
+        expect(log.of("usage")).toHaveLength(0);
+        expect(log.of("context.compacted")).toHaveLength(0);
+      }
+      await expect(session.compact!("cancelled")).rejects.toThrow(/cancelled/);
+      expect(log.of("context.compacted")).toHaveLength(0);
+      await session.compact!("keep auth");
+      await log.waitFor("context.compacted");
+      expect(log.of("usage")).toHaveLength(1);
+      expect(log.of("context.compacted")).toEqual([
+        { type: "context.compacted", summary: "kept auth work", tokensBefore: 21500, tokensAfter: 8200 },
+      ]);
+      expect(log.of("usage")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            scope: "context",
+            inputTokens: 21500,
+            contextTokens: 21500,
+            contextWindow: 1_000_000,
+          }),
+        ]),
+      );
+      await session.compact!("again");
+      await EventLog.until(() => log.of("context.compacted").length >= 2);
+      expect(log.of("context.compacted")).toHaveLength(2);
+      for (const [prompt, contextWindow] of [
+        ["auto", 1_000_000],
+        ["mirrored", 1_000_000],
+        ["goals", 1_000_000],
+        ["small", 64000],
+        ["switched", 983_040],
+        ["unknown", null],
+        ["config", 64000],
+        ["meta-only", 64000],
+      ] as const) {
+        log.events.length = 0;
+        if (prompt === "switched") {
+          // A partial window update must not remove a model from session/new.
+          await expect(
+            session.configureModel!(
+              { model: "test/smaller-context-model", effort: null },
+              { model: "test/large-context-model", effort: null },
+            ),
+          ).resolves.toBe(true);
+        }
+        await session.send(text(prompt));
+        await log.waitFor("turn.done");
+        expect(log.of("usage").at(-1), prompt).toMatchObject({
+          scope: prompt === "meta-only" ? "context" : "turn",
+          contextWindow,
+          contextTokens: 21500,
+        });
+        expect(log.of("context.compacted"), prompt).toHaveLength(prompt === "auto" ? 2 : prompt === "mirrored" ? 1 : 0);
+        if (prompt === "mirrored") expect(log.of("usage").filter((event) => event.scope === "context")).toHaveLength(1);
+        if (prompt === "goals") expect(log.of("goal.updated").map((event) => event.goal?.objective)).toEqual(["keep"]);
+      }
+    } finally {
+      await session.close();
+      await log.waitEnd();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("re-arms compact post-compaction ramulus-env reminder on generic ACP only (never agy/opencode)", async () => {
     // 1. Generic ACP (`goose`): turn 1 gets <ramulus-library-context>, compaction re-arms <ramulus-env-reminder>, turn 4 is clean.
     const gooseConfig = additionalAcpAgents.find(({ id }) => id === "goose");
@@ -4173,6 +4390,204 @@ rl.on("line", (line) => {
       log.events.length = 0;
       await expect(session.compact?.()).rejects.toThrow(/Nothing to compact/i);
       expect(log.of("context.compacted")).toHaveLength(0);
+    } finally {
+      await session.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("completes Antigravity /compact when the compaction request usage exceeds the pre-compaction context", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-agy-compact-"));
+    const fakeAcp = join(dir, "fake-agy-compact.mjs");
+    writeFileSync(
+      fakeAcp,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("close", () => process.exit(0));
+const send = (f) => process.stdout.write(JSON.stringify(f) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const f = JSON.parse(line);
+  if (f.method === "initialize") {
+    send({ jsonrpc: "2.0", id: f.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (f.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "agy-cmp-1",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "Compact conversation" }],
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: f.id,
+      result: {
+        sessionId: "agy-cmp-1",
+        modes: { currentModeId: "auto", availableModes: [{ id: "auto", name: "Auto" }] },
+      },
+    });
+  } else if (f.method === "session/prompt") {
+    const txt = f.params?.prompt?.[0]?.text || "";
+    if (txt.startsWith("/compact")) {
+      const scenario = txt.slice(8).trim();
+      const update = (update, sessionId = "agy-cmp-1") =>
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+      const finish = (result) => send({ jsonrpc: "2.0", id: f.id, result });
+      if (scenario === "empty") return finish({ stopReason: "end_turn" });
+      if (scenario.startsWith("native-")) {
+        const done = { sessionUpdate: "compaction_update", compactionId: scenario, status: "completed" };
+        const sample = used => update({ sessionUpdate: "usage_update", used, size: 1048576 });
+        if (scenario === "native-late") {
+          update({ ...done, tokensAfter: 9000 });
+          sample(8400);
+        } else {
+          if (scenario === "native-early") sample(9000);
+          if (scenario === "native-summary") sample(46700);
+          if (scenario === "native-explicit") sample(12000);
+          update(scenario === "native-explicit" ? { ...done, tokensAfter: 9000 } : done);
+        }
+        return finish({ stopReason: "end_turn", usage: { totalTokens: 46700, outputTokens: 745 } });
+      }
+      if (scenario === "pending") update({ sessionUpdate: "compaction_update", compactionId: "a", status: "in_progress" });
+      if (scenario === "help" || scenario === "noop") {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text",
+          text: scenario === "help" ? "Usage: /compact [instructions]" : "本次未执行压缩，对话内容过短。" } });
+      }
+      const used = scenario === "reduced" || scenario === "cancelled" ? 30000 : 46700;
+      update({ sessionUpdate: "usage_update", used, size: 1048576 }, scenario === "foreign" ? "elsewhere" : "agy-cmp-1");
+      if (scenario === "usage-only" || scenario === "reduced") return finish({ stopReason: "end_turn" });
+      if (scenario === "refusal" || scenario === "cancelled") return finish({ stopReason: scenario });
+      if (scenario === "error") return finish({ stopReason: "end_turn", _meta: { error: "failed" } });
+      if (scenario === "mismatch") return finish({ stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+      send({
+        jsonrpc: "2.0",
+        id: f.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 2965, outputTokens: 745, cachedReadTokens: 42990, totalTokens: 46700 },
+        },
+      });
+      return;
+    }
+    if (txt === "no-sample") {
+      return send({ jsonrpc: "2.0", id: f.id, result: {
+        stopReason: "end_turn", usage: { inputTokens: 8300, outputTokens: 10, totalTokens: 8310 }
+      } });
+    }
+    const used = txt === "next" ? 33779 : 45045;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "agy-cmp-1",
+        update: { sessionUpdate: "usage_update", used, size: 1048576 },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "agy-cmp-1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: f.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+    );
+    chmodSync(fakeAcp, 0o755);
+
+    const adapter = createAcpAdapter(requireAcpAgent("agy"), {
+      env: { ...process.env, [binaryOverrideVar("agy")]: fakeAcp },
+    });
+    const session = await adapter.start(startOptions(dir, { permissionMode: "auto" }));
+    const log = new EventLog(session);
+    try {
+      await session.send({ text: "hello", mentions: [] });
+      await log.waitFor("turn.done");
+      log.events.length = 0;
+
+      for (const scenario of [
+        "help",
+        "noop",
+        "empty",
+        "foreign",
+        "usage-only",
+        "mismatch",
+        "refusal",
+        "error",
+        "cancelled",
+        "pending",
+      ]) {
+        await expect(session.compact!(scenario), scenario).rejects.toThrow();
+        expect(log.of("context.compacted"), scenario).toHaveLength(0);
+        expect(log.of("usage"), scenario).toHaveLength(0);
+      }
+      await session.compact!();
+      expect(await log.waitFor("context.compacted")).toEqual({
+        type: "context.compacted",
+        summary: null,
+        tokensBefore: 45045,
+        tokensAfter: null,
+      });
+      expect(log.of("usage")).toHaveLength(0);
+
+      log.events.length = 0;
+      await session.send({ text: "next", mentions: [] });
+      await log.waitFor("turn.done");
+      expect(log.of("usage")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            scope: "context",
+            inputTokens: 33779,
+            contextTokens: 33779,
+            contextWindow: 1048576,
+          }),
+        ]),
+      );
+      log.events.length = 0;
+      await session.compact!("reduced");
+      expect(await log.waitFor("context.compacted")).toMatchObject({ tokensBefore: 33779, tokensAfter: 30000 });
+
+      for (const [scenario, boundary, next] of [
+        ["native-early", 9000, 9000],
+        ["native-late", 9000, 8400],
+        ["native-explicit", 9000, 9000],
+        ["native-summary", null, null],
+        ["native-empty", null, null],
+      ] as const) {
+        log.events.length = 0;
+        await session.send(text("reset"));
+        await log.waitFor("turn.done");
+        log.events.length = 0;
+        await session.compact!(scenario);
+        await log.waitFor("context.compacted");
+        expect(log.of("context.compacted"), scenario).toEqual([
+          { type: "context.compacted", summary: null, tokensBefore: 45045, tokensAfter: boundary },
+        ]);
+        const order = log.events
+          .filter((event) => event.type === "usage" || event.type === "context.compacted")
+          .map((event) => event.type);
+        const expected =
+          scenario === "native-early"
+            ? ["usage", "context.compacted"]
+            : scenario === "native-late"
+              ? ["context.compacted", "usage"]
+              : ["context.compacted"];
+        expect(order, scenario).toEqual(expected);
+        log.events.length = 0;
+        await session.send(text("no-sample"));
+        await log.waitFor("turn.done");
+        const usage = log.of("usage").at(-1);
+        expect(usage?.scope, scenario).toBe("turn");
+        expect(usage?.contextTokens ?? null, scenario).toBe(next);
+      }
     } finally {
       await session.close();
       rmSync(dir, { recursive: true, force: true });

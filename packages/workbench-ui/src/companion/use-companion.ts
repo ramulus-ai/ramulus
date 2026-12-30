@@ -546,14 +546,16 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
     ),
   );
 
-  const [loading, setLoading] = useState(false);
+  const request = useRef(0);
+  const [pendingRequest, setPendingRequest] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(
     async (force = false) => {
       if (!companionId) return null;
+      const seq = ++request.current;
       const hasCached = Boolean(hostStore.getState().companionConfigs?.[companionId]);
-      if (!hasCached) setLoading(true);
+      setPendingRequest(hasCached ? null : seq);
       setError(null);
       try {
         const res = await runDedupedLoad(
@@ -564,13 +566,13 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
           force,
         );
         const loaded = res ?? hostStore.getState().companionConfigs?.[companionId] ?? null;
-        if (!loaded) setError(t("err.hostResourceMissing"));
+        if (seq === request.current && !loaded) setError(t("err.hostResourceMissing"));
         return loaded;
       } catch (err) {
-        setError(formatUserError(err));
+        if (seq === request.current) setError(formatUserError(err, t));
         return null;
       } finally {
-        setLoading(false);
+        if (seq === request.current) setPendingRequest(null);
       }
     },
     [hostStore, companionId, t],
@@ -579,9 +581,19 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
   useEffect(() => {
     if (!companionId) return;
     void refresh(false);
+    return () => {
+      request.current++;
+    };
   }, [companionId, refresh]);
 
-  return { config, hostDefaults, loading, error, refresh: () => refresh(true) };
+  return {
+    config,
+    hostDefaults,
+    loading: pendingRequest !== null,
+    pendingRequest,
+    error,
+    refresh: () => refresh(true),
+  };
 }
 
 /** Granular Companion stream hook: virtualized public messages, phase bar, Outbox, local draft, and silent reconnect state. */
@@ -2338,10 +2350,11 @@ export function visibleArtifactBlob(host: HostStore, companionId: string, artifa
 export function useCompanionArtifactUrl(
   companionId: string | null | undefined,
   artifactId: string | null | undefined,
-  options?: { variant?: "thumb" | "full"; priority?: MediaPriority; enabled?: boolean },
+  options?: { variant?: "thumb" | "full"; expectedSize?: number; priority?: MediaPriority; enabled?: boolean },
 ) {
   const hostStore = useHostStore();
   const variant = options?.variant ?? "thumb";
+  const expectedSize = variant === "full" ? options?.expectedSize : undefined;
   const priority: MediaPriority = options?.priority ?? (variant === "thumb" ? 2 : 0);
   const enabled = options?.enabled ?? true;
   const [url, setUrl] = useState<string | null>(null);
@@ -2360,7 +2373,7 @@ export function useCompanionArtifactUrl(
     const { scope, scopeKey, poolKey } = artifactCacheKeys(hostStore, companionId, artifactId, variant);
     if (retrySeq === 0) {
       const retained = mediaUrlPool.retain(scopeKey, poolKey);
-      if (retained) {
+      if (retained && (expectedSize === undefined || mediaUrlPool.leasedBlob(retained)?.size === expectedSize)) {
         setUrl(retained);
         setLoading(false);
         setError(null);
@@ -2368,6 +2381,7 @@ export function useCompanionArtifactUrl(
           mediaUrlPool.release(retained);
         };
       }
+      if (retained) mediaUrlPool.release(retained);
     }
 
     setUrl(null);
@@ -2382,6 +2396,7 @@ export function useCompanionArtifactUrl(
       void client
         .artifact(companionId, artifactId, {
           variant,
+          ...(expectedSize !== undefined ? { expectedSize } : {}),
           signal: controller.signal,
           ...(scheduler ? { scheduler } : {}),
           scope,
@@ -2406,7 +2421,7 @@ export function useCompanionArtifactUrl(
       controller.abort();
       if (acquired) mediaUrlPool.release(acquired);
     };
-  }, [artifactId, enabled, hostStore, companionId, priority, retrySeq, variant]);
+  }, [artifactId, enabled, hostStore, companionId, priority, retrySeq, variant, expectedSize]);
 
   return { url, blob: url ? mediaUrlPool.leasedBlob(url) : undefined, loading, error, retry };
 }

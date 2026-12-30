@@ -257,9 +257,6 @@ textarea::placeholder {
 .location:not([inert]) + .input-row .dismiss {
   top: 9px;
 }
-.voice-bar.visible {
-  margin: 0 16px 12px;
-}
 .kbd-chip {
   font: 500 11px var(--font-sans);
 }
@@ -893,7 +890,6 @@ textarea::placeholder {
   *::before,
   *::after,
   .voice-bar,
-  .voice-dot,
   .spin {
     transition: none !important;
     animation: none !important;

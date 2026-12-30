@@ -1,19 +1,20 @@
 import { newCommandId } from "@ramulus/client";
 import {
+  type CommandDiscovery,
   LibraryAsset,
   LibraryAssets,
   libraryAssetKey,
   type NativeSyncStatus,
   supportsLibraryAsset,
 } from "@ramulus/core";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useHostStore } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useShell } from "../../shell/context.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
-import { useOverlays } from "../../ui/overlays.tsx";
+import { useDialogDismiss, useOverlays } from "../../ui/overlays.tsx";
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { WizardFooter, WizardHead, WizardRail, WizardStep } from "../../ui/Wizard.tsx";
 import { AgentFilterButton } from "./AgentAssignments.tsx";
@@ -48,6 +49,148 @@ function useAssets(workspaceId: string | null, refresh: () => void) {
     return ok;
   }
   return { assets, mutation, update };
+}
+
+function CommandImport({
+  workspaceId,
+  refresh,
+  close,
+}: {
+  workspaceId: string | null;
+  refresh: () => void;
+  close: () => void;
+}) {
+  const t = useT();
+  const host = useHostStore();
+  const { assets, mutation } = useAssets(workspaceId, refresh);
+  const catalog = useTargetCatalog(undefined, workspaceId);
+  const [scan, setScan] = useState<CommandDiscovery>();
+  const [error, setError] = useState(false);
+  const [version, setVersion] = useState("");
+  const [name, setName] = useState("");
+  const [epoch, reload] = useState(0);
+  const request = useMemo(() => ({ epoch, workspaceId }), [epoch, workspaceId]);
+  const selected = scan?.items.find((item) => item.version === version)?.candidate;
+  const draft = selected ? { ...selected, name: name.trim() } : null;
+  const duplicate = draft && assets.some((item) => libraryAssetKey(item) === libraryAssetKey(draft));
+  const done = () => {
+    refresh();
+    close();
+  };
+  useDialogDismiss(() => mutation.busy || !!mutation.problem?.unresolved);
+  useEffect(() => {
+    const controller = new AbortController();
+    setScan(undefined);
+    setError(false);
+    setVersion("");
+    if (!host.client.libraryCommandDiscovery || !mutation.live) {
+      setError(true);
+      return;
+    }
+    host.client.libraryCommandDiscovery(request.workspaceId, controller.signal).then(
+      (result) => {
+        if (!controller.signal.aborted) setScan(result);
+      },
+      () => {
+        if (!controller.signal.aborted) setError(true);
+      },
+    );
+    return () => controller.abort();
+  }, [host.client, request, mutation.live]);
+  return (
+    <div className="lib-config">
+      <div className="lib-config-body">
+        <p>{t("library.assets.copyHint")}</p>
+        {error ? (
+          <p role="alert">{t(mutation.live ? "library.assets.unavailable" : "library.offline")}</p>
+        ) : !scan ? (
+          <p role="status">{t("common.loading")}</p>
+        ) : null}
+        {scan?.partial ? <p className="notice">{t("library.assets.partial")}</p> : null}
+        {scan && !scan.items.length ? <p>{t("library.assets.none")}</p> : null}
+        {scan?.items.map((item) => (
+          <section className="lib-config-impact" key={item.version}>
+            <button
+              type="button"
+              className="btn lib-import-choice"
+              aria-pressed={version === item.version}
+              disabled={!item.candidate || mutation.locked}
+              onClick={() => {
+                setVersion(item.version);
+                setName(item.candidate?.name ?? "");
+                mutation.clearRejected();
+              }}
+            >
+              <strong>
+                {catalog.get(item.executor)?.name ?? item.executor} · {item.file}
+              </strong>
+              <span>{t(`library.assets.${item.state}`)}</span>
+            </button>
+            {item.candidate && version === item.version ? (
+              <>
+                <p>{item.candidate.description}</p>
+                {item.candidate.argumentHint ? <code>{item.candidate.argumentHint}</code> : null}
+                <pre dir="auto">{item.candidate.text}</pre>
+                <label className="field">
+                  <span className="lbl">{t("common.name")}</span>
+                  <input
+                    className="input"
+                    maxLength={194}
+                    disabled={mutation.locked}
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                </label>
+                {duplicate ? <span role="alert">{t("library.assets.rename")}</span> : null}
+              </>
+            ) : null}
+          </section>
+        ))}
+        <LibraryError mutation={mutation} done={done} />
+      </div>
+      <div className="dlg-f">
+        <button
+          type="button"
+          className="btn ghost"
+          disabled={!mutation.live || mutation.busy || !!mutation.problem?.unresolved}
+          onClick={() => {
+            mutation.clearRejected();
+            reload((n) => n + 1);
+          }}
+        >
+          {t("right.refresh")}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={mutation.busy || !!mutation.problem?.unresolved}
+          onClick={close}
+        >
+          {t("common.cancel")}
+        </button>
+        <button
+          type="button"
+          className="btn primary"
+          disabled={mutation.locked || !!duplicate || !LibraryAsset.safeParse(draft).success}
+          onClick={async () => {
+            if (
+              draft &&
+              (await mutation.perform({
+                type: "library.importCommand",
+                workspaceId,
+                version,
+                name: draft.name,
+                commandId: newCommandId(),
+              }))
+            )
+              done();
+          }}
+        >
+          {t("library.assets.copy")}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export function NativeAssets({
@@ -110,6 +253,21 @@ export function NativeAssets({
         </div>
         {!remote ? (
           <div className="acts">
+            {kind === "command" && status?.supportsCommandDiscovery ? (
+              <button
+                className="btn"
+                type="button"
+                disabled={mutation.locked}
+                onClick={() =>
+                  overlays.dialog(
+                    (close) => <CommandImport workspaceId={scopeWorkspaceId} refresh={refresh} close={close} />,
+                    { title: t("library.assets.discover"), cls: "wide lib-config-dialog" },
+                  )
+                }
+              >
+                {t("library.assets.discover")}
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn primary"
@@ -233,6 +391,9 @@ export function NativeAssets({
                             {kind === "command" ? "/" : ""}
                             {asset.name}
                           </span>
+                          {asset.disabled ? (
+                            <span className="orch-pill is-warn lib-inline-pill">{t("library.paused")}</span>
+                          ) : null}
                         </strong>
                         <small className="ell">{summary.split("\n")[0]}</small>
                       </span>
@@ -370,6 +531,7 @@ function AssetEditor({
   const [name, setName] = useState(previous?.name ?? "");
   const [variable, setVariable] = useState(previous?.kind === "environment" ? previous.variable : "RAMULUS_EXPORT_");
   const [text, setText] = useState(previous && previous.kind !== "environment" ? previous.text : "");
+  const [hint, setHint] = useState(previous?.kind === "command" ? (previous.argumentHint ?? "") : "");
   const [description, setDescription] = useState(previous?.kind === "command" ? previous.description : "");
   const [paths, setPaths] = useState(previous?.kind === "rule" ? previous.paths.join("\n") : "");
   const [selected, setSelected] = useState(previous?.executors ?? (initialAgent ? [initialAgent] : []));
@@ -378,7 +540,7 @@ function AssetEditor({
     kind === "environment"
       ? { ...common, kind, variable: variable.trim() }
       : kind === "command"
-        ? { ...common, kind, description, text }
+        ? { ...common, kind, description, text, ...(hint.trim() ? { argumentHint: hint.trim() } : {}) }
         : {
             ...common,
             kind,
@@ -425,7 +587,7 @@ function AssetEditor({
                   autoCapitalize="off"
                   autoComplete="off"
                   placeholder={kind === "environment" ? "PROJECT_REGION" : "review-docs"}
-                  maxLength={kind === "environment" ? 128 : 64}
+                  maxLength={kind === "environment" ? 128 : kind === "command" ? 194 : 64}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                 />
@@ -446,15 +608,26 @@ function AssetEditor({
               ) : (
                 <>
                   {kind === "command" ? (
-                    <label className="field">
-                      <span className="lbl">{t("agents.custom.taglineLabel")}</span>
-                      <input
-                        className="input"
-                        maxLength={512}
-                        value={description}
-                        onChange={(e) => setDescription(e.target.value)}
-                      />
-                    </label>
+                    <>
+                      <label className="field">
+                        <span className="lbl">{t("agents.custom.taglineLabel")}</span>
+                        <input
+                          className="input"
+                          maxLength={512}
+                          value={description}
+                          onChange={(e) => setDescription(e.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="lbl">{t("library.assets.hint")}</span>
+                        <input
+                          className="input"
+                          maxLength={256}
+                          value={hint}
+                          onChange={(e) => setHint(e.target.value)}
+                        />
+                      </label>
+                    </>
                   ) : (
                     <label className="field">
                       <span className="lbl">{t("library.assets.paths")}</span>

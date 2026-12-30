@@ -21,18 +21,24 @@ function packetFor(frame: BrowserScreencastFrame): Uint8Array | null {
 /** Pace before conversion and framing. Resume on completion of the write that
  * crossed the high water mark, even when there is no further capture. */
 export class BrowserSocketFrames extends BrowserFramePump<BrowserScreencastFrame> {
-  constructor(ws: WebSocket) {
-    super((frame) => {
-      if (ws.readyState !== WebSocket.OPEN) return false;
-      const packet = packetFor(frame);
-      if (!packet) return true;
-      let blocked = false;
-      ws.send(packet, { binary: true }, (err) => {
-        if (err) ws.terminate();
-        else if (blocked) this.drain();
-      });
-      blocked = ws.bufferedAmount >= 512 * 1024;
-      return !blocked;
-    });
+  constructor(ws: WebSocket, remote = false) {
+    // At 60 Hz a half-megabyte queue can leave input feedback hundreds
+    // of milliseconds behind the page on a paired network connection.
+    const limit = (remote ? 96 : 512) * 1024;
+    super(
+      (frame) => {
+        if (ws.readyState !== WebSocket.OPEN) return false;
+        const packet = packetFor(frame);
+        if (!packet) return true;
+        let blocked = false;
+        ws.send(packet, { binary: true }, (err) => {
+          if (err) ws.terminate();
+          else if (blocked) this.drain();
+        });
+        blocked = ws.bufferedAmount >= limit;
+        return !blocked;
+      },
+      (frame) => frame.timestamp,
+    );
   }
 }

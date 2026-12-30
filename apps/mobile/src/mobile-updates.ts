@@ -3,6 +3,7 @@ import { Browser } from "@capacitor/browser";
 import { type CheckRollout, RAMULUS_URLS, ramulusSiteUrl, type UpdateCandidate } from "@ramulus/core";
 import type { MobileUpdateChannel, MobileUpdateStatus, MobileUpdates } from "@ramulus/workbench-ui";
 
+const PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=dev.ramulus.mobile";
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const RESUME_COOLDOWN_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -45,6 +46,7 @@ async function bounded<T>(work: Promise<T>) {
 
 interface MobileUpdateOptions {
   checkRollout?: CheckRollout | undefined;
+  androidDistribution?: "direct" | "play";
   apk?: AndroidApkUpdate | null;
   platform: "android" | "ios";
   buildVersion: string | undefined;
@@ -112,14 +114,19 @@ function validApk(
 
 type Destination = { source: "store"; url: string } | { source: "download"; url: string; apk: Apk };
 
-function selectRelease(manifest: Manifest, platform: MobileUpdateOptions["platform"], channel: MobileUpdateChannel) {
+function selectRelease(
+  manifest: Manifest,
+  platform: MobileUpdateOptions["platform"],
+  channel: MobileUpdateChannel,
+  directApk: boolean,
+) {
   if (manifest?.schema !== 1) return null;
   const targets: Destination[] = [];
   let version: unknown;
   let summary: unknown;
   if (channel === "nightly") {
     if (
-      platform !== "android" ||
+      !directApk ||
       manifest.channel !== channel ||
       manifest.android !== true ||
       manifest.signing?.android !== true ||
@@ -166,9 +173,8 @@ function selectRelease(manifest: Manifest, platform: MobileUpdateOptions["platfo
       }
     } else {
       const android = mobile?.android;
-      const play = "https://play.google.com/store/apps/details?id=dev.ramulus.mobile";
-      if (android?.playStoreUrl === play) targets.push({ source: "store", url: play });
-      const apk = android?.apk;
+      if (android?.playStoreUrl === PLAY_STORE_URL) targets.push({ source: "store", url: PLAY_STORE_URL });
+      const apk = directApk ? android?.apk : undefined;
       const name = `Ramulus-${version}-android.apk`;
       if (android?.tag === `v${version}` && apk && validApk(apk, name)) {
         const mirror = `${RAMULUS_URLS.releases}/v${version}/${name}`;
@@ -231,7 +237,9 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let progressTimer: ReturnType<typeof setTimeout> | undefined;
-  const bridge = options.platform === "android" ? options.apk : null;
+  // Both packages embed the same web bundle. Only direct builds register the native APK plugin.
+  const directApk = options.platform === "android" && options.androidDistribution === "direct";
+  const bridge = directApk ? options.apk : null;
   let download: Apk | undefined;
   let autoOpen = false;
   let inspecting: number | undefined;
@@ -307,7 +315,7 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
         { cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
       );
       if (!response.ok) throw Error("No feed");
-      const next = selectRelease(await response.json(), options.platform, offer.channel);
+      const next = selectRelease(await response.json(), options.platform, offer.channel, directApk);
       if (
         next?.version === offer.version &&
         JSON.stringify(next.targets) === JSON.stringify(targets) &&
@@ -385,7 +393,7 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
           Number(backoff) * 1000 <= NIGHTLY_RETRY_MS;
         throw Error("Channel unavailable");
       }
-      const release = selectRelease(await response.json(), options.platform, current.channel);
+      const release = selectRelease(await response.json(), options.platform, current.channel, directApk);
       if (!release) throw Error("Missing mobile release");
       const difference = release.parts.map((part, i) => part - (current.parts[i] ?? 0n)).find((delta) => delta !== 0n);
       const checkedAt = Date.now();
@@ -494,6 +502,7 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
   }
 
   function openWebsite() {
+    if (options.platform === "android" && !directApk) return options.openExternal(PLAY_STORE_URL);
     const path = state.channel === "stable" ? "/download/" : `/download/${state.channel}/`;
     options.openExternal(ramulusSiteUrl(`${path}#mobile`, options.locale()));
   }

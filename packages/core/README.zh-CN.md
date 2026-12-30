@@ -6,7 +6,9 @@
 
 使用 HTTP 流时，`overlay.viewer` 的 `viewerId` 必须对应同一操作者、同一会话的特定 `stream-http` 响应。其他传输方式直接绑定当前连接。标注的 `ttlMs` 省略或为零时，五秒后自动过期。
 
-原生工具契约区分已连接的 Android 设备、已保存的 AVD 和 iOS 模拟器。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
+原生工具契约区分已连接的 Android 设备、已保存的 AVD、iOS 模拟器和 Apple 真机。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
+
+可选字段 `NativeInventory.apple` 描述真机发现状态、已安装的模拟器运行时及其兼容机型。`apple` 真机提供设备系列、截图能力以及已知的连接方式和开发者模式状态。模拟器改名后仍可通过 `simulatorFamily` 识别设备系列。严格校验的 `simCreate` 操作接收名称及相互兼容的机型和运行时标识。
 
 可选能力 `androidVideo` 支持通过在线设备 ID 和 AVD 名称发起 `video` 读取。第一版二进制格式采用 16 字节大端包头，依次为 32 位数据长度、一个标志字节（第 0 位表示独立帧，第 1–2 位表示逆时针旋转的直角个数）、三个零字节和 64 位微秒采集时间。每个数据包最多携带 8 MiB 的单个 H.264 Annex B 访问单元。空包仅用于保活。
 
@@ -14,7 +16,7 @@
 
 可选能力 `androidPreview` 在已有操作员路由上启用 `preview` 读取。每帧以大端无符号 32 位长度开头，后接一张 JPEG 或 PNG。零表示上一帧仍然有效，保留值 `0xffffffff` 表示需要重新鉴权读取。可选能力 `androidContact` 支持单指 `contact` 操作。同一传输上的按下、移动和抬起或取消由同一 UUID 关联。已选用 ADB Keyboard 的模拟器可以通过 `androidIme: "adbKeyboard"` 声明支持已确认的 UTF-8 输入。
 
-设备清单的可选字段 `androidArtwork`、`androidFiles` 和 `avdManager` 分别提供应用图标与快照图片、单文件传输和虚拟设备管理。快照图片请求携带 AVD、快照名和保存时间。文件请求限定在 `/sdcard/Download` 下，只接受经校验的文件名。上传上限为 32 MiB，请求包含摘要和显式覆盖标记。虚拟设备操作使用清单中的镜像标识，删除时需核对完整名称。
+设备清单的可选字段 `androidArtwork`、`androidFiles` 和 `avdManager` 分别提供应用图标与快照图片、单文件传输和虚拟设备管理。快照图片请求携带 AVD、快照名和保存时间。文件请求限定在 `/sdcard/Download` 下，只接受经校验的文件名。上传上限为 32 MiB，请求包含摘要和显式覆盖标记。已保存设备的可选字段 `avdProfileIssue` 可取 `external`、`locked` 或 `unavailable`，仅作提示，不包含文件系统路径，也不授予权限。虚拟设备操作使用清单中的镜像标识，删除时需核对完整名称。
 
 可选字段 `NativeInventory.management` 表示支持模拟器生命周期操作、应用查询与管理、设备控制和 Android APK 安装。字段缺失时客户端隐藏相关操作。Host 校验应用标识，文本上限为 256 个 UTF-8 字节，APK 上限为 128 MiB。清空已关机模拟器的数据时必须同时提交设备 ID 和完整名称。
 
@@ -40,7 +42,11 @@
 
 工作区文件流式写入磁盘时，下载上限为 4 GiB。通过桌面端 IPC 一次性传输整个文件时，缓冲上限为 100 MiB。各格式的预览上限保持不变。
 
+HTML、Markdown（含 MDX）、SVG、JSON、CSV 和 TSV 预览响应可携带 `FileContent.previewTail`。仅在预览时将它拼接到同一响应的 `text` 末尾。截断的 `text` 仍为只读，缺少后半部分时须另取原文件才能解析或渲染。`MAX_TEXT_PREVIEW_BYTES` 将带版本的文本快照与工作台文档预览限制为 8 MiB。
+
 `Routes.genuiAssetDownloadTicket` 通过 GenUI 卡片和资源键定位音视频原件，沿用工作区文件的下载上限和票据结构。
+
+`RelayRuntimeStatus.regions` 是可选的注册诊断列表，按配置顺序列出本地序号、连接代次、状态、边缘测量、计量档和配额。被取代的备用注册可能处于暂停状态。旧 Host 可以省略该字段。不得用诊断列表选择凭据、推断权限或生成新地址。
 
 `HostProofRelayCapabilities.unmeteredReprDigest` 用于声明已配对的非计量 Relay 会话的可选能力。符合条件的区间 GET 使用 `RELAY_RESUME_DIGEST_PREFERENCE` 请求完整内容的 SHA-256 `Repr-Digest`。大小限制按整个文件计算（1 至 5 MiB），需要已收到部分内容且剩余超过四分之一。
 
@@ -202,7 +208,13 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 共享的[帧调度器](src/viewer-timing.ts)会在小幅抖动时保持原有节奏，遇到停顿或速率变化时重新计时。`BrowserFrameReader.pushMessage` 可直接使用完整单帧 WebSocket 消息中的载荷。`pushOwnedJpeg` 可以直接转发桌面桥接读取的不可变 JPEG 包及帧头。分段数据只组装一次。所有使用方处理完成前，调用方须保持底层缓冲区不变。
 
-Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。提供采集时间戳后，即使编码耗时变化，调度器也能按采集节奏发送。突发帧限速和末帧发送使用本地时钟。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+
+浏览器控制权申请和输入请求可携带 `BrowserControlReceipt`，其中包含活动连接标识和正整数请求序号。它仅指定单次写入的确认路径，不授予访问权限，也不能用于重试操作。
+
+[浏览器输入协议](src/browser.ts)保留驱动使用的相对滚动量。查看器可以在活动连接上协商使用 `wheel_position`，发送一次手势的累计滚动量、起始序号和当前序号。Host 在调用驱动前将每个新位置转换为相对滚动量。
+
+Host 声明支持 `wheelSamples` 后，HTTP 请求可附带最多两个较早的采样点。这些采样点属于同一手势，序号连续且紧邻最终位置之前。每个点都包含自己的坐标、累计滚动量和距下一点的间隔，范围为 0 至 17 毫秒。
 
 `ComputerOpenSession` 要求传入已有目标的 ID。`ComputerTargetKind` 支持窗口和显示器，`BrowserBackendKind` 标识桌面桥接、无头 CDP 或后端不可用。旧版 `smart` 输入模式解析为 `background_only`。参见[目标选择与升级](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)。
 
@@ -314,6 +326,12 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 内置背景的曲线和色彩定义位于 `src/studio-art.ts`。鼠标外观、平滑和静止隐藏均为可选时间线字段。未设置这些字段的旧时间线保留原有行为。
 
 ## 配置契约
+
+资源库的单目标、整行和批量分配共用 `changeLibraryTarget`。省略 `pinnedRevision` 的启用操作保留现有固定修订和顺序。显式指定 `0` 表示跟随最新修订，即使全局目标已固定也一样。只有工作区能用 `inherit` 清除覆盖。停用或继承不能同时指定修订。暂停状态独立于分配。
+
+Library 契约分别表达分配修订、核验后的原生写入和会话采纳。可选的修订文件信息包含可用状态、文件数量与摘要。项目包 v2 携带可迁移资源、停用目标及固定修订。Host 会返回逐项操作和复核版本。旧 Host 缺少字段时，相应状态为未知。
+
+先应用活动指令集，再按声明顺序为指定的 Agent 叠加其他集合。附加集合的执行器列表为空时，该集合不生效。同源技能的显式调用按来源和相对位置解析，支持安装时改名。共享 MCP 服务的 `callTimeoutSec` 可设为 1 至 1800，`idleTimeoutSec` 可设为 15 至 86400，单位均为秒。直连仍沿用原生限制。
 
 `settings.ts` 定义显式偏好键、范围、取值和目标消息契约。新增可写键时同时声明设置项和校验规则。`configuration.ts` 定义会话、启动及资源库的受限视图，禁止包含凭据内容和原生指令正文。
 

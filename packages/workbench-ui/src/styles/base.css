@@ -2984,16 +2984,21 @@ select.input.sm {
   }
 }
 
-/* Move a fixed mask across the label. The equal, opposite translation keeps
-   the highlighted glyphs in place, including the ellipsis on long commands. */
-.shine > [data-label] {
-  display: none;
+/* Keep one stationary text layer through theme pauses and visibility changes.
+   Counter-translating a second set of glyphs requires frame-perfect alignment. */
+@keyframes activity-pulse {
+  0%,
+  100% {
+    opacity: 0.74;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 @media (prefers-reduced-motion: no-preference) and (not (forced-colors: active)) and (
     not (prefers-reduced-transparency: reduce)
   ) {
   .shine {
-    position: relative;
     display: block;
     width: fit-content;
     max-width: 100%;
@@ -3001,26 +3006,8 @@ select.input.sm {
     text-overflow: ellipsis;
     white-space: nowrap;
     contain: style paint;
-    color: var(--secondary);
-  }
-  .shine > [data-label] {
-    display: block;
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    user-select: none;
-    /* Keep duplicate glyphs outside the clip while the highlight is disabled. */
-    transform: translateX(-100%);
-    mask-image: linear-gradient(105deg, transparent 15%, black 46% 54%, transparent 85%);
-    animation: var(--live-animation, shimmer calc(2 * var(--motion-activity)) linear infinite);
-  }
-  .shine > [data-label]::before {
-    content: attr(data-label);
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
     color: color-mix(in oklab, var(--text) 80%, var(--status-running));
-    animation: var(--live-animation, shimmer calc(2 * var(--motion-activity)) linear infinite reverse);
+    animation: var(--live-animation, activity-pulse calc(2 * var(--motion-activity)) ease-in-out infinite);
   }
 }
 

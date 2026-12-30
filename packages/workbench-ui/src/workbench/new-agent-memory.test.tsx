@@ -26,8 +26,8 @@ async function openAccountMenu(name: RegExp) {
   return screen.findByRole("menuitemradio", { checked: true });
 }
 
-async function openNewAgentTab() {
-  fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
+async function openNewAgentTab(label = "开始新对话") {
+  fireEvent.click(await screen.findByRole("button", { name: `${label} ${formatChordText("⌘T")}` }));
   await waitFor(() => expect(activeNewWrap()).not.toBeNull());
 }
 
@@ -483,7 +483,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Open New Agent alongside the existing conversation tab, type a draft, then close the New Agent tab
-    await openNewAgentTab();
+    await openNewAgentTab("新建 Agent");
     const editor = await waitFor(() => {
       const el = activeNewWrap()?.querySelector<HTMLElement>(".ProseMirror");
       expect(el).not.toBeNull();
@@ -500,7 +500,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     await waitFor(() => expect(activeNewWrap()).toBeNull());
 
     // Clicking "新建 Agent" next time automatically restores the stashed draft!
-    await openNewAgentTab();
+    await openNewAgentTab("新建 Agent");
     await waitFor(() => {
       expect(activeNewWrap()?.querySelector(".ProseMirror")?.textContent).toContain("关闭标签后也要找回的草稿");
     });
@@ -551,7 +551,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Close all existing tabs until a single New Agent tab remains
-    await openNewAgentTab();
+    await openNewAgentTab("新建 Agent");
     for (let guard = 0; guard < 10; guard++) {
       const inactiveClose = document.querySelector<HTMLButtonElement>('.tab[aria-selected="false"] .x');
       if (!inactiveClose) break;

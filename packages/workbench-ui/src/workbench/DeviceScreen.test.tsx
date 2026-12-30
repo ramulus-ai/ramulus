@@ -176,7 +176,7 @@ describe("device screen input", () => {
         device={sim}
         devices={devices}
         management
-        initialApps
+        initialPanel="apps"
         visible
         paneId="test"
         workspace={null}
@@ -206,6 +206,64 @@ describe("device screen input", () => {
     expect(devices.screen).not.toHaveBeenCalled();
   });
 
+  it("shows placeholders only for the first read and keeps filtered results through a refresh", async () => {
+    let finish!: (apps: string[]) => void;
+    const devices = {
+      list: vi.fn(),
+      perform: vi.fn(),
+      result: vi.fn(),
+      screen: vi.fn(),
+      apps: vi.fn(
+        () =>
+          new Promise<{ apps: string[] }>((resolve) => {
+            finish = (apps) => resolve({ apps });
+          }),
+      ),
+      logs: vi.fn(),
+    };
+    render(
+      <DeviceScreen
+        device={sim}
+        devices={devices}
+        management
+        initialPanel="apps"
+        visible
+        paneId="test"
+        workspace={null}
+        capture={0}
+        busy={false}
+        perform={vi.fn()}
+      />,
+    );
+    const placeholder = () => screen.queryByText("common.loading");
+    await waitFor(() => expect(devices.apps).toHaveBeenCalledTimes(1));
+    expect(placeholder()).toBeTruthy();
+    expect(screen.queryByText("mobileTools.noApps")).toBeNull();
+    const filter = screen.getByRole("searchbox");
+    fireEvent.change(filter, { target: { value: "notes" } });
+    finish(["org.test.notes", "org.test.mail"]);
+    const row = await screen.findByText("org.test.notes");
+    expect(placeholder()).toBeNull();
+    const refresh = screen.getByLabelText("right.refresh");
+    fireEvent.click(refresh);
+    await waitFor(() => expect(refresh.getAttribute("aria-busy")).toBe("true"));
+    expect(screen.getByText("org.test.notes")).toBe(row);
+    expect(screen.queryByText("org.test.mail")).toBeNull();
+    expect(placeholder()).toBeNull();
+    finish([]);
+    await screen.findByText("term.searchNoMatch");
+    expect(refresh.hasAttribute("disabled")).toBe(false);
+    fireEvent.change(filter, { target: { value: "" } });
+    fireEvent.click(refresh);
+    await waitFor(() => expect(devices.apps).toHaveBeenCalledTimes(3));
+    expect(screen.getByText("mobileTools.noApps")).toBeTruthy();
+    expect(placeholder()).toBeNull();
+    finish(["org.test.mail"]);
+    await screen.findByText("org.test.mail");
+    expect(devices.screen).not.toHaveBeenCalled();
+    expect(devices.logs).not.toHaveBeenCalled();
+  });
+
   it("opens recent logs directly without requesting a screen until explicitly switched", async () => {
     const devices = {
       list: vi.fn(),
@@ -218,7 +276,7 @@ describe("device screen input", () => {
       <DeviceScreen
         device={sim}
         devices={devices}
-        initialLogs
+        initialPanel="logs"
         visible
         paneId="test"
         workspace={null}
@@ -709,7 +767,7 @@ describe("device screen input", () => {
       { kind: "button", id: device.id, button: "left" },
       { kind: "button", id: device.id, button: "delete" },
     ]);
-    expect(toast).toHaveBeenCalledWith("mobileTools.textUnsupported", expect.anything());
+    expect(toast).toHaveBeenCalledWith("mobileTools.devicePaste", expect.anything());
     fireEvent.input(input, { target: { value: "never send" } });
     input.blur();
     fireEvent.click(screen.getByLabelText("mobileTools.pause"));

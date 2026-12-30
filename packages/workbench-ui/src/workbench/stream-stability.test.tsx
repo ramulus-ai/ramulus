@@ -447,6 +447,40 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     );
   });
 
+  it("skips a previous turn hidden behind the floating header when selecting the reading position", () => {
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "mobile-navigation", ready: true });
+      return (
+        <div ref={ctrl.scrollRef} style={{ scrollPaddingTop: 56 }}>
+          <div ref={ctrl.colRef}>
+            <div data-find-entry="previous">
+              <div className="md" />
+              <div className="turn-foot" />
+            </div>
+            <div data-find-entry="selected" />
+          </div>
+        </div>
+      );
+    }
+    render(<Harness />);
+    const el = ctrl.scrollRef.current!;
+    mockScrollMetrics(el, { clientHeight: 400, scrollHeight: 900, scrollTop: 100 });
+    vi.spyOn(el, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 390, 400));
+    const rows = el.querySelectorAll("[data-find-entry]");
+    const previous = vi.spyOn(rows[0]!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -60, 390, 106));
+    vi.spyOn(rows[0]!.firstElementChild!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -60, 390, 101));
+    vi.spyOn(rows[1]!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 94, 390, 48));
+    act(() => ctrl.detachForNavigation());
+    expect(ctrl.readingEntryId).toBe("selected");
+    previous.mockReturnValue(new DOMRect(0, -60, 390, 141));
+    act(() => ctrl.detachForNavigation());
+    expect(ctrl.readingEntryId).toBe("selected");
+    el.style.scrollPaddingTop = "0px";
+    act(() => ctrl.detachForNavigation());
+    expect(ctrl.readingEntryId).toBe("previous");
+  });
+
   it("restores the reading message when a prepend changes both the measured rows and estimated height", () => {
     vi.useFakeTimers();
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
@@ -647,6 +681,9 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(ctrl.pinned).toBe(true);
 
     fireEvent.keyDown(scrollEl, { key: "PageUp", ctrlKey: true });
+    expect(ctrl.pinned).toBe(true);
+    // happy-dom drops inherited mouse modifiers from WheelEventInit.
+    fireEvent(scrollEl, Object.assign(new WheelEvent("wheel", { deltaY: -50 }), { ctrlKey: true }));
     expect(ctrl.pinned).toBe(true);
 
     // User gently scrolls UP by 10px (still within REATTACH_PX=24 of bottom).
@@ -2016,6 +2053,131 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     metrics.set({ scrollTop: 640 });
     resize(1040);
     expect(ctrl.pinned).toBe(false);
+  });
+
+  function disclosureHarness(outputHeight = 240) {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "detail", ready: true });
+      return (
+        <div ref={ctrl.scrollRef}>
+          <div ref={ctrl.colRef}>
+            <button type="button" className="tool" aria-expanded="false">
+              Output
+            </button>
+            <div className="collapsible">
+              <div />
+            </div>
+          </div>
+        </div>
+      );
+    }
+    const view = (hidden: boolean) => (
+      <TabVisibilityContext.Provider value={hidden}>
+        <Harness />
+      </TabVisibilityContext.Provider>
+    );
+    const { rerender, getByRole } = render(view(false));
+    const el = ctrl.scrollRef.current!;
+    const metrics = mockScrollMetrics(el, { clientHeight: 400, scrollHeight: 1400 });
+    const button = getByRole("button");
+    const body = button.nextElementSibling!;
+    let height = 0;
+    Object.defineProperty(body, "offsetHeight", { get: () => height });
+    Object.defineProperty(body.firstElementChild!, "scrollHeight", { value: outputHeight });
+    Object.defineProperty(button, "clientHeight", { value: 28 });
+    vi.spyOn(button, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 1100 - el.scrollTop, 240, 28));
+    const resize = (next: number, viewport = 400) =>
+      act(() => {
+        height = next;
+        metrics.set({ scrollHeight: 1400 + next, clientHeight: viewport });
+        for (const ro of MockResizeObserver.instances) ro.trigger();
+      });
+    const toggle = () => {
+      fireEvent.click(button);
+      button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") === "false"));
+    };
+    resize(0);
+    return { el, resize, toggle, hide: (hidden: boolean) => rerender(view(hidden)), pinned: () => ctrl.pinned };
+  }
+
+  it("finishes an interrupted disclosure on tab reveal and resumes following only when folded back to the tail", () => {
+    const { el, resize, toggle, hide, pinned } = disclosureHarness();
+    toggle();
+    resize(120);
+    expect(el.scrollTop).toBe(1036);
+    hide(true);
+    act(() => vi.advanceTimersByTime(800));
+    resize(240);
+    hide(false);
+    resize(240);
+    expect(el.scrollTop).toBe(1072);
+    expect(pinned()).toBe(false);
+    act(() => vi.advanceTimersByTime(800));
+    hide(true);
+    hide(false);
+    resize(240);
+    toggle();
+    resize(0);
+    expect(el.scrollTop).toBe(1000);
+    expect(pinned()).toBe(true);
+    resize(40);
+    expect(el.scrollTop).toBe(1040);
+  });
+
+  it("keeps a small output in place when it already fits the reading viewport", () => {
+    const { el, resize, toggle, pinned } = disclosureHarness(60);
+    fireEvent.wheel(el, { deltaY: -100 });
+    el.scrollTop = 900;
+    fireEvent.scroll(el);
+    toggle();
+    resize(60);
+    expect(el.scrollTop).toBe(900);
+    toggle();
+    resize(0);
+    expect(el.scrollTop).toBe(900);
+    expect(pinned()).toBe(false);
+  });
+
+  it("reveals only the clipped part of a detail in history and gives the viewport back on close or scroll", () => {
+    const { el, resize, toggle, pinned } = disclosureHarness();
+    fireEvent.wheel(el, { deltaY: -200 });
+    el.scrollTop = 800;
+    fireEvent.scroll(el);
+    toggle();
+    resize(120);
+    expect(el.scrollTop).toBe(920);
+    resize(240);
+    expect(el.scrollTop).toBe(1040);
+    expect(pinned()).toBe(false);
+    act(() => vi.advanceTimersByTime(800));
+    toggle();
+    resize(120);
+    expect(el.scrollTop).toBe(920);
+    toggle();
+    resize(240);
+    expect(el.scrollTop).toBe(1040);
+    toggle();
+    resize(0);
+    expect(el.scrollTop).toBe(800);
+    toggle();
+    resize(120);
+    fireEvent.wheel(el, { deltaY: -40 });
+    el.scrollTop = 880;
+    fireEvent.scroll(el);
+    resize(240);
+    toggle();
+    resize(0);
+    expect(el.scrollTop).toBe(880);
+    expect(pinned()).toBe(false);
+    // A resize that clamps a reader to the end isn't a gesture. A subsequent
+    // downward wheel at that boundary has no scroll event to resume following.
+    resize(0, 520);
+    expect(pinned()).toBe(false);
+    fireEvent.wheel(el, { deltaY: 20 });
+    expect(pinned()).toBe(true);
   });
 
   it.each(["act-line work-head", "auto-resume-capsule-head", "tool", "orch-fold-btn"])(
@@ -3729,6 +3891,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     const ui = createUiStore(null);
 
     let paneWidth = 390;
+    let pinned = true;
     const prependedIds = new Set(["older"]);
     const checkPrepended = vi.spyOn(prependedIds, "has");
     function Harness() {
@@ -3784,6 +3947,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
               freshIds={new Set()}
               prependedIds={prependedIds}
               initialPinned={true}
+              pinned={pinned}
               hasMore={true}
               scrollRef={scrollRef}
             />
@@ -3819,9 +3983,9 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     const list = first.closest<HTMLElement>(".thread-vlist")!;
     expect(Number.parseFloat(list.style.paddingTop)).toBeGreaterThan(0);
     expect(list.style.paddingBottom).toBe("0px");
-    // WebKit can clamp to a partially committed window when a keyboard resize
-    // unmounts the first few rows. Keep their extent until padding catches up.
-    expect(Number.parseFloat(list.style.minHeight)).toBeGreaterThan(Number.parseFloat(list.style.paddingTop));
+    // A mounted reply must already sit at the real bottom, even if the
+    // unmeasured rows above it are much shorter than their estimates.
+    expect(list.style.minHeight).toBe("");
     expect(list.style.height).toBe("");
 
     // Rebuilding measurements at another width cannot replace unseen rows
@@ -3832,6 +3996,12 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     rerender(view());
     expect(container.querySelector(".thread-vlist")).toBe(list);
     expect(list.style.paddingTop).toBe(before);
+
+    // Keep the extent guard while reading, when WebKit can clamp against
+    // a partially committed window before replacement padding catches up.
+    pinned = false;
+    rerender(view());
+    expect(Number.parseFloat(list.style.minHeight)).toBeGreaterThan(Number.parseFloat(list.style.paddingTop));
 
     // As the tail grows, the virtual extent should advance without rebuilding
     // surrounding rows (and repeating their prepend membership checks).

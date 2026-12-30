@@ -1,5 +1,7 @@
 import type { MessageStream, StreamMessageEvent } from "@libp2p/interface";
 import { describe, expect, it, vi } from "vitest";
+import { DuplexPacer } from "./delivery-rate.ts";
+import { RelayEgress } from "./egress.ts";
 import { MUX_FRAME, RelayChannelOverflowError, RelayMux } from "./mux.ts";
 import { UploadPacer } from "./upload-pacer.ts";
 
@@ -590,6 +592,7 @@ describe("WebSocket upload flow control", () => {
       );
       const sender = new RelayMux(client, {
         adaptiveUploads: scenario !== "old-client",
+        measureUpload: scenario === "negotiated" || scenario === "metered" || scenario === "duplex",
         ...(scenario === "limited" ? { maxStreamBufferBytes: 512 * 1024 } : {}),
       });
       const send = host.send.bind(host);
@@ -610,6 +613,7 @@ describe("WebSocket upload flow control", () => {
         return new Response("received");
       });
       const sendBatch = async () => {
+        const before = sender.uploadStats;
         grants.length = 0;
         const input = new ReadableStream<Uint8Array>({
           start(c) {
@@ -622,6 +626,16 @@ describe("WebSocket upload flow control", () => {
         );
         expect(await reply.text()).toBe("received");
         expect(grants.length).toBeGreaterThan(0);
+        const actual = sender.uploadStats;
+        if (scenario === "negotiated" || scenario === "metered") {
+          expect(actual?.grantBytes).toBe((before?.grantBytes ?? 0) + grants.reduce((n, value) => n + value, 0));
+          expect(actual?.grants).toBe((before?.grants ?? 0) + grants.length);
+          expect(actual?.creditWaitMs).toBeGreaterThanOrEqual(0);
+          if (actual) actual.grantBytes = 0;
+          expect(sender.uploadStats?.grantBytes).toBeGreaterThan(0);
+        } else if (scenario === "duplex") {
+          expect(actual).toEqual({ grantBytes: 0, grants: 0, creditWaitMs: 0 });
+        } else expect(actual).toBeUndefined();
         return new Set(grants);
       };
       try {
@@ -775,6 +789,62 @@ describe("WebSocket upload flow control", () => {
     }
   });
 
+  it.each(["small", "declined", "withdrawn", "legacy", "off"] as const)(
+    "bounds an upload-only cold start and retains the required grant floor (%s)",
+    async (mode) => {
+      const [client, host] = createLinkedStreams();
+      const sender = new RelayMux(client, {
+        adaptiveUploads: true,
+        responsiveDuplex: mode !== "off",
+        measureUpload: true,
+      });
+      let allow = mode !== "legacy";
+      const server = new RelayMux(host, { allowSmallUploadCredits: () => allow });
+      let producer!: ReadableStreamDefaultController<Uint8Array>;
+      let now = 10;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      const stop = new AbortController();
+      let pending: Promise<Response> | undefined;
+      server.serve(async (req) => {
+        if (req.method === "GET") {
+          now += 20;
+          return new Response("ready");
+        }
+        await req.arrayBuffer();
+        return new Response("ok");
+      });
+      try {
+        await sender.request(new Request("https://relay.invalid/api/host/identity"));
+        if (mode === "declined") allow = false;
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            producer = c;
+            c.enqueue(new Uint8Array(1024));
+          },
+        });
+        pending = sender.request(upload(body, stop.signal));
+        void pending.catch(() => {});
+        const initial = mode === "legacy" || mode === "off" ? 512 : 186;
+        await vi.waitFor(() => expect(sender.getStats().activeClientWindowBytes).toBe(initial * 1024));
+        if (mode === "withdrawn") sender.withdrawPacing();
+        for (let i = 1; i <= 4; i++) {
+          now += 120;
+          producer.enqueue(new Uint8Array((allow ? 32 : 128) * 1024));
+          await vi.waitFor(() => expect(sender.uploadStats?.grants).toBe(i));
+        }
+        expect(sender.getStats().activeClientWindowBytes).toBe((mode === "small" ? 116 : 256) * 1024);
+        producer.close();
+        expect(await (await pending).text()).toBe("ok");
+      } finally {
+        clock.mockRestore();
+        stop.abort();
+        await pending?.catch(() => {});
+        await sender.close();
+        await server.close();
+      }
+    },
+  );
+
   it("releases each upload's old floor when its own first small grant arrives at a flat group budget", async () => {
     const [client, host] = createLinkedStreams();
     const sender = new RelayMux(client, { adaptiveUploads: true });
@@ -830,6 +900,357 @@ describe("WebSocket upload flow control", () => {
       await sender.close();
       await server.close();
     }
+  });
+
+  it.each(["reject", "body"])("settles a handler that closes its transport before returning a %s", async (outcome) => {
+    const [client, host] = createLinkedStreams();
+    const sender = new RelayMux(client);
+    const server = new RelayMux(host);
+    const cancel = vi.fn();
+    server.serve(async () => {
+      void server.close();
+      if (outcome === "reject") throw new Error("disconnected handler");
+      return new Response(new ReadableStream({ cancel }));
+    });
+    await expect(sender.request(new Request("https://relay.invalid/api/test"))).rejects.toThrow();
+    if (outcome === "body") await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+    expect(server.activeStreamCount).toBe(0);
+    await sender.close();
+  });
+
+  it.each([
+    { small: false, sessions: 1, action: "read" },
+    { small: true, sessions: 1, action: "read" },
+    { small: true, sessions: 8, action: "cancel" },
+    { small: false, sessions: 8, action: "withdraw" },
+  ] as const)("releases source permits before waiting for download credit %o", async ({ small, sessions, action }) => {
+    const owner = new RelayEgress("fair");
+    const muxes: RelayMux[] = [];
+    const stop = new AbortController();
+    const block = 65536;
+    let reads = 0;
+    const open = (device: string) => {
+      const [client, host] = createLinkedStreams();
+      const sender = new RelayMux(client, { adaptiveDownloads: small });
+      const server = new RelayMux(host, { adaptiveDownloads: true, egress: owner.join(device) });
+      muxes.push(sender, server);
+      server.serve(() => {
+        const count = device === "slow" ? 16 : 2;
+        let sent = 0;
+        return new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(c) {
+                if (sent === count) return c.close();
+                if (device === "slow") reads++;
+                c.enqueue(new Uint8Array(block).fill(++sent));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "content-length": String(count * block), "x-ramulus-relay-metered": "0" } },
+        );
+      });
+      return () => sender.request(new Request("https://relay.invalid/api/attachments/file", { signal: stop.signal }));
+    };
+    const slow = Array.from({ length: sessions }, () => open("slow"));
+    const fast = open("other");
+    try {
+      const unread = await Promise.all(Array.from({ length: 8 }, (_, i) => slow[i % sessions]!()));
+      // The in-memory pair dispatches exclusively through microtasks.
+      // Leave every response unread through that entire turn.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(owner.snapshot()).toMatchObject({
+        activeStreams: 8,
+        readers: 0,
+        heldBytes: 0,
+        pending: 0,
+        waitingReaders: 0,
+      });
+      expect(owner.snapshot().payloadBytes).toBe(reads * block);
+      expect(owner.snapshot().inFlight).toBeGreaterThan(0);
+      expect(reads).toBeGreaterThanOrEqual(8);
+      const before = reads;
+      const data = new Uint8Array(await (await fast()).arrayBuffer());
+      expect(data.length).toBe(2 * block);
+      expect(data.every((v, i) => v === 1 + Math.floor(i / block))).toBe(true);
+      expect(reads).toBe(before);
+      if (action === "cancel") stop.abort();
+      else {
+        if (action === "withdraw") owner.withdraw("all");
+        await Promise.all(
+          unread.map(async (res) => {
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            expect(bytes.length).toBe(16 * block);
+            expect(bytes.every((v, i) => v === 1 + Math.floor(i / block))).toBe(true);
+          }),
+        );
+      }
+      await vi.waitFor(() =>
+        expect(owner.snapshot()).toMatchObject({
+          activeStreams: 0,
+          readers: 0,
+          heldBytes: 0,
+          waitingReaders: 0,
+          pending: 0,
+          inFlight: 0,
+          timer: false,
+        }),
+      );
+    } finally {
+      stop.abort();
+      await Promise.all(muxes.map((mux) => mux.close()));
+      owner.close();
+    }
+  });
+
+  it("finishes a declared file at the credit boundary before the receiver drains it", async () => {
+    const owner = new RelayEgress("fair");
+    const [client, host] = createLinkedStreams();
+    const sender = new RelayMux(client);
+    const server = new RelayMux(host, { adaptiveDownloads: true, egress: owner.join("A") });
+    server.serve(() => {
+      let count = 0;
+      return new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(c) {
+              if (++count === 9) c.close();
+              else c.enqueue(new Uint8Array(65536));
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        { headers: { "content-length": String(8 * 65536) } },
+      );
+    });
+    try {
+      const response = await sender.request(new Request("https://relay.invalid/api/attachments/tail"));
+      await vi.waitFor(() =>
+        expect(owner.snapshot()).toMatchObject({ activeStreams: 0, readers: 0, heldBytes: 0, inFlight: 0 }),
+      );
+      expect((await response.arrayBuffer()).byteLength).toBe(8 * 65536);
+    } finally {
+      await sender.close();
+      await server.close();
+      owner.close();
+    }
+  });
+
+  it("attributes handler, drain and stalled consumer time independently even on cancellation", async () => {
+    const [client, host] = createLinkedStreams();
+    const scheduler = new RelayEgress("observe");
+    const session = scheduler.join("private-test-key");
+    const sender = new RelayMux(client, { adaptiveDownloads: true });
+    const server = new RelayMux(host, { adaptiveDownloads: true, egress: session });
+    let now = 100;
+    const time = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const write = host.send.bind(host);
+    const sent = vi.spyOn(host, "send").mockImplementationOnce((data) => {
+      write(data);
+      return false;
+    });
+    vi.spyOn(host, "onDrain").mockImplementationOnce(async () => {
+      now += 19;
+    });
+    server.serve(() => {
+      now += 37;
+      return new Response(new Uint8Array(2 * 1024 * 1024), {
+        headers: { "content-length": String(2 * 1024 * 1024) },
+      });
+    });
+    const stop = new AbortController();
+    try {
+      const response = await sender.request(
+        new Request("https://relay.invalid/api/attachments/private", { signal: stop.signal }),
+      );
+      expect(response.ok).toBe(true);
+      // Leave the body unread until the initial 512 KiB window fills.
+      await vi.waitFor(() => expect(scheduler.snapshot().inFlight).toBeGreaterThan(450 * 1024));
+      expect(sent.mock.calls.length).toBeGreaterThan(1);
+      expect(scheduler.snapshot()).toMatchObject({ handlerMs: 37, drainWaitMs: 19, creditWaitMs: 0 });
+      now += 73;
+      stop.abort();
+      await vi.waitFor(() =>
+        expect(scheduler.snapshot()).toMatchObject({
+          handlerMs: 37,
+          drainWaitMs: 19,
+          creditWaitMs: 73,
+          paceWaitMs: 0,
+          readyWaitMs: 0,
+          resets: 1,
+          inFlight: 0,
+          activeStreams: 0,
+        }),
+      );
+      expect(JSON.stringify(scheduler.snapshot())).not.toContain("private");
+    } finally {
+      time.mockRestore();
+      stop.abort();
+      await sender.close();
+      await server.close();
+      scheduler.close();
+    }
+  });
+
+  it.each(["shared", "parallel", "interactive", "metered", "legacy"] as const)(
+    "sizes shared records for the negotiated path (%s)",
+    async (mode) => {
+      const [client, host] = createLinkedStreams();
+      const scheduler = new RelayEgress("fair");
+      const session = scheduler.join("device");
+      const other = (mode === "parallel" ? session : scheduler.join("sibling")).open(80);
+      const sender = new RelayMux(client, { adaptiveDownloads: mode !== "legacy" });
+      const server = new RelayMux(host, { adaptiveDownloads: true, egress: session });
+      const sizes: number[] = [];
+      const send = host.send.bind(host);
+      vi.spyOn(host, "send").mockImplementation((data) => {
+        const frame = data instanceof Uint8Array ? data : data.subarray();
+        if (frame[4] === MUX_FRAME.data)
+          sizes.push(new DataView(frame.buffer, frame.byteOffset + 5, 4).getUint32(0) / 1024);
+        return send(data);
+      });
+      const signal = new AbortController();
+      server.serve((req) => {
+        if (req.url.endsWith("/events"))
+          return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
+        return new Response(new Uint8Array(65536), {
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": "65536",
+            "x-ramulus-relay-metered": mode === "metered" ? "1" : "0",
+          },
+        });
+      });
+      try {
+        if (mode === "interactive")
+          await sender.request(new Request("https://relay.invalid/api/events", { signal: signal.signal }));
+        const res = await sender.request(new Request("https://relay.invalid/api/attachments/test"));
+        expect((await res.arrayBuffer()).byteLength).toBe(65536);
+        expect(sizes).toEqual(mode === "shared" ? [48, 16] : mode === "metered" ? [32, 32] : [24, 24, 16]);
+      } finally {
+        signal.abort();
+        other.close();
+        await sender.close();
+        await server.close();
+        scheduler.close();
+      }
+    },
+  );
+
+  it("preserves pull and frame times across a stalled file reader in observe mode", async () => {
+    const trial = async (observe: boolean) => {
+      vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+      const [client, host] = createLinkedStreams();
+      const owner = new RelayEgress("observe");
+      const sender = new RelayMux(client, { adaptiveDownloads: true });
+      const server = new RelayMux(host, { adaptiveDownloads: true, ...(observe ? { egress: owner.join("one") } : {}) });
+      const at = performance.now();
+      const started: number[] = [];
+      const frames: number[][] = [];
+      const send = host.send.bind(host);
+      vi.spyOn(host, "send").mockImplementation((data) => {
+        const bytes = data.subarray();
+        frames.push([performance.now() - at, bytes.byteLength, bytes[4]!]);
+        return send(data);
+      });
+      const size = 64 * 1024;
+      const count = 16;
+      server.serve(() => {
+        const body = new ReadableStream<Uint8Array>(
+          {
+            async pull(c) {
+              started.push(performance.now() - at);
+              await new Promise((resolve) => setTimeout(resolve, 3));
+              c.enqueue(new Uint8Array(size).fill(started.length));
+              if (started.length === count) c.close();
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return new Response(body, { headers: { "content-length": String(count * size) } });
+      });
+      try {
+        const response = sender.request(new Request("https://relay.invalid/api/attachments/file"));
+        await vi.advanceTimersByTimeAsync(80);
+        const pause = started.length;
+        expect(pause).toBeGreaterThan(0);
+        expect(pause).toBeLessThan(count);
+        const completed = (await response).arrayBuffer();
+        await vi.advanceTimersByTimeAsync(100);
+        const bytes = new Uint8Array(await completed);
+        expect(started).toHaveLength(count);
+        expect(bytes).toHaveLength(count * size);
+        for (let i = 0; i < count; i++) expect(bytes[i * size]).toBe(i + 1);
+        expect(owner.snapshot().creditWaitMs).toBe(observe ? 80 - pause * 3 : 0);
+        expect(owner.snapshot()).toMatchObject({
+          grants: 0,
+          timerFires: 0,
+          activeStreams: 0,
+          heldBytes: 0,
+          pending: 0,
+        });
+        return { frames, started, pause };
+      } finally {
+        await sender.close();
+        await server.close();
+        owner.close();
+        vi.useRealTimers();
+      }
+    };
+    expect(await trial(true)).toEqual(await trial(false));
+  });
+
+  it("measures the observe path without adding reads, changing frames or publishing identities", async () => {
+    const trial = async (observe: boolean) => {
+      const [client, host] = createLinkedStreams();
+      const scheduler = new RelayEgress("observe");
+      const session = scheduler.join("private-test-key");
+      const sender = new RelayMux(client, { adaptiveDownloads: true });
+      const server = new RelayMux(host, { adaptiveDownloads: true, ...(observe ? { egress: session } : {}) });
+      const frames = vi.spyOn(host, "send");
+      let reads = 0;
+      server.serve(
+        () =>
+          new Response(
+            new ReadableStream({
+              pull(c) {
+                if (++reads > 6) return c.close();
+                c.enqueue(new Uint8Array(65536).fill(reads));
+              },
+            }),
+            { headers: { "content-length": String(6 * 65536) } },
+          ),
+      );
+      try {
+        const received = new Uint8Array(
+          await (
+            await sender.request(new Request("https://relay.invalid/api/attachments/secret-file-id"))
+          ).arrayBuffer(),
+        );
+        expect(received.length).toBe(6 * 65536);
+        await vi.waitFor(() => expect(server.activeStreamCount).toBe(0));
+        const stats = scheduler.snapshot();
+        expect(stats).toMatchObject({
+          payloadBytes: observe ? 6 * 65536 : 0,
+          activeStreams: 0,
+          readers: 0,
+          grants: 0,
+          timer: false,
+        });
+        expect(JSON.stringify(stats)).not.toMatch(/private-test-key|secret-file-id/);
+        return {
+          reads,
+          frames: frames.mock.calls.map(([c]) => Array.from(new Uint8Array(c.subarray(0, 9)))),
+          blocks: Array.from({ length: 6 }, (_, i) => received[i * 65536]),
+        };
+      } finally {
+        await sender.close();
+        await server.close();
+        scheduler.close();
+      }
+    };
+    expect(await trial(true)).toEqual(await trial(false));
   });
 
   it.each([401, 413])("cancels a waiting upload source on an early %s and delivers the error body", async (status) => {
@@ -1032,6 +1453,145 @@ describe("Concurrent file transfers in opposite directions", () => {
     });
     return { promise, resolve };
   }
+
+  it.each(["adaptive", "observe"] as const)(
+    "uses whole source reads only on scheduled duplex downloads (%s)",
+    async (mode) => {
+      const [client, host] = createLinkedStreams();
+      const owner = new RelayEgress(mode);
+      const local = new RelayMux(client, { adaptiveDownloads: true, adaptiveUploads: true, responsiveDuplex: true });
+      const remote = new RelayMux(host, {
+        adaptiveDownloads: true,
+        responsiveDuplex: true,
+        allowSmallUploadCredits: () => true,
+        egress: owner.join("device"),
+      });
+      const stop = new AbortController();
+      const { signal } = stop;
+      const grant = 32 * 1024;
+      // Isolate distribution from the rate estimator. Three streams have
+      // four grants each plus a spare pair for the next source read.
+      const estimate = vi.spyOn(DuplexPacer.prototype, "feedback").mockReturnValue(14 * grant);
+      let producer!: ReadableStreamDefaultController<Uint8Array>;
+      remote.serve(async (request) => {
+        if (request.method === "POST") return new Response(String((await request.arrayBuffer()).byteLength));
+        if (new URL(request.url).pathname === "/api/host/identity") return new Response(null);
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            // Let the response prefetch its first chunk without earning a credit.
+            c.enqueue(new Uint8Array(1024));
+            c.enqueue(new Uint8Array(grant - 1024));
+          },
+        });
+        return new Response(body, { headers: { "x-ramulus-stream": "1", "x-ramulus-relay-metered": "0" } });
+      });
+      try {
+        await local.request(new Request("https://relay.invalid/api/host/identity", { signal }));
+        const init: RequestInit & { duplex: "half" } = {
+          method: "POST",
+          signal,
+          duplex: "half",
+          headers: { "content-type": "application/octet-stream" },
+          body: new ReadableStream<Uint8Array>({
+            start(c) {
+              producer = c;
+              c.enqueue(new Uint8Array(1024));
+            },
+          }),
+        };
+        const upload = local.request(new Request(files, init));
+        void upload.catch(() => {});
+        const downloads = await Promise.all(
+          [0, 1, 2].map((i) => local.request(new Request(`${preview}&i=${i}`, { signal }))),
+        );
+        await vi.waitFor(() => expect(owner.snapshot().payloadBytes).toBe(3 * grant));
+        const reader = downloads[0]!.body!.getReader();
+        let bytes = 0;
+        while (bytes < grant) bytes += (await reader.read()).value!.byteLength;
+        await vi.waitFor(() => expect(estimate).toHaveBeenCalled());
+        // Leave only the three download windows in the public mux stats.
+        producer.close();
+        expect(await (await upload).text()).toBe("1024");
+        await vi.waitFor(() => expect(remote.getStats().activeHostStreams).toBe(3));
+        expect(remote.getStats().activeHostWindowBytes).toBe((mode === "adaptive" ? 6 : 5) * grant);
+        expect(owner.snapshot().inFlight).toBe(2 * grant);
+      } finally {
+        estimate.mockRestore();
+        stop.abort();
+        await local.close();
+        await remote.close();
+      }
+      expect(owner.snapshot()).toMatchObject({ readers: 0, heldBytes: 0, activeStreams: 0, pending: 0 });
+    },
+  );
+
+  it("revisits a scheduled download when the first negotiated upload record arrives", async () => {
+    const [client, host] = createLinkedStreams();
+    const owner = new RelayEgress("adaptive");
+    const local = new RelayMux(client, { adaptiveDownloads: true, adaptiveUploads: true, responsiveDuplex: true });
+    const remote = new RelayMux(host, {
+      adaptiveDownloads: true,
+      responsiveDuplex: true,
+      allowSmallUploadCredits: () => true,
+      egress: owner.join("device"),
+    });
+    const stop = new AbortController();
+    const { signal } = stop;
+    const body = new Uint8Array(16 * 1024).fill(23);
+    let producer!: ReadableStreamDefaultController<Uint8Array>;
+    let received = 0;
+    remote.serve(async (req) => {
+      if (req.method === "POST") {
+        const reader = req.body!.getReader();
+        received = (await reader.read()).value!.byteLength;
+        await reader.read();
+        return new Response("done");
+      }
+      if (new URL(req.url).pathname === "/api/host/identity") return new Response(null);
+      return new Response(body, { headers: { "x-ramulus-stream": "1", "x-ramulus-relay-metered": "0" } });
+    });
+    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    try {
+      const identity = local.request(new Request("https://relay.invalid/api/host/identity", { signal }));
+      await vi.advanceTimersByTimeAsync(5);
+      await identity;
+      owner.rate.last = performance.now();
+      owner.rate.rate = 1024;
+      owner.rate.next = performance.now() + 90;
+      const download = local.request(new Request(preview, { signal }));
+      void download.catch(() => {});
+      await vi.advanceTimersByTimeAsync(5);
+      expect(owner.snapshot()).toMatchObject({ pending: 1, timer: true, payloadBytes: 0 });
+      const init: RequestInit & { duplex: "half" } = {
+        method: "POST",
+        signal,
+        duplex: "half",
+        headers: { "content-type": "application/octet-stream" },
+        body: new ReadableStream<Uint8Array>({
+          start(c) {
+            producer = c;
+            c.enqueue(new Uint8Array(1024));
+          },
+        }),
+      };
+      const upload = local.request(new Request(files, init));
+      void upload.catch(() => {});
+      await vi.advanceTimersByTimeAsync(10);
+      expect(received).toBe(1024);
+      expect(owner.snapshot()).toMatchObject({ pending: 0, timer: false, timerFires: 0, payloadBytes: body.length });
+      expect(new Uint8Array(await (await download).arrayBuffer())).toEqual(body);
+      producer.close();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await (await upload).text()).toBe("done");
+    } finally {
+      stop.abort();
+      await local.close();
+      await remote.close();
+      owner.close();
+      vi.useRealTimers();
+    }
+    expect(owner.snapshot()).toMatchObject({ readers: 0, heldBytes: 0, activeStreams: 0, pending: 0 });
+  });
 
   it("reserves the opening download window for pending siblings only until a consumer returns credit", async () => {
     const [client, host] = createLinkedStreams();

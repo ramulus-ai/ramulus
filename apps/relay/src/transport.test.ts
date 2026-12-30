@@ -1,4 +1,4 @@
-import { MUX_FRAME, RelayHttpChannel, RelayMux, SocketStream } from "@ramulus/relay-transport";
+import { MUX_FRAME, MuxedHostSessionStream, RelayHttpChannel, RelayMux, SocketStream } from "@ramulus/relay-transport";
 import { describe, expect, it, vi } from "vitest";
 
 class FakeWebSocket extends EventTarget {
@@ -56,7 +56,132 @@ function decodeWireFrameTypes(frames: Uint8Array[]): number[] {
   return types;
 }
 
+describe("Host session framing", () => {
+  // A list with guarded flattening makes the extra full-message copy
+  // observable independently of timing or the runtime's GC schedule.
+  function segmented(views: Uint8Array[], length = views.reduce((n, v) => n + v.byteLength, 0)) {
+    return {
+      byteLength: length,
+      [Symbol.iterator]: () => views.values(),
+      subarray() {
+        throw new Error("Unexpected intermediate frame");
+      },
+      sublist(start: number, end: number) {
+        const parts: Uint8Array[] = [];
+        for (const v of views) {
+          if (start < v.byteLength && end > 0) parts.push(v.subarray(Math.max(0, start), end));
+          start -= v.byteLength;
+          end -= v.byteLength;
+        }
+        return segmented(parts);
+      },
+    } as unknown as Parameters<MuxedHostSessionStream["send"]>[0];
+  }
+
+  it.each([false, true])("prefixes each fragment and owns its bytes across drain (queued %s)", async (queued) => {
+    const socket = new FakeWebSocket();
+    const sent: number[] = [];
+    const stream = new MuxedHostSessionStream(
+      socket as unknown as WebSocket,
+      0x01020304,
+      new AbortController().signal,
+      {
+        frameBytes: 4,
+        maxWriteBufferLength: 128,
+        onWireSend: (bytes) => sent.push(bytes),
+        drainPollMs: 2,
+      },
+    );
+    const input = Uint8Array.of(99, 7, 8, 9, 10, 11, 12, 99);
+    const pieces = [input.subarray(1, 3), new Uint8Array(0), input.subarray(3, 7)];
+    if (queued) socket.bufferedAmount = 120;
+    try {
+      expect(stream.send(segmented(pieces))).toBe(!queued);
+      expect(stream.send(segmented([input.subarray(3, 5), input.subarray(1, 3)]))).toBe(!queued);
+      input.fill(0);
+      if (queued) {
+        expect(socket.sent).toEqual([]);
+        expect(sent).toEqual([]);
+        expect(stream.writeBufferLength).toBe(22);
+        const drained = stream.onDrain();
+        socket.bufferedAmount = 0;
+        await drained;
+      }
+      expect(stream.writeBufferLength).toBe(0);
+      expect(sent).toEqual([8, 6, 8]);
+      expect(socket.sent.map((v) => [...v])).toEqual([
+        [1, 2, 3, 4, 7, 8, 9, 10],
+        [1, 2, 3, 4, 11, 12],
+        [1, 2, 3, 4, 9, 10, 7, 8],
+      ]);
+    } finally {
+      await stream.close();
+    }
+  });
+
+  it.each([0, -1, 1.5, NaN, Infinity])("rejects an invalid frame step (%s) before writing", (frameBytes) => {
+    const socket = new FakeWebSocket();
+    expect(
+      () => new MuxedHostSessionStream(socket as unknown as WebSocket, 1, new AbortController().signal, { frameBytes }),
+    ).toThrow(RangeError);
+    expect(socket.sent).toEqual([]);
+  });
+
+  it("includes every session prefix in the hard cap before queuing any fragment", async () => {
+    for (const extra of [0, 1]) {
+      const socket = new FakeWebSocket();
+      socket.bufferedAmount = 70_000;
+      const stream = new MuxedHostSessionStream(socket as unknown as WebSocket, 1, new AbortController().signal, {
+        maxWriteBufferLength: 70_000,
+      });
+      try {
+        // 139,988 bytes split across three frames require 12 bytes of headers.
+        const message = new Uint8Array(139_988 + extra);
+        if (extra) {
+          expect(() => stream.send(message)).toThrow("Relay output buffer full");
+          expect(stream.status).toBe("aborted");
+          expect(stream.writeBufferLength).toBe(0);
+        } else {
+          expect(stream.send(message)).toBe(false);
+          expect(stream.writeBufferLength).toBe(140_000);
+        }
+        expect(socket.sent).toEqual([]);
+      } finally {
+        await stream.close();
+      }
+    }
+  });
+
+  it("rejects a truncated list without putting a padded frame on the wire", async () => {
+    const socket = new FakeWebSocket();
+    const stream = new MuxedHostSessionStream(socket as unknown as WebSocket, 1, new AbortController().signal);
+    try {
+      expect(() => stream.send(segmented([Uint8Array.of(1)], 2))).toThrow(RangeError);
+      expect(socket.sent).toEqual([]);
+      expect(stream.writeBufferLength).toBe(0);
+    } finally {
+      await stream.close();
+    }
+  });
+});
+
 describe("RelayHttpChannel & SocketStream unit behavior", () => {
+  it("exposes only each fragment's own ArrayBuffer to a binary channel", async () => {
+    const socket = new FakeWebSocket();
+    const send = vi.spyOn(socket, "send");
+    const stream = new SocketStream(socket as unknown as WebSocket, "outbound", new AbortController().signal, {
+      frameBytes: 3,
+    });
+    try {
+      const part = Buffer.from([77, 1, 2, 3, 4, 88]).subarray(1, 5);
+      stream.send(part);
+      part.fill(0);
+      expect(send.mock.calls.map(([v]) => [...new Uint8Array(v.buffer)])).toEqual([[1, 2, 3], [4]]);
+    } finally {
+      await stream.close();
+    }
+  });
+
   it("sends bodyless GET as a single FIN head frame without extra end/ack round trip", async () => {
     const ac = new AbortController();
     const { wsA, clientStream, hostStream } = createConnectedPair(ac.signal);
@@ -114,7 +239,9 @@ describe("RelayHttpChannel & SocketStream unit behavior", () => {
     const ws1 = new FakeWebSocket();
     ws1.bufferedAmount = 60_000;
     const ac1 = new AbortController();
+    const onWireSend = vi.fn();
     const stream1 = new SocketStream(ws1 as unknown as WebSocket, "outbound", ac1.signal, {
+      onWireSend,
       maxWriteBufferLength: 64 * 1024,
       drainPollMs: 5,
       drainTimeoutMs: 500,
@@ -122,6 +249,7 @@ describe("RelayHttpChannel & SocketStream unit behavior", () => {
     const chunk = new Uint8Array(10_000).fill(7);
     expect(stream1.send(chunk)).toBe(false);
     expect(ws1.sent).toHaveLength(0);
+    expect(onWireSend).not.toHaveBeenCalled();
     let drained = false;
     const drainPromise = stream1.onDrain().then(() => {
       drained = true;
@@ -134,6 +262,9 @@ describe("RelayHttpChannel & SocketStream unit behavior", () => {
     expect(drained).toBe(true);
     expect(ws1.sent).toHaveLength(1);
     expect(ws1.sent[0]).toEqual(chunk);
+    expect(onWireSend).toHaveBeenCalledExactlyOnceWith(chunk.byteLength);
+    stream1.send(new Uint8Array(128));
+    expect(onWireSend).toHaveBeenLastCalledWith(128);
     await stream1.close();
 
     // 2. Permanent stall: aborts with "Relay output buffer full" after drainTimeoutMs.

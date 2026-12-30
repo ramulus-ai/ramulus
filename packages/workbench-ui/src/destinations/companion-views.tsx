@@ -12,7 +12,9 @@ import { resolveCompanionDisplayStatus } from "../companion/display-status.ts";
 import {
   companionIdOfTabKey,
   companionTurnTarget,
+  companionWorkspaceTarget,
   isBorrowedWorkbenchTabKey,
+  isCompanionViewTabKey,
   openCompanionViewTab,
 } from "../companion/keys.ts";
 import {
@@ -62,6 +64,9 @@ const CompanionTriggersView = deferredSurface(() =>
 );
 const CompanionTurnDetailView = deferredSurface(() =>
   import("../companion/CompanionTurnDetailView.tsx").then((m) => ({ default: m.CompanionTurnDetailView })),
+);
+const CompanionWorkspacesPane = deferredSurface(() =>
+  import("../companion/CompanionWorkspacesPane.tsx").then((m) => ({ default: m.CompanionWorkspacesPane })),
 );
 const CompanionWorkspaceMemoryView = deferredSurface(() =>
   import("../companion/CompanionWorkspaceMemoryView.tsx").then((m) => ({ default: m.CompanionWorkspaceMemoryView })),
@@ -152,6 +157,21 @@ export function CompanionTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   switch (type) {
     case "companion-talk":
       return <CompanionTalkView companionRef={companionRef} />;
+    case "companion-workspace": {
+      const { workspaceId } = companionWorkspaceTarget(tabKey);
+      if (!workspaceId || tabCompanionId !== companion.companionId) return <CompanionEmptySanctuary />;
+      return (
+        <div className="rb-wb companion-panel companion-workspace-stage">
+          <CompanionWorkspacesPane
+            key={tabKey}
+            companion={companion}
+            workspaceId={workspaceId}
+            overlay={false}
+            visible={!hidden}
+          />
+        </div>
+      );
+    }
     case "companion-matters":
       return <CompanionMattersView companionRef={companionRef} />;
     case "companion-triggers":
@@ -236,7 +256,10 @@ function CompanionDetailCrumb({ tabKey }: { tabKey: string }) {
   const pendingPermissions = useCompanionSlice(companionId, (s) =>
     companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
   );
-  const isCapabilities = info.title === t("companion.view.capabilities");
+  const type = keyType(tabKey);
+  const isCapabilities = type === "companion-capabilities" || type === "companion-market";
+  // The selected tab names the page. Keep the full path for files and borrowed views.
+  const showLeaf = !isCompanionViewTabKey(tabKey) && type !== "companion-workspace";
   if (!companion) {
     return <span className="cur">{t("companion.space")}</span>;
   }
@@ -253,10 +276,6 @@ function CompanionDetailCrumb({ tabKey }: { tabKey: string }) {
     <>
       {isCapabilities ? (
         <>
-          <button type="button" className="crumb-btn" onClick={openCompanionDirectory}>
-            {t("rail.library")}
-          </button>
-          <span className="sep">/</span>
           <button type="button" className="crumb-btn" onClick={openCompanionDirectory}>
             {t("library.section.companions")}
           </button>
@@ -282,8 +301,12 @@ function CompanionDetailCrumb({ tabKey }: { tabKey: string }) {
           <CompanionActivityLabel name={companion.name} status={status} phase={effectivePhase} />
         )}
       </button>
-      <span className="sep">/</span>
-      <span className="cur">{info.title}</span>
+      {showLeaf ? (
+        <>
+          <span className="sep">/</span>
+          <span className="cur">{info.title}</span>
+        </>
+      ) : null}
       {info.badge ? <span className="tag companion-crumb-host">{info.badge}</span> : null}
     </>
   );
@@ -292,7 +315,6 @@ function CompanionDetailCrumb({ tabKey }: { tabKey: string }) {
 export function CompanionTopActions({ tabKey }: { tabKey: string | null }) {
   const api = useShell();
   const t = useT();
-  const phone = useFormTier() === "mobile";
   const tabCompanionId = tabKey ? companionIdOfTabKey(tabKey) : null;
   const { companion } = useActiveCompanion(tabCompanionId);
   const { pauseCompanion, resumeCompanion } = useCompanionActions();
@@ -300,7 +322,7 @@ export function CompanionTopActions({ tabKey }: { tabKey: string | null }) {
 
   const type = tabKey ? keyType(tabKey) : "";
   const isStudio = type === "companion-studio";
-  const isCapabilities = type === "companion-capabilities";
+  const isCapabilities = type === "companion-capabilities" || type === "companion-market";
   const isSettings = type === "companion-settings";
   const isBorrowed = Boolean(tabKey && isBorrowedWorkbenchTabKey(tabKey));
 
@@ -317,7 +339,7 @@ export function CompanionTopActions({ tabKey }: { tabKey: string | null }) {
       ],
     },
     { sep: true },
-    ...(phone && !isStudio
+    ...(!isStudio
       ? [
           {
             label: t("companion.studio.title"),
@@ -326,7 +348,7 @@ export function CompanionTopActions({ tabKey }: { tabKey: string | null }) {
           },
         ]
       : []),
-    ...(phone && !isSettings
+    ...(!isSettings
       ? [
           {
             label: t("companion.view.settings"),
@@ -335,7 +357,7 @@ export function CompanionTopActions({ tabKey }: { tabKey: string | null }) {
           },
         ]
       : []),
-    ...(phone && !isCapabilities
+    ...(!isCapabilities
       ? [
           {
             label: t("companion.view.capabilities"),
@@ -383,57 +405,6 @@ export function CompanionTopActions({ tabKey }: { tabKey: string | null }) {
           <Icon name="panels" cls="xs" />
           <span className="companion-top-pill-lbl">{t("companion.ws.openInWorkbench")}</span>
         </button>
-      ) : null}
-      {!phone ? (
-        <>
-          <button
-            type="button"
-            className={`btn xs ghost companion-top-pill${isStudio ? " is-on" : ""}`}
-            aria-pressed={isStudio}
-            aria-label={t("companion.studio.title")}
-            data-tip={t("companion.studio.title")}
-            onPointerEnter={() => void LookStudio.preload()}
-            onFocus={() => void LookStudio.preload()}
-            onClick={() =>
-              openCompanionViewTab(api, isStudio ? "talk" : "studio", { companionId: companion.companionId })
-            }
-          >
-            <Icon name="palette" cls="xs" />
-            <span className="companion-top-pill-lbl">{t("companion.studio.title")}</span>
-          </button>
-          <button
-            type="button"
-            className={`btn xs ghost companion-top-pill${isCapabilities ? " is-on" : ""}`}
-            aria-pressed={isCapabilities}
-            aria-label={t("companion.view.capabilities")}
-            data-tip={t("companion.view.capabilities")}
-            onPointerEnter={() => void CompanionCapabilitiesView.preload()}
-            onFocus={() => void CompanionCapabilitiesView.preload()}
-            onClick={() =>
-              openCompanionViewTab(api, isCapabilities ? "talk" : "capabilities", {
-                companionId: companion.companionId,
-              })
-            }
-          >
-            <Icon name="link" cls="xs" />
-            <span className="companion-top-pill-lbl">{t("companion.view.capabilities")}</span>
-          </button>
-          <button
-            type="button"
-            className={`btn xs ghost companion-top-pill${isSettings ? " is-on" : ""}`}
-            aria-pressed={isSettings}
-            aria-label={t("companion.view.settings")}
-            data-tip={t("companion.view.settings")}
-            onPointerEnter={() => void CompanionSettingsView.preload()}
-            onFocus={() => void CompanionSettingsView.preload()}
-            onClick={() =>
-              openCompanionViewTab(api, isSettings ? "talk" : "settings", { companionId: companion.companionId })
-            }
-          >
-            <Icon name="sliders" cls="xs" />
-            <span className="companion-top-pill-lbl">{t("companion.settings")}</span>
-          </button>
-        </>
       ) : null}
       <button
         type="button"

@@ -235,8 +235,9 @@ describe("workspace switching reliability and performance", () => {
         "workbench@w-main",
       );
       expect(store.getState().agents.find((a) => a.id === "a-review")?.workspaceId).toBe("w-main");
-      fireEvent.click(document.querySelector('#destination-sidebar [data-node="a:a-review"] .row-chev')!);
-      expect(title()).toBe("渲染器实验");
+      expect(
+        document.querySelector('#destination-sidebar [data-node="a:a-review"]')?.getAttribute("aria-expanded"),
+      ).toBe("true");
       select("a-sub2");
       expect(title()).toBe("渲染器实验");
       fireEvent.click(right.querySelector<HTMLButtonElement>(".rctx-wt-btn")!);

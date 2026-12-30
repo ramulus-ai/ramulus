@@ -951,6 +951,14 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
     });
   });
 
+  it("accepts only known caption sources and boolean microphone preparation state", () => {
+    expect(sanitizeLiveCapsuleStatePatch({ captionSource: "assistant", micPending: true })).toEqual({
+      captionSource: "assistant",
+      micPending: true,
+    });
+    expect(sanitizeLiveCapsuleStatePatch({ captionSource: "unknown", micPending: "no" })).toEqual({});
+  });
+
   describe("buildLiveCapsuleHtml bilingual liquid-glass rendering, whisper pill, accessibility, and strict CSP", () => {
     it("renders the localized single capsule with a compact target menu and no mode switch", () => {
       const enHtml = buildLiveCapsuleHtml({

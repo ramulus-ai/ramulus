@@ -985,6 +985,7 @@ export function useLiveTask({
         }}
       >
         <div className="comp-live-task-field">
+          <Icon name="keyboard" cls="comp-live-keyboard" />
           <input
             ref={field}
             onFocus={() => {
@@ -1067,7 +1068,10 @@ export function useLiveTask({
             </div>
           ) : null}
           {standard && !problem && !uncertain && !error && text.trim() ? (
-            <div className="comp-live-task-info">{sharingNotice}</div>
+            <div className="comp-live-sharing-note">
+              <Icon name="lock" cls="sm" />
+              {sharingNotice}
+            </div>
           ) : null}
         </div>
       </form>

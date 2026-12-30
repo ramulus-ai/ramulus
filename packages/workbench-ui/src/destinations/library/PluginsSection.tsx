@@ -6,6 +6,7 @@ import type {
   MarketPluginItem,
   NativeInventorySnapshot,
   NativePluginInventoryItem,
+  PluginChange,
 } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
@@ -21,6 +22,7 @@ import { WizardOptionCard, WizardOptionGroup } from "../../ui/Wizard.tsx";
 import { isNativePluginManaged, useUnmanagedNativeSummary } from "./bring-in.ts";
 import { useInitialCatalog } from "./InitialTargets.tsx";
 import { LibraryItemIcon, libraryEntryIconProps } from "./LibraryItemIcon.tsx";
+import { PluginComponents, pluginApprovals, pluginAvailable } from "./PluginComponents.tsx";
 import { AgentSourceCluster, LibraryTopChrome, type NativeStatusSummary, useLibraryScope } from "./shared.tsx";
 import { TargetSelection } from "./TargetSelection.tsx";
 import { targetEligibility } from "./target-catalog.ts";
@@ -30,11 +32,14 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
   const locale = useLocale();
   const api = useShell();
   const host = useHostStore();
-  const { catalog, status, initialAgent } = useInitialCatalog();
+  const { catalog, status, initialAgent, workspaceId, workspaceName } = useInitialCatalog();
   const [executors, setExecutors] = useState<string[]>(() =>
     initialAgent && catalog.has(initialAgent) ? [initialAgent] : [],
   );
-  const valid = executors.length > 0 && executors.every((id) => !targetEligibility(catalog.get(id)));
+  const valid =
+    (!workspaceId || !!status?.supportsScopedPlugins) &&
+    executors.length > 0 &&
+    executors.every((id) => !targetEligibility(catalog.get(id)));
   const gitCloneProgress = useHostTree((s) => s.gitCloneProgress);
   const [tab, setTab] = useState<"source" | "market">("source");
   const [sourceInput, setSourceInput] = useState("");
@@ -80,7 +85,7 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
     if (tab === "market" && market.length === 0) void loadMarket();
   }, [tab, market.length, loadMarket]);
 
-  const runProbe = async (overrideSource?: string) => {
+  const runProbe = async (overrideSource?: string, onlyName?: string) => {
     const src = (overrideSource ?? sourceInput).trim();
     if (!host.client.libraryPluginsProbe || !src) return;
     const opId = `gitcl-${newCommandId()}`;
@@ -93,7 +98,11 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
     try {
       const res = await host.client.libraryPluginsProbe(src, { operationId: opId, signal: ac.signal });
       setProbe(res);
-      setSelectedNames(new Set(res.candidates.filter((c) => !c.alreadyInstalled).map((c) => c.name)));
+      setSelectedNames(
+        new Set(
+          res.candidates.filter((c) => pluginAvailable(c) && (!onlyName || c.name === onlyName)).map((c) => c.name),
+        ),
+      );
     } catch (err) {
       if (ac.signal.aborted) {
         api.overlays.toast(t("clone.cancelledNotice"), { kind: "info" });
@@ -118,16 +127,26 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
     setCancellingOp(false);
     if (!isLocalSourcePath(src)) setActiveOp({ id: opId, label: probe.label || src, startedAt: Date.now() });
     try {
+      const reviewVersions = pluginApprovals(probe.candidates, selectedNames, executors);
+      if (probe.candidates.some((c) => selectedNames.has(c.name) && !pluginAvailable(c, executors)))
+        throw Error(t("library.component.unsuitable"));
+      if (!reviewVersions || src !== probe.source) throw Error(t("library.organize.unconfirmed"));
       const res = await host.client.libraryPluginsInstall(
         {
           source: src,
           names: [...selectedNames],
+          reviewVersions,
+          ...(workspaceId ? { workspaceId } : {}),
           executors,
-          replaceExisting: true,
+          replaceExisting: false,
           operationId: opId,
         },
         ac.signal,
       );
+      if (!res.installed.length) {
+        api.overlays.toast(t("library.market.alreadyInstalled", { name: probe.label }), { kind: "info" });
+        return;
+      }
       api.overlays.toast(
         t("library.plugins.installed", { name: res.installed.map((p) => p.name).join(", ") || probe.label }),
         { kind: "ok" },
@@ -149,33 +168,9 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
   };
 
   const installMarketItem = async (item: MarketPluginItem) => {
-    if (!valid || !host.client.libraryPluginsInstall) return;
-    const opId = `gitcl-${newCommandId()}`;
-    const ac = new AbortController();
-    activeAbortRef.current = ac;
-    setInstalling(item.id);
-    setCancellingOp(false);
-    setActiveOp({ id: opId, label: item.source, startedAt: Date.now() });
-    try {
-      const res = await host.client.libraryPluginsInstall(
-        { source: item.source, names: [item.name], operationId: opId, executors },
-        ac.signal,
-      );
-      api.overlays.toast(t("library.plugins.installed", { name: res.installed[0]?.name ?? item.name }), { kind: "ok" });
-      onDone();
-      void loadMarket();
-    } catch (err) {
-      if (ac.signal.aborted) {
-        api.overlays.toast(t("clone.cancelledNotice"), { kind: "info" });
-      } else {
-        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-      }
-    } finally {
-      if (activeAbortRef.current === ac) activeAbortRef.current = null;
-      setInstalling(null);
-      setActiveOp(null);
-      setCancellingOp(false);
-    }
+    setTab("source");
+    setSourceInput(item.source);
+    await runProbe(item.source, item.name);
   };
 
   const activeCloneProgress = findGitCloneProgress(gitCloneProgress, activeOp?.id);
@@ -209,7 +204,7 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
 
       <div className="lib-modal-scroll">
         <div className="lib-initial-targets">
-          <span className="lbl">{valid ? t("library.scope.global") : t("library.market.pluginScope")}</span>
+          <span className="lbl">{workspaceId ? workspaceName : t("library.scope.global")}</span>
           <TargetSelection
             label={t("library.byAgent.agentsAria")}
             executors={Array.from(new Set([...catalog.keys(), ...executors]))}
@@ -290,7 +285,8 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
                       cand.counts.mcp +
                       cand.counts.hooks +
                       cand.counts.profiles +
-                      cand.counts.instructions;
+                      cand.counts.instructions +
+                      (cand.counts.commands ?? 0);
                     const selected = selectedNames.has(cand.name);
                     return (
                       <WizardOptionCard
@@ -309,7 +305,13 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
                           />
                         }
                         title={`${cand.title} (${cand.format})`}
-                        description={cand.description || cand.subpath}
+                        description={
+                          <>
+                            <span>{cand.description || cand.subpath}</span>
+                            <PluginComponents components={cand.components} executors={executors} />
+                          </>
+                        }
+                        disabled={!pluginAvailable(cand)}
                         badge={cand.alreadyInstalled ? t("library.nativeSync.inLibraryTag") : undefined}
                         meta={t("library.plugins.itemsCount", { count: total })}
                         onSelect={() =>
@@ -438,6 +440,7 @@ export function PluginsSection({
   const overlays = useOverlays();
   const scope = useLibraryScope();
   const library = useHostTree((s) => s.library);
+  const workspaces = useHostTree((s) => s.workspaces);
   const [busyName, setBusyName] = useState<string | null>(null);
   const [expandedPlugin, setExpandedPlugin] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -571,11 +574,57 @@ export function PluginsSection({
     );
   };
 
-  const togglePlugin = async (p: LibraryPluginEntry) => {
-    if (!host.client.libraryPluginToggle) return;
-    setBusyName(p.name);
+  const changePlugin = async (p: LibraryPluginEntry, action: PluginChange["action"]) => {
+    const change = host.client.libraryPluginChange;
+    if (!change) {
+      api.overlays.toast(t("library.organize.upgrade"), { kind: "info" });
+      return;
+    }
+    const name = p.name;
+    setBusyName(action === "update" ? `upd:${name}` : action === "remove" ? `rm:${name}` : name);
     try {
-      await host.client.libraryPluginToggle(p.name, !p.disabled);
+      const plan = await change({ name, action });
+      if (plan.status === "unchanged") {
+        await loadAll();
+        return;
+      }
+      const edited = plan.bundleEdited || [...plan.changes, ...(plan.commandChanges ?? [])].some((row) => row.edited);
+      const replace = edited && (action === "update" || action === "remove");
+      const agreed = await overlays.confirm({
+        title: t("library.component.review"),
+        danger: replace || action === "remove",
+        ok: replace ? t("library.skill.replaceEdits") : t(`library.component.${action}`),
+        body: (
+          <div className="lib-review-update">
+            <strong>
+              {name} · {plan.before ?? "—"} → {plan.after ?? "—"}
+            </strong>
+            <span>
+              {p.workspaceId
+                ? (workspaces.find((w) => w.id === p.workspaceId || w.id.endsWith(`~${p.workspaceId}`))?.name ??
+                  p.workspaceId)
+                : t("library.scope.global")}{" "}
+              · {p.executors?.join(" · ")}
+            </span>
+            {edited ? <div className="notice">{t("library.component.edited")}</div> : null}
+            {plan.changes.map((row) => (
+              <div key={row.kind + row.name}>
+                {t(`library.component.${row.action}`)} · {row.name}
+                {row.approvalReset ? ` · ${t("library.component.approval")}` : ""}
+              </div>
+            ))}
+            {plan.commandChanges?.map((row) => (
+              <div key={row.name}>
+                {t(`library.component.${row.action}`)} · /{row.name}
+              </div>
+            ))}
+            <PluginComponents components={p.components} />
+          </div>
+        ),
+      });
+      if (!agreed) return;
+      const result = await change({ name, action, version: plan.version, ...(replace ? { replaceLocal: true } : {}) });
+      if (result.status === "preview") throw Error(t("library.organize.unconfirmed"));
       await loadAll();
       onRefreshNative();
     } catch (err) {
@@ -584,42 +633,9 @@ export function PluginsSection({
       setBusyName(null);
     }
   };
-
-  const updatePlugin = async (p: LibraryPluginEntry) => {
-    if (!host.client.libraryPluginUpdate) return;
-    setBusyName(`upd:${p.name}`);
-    try {
-      await host.client.libraryPluginUpdate(p.name);
-      api.overlays.toast(t("library.plugins.updated", { name: p.name }), { kind: "ok" });
-      await loadAll();
-      onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
-      setBusyName(null);
-    }
-  };
-
-  const removePlugin = async (p: LibraryPluginEntry) => {
-    if (!host.client.libraryPluginRemove) return;
-    const ok = await overlays.confirm({
-      title: t("library.remove"),
-      body: p.name,
-      danger: true,
-    });
-    if (!ok) return;
-    setBusyName(`rm:${p.name}`);
-    try {
-      await host.client.libraryPluginRemove(p.name);
-      api.overlays.toast(t("library.plugins.removed", { name: p.name }), { kind: "ok" });
-      await loadAll();
-      onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
-      setBusyName(null);
-    }
-  };
+  const togglePlugin = (p: LibraryPluginEntry) => changePlugin(p, p.disabled ? "enable" : "disable");
+  const updatePlugin = (p: LibraryPluginEntry) => changePlugin(p, "update");
+  const removePlugin = (p: LibraryPluginEntry) => changePlugin(p, "remove");
 
   const q = query.trim().toLowerCase();
   const shown = plugins.filter(
@@ -643,14 +659,19 @@ export function PluginsSection({
             <Icon name="globe" cls="xs" />
             <span>{t("library.section.market")}</span>
           </button>
-          <button type="button" className="btn primary" onClick={openImport} disabled={!scope.isGlobal}>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={openImport}
+            disabled={!scope.isGlobal && !nativeStatus?.full?.supportsScopedPlugins}
+          >
             <Icon name="plus" cls="sm" />
             <span>{t("library.plugins.import")}</span>
           </button>
         </div>
       </div>
 
-      {!scope.isGlobal ? (
+      {!scope.isGlobal && !nativeStatus?.full?.supportsScopedPlugins ? (
         <div className="notice" role="status">
           {t("library.market.pluginScope")}{" "}
           <button type="button" className="btn xs" onClick={() => scope.setScope("global")}>
@@ -661,7 +682,7 @@ export function PluginsSection({
       <LibraryTopChrome
         query={query}
         onQueryChange={setQuery}
-        showScope={false}
+        showScope
         nativeStatus={nativeStatus}
         unmanagedCount={unmanagedSummary.totalActionable}
         onOpenBringIn={() => onOpenNativeSync("inventory")}
@@ -674,11 +695,18 @@ export function PluginsSection({
       ) : shown.length > 0 ? (
         <ul className="library-rows">
           {shown.map((p) => {
-            const total = p.counts.skills + p.counts.mcp + p.counts.hooks + p.counts.profiles + p.counts.instructions;
+            const total =
+              (p.counts.commands ?? 0) +
+              p.counts.skills +
+              p.counts.mcp +
+              p.counts.hooks +
+              p.counts.profiles +
+              p.counts.instructions;
             const bundledEntries = entriesByPlugin.get(p.name) ?? [];
             const expanded = expandedPlugin === p.name;
             const countSummary = [
               p.description,
+              p.counts.commands ? t("library.component.commands", { count: p.counts.commands }) : null,
               p.counts.skills ? t("library.plugins.countSkills", { count: p.counts.skills }) : null,
               p.counts.mcp ? t("library.plugins.countMcp", { count: p.counts.mcp }) : null,
               p.counts.profiles ? t("library.plugins.countProfiles", { count: p.counts.profiles }) : null,
@@ -703,9 +731,9 @@ export function PluginsSection({
                     <button
                       type="button"
                       className="library-entry"
-                      aria-expanded={bundledEntries.length > 0 ? expanded : undefined}
+                      aria-expanded={total > 0 ? expanded : undefined}
                       onClick={() => {
-                        if (bundledEntries.length > 0) setExpandedPlugin(expanded ? null : p.name);
+                        if (total > 0) setExpandedPlugin(expanded ? null : p.name);
                       }}
                     >
                       <LibraryItemIcon
@@ -737,7 +765,7 @@ export function PluginsSection({
                     </button>
                   </div>
                   <div className="acts lib-row-actions">
-                    {bundledEntries.length > 0 ? (
+                    {total > 0 ? (
                       <button
                         type="button"
                         className="btn xs ghost"
@@ -771,12 +799,13 @@ export function PluginsSection({
                   </div>
                 </div>
 
-                {expanded && bundledEntries.length > 0 ? (
+                {expanded && total > 0 ? (
                   <div className="lib-detail-drawer lib-plugin-contents">
                     <div className="lib-subhead">
                       <span className="dim">{t("library.plugins.inspectContents")}</span>
-                      <span className="orch-pill is-muted num">{bundledEntries.length}</span>
+                      <span className="orch-pill is-muted num">{total}</span>
                     </div>
+                    <PluginComponents components={p.components} />
                     <div className="lib-plugin-contents-list">
                       {bundledEntries.map((entry) => (
                         <button

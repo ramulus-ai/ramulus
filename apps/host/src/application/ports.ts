@@ -371,6 +371,8 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   library(): LibraryEntry[];
   libraryEntry(id: string): LibraryEntry | null;
   saveLibraryEntry(entry: LibraryEntry): void;
+  afterRollback?(effect: () => void): void;
+  skillRevision?(entryId: string, revision: number): SkillRevision | null;
   deleteLibraryEntry(id: string): void;
   libraryEntryRevision(entryId: string, revision: number): LibraryResource | null;
   saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource): void;
@@ -550,3 +552,10 @@ export interface AgentRuntimeStore extends UnitOfWork, WorkspaceReader, AgentRec
 export interface ExecutorEventStore extends UnitOfWork {
   executorsChanged(event: Omit<Extract<HostEvent, { type: "executors.updated" }>, "seq">): void;
 }
+
+/** Private archive descriptor. Never expose the original source or Host paths through revision lists. */
+export type SkillRevision = {
+  digest: string;
+  count: number;
+  origin?: LibraryEntry["origin"];
+};

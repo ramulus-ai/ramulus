@@ -11,7 +11,9 @@ export class ViewerBacklog {
   }
 
   catchUp(now: number, first: number, next: number | undefined, interval: number): boolean {
-    if (next === undefined || now - next < interval / 5) this.ahead = 0;
+    // A decoder running slightly ahead of vsync can still deliver the next
+    // pair a tick late. Require half a refresh of sustained headroom.
+    if (next === undefined || now - next < interval / 2) this.ahead = 0;
     else this.ahead++;
     const age = now - first;
     // Correct at most once a second during normal playback. Never hold an

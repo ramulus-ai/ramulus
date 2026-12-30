@@ -925,6 +925,7 @@ export async function executeAgentFork(
           ...(forked.graphLaunchMode ? { graphLaunchMode: forked.graphLaunchMode } : {}),
           ...(resolvedRosterSummary ? { resolvedRosterSummary } : {}),
           activeInstructionSetId: settings.activeInstructionSetId,
+          instructionSets: settings.instructionSets,
           resolveRevision: (entryId, rev) => repo.libraryEntryRevision?.(entryId, rev) ?? null,
           ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
           ...(forked.builtinSkills ? { builtinSkillsPolicy: forked.builtinSkills } : {}),

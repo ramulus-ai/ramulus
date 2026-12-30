@@ -2,6 +2,38 @@ import { encodeBrowserFrame } from "@ramulus/core";
 import { expect, it, vi } from "vitest";
 import { browserLiveFrames } from "./live-frames.ts";
 
+it("keeps an idle direct viewer alive without repeating its last picture or queuing heartbeats", async () => {
+  vi.useFakeTimers();
+  const stream = browserLiveFrames(
+    new AbortController().signal,
+    async (push) => {
+      push({ dataBase64: "AQ==", mime: "image/jpeg", width: 100, height: 100, timestamp: 1 });
+      return () => {};
+    },
+    () => () => {},
+    () => true,
+    false,
+  );
+  const reader = stream.getReader();
+  try {
+    expect((await reader.read()).value).toHaveLength(9);
+    const beat = vi.fn();
+    void reader.read().then(beat);
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(beat).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(beat).toHaveBeenCalledWith({ value: new Uint8Array(8), done: false });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await reader.read()).value).toEqual(new Uint8Array(8));
+    void reader.read().then(beat);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(beat).toHaveBeenCalledOnce();
+  } finally {
+    await reader.cancel();
+    vi.useRealTimers();
+  }
+});
+
 it("reports replaced captures and disposes a late subscription after cancellation", async () => {
   const unregister = vi.fn();
   const remove = vi.fn();

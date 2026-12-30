@@ -83,7 +83,6 @@ import {
   type Receipt,
   type RouteKind,
   Routes,
-  resolveLibraryTarget,
   resolvePerformanceFlags,
   type Schedule,
   type SlashCommand,
@@ -2433,7 +2432,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
         for (const item of payload.entries) revisions.set(item.entryId, item.revision);
       } else if ("entryIds" in payload) {
         for (const id of payload.entryIds) revisions.set(id, payload.revisions?.[id]);
-      } else revisions.set(payload.entryId, undefined);
+      } else revisions.set(payload.entryId, payload.revision);
       return {
         commandId,
         treeChanged: true,
@@ -2455,13 +2454,8 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
             let next: LibraryEntry;
             if ("entryIds" in payload) {
               const target = { workspaceId: payload.workspaceId, executor: payload.executor };
-              const same =
-                resolveLibraryTarget({ targets: entry.targets }, target.workspaceId, target.executor).enabled ===
-                payload.enabled;
-              next =
-                !payload.inherit && same
-                  ? entry
-                  : { ...entry, targets: changeLibraryTarget(entry.targets, target, payload.enabled, payload.inherit) };
+              const targets = changeLibraryTarget(entry.targets, target, payload.enabled, payload.inherit);
+              next = targets === entry.targets ? entry : { ...entry, targets };
             } else if ("change" in payload) {
               next = editLibraryEntry(entry, payload.change);
             } else {
@@ -2488,7 +2482,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
         apply(s) {
           const idx = s.library.findIndex((entry) => entry.id === payload.entryId);
           const entry = s.library[idx];
-          if (!entry) return s;
+          if (!entry || (payload.revision !== undefined && payload.revision !== entry.revision)) return s;
           const targets =
             "changes" in payload
               ? payload.changes.reduce(
@@ -2502,6 +2496,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
                   entry.targets,
                 )
               : changeLibraryTarget(entry.targets, payload.target, payload.enabled, payload.inherit);
+          if (targets === entry.targets) return s;
           const library = s.library.slice();
           library[idx] = { ...entry, targets };
           return { ...s, library };
@@ -2898,6 +2893,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   const companionLoadingOlder = new Map<string, CompanionPageRead>();
   const companionLoadingNewer = new Map<string, CompanionPageRead>();
   const companionDetailReads = new Map<string, { draftChanged: boolean }>();
+  const companionConfigReads = new Map<string, AbortController>();
   const companionMemoryReads = new Map<string, Promise<CompanionMemoryOverview | null>>();
   // A Talk view, inspector and turn details can all mount on the same frame.
   // Share overlapping reads and overlay the durable events observed while each GET is in flight.
@@ -4853,6 +4849,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return;
     }
     companionDetailReads.clear();
+    for (const read of companionConfigReads.values()) read.abort();
+    companionConfigReads.clear();
     companionMemoryReads.clear();
     for (const timer of awaitingCompanionEcho.values()) clearTimeout(timer);
     awaitingCompanionEcho.clear();
@@ -5320,11 +5318,34 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         invalidateResource("slashCommands");
         break;
       case "library.upserted":
-      case "library.removed":
-      case "bindings.updated":
-        if (e.type === "library.removed" || (e.type === "library.upserted" && e.entry.resource.kind === "skill")) {
+      case "library.removed": {
+        const id = e.type === "library.upserted" ? e.entry.id : e.entryId;
+        const before = prev.library.find((entry) => entry.id === id);
+        const after = e.type === "library.upserted" ? e.entry : undefined;
+        // A removal can arrive before the deferred Library snapshot tells us the entry kind.
+        const kind = (after ?? before)?.resource.kind;
+        if (!kind || kind === "profile") invalidateResource("library:profiles");
+        if (!kind || kind === "suite") invalidateResource("library:suites");
+        if (!kind || kind === "skill") {
           invalidateResource("library:skills");
+          // The Host overlays active Skills by name. Changing a managed Skill's targets
+          // can change its revision, but cannot change which built-ins are visible.
+          if (
+            !before ||
+            !after ||
+            before.resource.name !== after.resource.name ||
+            !!(before.disabled || before.offHere) !== !!(after.disabled || after.offHere) ||
+            (before.resource.kind === "skill" && before.resource.source === "builtin") ||
+            (after.resource.kind === "skill" && after.resource.source === "builtin")
+          ) {
+            invalidateResource("library:builtinSkills");
+          }
         }
+        invalidateResource("slashCommands");
+        invalidateResource("agentContextDetail:");
+        break;
+      }
+      case "bindings.updated":
         invalidateResource("slashCommands");
         invalidateResource("agentContextDetail:");
         break;
@@ -6627,6 +6648,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               ) {
                 if (e.type === "companion.removed") {
                   cancelCompanionReads(e.companionId);
+                  companionConfigReads.get(e.companionId)?.abort();
+                  companionConfigReads.delete(e.companionId);
                   companionMemoryReads.delete(e.companionId);
                   companionTurnReads.delete(e.companionId);
                   companionWorkerReads.delete(e.companionId);
@@ -8828,13 +8851,25 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     loadOlderCompanionMessages,
     loadNewerCompanionMessages,
     async loadCompanionConfig(companionId) {
-      if (!client.companion) return null;
-      const cfg = await client.companion.get(companionId);
-      set(
-        { ...state, companionConfigs: { ...(state.companionConfigs ?? {}), [companionId]: cfg } },
-        { companionIds: [companionId], treeChanged: false },
-      );
-      return cfg;
+      if (disposed || !client.companion) return null;
+      const before = state.companionConfigs?.[companionId];
+      const read = new AbortController();
+      companionConfigReads.get(companionId)?.abort();
+      companionConfigReads.set(companionId, read);
+      try {
+        const cfg = await client.companion.get(companionId, read.signal);
+        // A retry or a configuration event may have overtaken this snapshot.
+        if (read.signal.aborted || disposed) return null;
+        const current = state.companionConfigs?.[companionId];
+        if (current !== before) return current ?? null;
+        set(
+          { ...state, companionConfigs: { ...(state.companionConfigs ?? {}), [companionId]: cfg } },
+          { companionIds: [companionId], treeChanged: false },
+        );
+        return cfg;
+      } finally {
+        if (companionConfigReads.get(companionId) === read) companionConfigReads.delete(companionId);
+      }
     },
     async loadCompanionMatters(companionId) {
       const api = client.companion;

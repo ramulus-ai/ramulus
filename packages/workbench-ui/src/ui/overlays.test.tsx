@@ -110,6 +110,32 @@ describe("Dialog focus recovery", () => {
 });
 
 describe("Tooltip anchors", () => {
+  it("does not rearm a tooltip when a drag crosses children of its anchor", () => {
+    mountOverlays();
+    render(
+      <button type="button" draggable data-tip="Workspace path">
+        <span>Workspace</span>
+      </button>,
+    );
+    const label = screen.getByText("Workspace");
+    const row = screen.getByRole("button", { name: "Workspace" });
+    fireEvent.pointerOver(row, { pointerType: "mouse" });
+    fireEvent.pointerDown(row, { pointerType: "mouse", buttons: 1 });
+    fireEvent.pointerOver(label, { pointerType: "mouse", buttons: 1 });
+    fireEvent.mouseOver(row, { buttons: 1 });
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    fireEvent.pointerUp(row, { pointerType: "mouse" });
+    fireEvent.pointerOver(label, { pointerType: "mouse" });
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(screen.getByRole("tooltip").textContent).toBe("Workspace path");
+  });
+
   it("clears pending and visible tooltips when a nested scroll moves their anchor", () => {
     mountOverlays();
     const { container } = render(

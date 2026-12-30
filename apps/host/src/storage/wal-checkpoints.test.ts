@@ -1,6 +1,9 @@
+import { once } from "node:events";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { expect, it, vi } from "vitest";
 import { openDb } from "./db.ts";
@@ -69,6 +72,31 @@ it("checks WAL in the background and retries when a reader releases its snapshot
     reader.close();
     writer.close();
     await worker?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("survives a short exclusive lock while opening the checkpoint connection", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ramulus-wal-reopen-"));
+  const file = join(dir, "host.db");
+  const writer = new Database(file);
+  writer.pragma("locking_mode = EXCLUSIVE");
+  writer.pragma("journal_mode = WAL");
+  writer.exec("CREATE TABLE reopen(id INTEGER)");
+  const worker = new Worker(new URL("./wal-checkpoint-worker.ts", import.meta.url), { workerData: file });
+  try {
+    const ready = once(worker, "message");
+    void ready.catch(() => {});
+    await once(worker, "online");
+    await sleep(140);
+    writer.close();
+    await expect(ready).resolves.toEqual(["ready"]);
+    const closed = once(worker, "exit");
+    worker.postMessage("close");
+    await expect(closed).resolves.toEqual([0]);
+  } finally {
+    await worker.terminate();
+    if (writer.open) writer.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

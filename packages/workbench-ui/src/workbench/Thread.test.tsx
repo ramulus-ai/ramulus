@@ -58,9 +58,9 @@ describe("turn summaries while reading", () => {
     text: id,
     streaming: false,
   }));
-  const timeline = buildEntries([turn], items);
-  const projected = collapseCompletedWork(timeline);
-  function setup(done = false, el: HTMLDivElement | null = null) {
+  function setup(done = false, el: HTMLDivElement | null = null, data = items) {
+    const timeline = buildEntries([turn], data);
+    const projected = collapseCompletedWork(timeline);
     const ui = createUiStore(null);
     const scrollRef = { current: el };
     function Rows({ settled, tail }: { settled: boolean; tail: boolean }) {
@@ -99,6 +99,47 @@ describe("turn summaries while reading", () => {
     el.scrollTop = 400;
     fireEvent.scroll(el);
     expect(container.textContent).toBe("work:active answer");
+  });
+  it.each(["proc:first", "compact:note", "proc:next-first"])("defers the whole summary while reading %s", (id) => {
+    const note: Item = {
+      kind: "note",
+      id: "note",
+      turnId: turn.id,
+      agentId: turn.agentId,
+      createdAt: 2400,
+      order: 2,
+      text: "Context compacted: Current task",
+    };
+    const { container, show, choose } = setup(false, null, [
+      ...items.slice(0, 2),
+      note,
+      ...items.map((item, index) => ({ ...item, id: `next-${item.id}`, order: index + 3 })),
+    ]);
+    choose(id, true);
+    expect(show(true)).toBe("proc:first note proc:next-first next-answer");
+    choose(id, false);
+    expect(container.textContent).toBe("work:active next-answer");
+  });
+  it("keeps only the manually opened section visible across a separate checkpoint", () => {
+    const note: Item = {
+      kind: "note",
+      id: "note",
+      turnId: turn.id,
+      agentId: turn.agentId,
+      createdAt: 2400,
+      order: 2,
+      text: "Checkpoint saved",
+    };
+    const { container, show, choose } = setup(false, null, [
+      ...items.slice(0, 2),
+      note,
+      ...items.map((item, index) => ({ ...item, id: `next-${item.id}`, order: index + 3 })),
+    ]);
+    choose("proc:first", true);
+    expect(show(false)).toBe("proc:first note proc:next-first next-answer");
+    expect(show(true)).toBe("proc:first note work:active next-answer");
+    choose("proc:first", false);
+    expect(container.textContent).toBe("work:active:proc:first note work:active next-answer");
   });
   it("shows a history summary immediately even when restoring a detached bookmark", () => {
     const { container } = setup(true);
@@ -1518,6 +1559,9 @@ describe("Conversation stream surface", () => {
         expect(container.querySelector("[data-find-entry=tc1]")?.getAttribute("data-fresh")).toBe("true");
       } else {
         expect(container.querySelector(".proc-body")).toBeNull();
+        const summary = header.querySelector(".work-dur .shine");
+        expect(summary?.textContent).toBeTruthy();
+        expect(summary?.childElementCount).toBe(0);
       }
       // The settled phase holds briefly instead of flipping on every raw activity change.
       expect(container.querySelector(".live-mark .ti-think")).toBeTruthy();
@@ -1529,9 +1573,17 @@ describe("Conversation stream surface", () => {
       expect(container.querySelector(".live-activity")).toBe(activity);
       expect(container.querySelector(".live-mark")).toBe(iconSlot);
       expect(container.querySelector(".live-mark .ti-read")).toBeTruthy();
+      const idleItems = toolItems.map((it) => (it.kind === "tool_call" ? { ...it, status: "completed" as const } : it));
       if (!autoExpandToolGroups) {
-        expect(activity?.querySelector(".live-detail")?.textContent).toBe("src/workbench/Thread.tsx");
+        const detail = activity?.querySelector(".live-detail");
+        expect(detail?.textContent).toBe("src/workbench/Thread.tsx");
+        // The closed group leaves its detail in the strip until the whole action changes.
+        renderItems(idleItems);
+        act(() => vi.advanceTimersByTime(250));
+        expect(activity?.querySelector(".live-detail")).toBe(detail);
         fireEvent.click(header);
+        expect(activity?.querySelector(".live-detail")).toBeNull();
+        renderItems(toolItems);
         expect(header.parentElement?.hasAttribute("data-promoting")).toBe(false);
       }
       const toolRow = container.querySelector('.proc-body .tool-wrap[data-find-entry="tc1"]');
@@ -1545,7 +1597,6 @@ describe("Conversation stream surface", () => {
       const orbit = container.querySelector(".work-head .ti-cluster.is-live > .ti-orbit");
       const readIcon = iconSlot?.querySelector(".ti-read");
       expect(orbit).toBeTruthy();
-      const idleItems = toolItems.map((it) => (it.kind === "tool_call" ? { ...it, status: "completed" as const } : it));
       renderItems(idleItems);
       expect(container.querySelector(".work-head .ti-orbit")).toBe(orbit);
       expect(iconSlot?.querySelector(".ti-read")).toBe(readIcon);
@@ -1567,7 +1618,7 @@ describe("Conversation stream surface", () => {
       expect(container.querySelector(".live .ti-chrono-rotor")).toBeNull();
       const label = container.querySelector(".live .shine");
       expect(label?.textContent).toBe("正在思考");
-      expect(label?.querySelector('[aria-hidden="true"]')?.getAttribute("data-label")).toBe(label?.textContent);
+      expect(label?.childElementCount).toBe(0);
       act(() => {
         vi.advanceTimersByTime(1000);
       });
@@ -3334,7 +3385,7 @@ describe("Conversation stream surface", () => {
       id: "answer",
       agentId: agent.id,
       turnId: runningTurn.id,
-      order: 4,
+      order: 5,
       createdAt: 2600,
       kind: "agent_message" as const,
       text: "Done.",
@@ -3343,7 +3394,8 @@ describe("Conversation stream surface", () => {
     const completed = [
       ...items.slice(0, 2),
       { ...answer, id: "progress", order: 2, text: "Checking another file." },
-      { ...failedDiffTool, order: 3 },
+      { ...answer, kind: "note" as const, id: "compact", order: 3, text: "Context compacted: Preserved detail" },
+      { ...failedDiffTool, order: 4 },
       answer,
     ];
     const show = (find?: string) =>
@@ -3366,6 +3418,13 @@ describe("Conversation stream surface", () => {
     expect(finalHead.getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector('[data-msg-entry-id="answer"]')).toBeTruthy();
     expect(container.querySelector('[data-msg-entry-id="progress"]')).toBeNull();
+    expect(container.querySelector(".compact-note")).toBeNull();
+    show("compact");
+    expect(container.querySelectorAll(".turn-group")).toHaveLength(1);
+    expect(container.querySelector('.proc-body [data-find-entry="compact"]')?.getAttribute("data-find-hit")).toBe(
+      "active",
+    );
+    expect(container.querySelector(".compact-body")?.textContent).toContain("Preserved detail");
     show("progress");
     expect(container.querySelector('.proc-body [data-msg-entry-id="progress"]')?.getAttribute("data-find-hit")).toBe(
       "active",
@@ -3376,6 +3435,8 @@ describe("Conversation stream surface", () => {
     show();
     expect(finalHead.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelectorAll(".turn-group")).toHaveLength(1);
+    fireEvent.click(container.querySelector(".proc-body button.compact-pill")!);
+    expect(container.querySelector(".compact-body")?.textContent).toContain("Preserved detail");
     expect(container.querySelector(".proc-body .tool-detail .out")?.textContent).toContain("hunk mismatch");
 
     store.stop();

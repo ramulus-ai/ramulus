@@ -517,6 +517,7 @@ export class SlashCommandCatalogService {
       this.#repo.libraryAdoption(agent.id) ??
       adoptLibrary(this.#repo.library(), agent.workspaceId, agent.executor, {
         activeInstructionSetId: settings.activeInstructionSetId,
+        instructionSets: settings.instructionSets,
         resolveRevision: (entryId, rev) => this.#repo.libraryEntryRevision(entryId, rev),
       });
     const { auth, authKey } = this.#computeAuthKey(
@@ -578,6 +579,7 @@ export class SlashCommandCatalogService {
       (agent ? this.#repo.libraryAdoption(agent.id) : null) ??
       adoptLibrary(this.#repo.library(), workspaceId, executor, {
         activeInstructionSetId: settings.activeInstructionSetId,
+        instructionSets: settings.instructionSets,
         resolveRevision: (entryId, rev) => this.#repo.libraryEntryRevision(entryId, rev),
       });
     const now = this.#now();

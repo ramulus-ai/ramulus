@@ -1712,6 +1712,11 @@ function Tooltips() {
         el.dataset.tipFile ? 300 : 450,
       );
     };
+    const scheduleHover = (e: MouseEvent) => {
+      // Crossing child elements while dragging can re-arm a tooltip after pointerdown.
+      if (e.buttons) clear();
+      else schedule(e.target);
+    };
     const onPointerOver = (e: PointerEvent) => {
       alt = e.altKey;
       shift = e.shiftKey;
@@ -1724,7 +1729,7 @@ function Tooltips() {
       }
       lastPointerOverTarget = e.target;
       lastPointerOverAt = performance.now();
-      schedule(e.target);
+      scheduleHover(e);
     };
     const onMouseOver = (e: MouseEvent) => {
       // Guard against emulated mouseover fired by touch browsers after tap (including hybrid tablets)
@@ -1736,7 +1741,7 @@ function Tooltips() {
       if (e.target === lastPointerOverTarget && performance.now() - lastPointerOverAt < 16) {
         return;
       }
-      schedule(e.target);
+      scheduleHover(e);
     };
     const onPointerDown = (e: PointerEvent) => {
       if (e.pointerType === "touch") {

@@ -1,4 +1,4 @@
-import { type LibraryConsumers, resolveLibraryTarget, type Schedule } from "@ramulus/core";
+import { instructionSetOrder, type LibraryConsumers, resolveLibraryTarget, type Schedule } from "@ramulus/core";
 import { activeLibraryProfile } from "../agents/library-account.ts";
 import type { CommandStore } from "../ports.ts";
 
@@ -79,7 +79,7 @@ export function libraryConsumers(
     });
   }
   const plans: LibraryConsumers["schedules"] = [];
-  const activeSet = repo.librarySettings().activeInstructionSetId;
+  const settings = repo.librarySettings();
   for (const plan of schedules) {
     if (plan.deletedAt !== null) continue;
     const target = plan.target;
@@ -91,7 +91,8 @@ export function libraryConsumers(
       if (!assignment.enabled) continue;
       rev = revision(assignment.pinnedRevision);
       const content = rev && rev !== resource.revision ? repo.libraryEntryRevision(entryId, rev) : resource.resource;
-      if (content?.kind === "instruction" && (content.setId ?? "default") !== activeSet) continue;
+      if (content?.kind === "instruction" && !instructionSetOrder(settings, target.executor).includes(content))
+        continue;
     }
     if (rev)
       plans.push({

@@ -56,6 +56,7 @@ export {
   type MobileUpdateChannel,
   type MobileUpdateStatus,
   type MobileUpdates,
+  type OpenHtmlFileInput,
   type PlatformKind,
   type ResolvedWindowAppearance,
   type SaveClientFileInput,

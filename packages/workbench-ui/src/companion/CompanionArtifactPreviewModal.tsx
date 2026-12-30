@@ -134,7 +134,9 @@ export function classifyCompanionArtifactPreview(
   ) {
     return "csv";
   }
-  if (mime === "application/json" || ext === "json" || ext === "jsonl") return "json";
+  if (ext === "jsonl" || ext === "ndjson" || mime === "application/x-ndjson" || mime === "application/jsonl")
+    return "code";
+  if (mime === "application/json" || ext === "json") return "json";
   if (mime === "image/svg+xml" || mime.startsWith("text/") || CODE_EXTS.has(ext)) return "code";
   return "binary";
 }
@@ -171,12 +173,11 @@ export interface CompanionArtifactPreviewModalProps {
   onJumpToMessage?: ((messageId: string) => void) | undefined;
 }
 
-export function CompanionArtifactPreviewModal({
-  companionId,
-  artifact,
-  onClose,
-  onJumpToMessage,
-}: CompanionArtifactPreviewModalProps) {
+export function CompanionArtifactPreviewModal(props: CompanionArtifactPreviewModalProps) {
+  return <ArtifactPreview key={JSON.stringify([props.companionId, props.artifact?.artifactId])} {...props} />;
+}
+
+function ArtifactPreview({ companionId, artifact, onClose, onJumpToMessage }: CompanionArtifactPreviewModalProps) {
   const t = useT();
   const shell = useContext(ShellContext);
   const host = useHostStore();
@@ -245,12 +246,15 @@ export function CompanionArtifactPreviewModal({
           if (!host.client.companion) throw new Error("companion_client_unavailable");
           const cached = refresh ? undefined : visibleArtifactBlob(host, companionId, artifact.artifactId);
           const loaded =
-            cached ??
-            (await host.client.companion.artifact(companionId, artifact.artifactId, {
-              variant: "full",
-              signal: ac.signal,
-            }));
+            cached?.size === artifact.sizeBytes
+              ? cached
+              : await host.client.companion.artifact(companionId, artifact.artifactId, {
+                  variant: "full",
+                  expectedSize: artifact.sizeBytes,
+                  signal: ac.signal,
+                });
           if (!active || ac.signal.aborted) return;
+          if (loaded.size !== artifact.sizeBytes) throw new Error(t("file.error"));
           setBlob(loaded);
           if (typeof URL.createObjectURL === "function") {
             createdUrl = URL.createObjectURL(loaded);
@@ -326,7 +330,10 @@ export function CompanionArtifactPreviewModal({
   const loadFullArtifactBlob = async (): Promise<Blob | null> => {
     if (blob) return blob;
     if (host.client.companion) {
-      return host.client.companion.artifact(companionId, artifact.artifactId, { variant: "full" });
+      return host.client.companion.artifact(companionId, artifact.artifactId, {
+        variant: "full",
+        expectedSize: artifact.sizeBytes,
+      });
     }
     return null;
   };

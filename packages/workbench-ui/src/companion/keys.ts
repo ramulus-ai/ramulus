@@ -8,6 +8,7 @@
 // - companion-capabilities:<companionId> (Per-Companion Skills, MCP & Connectors)
 // - companion-settings:<companionId>     (Per-Companion & Host Defaults Settings)
 // - companion-studio:<companionId>       (Interactive Look & Color Studio)
+// - companion-workspace:<companionId>|<workspaceId> (Agents, files and changes)
 // - companion-turn:<companionId>|<turnId>(Full-Stage Turn Trace Inspector)
 // - companion-empty:none           (Welcome / Sanctuary empty tab when 0 Companions exist)
 // - file:companionfs_<companionId>:<path>(Reused Workbench FileView tab for <companionDir>)
@@ -30,8 +31,32 @@ const companionTriggersKey = (companionId: string) => `companion-triggers:${comp
 const companionMemoryKey = (companionId: string) => `companion-memory:${companionId}`;
 const companionCapabilitiesKey = (companionId: string) => `companion-capabilities:${companionId}`;
 const companionSettingsKey = (companionId: string) => `companion-settings:${companionId}`;
-const companionStudioKey = (companionId: string) => `companion-studio:${companionId}`;
+export const companionStudioKey = (companionId: string) => `companion-studio:${companionId}`;
 export const companionTurnKey = (companionId: string, turnId: string) => `companion-turn:${companionId}|${turnId}`;
+
+export const companionWorkspaceKey = (companionId: string, workspaceId: string) =>
+  `companion-workspace:${companionId}|${workspaceId}`;
+
+export function companionWorkspaceTarget(key: string) {
+  const [companionId, workspaceId] = keyArg(key).split("|");
+  return { companionId, workspaceId };
+}
+
+// A drop selects a preview in the existing Matters tab. Never change the
+// draft's conversation target or the current preview on a cancelled drag.
+export const companionMatterDropKey = (companionId: string, slug: string, workerId?: string) =>
+  `companion-matter:${companionId}|${slug}${workerId ? `|${workerId}` : ""}`;
+
+export function resolveCompanionDrop(api: ShellApi, key: string): string | null {
+  if (keyType(key) !== "companion-matter") return key;
+  const [companionId, slug, workerId] = keyArg(key).split("|");
+  if (!companionId || !slug || api.scope(undefined, "companion") !== `companion@${companionId}`) return null;
+  api.ui.getState().set((s) => ({
+    matterPreview: { ...s.matterPreview, [companionId]: slug },
+    companionWorkerTarget: workerId ? { companionId, matterId: slug, workerId } : null,
+  }));
+  return companionMattersKey(companionId);
+}
 
 const COMPANION_VIEW_TAB_TYPES = new Set([
   "companion-talk",
@@ -44,7 +69,12 @@ const COMPANION_VIEW_TAB_TYPES = new Set([
   "companion-studio",
 ]);
 
-const COMPANION_TAB_TYPES = new Set([...COMPANION_VIEW_TAB_TYPES, "companion-turn", "companion-empty"]);
+const COMPANION_TAB_TYPES = new Set([
+  ...COMPANION_VIEW_TAB_TYPES,
+  "companion-workspace",
+  "companion-turn",
+  "companion-empty",
+]);
 
 const BORROWED_WORKBENCH_TAB_TYPES = new Set([
   "agent",
@@ -106,13 +136,14 @@ export function companionTurnTarget(key: string): { companionId: string; turnId:
 export function companionIdOfTabKey(key: string): string | null {
   const type = keyType(key);
   if (type === "companion-empty") return null;
+  if (type === "companion-workspace") return companionWorkspaceTarget(key).companionId || null;
   if (type === "companion-turn") return companionTurnTarget(key).companionId || null;
   if (COMPANION_TAB_TYPES.has(type)) return keyArg(key) || null;
   if (type === "file") return parseCompanionFsWorkspaceId(fileWorkspaceId(key));
   return null;
 }
 
-function companionTabKeyForView(companionId: string, view: CompanionViewId): string {
+export function companionTabKeyForView(companionId: string, view: CompanionViewId): string {
   switch (view) {
     case "talk":
       return companionTalkKey(companionId);

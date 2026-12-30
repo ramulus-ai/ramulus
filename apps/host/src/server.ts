@@ -45,6 +45,7 @@ import {
   CloudClaimRequest,
   CloudDevicePollRequest,
   CloudLocalSessionRequest,
+  CloudSttTestRequest,
   CloudUnbindRequest,
   Command,
   type CompanionStreamPhase,
@@ -65,6 +66,7 @@ import {
   DataPortabilityRoutes,
   type DeviceGrant,
   DictationChunk,
+  DictationPreviewDiscard,
   DirectIceBatch,
   DirectOffer,
   decodeTerminalClientPacket,
@@ -81,6 +83,7 @@ import {
   GenuiPublishInput,
   type GitCloneProgressEvent,
   GlobalFileChange,
+  getCloudSttPreset,
   type HistoryIndexStreamEvent,
   HOST_MAINTENANCE_PATH,
   HostAccessRoutes,
@@ -95,6 +98,7 @@ import {
   HostWorktreeDiscoverySettingsUpdate,
   Id,
   IdentityRequest,
+  InstructionComposition,
   InviteCode,
   InviteRequest,
   isCompanionPrincipalReadOnly,
@@ -137,6 +141,7 @@ import {
   PluginChange,
   ProfileImportPreviewRequest,
   ProfileImportRequest,
+  ProjectApplyRequest,
   ProjectExportBundle,
   ProjectImportItemSpec,
   ProjectMcpSelection,
@@ -197,6 +202,7 @@ import {
   UserPreferencesDocument,
   UserPreferencesPatch,
   VOICE_CATALOG_ACCEPT,
+  VOICE_CLOUD_STT_ACCEPT,
   VOICE_KOKORO_ACCEPT,
   VOICE_VOCABULARY_ACCEPT,
   type VoiceConfig,
@@ -208,6 +214,7 @@ import {
   type WorkspaceChangesStreamEvent,
   type WorktreeDiscoveryStreamEvent,
 } from "@ramulus/core";
+import type { HangWatchdogHandle } from "@ramulus/host-service/hang-watchdog";
 import type { MaintenancePort } from "@ramulus/host-service/runtime";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -255,6 +262,7 @@ import {
   writeReviewedInstructions,
 } from "./application/library/native-sync/explicit-instructions.ts";
 import { previewProjectMcp } from "./application/library/native-sync/project-mcp-preview.ts";
+import { inspectSkillStorage } from "./application/library/skill-storage.ts";
 import { settingsConnections } from "./application/settings.ts";
 import { UsageError } from "./application/usage.ts";
 import { LEGACY_SESSION_COOKIE, SESSION_MAX_AGE } from "./auth.ts";
@@ -281,6 +289,7 @@ import {
   visibleSpec,
   visibleWorkspace,
 } from "./connections/scope.ts";
+import { compactConversationPage } from "./conversation-page.ts";
 import { checkCommandPolicy, checkRoutePolicy, emitHostAudit } from "./extensions/policy-guard.ts";
 import { registerHistoryRoutes } from "./history-routes.ts";
 import type { HostInstance } from "./host.ts";
@@ -315,6 +324,7 @@ import {
   unstageChanges,
 } from "./workspace/changes.ts";
 import { CheckpointError } from "./workspace/checkpoints.ts";
+import { fileRangeBody } from "./workspace/file-range-body.ts";
 import {
   createEntry,
   deleteEntry,
@@ -1242,6 +1252,7 @@ export function createApp(
   options: {
     relay?: boolean;
     agentSocket?: boolean;
+    hangWatchdog?: Pick<HangWatchdogHandle, "withBlockingCall"> | null;
     maintenance?: MaintenancePort;
     previousAsset?: (root: string, relative: string) => Promise<Buffer | null>;
   } = {},
@@ -1270,7 +1281,7 @@ export function createApp(
     const grant = grantOf(c);
     if (!grant || host.devices.check(c.req.header("authorization") ?? "", true)?.id !== grant.id)
       return fail(c, 401, "device_unauthorized", "Device authorization changed");
-    if (host.remoteAccess.isFreeRelayTier() || host.remoteAccess.natTraversalSignal.aborted)
+    if (host.remoteAccess.isFreeRelayTier(c.req.raw) || host.remoteAccess.natTraversalSignal.aborted)
       return fail(c, 403, "forbidden", "Relay resume unavailable");
   };
   const resolveStudioFile = (c: Context<HostEnv>, root: string, rel: string) => {
@@ -2067,7 +2078,7 @@ export function createApp(
       }
       c.set("access", { authorityId: grant.id, actorKind: "device", grant });
       if (relay) {
-        const metered = !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+        const metered = !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
         c.header("x-ramulus-relay-metered", metered ? "1" : "0");
       }
       c.header("cache-control", "no-store");
@@ -2183,6 +2194,10 @@ export function createApp(
           ? host.devices.check(authorization, relay)
           : null;
       const sessionOk = Boolean(grant);
+      // The cost of an authenticated WSS registration is independent of
+      // consent to negotiate Direct. Keep this out of public probes.
+      if (relay && sessionOk && c.env?.relayPeer && !isDirectPeerRequest(c.req.raw))
+        c.header("x-ramulus-relay-metered", host.remoteAccess.isFreeRelayTier(c.req.raw) ? "1" : "0");
       const shareRoutes = c.req.query("routes") === "1";
       const origin =
         shareRoutes && grant?.paths.includes("tailscale") ? host.devices.tailscaleHttpsOrigin() : undefined;
@@ -2226,7 +2241,7 @@ export function createApp(
           ? {
               relayCapabilities: {
                 muxPing: true,
-                ...(natAllowed && !host.remoteAccess.isFreeRelayTier() ? { unmeteredReprDigest: true } : {}),
+                ...(natAllowed && !host.remoteAccess.isFreeRelayTier(c.req.raw) ? { unmeteredReprDigest: true } : {}),
                 eventsSnapshot: true,
                 terminalDuplex: true,
                 ...(c.env?.relayPeer?.noiseIk ?? {}),
@@ -3775,6 +3790,11 @@ export function createApp(
     });
   });
 
+  app.get(Routes.librarySkillStorage, async (c) => {
+    if (!settingsActor(c).operator) return fail(c, 403, "human_only", "Local operator required");
+    c.header("cache-control", "no-store");
+    return c.json(await inspectSkillStorage(host.skillStore, repo.skillHistoryReferences(), c.req.raw.signal));
+  });
   app.get("/api/library/consumers/:id", (c) => {
     if (!settingsActor(c).operator) return fail(c, 403, "human_only", "Local operator required");
     c.header("cache-control", "no-store");
@@ -4157,6 +4177,37 @@ export function createApp(
     return c.json(status);
   });
 
+  app.post(Routes.librarySkillRevisionExport, limitBody(8192), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    const input = z
+      .strictObject({
+        entryId: z.string().min(1),
+        revision: z.number().int().positive(),
+        parent: z.string().trim().min(1),
+      })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Provide entryId, revision and parent folder");
+    try {
+      const { entryId, revision, parent } = input.data;
+      return c.json(host.skillsSource.exportRevision(entryId, revision, parent));
+    } catch (err) {
+      return fail(c, 400, "export_failed", err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  app.post(Routes.libraryProjectSkillComparison, limitBody(2048), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    c.header("cache-control", "no-store");
+    const input = z
+      .strictObject({ problemId: z.string().min(1).max(160) })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Provide a current project conflict ID");
+    const diff = host.projectSync.compareProjectSkill(input.data.problemId);
+    return diff ? c.json(diff) : fail(c, 409, "library_changed", "The project comparison changed. Review again.");
+  });
+
   app.post(Routes.libraryNativeSyncResolve, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
@@ -4367,15 +4418,32 @@ export function createApp(
     if (!preview) return fail(c, 400, "unsupported", "Unavailable project target");
     return c.json(preview);
   });
+  app.post(Routes.libraryCommandDiscovery, async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    c.header("cache-control", "no-store");
+    const parsed = z
+      .strictObject({ workspaceId: z.string().min(1).nullable() })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid workspace");
+    return c.json(host.nativeSync.discoverCommands(parsed.data.workspaceId));
+  });
   app.post(Routes.libraryInstructionSetPreview, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
     c.header("cache-control", "no-store");
-    const parsed = z.object({ setId: z.string().min(1).max(64) }).safeParse(await c.req.json().catch(() => null));
+    const parsed = z
+      .object({ setId: z.string().min(1).max(64), composition: InstructionComposition.optional() })
+      .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid instruction set");
     if (!host.repo.librarySettings().instructionSets.some((s) => s.id === parsed.data.setId))
       return fail(c, 409, "library_changed", "Instruction set no longer available");
-    return c.json(host.nativeSync.instructionSetPreview(parsed.data.setId));
+    try {
+      return c.json(host.nativeSync.instructionSetPreview(parsed.data.setId, parsed.data.composition));
+    } catch (e) {
+      if (e instanceof CommandError) return fail(c, 409, "library_changed", e.message);
+      throw e;
+    }
   });
 
   app.post(Routes.libraryMcpCheck, async (c) => {
@@ -4698,6 +4766,7 @@ export function createApp(
         replaceExisting: z.boolean().optional(),
         linkLocal: z.boolean().optional(),
         coexistOnConflict: z.boolean().optional(),
+        reviewVersions: z.array(z.string().max(80)).max(500).optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
       })
       .safeParse(await c.req.json().catch(() => null));
@@ -4710,6 +4779,7 @@ export function createApp(
         ...(body.data.targets !== undefined ? { targets: body.data.targets } : {}),
         ...(body.data.replaceExisting !== undefined ? { replaceExisting: body.data.replaceExisting } : {}),
         ...(body.data.linkLocal !== undefined ? { linkLocal: body.data.linkLocal } : {}),
+        ...(body.data.reviewVersions ? { reviewVersions: body.data.reviewVersions } : {}),
         ...(body.data.coexistOnConflict !== undefined ? { coexistOnConflict: body.data.coexistOnConflict } : {}),
         operationId: body.data.operationId,
         signal: c.req.raw.signal,
@@ -4732,19 +4802,28 @@ export function createApp(
     if (denied) return denied;
     const body = z
       .object({
-        entryId: z.string().min(1),
+        previewEntryId: z.string().min(1).optional(),
+        entryId: z.string().min(1).optional(),
         replaceEdits: z.boolean().optional(),
+        preview: z.boolean().optional(),
+        reviewVersion: z.string().max(80).optional(),
+        expectedRevision: z.number().int().positive().optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return fail(c, 400, "invalid", "Provide entryId");
+    const id = body.data.previewEntryId ?? body.data.entryId;
+    if (!id) return fail(c, 400, "invalid", "Provide entryId");
     try {
-      const res = await host.skillsSource.applyUpdate(body.data.entryId, {
+      const res = await host.skillsSource.applyUpdate(id, {
+        ...(body.data.previewEntryId || body.data.preview ? { preview: true } : {}),
+        ...(body.data.reviewVersion ? { reviewVersion: body.data.reviewVersion } : {}),
         ...(body.data.replaceEdits ? { replaceEdits: true } : {}),
+        ...(body.data.expectedRevision ? { expectedRevision: body.data.expectedRevision } : {}),
         operationId: body.data.operationId,
         signal: c.req.raw.signal,
       });
-      host.onLibraryChanged();
+      if (res.updated) host.onLibraryChanged();
       return c.json(res);
     } catch (err) {
       return fail(c, 400, "update_failed", err instanceof Error ? err.message : String(err));
@@ -4902,11 +4981,22 @@ export function createApp(
   app.post("/api/library/projects/:workspaceId/apply", limitBody(2 * 1024 * 1024), async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
-    const body = ProjectExportBundle.safeParse(await c.req.json().catch(() => null));
+    const json = await c.req.json().catch(() => null);
+    const request = ProjectApplyRequest.safeParse(json);
+    if (request.success) {
+      try {
+        const result = host.projectSync.reviewProject(c.req.param("workspaceId"), request.data);
+        if (result.applied) host.onLibraryChanged();
+        return c.json(result);
+      } catch (error) {
+        return fail(c, 409, "project_apply_failed", error instanceof Error ? error.message : String(error));
+      }
+    }
+    const body = ProjectExportBundle.safeParse(json);
     if (!body.success) return fail(c, 400, "invalid", body.error.issues[0]?.message ?? "Invalid project bundle");
     try {
       const res = host.projectSync.applyProject(c.req.param("workspaceId"), body.data);
-      host.onLibraryChanged();
+      if (res.applied) host.onLibraryChanged();
       return c.json(res);
     } catch (err) {
       return fail(c, 400, "project_apply_failed", err instanceof Error ? err.message : String(err));
@@ -4985,6 +5075,8 @@ export function createApp(
       .object({
         source: z.string().trim().min(1),
         names: z.array(z.string().min(1)).optional(),
+        reviewVersions: z.array(z.string().length(64)).min(1).max(512).optional(),
+        workspaceId: z.string().min(1).optional(),
         executors: z.array(ExecutorId).optional(),
         replaceExisting: z.boolean().optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
@@ -4994,7 +5086,9 @@ export function createApp(
     try {
       const res = await host.libraryPlugins.install({
         source: body.data.source,
+        ...(body.data.workspaceId ? { workspaceId: body.data.workspaceId } : {}),
         ...(body.data.names ? { names: body.data.names } : {}),
+        ...(body.data.reviewVersions ? { reviewVersions: body.data.reviewVersions } : {}),
         ...(body.data.executors ? { executors: body.data.executors } : {}),
         ...(body.data.replaceExisting ? { replaceExisting: true } : {}),
         operationId: body.data.operationId,
@@ -6286,7 +6380,7 @@ export function createApp(
     c.header("cache-control", "no-store");
     const env = host.runtimeManager.resolveEnv();
     const ops = nativeOperations(host.runtimeManager);
-    const report = await inventory(env, ops.instance, c.req.raw.signal);
+    const report = await inventory(env, ops.instance, c.req.raw.signal, c.req.query("apple") === "1");
     ops.screens.remember(env, report.devices);
     return c.json(report);
   });
@@ -6494,7 +6588,7 @@ export function createApp(
       }
     }
 
-    const payload = repo.db.transaction(() => {
+    const readConversation = repo.db.transaction(() => {
       const currentSeq = repo.lastSeq();
       if (
         aroundTurn === undefined &&
@@ -6603,7 +6697,17 @@ export function createApp(
       }
       if (scopedAgent) page = { ...page, turns: page.turns.map(turnWithoutAccounts) };
       const includePendingFollowUps = beforeTurn === undefined && !page.hasNewer;
-      let items = projectReadItems(
+      if (compact && maxBytes !== undefined && page.turns.length > 1) {
+        const slice = compactConversationPage(host, id, page, anchor, maxBytes, includePendingFollowUps);
+        const preSerializedBody =
+          `{"agentId":${JSON.stringify(id)},"turns":[${slice.turnJson.join(",")}],"items":[${slice.itemJson.join(",")}]` +
+          (includeAgent ? `,"agent":${JSON.stringify(agent)}` : "") +
+          `,"hasMore":${slice.hasMore},"oldestTurnIndex":${JSON.stringify(slice.oldestTurnIndex)}` +
+          `,"hasNewer":${slice.hasNewer},"newestTurnIndex":${JSON.stringify(slice.newestTurnIndex)}` +
+          `,"seq":${currentSeq}}`;
+        return { preSerializedBody, seq: currentSeq };
+      }
+      const items = projectReadItems(
         host.runtimeItemsForTurns(
           id,
           page.turns.map((t) => t.id),
@@ -6611,102 +6715,24 @@ export function createApp(
         ),
         { compact },
       );
-      let preSerializedBody: string | null = null;
-      if (compact && maxBytes !== undefined && page.turns.length > 1) {
-        // Serialize each item and turn once to measure UTF-8 byte sizes, then reuse those strings
-        // for the HTTP response instead of letting `c.json()` run a second full `JSON.stringify`.
-        const itemJson = items.map((item) => JSON.stringify(item));
-        const turnJson = page.turns.map((turn) => JSON.stringify(turn));
-        const bytesByTurn = new Map<string, number>();
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          const raw = itemJson[i];
-          if (!item || raw === undefined) continue;
-          bytesByTurn.set(item.turnId, (bytesByTurn.get(item.turnId) ?? 0) + Buffer.byteLength(raw));
-        }
-        const sizes = page.turns.map(
-          (turn, idx) => Buffer.byteLength(turnJson[idx] ?? "") + (bytesByTurn.get(turn.id) ?? 0),
-        );
-        let start = anchor;
-        let end = anchor;
-        let remaining = maxBytes - (sizes[anchor] ?? 0);
-        while (remaining > 0) {
-          const older = sizes[start - 1] ?? Infinity;
-          const newer = sizes[end + 1] ?? Infinity;
-          if (older > remaining && newer > remaining) break;
-          if (older <= remaining && (newer > remaining || anchor - start <= end - anchor)) {
-            start--;
-            remaining -= older;
-          } else {
-            end++;
-            remaining -= newer;
-          }
-        }
-        let keptTurnJson = turnJson;
-        let keptItemJson = itemJson;
-        if (start > 0 || end + 1 < page.turns.length) {
-          const sliced = page.turns.slice(start, end + 1);
-          keptTurnJson = turnJson.slice(start, end + 1);
-          const keptTurnIds = new Set(sliced.map((t) => t.id));
-          page = {
-            turns: sliced,
-            hasMore: page.hasMore || start > 0,
-            hasNewer: page.hasNewer || end + 1 < page.turns.length,
-            oldestTurnIndex: sliced[0]?.index ?? page.oldestTurnIndex,
-            newestTurnIndex: sliced.at(-1)?.index ?? page.newestTurnIndex,
-          };
-          const keepPending = beforeTurn === undefined && !page.hasNewer;
-          const nextItems: typeof items = [];
-          const nextItemJson: string[] = [];
-          for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            const raw = itemJson[i];
-            if (!item || raw === undefined) continue;
-            if (
-              keptTurnIds.has(item.turnId) ||
-              (keepPending && item.kind === "follow_up" && item.status === "pending")
-            ) {
-              nextItems.push(item);
-              nextItemJson.push(raw);
-            }
-          }
-          items = nextItems;
-          keptItemJson = nextItemJson;
-        }
-        preSerializedBody =
-          `{"agentId":${JSON.stringify(id)},"turns":[${keptTurnJson.join(",")}],"items":[${keptItemJson.join(",")}]` +
-          (includeAgent ? `,"agent":${JSON.stringify(agent)}` : "") +
-          `,"hasMore":${page.hasMore},"oldestTurnIndex":${JSON.stringify(page.oldestTurnIndex)}` +
-          `,"hasNewer":${page.hasNewer},"newestTurnIndex":${JSON.stringify(page.newestTurnIndex)}` +
-          `,"seq":${currentSeq}}`;
-      }
-      return {
-        preSerializedBody,
-        payload: {
-          agentId: id,
-          turns: page.turns,
-          items,
-          ...(includeAgent ? { agent } : {}),
-          hasMore: page.hasMore,
-          oldestTurnIndex: page.oldestTurnIndex,
-          hasNewer: page.hasNewer,
-          newestTurnIndex: page.newestTurnIndex,
-          seq: currentSeq,
-        },
-      };
-    })();
-    const resolvedPayload = "payload" in payload ? payload.payload : payload;
-    const preSerialized = "preSerializedBody" in payload ? payload.preSerializedBody : null;
+      return { agentId: id, ...page, items, ...(includeAgent ? { agent } : {}), seq: currentSeq };
+    });
+    const payload = options.hangWatchdog
+      ? options.hangWatchdog.withBlockingCall(
+          compact && maxBytes !== undefined ? "host.conversation.compactPage" : "host.conversation.read",
+          () => readConversation(),
+        )
+      : readConversation();
     if (convEtag) {
       c.header("etag", convEtag);
-      c.header("x-ramulus-seq", String(resolvedPayload.seq));
+      c.header("x-ramulus-seq", String(payload.seq));
       c.header("cache-control", "private, no-cache");
     }
-    if (preSerialized !== null) {
+    if ("preSerializedBody" in payload) {
       c.header("content-type", "application/json; charset=UTF-8");
-      return c.body(preSerialized, 200);
+      return c.body(payload.preSerializedBody, 200);
     }
-    return c.json(resolvedPayload);
+    return c.json(payload);
   });
 
   app.get("/api/agents/:id/items/:itemId", (c) => {
@@ -6805,17 +6831,20 @@ export function createApp(
       throw err;
     }
   };
-  const workspaceRoot = (c: Context<HostEnv>) => {
-    const ws = localWorkspace(c.req.param("id") ?? "");
+  const workspaceRoot = (c: Context<HostEnv>, ws = repo.workspaceLocation(c.req.param("id") ?? "")) => {
     const grant = grantOf(c);
-    if (!ws || !allowedWorkspace(c, host, ws.id) || (grant && !usableWorkspace(host, grant, ws.id))) {
+    if (
+      ws?.hostId !== host.hostId ||
+      !allowedWorkspace(c, host, ws.id) ||
+      (grant && !usableWorkspace(host, grant, ws.id))
+    ) {
       throw new FileAccessError(404, "Workspace not found");
     }
     return ws.path;
   };
-  const writableWorkspaceRoot = (c: Context<HostEnv>) => {
+  const writableWorkspaceRoot = (c: Context<HostEnv>, ws = repo.workspaceLocation(c.req.param("id") ?? "")) => {
     const grant = grantOf(c);
-    const root = workspaceRoot(c);
+    const root = workspaceRoot(c, ws);
     if (grant && !grant.capabilities.includes("operate")) {
       throw new FileAccessError(403, "Device grant does not include permission to modify files in this workspace", {
         code: "forbidden",
@@ -7207,8 +7236,10 @@ export function createApp(
   });
   app.get("/api/workspaces/:id/file", async (c) => {
     const reqPath = c.req.query("path") ?? "";
-    const content = await readText(fileSystemRoot(c, reqPath), reqPath);
-    const etag = `"${content.version}"`;
+    const content = await readText(fileSystemRoot(c, reqPath), reqPath, {
+      textPreview: c.req.query("preview") === "text",
+    });
+    const etag = `"${content.version}${content.previewTail === undefined ? "" : ":preview"}"`;
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return c.body(null, 304, { etag });
     }
@@ -7255,7 +7286,7 @@ export function createApp(
   });
   app.on(["GET", "HEAD"], "/api/workspaces/:id/attachments/hash/:sha256", (c) => {
     const wsId = c.req.param("id");
-    if (!localWorkspace(wsId) || !allowedWorkspace(c, host, wsId)) {
+    if (repo.workspaceLocation(wsId)?.hostId !== host.hostId || !allowedWorkspace(c, host, wsId)) {
       return fail(c, 404, "not_found", "Workspace not found");
     }
     const ref = host.attachments.findByHash(wsId, c.req.param("sha256"));
@@ -7302,7 +7333,7 @@ export function createApp(
 
   app.post("/api/workspaces/:id/attachments", limitBody(ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
-    const ws = host.repo.workspace(wsId);
+    const ws = repo.workspaceLocation(wsId);
     if (!ws || ws.archived)
       return fail(
         c,
@@ -7310,7 +7341,7 @@ export function createApp(
         ws?.archived ? "archived" : "not_found",
         ws?.archived ? "Workspace is archived" : "Workspace not found",
       );
-    writableWorkspaceRoot(c);
+    writableWorkspaceRoot(c, ws);
     if (isMultipart(c)) {
       const form = await c.req.formData().catch(() => null);
       if (!form) return fail(c, 400, "bad_request", "Unable to parse upload form");
@@ -7458,13 +7489,7 @@ export function createApp(
             headers["repr-digest"] = `sha-256=:${Buffer.from(stored.ref.sha256, "hex").toString("base64")}:`;
           }
         }
-        const stream = fh.createReadStream({
-          start: parsed.start,
-          end: parsed.end,
-          signal: c.req.raw.signal,
-          autoClose: true,
-        });
-        const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+        const body = fileRangeBody(fh, parsed.start, parsed.end, c.req.raw.signal);
         handoff = true;
         return c.body(body, 206, headers);
       }
@@ -7473,13 +7498,7 @@ export function createApp(
         return c.body(null, 200, headers);
       }
       c.req.raw.signal.throwIfAborted();
-      const stream = fh.createReadStream({
-        start: 0,
-        end: size - 1,
-        signal: c.req.raw.signal,
-        autoClose: true,
-      });
-      const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+      const body = fileRangeBody(fh, 0, size - 1, c.req.raw.signal);
       handoff = true;
       return c.body(body, 200, headers);
     } finally {
@@ -7805,7 +7824,7 @@ export function createApp(
       if (query.part !== undefined && (!query.etag || !Number.isInteger(index) || index < 0 || index >= 27000)) {
         return fail(c, 400, "bad_request", "Invalid media part");
       }
-      const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+      const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
       const result = await readMediaPlayback(dirname(asset.filePath), basename(asset.filePath), {
         env: host.runtimeManager.resolveEnv(),
         signal: c.req.raw.signal,
@@ -7961,7 +7980,7 @@ export function createApp(
     const ifNoneMatch = c.req.header("if-none-match") ?? null;
     const rangeHeader = c.req.header("range") ?? null;
     const headOnly = c.req.method === "HEAD";
-    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
 
     const download = c.req.query("download") === "1";
     if (!download && c.req.query("variant") === "thumb") {
@@ -8004,7 +8023,9 @@ export function createApp(
       const denied = resumeDenied(c);
       if (denied) return denied;
     }
+    const expectedVersion = download ? c.req.query("expectedVersion") : undefined;
     const result = await openPreviewRange(root, rel, c.req.raw.signal, {
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
       wantReprDigest,
       rangeHeader,
       ifNoneMatch,
@@ -8090,7 +8111,7 @@ export function createApp(
     if (query.part !== undefined && (!query.etag || !Number.isInteger(index) || index < 0 || index >= 27000)) {
       return fail(c, 400, "bad_request", "Invalid media part");
     }
-    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
     const result = await readMediaPlayback(root, query.path ?? "", {
       env: host.runtimeManager.resolveEnv(),
       signal: c.req.raw.signal,
@@ -10375,42 +10396,81 @@ export function createApp(
     };
   };
   // Older SDKs validate model IDs with a closed enum. Keep their response shape usable.
+  const supportsCloudStt = (c: Context<HostEnv>) => Boolean(c.req.header("accept")?.includes(VOICE_CLOUD_STT_ACCEPT));
   const supportsVocabulary = (c: Context<HostEnv>) => c.req.header("accept")?.includes(VOICE_VOCABULARY_ACCEPT);
   const supportsKokoroPair = (c: Context<HostEnv>) =>
     supportsVocabulary(c) || c.req.header("accept")?.includes(VOICE_KOKORO_ACCEPT);
   const extendedVoice = (c: Context<HostEnv>) =>
     supportsKokoroPair(c) || c.req.header("accept")?.includes(VOICE_CATALOG_ACCEPT);
   const voiceConfigFor = (c: Context<HostEnv>, config: VoiceConfig) => {
-    const { terms, ...rest } = config;
+    const { terms, cloudStt, ...rest } = config;
+    const cloudSupported = supportsCloudStt(c);
+    const isAdmin = !requireVoiceAdmin(c);
+    const safeCloudStt =
+      cloudSupported && cloudStt
+        ? isAdmin
+          ? cloudStt
+          : {
+              preset: cloudStt.preset,
+              fallbackToLocal: cloudStt.fallbackToLocal,
+            }
+        : undefined;
     return {
       ...rest,
+      sttProvider: !cloudSupported && config.sttProvider === "cloud_api" ? "auto" : config.sttProvider,
+      ...(safeCloudStt ? { cloudStt: safeCloudStt } : {}),
       ttsLocalModelId:
         !supportsKokoroPair(c) && config.ttsLocalModelId === KOKORO_EN_TTS_MODEL_ID ? null : config.ttsLocalModelId,
-      ...(terms &&
-      extendedVoice(c) &&
-      !requireVoiceAdmin(c) &&
-      (supportsVocabulary(c) || !requiresExtendedVocabulary(terms))
+      ...(terms && extendedVoice(c) && isAdmin && (supportsVocabulary(c) || !requiresExtendedVocabulary(terms))
         ? { terms }
         : {}),
       activeModelId: !extendedVoice(c) && extendedSttModel(config.activeModelId) ? null : config.activeModelId,
     };
   };
-  const voiceStatusFor = (c: Context<HostEnv>, status: LocalVoiceStatus) => ({
-    ...status,
-    extendedVocabulary: true,
-    config: voiceConfigFor(c, status.config),
-    ttsModels: supportsKokoroPair(c)
-      ? status.ttsModels
-      : status.ttsModels.filter((m) => m.id !== KOKORO_EN_TTS_MODEL_ID),
-    models: extendedVoice(c) ? status.models : status.models.filter((m) => !extendedSttModel(m.id)),
-  });
-  const transcriptionFor = (c: Context<HostEnv>, result: VoiceTranscribeResult) =>
-    !extendedVoice(c) && extendedSttModel(result.modelId) ? { ...result, modelId: null } : result;
+  const voiceStatusFor = (c: Context<HostEnv>, status: LocalVoiceStatus) => {
+    const { cloudStt, ...rest } = status;
+    const cloudSupported = supportsCloudStt(c);
+    const isAdmin = !requireVoiceAdmin(c);
+    const redactedCloudStt =
+      cloudSupported && cloudStt
+        ? isAdmin
+          ? cloudStt
+          : {
+              ...cloudStt,
+              apiKeyHint: null,
+              appIdHint: null,
+              effectiveBaseUrl: getCloudSttPreset(cloudStt.effectivePreset).defaultBaseUrl,
+            }
+        : undefined;
+    return {
+      ...rest,
+      ...(redactedCloudStt ? { cloudStt: redactedCloudStt } : {}),
+      extendedVocabulary: true,
+      config: voiceConfigFor(c, status.config),
+      ttsModels: supportsKokoroPair(c)
+        ? status.ttsModels
+        : status.ttsModels.filter((m) => m.id !== KOKORO_EN_TTS_MODEL_ID),
+      models: extendedVoice(c) ? status.models : status.models.filter((m) => !extendedSttModel(m.id)),
+    };
+  };
+  const transcriptionFor = (c: Context<HostEnv>, result: VoiceTranscribeResult) => {
+    if (!supportsCloudStt(c) && result.engine === "cloud_api") {
+      return {
+        text: result.text,
+        language: result.language,
+        durationMs: result.durationMs,
+        engine: "sherpa_onnx" as const,
+        modelId: null,
+      };
+    }
+    return !extendedVoice(c) && extendedSttModel(result.modelId) ? { ...result, modelId: null } : result;
+  };
   app.get(VoiceRoutes.status, (c) => {
     c.header("cache-control", "no-store");
     return c.json(voiceStatusFor(c, host.voice.getStatus()));
   });
   app.put(VoiceRoutes.config, limitBody(VOICE_CONFIG_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
     const denied = requireVoiceAdmin(c);
     if (denied) return denied;
     const parsed = VoiceConfigUpdate.safeParse(await c.req.json().catch(() => null));
@@ -10423,6 +10483,15 @@ export function createApp(
       return fail(c, 409, "voice_vocabulary_upgrade_required", "Update the client before editing this vocabulary");
     }
     return c.json(voiceConfigFor(c, host.voice.updateConfig(parsed.data)));
+  });
+  app.post(VoiceRoutes.testCloudStt, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const denied = requireVoiceAdmin(c);
+    if (denied) return denied;
+    const parsed = CloudSttTestRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", formatZodIssue(parsed.error, "Invalid cloud STT test request"));
+    const result = await host.voice.testCloudStt(parsed.data, c.req.raw.signal);
+    return c.json(result);
   });
   app.post(VoiceRoutes.installRuntime, limitBody(CONTROL_BODY_BYTES), async (c) => {
     const denied = requireVoiceAdmin(c);
@@ -10520,14 +10589,24 @@ export function createApp(
     }
     return null;
   };
+  const voiceOwner = (c: Context<HostEnv>) => c.get("access")?.authorityId ?? "local-operator";
   app.post(VoiceRoutes.preview, limitBody(260000), async (c) => {
     const denied = requireTranscription(c);
     if (denied) return denied;
     const parsed = DictationChunk.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid preview audio");
-    const text = await host.voice.previewDictation(grantOf(c)?.id ?? "local", parsed.data, c.req.raw.signal);
+    const text = await host.voice.previewDictation(voiceOwner(c), parsed.data, c.req.raw.signal);
     c.header("cache-control", "no-store");
     return c.json({ text });
+  });
+  app.post(VoiceRoutes.discardPreview, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const denied = requireTranscription(c);
+    if (denied) return denied;
+    const parsed = DictationPreviewDiscard.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid preview discard request");
+    host.voice.discardPreview(voiceOwner(c), parsed.data.session);
+    c.header("cache-control", "no-store");
+    return c.json({ ok: true });
   });
   app.post(VoiceRoutes.prepare, limitBody(CONTROL_BODY_BYTES), async (c) => {
     const denied = requireTranscription(c);

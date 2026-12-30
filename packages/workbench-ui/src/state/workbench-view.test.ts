@@ -21,7 +21,7 @@ describe("workbench view choice", () => {
       const restored = createUiStore(key);
       try {
         expect(workbenchView(restored.getState())).toBe("worktrees");
-        expect(restored.getState().wbSort).toBe("recent");
+        expect(restored.getState()).toMatchObject({ wbSort: "created", threadSort: "recent" });
         chooseWorkbenchView(restored, "threads");
         expect(restored.getState().prefs.workbenchView).toBe("threads");
       } finally {
@@ -37,7 +37,7 @@ describe("workbench view choice", () => {
       try {
         expect(invalid.getState().prefs.workbenchView).toBeNull();
         expect(workbenchView(invalid.getState())).toBe("threads");
-        expect(invalid.getState().wbSort).toBe("recent");
+        expect(invalid.getState()).toMatchObject({ wbSort: "created", threadSort: "recent" });
       } finally {
         invalid.dispose();
       }
@@ -47,7 +47,7 @@ describe("workbench view choice", () => {
     }
   });
 
-  it.each(["threads", "worktrees"] as const)("adopts legacy %s sorting and open conversations only once", (view) => {
+  it.each(["threads", "worktrees"] as const)("preserves separate preferences when reopening %s", (view) => {
     const key = "test.ramulus.sidebar.shared";
     const state = {
       prefs: { workbenchView: view },
@@ -58,14 +58,40 @@ describe("workbench view choice", () => {
     localStorage.setItem(key, JSON.stringify({ state }));
     const ui = createUiStore(key);
     try {
-      expect(ui.getState().wbSort).toBe(view === "threads" ? "name" : "manual");
-      expect(ui.getState().open).toEqual({ "workbench:a:one": view === "threads", "threads:p:project": false });
+      expect(ui.getState()).toMatchObject(state);
       chooseWorkbenchView(ui, view === "threads" ? "worktrees" : "threads");
       ui.getState().set(() => ({ wbSort: "attention" }));
       ui.dispose();
       const restored = createUiStore(key);
-      expect(restored.getState().wbSort).toBe("attention");
+      expect(restored.getState()).toMatchObject({ wbSort: "attention", threadSort: "name", open: state.open });
       restored.dispose();
+    } finally {
+      ui.dispose();
+      localStorage.removeItem(key);
+    }
+  });
+
+  it.each(["recent", "name", "manual"])("splits the shared %s sort and saved Agent disclosures once", (sort) => {
+    const key = "test.ramulus.sidebar.migrate";
+    const open = { "workbench:a:one": false, "workbench:asess:one": true, "workbench:w:home": false };
+    localStorage.setItem(key, JSON.stringify({ state: { wbSort: sort, open } }));
+    const ui = createUiStore(key);
+    try {
+      expect(ui.getState()).toMatchObject({
+        wbSort: sort === "recent" ? "created" : sort,
+        threadSort: sort,
+      });
+      expect(ui.getState().open).toEqual({ ...open, "threads:a:one": false, "threads:asess:one": true });
+      chooseWorkbenchView(ui, "worktrees");
+      ui.flush?.();
+      const restored = createUiStore(key);
+      expect(restored.getState().open).toEqual(ui.getState().open);
+      restored.getState().set(() => ({ wbSort: "recent", open }));
+      restored.dispose();
+      const next = createUiStore(key);
+      expect(next.getState().open).toEqual(open);
+      expect(next.getState()).toMatchObject({ wbSort: "recent", threadSort: sort });
+      next.dispose();
     } finally {
       ui.dispose();
       localStorage.removeItem(key);

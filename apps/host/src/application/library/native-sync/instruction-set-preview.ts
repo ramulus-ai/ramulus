@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getNativeSyncSpec, type NativeSyncTargetSpec } from "@ramulus/agents";
 import {
   type InstructionSetPreview,
+  instructionSetOrder,
   type LibraryInstruction,
   libraryProfileAddress,
   resolveLibraryTarget,
@@ -15,12 +16,26 @@ import { readInstructionFile } from "./project-instructions.ts";
 import { resolveGitInfo } from "./project-sync.ts";
 
 type Change = InstructionSetPreview["changes"][number];
-type Part = { name: string; order: number; text: string; extra: boolean };
+type Part = { rank: number; name: string; order: number; text: string; extra: boolean };
 type Destination = { executor: string; workspaceId: string | null; before: Part[]; after: Part[] };
+
+export function composeInstructionSets(
+  sets: import("@ramulus/core").LibraryInstructionSet[],
+  composition?: import("@ramulus/core").InstructionComposition,
+) {
+  if (!composition) return sets;
+  const available = new Map(sets.map((set) => [set.id, set]));
+  if (sets.length !== composition.length) throw new CommandError("library_changed", "Instruction sets changed");
+  return composition.map(({ id, executors }) => {
+    const source = available.get(id);
+    if (!source || !available.delete(id)) throw new CommandError("library_changed", "Instruction set changed");
+    return { ...source, executors: [...new Set(executors)] };
+  });
+}
 
 /** Read-only calculation shared by the preview route and the command's transaction.
  * Include source revisions, resolved linked text and all target bytes in the
- * fingerprint. No instruction text is returned to the caller. */
+ * fingerprint. Text is bounded and only returned for explicit operator composition reviews. */
 export function previewInstructionSet(
   repo: CommandStore,
   to: string,
@@ -28,16 +43,21 @@ export function previewInstructionSet(
   env: NodeJS.ProcessEnv,
   active: (spec: NativeSyncTargetSpec) => boolean,
   verified?: import("@ramulus/core").NativeSyncStatus["instructionFiles"],
+  composition?: import("@ramulus/core").InstructionComposition,
 ): InstructionSetPreview {
   const settings = repo.librarySettings();
   const from = settings.activeInstructionSetId;
   if (!settings.instructionSets.some((s) => s.id === to))
     throw new CommandError("library_changed", "Instruction set no longer available");
+  const next = {
+    activeInstructionSetId: to,
+    instructionSets: composeInstructionSets(settings.instructionSets, composition),
+  };
   const workspaces = repo.workspaces();
   const byId = new Map(workspaces.map((ws) => [ws.id, ws]));
   const registered = new Set(workspaces.map((ws) => resolve(ws.path)));
   const destinations = new Map<string, Destination>();
-  const dependencies: unknown[] = [from, to, settings.instructionSets, settings.nativeSync];
+  const dependencies: unknown[] = [from, to, settings.instructionSets, settings.nativeSync, next.instructionSets];
   for (const entry of repo.library()) {
     if (entry.resource.kind !== "instruction") continue;
     const defaultSet = entry.resource.setId ?? "default";
@@ -49,7 +69,10 @@ export function previewInstructionSet(
       if (!slot.enabled) continue;
       const { resource, revision } = resolveEntryResource<LibraryInstruction>(repo, entry, slot);
       const set = resource.setId ?? "default";
-      if (set !== from && set !== to) continue;
+      if (slot.pinnedRevision && slot.pinnedRevision !== revision) continue;
+      const before = instructionSetOrder(settings, executor).ids.indexOf(set);
+      const after = instructionSetOrder(next, executor).ids.indexOf(set);
+      if (before < 0 && after < 0) continue;
       const owner = libraryProfileAddress(executor)?.executor ?? executor;
       if (owner !== executor && resolveLibraryTarget(entry, workspaceId, owner).enabled) continue;
       const base = resolveInstructionText(resource).trim();
@@ -69,8 +92,8 @@ export function previewInstructionSet(
       ]);
       const key = JSON.stringify([executor, workspaceId]);
       const dest = destinations.get(key) ?? { executor, workspaceId, before: [], after: [] };
-      if (set === from) dest.before.push(part);
-      if (set === to) dest.after.push(part);
+      if (before >= 0) dest.before.push({ ...part, rank: before });
+      if (after >= 0) dest.after.push({ ...part, rank: after });
       destinations.set(key, dest);
     }
   }
@@ -81,7 +104,8 @@ export function previewInstructionSet(
   >();
   const receipts = repo.nativeApplied().filter((r) => r.kind === "instruction");
   const roots = new Map<string, string[]>();
-  const compare = (a: Part, b: Part) => a.order - b.order;
+  const compare = (a: Part, b: Part) => a.rank - b.rank || a.order - b.order;
+  let remainingText = 256 * 1024;
   for (const { executor, workspaceId, before, after } of destinations.values()) {
     const ws = workspaceId ? byId.get(workspaceId) : undefined;
     const spec = getNativeSyncSpec(executor);
@@ -89,20 +113,29 @@ export function previewInstructionSet(
     const project = spec?.project?.instructionsFile;
     const native =
       spec && active(spec) && (prefs.executors[executor]?.kinds ?? spec.supportedKinds).includes("instruction");
+    before.sort(compare);
+    after.sort(compare);
+    const priorText = before
+      .map((p) => p.text)
+      .filter(Boolean)
+      .join("\n\n");
+    const body = after
+      .map((p) => p.text)
+      .filter(Boolean)
+      .join("\n\n");
+    const includeText = composition && priorText.length + body.length <= remainingText;
+    if (includeText) remainingText -= priorText.length + body.length;
     const row: Change = {
+      ...(includeText ? { beforeText: priorText, afterText: body } : {}),
       executor,
       workspaceId,
       workspaceName: ws?.name ?? null,
       file: null,
       state: "session",
-      added: after.sort(compare).map((e) => e.name),
-      removed: before.sort(compare).map((e) => e.name),
+      added: after.filter((a) => !before.some((b) => a.name === b.name && a.text === b.text)).map((e) => e.name),
+      removed: before.filter((b) => !after.some((a) => a.name === b.name && a.text === b.text)).map((e) => e.name),
       addenda: [...new Set([...before, ...after].filter((p) => p.extra).map((p) => p.name))],
     };
-    const body = after
-      .map((p) => p.text)
-      .filter(Boolean)
-      .join("\n\n");
     if (workspaceId && (!ws || ws.archived || ws.unavailable || !existsSync(ws.path))) {
       changes.push({ ...row, state: "unverified" });
       continue;

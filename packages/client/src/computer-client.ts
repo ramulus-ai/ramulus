@@ -1149,7 +1149,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
       let directAllowed = false;
       let mediaMode: "direct" | "turn" = "direct";
       let directRecovery: "available" | "pending" | "spent" = "spent";
-      const heldInputs = new Set<string>();
+      const heldInputs = new Map<string, StreamInput>();
       let notifyInputDrain: (() => void) | null = null;
       let routeChangePending = false;
       let pendingProbe: { id: number; startedAt: number; abort: AbortController } | null = null;
@@ -1162,6 +1162,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
       const MAX_HTTP_CONTROL_BATCH = 16;
       const inputQueue: QueuedInput[] = [];
       let inputGen = 0;
+      let httpInput: AbortController | undefined;
       let inFlightInputs = 0;
       let inFlightPointerMoves = 0;
       let inFlightWheels = 0;
@@ -1213,6 +1214,8 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           return;
         }
         heldInputs.clear();
+        httpInput?.abort(error);
+        httpInput = undefined;
         for (const input of inputQueue.splice(0)) input.reject(error);
         for (const reply of [...pendingInputReplies.values()]) {
           reply.finish(error);
@@ -1222,9 +1225,8 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
       function drainInputs(): void {
         // Ordered reliable transports (Local WS, WebRTC DataChannel) pipeline up to 12
-        // discrete inputs (keystrokes, clicks, pointer down/up, drags) while bounding
-        // continuous `pointer_move` and `wheel` to 1 in-flight so bursts coalesce in
-        // `inputQueue` instead of flooding WAN RTTs.
+        // inputs. Keep continuous motion at one in flight per kind until the next
+        // discrete action needs to follow it on the same ordered channel.
         // Over HTTP Relay, batch up to 16 coalesced ordered inputs per RTT via `control-batch` (T11).
         const isHttpSender = !activeSendControl || activeSendControl === sendHttpControl;
         if (isHttpSender && httpControlBatchSupported && inFlightInputs === 0 && inputQueue.length > 1) {
@@ -1238,13 +1240,6 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
                 for (const item of batch) {
                   const outcome = bySeq.get(item.envelope.seq);
                   if (outcome?.ok) {
-                    if (gen === inputGen) {
-                      const a = item.envelope.action;
-                      if (a.kind === "pointer_down") heldInputs.add(`pointer:${a.button}`);
-                      if (a.kind === "pointer_up") heldInputs.delete(`pointer:${a.button}`);
-                      if (a.kind === "key_down") heldInputs.add(`key:${a.code ?? a.key}`);
-                      if (a.kind === "key_up") heldInputs.delete(`key:${a.code ?? a.key}`);
-                    }
                     item.resolve();
                   } else {
                     const code = outcome && !outcome.ok ? outcome.code : "input_aborted";
@@ -1264,7 +1259,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
               (error) => {
                 const failure = error instanceof Error ? error : new Error(String(error));
                 const status = "status" in failure ? Number((failure as { status?: unknown }).status) : undefined;
-                if (status === 404 || status === 405) {
+                if (gen === inputGen && !closed && (status === 404 || status === 405)) {
                   // Older Host without `control-batch`: disable batching and replay queued items sequentially.
                   httpControlBatchSupported = false;
                   inputQueue.unshift(...batch);
@@ -1287,8 +1282,16 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           const head = inputQueue[0];
           if (!head) break;
           const headKind = head.envelope.action.kind;
-          if (headKind === "pointer_move" && inFlightPointerMoves >= 1) break;
-          if (headKind === "wheel" && inFlightWheels >= 1) break;
+          if ((headKind === "pointer_move" && inFlightPointerMoves) || (headKind === "wheel" && inFlightWheels)) {
+            // Coalesce motion until a discrete input is waiting. Send the last move
+            // before the release in FIFO order without spending another RTT on it.
+            const boundary = inputQueue.find(
+              ({ envelope }) =>
+                envelope.leaseId !== head.envelope.leaseId ||
+                (envelope.action.kind !== "pointer_move" && envelope.action.kind !== "wheel"),
+            );
+            if (boundary?.envelope.leaseId !== head.envelope.leaseId) break;
+          }
           const next = inputQueue.shift();
           if (!next) break;
           const gen = inputGen;
@@ -1297,33 +1300,21 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           if (headKind === "pointer_move") inFlightPointerMoves++;
           if (headKind === "wheel") inFlightWheels++;
           void sender(next.envelope)
-            .then(
-              () => {
-                if (gen === inputGen) {
-                  const a = next.envelope.action;
-                  if (a.kind === "pointer_down") heldInputs.add(`pointer:${a.button}`);
-                  if (a.kind === "pointer_up") heldInputs.delete(`pointer:${a.button}`);
-                  if (a.kind === "key_down") heldInputs.add(`key:${a.code ?? a.key}`);
-                  if (a.kind === "key_up") heldInputs.delete(`key:${a.code ?? a.key}`);
-                }
-                next.resolve();
-              },
-              (error) => {
-                const failure = error instanceof Error ? error : new Error(String(error));
-                next.reject(failure);
-                if (gen !== inputGen) return;
-                // Hover is advisory. A following click carries its own point and
-                // can still execute when a hover was refused.
-                const code = "code" in failure ? failure.code : undefined;
-                const staleEpoch = code === "stale_epoch" || code === "stale_geometry_epoch";
-                const lostAuthority = code === "lease_inactive" || code === "input_unknown" || code === "target_lost";
-                if (next.envelope.action.kind !== "pointer_move" || lostAuthority || staleEpoch) {
-                  // Always preserve queued `key_up`/`pointer_up` releases on transient or
-                  // stale_epoch errors so remote buttons and keys never get stuck down.
-                  clearInputs(failure, !lostAuthority);
-                }
-              },
-            )
+            .then(next.resolve, (error) => {
+              const failure = error instanceof Error ? error : new Error(String(error));
+              next.reject(failure);
+              if (gen !== inputGen) return;
+              // Hover is advisory. A following click carries its own point and
+              // can still execute when a hover was refused.
+              const code = "code" in failure ? failure.code : undefined;
+              const staleEpoch = code === "stale_epoch" || code === "stale_geometry_epoch";
+              const lostAuthority = code === "lease_inactive" || code === "input_unknown" || code === "target_lost";
+              if (next.envelope.action.kind !== "pointer_move" || lostAuthority || staleEpoch) {
+                // Always preserve queued `key_up`/`pointer_up` releases on transient or
+                // stale_epoch errors so remote buttons and keys never get stuck down.
+                clearInputs(failure, !lostAuthority);
+              }
+            })
             .finally(() => {
               inFlightInputs = Math.max(0, inFlightInputs - 1);
               if (headKind === "pointer_move") inFlightPointerMoves = Math.max(0, inFlightPointerMoves - 1);
@@ -1382,7 +1373,25 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           }
         }
         return new Promise((resolve, reject) => {
-          inputQueue.push({ envelope, resolve, reject });
+          // A handoff waits for the user's release and for all writes to
+          // settle. Replies may arrive out of order, or refuse the release.
+          // Neither should leave the old route waiting for a second release.
+          const item: QueuedInput = { envelope, resolve, reject };
+          const key =
+            next.kind === "pointer_down" || next.kind === "pointer_up"
+              ? `pointer:${next.button}`
+              : next.kind === "key_down" || next.kind === "key_up"
+                ? `key:${next.code ?? next.key}`
+                : undefined;
+          if (key && isRelease) heldInputs.delete(key);
+          else if (key) {
+            heldInputs.set(key, envelope);
+            item.reject = (error) => {
+              if (heldInputs.get(key) === envelope) heldInputs.delete(key);
+              reject(error);
+            };
+          }
+          inputQueue.push(item);
           drainInputs();
         });
       }
@@ -1411,9 +1420,15 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             if (error) reject(error);
             else resolve();
           };
+          const previousProbe = completedProbe;
           const timer = setTimeout(
-            () => finish(new Error("Computer did not acknowledge input")),
-            INPUT_REPLY_TIMEOUT_MS,
+            () => {
+              finish(Object.assign(new Error("Computer did not acknowledge input"), { code: "input_unknown" }));
+              // A working video downlink can mask a dead control uplink. Retire
+              // it only if no echo made the round trip since this input either.
+              if (previousProbe === completedProbe && !closed) scheduleReconnect("probe_timeout", true);
+            },
+            INPUT_REPLY_TIMEOUT_MS + (env.observeAfter?.settleMs ?? 0),
           );
           pendingInputReplies.set(env.seq, { seq: env.seq, finish });
           try {
@@ -1464,7 +1479,11 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           // frames or Host reports. Only consecutive silent intervals warrant
           // dropping the connection (and potentially the viewer's input lease).
           silentIntervals = probeChannelActive ? 0 : silentIntervals + 1;
-          if (silentIntervals >= 2 && !closed && activeTransport !== "relay_abr") {
+          if (
+            silentIntervals >= 2 &&
+            !closed &&
+            (activeTransport !== "relay_abr" || (!activeRelayLite && relayReadTimeoutMs > 0))
+          ) {
             scheduleReconnect("probe_timeout", true);
             return;
           }
@@ -1498,6 +1517,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           if (raw.type === "keepalive" || raw.type === "ping") return;
           if (raw.type === "stream.relay_lite") {
             activeRelayLite = raw.active !== false;
+            if (activeRelayLite && activeTransport === "relay_abr") stopRttProbes();
             callbacks.onRelayLite?.({
               active: activeRelayLite,
               maxFps: typeof raw.maxFps === "number" && Number.isFinite(raw.maxFps) ? raw.maxFps : 0.5,
@@ -1592,20 +1612,19 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         }
       }
 
-      async function sendHttpControlBatch(
-        items: StreamInput[],
-        signal = lifetime.signal,
-      ): Promise<ComputerControlBatchResult> {
-        const bodyItems = items.map((env) => ({
-          seq: env.seq,
-          leaseId: env.leaseId,
-          ...(env.preserveHostPointer !== undefined ? { preserveHostPointer: env.preserveHostPointer } : {}),
-          action: env.action,
-        }));
+      // HTTP inputs use the same ordered sender. A stream loss retires a
+      // pending POST without transferring the gesture to the new route.
+      function httpInputSignal(): AbortSignal {
+        httpInput ??= new AbortController();
+        return httpInput.signal;
+      }
+
+      async function sendHttpControlBatch(items: StreamInput[]): Promise<ComputerControlBatchResult> {
+        const bodyItems = items.map(({ type: _type, ...item }) => item);
         const response = await deps.request(ComputerRoutes.controlBatch(sessionId), {
           method: "POST",
           body: JSON.stringify({ items: bodyItems }),
-          signal,
+          signal: httpInputSignal(),
           retry: false,
         });
         const res: unknown = await response.json();
@@ -1621,7 +1640,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           viewer.pending = sent.catch(() => {});
           return sent;
         }
-        return postControl(env, signal);
+        return postControl(env, env.type === "input" ? httpInputSignal() : signal);
       }
 
       async function postControl(env: ComputerControlEnvelope, signal: AbortSignal): Promise<void> {
@@ -1710,6 +1729,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
       function filterEligibleDirectCandidates(
         candidates: readonly ComputerDirectMediaCandidate[] | undefined,
+        base: URL,
       ): ComputerDirectMediaCandidate[] {
         if (!candidates?.length) return [];
         const pageProtocol =
@@ -1720,6 +1740,14 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         const rank = (kind: ComputerDirectMediaCandidate["kind"]) => (kind === "loopback" ? 0 : kind === "lan" ? 1 : 2);
         return [...candidates]
           .filter((c) => {
+            // On a tablet the Host's loopback candidate would dial the
+            // tablet itself. Skip that race and use the verified Host path.
+            const endpoint = URL.parse(c.url);
+            if (
+              !endpoint ||
+              ((c.kind === "loopback" || isLoopbackHostname(endpoint.hostname)) && !isLoopbackHostname(base.hostname))
+            )
+              return false;
             // Browsers block ws:// from https:// pages except loopback (RFC / secure context rule).
             if (isHttpsPage && c.url.startsWith("ws://") && c.kind !== "loopback") return false;
             return true;
@@ -1750,7 +1778,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           `ramulus-stream-ticket.${ticket.ticket}`,
         ];
 
-        const eligibleDirect = filterEligibleDirectCandidates(ticket.directCandidates);
+        const eligibleDirect = filterEligibleDirectCandidates(ticket.directCandidates, base);
         let ws: WebSocket | null = null;
 
         // Race eligible Rust Direct WS candidates concurrently (1500ms budget); first open wins,
@@ -2564,6 +2592,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             const { done, value } = await reader.read();
             if (done) break;
             if (value && value.byteLength > 0) {
+              probeChannelActive = true;
               lastDataAt = performance.now();
               queue.push(value, MAX_RELAY_BUFFER_BYTES);
               while (
@@ -2614,7 +2643,9 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           reader.releaseLock();
         }
         if (timedOut && activeTransport === "relay_abr") throw new Error("Computer relay stream read timed out");
-        if (!closed && !streamAbort.signal.aborted && !routeChangePending) {
+        // A deferred handoff can wait for a release only while its original
+        // transport is alive. EOF must also recover a viewer mid-gesture.
+        if (!closed && !streamAbort.signal.aborted) {
           scheduleReconnect();
         }
       }
@@ -2668,7 +2699,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           if (closed || signal.aborted) return;
           await connectRelayHttp(signal);
         } catch (err) {
-          if (closed || signal.aborted || routeChangePending) return;
+          if (closed || signal.aborted) return;
           const failure = err instanceof Error ? err : new Error(String(err));
           if (isTerminalStreamError(err)) {
             terminateWithError(failure);

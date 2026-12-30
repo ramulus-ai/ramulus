@@ -811,6 +811,41 @@ describe("Companion Outbox offline queue and unconfirmed receipt reconciliation"
 // ── 3. HostClient Companion Routes, MediaScheduler, SSE Phase, Grace & 410 Resync
 
 describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase, silent grace, 410 resync, and 12 durable events", () => {
+  it("rejects partial full-asset responses for delegated files and avatar assets", async () => {
+    const fetch = vi.fn(async () => new Response("part", { headers: { "content-range": "bytes 0-3/8" } }));
+    const companion = createHostClient({ baseUrl: "http://host.local", fetch }).companion!;
+    const partial = { code: "invalid_preview" };
+    await expect(companion.delegationAttachment("p1", "d1", "report.html")).rejects.toMatchObject(partial);
+    await expect(companion.relayDelegationArtifact("d1", "report.html")).rejects.toMatchObject(partial);
+    await expect(companion.avatarAsset!("p1", "a1", "thumb")).rejects.toMatchObject(partial);
+    await expect(companion.exportAvatar!("p1")).rejects.toMatchObject(partial);
+  });
+
+  it("keeps partial artifacts out of the ETag cache and retries against a bad persisted copy", async () => {
+    const headers = { etag: '"art1"' };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response("part", { headers, status: 206 }))
+      .mockResolvedValueOnce(new Response("part", { headers: { ...headers, "content-length": "8" } }))
+      .mockResolvedValueOnce(new Response("part", { headers }))
+      .mockResolvedValueOnce(new Response("complete", { headers }));
+    const client = createHostClient({ baseUrl: "http://host.local", fetch });
+    const load = () => client.companion!.artifact("p1", "art1", { expectedSize: 8 });
+    for (let i = 0; i < 3; i++) await expect(load()).rejects.toMatchObject({ code: "invalid_preview" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    try {
+      const scheduler = new MediaFetchScheduler(cache);
+      const scope = { hostId: "host", dataEpoch: "epoch", grantId: "client" };
+      const read = vi.spyOn(cache, "getMedia").mockResolvedValueOnce(new Blob(["part"]));
+      const blob = await client.companion!.artifact("p1", "art1", { scheduler, scope, expectedSize: 8 });
+      expect(read).toHaveBeenCalledOnce();
+      expect(await blob.text()).toBe("complete");
+      for (const [, init] of fetch.mock.calls) expect(new Headers(init?.headers).has("if-none-match")).toBe(false);
+    } finally {
+      cache.close();
+    }
+  });
+
   it("calls all CompanionRoutes cleanly with query params, ETag 304, and MediaFetchScheduler priority throttling", async () => {
     const requests: Array<{ url: string; headers: Headers; method: string }> = [];
     const fetchMock: typeof globalThis.fetch = async (input, init) => {
@@ -1565,6 +1600,33 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
 
     store.dispose!();
   });
+});
+
+it("keeps the retried Companion config when the cancelled read finishes late", async () => {
+  const client = createHostClient({ baseUrl: "https://a.invalid" });
+  const store = createHostStore(client);
+  const stale = makeCompanionConfig("h1", "p1");
+  const fresh = { ...stale, memoryRevision: "new" };
+  let release!: (config: CompanionInstanceConfig) => void;
+  const reads = vi
+    .spyOn(client.companion!, "get")
+    .mockImplementationOnce(
+      () =>
+        new Promise<CompanionInstanceConfig>((resolve) => {
+          release = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(fresh);
+  try {
+    const first = store.loadCompanionConfig!("p1");
+    await expect(store.loadCompanionConfig!("p1")).resolves.toBe(fresh);
+    expect(reads.mock.calls[0]![1]?.aborted).toBe(true);
+    release(stale);
+    await first;
+    expect(store.getState().companionConfigs?.p1).toBe(fresh);
+  } finally {
+    store.dispose!();
+  }
 });
 
 describe("Companion message window ownership", () => {

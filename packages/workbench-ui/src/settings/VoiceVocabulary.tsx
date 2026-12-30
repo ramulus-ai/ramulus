@@ -238,10 +238,8 @@ export function VoiceVocabulary({
         summary={
           <span className="voice-vocab-summary">
             <span className="voice-vocab-summary-title">{t("voice.terms")}</span>
-            <span className="voice-vocab-summary-sub">{t("voice.termsSummarySub")}</span>
           </span>
         }
-        trailing={<span className="tag num">{terms.length}</span>}
       >
         <div className="set-row voice-stack-row">
           {browserOnly ? (

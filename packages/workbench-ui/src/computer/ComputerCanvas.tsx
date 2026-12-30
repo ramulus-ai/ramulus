@@ -13,11 +13,12 @@ import {
   type ComputerStreamPipelineStats,
   decodeComputerRoiHeader,
 } from "@ramulus/core";
-import { ViewerFramePacer, type ViewerRefreshRate } from "@ramulus/core/viewer-timing";
+import type { ViewerRefreshRate } from "@ramulus/core/viewer-timing";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { useCssZoom } from "../shell/context.ts";
 import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
+import { ViewerFrameQueue } from "../viewer-frame-queue.ts";
 import { ViewerRefresh } from "../viewer-refresh.ts";
 import { createOffscreenDecodeBridge, type OffscreenDecodeBridge } from "./computer-decode-worker.ts";
 import { streamCodecString } from "./stream-codec.ts";
@@ -147,6 +148,7 @@ const H264_OUTPUT_TIMEOUT_MS = 125;
 
 interface PreviewVideoFrame {
   frame: VideoFrame;
+  mediaTimeMs: number;
   frameSeq: number;
   codec: string;
   decodeMs: number;
@@ -214,9 +216,16 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
   const previewLayoutRef = useRef({ scaleMode, zoom });
   previewLayoutRef.current = { scaleMode, zoom };
   const previewViewportRef = useRef({ width: 0, height: 0 });
-  const pendingVideoRef = useRef<PreviewVideoFrame | null>(null);
-  const presentationRafRef = useRef<number | null>(null);
-  const paintPacer = useRef(new ViewerFramePacer());
+  const [videoFrames] = useState(
+    () =>
+      new ViewerFrameQueue<PreviewVideoFrame>(
+        ({ frame }) => frame.close(),
+        (a, b) =>
+          a.epoch === b.epoch &&
+          a.frame.displayWidth === b.frame.displayWidth &&
+          a.frame.displayHeight === b.frame.displayHeight,
+      ),
+  );
   const snapshotFrameRef = useRef<SnapshotSource | null>(null);
   const generationRef = useRef(0);
   const packetOrderRef = useRef(0);
@@ -275,32 +284,35 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
   });
 
   // Throttle telemetry callbacks to 4Hz (250ms) with leading + trailing emission.
-  const emitTelemetry = useCallback((patch: Partial<ComputerStreamTelemetry>) => {
-    Object.assign(telemetryRef.current, patch, {
-      bufferFrames: workerVisibleRef.current
-        ? workerQueueRef.current
-        : (decoderRef.current?.decodeQueueSize ?? 0) + (pendingVideoRef.current ? 1 : 0),
-    });
-    const now = performance.now();
-    const elapsed = now - lastTelemetryEmitRef.current;
-    if (elapsed >= 250) {
-      if (telemetryTimerRef.current !== null) {
-        clearTimeout(telemetryTimerRef.current);
-        telemetryTimerRef.current = null;
-      }
-      lastTelemetryEmitRef.current = now;
-      onStatsRef.current?.({ ...telemetryRef.current });
-      return;
-    }
-    if (telemetryTimerRef.current === null) {
-      telemetryTimerRef.current = setTimeout(() => {
-        telemetryTimerRef.current = null;
-        if (!mountedRef.current) return;
-        lastTelemetryEmitRef.current = performance.now();
+  const emitTelemetry = useCallback(
+    (patch: Partial<ComputerStreamTelemetry>) => {
+      Object.assign(telemetryRef.current, patch, {
+        bufferFrames: workerVisibleRef.current
+          ? workerQueueRef.current
+          : (decoderRef.current?.decodeQueueSize ?? 0) + videoFrames.size,
+      });
+      const now = performance.now();
+      const elapsed = now - lastTelemetryEmitRef.current;
+      if (elapsed >= 250) {
+        if (telemetryTimerRef.current !== null) {
+          clearTimeout(telemetryTimerRef.current);
+          telemetryTimerRef.current = null;
+        }
+        lastTelemetryEmitRef.current = now;
         onStatsRef.current?.({ ...telemetryRef.current });
-      }, 250 - elapsed);
-    }
-  }, []);
+        return;
+      }
+      if (telemetryTimerRef.current === null) {
+        telemetryTimerRef.current = setTimeout(() => {
+          telemetryTimerRef.current = null;
+          if (!mountedRef.current) return;
+          lastTelemetryEmitRef.current = performance.now();
+          onStatsRef.current?.({ ...telemetryRef.current });
+        }, 250 - elapsed);
+      }
+    },
+    [videoFrames],
+  );
 
   const updateFrameSize = useCallback((width: number, height: number) => {
     if (frameSizeRef.current.width === width && frameSizeRef.current.height === height) return;
@@ -328,7 +340,8 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
       const now = performance.now();
       const times = frameTimesRef.current;
       times.push(now);
-      while (now - (times[0] ?? now) > 1000) times.shift();
+      // Count a frame on the one-second boundary only once.
+      while (now - (times[0] ?? now) >= 1000) times.shift();
       if (!hasFrameRef.current) {
         hasFrameRef.current = true;
         setHasFrame(true);
@@ -407,15 +420,6 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
     [computeSurfacePixelSize, ensureCanvasSize, replaceSnapshotFrame],
   );
 
-  const cancelPendingVideo = useCallback(() => {
-    if (presentationRafRef.current !== null) {
-      cancelAnimationFrame(presentationRafRef.current);
-      presentationRafRef.current = null;
-    }
-    pendingVideoRef.current?.frame.close();
-    pendingVideoRef.current = null;
-  }, []);
-
   const clearDetailOverlay = useCallback(() => {
     const detail = detailCanvasRef.current;
     if (detail && detail.width > 0 && detail.height > 0) {
@@ -428,7 +432,8 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
   }, []);
 
   const presentVideoFrame = useCallback(
-    ({ frame, frameSeq, codec, decodeMs, readyAt, order, epoch }: PreviewVideoFrame) => {
+    ({ frame, frameSeq, codec, decodeMs, readyAt, order, epoch }: PreviewVideoFrame, coalesced: number) => {
+      coalescedRef.current += coalesced;
       try {
         if (order <= paintedOrderRef.current || epoch !== incomingEpochRef.current) return;
         if (detailVisibleRef.current) clearDetailOverlay();
@@ -437,7 +442,6 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
           paintedOrderRef.current = order;
           canvasEpochRef.current = epoch;
           playbackRef.current.onFramePresented?.({ frameSeq, decodeMs });
-          paintPacer.current.advance(readyAt, refreshSampleRef.current.interval);
           recordRenderedFrame(
             codec,
             decodeMs,
@@ -457,36 +461,18 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
     (next: PreviewVideoFrame) => {
       if (
         next.epoch !== incomingEpochRef.current ||
-        next.order <= Math.max(paintedOrderRef.current, pendingVideoRef.current?.order ?? 0)
+        next.order <= Math.max(paintedOrderRef.current, videoFrames.latest?.order ?? 0)
       ) {
         next.frame.close();
         return;
       }
-      // Draw near the next presentation deadline and keep only the newest
-      // pending frame when the decoder emits a burst.
-      if (pendingVideoRef.current) coalescedRef.current++;
-      if (
-        presentationRafRef.current === null &&
-        !paintPacer.current.remainingMs(next.readyAt, refreshSampleRef.current.interval)
-      ) {
-        presentVideoFrame(next);
-        return;
-      }
-      pendingVideoRef.current?.frame.close();
-      pendingVideoRef.current = next;
-      if (presentationRafRef.current !== null) return;
-      presentationRafRef.current = requestAnimationFrame(() => {
-        presentationRafRef.current = null;
-        const pending = pendingVideoRef.current;
-        pendingVideoRef.current = null;
-        if (pending) presentVideoFrame(pending);
-      });
+      videoFrames.push(next, refreshSampleRef.current.interval, presentVideoFrame);
     },
-    [presentVideoFrame],
+    [presentVideoFrame, videoFrames],
   );
 
   const closeDecoder = useCallback(() => {
-    cancelPendingVideo();
+    videoFrames.clear();
     if (decodeOutputTimerRef.current !== null) clearTimeout(decodeOutputTimerRef.current);
     decodeOutputTimerRef.current = null;
     flushingDecoderRef.current = null;
@@ -503,7 +489,7 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
       decoderProfileRef.current = undefined;
       decoderWaitKeyRef.current = true;
     }
-  }, [cancelPendingVideo]);
+  }, [videoFrames]);
 
   const paintDetailLayer = useCallback(
     (
@@ -561,7 +547,6 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
       workerPresentedRef.current = null;
       workerQueueRef.current = 0;
       lastDecodeTimestampRef.current = -1;
-      paintPacer.current.reset();
       lastIdrRequestRef.current = -Infinity;
       preferSoftwareH264Ref.current = false;
       incomingEpochRef.current = null;
@@ -795,7 +780,7 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
               workerVisibleRef.current ||
               (latestBaseOrderRef.current > 0 && order >= latestBaseOrderRef.current)) &&
             stream.meta.geometryEpoch === incomingEpochRef.current
-          : order === packetOrderRef.current && paintedAtStart === paintedOrderRef.current && !pendingVideoRef.current);
+          : order === packetOrderRef.current && paintedAtStart === paintedOrderRef.current && !videoFrames.latest);
       const paint = (image: ImageBitmap | HTMLImageElement, width: number, height: number) => {
         if (!current()) return false;
         if (stream && (width !== stream.meta.width || height !== stream.meta.height)) return false;
@@ -818,12 +803,8 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
         }
         if (stream?.roi) {
           const { x, y, fullWidth, fullHeight } = stream.roi;
-          const pending = pendingVideoRef.current;
-          if (pending && pending.order < order) {
-            pendingVideoRef.current = null;
-            cancelPendingVideo();
-            presentVideoFrame(pending);
-          }
+          const pending = videoFrames.latest;
+          if (pending && pending.order < order) videoFrames.paintLatest();
           const canvas = canvasRef.current;
           const frame = frameSizeRef.current;
           if (
@@ -866,7 +847,7 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
           return true;
         }
         if (!paintSurface(image)) return false;
-        if (!signal) cancelPendingVideo();
+        if (!signal) videoFrames.clear();
         canvasEpochRef.current = stream?.meta.geometryEpoch ?? null;
         if (stream) paintedOrderRef.current = order;
         if (!signal) {
@@ -906,7 +887,7 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
         if (typeof source !== "string") URL.revokeObjectURL(url);
       }
     },
-    [cancelPendingVideo, paintDetailLayer, paintSurface, presentVideoFrame, recordRenderedFrame, replaceSnapshotFrame],
+    [paintDetailLayer, paintSurface, recordRenderedFrame, replaceSnapshotFrame, videoFrames],
   );
 
   const ensureWebCodecsDecoder = useCallback(
@@ -979,6 +960,7 @@ export const ComputerCanvas = forwardRef<ComputerCanvasHandle, ComputerCanvasPro
             const readyAt = performance.now();
             queueVideoFrame({
               frame: videoFrame,
+              mediaTimeMs: videoFrame.timestamp / 1000,
               frameSeq: sample.frameSeq,
               codec: chosenCodec,
               decodeMs: Math.max(0.1, readyAt - sample.startedAt),

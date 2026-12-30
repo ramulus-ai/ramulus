@@ -27,7 +27,7 @@ public class MainActivity extends BridgeActivity {
     // Register after setPlugins() so RamulusNativeChrome is never overwritten when FCM is absent.
     registerPlugin(RamulusNativeChromePlugin.class);
     registerPlugin(RamulusLocalNetworkPlugin.class);
-    registerPlugin(RamulusApkUpdatePlugin.class);
+    ApkUpdates.register(this);
     FrontendPatches frontend = FrontendPatches.forInstallation(this);
     if (frontend != null) {
       registerPlugin(RamulusFrontendPlugin.class);

@@ -274,6 +274,7 @@ import {
   type FixtureFile,
   type FixtureNativeSession,
   type FixtureState,
+  fixtureArtifactSvg,
   minimalFiles,
   TOOL_TRICKLE_LINES,
   WIKI_STREAM_SCRIPT,
@@ -4572,6 +4573,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           taskId,
           matterId: cmd.matterId ?? null,
           coordinationId: cmd.coordinationId ?? null,
+          ...(cmd.workspaceRef ? { workspaceRef: cmd.workspaceRef } : {}),
           title: cmd.title,
           brief: cmd.brief,
           scratchRelDir: `scratch/${taskId}/${workerId}/`,
@@ -9006,7 +9008,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       },
       async artifact(_companionId: string, artifactId: string): Promise<Blob> {
         await wait(20);
-        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><rect width="640" height="320" rx="22" fill="#2f6b55"/><rect x="24" y="24" width="592" height="272" rx="14" fill="#fcfcf9" fill-opacity="0.94"/><text x="48" y="84" font-family="system-ui,sans-serif" font-size="22" font-weight="600" fill="#1e2420">Companion Artifact · ${artifactId}</text><text x="48" y="122" font-family="system-ui,sans-serif" font-size="14" fill="#4f5953">Synthetic SVG preview served via Fixture CompanionClient</text></svg>`;
+        const svg = fixtureArtifactSvg(artifactId);
         return new Blob([svg], { type: "image/svg+xml" });
       },
       async uploadAvatar(
@@ -13652,6 +13654,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     },
     async librarySkillsProbe(source) {
       await wait(80);
+      const subpath = source.split("/tree/main/")[1] || "skills/sample-workflow";
       return {
         sourceKind: source.startsWith("/") ? "local_dir" : "github",
         label: source,
@@ -13660,9 +13663,17 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         commit: "a1b2c3d",
         candidates: [
           {
-            name: "sample-workflow",
+            name: subpath.split("/").at(-1) ?? "sample-workflow",
             description: `Discovered skill from ${source}`,
-            subpath: "skills/sample-workflow",
+            subpath,
+            review: {
+              version: "fixture-review",
+              checked: 1,
+              unchecked: [],
+              changed: ["SKILL.md"],
+              findings: [],
+              calls: [],
+            },
             version: "1.0.0",
             digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             referenceCount: 1,
@@ -13875,26 +13886,29 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     },
     async libraryPluginsProbe(source) {
       await wait(60);
+      const matches = FIXTURE_MARKET_PLUGINS.filter((item) => item.source === source);
       return {
         source,
         label: source,
         repo: source,
         ref: "main",
         commit: "abc1234",
-        isMarketplace: false,
-        candidates: [
-          {
-            name: "demo-plugin",
-            title: "Demo Plugin",
-            description: `Probed from ${source}`,
-            format: "claude" as const,
-            version: "1.0.0",
-            subpath: "",
-            counts: { skills: 2, mcp: 1, hooks: 0, profiles: 1, instructions: 0 },
-            alreadyInstalled: false,
-            nativeDoubleLoadWarning: null,
-          },
-        ],
+        isMarketplace: matches.length > 0,
+        candidates: (matches.length
+          ? matches
+          : [{ name: "demo-plugin", title: "Demo Plugin", format: "claude" as const }]
+        ).map((item) => ({
+          name: item.name,
+          title: item.title,
+          format: item.format,
+          reviewVersion: "a".repeat(64),
+          description: `Probed from ${source}`,
+          version: "1.0.0",
+          subpath: matches.length ? `plugins/${item.name}` : "",
+          counts: { skills: 2, mcp: 1, hooks: 0, profiles: 1, instructions: 0 },
+          alreadyInstalled: false,
+          nativeDoubleLoadWarning: null,
+        })),
       };
     },
     async libraryPluginsInstall(input) {

@@ -73,6 +73,67 @@ async function start(write?: () => Promise<void>, rate = 48000) {
   return { sent, push, ready, result, packets, bytes };
 }
 
+it("shows recent microphone peaks and clears the trace without silencing replies", async () => {
+  const { ready, push, result, sent } = await start();
+  await ready();
+  await act(async () => {
+    for (const v of [0.05, 0.3, 0.6, 0.4, 0.2, 0.1, 0.8, 0.7]) {
+      for (let i = 0; i < 6; i++) push(v);
+      await Promise.resolve();
+    }
+  });
+  expect(result.current.levels).toHaveLength(7);
+  expect(new Set(result.current.levels).size).toBeGreaterThan(3);
+  await act(() => result.current.toggle());
+  expect(result.current.levels).toEqual([]);
+  expect(result.current.phase).toBe("idle");
+  expect(result.current.speaker).toBe(true);
+  expect(sent.at(-1)?.type).not.toBe("live.audio.close");
+  act(() => result.current.toggleSpeaker());
+  expect(result.current.speaker).toBe(false);
+  expect(sent.at(-1)?.type).toBe("live.audio.close");
+});
+
+it("respects a muted speaker across microphone restarts within the run", async () => {
+  const { result, ready } = await start();
+  await ready();
+  act(() => result.current.toggleSpeaker());
+  expect(result.current.phase).toBe("listening");
+  await act(() => result.current.toggle());
+  await act(() => result.current.toggle());
+  expect(result.current.phase).toBe("starting");
+  expect(result.current.speaker).toBe(false);
+});
+
+it("stops a late microphone grant after cancellation without forwarding audio", async () => {
+  const gate = stalledWrite();
+  const stop = vi.fn();
+  const { ready, result, packets } = await start();
+  await ready();
+  await act(() => result.current.toggle());
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: async () => {
+        await gate.promise;
+        return { getTracks: () => [{ stop }] };
+      },
+    },
+  });
+  let request!: Promise<void>;
+  act(() => {
+    request = result.current.toggle();
+  });
+  expect(result.current.phase).toBe("starting");
+  await act(() => result.current.toggle());
+  await act(async () => {
+    gate.resolve();
+    await request;
+  });
+  expect(stop).toHaveBeenCalledOnce();
+  expect(result.current.phase).toBe("idle");
+  expect(packets()).toHaveLength(0);
+});
+
 it("sends only the latest 320 ms of opening audio exactly once after authentication", async () => {
   const { sent, push, ready, packets, bytes } = await start();
   for (let i = 0; i < 36; i++) push(i < 6 ? -1 : i < 21 ? 0.25 : 0.5);

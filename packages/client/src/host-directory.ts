@@ -579,6 +579,7 @@ const resourceKeys = new Set([
   "executor",
   "targetExecutor",
   "mainExecutor",
+  "workerExecutor",
   "matterExecutor",
   "entryId",
   "scheduleId",
@@ -677,6 +678,8 @@ function mapResourceFields(
         (key === "spec" ||
           key === "target" ||
           key === "patch" ||
+          key === "mainExec" ||
+          key === "workerExec" ||
           key === "behavior" ||
           key === "nativeRef" ||
           key === "carriedContext" ||
@@ -3447,7 +3450,6 @@ export function createHostDirectoryStore(
         field === "executor"
       )
         return ref;
-      if ((field === "mainExecutor" || field === "matterExecutor") && !ref.includes("~")) return ref;
       if (!ref.includes("~")) return ref;
       const containerTargetHost =
         typeof container.targetHostId === "string"
@@ -7068,6 +7070,18 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryNativeSyncRun(signal);
     },
+    async librarySkillRevisionExport(entryId, revision, parent, signal) {
+      const { entry: target, value } = routeLibraryEntry(entryId);
+      if (!target.store.client.librarySkillRevisionExport)
+        throw new HostRequestError(404, "export_unavailable", "Skill export unavailable");
+      return target.store.client.librarySkillRevisionExport(value, revision, parent, signal);
+    },
+    async libraryProjectSkillComparison(problemId, signal) {
+      const target = activePrimaryEntry();
+      if (!target?.store.client.libraryProjectSkillComparison)
+        throw new HostRequestError(404, "comparison_unavailable", "Project comparison unavailable");
+      return target.store.client.libraryProjectSkillComparison(problemId, signal);
+    },
     async libraryNativeSyncResolve(problemId, action, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -7224,12 +7238,20 @@ export function createHostDirectoryStore(
         signal,
       );
     },
-    async libraryInstructionSetPreview(setId, signal) {
+    async libraryCommandDiscovery(workspaceId, signal) {
+      const target = activePrimaryEntry();
+      const ws = workspaceId?.includes("~") ? resolve(workspaceId) : null;
+      if (!target?.store.client.libraryCommandDiscovery || (ws && ws.entry !== target))
+        throw new HostRequestError(404, "unsupported", "Command discovery unavailable");
+      assertConnected(target);
+      return target.store.client.libraryCommandDiscovery(ws?.value ?? workspaceId, signal);
+    },
+    async libraryInstructionSetPreview(setId, signal, composition) {
       const target = activePrimaryEntry();
       if (!target?.store.client.libraryInstructionSetPreview)
         throw new HostRequestError(404, "unsupported", "Instruction set preview unavailable");
       assertConnected(target);
-      return target.store.client.libraryInstructionSetPreview(setId, signal);
+      return target.store.client.libraryInstructionSetPreview(setId, signal, composition);
     },
     async libraryMcpCheck(entryIds, signal) {
       const target = entryIds?.length ? libraryOwner(entryIds) : activePrimaryEntry();
@@ -7404,7 +7426,9 @@ export function createHostDirectoryStore(
       if (!target.store.client.librarySkillsUpdate) {
         throw new HostRequestError(404, "skills_update_unavailable", "Skill updates are unavailable on this Host");
       }
-      return target.store.client.librarySkillsUpdate(value, opts);
+      const result = await target.store.client.librarySkillsUpdate(value, opts);
+      if (!result.entryId) return result;
+      return { ...result, ...scopeLibraryItems(target, [{ entryId: result.entryId }])[0] };
     },
     async librarySkillsRemoveGone(signal) {
       const target = activePrimaryEntry();
@@ -7453,6 +7477,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryProjects(signal);
     },
     async libraryProjectSync(workspaceId, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectSync)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectSync(scoped.value, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectSync) {
@@ -7461,6 +7491,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryProjectSync(workspaceId, signal);
     },
     async libraryProjectExport(workspaceId, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectExport)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectExport(scoped.value, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectExport) {
@@ -7468,7 +7504,20 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryProjectExport(workspaceId, signal);
     },
+    async libraryProjectReview(workspaceId, input, signal) {
+      const scoped = workspaceId.includes("~") ? resolve(workspaceId) : null;
+      const target = scoped?.entry ?? activePrimaryEntry();
+      if (!target?.store.client.libraryProjectReview)
+        throw new HostRequestError(404, "project_sync_unavailable", "Project review unavailable");
+      return target.store.client.libraryProjectReview(scoped?.value ?? workspaceId, input, signal);
+    },
     async libraryProjectApply(workspaceId, bundle, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectApply)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectApply(scoped.value, bundle, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectApply) {
@@ -7535,6 +7584,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryPluginsProbe(source, options);
     },
     async libraryPluginsInstall(input, signal) {
+      if (input.workspaceId?.includes("~")) {
+        const scoped = resolve(input.workspaceId);
+        if (!scoped.entry.store.client.libraryPluginsInstall)
+          throw new HostRequestError(404, "plugins_unavailable", "Plugins unavailable");
+        return scoped.entry.store.client.libraryPluginsInstall({ ...input, workspaceId: scoped.value }, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryPluginsInstall) {
@@ -8405,6 +8460,14 @@ export function createHostDirectoryStore(
       }
       return target.store.client.getVoiceStatus(signal);
     },
+    async discardVoicePreview(session, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.discardVoicePreview) {
+        throw new HostRequestError(404, "voice_unavailable", "Voice is unavailable on this Host");
+      }
+      return target.store.client.discardVoicePreview(session, signal);
+    },
     async updateVoiceConfig(patch, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -8412,6 +8475,14 @@ export function createHostDirectoryStore(
         throw new HostRequestError(404, "voice_unavailable", "Voice is unavailable on this Host");
       }
       return target.store.client.updateVoiceConfig(patch, signal);
+    },
+    async testCloudStt(input, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.testCloudStt) {
+        throw new HostRequestError(404, "voice_unavailable", "Cloud STT testing is unavailable on this Host");
+      }
+      return target.store.client.testCloudStt(input, signal);
     },
     async installVoiceRuntime(mirror, signal, opts) {
       const target = activePrimaryEntry();
@@ -8742,9 +8813,9 @@ export function createHostDirectoryStore(
       const result = await entry.store.client.studioCamera(value, project, take, blob, offset, signal);
       return { ...result, projects: result.projects.map((p) => ({ ...p, workspaceId: id })) };
     },
-    async readFile(id, path, signal) {
+    async readFile(id, path, signal, opts) {
       const { entry, value } = route(id);
-      return entry.store.client.readFile(value, path, signal);
+      return entry.store.client.readFile(value, path, signal, opts);
     },
     async writeFile(id, path, text, writeOptions) {
       const { entry, value } = route(id);

@@ -683,6 +683,8 @@ export function McpEditorModal({
     existingOAuth?.callbackPort ? String(existingOAuth.callbackPort) : "",
   );
   const [oauthScopes, setOauthScopes] = useState(existingOAuth?.scopes?.join(" ") ?? "");
+  const [callTimeoutSec, setCallTimeoutSec] = useState(existing?.server.callTimeoutSec ?? 50);
+  const [idleTimeoutSec, setIdleTimeoutSec] = useState(existing?.server.idleTimeoutSec ?? 600);
   const [startupTimeoutSec, setStartupTimeoutSec] = useState(existing?.server.startupTimeoutSec ?? 30);
   const [routerPolicy, setRouterPolicy] = useState<"shared" | "direct">(existing?.server.routerPolicy ?? "shared");
   const [disabledTools, setDisabledTools] = useState<Set<string>>(() => new Set(existing?.server.disabledTools ?? []));
@@ -776,6 +778,8 @@ export function McpEditorModal({
   const buildServerFromForm = (): LibraryMcp => {
     const disabledList = [...disabledTools].sort();
     const common = {
+      ...(callTimeoutSec !== 50 ? { callTimeoutSec } : {}),
+      ...(idleTimeoutSec !== 600 ? { idleTimeoutSec } : {}),
       ...(startupTimeoutSec && startupTimeoutSec !== 30 ? { startupTimeoutSec } : {}),
       ...(disabledList.length ? { disabledTools: disabledList } : {}),
       ...(routerPolicy !== "shared" ? { routerPolicy } : {}),
@@ -911,6 +915,16 @@ export function McpEditorModal({
             : undefined;
       const common = {
         ...(timeoutVal ? { startupTimeoutSec: timeoutVal } : {}),
+        ...(typeof def.callTimeoutSec === "number"
+          ? { callTimeoutSec: def.callTimeoutSec }
+          : callTimeoutSec !== 50
+            ? { callTimeoutSec }
+            : {}),
+        ...(typeof def.idleTimeoutSec === "number"
+          ? { idleTimeoutSec: def.idleTimeoutSec }
+          : idleTimeoutSec !== 600
+            ? { idleTimeoutSec }
+            : {}),
         ...(disabledList.length ? { disabledTools: disabledList } : {}),
         ...(policyVal && policyVal !== "shared" ? { routerPolicy: policyVal } : {}),
       };
@@ -1056,6 +1070,8 @@ export function McpEditorModal({
       }
     }
     setStartupTimeoutSec(res.server.startupTimeoutSec ?? 30);
+    setCallTimeoutSec(res.server.callTimeoutSec ?? 50);
+    setIdleTimeoutSec(res.server.idleTimeoutSec ?? 600);
     setRouterPolicy(res.server.routerPolicy ?? "shared");
     setDisabledTools(new Set(res.server.disabledTools ?? []));
     setValidation(null);
@@ -1616,6 +1632,32 @@ export function McpEditorModal({
                     onChange={(e) => setStartupTimeoutSec(Number(e.target.value))}
                   />
                 </label>
+                {routerPolicy !== "direct" ? (
+                  <>
+                    <label className="field">
+                      <span className="lbl">{t("library.router.call")}</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={1}
+                        max={1800}
+                        value={callTimeoutSec}
+                        onChange={(e) => setCallTimeoutSec(Number(e.target.value))}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="lbl">{t("library.router.idle")}</span>
+                      <input
+                        className="input"
+                        type="number"
+                        min={15}
+                        max={86400}
+                        value={idleTimeoutSec}
+                        onChange={(e) => setIdleTimeoutSec(Number(e.target.value))}
+                      />
+                    </label>
+                  </>
+                ) : null}
               </div>
               <label className="field">
                 <span className="lbl">{t("library.note")}</span>

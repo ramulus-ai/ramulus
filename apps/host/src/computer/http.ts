@@ -24,6 +24,7 @@ import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { AgentPrincipal } from "../application/agents/access.ts";
+import { relayBudgetSignal } from "../connections/relay-regions.ts";
 import type { HostInstance } from "../host.ts";
 import { type ComputerActor, ComputerError } from "./coordinator.ts";
 
@@ -370,9 +371,14 @@ export function computerHttpRoutes(host: HostInstance, opts?: { relay?: boolean 
         "x-content-type-options": "nosniff",
       });
     }
-    const relayLite = isRelaySurface && host.remoteAccess.isFreeRelayTier();
+    const relayLite = isRelaySurface && host.remoteAccess.isFreeRelayTier(c.req.raw);
     const viewerId = randomUUID();
-    const stream = mediaBroker.openHttpStream(sessionId, actor, c.req.raw.signal, { relayLite, viewerId });
+    const budget = isRelaySurface && !relayLite ? relayBudgetSignal(c.req.raw) : undefined;
+    const stream = mediaBroker.openHttpStream(sessionId, actor, c.req.raw.signal, {
+      relayLite,
+      viewerId,
+      ...(budget ? { budget } : {}),
+    });
     return c.newResponse(stream, 200, {
       "content-type": "application/octet-stream",
       "cache-control": "no-store",

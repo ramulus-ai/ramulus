@@ -1250,6 +1250,8 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                     browser_media: true,
                     input_fast_path: true,
                     relay_mux: true,
+                    relay_mux_bridge_auth: true,
+                    relay_mux_probe: true,
                 }),
                 blackout_zones: true,
                 live_annotations,
@@ -3118,8 +3120,18 @@ impl IpcV2Backend for DaemonIpcV2Backend {
         serde_json::to_value(status).map_err(|e| RpcError::internal(e.to_string()))
     }
 
+    async fn media_relay_probe(&self, params: Value) -> Result<Value, RpcError> {
+        let timeout = params
+            .get("timeoutMs")
+            .and_then(Value::as_u64)
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| RpcError::invalid_params("Expected a positive Relay timeout".to_owned()))?;
+        let acknowledged = self.relay_runtime.probe(Duration::from_millis(timeout)).await;
+        Ok(json!({ "acknowledged": acknowledged }))
+    }
+
     async fn media_relay_status(&self, _params: Value) -> Result<Value, RpcError> {
-        serde_json::to_value(self.relay_runtime.status()).map_err(|e| RpcError::internal(e.to_string()))
+        serde_json::to_value(self.relay_runtime.diagnostics()).map_err(|e| RpcError::internal(e.to_string()))
     }
 
     async fn privacy_blackout_sync(&self, params: Value) -> Result<Value, RpcError> {

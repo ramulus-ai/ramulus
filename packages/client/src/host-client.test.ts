@@ -1,7 +1,9 @@
 import {
   type InviteRequest,
   type Receipt,
+  VOICE_ACCEPT_HEADER,
   VOICE_CATALOG_ACCEPT,
+  VOICE_CLOUD_STT_ACCEPT,
   VOICE_KOKORO_ACCEPT,
   VOICE_VOCABULARY_ACCEPT,
 } from "@ramulus/core";
@@ -14,6 +16,32 @@ const input = { name: "Example" };
 const clientFor = (fetch: typeof globalThis.fetch) => createHostClient({ baseUrl: "http://host", fetch });
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("opts into the Apple inventory while accepting an older Host response", async () => {
+  const legacy = { instance: "old", devices: [], issues: [] };
+  const current = {
+    ...legacy,
+    apple: { discovery: "available", runtimes: [] },
+    devices: [
+      {
+        kind: "apple",
+        id: "apple:test",
+        name: "Test",
+        detail: "iOS",
+        state: "ready",
+        apple: { family: "iPhone", capture: false },
+      },
+    ],
+  };
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json(legacy))
+    .mockResolvedValueOnce(Response.json(current));
+  const devices = clientFor(fetch).nativeDevices!;
+  expect(await devices.list()).toEqual(legacy);
+  expect(await devices.list()).toEqual(current);
+  expect(String(fetch.mock.calls[0]?.[0])).toContain("/native/devices?apple=1");
+});
 
 it("reuses the displayed native frame only for the same target and never retries input", async () => {
   const digest = "a".repeat(64);
@@ -742,6 +770,58 @@ describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
     expect(new Headers(fetch.mock.calls[2]?.[1]?.headers).get("range")).toBe(`bytes=${block}-${2 * block - 1}`);
   });
 
+  it("isolates preview ETags from editor prefixes and clears both after a write", async () => {
+    const validators: (string | null)[] = [];
+    const file = { path: "a.json", size: 2, text: "{", truncated: true, version: "one" };
+    const client = clientFor(async (input, init) => {
+      if (init?.method === "PUT") return Response.json({ ...file, text: "{}", truncated: false, version: "two" });
+      const preview = new URL(String(input)).searchParams.get("preview") === "text";
+      const etag = preview ? '"one:preview"' : '"one"';
+      const validator = new Headers(init?.headers).get("if-none-match");
+      validators.push(validator);
+      return validator === etag
+        ? new Response(null, { status: 304, headers: { etag } })
+        : Response.json(preview ? { ...file, previewTail: "}" } : file, { headers: { etag } });
+    });
+    const read = (textPreview: boolean) => client.readFile("w1", "a.json", undefined, { textPreview });
+    for (let i = 0; i < 2; i++) {
+      expect((await read(false)).previewTail).toBeUndefined();
+      expect((await read(true)).previewTail).toBe("}");
+    }
+    await client.writeFile("w1", "a.json", "{}");
+    await read(false);
+    await read(true);
+    expect(validators).toEqual([null, null, '"one"', '"one:preview"', null, null]);
+  });
+
+  it("rejects partial full-asset reads while accepting a decoded compressed body", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response("part", { status: 206 }))
+      .mockResolvedValueOnce(new Response("part", { headers: { "content-range": "bytes 0-3/8" } }))
+      .mockResolvedValueOnce(new Response("part", { headers: { "content-length": "12" } }))
+      .mockResolvedValueOnce(
+        new Response("decoded", { headers: { "content-length": "12", "content-encoding": "gzip" } }),
+      );
+    const client = clientFor(fetch);
+    await expect(client.readAttachment!("att")).rejects.toMatchObject({ code: "invalid_preview" });
+    await expect(client.readFileThumbnail!("w1", "a.png")).rejects.toMatchObject({ code: "invalid_preview" });
+    await expect(client.getGenuiAsset!("g1", "image.png")).rejects.toMatchObject({ code: "invalid_preview" });
+    expect(await (await client.readAttachment!("att")).text()).toBe("decoded");
+  });
+
+  it("rejects a changed original size before buffering the response", async () => {
+    const response = new Response("changed", {
+      headers: { "content-type": "application/octet-stream", "content-length": "7" },
+    });
+    const read = vi.spyOn(response, "blob");
+    const client = clientFor(async () => response);
+    await expect(
+      client.readFilePreview("w1", "a.md", undefined, undefined, { download: true, expectedSize: 2 }),
+    ).rejects.toMatchObject({ code: "file_changed" });
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it("requests original archive bytes only for explicit downloads and rejects partial results", async () => {
     const bytes = new Uint8Array([80, 75, 0, 255]);
     const headers = { "content-type": "application/octet-stream", "content-length": "4" };
@@ -1302,6 +1382,10 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     ttsLocalModelId: "kokoro-int8-multi-lang-v1_1" as const,
     ttsLocalSpeakerId: 3,
     ttsVoice: null,
+    cloudStt: {
+      preset: "volcengine" as const,
+      fallbackToLocal: true,
+    },
   };
 
   const sampleVoiceStatus = {
@@ -1345,6 +1429,37 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     expect(new Headers(calls[2]?.headers).get("accept")).not.toBe("audio/mpeg, audio/wav;q=0.8");
   });
 
+  it("serializes a typed Cloud preview discard request with the operator headers", async () => {
+    const session = crypto.randomUUID();
+    const calls: Array<{ url: string; method: string; auth: string; accept: string; body: unknown }> = [];
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:4317",
+      token: "op",
+      fetch: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        calls.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          auth: headers.get("authorization") ?? "",
+          accept: headers.get("accept") ?? "",
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        return Response.json({ ok: true });
+      },
+    });
+
+    await expect(client.discardVoicePreview!(session)).resolves.toEqual({ ok: true });
+    expect(calls).toEqual([
+      {
+        url: "http://127.0.0.1:4317/api/voice/preview/discard",
+        method: "POST",
+        auth: "Ramulus-Host op",
+        accept: VOICE_ACCEPT_HEADER,
+        body: { session },
+      },
+    ]);
+  });
+
   it("avoids lossy vocabulary writes to older Hosts and reuses advertised support", async () => {
     const terms = [{ term: "issue", aliases: ["衣袖"] }];
     const calls: string[] = [];
@@ -1383,11 +1498,22 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
 
         if (url.endsWith("/api/voice/status")) {
           const accept = new Headers(init?.headers).get("accept");
+          expect(accept).toBe(VOICE_ACCEPT_HEADER);
           expect(new TextEncoder().encode(accept ?? "").byteLength).toBeLessThanOrEqual(128);
+          expect(accept).toContain(VOICE_CLOUD_STT_ACCEPT);
           expect(accept).toContain(VOICE_VOCABULARY_ACCEPT);
           expect(accept).toContain(VOICE_CATALOG_ACCEPT);
           expect(accept).toContain(VOICE_KOKORO_ACCEPT);
           return Response.json(sampleVoiceStatus);
+        }
+        if (url.endsWith("/api/voice/cloud/test")) {
+          return Response.json({
+            ok: true,
+            latencyMs: 120,
+            preset: "volcengine",
+            model: "seed-asr-realtime-2.5-261225",
+            message: "Connected (120 ms).",
+          });
         }
         if (url.endsWith("/api/voice/prepare")) return Response.json({ ok: true });
         if (url.endsWith("/api/voice/config")) {
@@ -1432,6 +1558,13 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     });
 
     await expect(client.getVoiceStatus!()).resolves.toEqual(sampleVoiceStatus);
+    await expect(client.testCloudStt!({ preset: "volcengine" })).resolves.toEqual({
+      ok: true,
+      latencyMs: 120,
+      preset: "volcengine",
+      model: "seed-asr-realtime-2.5-261225",
+      message: "Connected (120 ms).",
+    });
     await expect(client.prepareVoiceDictation!()).resolves.toBe(true);
     await expect(client.updateVoiceConfig!({ mirror: "cn_mirror", ttsRate: 1.25 })).resolves.toEqual({
       ...sampleVoiceConfig,
@@ -1465,6 +1598,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4317/api/voice/status",
+      "POST http://127.0.0.1:4317/api/voice/cloud/test",
       "POST http://127.0.0.1:4317/api/voice/prepare",
       "PUT http://127.0.0.1:4317/api/voice/config",
       "POST http://127.0.0.1:4317/api/voice/runtime/install",
@@ -2207,9 +2341,9 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
 
     // Truncated thumbnail response (size !== content-length) fails cleanly instead of returning corrupt image bytes.
     truncatedThumb = true;
-    await expect(client.readFileThumbnail!("w1", "shot.png", { maxEdge: 320 })).rejects.toThrow(
-      /Incomplete thumbnail received/,
-    );
+    await expect(client.readFileThumbnail!("w1", "shot.png", { maxEdge: 320 })).rejects.toMatchObject({
+      code: "invalid_preview",
+    });
   });
 
   it("extends timeout budgets and sets x-ramulus-long-op for clone commands and library Git routes, and decodes git_clone SSE", async () => {

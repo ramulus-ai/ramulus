@@ -4,7 +4,7 @@
 // Plans All/Workbench/Companion source filter, Companion list, right sidebar panel,
 // Outbox & silent reconnect grace, CompanionStream virtualizer & published progress, and Settings registry boundaries.
 import type { CompanionLocalDraft, CompanionOutboxItem } from "@ramulus/client";
-import { CommandOutcomeUnknownError, createHostStore } from "@ramulus/client";
+import { CommandOutcomeUnknownError, cacheScopeKey, createHostStore, SILENT_RECONNECT_GRACE_MS } from "@ramulus/client";
 import { COMPANION_ACCESSORIES, COMPANION_SPECIES } from "@ramulus/companion";
 import {
   CompanionPublicMessage,
@@ -28,11 +28,13 @@ import { isSettingPageId, searchSettings } from "../settings/registry.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { FormTierContext, ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { primaryModifier } from "../shell/navigation.test-support.ts";
+import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
 import { defaultShortcutPrefs, setShortcutChords } from "../state/shortcuts.ts";
 import { createUiStore, UiContext, useUi } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { takePreloadLine } from "../workbench/model/file-sessions.ts";
+import { mediaUrlPool } from "../workbench/rich/media-pool.ts";
 import { compactActivity } from "./CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionCapabilitiesView } from "./CompanionCapabilitiesView.tsx";
@@ -950,6 +952,8 @@ describe("Companion matter handoff", () => {
 
   it("recovers a lost save or start receipt with the original command ID and payload", async () => {
     const { fields, command, dialog } = await openNew();
+    fireEvent.click(fields.getByRole("button", { name: "不关联工作区" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /渲染器实验/ }));
     const lost = new CommandOutcomeUnknownError("lost", null);
     command
       .mockRejectedValueOnce(lost)
@@ -973,7 +977,13 @@ describe("Companion matter handoff", () => {
     expect(retrySave).toEqual(save);
     expect(start).toEqual([
       "companion.worker.start",
-      { companionId, matterId: "original-matter", title, brief: notes },
+      {
+        companionId,
+        matterId: "original-matter",
+        title,
+        brief: notes,
+        workspaceRef: { workspaceId: "w-renderer", branch: "rebuild-desktop-renderer" },
+      },
       expect.any(String),
     ]);
     expect(retryStart).toEqual(start);
@@ -2065,9 +2075,10 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     fireEvent.click(studioBtn);
     expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion", beside: true });
 
-    // Extra details use the Overview stack rather than adding more tabs.
+    // Projects has a direct entry, while Memory stays under Overview.
     expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual([
       "overview",
+      "workspaces",
       "work",
       "files",
       "capabilities",
@@ -2081,6 +2092,13 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     // Work & Delegations tab exposes Matters, Workers, Outbound & Inbound Delegations flatly.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "work" } }));
     await screen.findByText("发出的委派");
+    const attachment = await screen.findByRole("button", { name: "scroll-bench.json" });
+    const transfer = new DataTransfer();
+    fireEvent.dragStart(attachment, { dataTransfer: transfer });
+    expect(transfer.getData(TAB_DRAG_TYPE)).toBe("file:companionfs_companion-ramulus:artifacts/scroll-bench.json");
+    fireEvent.dragEnd(attachment);
+    const report = await ctx.fixture.readFile("companionfs_companion-ramulus", "artifacts/scroll-bench.json");
+    expect(JSON.parse(report.text ?? "{}")).toMatchObject({ messages: 1200 });
 
     // The Memory panel previews private notes without a storage meter or legacy confirmation prompts.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "memory" } }));
@@ -2105,13 +2123,18 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(files.getByRole("treeitem", { name: "AGENTS.md" })).toBeTruthy();
     expect(files.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
     const filterInput = screen.getByLabelText("搜索工作区");
+    // Search loads a separate file index. Wait for the actual read as for
+    // the directory above, then inspect only this inspector's tree.
+    const index = vi.spyOn(ctx.host, "workspaceFiles");
     fireEvent.change(filterInput, { target: { value: "SOUL" } });
-    await waitFor(() => {
-      expect(screen.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
-      expect(screen.queryByRole("treeitem", { name: "AGENTS.md" })).toBeNull();
+    await waitFor(() => expect(index).toHaveBeenCalledWith("companionfs_companion-ramulus", false));
+    await act(async () => {
+      await index.mock.results[0]!.value;
     });
+    expect(files.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
+    expect(files.queryByRole("treeitem", { name: "AGENTS.md" })).toBeNull();
     fireEvent.change(filterInput, { target: { value: "" } });
-    const agentsRow = await screen.findByRole("treeitem", { name: "AGENTS.md" });
+    const agentsRow = await files.findByRole("treeitem", { name: "AGENTS.md" });
     fireEvent.click(agentsRow);
     expect(ctx.openTab).toHaveBeenCalledWith(
       "file:companionfs_companion-ramulus:AGENTS.md",
@@ -2522,8 +2545,9 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       expect(initialDots.querySelector(".shine")).toBeNull();
       tick(1);
       expect(initialDots.textContent).toBe("Thinking");
-      const highlight = initialDots.querySelector('.companion-typing-label .shine > [aria-hidden="true"]');
-      expect(highlight?.getAttribute("data-label")).toBe("Thinking");
+      const label = initialDots.querySelector(".companion-typing-label .shine");
+      expect(label?.textContent).toBe("Thinking");
+      expect(label?.childElementCount).toBe(0);
       fireEvent.click(switchPhase);
       tick(500);
       fireEvent.click(switchPhase);
@@ -2532,7 +2556,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       fireEvent.click(switchPhase);
       tick(800);
       expect(initialDots.textContent).toBe("Reading memory");
-      expect(highlight?.getAttribute("data-label")).toBe("Reading memory");
+      expect(label?.textContent).toBe("Reading memory");
       expect(document.querySelector(".companion-typing-bubble")).toBe(initialDots);
       fireEvent.click(advance);
       vi.useRealTimers();
@@ -3566,6 +3590,62 @@ describe("Companion mode UX overhaul regressions", () => {
     expect(onConfigPerm).not.toHaveBeenCalled();
   });
 
+  it("offers a retry for a slow first config read and keeps the unsent draft", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    let release!: () => void;
+    const firstRead = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.useFakeTimers();
+    try {
+      const ctx = mountWithShell(
+        () => <CompanionTalkView />,
+        "en",
+        (fixture) => {
+          const api = fixture.companion!;
+          vi.spyOn(api, "messages").mockResolvedValue({
+            messages: [],
+            oldestSeq: null,
+            newestSeq: null,
+            hasMore: false,
+            hasNewer: false,
+          });
+          vi.spyOn(api, "permissions").mockResolvedValue([]);
+          vi.spyOn(api, "turns").mockResolvedValue([]);
+          vi.spyOn(api, "get").mockImplementationOnce(async () => {
+            await firstRead;
+            throw new Error("Stale config failure");
+          });
+        },
+      );
+      const advance = (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      await advance(100);
+      await advance(100);
+      const notice = () => ctx.container.querySelector(".companion-notice");
+      const editor = ctx.container.querySelector<HTMLElement>(".composer-editor")!;
+      const send = () => ctx.container.querySelector<HTMLButtonElement>(".composer .send.morph")!;
+      expect(notice()?.textContent).toContain("Loading");
+      expect(notice()?.querySelector("button")).toBeNull();
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "test" }));
+      expect(send().disabled).toBe(true);
+      await advance(SILENT_RECONNECT_GRACE_MS);
+      expect(notice()?.textContent).toContain("Waiting for the Host");
+      fireEvent.click(within(notice() as HTMLElement).getByRole("button", { name: "Retry" }));
+      expect(notice()?.querySelector("button")).toBeNull();
+      release();
+      await advance(100);
+      expect(ctx.fixture.companion!.get).toHaveBeenCalledTimes(2);
+      expect(notice()).toBeNull();
+      expect(editor.textContent).toBe("test");
+      expect(send().disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stays in Companion history on phone focus and follows the new message on send", async () => {
     const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
     const ctx = mountWithShell(() => (
@@ -4088,6 +4168,43 @@ describe("CompanionStream live updates", () => {
     expect(bubble?.querySelector('[aria-label="Download clip.mp4"]')).toBeTruthy();
     expect(bubble?.querySelector(".companion-artifact-file[data-kind=pdf]")).toBeNull();
     expect(container.querySelector(".companion-artifact-file[data-kind=pdf]")).toBeTruthy();
+  });
+
+  it("replaces a partial pooled image before exposing the original in the stream", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, pushNextMessage } = liveStream();
+    const full = new Blob(["complete"]);
+    const load = vi.fn().mockResolvedValue(full);
+    const { container, host } = mountWithShell(
+      () => <Harness />,
+      "en",
+      (client) => {
+        if (client.companion) client.companion.artifact = load;
+      },
+    );
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const file = mediaFile("recovered.png", full.size);
+    const scope = host.scopeForResource?.(file.companionId);
+    const key = `companion-art:${file.companionId}:${file.artifactId}:full`;
+    const partial = mediaUrlPool.acquire(scope ? cacheScopeKey(scope) : "anon", key, new Blob(["part"]));
+    try {
+      // Happy DOM never intersects the inline media frame. Use the visible fallback.
+      vi.stubGlobal("IntersectionObserver", undefined);
+      const msg = makeCompanionMessage(3, "Result");
+      msg.artifacts = [file];
+      act(() => pushNextMessage(msg));
+      const image = await screen.findByAltText(file.name);
+      expect(load).toHaveBeenCalledWith(
+        file.companionId,
+        file.artifactId,
+        expect.objectContaining({ expectedSize: full.size, variant: "full" }),
+      );
+      expect(mediaUrlPool.leasedBlob(image.getAttribute("src") ?? "")).toBe(full);
+      expect(mediaUrlPool.leasedBlob(partial)).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+      mediaUrlPool.release(partial);
+    }
   });
 
   it("defers large movies until play and keeps the original file accessible on failure", async () => {

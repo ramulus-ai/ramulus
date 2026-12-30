@@ -376,6 +376,57 @@ describe("ComputerClient REST & stream negotiation", () => {
     },
   );
 
+  it("recovers a failed input uplink even with live video without repeating the action", async () => {
+    vi.useFakeTimers();
+    const sockets: Socket[] = [];
+    const sent: number[] = [];
+    class Socket extends EventTarget {
+      readyState = 1;
+      constructor() {
+        super();
+        sockets.push(this);
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+      send(packet: Uint8Array) {
+        const wrapped = decodeComputerStreamPacket(packet);
+        const value = wrapped && JSON.parse(new TextDecoder().decode(wrapped.payload));
+        if (value?.type === "input") sent.push(value.seq);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    const client = createComputerClient({
+      baseUrl: "http://127.0.0.1:4317",
+      request: async () => Response.json({ ticket: "ticket", expiresAt: Date.now() + 30_000, wsPath: "/stream" }),
+    });
+    const stream = client.connectStream(
+      "cs",
+      { onFrame: vi.fn() },
+      { WebSocketImpl: Socket as unknown as typeof WebSocket },
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const result = stream.sendControl({
+        type: "input",
+        seq: 1,
+        leaseId: "lease",
+        action: { kind: "key_press", key: "a" },
+      });
+      const failure = expect(result).rejects.toMatchObject({ code: "input_unknown" });
+      for (let seq = 1; seq <= 6; seq++) {
+        sockets[0]!.dispatchEvent(new MessageEvent("message", { data: makeMediaPacket(seq, 1) }));
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+      await failure;
+      expect(sockets).toHaveLength(2);
+      expect(sent).toEqual([1]);
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("negotiates Path A Binary WS on loopback via single-use stream-ticket and decodes binary packets", async () => {
     const sent: Uint8Array[] = [];
     class FakeWebSocket extends EventTarget {
@@ -414,9 +465,13 @@ describe("ComputerClient REST & stream negotiation", () => {
     }
 
     const rtc = vi.fn();
+    let changeRoute!: () => void;
     const client = createComputerClient({
       baseUrl: "http://127.0.0.1:4317",
       getDirectBaseUrl: () => "http://127.0.0.1:4317",
+      onRouteChange: (change) => {
+        changeRoute = change;
+      },
       request: async (path) => {
         if (path === "/api/computer/sessions/cs-1/stream-ticket") {
           return Response.json({
@@ -610,6 +665,25 @@ describe("ComputerClient REST & stream negotiation", () => {
       reply(seq, { ok: true });
     }
     await Promise.all(scroll);
+
+    // A final movement is necessary for drag selection. Keep it in order with
+    // the release even when the earlier movement is still awaiting a reply.
+    const point = { nx: 0.3, ny: 0.4, geometryEpoch: 7 };
+    const motion = [
+      queue(14, { kind: "pointer_down", button: "left", ...point }),
+      queue(15, { kind: "pointer_move", ...point, nx: 0.4 }),
+      queue(16, { kind: "pointer_move", ...point, nx: 0.5 }),
+      queue(17, { kind: "pointer_up", button: "left", ...point, nx: 0.5 }),
+      wheel(18, 0.3, 40),
+      wheel(19, 0.3, 80),
+      wheel(20, 0.3, 20),
+      queue(21, { kind: "click", ...point }),
+    ];
+    const flushed = sentInputs().filter((input) => Number(input.seq) >= 14);
+    expect(flushed.map((input) => input.seq)).toEqual([14, 15, 16, 17, 18, 20, 21]);
+    expect(flushed.at(-2)?.action).toMatchObject({ kind: "wheel", dy: 100 });
+    for (const input of flushed) reply(Number(input.seq), { ok: true });
+    await Promise.all(motion);
     const channel = { liveRunId: "live", channelId: "mic" };
     const sendAudio = () => conn.sendControl({ ...channel, type: "live.audio.input", seq: 0, pcm16: "AAA=" });
     const before = sent.length;
@@ -618,6 +692,17 @@ describe("ComputerClient REST & stream negotiation", () => {
     expect(sent).toHaveLength(before);
     await conn.sendControl({ ...channel, type: "live.audio.close" });
     expect(sent).toHaveLength(before + 1);
+    createdWs.bufferedAmount = 0;
+    const original = createdWs;
+    const down = queue(22, { kind: "pointer_down", button: "left", ...point });
+    const up = queue(23, { kind: "pointer_up", button: "left", ...point });
+    changeRoute();
+    reply(23, { ok: true });
+    await up;
+    expect(original.readyState).toBe(1);
+    reply(22, { ok: true });
+    await down;
+    await vi.waitFor(() => expect(createdWs).not.toBe(original));
     conn.close();
     expect(rtts).toEqual([rtt, null]);
   });
@@ -1287,6 +1372,99 @@ describe("ComputerClient weak-network & direct LAN/Tailscale optimizations", () 
     rejected.close();
   });
 
+  it("reopens an unmetered HTTP viewer only after both control and media go silent", async () => {
+    vi.useFakeTimers();
+    const readers: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const client = createComputerClient({
+      baseUrl: "https://ramulus-host.invalid",
+      request: async (path) => {
+        if (path.endsWith("/stream-http"))
+          return new Response(
+            new ReadableStream({
+              start(c) {
+                readers.push(c);
+              },
+            }),
+          );
+        throw new TypeError("offline");
+      },
+    });
+    const onClose = vi.fn();
+    const stream = client.connectStream("cs", { onFrame: vi.fn(), onClose }, { transportLock: "relay_abr" });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      for (let seq = 1; seq <= 4; seq++) {
+        readers[0]!.enqueue(makeMediaPacket(seq, 1));
+        await vi.advanceTimersByTimeAsync(3000);
+      }
+      expect(readers).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(6150);
+      expect(onClose).toHaveBeenCalledExactlyOnceWith("probe_timeout");
+      expect(readers).toHaveLength(2);
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["stream EOF", "refused release", "refused press", "normal release"])(
+    "finishes a pending route switch after %s without resending a gesture",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const readers: ReadableStreamDefaultController<Uint8Array>[] = [];
+      const inputs: string[] = [];
+      let change!: () => void;
+      const client = createComputerClient({
+        baseUrl: "https://ramulus-host.invalid",
+        onRouteChange: (restart) => {
+          change = restart;
+        },
+        request: async (path, init) => {
+          if (path.endsWith("/stream-http"))
+            return new Response(
+              new ReadableStream({
+                start(c) {
+                  readers.push(c);
+                },
+              }),
+            );
+          const env = JSON.parse(String(init?.body)) as ComputerControlEnvelope;
+          if (env.type === "input") {
+            inputs.push(env.action.kind);
+            if (
+              (scenario === "refused release" && env.action.kind === "key_up") ||
+              (scenario === "refused press" && env.action.kind === "key_down")
+            )
+              throw Object.assign(new Error("refused"), { code: "stale_epoch" });
+          }
+          return Response.json({ ok: true });
+        },
+      });
+      const stream = client.connectStream("cs", { onFrame: vi.fn() }, { transportLock: "relay_abr" });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        const send = (seq: number, kind: "key_down" | "key_up") =>
+          stream.sendControl({ type: "input", seq, leaseId: "first", action: { kind, key: "Shift" } });
+        const press = send(1, "key_down");
+        if (scenario === "refused press") await expect(press).rejects.toThrow("refused");
+        else await press;
+        change();
+        if (scenario !== "refused press") {
+          expect(readers).toHaveLength(1);
+          if (scenario === "stream EOF") readers[0]!.close();
+          else if (scenario === "refused release") await expect(send(2, "key_up")).rejects.toThrow("refused");
+          else await send(2, "key_up");
+        }
+        await vi.advanceTimersByTimeAsync(150);
+        expect(readers).toHaveLength(2);
+        expect(inputs).toEqual(scenario.endsWith("release") ? ["key_down", "key_up"] : ["key_down"]);
+      } finally {
+        stream.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("measures HTTP control RTT independently of input and expires missed probes", async () => {
     vi.useFakeTimers();
     let probeSignal: AbortSignal | null | undefined;
@@ -1569,6 +1747,53 @@ describe("ComputerClient weak-network & direct LAN/Tailscale optimizations", () 
     await new Promise((r) => setTimeout(r, 20));
     expect(controlPosts).toBe(postsBefore);
     relayConn.close();
+  });
+
+  it("stops RTT requests on a midstream Lite notice without reopening the viewer", async () => {
+    vi.useFakeTimers();
+    let producer!: ReadableStreamDefaultController<Uint8Array>;
+    let opened = 0,
+      probes = 0;
+    const client = createComputerClient({
+      baseUrl: "https://relay.ramulus.invalid/r/host-1",
+      getRouteKind: () => "relay",
+      request: async (path, init) => {
+        if (path.endsWith("/stream-http")) {
+          opened++;
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                producer = c;
+              },
+            }),
+          );
+        }
+        if (path.endsWith("/control") && typeof init?.body === "string" && JSON.parse(init.body).type === "stream.ping")
+          probes++;
+        return Response.json({ ok: true });
+      },
+    });
+    const conn = client.connectStream("cs-lite", { onFrame: () => {} }, { reconnect: false });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(probes).toBe(1);
+      producer.enqueue(
+        encodeComputerStreamPacket(
+          COMPUTER_STREAM_PACKET_CONTROL,
+          new TextEncoder().encode(
+            JSON.stringify({ type: "stream.relay_lite", active: true, maxFps: 0.5, audioMuted: true }),
+          ),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(12000);
+      expect(conn.relayLite).toBe(true);
+      expect(conn.transport).toBe("relay_abr");
+      expect(opened).toBe(1);
+      expect(probes).toBe(1);
+    } finally {
+      conn.close();
+      vi.useRealTimers();
+    }
   });
 
   it("detects x-ramulus-relay-lite header, exposes relayLite state, and skips active RTT POST probes", async () => {
@@ -1863,6 +2088,46 @@ describe("Computer relay media consent", () => {
 });
 
 describe("Direct Rust WS candidate racing & Relay HTTP control-batch (T10/T11)", () => {
+  it("skips the Host loopback candidate on a tablet and opens the verified fallback immediately", async () => {
+    const urls: string[] = [];
+    class RemoteSocket extends EventTarget {
+      readyState = 1;
+      send() {}
+      close() {}
+      constructor(url: string) {
+        super();
+        urls.push(url);
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+    }
+    const client = createComputerClient({
+      baseUrl: "https://ramulus-host.invalid",
+      getDirectBaseUrl: () => "https://computer.example",
+      getRouteKind: () => "tailscale",
+      request: async () =>
+        Response.json({
+          ticket: "tok-direct-1234567890",
+          expiresAt: Date.now() + 30_000,
+          wsPath: ComputerRoutes.stream("cs"),
+          directCandidates: [{ kind: "loopback", url: "ws://127.0.0.1:49900/media" }],
+        }),
+    });
+    const conn = client.connectStream(
+      "cs",
+      { onFrame: vi.fn() },
+      {
+        transportLock: "local_ws",
+        WebSocketImpl: RemoteSocket as unknown as typeof WebSocket,
+      },
+    );
+    try {
+      await vi.waitFor(() => expect(conn.transport).toBe("local_ws"));
+      expect(urls).toEqual([`wss://computer.example${ComputerRoutes.stream("cs")}`]);
+    } finally {
+      conn.close();
+    }
+  });
+
   it("keeps flow-v2 presentation feedback local to the socket and the displayed frame", async () => {
     let restart!: () => void;
     let socket!: DirectSocket;
@@ -2010,6 +2275,57 @@ describe("Direct Rust WS candidate racing & Relay HTTP control-batch (T10/T11)",
     }
   });
 
+  it("never restores an old batch after a late unsupported endpoint response on a retired stream", async () => {
+    const readers: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const inputs: number[] = [];
+    let rejectBatch: ((error: unknown) => void) | undefined;
+    let signal: AbortSignal | null | undefined;
+    const client = createComputerClient({
+      baseUrl: "https://ramulus-host.invalid",
+      request: async (path, init) => {
+        if (path.endsWith("/stream-http"))
+          return new Response(
+            new ReadableStream({
+              start(c) {
+                readers.push(c);
+              },
+            }),
+          );
+        if (path.endsWith("/control-batch")) {
+          signal = init?.signal;
+          return new Promise<Response>((_resolve, reject) => {
+            rejectBatch = reject;
+          });
+        }
+        const body = JSON.parse(String(init?.body));
+        if (body.type === "input") inputs.push(body.seq);
+        return Response.json({ ok: true });
+      },
+    });
+    const stream = client.connectStream("cs", { onFrame: vi.fn() }, { transportLock: "relay_abr" });
+    const press = (seq: number) =>
+      stream.sendControl({
+        type: "input",
+        seq,
+        leaseId: "lease",
+        action: { kind: "key_press", key: "a" },
+      });
+    try {
+      await vi.waitFor(() => expect(readers).toHaveLength(1));
+      const actions = Promise.allSettled([press(1), press(2), press(3)]);
+      await vi.waitFor(() => expect(rejectBatch).toBeDefined());
+      readers[0]!.close();
+      await vi.waitFor(() => expect(readers).toHaveLength(2));
+      expect(signal?.aborted).toBe(true);
+      rejectBatch!(Object.assign(new Error("Unsupported"), { status: 404 }));
+      expect((await actions).map((a) => a.status)).toEqual(["fulfilled", "rejected", "rejected"]);
+      await press(4);
+      expect(inputs).toEqual([1, 4]);
+    } finally {
+      stream.close();
+    }
+  });
+
   it("batches queued Relay HTTP inputs into a single ordered /control-batch request (1 RTT instead of N RTTs)", async () => {
     const batchCalls: Array<{ items: Array<{ seq: number; action: { kind: string } }> }> = [];
     const singleCalls: unknown[] = [];
@@ -2062,6 +2378,9 @@ describe("Direct Rust WS candidate racing & Relay HTTP control-batch (T10/T11)",
         type: "input",
         seq: 2,
         leaseId: "lease-1",
+        observedFrameSeq: 42,
+        expectedGeometryEpoch: 1,
+        observeAfter: { mode: "none" },
         action: { kind: "click", nx: 0.2, ny: 0.2, button: "left", geometryEpoch: 1 },
       });
       const p3 = conn.sendControl({
@@ -2087,6 +2406,11 @@ describe("Direct Rust WS candidate racing & Relay HTTP control-batch (T10/T11)",
       expect(singleCalls).toHaveLength(1);
       expect(batchCalls).toHaveLength(1);
       expect(batchCalls[0]!.items.map((i) => i.seq)).toEqual([2, 3, 4, 5]);
+      expect(batchCalls[0]!.items[0]).toMatchObject({
+        observedFrameSeq: 42,
+        expectedGeometryEpoch: 1,
+        observeAfter: { mode: "none" },
+      });
     } finally {
       conn.close();
     }

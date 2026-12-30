@@ -976,6 +976,7 @@ export class AgentAccessService {
     if (cmd.type === "library.editBatch")
       return deny("human_only", "Editing Library metadata in bulk requires a human operator");
     if (
+      cmd.type === "library.importCommand" ||
       cmd.type === "library.switchInstructionSet" ||
       cmd.type === "library.settings.update" ||
       cmd.type === "library.setOffHere"
@@ -2215,6 +2216,7 @@ export class AgentAccessService {
       cmd.type === "computer.settings.update" ||
       cmd.type === "browser.handoff.resume" ||
       cmd.type === "spec.delete" ||
+      cmd.type === "library.importCommand" ||
       cmd.type === "library.switchInstructionSet" ||
       cmd.type === "library.settings.update" ||
       cmd.type === "library.editBatch" ||

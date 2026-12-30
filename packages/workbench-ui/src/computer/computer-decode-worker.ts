@@ -2,8 +2,7 @@
 // Keeps 60–120 FPS H.264 / HEVC decoding and 2D blit completely off the React UI thread,
 // posting back exact post-paint `presented` receipts for dual-ack BWE & latency telemetry.
 import type { ComputerFrameCodec } from "@ramulus/core";
-import { ViewerFramePacer } from "@ramulus/core/viewer-timing";
-import { ViewerBacklog } from "../viewer-backlog.ts";
+import { ViewerFrameQueue } from "../viewer-frame-queue.ts";
 import { streamCodecString } from "./stream-codec.ts";
 
 export type DecodeWorkerInbound =
@@ -81,20 +80,21 @@ function bootstrapWorkerScope(): void {
   let lastIdrAt = -Infinity;
   let activeCodec: ComputerFrameCodec = "h264_annexb";
   let displayInterval = 1000 / 120;
-  const paintPacer = new ViewerFramePacer();
-  let coalesced = 0;
   type Paint = {
     frame: VideoFrame;
+    mediaTimeMs: number;
     frameSeq: number;
     geometryEpoch: number;
     decodeMs: number;
     readyAt: number;
   };
-  const backlog = new ViewerBacklog();
-  let pendingPaint: Paint | null = null;
-  let followingPaint: Paint | null = null;
-  let lastReady = -Infinity;
-  let paintRaf: number | null = null;
+  const paints = new ViewerFrameQueue<Paint>(
+    ({ frame }) => frame.close(),
+    (a, b) =>
+      a.geometryEpoch === b.geometryEpoch &&
+      a.frame.displayWidth === b.frame.displayWidth &&
+      a.frame.displayHeight === b.frame.displayHeight,
+  );
 
   const samples = new Map<number, { startedAt: number; frameSeq: number; geometryEpoch: number }>();
 
@@ -140,18 +140,7 @@ function bootstrapWorkerScope(): void {
     decoderGeneration++;
     clearRecovery();
     initPromise = null;
-    if (paintRaf !== null) cancelAnimationFrame(paintRaf);
-    paintRaf = null;
-    paintPacer.reset();
-    backlog.reset();
-    lastReady = -Infinity;
-    followingPaint?.frame.close();
-    followingPaint = null;
-    coalesced = 0;
-    if (pendingPaint) {
-      pendingPaint.frame.close();
-      pendingPaint = null;
-    }
+    paints.clear();
     samples.clear();
     if (decoder) {
       try {
@@ -166,22 +155,7 @@ function bootstrapWorkerScope(): void {
     waitKey = true;
   };
 
-  const flushPaint = () => {
-    paintRaf = null;
-    let item = pendingPaint;
-    if (!item) return;
-    pendingPaint = null;
-    const following = followingPaint;
-    followingPaint = null;
-    const catchUp = backlog.catchUp(performance.now(), item.readyAt, following?.readyAt, displayInterval);
-    if (following && catchUp) {
-      item.frame.close();
-      coalesced++;
-      item = following;
-    } else if (following) {
-      pendingPaint = following;
-      paintRaf = requestAnimationFrame(flushPaint);
-    }
+  const present = (item: Paint, coalesced: number) => {
     const { frame, frameSeq, geometryEpoch, decodeMs, readyAt } = item;
     try {
       const w = frame.displayWidth || frame.codedWidth;
@@ -197,8 +171,6 @@ function bootstrapWorkerScope(): void {
           return;
         }
         ctx.drawImage(frame, 0, 0, w, h);
-        // Keep the decoder's cadence even when the previous frame waited for vsync.
-        paintPacer.advance(readyAt, displayInterval);
         post({
           type: "presented",
           frameSeq,
@@ -212,7 +184,6 @@ function bootstrapWorkerScope(): void {
           decoderMode,
           queueSize: decoder?.decodeQueueSize ?? 0,
         });
-        coalesced = 0;
       }
     } finally {
       frame.close();
@@ -282,48 +253,15 @@ function bootstrapWorkerScope(): void {
         }
         samples.delete(frame.timestamp);
         const readyAt = performance.now();
-        const delta = readyAt - lastReady;
-        lastReady = readyAt;
         const item = {
           frame,
+          mediaTimeMs: frame.timestamp / 1000,
           frameSeq: info.frameSeq,
           geometryEpoch: info.geometryEpoch,
           decodeMs: Math.max(0, readyAt - info.startedAt),
           readyAt,
         };
-        // Consecutive decoded frames can straddle a display tick. Keep at most
-        // one adjacent surface, never a backlog of stale or mixed-size frames.
-        const adjacent = delta >= displayInterval / 4 && delta < displayInterval * 1.5;
-        if (pendingPaint) {
-          const previous = followingPaint ?? pendingPaint;
-          if (followingPaint) {
-            pendingPaint.frame.close();
-            pendingPaint = followingPaint;
-            followingPaint = null;
-            coalesced++;
-          }
-          if (
-            adjacent &&
-            item.geometryEpoch === previous.geometryEpoch &&
-            item.frame.displayWidth === previous.frame.displayWidth &&
-            item.frame.displayHeight === previous.frame.displayHeight
-          ) {
-            followingPaint = item;
-            return;
-          }
-          pendingPaint.frame.close();
-          coalesced++;
-        }
-        pendingPaint = item;
-        if (paintRaf !== null) return;
-        if (
-          typeof requestAnimationFrame !== "function" ||
-          (!adjacent && !paintPacer.remainingMs(readyAt, displayInterval))
-        ) {
-          flushPaint();
-        } else {
-          paintRaf = requestAnimationFrame(flushPaint);
-        }
+        paints.push(item, displayInterval, present);
       },
       error: () => {
         if (decoder !== next) return;

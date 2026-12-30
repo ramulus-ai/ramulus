@@ -83,6 +83,10 @@ pub struct DaemonMediaCapabilities {
     pub browser_media: bool,
     pub input_fast_path: bool,
     pub relay_mux: bool,
+    #[serde(default)]
+    pub relay_mux_bridge_auth: bool,
+    #[serde(default)]
+    pub relay_mux_probe: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -483,6 +487,9 @@ pub trait IpcV2Backend: Send + Sync {
     }
     async fn media_relay_configure(&self, _params: Value) -> Result<Value, RpcError> {
         Err(RpcError::method_not_found("media.relay.configure"))
+    }
+    async fn media_relay_probe(&self, _params: Value) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("media.relay.probe"))
     }
     async fn media_relay_status(&self, _params: Value) -> Result<Value, RpcError> {
         Err(RpcError::method_not_found("media.relay.status"))
@@ -1301,6 +1308,7 @@ impl IpcV2Server {
             "media.lease.revoke" => self.backend.media_lease_revoke(params).await,
             "media.relay.configure" => self.backend.media_relay_configure(params).await,
             "media.relay.status" => self.backend.media_relay_status(params).await,
+            "media.relay.probe" => self.backend.media_relay_probe(params).await,
             "privacy.blackout.sync" => self.backend.privacy_blackout_sync(params).await,
             "overlay.annotations.upsert" => self.backend.overlay_annotations_upsert(params).await,
             "overlay.annotations.clear" => self.backend.overlay_annotations_clear(params).await,

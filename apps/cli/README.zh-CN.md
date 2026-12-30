@@ -27,6 +27,12 @@ ramulus schema settings manage --json
 
 ```sh
 ramulus library show <entryId> --json
+ramulus library target <entryId> --workspace <workspaceId> --executor codex --pin 0 --if-revision 3 --dry-run
+ramulus schema library target-batch --json
+ramulus library target-batch --input '{"entries":[{"entryId":"lib-a","revision":3}],"workspaceId":"w-demo","executor":"codex","enabled":true}' --dry-run
+ramulus library assign <entryId> --workspace <workspaceId> --input '[{"executor":"codex","enabled":true}]' --if-revision 3 --dry-run
+ramulus library remove <entryId> --if-revision 3 --dry-run
+ramulus library storage --json
 ramulus library update <entryId> --input ./patch.json --if-revision <revision> --dry-run
 ramulus library revisions <entryId>
 ramulus library restore <entryId> --revision <old> --if-revision <current> --dry-run
@@ -38,6 +44,10 @@ ramulus agent resolve --workspace <workspaceId> --executor codex
 ramulus agent workspace-defaults --workspace <workspaceId> --profile reviewer --dry-run
 ramulus executors models codex
 ```
+
+先核对预览中的 ID、修订和作用域。确认后去掉 `--dry-run`，用唯一的 `--command-id` 提交。按名删除要求名称唯一，带 `--if-revision` 时必须用 ID。批量分配和删除每批最多 200 项。结果不确定时先查 `receipt get <commandId> --json`，重试沿用原请求和命令 ID。回执已过期时先核对现状。
+
+普通启用保留已固定的修订。`--pin 0` 显式跟随最新版，工作区的 `--inherit` 恢复全局默认。使用相同版本的 Host 和 CLI 以确保这些语义以及 `pause` 和 `resume` 的可选修订校验。会话内用 `library effective --workspace current --compare-agent current --json` 核对已采用的修订。只有本机操作者能查 `library storage`。历史以外的快照可能仍用于恢复。
 
 原窗口未返回读取或预览结果时，CLI 会报告 `workbench_unavailable`（退出码 4）。重新连接原窗口后再次核对当前值。若提交变更后丢失确认（退出码 6），重试前先用 `receipt get <commandId> --json` 查询原命令。联合计划需要逐步核对。
 
@@ -188,6 +198,10 @@ Ramulus CLI 通过 Client SDK 执行全部 Host 操作。
 
 Nightly 版本使用独立的 `ramulus-nightly` 命令、`~/.ramulus-nightly` 产品主目录、该主目录下独立的 `spaces/` 目录和回环 `24784` 端口。从 Host 和 CLI 启动时，将 `RAMULUS_HOME` 设为同一产品主目录，以共用本机令牌和服务状态。安装后的 Computer 命令为 `ramulus-computer-nightly`，打包的可执行文件仍叫 `ramulus-computer`。Stable 与 Beta 继续使用 `ramulus` 和 `4317`，并安装 `ramulus-computer`。
 
+## 云端听写
+
+运行 `ramulus voice status` 查看所选的服务商。在操作员模式下，`ramulus voice cloud test` 使用 Host 密钥库中保存的密钥，向已配置的服务商发送 400 毫秒的静音。可用 `--preset` 为本次测试选择已配置的服务。连接成功后，仍需单独使用语音验证转写效果。
+
 ## 语音词表
 
 使用 `ramulus voice terms` 查看所选 Host 使用的词表。可通过 `ramulus voice terms add <term> [--alias <list>] [--pronunciation <text>]`、`ramulus voice terms remove <term>`、`ramulus voice terms clear` 与 `ramulus voice terms reset` 追加、移除、清空或恢复词条。可以重复传入 `--alias`，也可以用逗号分隔多个误识别结果。例如，`ramulus voice terms add issue --alias 衣袖 --alias 依修` 会将两种说法都替换为 `issue`。这些命令仅限操作者使用，Pinned Agent Mode 无法读取或修改 Host 的语音设置。词表由 Host 的语音识别与文本归一化层消费，修正后的听写文本才会交给 Agent。
@@ -264,6 +278,18 @@ Agent 软件及账号/保险库命令适用于 `--host local`（通过回环 `Ra
 在 `pnpm ramulus agents login <executor> --method magpie_gateway` 中使用 `kilo`、`factory-droid` 或 `minimax-code`。默认连接所选 Host 上的 `http://127.0.0.1:3425/v1`，可用 `--base-url` 指定其他回环服务。使用这种方式时，`--secret-stdin` 对 Kilo 传入网关密钥，对 Droid 传入 Factory 账号密钥。Droid 和 MiniMax 要求本地网关无需密钥。运行 `pnpm ramulus agents refresh <executor>` 重新加载目录。网关保存后仍可能需要通过 `droid` 登录。执行 `pnpm ramulus agents logout <executor> magpie` 可断开默认网关，保留原生登录和保险库凭据。
 
 ## 所见即所得原生能力库管理
+
+以下复核操作使用本机操作者 CLI，命令均以 `ramulus library` 开头。
+
+| 任务 | 复核与应用 |
+| --- | --- |
+| 技能来源 | 先用 `skill probe <source> --json` 检查。执行 `skill install <source>` 时用 `--review <versions>` 传入选中的复核版本。更新时先运行 `skill update <id> --dry-run --json`，再执行 `skill update <id> --if-revision <n> --review <version>`。 |
+| 完整技能修订 | 用 `revisions <id> --json` 核对文件是否齐全。执行 `skill export-revision <id> --revision <n> --out <已有目录的绝对路径>`，在该目录下新建 `<name>-rev-<n>` 子目录。分享前请检查脚本和附件。 |
+| 项目冲突 | 用 `sync diff <problemId> --json` 比较可展示的技能文本。用 `sync resolve <problemId> --action keep_mine` 移除有冲突的工作区分配。使用 `use_ramulus` 或 `take_edits` 前先核对备份和目标。 |
+| 项目迁移 | 先运行 `project apply <workspaceId> --file <bundle.json> --dry-run`，将 `--dry-run` 换成 `--plan <version>` 后再次运行。如需替换清单内的分配，两次都加 `--replace`。替换及旧版 v1 输入都需要复核版本。 |
+| 插件 | 先运行 `plugin import <source> --workspace <id> --agents claude --dry-run --json`，用 `--names` 传入候选名称，用 `--review` 传入对应版本。后续启停、更新和移除先用 `--dry-run` 复核，再用 `--if-version` 应用。 |
+| 原生命令 | 用 `command scan --workspace <id> --json` 检查，再用 `command import --workspace <id> --if-version <version>` 保存一份暂停的副本。 |
+| 指令集 | 用 `instruction-set compose --input <file> --dry-run` 预览按顺序排列的 JSON 数组，再对同一输入使用 `--if-version <version>`。 |
 
 本机操作者可以用 `library skill write <entryId> --path <relative> --file <path|-> --dry-run` 或 `library skill delete-file <entryId> --path <relative> --dry-run` 预览文件编辑。核对当前 `hash` 后，将 `--dry-run` 换成 `--hash <hash>` 以覆盖或删除。新建文件时省略这两个选项。冲突后需重新预览。缺少复核接口的旧版 Host 无法执行这些命令。技能、角色配置和套件导入使用与校验相同的包快照。
 

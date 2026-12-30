@@ -166,7 +166,12 @@ describe("Local Host service resilience and self-healing", () => {
     expect(queued.mode).toBe("deferred");
     const marker = join(home, "hang-observation");
     writeFileSync(marker, instance.id);
-    expect((await control.status()).connection).toBe("unreachable");
+    const delayed = await control.status();
+    expect(delayed).toMatchObject({
+      state: "unconfirmed",
+      connection: "unreachable",
+      diagnostics: { issue: "unresponsive", recoveryOptions: [] },
+    });
     rmSync(marker);
     expect((await control.status()).deferredRestart?.id).toBe(queued.deferred!.id);
     await control.cancelDeferredRestart();
@@ -494,12 +499,20 @@ describe("Local Host service resilience and self-healing", () => {
     writeFileSync(hangMarker, initialId);
     writeFileSync(dropMarker, initialId);
     await expect.poll(() => existsSync(dropMarker), { timeout: 4_000 }).toBe(false);
-    await new Promise((resolve) => setTimeout(resolve, 5_600));
+    const [delayed, reset] = await Promise.all([
+      control.diagnose(),
+      control.recover({ strategy: "reset_and_start" }),
+      new Promise((resolve) => setTimeout(resolve, 5_600)),
+    ]);
+    expect(delayed.diagnostics).toMatchObject({ issue: "unresponsive", recoveryOptions: [] });
+    expect(reset).toMatchObject({ ok: false, operation: null, status: { instance: { id: initialId } } });
     expect(await (await fetch(`http://127.0.0.1:${port}/_test/alive`)).text()).toBe(initialId);
     rmSync(hangMarker, { force: true });
     const stillAlive = await control.status();
     expect(stillAlive.state).toBe("running");
     expect(stillAlive.instance?.id).toBe(initialId);
+    const alreadyRecovered = await control.recover({ strategy: "reset_and_start" });
+    expect(alreadyRecovered).toMatchObject({ ok: true, operation: null, status: { instance: { id: initialId } } });
 
     // 2. Explicit operator stop -> suppressed=true; Host stays cleanly closed and is NEVER auto-restarted!
     const stopReview = await control.review("stop");

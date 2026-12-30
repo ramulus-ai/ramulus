@@ -188,7 +188,7 @@ export function SetSection({
   setting,
   children,
 }: {
-  title: string;
+  title: ReactNode;
   tip?: string;
   actions?: ReactNode;
   setting?: string;

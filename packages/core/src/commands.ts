@@ -37,8 +37,9 @@ import {
   LibraryResource,
   LibrarySkillHomeOrigin,
   LibraryTarget,
+  validLibraryTargetChange,
 } from "./library.ts";
-import { LibrarySettings } from "./library-ops.ts";
+import { InstructionComposition, LibrarySettings } from "./library-ops.ts";
 import {
   AgentAuthOverride,
   ContextCarryPreset,
@@ -112,6 +113,7 @@ export const Command = z
       homeOrigin: LibrarySkillHomeOrigin.optional(),
     }),
     cmd("library.update", {
+      restoreRevision: z.number().int().positive().optional(),
       entryId: Id,
       revision: z.number().int().positive(),
       resource: LibraryResource,
@@ -135,8 +137,12 @@ export const Command = z
       putBack: z.boolean().optional(),
     }),
     cmd("library.editBatch", { entries: LibraryBatchEntries, change: LibraryBatchChange }),
-    cmd("library.setDisabled", { entryId: Id, disabled: z.boolean() }),
-    cmd("library.setOffHere", { entryId: Id, offHere: z.boolean() }),
+    cmd("library.setDisabled", {
+      entryId: Id,
+      disabled: z.boolean(),
+      revision: z.number().int().positive().optional(),
+    }),
+    cmd("library.setOffHere", { entryId: Id, offHere: z.boolean(), revision: z.number().int().positive().optional() }),
     cmd("library.target", {
       entryId: Id,
       target: LibraryTarget,
@@ -165,7 +171,16 @@ export const Command = z
       /** Guard supplied revisions. Required for Hook entries that are enabled, including via inheritance. */
       revisions: z.record(Id, z.number().int().positive()).optional(),
     }),
-    cmd("library.switchInstructionSet", { setId: Id, version: z.string().regex(/^sha256:[0-9a-f]{64}$/) }),
+    cmd("library.importCommand", {
+      workspaceId: Id.nullable(),
+      version: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      name: z.string().min(1).max(194).optional(),
+    }),
+    cmd("library.switchInstructionSet", {
+      composition: InstructionComposition.optional(),
+      setId: Id,
+      version: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    }),
     cmd("library.settings.update", {
       expectedVersion: z.string().optional(),
       settings: LibrarySettings,
@@ -1065,6 +1080,17 @@ export const Command = z
     }),
   ])
   .superRefine((val, ctx) => {
+    if (
+      (val.type === "library.target" && !validLibraryTargetChange(val.target, val.enabled, val.inherit)) ||
+      (val.type === "library.targetBatch" && !validLibraryTargetChange(val, val.enabled, val.inherit)) ||
+      (val.type === "library.assign" &&
+        val.changes.some((item) => !validLibraryTargetChange(val, item.enabled, item.inherit)))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Only workspaces can inherit. Only enabled targets can select a revision.",
+      });
+    }
     if (val.type === "agent.create" || val.type === "agent.send" || val.type === "companion.send") {
       const hasText = val.text.trim().length > 0;
       const hasAttachments = (val.attachments?.length ?? 0) > 0;

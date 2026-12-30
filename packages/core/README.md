@@ -6,7 +6,9 @@
 
 For HTTP streaming, `overlay.viewer.viewerId` identifies the specific `stream-http` response owned by the same actor and session. Other transports use the connection itself. An omitted or zero `ttlMs` expires after five seconds.
 
-The native contracts distinguish connected Android transports, saved AVDs and iOS simulators. The optional `androidApi` field carries the API level of a matched emulator when known. Install plans enumerate supported packages. An in-progress receipt can identify the current component. Device actions and installer requests are strict unions with a Host instance and command ID. The optional `simulatorInput` field distinguishes available AXe, setup and incompatible installations. Missing capability means view only. Simulator taps and swipes carry `frame` dimensions in screenshot pixels. Android keeps its existing payload.
+The native contracts distinguish connected Android transports, saved AVDs, iOS simulators and physical Apple devices. The optional `androidApi` field carries the API level of a matched emulator when known. Install plans enumerate supported packages. An in-progress receipt can identify the current component. Device actions and installer requests are strict unions with a Host instance and command ID. The optional `simulatorInput` field distinguishes available AXe, setup and incompatible installations. Missing capability means view only. Simulator taps and swipes carry `frame` dimensions in screenshot pixels. Android keeps its existing payload.
+
+The optional `NativeInventory.apple` field describes discovery and installed simulator runtimes with their compatible models. A physical `apple` device reports its family, screenshot capability and any known connection and Developer Mode details. `simulatorFamily` identifies a simulator even after renaming. The strict `simCreate` action takes a name and matching model and runtime identifiers.
 
 An optional `androidVideo` capability enables a `video` read with a live device ID and AVD name. The v1 binary format uses a 16-byte big-endian header with a 32-bit byte count, one flags byte (bit 0 for an independent picture, bits 1–2 for counterclockwise quarter turns), three zero bytes and a 64-bit capture time in microseconds. Each payload is one H.264 Annex B access unit up to 8 MiB. Empty packets indicate liveness only.
 
@@ -14,7 +16,7 @@ An optional `androidVideo` capability enables a `video` read with a live device 
 
 The optional `androidPreview` capability enables a `preview` read on the existing operator route. Each packet starts with a big-endian 32-bit unsigned length, followed by one JPEG or PNG. Zero confirms the previous image. The reserved length `0xffffffff` requests a new authorized read. The optional `androidContact` flag covers single-pointer `contact` actions. One UUID links down, move and up or cancel on the same transport. An emulator with the selected ADB Keyboard input method can advertise `androidIme: "adbKeyboard"` for committed UTF-8 input.
 
-The optional inventory fields `androidArtwork`, `androidFiles` and `avdManager` cover launcher and snapshot images, single-file transfers and virtual device management. A snapshot image request identifies the AVD, name and save time. A file request carries a validated leaf name within `/sdcard/Download`. The 32 MiB upload contract includes the digest and an explicit replacement flag. AVD actions use advertised image IDs and require a matching name for deletion.
+The optional inventory fields `androidArtwork`, `androidFiles` and `avdManager` cover launcher and snapshot images, single-file transfers and virtual device management. A snapshot image request identifies the AVD, name and save time. A file request carries a validated leaf name within `/sdcard/Download`. The 32 MiB upload contract includes the digest and an explicit replacement flag. A saved device can report `avdProfileIssue` as `external`, `locked` or `unavailable`. This hint carries no filesystem paths and grants no permission. AVD actions use advertised image IDs and require a matching name for deletion.
 
 The optional `NativeInventory.management` flag advertises simulator lifecycle actions, package reads and actions, device controls and the Android APK route. Clients should hide these actions when the flag is absent. The Host validates app identifiers and limits text to 256 UTF-8 bytes and APKs to 128 MiB. Erasing a stopped simulator requires its exact name alongside its ID.
 
@@ -40,7 +42,11 @@ The optional `wakeParent` field on `agent.delegate` and `assignment.apply` reque
 
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
 
+HTML, Markdown (including MDX), SVG, JSON, CSV and TSV previews may include `FileContent.previewTail`. Append it only to `text` from the same response for display. A truncated `text` value stays read-only. If the tail is missing, fetch the original before parsing or rendering. `MAX_TEXT_PREVIEW_BYTES` limits versioned text snapshots and Workbench document previews to 8 MiB.
+
 `Routes.genuiAssetDownloadTicket` addresses the original media of one GenUI surface and asset key. It uses the same download limit and ticket shape as workspace files.
+
+`RelayRuntimeStatus.regions` optionally lists registrations in configuration order. Each entry carries the local index, connection generation, state, edge measurements, tier and quota. A superseded alternate may be parked. Absence is valid for older Hosts. Never use this diagnostic array to select credentials, infer permission or derive a new endpoint.
 
 `HostProofRelayCapabilities.unmeteredReprDigest` is an optional signal for a paired, unmetered Relay session. On an eligible suffix GET, `RELAY_RESUME_DIGEST_PREFERENCE` requests the SHA-256 `Repr-Digest` of the complete representation. The bounds apply to the whole file (1–5 MiB). A prefix must have arrived and more than one quarter must remain.
 
@@ -202,7 +208,13 @@ Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts a
 
 The [viewer clock](src/viewer-timing.ts) keeps frame deadlines on the same cadence through small timing variations. It starts a fresh schedule after a stall or rate change. A complete single-frame WebSocket message can supply its payload directly to `BrowserFrameReader.pushMessage`. An immutable Desktop bridge read passed to `pushOwnedJpeg` keeps its header for forwarding. A split packet is assembled once. Callers must keep the backing buffer intact until all consumers finish.
 
-Desktop and Host use the same `BrowserFramePump` to retain just the newest pending image per connection. An upstream rate limit can disable local pacing while keeping backpressure handling. Only independently decodable images may enter this queue.
+Desktop and Host use the same `BrowserFramePump` to retain just the newest pending image per connection. An optional capture timestamp lets the pump follow the source cadence through variable encoding delays. Local time bounds bursts and releases the trailing frame. An upstream rate limit can disable local pacing while keeping backpressure handling. Only independently decodable images may enter this queue.
+
+The optional `BrowserControlReceipt` on a Browser lease or input request pairs a live stream ID with a positive request number. It identifies the return path for a single write. It grants no access and cannot be used to retry the operation.
+
+The [Browser input contracts](src/browser.ts) keep driver actions relative. A viewer can negotiate `wheel_position` on a live stream. It carries cumulative distances for one gesture, its starting sequence and the current sequence. The Host converts each new position to a relative wheel action before driver dispatch.
+
+When the Host advertises `wheelSamples`, an HTTP position can include up to two earlier samples. They use the same gesture start and consecutive sequence numbers ending just before the final position. Each sample carries its own coordinates, cumulative distances and a 0–17 ms interval to the next sample.
 
 `ComputerOpenSession` requires an existing target ID. `ComputerTargetKind` accepts windows and displays, and `BrowserBackendKind` identifies the Desktop bridge, headless CDP or an unavailable backend. Legacy `smart` input resolves to `background_only`. See [target selection and upgrades](../../docs/en/architecture/computer-control.md#target-selection-and-upgrades).
 
@@ -314,6 +326,12 @@ A punch-in through an existing fade can retain its original duration and offset 
 The curves and colors for built-in Studio backgrounds live in `src/studio-art.ts`. Cursor appearance, smoothing and idle hiding are optional timeline fields. Existing timelines keep their original behavior when these fields are absent.
 
 ## Configuration contracts
+
+Single, row and batch Library assignments share `changeLibraryTarget`. Enabling without `pinnedRevision` preserves the existing pin and order. An explicit `0` tracks the latest revision even under a pinned global default. Only a workspace can use `inherit` to clear its override. Disabling and inheriting exclude revision selection. Pausing is independent of assignment.
+
+Library contracts distinguish the assignment revision, verified native delivery and session adoption. Optional revision file metadata reports availability, file count and digest. Project bundle v2 carries portable resources, disabled targets and pins. The Host returns per-resource actions and a review version. A missing field on an older Host leaves the evidence unknown.
+
+The active instruction set comes first. Additional sets apply in the declared order to the listed Agents. An empty list leaves an additional set inactive. Explicit Skill calls resolve by source and relative location, including renamed installations. Shared MCP servers accept `callTimeoutSec` from 1 to 1800 and `idleTimeoutSec` from 15 to 86400. Direct connections retain their native limits.
 
 `settings.ts` defines the explicit preference keys, scopes, allowed values and target message contracts. Add each new writable key with its settings item and validation rule. `configuration.ts` defines limited session, launch and Library views. Keep credential content and native instruction text out of these views.
 

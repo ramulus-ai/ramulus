@@ -1954,20 +1954,21 @@ export class MediaBroker {
     sessionId: string,
     actor: ComputerActor,
     signal: AbortSignal,
-    options?: { relayLite?: boolean; viewerId?: string },
+    options?: { relayLite?: boolean; viewerId?: string; budget?: AbortSignal },
   ): ReadableStream<Uint8Array> {
     const session = this.coordinator.getSession(sessionId, actor);
     this.coordinator.assertSessionViewable(session, actor);
 
-    const relayLite = Boolean(options?.relayLite);
+    const budget = options?.budget;
+    let relayLite = Boolean(options?.relayLite || budget?.aborted);
     const settings = this.coordinator.getSettings();
-    const effectiveKeepaliveMs = relayLite
+    let effectiveKeepaliveMs = relayLite
       ? Math.max(this.httpKeepaliveIntervalMs, RELAY_LITE_KEEPALIVE_MS)
       : this.httpKeepaliveIntervalMs;
-    const effectivePoseIntervalMs = relayLite
+    let effectivePoseIntervalMs = relayLite
       ? Math.max(this.httpPoseIntervalMs, RELAY_LITE_POSE_INTERVAL_MS)
       : this.httpPoseIntervalMs;
-    const floorBitrateBps = relayLite
+    let floorBitrateBps = relayLite
       ? 120_000
       : Math.max(ABR_FLOOR_BITRATE_BPS, Math.round(settings.advanced.minBitrateMbps * 1_000_000));
     const subscriberId = options?.viewerId ?? randomUUID();
@@ -1987,6 +1988,7 @@ export class MediaBroker {
     let streamClosed = false;
     let unwatchDevice: (() => void) | undefined;
     let subscriber: SessionSubscriber | null = null;
+    let onRestriction: (() => void) | undefined;
     let onAbortListener: (() => void) | null = null;
     if (signal.aborted || this.closed) {
       return new ReadableStream<Uint8Array>({
@@ -2000,6 +2002,8 @@ export class MediaBroker {
     const cleanup = () => {
       if (streamClosed) return;
       streamClosed = true;
+      if (onRestriction) budget?.removeEventListener("abort", onRestriction);
+      onRestriction = undefined;
       if (onAbortListener) {
         signal.removeEventListener("abort", onAbortListener);
         onAbortListener = null;
@@ -2287,6 +2291,28 @@ export class MediaBroker {
           this.attachSubscriber(sessionId, subscriber);
           if (relayLite) {
             pushToController(controller, RELAY_LITE_NOTICE_PACKET);
+          } else if (budget && !streamClosed) {
+            // Reduce this viewer in place. Disconnecting would revoke
+            // the actor's input lease. A separate full viewer keeps the
+            // shared capture at its selected rate and audio preference.
+            onRestriction = () => {
+              if (streamClosed || !subscriber || relayLite) return;
+              relayLite = true;
+              subscriber.relayLite = true;
+              effectiveKeepaliveMs = Math.max(this.httpKeepaliveIntervalMs, RELAY_LITE_KEEPALIVE_MS);
+              effectivePoseIntervalMs = Math.max(this.httpPoseIntervalMs, RELAY_LITE_POSE_INTERVAL_MS);
+              floorBitrateBps = 120_000;
+              latestKeyframe = null;
+              pendingPoses.clear();
+              if (poseTimer !== null) clearTimeout(poseTimer);
+              poseTimer = null;
+              subscriber.resetRateAdaptation?.();
+              const fanout = this.fanouts.get(sessionId);
+              if (fanout && [...fanout.subscribers].every((s) => s.relayLite)) this.syncViewerLimits(fanout);
+              pushToController(controller, RELAY_LITE_NOTICE_PACKET);
+            };
+            if (budget.aborted) onRestriction();
+            else budget.addEventListener("abort", onRestriction, { once: true });
           }
           scheduleKeepalive(controller);
         },

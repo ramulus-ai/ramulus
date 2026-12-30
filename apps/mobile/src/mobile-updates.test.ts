@@ -19,6 +19,7 @@ const openExternal = vi.fn();
 const fetchRelease = vi.fn<typeof fetch>();
 const options = {
   platform: "android",
+  androidDistribution: "direct",
   buildVersion: "1.2.3",
   nightly: false,
   locale: () => "zh-CN",
@@ -63,6 +64,51 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+describe("Google Play updates", () => {
+  const play = { ...options, androidDistribution: "play" } as const;
+
+  it("only opens this app's Play listing even when a store handoff fails", async () => {
+    stable({ ...android, playStoreUrl });
+    const bridge = { start: vi.fn(), status: vi.fn(), cancel: vi.fn(), showDownloads: vi.fn() };
+    const checkRollout = vi.fn().mockResolvedValue("offer");
+    const updates = createMobileUpdates({ ...play, apk: bridge, checkRollout });
+    expect(await updates.check()).toMatchObject({ state: "available", source: "store" });
+    expect(checkRollout).toHaveBeenCalledWith(expect.objectContaining({ sha256: undefined }));
+    expect(bridge.status).not.toHaveBeenCalled();
+    expect(updates).not.toHaveProperty("showDownloads");
+    vi.mocked(Browser.open).mockRejectedValueOnce(Error("No handler"));
+    await updates.openUpdate();
+    expect(checkRollout).toHaveBeenCalledTimes(2);
+    expect(Browser.open).toHaveBeenCalledExactlyOnceWith({ url: playStoreUrl });
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(playStoreUrl);
+    expect(bridge.start).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, `${playStoreUrl}&other=1`])(
+    "rejects APK fallback without a pinned Play link (%#)",
+    async (url) => {
+      stable({ ...android, playStoreUrl: url });
+      const updates = createMobileUpdates(play);
+      expect((await updates.check()).state).toBe("error");
+      await updates.openUpdate();
+      updates.openWebsite();
+      expect(Browser.open).not.toHaveBeenCalled();
+      expect(openExternal.mock.calls).toEqual([[playStoreUrl], [playStoreUrl]]);
+    },
+  );
+
+  it("withdraws the offer when only an APK remains at handoff", async () => {
+    stable({ ...android, playStoreUrl });
+    const updates = createMobileUpdates({ ...play, checkRollout: async () => "offer" });
+    expect((await updates.check()).state).toBe("available");
+    stable(android);
+    await updates.openUpdate();
+    expect(updates.getState().state).toBe("current");
+    expect(Browser.open).not.toHaveBeenCalled();
+    expect(openExternal).not.toHaveBeenCalled();
+  });
 });
 
 describe("mobile update fallback chain", () => {

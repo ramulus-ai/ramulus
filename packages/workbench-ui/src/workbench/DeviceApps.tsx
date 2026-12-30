@@ -9,9 +9,11 @@ import { EntityAvatar } from "../ui/EntityAvatar.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 
 import { type ArtworkReader, DeviceArtwork } from "./DeviceArtwork.tsx";
+import { DeviceLoading, DeviceRefresh } from "./DeviceStatus.tsx";
 
 type Props = {
   artwork?: ArtworkReader;
+  developerOnly?: boolean;
   devices: NonNullable<HostClient["nativeDevices"]>;
   id: string;
   active: boolean;
@@ -23,7 +25,18 @@ type Props = {
 };
 
 export const DeviceApps = memo(
-  function DeviceApps({ devices, id, active, visible, busy, revision, perform, install, artwork }: Props) {
+  function DeviceApps({
+    devices,
+    id,
+    active,
+    visible,
+    busy,
+    revision,
+    perform,
+    install,
+    artwork,
+    developerOnly,
+  }: Props) {
     const t = useT();
     const api = useShell();
     const input = useRef<HTMLInputElement>(null);
@@ -31,8 +44,9 @@ export const DeviceApps = memo(
     const updated = useRef(0);
     const [loaded, setLoaded] = useState<number | null>(null);
     const locale = useLocale();
-    const [list, setList] = useState<NativeApps>({ apps: [] });
+    const [list, setList] = useState<NativeApps | null>(null);
     const rows = useMemo(() => {
+      if (!list) return [];
       const details = new Map(list.details?.map((app) => [app.id, app]));
       const sort = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
       return list.apps
@@ -95,8 +109,12 @@ export const DeviceApps = memo(
             api.overlays.toast(t(ok ? "preview.copied" : "common.copyFailed"));
           },
         },
-        { sep: true },
-        { label: t("mobileTools.terminate"), icon: "stop", run: () => act(appId, "terminate") },
+        ...(developerOnly
+          ? []
+          : [
+              { sep: true as const },
+              { label: t("mobileTools.terminate"), icon: "stop" as const, run: () => act(appId, "terminate") },
+            ]),
         ...(install
           ? [{ label: t("mobileTools.clear"), icon: "reset" as const, danger: true, run: () => act(appId, "clear") }]
           : []),
@@ -104,17 +122,16 @@ export const DeviceApps = memo(
         { label: t("mobileTools.uninstall"), icon: "trash", danger: true, run: () => act(appId, "uninstall") },
       ];
     }
-    const refreshLabel = t(state === "error" ? "common.retry" : "right.refresh");
     if (!active && loaded === null) return null;
     return (
       <section
         hidden={!active}
         className="device-journal device-apps"
-        aria-label={active ? t("mobileTools.apps") : undefined}
+        aria-label={active ? t(developerOnly ? "mobileTools.developerApps" : "mobileTools.apps") : undefined}
       >
         <div className="device-app-heading">
-          <strong>{t("mobileTools.apps")}</strong>
-          {state === "ready" && <output>{new Intl.NumberFormat(locale).format(matches.length)}</output>}
+          <strong>{t(developerOnly ? "mobileTools.developerApps" : "mobileTools.apps")}</strong>
+          <output aria-hidden={!list || undefined}>{new Intl.NumberFormat(locale).format(matches.length)}</output>
         </div>
         <div className="device-log-tools">
           <div className="input-wrap device-log-filter">
@@ -134,16 +151,13 @@ export const DeviceApps = memo(
               </button>
             )}
           </div>
-          <button
-            type="button"
-            className="ibtn"
-            aria-label={refreshLabel}
-            data-tip={refreshLabel}
-            disabled={state === "loading" || busy}
-            onClick={() => setLoaded(null)}
-          >
-            {state === "loading" ? <span className="spin" /> : <Icon name="reload" />}
-          </button>
+          <DeviceRefresh
+            pending={state === "loading"}
+            hasData={list !== null}
+            retry={state === "error"}
+            disabled={busy}
+            onRefresh={() => setLoaded(null)}
+          />
           {install && (
             <>
               <input
@@ -169,10 +183,13 @@ export const DeviceApps = memo(
             {t("mobileTools.appsFailed")}
           </span>
         )}
-        {state === "ready" && !matches.length && (
+        {state === "loading" && !list && <DeviceLoading kind="apps" />}
+        {list && state !== "error" && !matches.length && (
           <div className="device-app-empty" role="status">
             <Icon name={needle ? "search" : "panels"} />
-            <strong>{t(needle ? "term.searchNoMatch" : "mobileTools.noApps")}</strong>
+            <strong>
+              {t(needle ? "term.searchNoMatch" : developerOnly ? "mobileTools.noDeveloperApps" : "mobileTools.noApps")}
+            </strong>
             {!needle && install && <span>{t("mobileTools.dropApk")}</span>}
           </div>
         )}
@@ -186,7 +203,7 @@ export const DeviceApps = memo(
                       <DeviceArtwork
                         key={version ?? appId}
                         read={artwork}
-                        visible={visible && state === "ready"}
+                        visible={visible && state !== "error"}
                         target={{ kind: "appIcon", appId, id }}
                       >
                         <EntityAvatar name={title} seed={appId} size="lg" className="device-app-icon" />

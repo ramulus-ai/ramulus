@@ -1086,6 +1086,7 @@ describe("Composer local-first Voice Dictation", () => {
       ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
       ttsLocalSpeakerId: 3,
       ttsVoice: null,
+      cloudStt: { preset: "volcengine", fallbackToLocal: true },
     },
     models: [
       {
@@ -1217,7 +1218,7 @@ describe("Composer local-first Voice Dictation", () => {
     }
   });
 
-  it("falls back to OS SpeechRecognition when no offline model is installed, and opens Settings > Voice when unavailable", async () => {
+  it("asks before using browser SpeechRecognition and offers Voice settings when unavailable", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     vi.spyOn(client, "getVoiceStatus").mockResolvedValue({
       ...baseVoiceStatus,
@@ -1268,6 +1269,11 @@ describe("Composer local-first Voice Dictation", () => {
 
     try {
       fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+      const confirm = await screen.findByRole("button", { name: "Confirm" });
+      expect(screen.getByText(/Audio may be sent to the cloud/)).toBeTruthy();
+      await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+      expect(activeRec).toBeNull();
+      fireEvent.click(confirm);
       await waitFor(() => expect(activeRec).not.toBeNull());
       act(() => {
         activeRec?.onresult?.({
@@ -1275,17 +1281,20 @@ describe("Composer local-first Voice Dictation", () => {
           results: [{ isFinal: true, 0: { transcript: "Native OS dictation" } }],
         });
       });
-      await waitFor(() => expect(ui.getState().drafts["agent:a2"]).toContain("Native OS dictation"));
-      // A native end event resumes dictation after a pause. Finish through the UI instead.
+      await waitFor(() =>
+        expect(document.querySelector(".composer-dictation-preview")?.textContent).toBe("Native OS dictation"),
+      );
+      expect(ui.getState().drafts["agent:a2"] ?? "").toBe("");
       const done = document.querySelector<HTMLButtonElement>(".voice-dock-done");
       expect(done).not.toBeNull();
       fireEvent.click(done!);
+      await waitFor(() => expect(ui.getState().drafts["agent:a2"]).toContain("Native OS dictation"));
 
-      // Now remove OS SpeechRecognition -> unavailable toast offers Settings › Voice action!
+      // No model or browser recognition. The inline error offers Voice settings.
       vi.stubGlobal("webkitSpeechRecognition", undefined);
       vi.stubGlobal("SpeechRecognition", undefined);
       fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
-      await waitFor(() => expect(screen.getByText(/Download a local offline voice model/)).toBeTruthy());
+      await screen.findByText(/Download an offline speech model first/);
       fireEvent.click(screen.getByRole("button", { name: "Voice" }));
       expect(ui.getState().settings).toBe("voice");
     } finally {

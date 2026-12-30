@@ -23,6 +23,7 @@ export function startIncrementalDictation(
   language: string,
   modelId: string,
   preview: (text: string) => void,
+  preparing?: Promise<boolean>,
 ) {
   const prepare = client.prepareVoiceDictation;
   const transcribe = client.transcribeVoiceAudio;
@@ -34,6 +35,7 @@ export function startIncrementalDictation(
   let finishing = false;
   let flight: Promise<void> | undefined;
   let sealed: VoiceTranscribeResult | undefined;
+  let completePreview: VoiceTranscribeResult | undefined;
   let blocks: PcmBlock[] = [];
   let bytes = 0;
   let lastVoice = 0;
@@ -41,7 +43,8 @@ export function startIncrementalDictation(
   let lastSent = 0;
   const pending: PcmBlock[][] = [];
   const finalOnly = modelId === "qwen3-asr-0.6b";
-  const interval = PREVIEW_MS * BYTES_PER_MS;
+  const firstPreviewMs = modelId === "sensevoice-small-int8" ? 480 : PREVIEW_MS;
+  let intervalMs = PREVIEW_MS;
 
   const recognize = async (parts: PcmBlock[]) => {
     const result = await transcribe(
@@ -67,13 +70,15 @@ export function startIncrementalDictation(
   function pump() {
     if (!ready || signal.aborted || flight) return;
     const phrase = pending.shift();
+    const source = blocks;
     let parts = phrase;
     if (!parts) {
       if (
         finishing ||
         finalOnly ||
-        bytes - lastSent < interval ||
+        bytes - lastSent < (lastSent ? intervalMs : firstPreviewMs) * BYTES_PER_MS ||
         lastVoice <= lastSent ||
+        (lastSent && lastVoice < bytes) ||
         voicedBytes < 400 * BYTES_PER_MS
       )
         return;
@@ -84,15 +89,29 @@ export function startIncrementalDictation(
       parts = blocks.slice(offset);
       lastSent = bytes;
     }
+    const started = Date.now();
+    const coversPhrase = !phrase && parts.length === source.length;
+    const sentCount = source.length;
     flight = recognize(parts)
       .then((result) => {
         if (signal.aborted) return;
+        // A short first window can end mid-word. Revisit it at the usual
+        // 800 ms boundary if the decoder is fast, otherwise leave room for Done.
+        if (!phrase) {
+          const early = blocks === source && lastSent < PREVIEW_MS * BYTES_PER_MS;
+          const minInterval = early ? PREVIEW_MS - firstPreviewMs : PREVIEW_MS;
+          intervalMs = Math.min(2 * PREVIEW_MS, Math.max(minInterval, 2 * (Date.now() - started)));
+        }
         if (!result.text) {
           if (phrase && !finishing) preview(sealed?.text ?? "");
           return;
         }
         const text = appendText(sealed?.text ?? "", result.text);
         if (phrase) sealed = { ...result, text };
+        // This endpoint returns a full model result. It is reusable only if the
+        // entire current phrase was decoded and no samples arrived meanwhile.
+        else if (coversPhrase && blocks === source && blocks.length === sentCount)
+          completePreview = { ...result, text };
         if (!finishing) preview(text);
       })
       .catch(() => {
@@ -105,7 +124,7 @@ export function startIncrementalDictation(
       });
   }
 
-  void prepare(signal)
+  void (preparing ?? prepare(signal))
     .then((ok) => {
       ready = ok;
       pump();
@@ -117,6 +136,7 @@ export function startIncrementalDictation(
   return {
     append(pcm: PcmBlock, rms: number) {
       if (finishing || signal.aborted) return;
+      if (pcm.length) completePreview = undefined;
       while (pcm.length) {
         const room = MAX_PHRASE_BYTES - bytes;
         const block = pcm.length > room ? pcm.subarray(0, room) : pcm;
@@ -134,8 +154,10 @@ export function startIncrementalDictation(
     },
     async finish(): Promise<VoiceTranscribeResult | null> {
       finishing = true;
-      sealPhrase();
       await flight;
+      if (!ready || finalFailed || signal.aborted) return null;
+      if (completePreview) return completePreview;
+      sealPhrase();
       pump();
       while (flight) await flight;
       if (!ready || finalFailed || signal.aborted) return null;

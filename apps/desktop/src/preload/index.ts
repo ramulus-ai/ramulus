@@ -44,6 +44,7 @@ import type {
   DetectedLocalBrowser,
   ForwardedShortcutEvent,
   LocalNetworkTestResult,
+  OpenHtmlFileInput,
   ResolvedWindowAppearance,
   SaveClientFileMode,
   SaveClientFileResult,
@@ -116,10 +117,18 @@ export interface RamulusDesktopBrowserBridge {
 }
 
 export interface QuickEntryVoiceTranscribeResult {
+  confirmService?: string;
   ok: boolean;
   text?: string;
   modelLabel?: string | null;
-  code?: "host_offline" | "no_model" | "no_engine" | "empty_audio" | "empty_transcript" | "transcribe_failed";
+  code?:
+    | "host_offline"
+    | "no_model"
+    | "no_engine"
+    | "provider_unavailable"
+    | "empty_audio"
+    | "empty_transcript"
+    | "transcribe_failed";
   message?: string;
 }
 
@@ -132,6 +141,7 @@ export interface RamulusQuickEntryBridge {
   close(): Promise<void>;
   snapScreen(): Promise<DesktopScreenCaptureResult | null>;
   transcribeAudio(input: {
+    confirmedService?: string;
     audio: Uint8Array;
     mime: string;
     fileName: string;
@@ -193,6 +203,7 @@ export interface RamulusDesktopBridge {
   pickFolder(): Promise<string | null>;
   pickFolders(opts?: { defaultPath?: string }): Promise<string[]>;
   openExternal(url: string): Promise<void>;
+  openHtmlFile(input: OpenHtmlFileInput): Promise<boolean>;
   magpieApp(action: "check" | "open"): Promise<boolean>;
   openSystemPrivacySettings(pane: SystemPrivacyPane): Promise<boolean>;
   systemPermissions: WorkbenchSystemPermissionsAdapter;
@@ -360,6 +371,7 @@ const bridge: RamulusDesktopBridge = {
   pickFolder: () => ipcRenderer.invoke("ramulus:pick-folder"),
   pickFolders: (opts) => ipcRenderer.invoke("ramulus:pick-folders", opts),
   openExternal: (url) => ipcRenderer.invoke("ramulus:open-external", url),
+  openHtmlFile: (input) => ipcRenderer.invoke("ramulus:open-html-file", input),
   magpieApp: (action) => ipcRenderer.invoke("ramulus:magpie-app", action),
   openSystemPrivacySettings: (pane) => ipcRenderer.invoke("ramulus:open-system-privacy", pane),
   systemPermissions: {

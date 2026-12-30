@@ -59,6 +59,7 @@ export {
   verifyEd25519Spki,
   wrapEd25519Spki,
 } from "./ed25519-spki.ts";
+export { type EgressMode, egressMode } from "./egress.ts";
 export type { RelayHttpChannelOptions } from "./http.ts";
 export { RelayHttpChannel } from "./http.ts";
 export type { PreparedEarlyMuxRequest, RelayMuxOptions, RelayMuxStats } from "./mux.ts";
@@ -95,6 +96,7 @@ export {
   pingRelayHost,
   prepareRelayFetch,
   probeRelayFetch,
+  relaySessionLifetime,
   setRelayNoiseIkKey,
   startRelayHost,
   suspendRelayFetch,

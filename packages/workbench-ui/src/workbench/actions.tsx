@@ -31,7 +31,12 @@ import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
 import { agentCopyItems, agentNativeCopyItem, entityCopyItems, entityUri } from "../model/entity-copy.ts";
 import { readComposerMemory } from "../model/host-composer-memory.ts";
-import { findWorktreeParent, resolveLatestCoordinationId, resolveParentAgentId } from "../model/tree.ts";
+import {
+  findWorktreeParent,
+  resolveLatestCoordinationId,
+  resolveParentAgentId,
+  subagentOrderKey,
+} from "../model/tree.ts";
 import { copyClientText } from "../platform-io.ts";
 import {
   DRAFT_PREFIX,
@@ -48,6 +53,7 @@ import { NATIVE_EXECUTOR_NAMES } from "../state/executor-names.ts";
 import { allKeys, findPane, focusedPane, panes } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
 import { composerOf, defaultBrowserTab, newId } from "../state/ui-store.ts";
+import { workbenchView } from "../state/workbench-view.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "./AgentPicker.tsx";
@@ -66,8 +72,9 @@ import {
 } from "./keys.ts";
 import { openLinkProjectDialog } from "./LinkProjectDialog.tsx";
 import { buildAgentAuthMenuItems, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
+import { sidebarAgentWorktrees } from "./model/agent-ownership.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
-import { agentContainerKey, promoteIdInOrder } from "./model/sidebar-order.ts";
+import { promoteIdInOrder } from "./model/sidebar-order.ts";
 import { displayTerminalTitle, getTerminalRuntime, notifyTerminalRestart } from "./model/terminal.ts";
 import { browserLocation } from "./model/web-links.ts";
 
@@ -1227,6 +1234,7 @@ export function agentMenuItems(
       if (inFlightAgentPin.has(a.id)) return;
       inFlightAgentPin.add(a.id);
       const nextPinned = !a.pinned;
+      const view = workbenchView(api.ui.getState());
       void runCommand(api.host, "agent.pin", { agentId: a.id, pinned: nextPinned })
         .then((r) => {
           if (r.error) {
@@ -1234,12 +1242,14 @@ export function agentMenuItems(
             return;
           }
           if (nextPinned) {
-            const allAgents = api.host.getState().agents;
-            const hasParentInTree = Boolean(a.parentId && allAgents.some((x) => x.id === a.parentId));
-            const container = agentContainerKey(a.workspaceId, a.parentId, hasParentInTree);
-            const projectKey = ws && !hasParentInTree && `p:${ws.projectId}`;
+            const { agents, workspaces } = api.host.getState();
+            const ck =
+              a.parentId && agents.some((x) => x.id === a.parentId)
+                ? subagentOrderKey(view, a.parentId)
+                : view === "threads" && ws
+                  ? `p:${ws.projectId}`
+                  : `w:${sidebarAgentWorktrees(agents, workspaces).get(a.id) ?? a.workspaceId}`;
             api.ui.getState().set((s) => {
-              const ck = projectKey && s.prefs.sidebarOrder.agents[projectKey] ? projectKey : container;
               const promoted = promoteIdInOrder(s.prefs.sidebarOrder.agents[ck], a.id);
               if (!promoted) return {};
               return {
@@ -1926,6 +1936,15 @@ export function projectMenuItems(api: ShellApi, p: Project, memberProjects?: rea
     { sep: true },
     ...entityCopyItems(api, { kind: "project", projectId: p.id }),
     { sep: true },
+    ...(!p.personal && workbenchView(api.ui.getState()) === "worktrees"
+      ? [
+          {
+            label: t("wt.disc.menu"),
+            icon: "branch" as const,
+            run: () => api.openSettings("general", "set.wtDisc.section"),
+          },
+        ]
+      : []),
     ...(!p.personal &&
     (Boolean(p.groupKey) || (api.host.getState().hostSources?.filter((s) => s.enabled).length ?? 0) > 1)
       ? [

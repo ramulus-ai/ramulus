@@ -890,6 +890,39 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     client.dispose();
   });
 
+  it.each([true, false])("only probes large images before a remote upload (local = %s)", async (local) => {
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 100, height: 100, close: vi.fn() })),
+    );
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const probe = vi.spyOn(client, "checkAttachmentByHash").mockResolvedValue(null);
+    const upload = vi.spyOn(client, "uploadAttachment");
+    const store = createHostStore(client);
+    vi.spyOn(store, "isLocalResource").mockReturnValue(local);
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      const composer = '.composer[data-target="agent:a-wiki"]';
+      await waitFor(() => expect(document.querySelector(composer)).not.toBeNull());
+      const picker = document.querySelector<HTMLInputElement>(`${composer} input[accept="image/*"][multiple]`)!;
+      const image = new File([new Uint8Array(4 * 1024 * 1024 + 1)], "large.png", { type: "image/png" });
+      Object.defineProperty(picker, "files", { value: [image], configurable: true });
+      fireEvent.change(picker);
+      await waitFor(
+        () => expect(document.querySelector(`${composer} .draft-material[data-status="ready"]`)).toBeTruthy(),
+        { timeout: 10_000 },
+      );
+      expect(probe).toHaveBeenCalledTimes(local ? 0 : 1);
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(upload.mock.calls[0]![1].data).toBe(image);
+    } finally {
+      view.unmount();
+      client.dispose();
+    }
+  });
+
   it("limits multi-file uploads and resumes only the remaining draft after closing and reopening a conversation", async () => {
     localStorage.clear();
     const client = createFixtureClient({ script: false, latencyMs: 0 });

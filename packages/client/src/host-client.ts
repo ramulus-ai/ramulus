@@ -64,7 +64,10 @@ import {
   type CloudLocalSessionRequest,
   CloudMeshSyncResult,
   CloudProvidersDiscovery,
+  type CloudSttTestRequest,
+  CloudSttTestResult,
   type CloudUnbindRequest,
+  CommandDiscovery,
   type CommandInput,
   type CommandType,
   CompanionArtifact,
@@ -191,6 +194,7 @@ import {
   LibraryPluginProbeResult,
   LibraryResolution,
   LibraryRevisionItem,
+  LibrarySkillStorage,
   type LibrarySyncKind,
   type LibraryTarget,
   type LocalSttModelId,
@@ -264,12 +268,15 @@ import {
   ProfileImportResult,
   ProfilePackage,
   ProfileProbeResult,
+  type ProjectApplyRequest,
+  ProjectApplyResult,
   ProjectExportBundle,
   type ProjectImportItemSpec,
   ProjectImportResult,
   ProjectMcpPreview,
   type ProjectMcpSelection,
   ProjectNativeStatus,
+  ProjectSkillComparison,
   type ProtocolDecodeIssue,
   type PushTokenRegistration,
   parseConversationResilient,
@@ -302,6 +309,7 @@ import {
   SettingsRoutes,
   SettingsTarget,
   SherpaRuntimeStatus,
+  SkillContentReview,
   type SkillFileChange,
   SkillFileContent,
   SkillFileList,
@@ -360,9 +368,7 @@ import {
   UserPreferencesDocument,
   type UserPreferencesPatch,
   VaultStatus,
-  VOICE_CATALOG_ACCEPT,
-  VOICE_KOKORO_ACCEPT,
-  VOICE_VOCABULARY_ACCEPT,
+  VOICE_ACCEPT_HEADER,
   VoiceConfig,
   type VoiceConfigUpdate,
   type VoiceDownloadMirror,
@@ -909,6 +915,7 @@ export interface CompanionClient {
     artifactId: string,
     options?: {
       variant?: "thumb" | "full";
+      expectedSize?: number;
       signal?: AbortSignal;
       scheduler?: MediaFetchScheduler;
       scope?: CacheScope | null;
@@ -1196,6 +1203,7 @@ export interface HostClient {
   agentIdentity?(id: string, request: IdentityRequest, signal?: AbortSignal): Promise<SessionIdentity>;
   agentConfig?(id: string, signal?: AbortSignal): Promise<SessionConfig>;
   libraryConsumers?(entryId: string, signal?: AbortSignal): Promise<LibraryConsumers>;
+  librarySkillStorage?(signal?: AbortSignal): Promise<LibrarySkillStorage>;
   libraryResolution?(
     workspaceId: string,
     executor: string,
@@ -1241,6 +1249,13 @@ export interface HostClient {
   ): Promise<HostWorktreeDiscoverySettings>;
   libraryNativeStatus?(signal?: AbortSignal): Promise<NativeSyncStatus>;
   libraryNativeSyncRun?(signal?: AbortSignal): Promise<NativeSyncStatus>;
+  librarySkillRevisionExport?(
+    entryId: string,
+    revision: number,
+    parent: string,
+    signal?: AbortSignal,
+  ): Promise<{ path: string; digest: string; count: number; revision: number }>;
+  libraryProjectSkillComparison?(problemId: string, signal?: AbortSignal): Promise<ProjectSkillComparison>;
   libraryNativeSyncResolve?(
     problemId: string,
     action: "use_ramulus" | "keep_mine" | "import" | "take_edits",
@@ -1279,7 +1294,12 @@ export interface HostClient {
   libraryGlobalFileWriteBlock?(executor: ExecutorId, signal?: AbortSignal): Promise<GlobalAgentFileContent>;
   libraryMcpHealth?(signal?: AbortSignal): Promise<McpHealthReport[]>;
   libraryProjectMcpPreview?(input: ProjectMcpSelection, signal?: AbortSignal): Promise<ProjectMcpPreview>;
-  libraryInstructionSetPreview?(setId: string, signal?: AbortSignal): Promise<InstructionSetPreview>;
+  libraryCommandDiscovery?(workspaceId: string | null, signal?: AbortSignal): Promise<CommandDiscovery>;
+  libraryInstructionSetPreview?(
+    setId: string,
+    signal?: AbortSignal,
+    composition?: import("@ramulus/core").InstructionComposition,
+  ): Promise<InstructionSetPreview>;
   libraryMcpCheck?(entryIds?: readonly string[], signal?: AbortSignal): Promise<McpHealthReport[]>;
   libraryMcpMarket?(
     query?: string,
@@ -1354,6 +1374,7 @@ export interface HostClient {
       replaceExisting?: boolean;
       linkLocal?: boolean;
       coexistOnConflict?: boolean;
+      reviewVersions?: string[];
       operationId?: string;
     },
     signal?: AbortSignal,
@@ -1361,8 +1382,22 @@ export interface HostClient {
   librarySkillsUpdates?(signal?: AbortSignal): Promise<SkillUpdateReport>;
   librarySkillsUpdate?(
     entryId: string,
-    options?: { replaceEdits?: boolean; operationId?: string; signal?: AbortSignal },
-  ): Promise<{ updated: boolean; reason?: string | undefined }>;
+    options?: {
+      preview?: boolean;
+      reviewVersion?: string;
+      expectedRevision?: number;
+      replaceEdits?: boolean;
+      operationId?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<{
+    updated: boolean;
+    review?: SkillContentReview | undefined;
+    entryId?: string | undefined;
+    revision?: number | undefined;
+    name?: string | undefined;
+    reason?: string | undefined;
+  }>;
   librarySkillsRemoveGone?(signal?: AbortSignal): Promise<{ removed: Array<{ entryId: string; name: string }> }>;
   librarySkillFiles?(entryId: string, signal?: AbortSignal): Promise<SkillFileList>;
   librarySkillFileRead?(entryId: string, path: string, signal?: AbortSignal): Promise<SkillFileContent>;
@@ -1376,6 +1411,11 @@ export interface HostClient {
   libraryProjects?(signal?: AbortSignal): Promise<ProjectNativeStatus[]>;
   libraryProjectSync?(workspaceId: string, signal?: AbortSignal): Promise<ProjectNativeStatus>;
   libraryProjectExport?(workspaceId: string, signal?: AbortSignal): Promise<ProjectExportBundle>;
+  libraryProjectReview?(
+    workspaceId: string,
+    input: ProjectApplyRequest,
+    signal?: AbortSignal,
+  ): Promise<ProjectApplyResult>;
   libraryProjectApply?(
     workspaceId: string,
     bundle: ProjectExportBundle,
@@ -1397,6 +1437,8 @@ export interface HostClient {
     input: {
       source: string;
       names?: string[];
+      reviewVersions?: string[];
+      workspaceId?: string;
       executors?: ExecutorId[];
       replaceExisting?: boolean;
       operationId?: string;
@@ -1676,8 +1718,10 @@ export interface HostClient {
     input: Omit<DictationChunk, "pcm"> & { pcm: Uint8Array },
     signal: AbortSignal,
   ): Promise<string>;
+  discardVoicePreview?(session: string, signal?: AbortSignal): Promise<{ ok: boolean }>;
   prepareVoiceDictation?(signal?: AbortSignal): Promise<boolean>;
   updateVoiceConfig?(patch: VoiceConfigUpdate, signal?: AbortSignal): Promise<VoiceConfig>;
+  testCloudStt?(input?: CloudSttTestRequest, signal?: AbortSignal): Promise<CloudSttTestResult>;
   installVoiceRuntime?(
     mirror?: VoiceDownloadMirror,
     signal?: AbortSignal,
@@ -1847,7 +1891,12 @@ export interface HostClient {
     offsetMs: number,
     signal?: AbortSignal,
   ): Promise<StudioResult>;
-  readFile(workspaceId: string, path: string, signal?: AbortSignal): Promise<FileContent>;
+  readFile(
+    workspaceId: string,
+    path: string,
+    signal?: AbortSignal,
+    opts?: { textPreview?: boolean },
+  ): Promise<FileContent>;
   writeFile(
     workspaceId: string,
     path: string,
@@ -1867,7 +1916,7 @@ export interface HostClient {
     path: string,
     signal?: AbortSignal,
     previous?: Blob,
-    opts?: { allowLarge?: boolean; download?: boolean },
+    opts?: { allowLarge?: boolean; download?: boolean; expectedSize?: number; expectedVersion?: string },
   ): Promise<Blob>;
   /** Authenticated, bounded reads for original files when a direct download ticket is unavailable. */
   openFileDownload?(workspaceId: string, path: string, signal?: AbortSignal): Promise<OriginalDownload>;
@@ -2735,6 +2784,25 @@ export function createHostClient(options: HostClientOptions): HostClient {
     }
   }
 
+  // Full preview requests must not cache a range response as the entire asset. Browsers
+  // transparently decode compressed bodies, whose wire length can differ from the Blob.
+  async function readCompleteBlob(res: Response, expectedSize?: number): Promise<Blob> {
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    const length = !encoding || encoding === "identity" ? res.headers.get("content-length") : null;
+    if (res.status !== 200 || res.headers.has("content-range") || (length !== null && !/^\d+$/.test(length))) {
+      void res.body?.cancel().catch(() => {});
+      throw new HostRequestError(res.status, "invalid_preview", "Expected a complete preview response");
+    }
+    const blob = await measureBody(res, options.readBinaryBlob?.(res) ?? res.blob());
+    if (
+      (length !== null && blob.size !== Number(length)) ||
+      (expectedSize !== undefined && blob.size !== expectedSize)
+    ) {
+      throw new HostRequestError(res.status, "invalid_preview", "Incomplete preview received");
+    }
+    return blob;
+  }
+
   const loggedDecodeKeys = new Set<string>();
   function reportDecodeIssues(
     issues: readonly ProtocolDecodeIssue[],
@@ -3028,6 +3096,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
   }
 
   const q = (path: string) => `?path=${encodeURIComponent(path)}`;
+  const fileUrl = (ws: string, path: string, textPreview = false) =>
+    Routes.file(ws) + q(path) + (textPreview ? "&preview=text" : "");
+  const dropFileEtags = (ws: string, path: string) => {
+    dropEtag(etagKey(fileUrl(ws, path)));
+    dropEtag(etagKey(fileUrl(ws, path, true)));
+  };
   const remoteClient = isRemoteHostOrigin(options, base);
   const terminalInput = createTerminalInputQueue(
     async (id, data) => {
@@ -3224,7 +3298,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     ...operator(signal, method, body),
     headers: {
       // Stay within the 128-byte CORS safelist limit for older Hosts that do not allow Accept in preflights.
-      accept: `${VOICE_VOCABULARY_ACCEPT},${VOICE_KOKORO_ACCEPT},${VOICE_CATALOG_ACCEPT},application/*`,
+      accept: VOICE_ACCEPT_HEADER,
     },
   });
   let extendedVocabulary = false;
@@ -3577,37 +3651,45 @@ export function createHostClient(options: HostClientOptions): HostClient {
         }),
       async artifact(companionId, artifactId, opts) {
         const variant = opts?.variant === "thumb" ? "thumb" : "full";
+        const expectedSize = variant === "full" ? opts?.expectedSize : undefined;
         const path = `${CompanionRoutes.companionArtifact(companionId, artifactId)}?variant=${variant}`;
         const fetchBlob = async (sig?: AbortSignal): Promise<Blob> => {
           const cacheKey = etagKey(path);
           const cached = etagCache.get(cacheKey);
           const headers = new Headers();
-          if (cached?.etag) headers.set("if-none-match", cached.etag);
+          const reusable =
+            cached?.value instanceof Blob && (expectedSize === undefined || cached.value.size === expectedSize);
+          if (reusable && cached.etag) headers.set("if-none-match", cached.etag);
           const res = await request(path, {
             headers,
-            allowNotModified: Boolean(cached?.etag),
+            allowNotModified: Boolean(reusable && cached.etag),
             signal: sig ?? null,
             redirect: "error",
             cache: "no-store",
             timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
           });
-          if (res.status === 304 && cached?.value instanceof Blob) {
+          if (res.status === 304 && reusable && cached.value instanceof Blob) {
             touchEtag(cacheKey);
             return cached.value;
           }
-          const blob = await measureBody(res, res.blob());
+          const blob = await readCompleteBlob(res, expectedSize);
           const etag = res.headers.get("etag");
           if (etag) setEtagCache(etagKey(path), etag, blob, blob.size);
           return blob;
         };
         if (opts?.scheduler) {
-          return opts.scheduler.load({
+          const blob = await opts.scheduler.load({
             scope: opts.scope ?? null,
             key: `companion-artifact:${companionId}:${artifactId}:${variant}`,
+            ...(expectedSize !== undefined ? { expectedSize } : {}),
             priority: opts.priority ?? (variant === "thumb" ? 1 : 0),
             fetcher: (sig) => fetchBlob(sig),
             ...(opts.signal ? { signal: opts.signal } : {}),
           });
+          if (expectedSize !== undefined && blob.size !== expectedSize) {
+            throw new HostRequestError(200, "invalid_preview", "Incomplete artifact received");
+          }
+          return blob;
         }
         return fetchBlob(opts?.signal);
       },
@@ -3731,7 +3813,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
             touchEtag(cacheKey);
             return cached.value;
           }
-          const blob = await measureBody(res, res.blob());
+          const blob = await readCompleteBlob(res);
           const etag = res.headers.get("etag");
           if (etag) setEtagCache(cacheKey, etag, blob, blob.size);
           return blob;
@@ -3754,7 +3836,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           cache: "no-store",
           timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
         });
-        const blob = await measureBody(res, res.blob());
+        const blob = await readCompleteBlob(res);
         const filename = parseContentDispositionFilename(res.headers.get("content-disposition"));
         return { blob, filename: filename ?? "companion-avatar.rmcompanion" };
       },
@@ -3827,7 +3909,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           redirect: "error",
           timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
         });
-        return measureBody(res, res.blob());
+        return readCompleteBlob(res);
       },
       async relayDelegationArtifact(delegationId, name, signal) {
         const res = await request(CompanionRoutes.companionRelayDelegationArtifact(delegationId, name), {
@@ -3835,7 +3917,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           redirect: "error",
           timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
         });
-        return measureBody(res, res.blob());
+        return readCompleteBlob(res);
       },
       memory: (companionId, opts) => {
         const qs = new URLSearchParams();
@@ -4003,6 +4085,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
     agentConfig: (id, signal) => json(SessionConfig, Routes.agentConfig(id), { signal: signal ?? null }),
     libraryConsumers: (entryId, signal) =>
       json(LibraryConsumers, Routes.libraryConsumers(entryId), { signal: signal ?? null, cache: "no-store" }),
+    librarySkillStorage: (signal) =>
+      json(LibrarySkillStorage, Routes.librarySkillStorage, { signal: signal ?? null, cache: "no-store" }),
     libraryResolution: (workspaceId, executor, agentId, signal) =>
       json(
         LibraryResolution,
@@ -4059,6 +4143,18 @@ export function createHostClient(options: HostClientOptions): HostClient {
     libraryNativeStatus: (signal) => json(NativeSyncStatus, Routes.libraryNativeStatus, { signal: signal ?? null }),
     libraryNativeSyncRun: (signal) =>
       json(NativeSyncStatus, Routes.libraryNativeSyncRun, { method: "POST", body: "{}", signal: signal ?? null }),
+    librarySkillRevisionExport: (entryId, revision, parent, signal) =>
+      json(
+        z.object({ path: z.string(), digest: z.string(), count: z.number(), revision: z.number() }),
+        Routes.librarySkillRevisionExport,
+        { method: "POST", body: JSON.stringify({ entryId, revision, parent }), signal: signal ?? null },
+      ),
+    libraryProjectSkillComparison: (problemId, signal) =>
+      json(ProjectSkillComparison, Routes.libraryProjectSkillComparison, {
+        method: "POST",
+        body: JSON.stringify({ problemId }),
+        signal: signal ?? null,
+      }),
     libraryNativeSyncResolve: (problemId, action, signal) =>
       json(NativeSyncStatus, Routes.libraryNativeSyncResolve, {
         method: "POST",
@@ -4141,10 +4237,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
         cache: "no-store",
         signal: signal ?? null,
       }),
-    libraryInstructionSetPreview: (setId, signal) =>
+    libraryCommandDiscovery: (workspaceId, signal) =>
+      json(CommandDiscovery, Routes.libraryCommandDiscovery, {
+        method: "POST",
+        body: JSON.stringify({ workspaceId }),
+        cache: "no-store",
+        signal: signal ?? null,
+      }),
+    libraryInstructionSetPreview: (setId, signal, composition) =>
       json(InstructionSetPreview, Routes.libraryInstructionSetPreview, {
         method: "POST",
-        body: JSON.stringify({ setId }),
+        body: JSON.stringify({ setId, composition }),
         cache: "no-store",
         signal: signal ?? null,
       }),
@@ -4305,17 +4408,30 @@ export function createHostClient(options: HostClientOptions): HostClient {
       ),
     librarySkillsUpdates: (signal) => json(SkillUpdateReport, Routes.librarySkillsUpdates, { signal: signal ?? null }),
     librarySkillsUpdate: (entryId, opts) =>
-      json(z.object({ updated: z.boolean(), reason: z.string().optional() }), Routes.librarySkillsUpdate, {
-        method: "POST",
-        headers: LONG_OP_HEADERS,
-        body: JSON.stringify({
-          entryId,
-          ...(opts?.replaceEdits ? { replaceEdits: true } : {}),
-          ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+      json(
+        z.object({
+          updated: z.boolean(),
+          review: SkillContentReview.optional(),
+          entryId: z.string().optional(),
+          revision: z.number().int().optional(),
+          name: z.string().optional(),
+          reason: z.string().optional(),
         }),
-        signal: opts?.signal ?? null,
-        timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-      }),
+        Routes.librarySkillsUpdate,
+        {
+          method: "POST",
+          headers: LONG_OP_HEADERS,
+          body: JSON.stringify({
+            ...(opts?.preview ? { previewEntryId: entryId } : { entryId }),
+            ...(opts?.reviewVersion ? { reviewVersion: opts.reviewVersion } : {}),
+            ...(opts?.replaceEdits ? { replaceEdits: true } : {}),
+            ...(opts?.expectedRevision ? { expectedRevision: opts.expectedRevision } : {}),
+            ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+          }),
+          signal: opts?.signal ?? null,
+          timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+        },
+      ),
     librarySkillsRemoveGone: (signal) =>
       json(
         z.object({ removed: z.array(z.object({ entryId: z.string(), name: z.string() })) }),
@@ -4354,6 +4470,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }),
     libraryProjectExport: (workspaceId, signal) =>
       json(ProjectExportBundle, Routes.libraryProjectExport(workspaceId), { signal: signal ?? null }),
+    libraryProjectReview: (workspaceId, input, signal) =>
+      json(ProjectApplyResult, Routes.libraryProjectApply(workspaceId), {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal: signal ?? null,
+      }),
     libraryProjectApply: (workspaceId, bundle, signal) =>
       json(
         z.object({ applied: z.number(), created: z.number(), status: ProjectNativeStatus }),
@@ -4733,7 +4855,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }),
     getNativeCliTools: (signal) => json(NativeCliReport, `${SystemDoctorRoutes.nativeCli}?catalog=2`, operator(signal)),
     nativeDevices: {
-      list: (signal) => json(NativeInventory, NativeRoutes.inventory, operator(signal)),
+      list: (signal) => json(NativeInventory, `${NativeRoutes.inventory}?apple=1`, operator(signal)),
       async *video(id, avd, signal) {
         if (conserveDeviceBandwidth()) return;
         const frames = deviceVideo(
@@ -5030,6 +5152,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
           timeoutMs: 30_000,
         })
       ).text,
+    discardVoicePreview: (session, signal) =>
+      json(OkResponse, VoiceRoutes.discardPreview, {
+        ...voiceOperator(signal, "POST", { session }),
+        retry: false,
+        timeoutMs: 10_000,
+      }),
     prepareVoiceDictation: async (signal) =>
       (await json(OkResponse, VoiceRoutes.prepare, operator(signal, "POST", {}))).ok,
     updateVoiceConfig: async (patch, signal) => {
@@ -5046,6 +5174,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }
       return json(VoiceConfigResponse, VoiceRoutes.config, voiceOperator(signal, "PUT", patch));
     },
+    testCloudStt: (input, signal) =>
+      json(CloudSttTestResult, VoiceRoutes.testCloudStt, {
+        ...voiceOperator(signal, "POST", input ?? {}),
+        retry: false,
+        timeoutMs: 30_000,
+      }),
     installVoiceRuntime: (mirror, signal, opts) =>
       json(SherpaRuntimeStatus, VoiceRoutes.installRuntime, {
         ...operator(signal, "POST", {
@@ -5777,7 +5911,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         cache: "no-store",
         timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
       });
-      return measureBody(res, options.readBinaryBlob?.(res) ?? res.blob());
+      return readCompleteBlob(res);
     },
     async probeAttachment(attachmentId, signal) {
       try {
@@ -5891,7 +6025,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         cache: "no-store",
         timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
       });
-      return measureBody(res, res.blob());
+      return readCompleteBlob(res);
     },
     async openGenuiAssetPlayback(genuiId, assetKey, opts) {
       const params = new URLSearchParams({ playback: "1" });
@@ -6116,7 +6250,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
           timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
         },
       ),
-    readFile: (ws, path, signal) => jsonConditional(FileContent, Routes.file(ws) + q(path), { signal: signal ?? null }),
+    readFile: (ws, path, signal, opts) =>
+      jsonConditional(FileContent, fileUrl(ws, path, opts?.textPreview), {
+        signal: signal ?? null,
+        ...(opts?.textPreview ? { timeoutMs: BINARY_TRANSFER_TIMEOUT_MS } : {}),
+      }),
     async writeFile(ws, path, text, opts) {
       const content = await json(FileContent, Routes.file(ws), {
         method: "PUT",
@@ -6127,7 +6265,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           ...(opts?.expectedVersion !== undefined ? { expectedVersion: opts.expectedVersion } : {}),
         }),
       });
-      dropEtag(etagKey(Routes.file(ws) + q(path)));
+      dropFileEtags(ws, path);
       evictEtagPathPrefix(Routes.changes(ws));
       evictEtagPathPrefix(Routes.diff(ws));
       return content;
@@ -6163,7 +6301,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         method: "DELETE",
         signal: signal ?? null,
       });
-      dropEtag(etagKey(Routes.file(ws) + q(path)));
+      dropFileEtags(ws, path);
       evictEtagPathPrefix(Routes.workspaceTree(ws));
       evictEtagPathPrefix(Routes.changes(ws));
       evictEtagPathPrefix(Routes.diff(ws));
@@ -6180,6 +6318,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         Routes.filePreview(ws) +
         q(path) +
         (opts?.download ? "&download=1" : "") +
+        (opts?.download && opts.expectedVersion ? `&expectedVersion=${encodeURIComponent(opts.expectedVersion)}` : "") +
         (opts?.allowLarge ? "&allowLarge=1" : "");
       const cache = previewEtags;
       const cached = previous && cache.get(previous);
@@ -6191,7 +6330,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
         });
       let res = await read(cached?.url === url ? cached.etag : undefined);
       if (res.status === 304 && previous) {
-        if (cache === previewEtags) return previous;
+        if (cache === previewEtags && (opts?.expectedSize === undefined || previous.size === opts.expectedSize))
+          return previous;
         res = await read();
       }
       const responseCache = previewEtags;
@@ -6205,14 +6345,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
         void res.body?.cancel().catch(() => {});
         throw new HostRequestError(res.status, "invalid_preview", "Host did not return valid preview content");
       }
+      if (opts?.expectedSize !== undefined && Number(length) !== opts.expectedSize) {
+        void res.body?.cancel().catch(() => {});
+        throw new HostRequestError(409, "file_changed", "File changed during preview");
+      }
       if (Number(length) > format.maxBytes) {
         void res.body?.cancel().catch(() => {});
         throw new HostRequestError(413, "file_access", "File exceeds the preview size limit");
       }
-      const blob = await measureBody(res, options.readBinaryBlob?.(res) ?? res.blob());
-      if (blob.size !== Number(length)) {
-        throw new HostRequestError(res.status, "invalid_preview", "Incomplete file preview received");
-      }
+      const blob = await readCompleteBlob(res, Number(length));
       const preview = blob.slice(0, blob.size, format.mime);
       const etag = res.headers.get("etag");
       if (etag) responseCache.set(preview, { url, etag });
@@ -6363,15 +6504,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         res = await read();
       }
       const responseCache = previewEtags;
-      const length = res.headers.get("content-length");
-      if (length !== null && !/^\d+$/.test(length)) {
-        void res.body?.cancel().catch(() => {});
-        throw new HostRequestError(res.status, "invalid_preview", "Host did not return valid thumbnail content");
-      }
-      const blob = await measureBody(res, res.blob());
-      if (length !== null && blob.size !== Number(length)) {
-        throw new HostRequestError(res.status, "invalid_preview", "Incomplete thumbnail received");
-      }
+      const blob = await readCompleteBlob(res);
       const headerMime = res.headers.get("x-ramulus-mime")?.split(";", 1)[0]?.trim().toLowerCase();
       const mime = headerMime && /^[a-z0-9.+_-]+\/[a-z0-9.+_-]+$/.test(headerMime) ? headerMime : format.mime;
       const thumb = blob.slice(0, blob.size, mime);

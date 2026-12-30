@@ -1167,7 +1167,10 @@ describe("Mobile & Tablet connection guidance UI", () => {
     }
   });
 
-  it("rechecks an inconclusive local observation before offering recovery", async () => {
+  it.each([
+    ["stale_lock", "local_blocked"],
+    ["unresponsive", "unreachable"],
+  ] as const)("rechecks %s before showing %s on the local Host", async (issue, expectedPhase) => {
     vi.useFakeTimers();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const base = createHostStore(client);
@@ -1191,7 +1194,7 @@ describe("Mobile & Tablet connection guidance UI", () => {
       operation: null,
       message: null,
       diagnostics: {
-        issue: "stale_lock" as const,
+        issue,
         checkedAt: Date.now(),
         port: 4317,
         defaultPort: 4317,
@@ -1231,8 +1234,16 @@ describe("Mobile & Tablet connection guidance UI", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(ACTIVE_RETRY_WINDOW_MS - SILENT_RECONNECT_GRACE_MS);
       });
-      expect(phase()).toBe("local_blocked");
+      expect(phase()).toBe(expectedPhase);
       expect(status).toHaveBeenCalledTimes(2);
+      if (issue === "unresponsive") {
+        const tag = document.querySelector<HTMLButtonElement>(".conn-tag");
+        expect(tag?.dataset.phase).toBe("unreachable");
+        fireEvent.click(tag!);
+        const popover = document.querySelector(".conn-pop");
+        expect(popover?.textContent).toContain("4317");
+        expect(popover?.textContent).not.toMatch(/Tailscale|重置锁|Reset lock/);
+      }
     } finally {
       base.stop();
       client.dispose();

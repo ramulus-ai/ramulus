@@ -2,11 +2,13 @@ import { useCssZoom } from "../shell/context.ts";
 import { useDeviceEnvironment } from "../shell/environment.ts";
 import { useKeyboardValue } from "../shell/keyboard.ts";
 
-/** Follow the same unoccluded orientation as the shell, including while typing. */
+/** Desktop keeps the menu in the selected tab. On tablets use the
+ * unoccluded orientation so typing never moves the menu. */
 export function useTalkInTab(talk = true): boolean {
-  const enabled = useDeviceEnvironment().formFactor === "tablet" && talk;
+  const { formFactor } = useDeviceEnvironment();
   const zoom = useCssZoom();
-  return useKeyboardValue(enabled, zoom, (kb) => enabled && kb.stableWidth >= kb.stableHeight);
+  const landscape = useKeyboardValue(talk && formFactor === "tablet", zoom, (kb) => kb.stableWidth >= kb.stableHeight);
+  return talk && (formFactor === "desktop" || (formFactor === "tablet" && landscape));
 }
 
 export const TALK_TAB_MENU = "ramulus:talk-tab-menu";
