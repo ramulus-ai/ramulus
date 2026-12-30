@@ -8,6 +8,8 @@
 
 可选的 `HostClient.nativeDevices` 接口提供设备列表、二进制画面、限量日志和类型化操作。提交中断时使用原实例与命令标识调用 `result` 查询结果，不自动重试输入。传入同一台设备的上一帧 Blob 后，若画面无变化，Host 可返回 204。客户端以弱引用跟踪摘要并复用传入的 Blob。仅当 `simulatorInput` 为 `axe` 时开启模拟器输入。点击和滑动携带当前画面的原始像素尺寸，由 Host 换算坐标。
 
+`nativeDevices.list()` 通过 `?apple=1` 请求扩展设备清单，旧版客户端仍只收到原有设备类型。旧版 Host 可以省略 `apple`。提供 `simCreate` 操作前先检查 `apple.runtimes`。对于 Apple 真机，仅当用户主动截图且 `device.apple.capture` 为真时才发起单次 `screen` 请求。通过 `apps` 获取开发应用列表，通过 `perform` 提交 `launch` 或 `uninstall`。
+
 当 Host 声明 `androidVideo` 且已核实 AVD 名称时，`nativeDevices.video(id, avd, signal)` 返回带采集时间和方向的编码画面。每张画面使用可单独转移的缓冲区。若一次读取的缓冲区只包含一个完整包，SDK 会直接交给解码器，省去额外的画面缓冲区分配。已接通的视频响应在发出任何字节之前就结束时，SDK 会报告 `DeviceVideoEmptyStream`。数据包截断和头部格式错误仍按协议错误处理。若已接通的视频流在启动后 6.5 秒内仍未收到完整的首个关键帧，SDK 会报告 `DeviceVideoKeyframeTimeout`。调用方主动取消时保留原始原因。SDK 在 60 秒租约到期前发起新的授权读取。原视频流持续播放，直到新流收到完整关键帧。续期被拒绝时立即停止播放。静止画面重复发送的关键帧不计入网络延迟。暂停时取消迭代。解码器不可用或连接出现积压时回退到图像预览。访问被拒绝时立即清空画面。
 
 Host 声明 `androidPreview` 时，可迭代 `nativeDevices.preview(id, signal)` 获取 Android 画面。返回同一 Blob 表示画面没有变化。SDK 收到正常续期标记后重新读取，遇到中断或格式错误则报错。隐藏视图时中止信号，保留 `screen` 作为回退路径。开启省流量模式或自动模式检测到弱网时，迭代会结束，播放中切换也会生效。此时改用截图读取。仅当 Host 声明 `androidContact` 时才发送连续触点操作。

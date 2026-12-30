@@ -11,7 +11,7 @@ export function DeviceMark({ device, children }: { device?: NativeDevice | undef
       aria-hidden="true"
       className="device-icon"
       data-tablet={device && tabletDevice(device)}
-      data-ios={device?.kind === "simulator"}
+      data-ios={device?.kind === "simulator" || device?.kind === "apple"}
     >
       {children}
     </span>
@@ -33,7 +33,7 @@ export function DeviceLoading({ kind }: { kind: "devices" | "apps" | "files" | "
         </div>
       ) : (
         <div className="device-choices" aria-hidden="true">
-          {(inventory ? [0, 1] : [0, 1, 2]).map((row) => (
+          {[0, 1, 2].map((row) => (
             <div key={row} className="device-entry">
               <div className="device-choice">
                 {inventory ? (

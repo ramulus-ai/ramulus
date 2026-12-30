@@ -101,7 +101,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "mobileTools.manual": "Check SDK licenses, install permissions and PATH on the Host, then refresh.",
   "mobileTools.unknown": "Outcome unknown. Refresh before trying again.",
   "mobileTools.sdkEmulator": "Ready to use. Add the SDK emulator directory to PATH for terminal access.",
-  "mobileTools.empty": "Connect an Android device or create a simulator in Android Studio or Xcode.",
+  "mobileTools.empty": "You can also create an Android emulator in Android Studio or an iOS simulator in Xcode.",
   "mobileTools.choose": "Choose a device",
   "mobileTools.privacy": "Selecting a connected device loads its screen. Logs open separately.",
   "mobileTools.ready": "Connected",

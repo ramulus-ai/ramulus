@@ -4855,7 +4855,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }),
     getNativeCliTools: (signal) => json(NativeCliReport, `${SystemDoctorRoutes.nativeCli}?catalog=2`, operator(signal)),
     nativeDevices: {
-      list: (signal) => json(NativeInventory, NativeRoutes.inventory, operator(signal)),
+      list: (signal) => json(NativeInventory, `${NativeRoutes.inventory}?apple=1`, operator(signal)),
       async *video(id, avd, signal) {
         if (conserveDeviceBandwidth()) return;
         const frames = deviceVideo(

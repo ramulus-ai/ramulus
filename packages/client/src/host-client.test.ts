@@ -17,6 +17,32 @@ const clientFor = (fetch: typeof globalThis.fetch) => createHostClient({ baseUrl
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("opts into the Apple inventory while accepting an older Host response", async () => {
+  const legacy = { instance: "old", devices: [], issues: [] };
+  const current = {
+    ...legacy,
+    apple: { discovery: "available", runtimes: [] },
+    devices: [
+      {
+        kind: "apple",
+        id: "apple:test",
+        name: "Test",
+        detail: "iOS",
+        state: "ready",
+        apple: { family: "iPhone", capture: false },
+      },
+    ],
+  };
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json(legacy))
+    .mockResolvedValueOnce(Response.json(current));
+  const devices = clientFor(fetch).nativeDevices!;
+  expect(await devices.list()).toEqual(legacy);
+  expect(await devices.list()).toEqual(current);
+  expect(String(fetch.mock.calls[0]?.[0])).toContain("/native/devices?apple=1");
+});
+
 it("reuses the displayed native frame only for the same target and never retries input", async () => {
   const digest = "a".repeat(64);
   const frame = () =>

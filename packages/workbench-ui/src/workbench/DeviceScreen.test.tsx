@@ -767,7 +767,7 @@ describe("device screen input", () => {
       { kind: "button", id: device.id, button: "left" },
       { kind: "button", id: device.id, button: "delete" },
     ]);
-    expect(toast).toHaveBeenCalledWith("mobileTools.textUnsupported", expect.anything());
+    expect(toast).toHaveBeenCalledWith("mobileTools.devicePaste", expect.anything());
     fireEvent.input(input, { target: { value: "never send" } });
     input.blur();
     fireEvent.click(screen.getByLabelText("mobileTools.pause"));
