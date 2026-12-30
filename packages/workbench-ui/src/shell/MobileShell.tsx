@@ -2692,7 +2692,8 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const savedOpen = useUi((s) => (tree && status === "all" ? s.open : null));
   const [filteredOpen, setFilteredOpen] = useState<Record<string, boolean>>({});
   const disclosures = tree ? (savedOpen ?? filteredOpen) : null;
-  const sort = useUi((s) => s.wbSort);
+  const sortKey = tree ? "wbSort" : "threadSort";
+  const sort = useUi((s) => s[sortKey]);
   const sidebarOrder = useUi((s) => s.prefs.sidebarOrder);
   const showArchived = useUi((s) => s.showArchived);
   const activeWs = useMobileScope(workspaces);
@@ -2800,22 +2801,23 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const allAgentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
 
   const idx = useMemo(
-    () => indexAgents(scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees),
-    [scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees],
+    () => indexAgents(scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees, view),
+    [scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees, view],
   );
   const rootAgents = useMemo(() => {
     const visible = (agent: Agent) => showArchived || !agent.archived;
     if (sort === "manual") {
-      return families.flatMap(({ project, entries }) =>
-        entries
-          .flatMap(({ ws }) => (idx.roots.get(ws.id) ?? []).filter(visible))
-          .sort(projectRootComparator(sort, sidebarOrder.agents[`p:${project.id}`], recentTimestamps)),
-      );
+      return families.flatMap(({ project, entries }) => {
+        const rows = entries.flatMap(({ ws }) => (idx.roots.get(ws.id) ?? []).filter(visible));
+        return tree
+          ? rows
+          : rows.sort(projectRootComparator(sort, sidebarOrder.agents[`p:${project.id}`], recentTimestamps));
+      });
     }
     return [...idx.roots.values()]
       .flatMap((list) => list.filter(visible))
       .sort((a, b) => compareAgents(a, b, sort, undefined, recentTimestamps));
-  }, [idx, sort, families, sidebarOrder.agents, recentTimestamps, showArchived]);
+  }, [idx, sort, families, sidebarOrder.agents, recentTimestamps, showArchived, tree]);
 
   const displayRootAgents = useMemo(() => {
     if (!mobileScopeAll || !assignments?.length) return rootAgents;
@@ -3174,7 +3176,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                       className="mob-ibtn soft"
                       type="button"
                       data-act="new-in-worktree"
-                      aria-label={t("wb.view.start")}
+                      aria-label={t(tree ? "wb.newAgent" : "wb.view.start")}
                       onClick={() => startInWorkspace(activeWs.id)}
                     >
                       <Icon name="plus" cls="sm" />
@@ -3319,7 +3321,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                         label: t(`wb.sort.${mode}`),
                         checked: sort === mode,
                         run: () => {
-                          api.ui.getState().set(() => ({ wbSort: mode }));
+                          api.ui.getState().set(() => ({ [sortKey]: mode }));
                           if (mode === "recent" || mode === "attention") flushRecentSort();
                         },
                       })),
@@ -3388,7 +3390,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                     ) : showFab ? (
                       <button type="button" className="btn primary" onClick={() => startInWorkspace(activeWsId)}>
                         <Icon name="plus" cls="sm" />
-                        <span>{t("wb.view.start")}</span>
+                        <span>{t(tree ? "wb.newAgent" : "wb.view.start")}</span>
                       </button>
                     ) : undefined
                   }

@@ -102,7 +102,8 @@ describe("phone Workbench presentation", () => {
       expect(el(`${linked} .mob-ws-cap > .ell`)?.textContent).toBe("Ramulus · rebuild-desktop-renderer");
       expect(el('[data-mobile-agent-id="a-wiki"] .mob-ws-cap')?.textContent).toContain("main");
       await choose(/^工作树 按项目和工作树查找对话$/);
-      expect(el(".mob-sort-trigger")?.textContent).toBe("手动排序");
+      expect(el(".mob-sort-trigger")?.textContent).toBe("创建时间");
+      expect(el(`${group} [data-act="new-in-worktree"]`)?.getAttribute("aria-label")).toContain("新建 Agent");
       expect(ids()).toEqual(originalIds);
       expect(el(".mob-ws-rail")).toBeNull();
       expect(el(`${group} ${linked} .mob-ws-cap`)).toBeNull();
@@ -121,6 +122,7 @@ describe("phone Workbench presentation", () => {
       const filtered = ids();
       expect(filtered.length).toBeLessThan(originalIds.length);
       await choose(/^对话/);
+      expect(el(".mob-sort-trigger")?.textContent).toBe("手动排序");
       expect(el(".mob-chip:nth-child(2)")?.getAttribute("aria-selected")).toBe("true");
       expect(ids()).toEqual(filtered);
       fireEvent.click(el(".mob-chip:first-child")!);

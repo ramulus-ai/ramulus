@@ -664,7 +664,7 @@ describe("rebuilt destination sidebars", () => {
     }
   });
   it.each(["threads", "worktrees"])(
-    "keeps %s touch actions beside the title and targets the pressed row without selecting it",
+    "uses the %s touch layout and targets the pressed row without selecting it",
     async (view) => {
       const client = createFixtureClient({ script: false, latencyMs: 0 });
       const store = createHostStore(client);
@@ -678,11 +678,11 @@ describe("rebuilt destination sidebars", () => {
         const active = () => document.querySelector<HTMLElement>('.strip [aria-selected="true"]')?.dataset.key;
         await waitFor(() => expect(active()).toBeTruthy());
         const before = active();
-        expect(row.classList.contains("sb-thread-inline")).toBe(true);
+        expect(row.classList.contains("sb-thread-inline")).toBe(view === "threads");
         const archive = within(row).getByRole("button", { name: "归档" });
         expect(archive.dataset.tip).toContain("会先停止");
         expect(archive.nextElementSibling?.getAttribute("aria-haspopup")).toBe("menu");
-        expect(document.querySelector(".sb-thread-inline .lbl .s time")).toBeTruthy();
+        expect(Boolean(document.querySelector(".sb-thread-inline .lbl .s time"))).toBe(view === "threads");
         const expanded = row.getAttribute("aria-expanded");
         fireEvent.keyDown(row, { key: "F10", shiftKey: true });
         expect((await screen.findByRole("menu")).textContent).toContain("a-review");
@@ -690,7 +690,12 @@ describe("rebuilt destination sidebars", () => {
         expect(row.getAttribute("aria-expanded")).toBe(expanded);
         fireEvent.keyDown(document, { key: "Escape" });
         await waitFor(() => expect(row.dataset.contextMenuOpen).toBeUndefined());
-        fireEvent.click(archive);
+        if (view === "threads") {
+          fireEvent.click(archive);
+        } else {
+          fireEvent.click(within(row).getByRole("button", { name: "Agent 操作" }));
+          fireEvent.click(await screen.findByRole("menuitem", { name: /归档/ }));
+        }
         await waitFor(() => expect(store.getState().agents.find((a) => a.id === "a-review")?.archived).toBe(true));
         expect(active()).toBe(before);
       } finally {
@@ -1162,8 +1167,7 @@ describe("rebuilt destination sidebars", () => {
       await selectWorktrees();
       const row = (node: string) => document.querySelector<HTMLElement>(`.sb-wb-tree [data-node="${node}"]`);
       await waitFor(() => expect(row("a:a-review")).toBeTruthy());
-      fireEvent.click(row("a:a-review")!.querySelector(".row-chev")!);
-      fireEvent.click(row("a:a-sub2")!.querySelector(".row-chev")!);
+      expect(row("a:a-review")!.getAttribute("aria-expanded")).toBe("true");
       await waitFor(() => expect(row("a:a-sub3")).toBeTruthy());
       expect(row("a:a-sub3")!.querySelector(".sb-agent-location")).toBeNull();
       fireEvent.click(row("a:a-sub3")!);
@@ -1309,18 +1313,20 @@ describe("rebuilt destination sidebars", () => {
       // Collapsing a parent agent shows compact child-count badge
       const collapseBtn = agentRow.querySelector<HTMLButtonElement>(".row-chev");
       expect(collapseBtn).toBeTruthy();
+      expect(agentRow.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(collapseBtn as HTMLButtonElement);
       expect(agentRow.getAttribute("aria-expanded")).toBe("false");
       expect(agentRow.querySelector(".kid-count")?.textContent).toBe("2");
       fireEvent.click(collapseBtn as HTMLButtonElement);
 
-      // Both lists start with recent activity; creation time remains the first menu option.
+      // Worktrees starts in creation order.
       // switching to another sort does not keep the trigger highlighted
       const sortBtn = screen.getByRole("button", { name: /排序方式/ });
-      expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 最近活跃");
+      expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 创建时间");
       fireEvent.click(sortBtn);
       const sortRadios = await screen.findAllByRole("menuitemradio");
       expect(sortRadios[0]?.textContent).toContain("创建时间");
-      expect(sortRadios[1]?.getAttribute("aria-checked")).toBe("true");
+      expect(sortRadios[0]?.getAttribute("aria-checked")).toBe("true");
       fireEvent.click(await screen.findByRole("menuitemradio", { name: "按名称" }));
       expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 按名称");
       expect(sortBtn.classList.contains("is-active")).toBe(false);
@@ -1551,11 +1557,11 @@ describe("rebuilt destination sidebars", () => {
       fireEvent.keyDown(movedRow, { key: "ArrowDown", altKey: true });
       expect(rootAgentNodesOf(wsWithAgents).slice(firstUnpinnedIdx, firstUnpinnedIdx + 2)).toEqual([a0, a1]);
 
-      // 5. Reset custom order from Sort menu restores recent activity and original order
+      // 5. Reset custom order from Sort menu restores creation order and original order
       const sortBtn = screen.getByRole("button", { name: /排序方式/ });
       fireEvent.click(sortBtn);
       fireEvent.click(await screen.findByRole("menuitem", { name: "重置自定义顺序" }));
-      expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 最近活跃");
+      expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 创建时间");
       expect(projectNodes().slice(0, 2)).toEqual([p0, p1]);
       expect(workspaceNodesOf("p:p-personal").slice(0, 2)).toEqual([w0, w1]);
     } finally {
