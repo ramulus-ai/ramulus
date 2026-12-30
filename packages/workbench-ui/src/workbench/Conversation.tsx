@@ -140,6 +140,7 @@ import {
   ThreadSelectionBar,
   type ThreadSelectionQuote,
 } from "./ThreadSelectionBar.tsx";
+import { TurnNavigator } from "./TurnNavigator.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
 import {
   escapeFindAttr,
@@ -622,7 +623,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   } | null>(null);
   const [findSearching, setFindSearching] = useState(false);
   const [remoteFindFailed, setRemoteFindFailed] = useState(false);
-  const [pendingJump, setPendingJump] = useState<ConversationJumpRequest | null>(null);
+  const [pendingJump, setPendingJump] = useState<
+    (Pick<ConversationJumpRequest, "turnIndex" | "itemId" | "query"> & { fromRail?: boolean }) | null
+  >(null);
   const [transientJumpEntryId, setTransientJumpEntryId] = useState<string | null>(null);
   const [loadingNewer, setLoadingNewer] = useState(false);
   const [newerError, setNewerError] = useState<string | null>(null);
@@ -1715,6 +1718,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setJumpRead(null);
   }, []);
 
+  const jumpFromRail = useCallback(
+    (turnIndex: number) => {
+      cancelWindowJump();
+      setPendingJump({ turnIndex, fromRail: true });
+    },
+    [cancelWindowJump],
+  );
+
   const readAround = useCallback(
     (turn: number, retry = false) => {
       if (!live || !api.host.loadConversationAroundTurn || (!retry && aroundReqRef.current?.turn === turn)) return;
@@ -1881,7 +1892,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       detachForNavigation();
       const idToScroll = targetEntryId;
       const runScroll = () => {
-        threadRef.current?.scrollToEntry(idToScroll, { instant: true });
+        threadRef.current?.scrollToEntry(idToScroll, pendingJump.fromRail ? { align: "start" } : { instant: true });
       };
       if (typeof requestAnimationFrame === "function") requestAnimationFrame(runScroll);
       else runScroll();
@@ -4756,6 +4767,36 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   // Only show continuous execution cues for confirmed, connected work.
   const executing = !hidden && live && agent.state === "running" && !needsAttentionJump;
   const jumpVisible = showJump && convReady && entries.length > 0 && !conv?.hasNewer;
+  let turnNavigator = null;
+  if (
+    !mobile &&
+    convReady &&
+    !hidden &&
+    !findOpen &&
+    !overlayCovered &&
+    connection !== "unauthorized" &&
+    (conv.turns.at(-1)?.index ?? 0) > 1
+  ) {
+    const scope = api.host.scopeForResource?.(agentId);
+    const navigatorKey = JSON.stringify([scope ? cacheScopeKey(scope) : host?.id, agentId]);
+    // Keep the target selected during the highlight even when scrolling is clamped at the end.
+    const jumpItem = transientJumpEntryId && conv.items.find((item) => item.id === transientJumpEntryId);
+    const navigationTurn =
+      (pendingJump?.fromRail && !jumpRead?.error ? pendingJump.turnIndex : null) ??
+      (jumpItem ? turnIndexById.get(jumpItem.turnId) : undefined) ??
+      readTurnIndex;
+    turnNavigator = (
+      <TurnNavigator
+        key={navigatorKey}
+        agentId={agentId}
+        scope={navigatorKey}
+        conversation={conv}
+        reading={navigationTurn}
+        live={live}
+        onJump={jumpFromRail}
+      />
+    );
+  }
   const showThreadHost = !mobile && isSplitMultiHost && Boolean(wsSource);
   const nearComposer = !isNativeSubagent && Boolean(billingNotice || agent.accountTransfer || convAuth.reviewRequired);
   const accountButton =
@@ -5248,6 +5289,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             {historyRecovery}
           </div>
         </div>
+        {turnNavigator}
         {conv?.hasNewer && convReady ? (
           <div className="conv-history-bar" role="status">
             <div className="conv-history-pill">

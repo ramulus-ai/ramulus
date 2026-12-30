@@ -447,6 +447,40 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     );
   });
 
+  it("skips a previous turn hidden behind the floating header when selecting the reading position", () => {
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "mobile-navigation", ready: true });
+      return (
+        <div ref={ctrl.scrollRef} style={{ scrollPaddingTop: 56 }}>
+          <div ref={ctrl.colRef}>
+            <div data-find-entry="previous">
+              <div className="md" />
+              <div className="turn-foot" />
+            </div>
+            <div data-find-entry="selected" />
+          </div>
+        </div>
+      );
+    }
+    render(<Harness />);
+    const el = ctrl.scrollRef.current!;
+    mockScrollMetrics(el, { clientHeight: 400, scrollHeight: 900, scrollTop: 100 });
+    vi.spyOn(el, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 390, 400));
+    const rows = el.querySelectorAll("[data-find-entry]");
+    const previous = vi.spyOn(rows[0]!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -60, 390, 106));
+    vi.spyOn(rows[0]!.firstElementChild!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -60, 390, 101));
+    vi.spyOn(rows[1]!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 94, 390, 48));
+    act(() => ctrl.detachForNavigation());
+    expect(ctrl.readingEntryId).toBe("selected");
+    previous.mockReturnValue(new DOMRect(0, -60, 390, 141));
+    act(() => ctrl.detachForNavigation());
+    expect(ctrl.readingEntryId).toBe("selected");
+    el.style.scrollPaddingTop = "0px";
+    act(() => ctrl.detachForNavigation());
+    expect(ctrl.readingEntryId).toBe("previous");
+  });
+
   it("restores the reading message when a prepend changes both the measured rows and estimated height", () => {
     vi.useFakeTimers();
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;

@@ -337,12 +337,21 @@ function disclosureTop(motion: Extract<DisclosureMotion, { kind: "header" }>): n
 
 function captureReadingAnchor(scroller: HTMLElement): ThreadReadingAnchor | undefined {
   const bounds = scroller.getBoundingClientRect();
+  const scale = threadScrollScale(scroller, bounds.height);
+  // The floating header can cover the entire end of the preceding turn.
+  const inset = Number.parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0;
+  const visibleTop = bounds.top + inset * scale;
   for (const element of scroller.querySelectorAll<HTMLElement>("[data-find-entry]")) {
     const entryId = element.dataset.findEntry;
     if (!entryId) continue;
     const row = element.getBoundingClientRect();
-    if (row.height > 0 && row.bottom > bounds.top + 1 && row.top < bounds.bottom) {
-      const scale = threadScrollScale(scroller, bounds.height);
+    if (row.height > 0 && row.bottom > visibleTop + 1 && row.top < bounds.bottom) {
+      // After rotation only the previous reply's action row may remain under the header.
+      const footer = element.lastElementChild;
+      if (row.top < visibleTop && footer?.classList.contains("turn-foot")) {
+        const content = footer.previousElementSibling;
+        if (content && content.getBoundingClientRect().bottom <= visibleTop + 1) continue;
+      }
       return { entryId, offset: (row.top - bounds.top) / scale, height: row.height / scale };
     }
   }

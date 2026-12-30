@@ -290,6 +290,7 @@ export interface ThreadActions {
 
 interface ThreadEntryScrollOptions {
   instant?: boolean;
+  align?: "start" | "center";
   scrollToMatch?: (entry: HTMLElement) => boolean;
 }
 
@@ -4873,7 +4874,7 @@ function scrollDomTargetIntoView(targetEl: HTMLElement, opts?: ThreadEntryScroll
   const reduced =
     opts?.instant ||
     (typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
-  targetEl.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+  targetEl.scrollIntoView({ block: opts?.align ?? "center", behavior: reduced ? "auto" : "smooth" });
 }
 
 function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor): number | undefined {
@@ -5359,9 +5360,16 @@ const VirtualizedThreadUnits = forwardRef<
           cancelAnimationFrame(refineRafRef.current);
           refineRafRef.current = null;
         }
-        virtualizer.scrollToIndex(unitIndex, { align: "center" });
         const selector = `[data-find-entry="${escapeFindAttr(entryId)}"]`;
-        const refine = (remainingAttempts: number) => {
+        // Nearby turns can scroll directly without a preliminary virtual jump.
+        const mounted = opts?.align === "start" && scrollRef.current?.querySelector<HTMLElement>(selector);
+        if (mounted) {
+          virtualizer.cancelScroll();
+          scrollDomTargetIntoView(mounted, opts);
+          return true;
+        }
+        virtualizer.scrollToIndex(unitIndex, { align: opts?.align ?? "center" });
+        const refine = (remainingAttempts: number, measured = false) => {
           refineRafRef.current = null;
           const scroller = scrollRef.current;
           if (!scroller) return;
@@ -5369,7 +5377,13 @@ const VirtualizedThreadUnits = forwardRef<
           if (targetEl) {
             // The mounted text can now take over from the estimated virtual row.
             virtualizer.cancelScroll();
-            scrollDomTargetIntoView(targetEl, opts);
+            // ResizeObserver corrects the estimated offset after this frame.
+            // Apply the header inset once those writes have settled.
+            if (opts?.align === "start" && !measured && typeof requestAnimationFrame === "function") {
+              refineRafRef.current = requestAnimationFrame(() => refine(remainingAttempts, true));
+              return;
+            }
+            scrollDomTargetIntoView(targetEl, opts?.align === "start" ? { ...opts, instant: true } : opts);
             return;
           }
           if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
