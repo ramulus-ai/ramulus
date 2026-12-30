@@ -1711,6 +1711,11 @@ function addHermesGatewayGoal({ commands }: ParsedAcpCommands, raw: unknown[]) {
   });
 }
 
+interface AgyCompaction {
+  usage?: { used: number; size: number | null; costUsd: number | null };
+  boundary?: { summary: string | null; before: number | null; after: number | null };
+}
+
 interface AcpCatalogDiscovery {
   models: ModelOption[];
   /** Some CLIs offer plan only in newer versions. Older builds use manual approval. */
@@ -1858,6 +1863,7 @@ class AcpSession implements AgentSession {
   #compactions = new Map<string, { summary: string; error: string; terminal: boolean }>();
   #compacting: {
     pendingId: string | null;
+    agy: AgyCompaction | null;
     completed: boolean;
     tokensBefore: number | null;
     tokensAfter: number | null;
@@ -3585,6 +3591,7 @@ class AcpSession implements AgentSession {
     const commandText = trimmed ? `${compactCmd} ${trimmed}` : compactCmd;
     const state = {
       pendingId: null as string | null,
+      agy: this.executor === "agy" ? ({} as AgyCompaction) : null,
       completed: false,
       tokensBefore: this.#lastContextUsed,
       tokensAfter: null as number | null,
@@ -3623,6 +3630,49 @@ class AcpSession implements AgentSession {
         )
       ) {
         throw new AgentError("invalid_request", text);
+      }
+      if (state.agy) {
+        const { boundary, usage } = state.agy;
+        const request = obj(rawResult.usage);
+        const meta = obj(rawResult._meta);
+        // A silent end_turn may report the summarizer's own request as usage.
+        // Only a matching, non-empty result can confirm it without a native boundary.
+        const summarizer = usage && usage.used === num(request.totalTokens);
+        const silentSummary = summarizer && !text && (num(request.outputTokens) ?? 0) > 0;
+        const sample = summarizer ? undefined : usage;
+        const reduced = sample && state.tokensBefore !== null && sample.used < state.tokensBefore;
+        if (
+          stopReason !== "end_turn" ||
+          rawResult.error ||
+          meta.error ||
+          meta.errorMessage ||
+          (!boundary && (state.pendingId || (!reduced && !silentSummary)))
+        ) {
+          throw new AgentError("protocol_error", `${this.#config.name} did not confirm context compaction`);
+        }
+
+        // A native count supersedes earlier samples. Only a later usage_update can follow it.
+        if (boundary?.after != null) this.#recordCompaction(boundary.summary, boundary.before, boundary.after);
+        if (sample) {
+          this.#lastContextUsed = sample.used;
+          this.#lastContextWindow = sample.size ?? this.#lastContextWindow;
+          this.#core.emit({
+            type: "usage",
+            scope: "context",
+            inputTokens: sample.used,
+            outputTokens: 0,
+            contextTokens: sample.used,
+            contextWindow: this.#lastContextWindow,
+            ...(sample.costUsd !== null ? { costUsd: sample.costUsd } : {}),
+          });
+        }
+        if (boundary?.after == null) {
+          // Keep the boundary last so the Host retains it even when usage arrived first.
+          this.#lastContextUsed = sample?.used ?? null;
+          const summary = boundary ? boundary.summary : silentSummary ? null : compactSubagentSummary(text);
+          this.#recordCompaction(summary, boundary?.before ?? state.tokensBefore, this.#lastContextUsed);
+        }
+        return;
       }
       if (!state.completed) {
         // Some slash implementations emit only usage_update. A normal prompt
@@ -4874,6 +4924,16 @@ class AcpSession implements AgentSession {
     const active = this.#compacting;
     const before = num(update.tokensBefore) ?? active?.tokensBefore ?? null;
     const after = num(update.tokensAfter) ?? active?.tokensAfter ?? null;
+    const complete = (summary: string | null, manual: typeof active) => {
+      if (manual) manual.completed = true;
+      if (manual?.agy) {
+        // Wait for the prompt response to distinguish request usage from occupancy.
+        manual.agy.boundary = { summary, before, after };
+        if (after !== null) delete manual.agy.usage;
+        return;
+      }
+      this.#recordCompaction(summary, before, after);
+    };
     if (!id) {
       // Some agents report a single token boundary without the ACP lifecycle.
       if (
@@ -4887,8 +4947,7 @@ class AcpSession implements AgentSession {
         num(update.tokensAfter) === null
       )
         return;
-      if (active) active.completed = true;
-      this.#recordCompaction(extractAcpContentText(update.summary) || null, before, after);
+      complete(extractAcpContentText(update.summary) || null, active);
       return;
     }
     const entry = this.#compactions.get(id) ?? { summary: "", error: "", terminal: false };
@@ -4911,8 +4970,7 @@ class AcpSession implements AgentSession {
     entry.terminal = true;
     const manual = active?.pendingId === id ? active : null;
     if (status === "completed") {
-      if (manual) manual.completed = true;
-      this.#recordCompaction(entry.summary || null, before, after);
+      complete(entry.summary || null, manual);
     } else if (manual) {
       manual.failure = new AgentError("internal", entry.error || `${this.#config.name} context compaction ${status}`);
     }
@@ -5501,6 +5559,12 @@ class AcpSession implements AgentSession {
         const size = Number.isFinite(uu.size) && Math.trunc(uu.size) > 0 ? Math.trunc(uu.size) : null;
         const costObj = obj(rawUpdate.cost);
         const costUsd = num(costObj.amount);
+        if (this.#compacting?.agy) {
+          // Stage the sample until the prompt succeeds. Never publish request
+          // usage or let a cancelled command change the next turn's baseline.
+          if (Number.isSafeInteger(uu.used) && used > 0) this.#compacting.agy.usage = { used, size, costUsd };
+          return;
+        }
         if (size !== null) this.#lastContextWindow = size;
         if (used > 0 || this.#core.turnActive || this.#compacting) this.#lastContextUsed = used;
         if (this.#compacting && used > 0) this.#compacting.tokensAfter = used;
