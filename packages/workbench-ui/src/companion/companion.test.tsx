@@ -4,7 +4,7 @@
 // Plans All/Workbench/Companion source filter, Companion list, right sidebar panel,
 // Outbox & silent reconnect grace, CompanionStream virtualizer & published progress, and Settings registry boundaries.
 import type { CompanionLocalDraft, CompanionOutboxItem } from "@ramulus/client";
-import { CommandOutcomeUnknownError, cacheScopeKey, createHostStore } from "@ramulus/client";
+import { CommandOutcomeUnknownError, cacheScopeKey, createHostStore, SILENT_RECONNECT_GRACE_MS } from "@ramulus/client";
 import { COMPANION_ACCESSORIES, COMPANION_SPECIES } from "@ramulus/companion";
 import {
   CompanionPublicMessage,
@@ -3588,6 +3588,62 @@ describe("Companion mode UX overhaul regressions", () => {
 
     // A one-time approval never changes the composer's permission setting.
     expect(onConfigPerm).not.toHaveBeenCalled();
+  });
+
+  it("offers a retry for a slow first config read and keeps the unsent draft", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    let release!: () => void;
+    const firstRead = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.useFakeTimers();
+    try {
+      const ctx = mountWithShell(
+        () => <CompanionTalkView />,
+        "en",
+        (fixture) => {
+          const api = fixture.companion!;
+          vi.spyOn(api, "messages").mockResolvedValue({
+            messages: [],
+            oldestSeq: null,
+            newestSeq: null,
+            hasMore: false,
+            hasNewer: false,
+          });
+          vi.spyOn(api, "permissions").mockResolvedValue([]);
+          vi.spyOn(api, "turns").mockResolvedValue([]);
+          vi.spyOn(api, "get").mockImplementationOnce(async () => {
+            await firstRead;
+            throw new Error("Stale config failure");
+          });
+        },
+      );
+      const advance = (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      await advance(100);
+      await advance(100);
+      const notice = () => ctx.container.querySelector(".companion-notice");
+      const editor = ctx.container.querySelector<HTMLElement>(".composer-editor")!;
+      const send = () => ctx.container.querySelector<HTMLButtonElement>(".composer .send.morph")!;
+      expect(notice()?.textContent).toContain("Loading");
+      expect(notice()?.querySelector("button")).toBeNull();
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "test" }));
+      expect(send().disabled).toBe(true);
+      await advance(SILENT_RECONNECT_GRACE_MS);
+      expect(notice()?.textContent).toContain("Waiting for the Host");
+      fireEvent.click(within(notice() as HTMLElement).getByRole("button", { name: "Retry" }));
+      expect(notice()?.querySelector("button")).toBeNull();
+      release();
+      await advance(100);
+      expect(ctx.fixture.companion!.get).toHaveBeenCalledTimes(2);
+      expect(notice()).toBeNull();
+      expect(editor.textContent).toBe("test");
+      expect(send().disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stays in Companion history on phone focus and follows the new message on send", async () => {
