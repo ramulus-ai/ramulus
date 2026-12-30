@@ -196,8 +196,8 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     return refreshing;
   }
 
-  function refreshBindingsInBackground(): void {
-    void refreshBindings().catch((error: unknown) => {
+  function refreshBindingsInBackground(): Promise<void> {
+    return refreshBindings().catch((error: unknown) => {
       // The Host connection state already presents this during startup or a deliberate stop.
       if (error instanceof HostRequestError && error.code === "local_host_unavailable") return;
       console.error("[desktop:host-connections] Could not refresh saved Hosts:", error);
@@ -597,11 +597,11 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   if (priorityHost) store.directory.setPriorityHostKey?.(priorityHost);
   store.start();
   preloadSavedConversation(store, storageKey);
-  refreshBindingsInBackground();
   mountWorkbench(root, {
     store,
     platform,
     storageKey,
+    initialHostBindings: refreshBindingsInBackground(),
     autoOnboard: !identity || identity.id === "initial",
     manageStore: false,
   });
@@ -621,7 +621,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   let lastRecheckAt = Date.now();
   const recheck = (reason: "periodic" | "network" = "periodic") => {
     lastRecheckAt = Date.now();
-    refreshBindingsInBackground();
+    void refreshBindingsInBackground();
     void store.directory.recheck(undefined, { reason }).catch(() => {});
   };
   let networkChangeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -653,7 +653,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       .catch(() => {})
       .finally(() => {
         if (!resumed) recheck("network");
-        else refreshBindingsInBackground();
+        else void refreshBindingsInBackground();
       });
   };
   const activityConnection = connectDesktopActivityLifecycle({
@@ -684,7 +684,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   window.addEventListener("online", onNetworkChange);
   const onBindingsChanged = (event: StorageEvent) => {
     if (event.key === bindingsKey && Number(event.newValue) > (connections?.revision ?? -1))
-      refreshBindingsInBackground();
+      void refreshBindingsInBackground();
   };
   if (identity) window.addEventListener("storage", onBindingsChanged);
   window.addEventListener("focus", onFocus);

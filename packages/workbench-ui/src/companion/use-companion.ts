@@ -546,14 +546,16 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
     ),
   );
 
-  const [loading, setLoading] = useState(false);
+  const request = useRef(0);
+  const [pendingRequest, setPendingRequest] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(
     async (force = false) => {
       if (!companionId) return null;
+      const seq = ++request.current;
       const hasCached = Boolean(hostStore.getState().companionConfigs?.[companionId]);
-      if (!hasCached) setLoading(true);
+      setPendingRequest(hasCached ? null : seq);
       setError(null);
       try {
         const res = await runDedupedLoad(
@@ -564,13 +566,13 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
           force,
         );
         const loaded = res ?? hostStore.getState().companionConfigs?.[companionId] ?? null;
-        if (!loaded) setError(t("err.hostResourceMissing"));
+        if (seq === request.current && !loaded) setError(t("err.hostResourceMissing"));
         return loaded;
       } catch (err) {
-        setError(formatUserError(err));
+        if (seq === request.current) setError(formatUserError(err, t));
         return null;
       } finally {
-        setLoading(false);
+        if (seq === request.current) setPendingRequest(null);
       }
     },
     [hostStore, companionId, t],
@@ -579,9 +581,19 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
   useEffect(() => {
     if (!companionId) return;
     void refresh(false);
+    return () => {
+      request.current++;
+    };
   }, [companionId, refresh]);
 
-  return { config, hostDefaults, loading, error, refresh: () => refresh(true) };
+  return {
+    config,
+    hostDefaults,
+    loading: pendingRequest !== null,
+    pendingRequest,
+    error,
+    refresh: () => refresh(true),
+  };
 }
 
 /** Granular Companion stream hook: virtualized public messages, phase bar, Outbox, local draft, and silent reconnect state. */

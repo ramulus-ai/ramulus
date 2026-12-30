@@ -723,6 +723,40 @@ function pairedLibraryDirectory() {
   };
 }
 
+it("sends only local Companion executors to the selected Host and rejects mixed sources", async () => {
+  const { store, commands, workspace, other, network } = pairedLibraryDirectory();
+  const id = (value: string) => workspace.replace(/~same-workspace$/, `~${encodeURIComponent(value)}`);
+  const mainExec = { mode: "override" as const, executor: id("codex"), model: "auto/test", effort: "high" };
+  const workerExec = { mode: "override" as const, executor: id("custom:worker") };
+  const roles = { mainExec, workerExec };
+  const local = {
+    mainExec: { ...mainExec, executor: "codex" },
+    workerExec: { ...workerExec, executor: "custom:worker" },
+  };
+  await store.directory.commandOn("library-b", "companion.create", { name: "Cat", ...roles }, "create");
+  await store.command("companion.configure", { companionId: id("cat"), patch: roles }, "edit");
+  await store.directory.commandOn(
+    "library-b",
+    "companion.defaults.update",
+    { patch: { mainExecutor: null, workerExecutor: workerExec.executor } },
+    "defaults",
+  );
+  expect(commands).toEqual([
+    { type: "companion.create", input: { name: "Cat", ...local }, id: "create" },
+    { type: "companion.configure", input: { companionId: "cat", patch: local }, id: "edit" },
+    {
+      type: "companion.defaults.update",
+      input: { patch: { mainExecutor: null, workerExecutor: "custom:worker" } },
+      id: "defaults",
+    },
+  ]);
+  await expect(
+    store.command("companion.configure", { companionId: id("cat"), patch: { mainExec: { executor: other } } }),
+  ).rejects.toMatchObject({ code: "cross_host_resource" });
+  expect(commands).toHaveLength(3);
+  expect(network).not.toHaveBeenCalled();
+});
+
 it("reads Library project data from the selected source and reviews on the destination even when local IDs coincide", async () => {
   const { store, client, workspace, network } = pairedLibraryDirectory();
   const source = store.directory.clientForHost!("library-a")!;

@@ -74,6 +74,7 @@ import {
   type StreamDelta,
   sanitizeAutoResumeSettings,
   sanitizeHostWorktreeDiscoverySettings,
+  splitHostScope,
   type Turn,
   type TurnUsage,
   toCompanionSummary,
@@ -1405,11 +1406,32 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── companion v2.0 ──
+  // Older clients saved HostDirectory IDs from the Companion picker. Recover only
+  // references to this database. The next ordinary save persists the local ID.
+  private localCompanionExecutor(executor: unknown): string | null {
+    if (typeof executor !== "string") return null;
+    if (!executor.startsWith("%5B")) return executor;
+    const { sourceKey, rawId } = splitHostScope(executor);
+    if (!sourceKey || !rawId || rawId.includes("~")) return executor;
+    let source: unknown;
+    try {
+      source = JSON.parse(decodeURIComponent(sourceKey));
+    } catch {
+      return executor;
+    }
+    if (!Array.isArray(source) || source.length !== 3 || !(source[2] === null || typeof source[2] === "string"))
+      return executor;
+    const owner = this.db
+      .stmt<[], { id: string; data_epoch: string }>("SELECT id, data_epoch FROM host_identity WHERE slot = 1")
+      .get();
+    return owner && source[0] === owner.id && source[1] === owner.data_epoch ? rawId : executor;
+  }
+
   private normalizeCompanionDefaults(raw: HostCompanionDefaults): HostCompanionDefaults {
-    const mainExecutor = raw.mainExecutor ?? null;
+    const mainExecutor = this.localCompanionExecutor(raw.mainExecutor);
     const mainModel = raw.mainModel ?? null;
     const mainEffort = raw.mainEffort ?? null;
-    const workerExecutor = raw.workerExecutor ?? null;
+    const workerExecutor = this.localCompanionExecutor(raw.workerExecutor);
     const workerModel = raw.workerModel ?? null;
     const workerEffort = raw.workerEffort ?? null;
     const permissionMode = raw.permissionMode ?? "full";
@@ -1514,11 +1536,12 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   private normalizeCompanionExecSpec(spec: CompanionExecutorSpec | undefined | null): CompanionExecutorSpec {
+    const executor = this.localCompanionExecutor(spec?.executor);
     if (
       spec &&
       typeof spec === "object" &&
       (spec.mode === "inherit" || spec.mode === "override") &&
-      (spec.executor === null || typeof spec.executor === "string") &&
+      spec.executor === executor &&
       (spec.model === null || typeof spec.model === "string") &&
       (spec.effort === null || typeof spec.effort === "string")
     ) {
@@ -1526,7 +1549,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     }
     return {
       mode: spec?.mode === "override" ? "override" : "inherit",
-      executor: typeof spec?.executor === "string" ? spec.executor : null,
+      executor,
       model: typeof spec?.model === "string" ? spec.model : null,
       effort: typeof spec?.effort === "string" ? spec.effort : null,
       ...(typeof spec?.fast === "boolean" ? { fast: spec.fast } : {}),

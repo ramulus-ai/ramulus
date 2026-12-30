@@ -2059,7 +2059,7 @@ function OutboxAnswerDrainer({ desktop }: { desktop: boolean }) {
   return null;
 }
 
-import { checkWindowOwners, flushWindow, restoreWindow } from "./state/window-transfer.ts";
+import { checkWindowOwners, deferWindowRestore, flushWindow, restoreWindow } from "./state/window-transfer.ts";
 import { collectWindowBlobKeys } from "./windows.ts";
 
 function WindowRecovery({ retry, open, locked }: { retry: () => void; open: () => void; locked: boolean }) {
@@ -2274,9 +2274,24 @@ export function Workbench({
 }
 
 /** Mounts the Workbench into an element; returns an unmount function. */
-export function mountWorkbench(el: Element, props: WorkbenchProps, wrap?: (node: ReactNode) => ReactNode): () => void {
+export function mountWorkbench(
+  el: Element,
+  { initialHostBindings, ...props }: WorkbenchProps & { initialHostBindings?: Promise<void> },
+  wrap?: (node: ReactNode) => ReactNode,
+): () => void {
   const root = createRoot(el);
   const node = <Workbench {...props} />;
-  root.render(<StrictMode>{wrap ? wrap(node) : node}</StrictMode>);
-  return () => root.unmount();
+  const render = () => root.render(<StrictMode>{wrap ? wrap(node) : node}</StrictMode>);
+  // Desktop starts its directory before mounting. Keep the launch screen until the first
+  // ownership check can distinguish a missing Host from one that is still loading.
+  const windows = props.platform.desktop?.windows;
+  const cancel =
+    windows && props.manageStore === false
+      ? deferWindowRestore(windows.identity.id, props.store, initialHostBindings, render)
+      : undefined;
+  if (!cancel) render();
+  return () => {
+    cancel?.();
+    root.unmount();
+  };
 }
