@@ -1,8 +1,17 @@
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { NativeDevice, NativeDeviceAction, NativeInventory, NativeRead, NativeResult } from "@ramulus/core";
+import {
+  type NativeDevice,
+  type NativeDeviceAction,
+  type NativeInventory,
+  type NativeRead,
+  type NativeResult,
+  type NativeSimulatorCreate,
+  NativeSimulatorRuntime,
+} from "@ramulus/core";
 import { androidCapabilities, androidInventory, controlAndroidDevice, readAndroidDevice } from "./android-devices.ts";
+import { appleInventory, controlApple, readApple } from "./apple-devices.ts";
 import { manageApp, simulatorApps } from "./device-apps.ts";
 import { DeviceContacts } from "./device-contacts.ts";
 import { DevicePreviews } from "./device-preview.ts";
@@ -22,7 +31,9 @@ function simArgs(env: Env, ...args: string[]) {
 }
 
 export function simulators(text: string): NativeDevice[] {
-  const parsed = JSON.parse(text);
+  return simulatorList(JSON.parse(text));
+}
+function simulatorList(parsed: { devices: Record<string, unknown> }) {
   const result: NativeDevice[] = [];
   for (const [key, items] of Object.entries(parsed.devices)) {
     const version = key.match(/\.iOS-([\d-]+)$/)?.[1];
@@ -32,6 +43,11 @@ export function simulators(text: string): NativeDevice[] {
       result.push({
         id: `sim:${item.udid}`,
         kind: "simulator",
+        ...(typeof item.deviceTypeIdentifier === "string" && item.deviceTypeIdentifier.includes(".iPad")
+          ? { simulatorFamily: "iPad" as const }
+          : typeof item.deviceTypeIdentifier === "string" && item.deviceTypeIdentifier.includes(".iPhone")
+            ? { simulatorFamily: "iPhone" as const }
+            : {}),
         name: item.name.slice(0, 160),
         detail: `iOS ${version.replaceAll("-", ".")}`,
         state:
@@ -56,13 +72,62 @@ async function iosList(env: Env, signal?: AbortSignal) {
   return simulators(result.toString());
 }
 
-export async function inventory(env: Env, instance: string, signal?: AbortSignal): Promise<NativeInventory> {
-  const [android, ios] = await Promise.all([
+// Read model compatibility and existing devices together. Never accept a
+// client-provided simulator runtime path or an unsupported model pair.
+async function simulatorCatalog(env: Env, signal?: AbortSignal) {
+  const raw = await nativeRun(env, xcrun, simArgs(env, "list", "--json"), {
+    signal,
+    limit: 8 * 1024 * 1024,
+    timeout: 10000,
+  });
+  const list = JSON.parse(raw.toString());
+  const runtimes: NativeSimulatorRuntime[] = [];
+  for (const runtime of list.runtimes ?? []) {
+    if (!runtime?.isAvailable || !Array.isArray(runtime.supportedDeviceTypes)) continue;
+    const models = runtime.supportedDeviceTypes.flatMap((type: { identifier: string; name: string }) => {
+      const model = NativeSimulatorRuntime.shape.models.element.safeParse({ id: type.identifier, name: type.name });
+      return model.success ? [model.data] : [];
+    });
+    const parsed = NativeSimulatorRuntime.safeParse({ id: runtime.identifier, version: runtime.version, models });
+    if (parsed.success && models.length) runtimes.push(parsed.data);
+  }
+  return { devices: simulatorList(list), runtimes: runtimes.slice(-64).reverse() };
+}
+export async function createSimulator(env: Env, action: NativeSimulatorCreate): Promise<State> {
+  if (process.platform !== "darwin") return "unavailable";
+  const { devices, runtimes } = await simulatorCatalog(env);
+  if (!runtimes.some((r) => r.id === action.runtime && r.models.some((m) => m.id === action.model)))
+    return "unavailable";
+  if (devices.some((d) => d.name.toLowerCase() === action.name.toLowerCase())) return "conflict";
+  const created = await nativeRun(env, xcrun, simArgs(env, "create", action.name, action.model, action.runtime), {
+    timeout: 60000,
+  });
+  const id = created.toString().trim();
+  if (!uuid.test(id)) return "unknown";
+  const after = await iosList(env).catch(() => []);
+  return after.some((d) => d.id === `sim:${id}` && d.name === action.name) ? "ok" : "unknown";
+}
+
+export async function inventory(
+  env: Env,
+  instance: string,
+  signal?: AbortSignal,
+  includeApple = false,
+): Promise<NativeInventory> {
+  const extended = process.platform === "darwin" && includeApple;
+  const [android, catalog, apple] = await Promise.all([
     androidInventory(env, signal),
-    process.platform === "darwin" ? iosList(env, signal).catch(() => null) : [],
+    process.platform !== "darwin"
+      ? null
+      : (extended
+          ? simulatorCatalog(env, signal)
+          : iosList(env, signal).then((devices) => ({ devices, runtimes: undefined }))
+        ).catch(() => null),
+    extended ? appleInventory(env, signal) : null,
   ]);
+  const ios = catalog?.devices;
   const { running, saved, issues } = android;
-  if (!ios) issues.push("simctl");
+  if (process.platform === "darwin" && !ios) issues.push("simctl");
   if (ios?.some((device) => device.state === "ready")) {
     const input = await simulatorInput(env);
     for (const device of ios) if (device.state === "ready") device.simulatorInput = input;
@@ -70,7 +135,8 @@ export async function inventory(env: Env, instance: string, signal?: AbortSignal
   return {
     instance,
     ...(await androidCapabilities(env, android)),
-    devices: [...running, ...(ios ?? []), ...saved],
+    ...(apple ? { apple: { discovery: apple.discovery, runtimes: catalog?.runtimes } } : {}),
+    devices: [...running, ...(apple?.devices ?? []), ...(ios ?? []), ...saved],
     issues,
   };
 }
@@ -121,6 +187,8 @@ export async function readDevice(
   screens?: SimulatorScreens,
 ) {
   if (input.id.startsWith("android:")) return readAndroidDevice(env, input, signal);
+  if (process.platform === "darwin" && input.id.startsWith("apple:"))
+    return readApple(env, input.id, input.kind, signal);
   if (process.platform !== "darwin" || !input.id.startsWith("sim:")) throw new Error("unavailable");
   if (input.kind !== "apps" && input.kind !== "logs" && input.kind !== "screen") throw new Error("unavailable");
   let device = input.kind === "screen" ? screens?.find(env, input.id) : undefined;
@@ -195,6 +263,7 @@ export async function readDevice(
 
 export async function controlDevice(env: Env, input: NativeDeviceAction, screens?: SimulatorScreens): Promise<State> {
   if (input.id.startsWith("android:") || input.id.startsWith("avd:")) return controlAndroidDevice(env, input, screens);
+  if (process.platform === "darwin" && input.id.startsWith("apple:")) return controlApple(env, input);
   if (process.platform !== "darwin" || !input.id.startsWith("sim:")) return "unavailable";
   const udid = input.id.slice(4);
   if (input.kind === "button" || input.kind === "contact" || input.kind === "snapshot" || input.kind === "coldBoot")

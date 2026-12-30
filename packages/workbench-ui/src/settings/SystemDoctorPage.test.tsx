@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { createHostStore, type HostClient, HostRequestError } from "@ramulus/client";
-import { type NativeCliReport, NativeToolId, type SystemDoctorReport } from "@ramulus/core";
+import { type NativeCliReport, type NativeInventory, NativeToolId, type SystemDoctorReport } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -306,6 +306,188 @@ describe("SystemDoctorPage & Settings › System", () => {
       expect(within(dlg).getAllByText("仅限 macOS")).toHaveLength(2);
       expect(within(dlg).queryByText("2 项待配置")).toBeNull();
       expect(getNativeCliTools).toHaveBeenCalledTimes(2);
+    } finally {
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("shows discovery placeholders only before the first inventory and keeps devices visible on refresh", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    let finish!: (report: NativeInventory) => void;
+    const list = vi.fn(
+      () =>
+        new Promise<NativeInventory>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const devices = { list, screen: vi.fn(), logs: vi.fn(), perform: vi.fn(), result: vi.fn() };
+    const app = mountWithClient({
+      ...fixture,
+      getNativeCliTools: async () => ({ instance: "test", tools: [] }),
+      nativeDevices: devices,
+    });
+    try {
+      const dlg = await openSystemSettings("原生 CLI 工具");
+      fireEvent.click(await within(dlg).findByRole("button", { name: "移动设备" }));
+      await vi.dynamicImportSettled();
+      const pending = await screen.findByText("正在查找设备…");
+      expect(pending.closest('[role="status"]')?.querySelectorAll(".device-entry")).toHaveLength(3);
+      expect(app.container.querySelector(".device-message")).toBeNull();
+      finish({
+        instance: "test",
+        devices: [{ id: "android:1:demo", kind: "android", name: "Demo", detail: "demo", state: "ready" }],
+        issues: [],
+      });
+      const phone = await screen.findByRole("button", { name: /^Demo/ });
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+      expect(phone.isConnected).toBe(true);
+      expect(screen.queryByText("正在查找设备…")).toBeNull();
+      finish({ instance: "test", devices: [], issues: [] });
+      await screen.findByRole("button", { name: /^连接 Android 真机/ });
+      expect(devices.screen).not.toHaveBeenCalled();
+    } finally {
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("guides Android discovery, ignores emulators and leaves an authorized phone closed until selected", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const emulator = {
+      id: "android:2:emulator-5554",
+      kind: "android",
+      name: "Emulator",
+      detail: "emulator-5554",
+      state: "offline",
+    } as const;
+    const phone = {
+      id: "android:3:demo",
+      kind: "android",
+      name: "demo",
+      detail: "demo",
+      state: "unauthorized",
+    } as const;
+    const inventory = { instance: "test", issues: [] };
+    const list = vi
+      .fn<NonNullable<HostClient["nativeDevices"]>["list"]>()
+      .mockResolvedValueOnce({ ...inventory, devices: [] })
+      .mockResolvedValueOnce({ ...inventory, devices: [emulator] })
+      .mockResolvedValueOnce({ ...inventory, devices: [emulator, phone] })
+      .mockResolvedValue({ ...inventory, devices: [{ ...phone, name: "Pixel", state: "ready" }] });
+    const devices = { list, screen: vi.fn(async () => new Blob()), logs: vi.fn(), perform: vi.fn(), result: vi.fn() };
+    const app = mountWithClient({
+      ...fixture,
+      getNativeCliTools: async () => ({ instance: "test", tools: [] }),
+      nativeDevices: devices,
+    });
+    try {
+      const dlg = await openSystemSettings("原生 CLI 工具");
+      fireEvent.click(await within(dlg).findByRole("button", { name: "移动设备" }));
+      await vi.dynamicImportSettled();
+      fireEvent.click(await screen.findByRole("button", { name: /^连接 Android 真机/ }));
+      const guide = within(await screen.findByRole("dialog", { name: "连接 Android 真机" }));
+      expect(guide.getByText(/USB 调试/)).toBeTruthy();
+      fireEvent.click(guide.getByRole("button", { name: "无线调试" }));
+      expect(guide.getByText(/Android Studio 或 ADB/)).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(1);
+      fireEvent.click(guide.getByRole("button", { name: "查找设备" }));
+      await guide.findByText(/未发现新设备/);
+      fireEvent.click(guide.getByRole("button", { name: "USB 数据线" }));
+      expect(guide.queryByText(/未发现新设备/)).toBeNull();
+      fireEvent.click(guide.getByRole("button", { name: "查找设备" }));
+      const row = await screen.findByRole("button", { name: /^Android 真机.*待授权/ });
+      await waitFor(() => expect(document.activeElement === row).toBe(true));
+      expect(screen.getByRole("button", { name: /^Emulator.*Android 模拟器/ })).toBeTruthy();
+      fireEvent.click(row);
+      await screen.findByText(/解锁设备，确认允许/);
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      const connected = await screen.findByRole("button", { name: /^Pixel.*已连接.*Android 真机/ });
+      await waitFor(() => expect(document.activeElement === connected).toBe(true));
+      expect(list).toHaveBeenCalledTimes(4);
+      expect(devices.screen).not.toHaveBeenCalled();
+      expect(devices.logs).not.toHaveBeenCalled();
+      expect(devices.perform).not.toHaveBeenCalled();
+      fireEvent.click(connected);
+      await waitFor(() => expect(devices.screen).toHaveBeenCalledWith(phone.id, expect.anything(), undefined));
+    } finally {
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+  it("guides Apple discovery, ignores other platforms and waits for an explicit screenshot", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const ipad = {
+      id: "apple:test",
+      kind: "apple",
+      name: "Tablet",
+      detail: "iPadOS 26.5",
+      state: "ready",
+      apple: { family: "iPad", model: "iPad Air", capture: true },
+    } as const;
+    const inventory = {
+      instance: "demo",
+      issues: [],
+      management: true,
+      apple: { discovery: "available" as const },
+    };
+    const unpaired = { ...ipad, state: "unauthorized" as const };
+    const paired = { ...unpaired, apple: { ...ipad.apple, developerMode: false } };
+    const android = { id: "android:3:demo", kind: "android", name: "Demo", detail: "demo", state: "ready" } as const;
+    const list = vi
+      .fn<NonNullable<HostClient["nativeDevices"]>["list"]>()
+      .mockResolvedValueOnce({ ...inventory, devices: [unpaired] })
+      .mockResolvedValueOnce({ ...inventory, devices: [android, unpaired] })
+      .mockResolvedValueOnce({ ...inventory, devices: [android, paired] })
+      .mockResolvedValue({ ...inventory, devices: [android, ipad] });
+    const devices = {
+      list,
+      screen: vi.fn().mockRejectedValue(new Error("locked")),
+      apps: vi.fn().mockResolvedValue({ apps: ["demo.test"] }),
+      logs: vi.fn(),
+      perform: vi.fn(),
+      result: vi.fn(),
+    };
+    const app = mountWithClient({
+      ...fixture,
+      getNativeCliTools: async () => ({ instance: "test", tools: [] }),
+      nativeDevices: devices,
+    });
+    try {
+      const dlg = await openSystemSettings("原生 CLI 工具");
+      fireEvent.click(await within(dlg).findByRole("button", { name: "移动设备" }));
+      await vi.dynamicImportSettled();
+      fireEvent.click(await screen.findByRole("button", { name: /^连接真机/ }));
+      const guide = within(await screen.findByRole("dialog", { name: "连接真机" }));
+      fireEvent.click(guide.getByRole("button", { name: "iPhone / iPad" }));
+      expect(guide.getByText(/Xcode 中完成配对/)).toBeTruthy();
+      fireEvent.click(guide.getByRole("button", { name: "查找设备" }));
+      await guide.findByText(/未发现新的 iPhone/);
+      fireEvent.click(guide.getByRole("button", { name: "查找设备" }));
+      const blocked = await screen.findByRole("button", { name: /^Tablet.*开发者模式未开启/ });
+      await waitFor(() => expect(document.activeElement === blocked).toBe(true));
+      fireEvent.click(blocked);
+      await screen.findByText(/隐私与安全性/);
+      expect(screen.queryByRole("button", { name: "截取屏幕" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+      const row = await screen.findByRole("button", { name: /^Tablet.*已连接.*iPadOS.*真机/ });
+      await waitFor(() => expect(document.activeElement === row).toBe(true));
+      fireEvent.click(row);
+      await screen.findByText("iPad Air");
+      expect(devices.screen).not.toHaveBeenCalled();
+      expect(devices.apps).not.toHaveBeenCalled();
+      expect(devices.logs).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "截取屏幕" }));
+      await screen.findByText(/截图失败/);
+      expect(devices.screen).toHaveBeenCalledTimes(1);
+      expect(devices.screen).toHaveBeenCalledWith(ipad.id, expect.anything());
+      fireEvent.click(screen.getByRole("button", { name: "开发应用" }));
+      await screen.findByText("demo.test");
+      fireEvent.click(screen.getByRole("button", { name: "更多操作 · demo.test" }));
+      await screen.findByRole("menuitem", { name: "卸载应用" });
+      expect(screen.queryByRole("menuitem", { name: "强制停止" })).toBeNull();
+      expect(devices.perform).not.toHaveBeenCalled();
     } finally {
       app.dispose();
       fixture.dispose();
@@ -724,7 +906,7 @@ describe("SystemDoctorPage & Settings › System", () => {
       };
       expect(nav.queryByRole("button", { name: "原生 CLI 工具" })).toBeNull();
       expect(nav.queryByRole("button", { name: "管理" })).toBeNull();
-      expect(nav.queryByRole("button", { name: "新建 Android 设备" })).toBeNull();
+      expect(nav.queryByRole("button", { name: "新建模拟器" })).toBeNull();
       const copy = vi.spyOn(platformIO, "copyClientText").mockResolvedValueOnce(true);
       try {
         await more("emulator-5554");
@@ -746,7 +928,7 @@ describe("SystemDoctorPage & Settings › System", () => {
       expect(nav.getByText("emulator-5554")).toBeTruthy();
       expect(nav.queryByText("正在查找设备…")).toBeNull();
       release();
-      await nav.findByRole("button", { name: "新建 Android 设备" });
+      await nav.findByRole("button", { name: "新建模拟器" });
       expect(list).toHaveBeenCalledTimes(2);
       expect(perform).not.toHaveBeenCalled();
       await more("Tablet");

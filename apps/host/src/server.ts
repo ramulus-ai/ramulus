@@ -6377,7 +6377,7 @@ export function createApp(
     c.header("cache-control", "no-store");
     const env = host.runtimeManager.resolveEnv();
     const ops = nativeOperations(host.runtimeManager);
-    const report = await inventory(env, ops.instance, c.req.raw.signal);
+    const report = await inventory(env, ops.instance, c.req.raw.signal, c.req.query("apple") === "1");
     ops.screens.remember(env, report.devices);
     return c.json(report);
   });
