@@ -510,6 +510,8 @@ The optional `platform.desktop.windows` adapter supplies an immutable launch ide
 
 `windowStorageKey` assigns the previous `ramulus.workbench.v1` key exclusively to the initial window. Its existing drafts and `ramulus.outbox.v1` queues stay in place. Other windows use independent keys from boot through disposal. The shared preferences record excludes per-window display choices. Attachment cleanup checks references in recoverable windows and pending transfers.
 
+Desktop starts the Host directory before calling `mountWorkbench` and passes the initial bindings request as `initialHostBindings`. When a saved owner or a committed incoming transfer still lacks a directory entry, the launch screen stays in place for up to five seconds while the local tree and remote bindings load. Empty windows and windows with resolved owners mount immediately. Restoration always checks the current records against the directory, including after a timeout.
+
 `state/window-transfer.ts` stages a view snapshot, verifies authority and attachments, and records a single ownership decision before clearing the source. A pending record resolves on restart. Copies omit composer state and queued commands. A dirty file copy is a read-only snapshot. The Host remains authoritative for file versions, permission answers and command receipts.
 
 ## Window and wallpaper preferences

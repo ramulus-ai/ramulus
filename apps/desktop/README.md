@@ -113,7 +113,7 @@ Terminal views share the original process. Interact with a terminal to claim inp
 
 Explicitly quitting Desktop restores open windows on the next launch by default. In the command palette, choose to restore all windows, restore just the last workbench or start with an empty window. Closing a window individually keeps it in recent history. Closing the last content window respects the tray preference and tray availability. These operations leave the independent Host running.
 
-The first workbench keeps the previous single window’s storage keys. Other windows have separate storage. If the original Host, data epoch or access grant no longer matches a protected draft, Desktop locks that window. Restore the original connection and select **Check result**, or open a new window to work with the new connection. Keep the original local data until you have recovered pending work.
+The first workbench keeps the previous single window’s storage keys. Other windows have separate storage. While Desktop identifies the Host for a protected draft, the launch screen can stay visible for up to five seconds. If the Host, data epoch or access grant differs or cannot be verified, the window stays locked. It reopens automatically when the original connection is recognized. You can also select **Check result** after reconnecting or open a new window to work with another connection. Keep the original local data until you have recovered pending work.
 
 ## Video Studio
 
