@@ -37,6 +37,7 @@ import {
   LibraryResource,
   LibrarySkillHomeOrigin,
   LibraryTarget,
+  validLibraryTargetChange,
 } from "./library.ts";
 import { InstructionComposition, LibrarySettings } from "./library-ops.ts";
 import {
@@ -136,8 +137,12 @@ export const Command = z
       putBack: z.boolean().optional(),
     }),
     cmd("library.editBatch", { entries: LibraryBatchEntries, change: LibraryBatchChange }),
-    cmd("library.setDisabled", { entryId: Id, disabled: z.boolean() }),
-    cmd("library.setOffHere", { entryId: Id, offHere: z.boolean() }),
+    cmd("library.setDisabled", {
+      entryId: Id,
+      disabled: z.boolean(),
+      revision: z.number().int().positive().optional(),
+    }),
+    cmd("library.setOffHere", { entryId: Id, offHere: z.boolean(), revision: z.number().int().positive().optional() }),
     cmd("library.target", {
       entryId: Id,
       target: LibraryTarget,
@@ -1071,6 +1076,17 @@ export const Command = z
     }),
   ])
   .superRefine((val, ctx) => {
+    if (
+      (val.type === "library.target" && !validLibraryTargetChange(val.target, val.enabled, val.inherit)) ||
+      (val.type === "library.targetBatch" && !validLibraryTargetChange(val, val.enabled, val.inherit)) ||
+      (val.type === "library.assign" &&
+        val.changes.some((item) => !validLibraryTargetChange(val, item.enabled, item.inherit)))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Only workspaces can inherit. Only enabled targets can select a revision.",
+      });
+    }
     if (val.type === "agent.create" || val.type === "agent.send" || val.type === "companion.send") {
       const hasText = val.text.trim().length > 0;
       const hasAttachments = (val.attachments?.length ?? 0) > 0;

@@ -17,6 +17,7 @@ import { isNativePluginManaged } from "./bring-in.ts";
 import { useLibraryScope, useLibrarySettings } from "./shared.tsx";
 
 import { rawLibraryId } from "./target-catalog.ts";
+import { useBuiltinSkills } from "./use-builtin-skills.ts";
 export interface LibrarySectionCountDetail {
   total: number;
   managed: number;
@@ -206,7 +207,7 @@ export function computeLibrarySectionCounts({
 }
 
 /**
- * Subscribes to shared Host SWR resources (`library:nativeInventory`, `library:skills`,
+ * Subscribes to shared Host SWR resources (`library:nativeInventory`, `library:builtinSkills`,
  * `library:profiles`, `library:suites`, `library:plugins`, `library:composioStatus`)
  * with zero duplicate network fetches, returning live section counts for sidebar, mobile toolbar,
  * and section headers.
@@ -230,13 +231,7 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
     { staleTimeMs: 15_000, tags: ["library:native"], enabled: live && Boolean(invFn) },
   );
 
-  const listSkillsFn = host.client.listSkills;
-  const skillsRes = useHostResource<SkillPackage[]>(
-    host,
-    listSkillsFn ? "library:skills" : null,
-    (signal) => (listSkillsFn ? listSkillsFn(signal) : Promise.resolve([])),
-    { staleTimeMs: 60_000, tags: ["library:skills"], enabled: live && Boolean(listSkillsFn) },
-  );
+  const builtinSkills = useBuiltinSkills({ live });
 
   const listProfilesFn = host.client.listProfiles;
   const profilesRes = useHostResource<ProfilePackage[]>(
@@ -282,7 +277,7 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
         activeInstructionSetId: settings.activeInstructionSetId,
         instructionSets: settings.instructionSets,
         inventory: invRes.data,
-        skillsCatalog: skillsRes.data,
+        skillsCatalog: builtinSkills,
         profilesCatalog: profilesRes.data,
         suitesCatalog: suitesRes.data,
         managedPlugins: pluginsRes.data,
@@ -298,7 +293,7 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
       settings.activeInstructionSetId,
       settings.instructionSets,
       invRes.data,
-      skillsRes.data,
+      builtinSkills,
       profilesRes.data,
       suitesRes.data,
       pluginsRes.data,

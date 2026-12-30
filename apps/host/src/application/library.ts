@@ -4,14 +4,15 @@ import {
   type CommandOf,
   changeLibraryTarget,
   editLibraryEntry,
+  KNOWN_EXECUTOR_IDS,
   type LibraryEntry,
   type LibraryResource,
   type LibraryTarget,
   libraryNativeHookEvent,
   libraryProfileAddress,
   normalizeBuiltinSkillsPolicy,
-  resolveLibraryTarget,
   sameLibraryHook,
+  validLibraryTargetChange,
 } from "@ramulus/core";
 import { newId } from "../util/ids.ts";
 import { CommandError } from "./command-error.ts";
@@ -45,8 +46,14 @@ function checkName(repo: CommandStore, resource: LibraryResource, id?: string) {
   }
 }
 
-function checkProfileTarget(repo: CommandStore, id: string) {
-  if (!id.startsWith("@profile/")) return;
+type RegisteredExecutor = (id: string) => boolean;
+
+function checkExecutor(repo: CommandStore, registered: RegisteredExecutor, id: string) {
+  if (!id.startsWith("@profile/")) {
+    // Built-in executors can be configured ahead of installation. Custom IDs must be registered.
+    if (!registered(id) && !KNOWN_EXECUTOR_IDS.has(id)) throw new CommandError("not_found", "Executor not found");
+    return;
+  }
   const profile = libraryProfileAddress(id);
   if (!profile || repo.agentProfile(profile.profileId)?.executor !== profile.executor) {
     throw new CommandError("not_found", "Agent profile unavailable");
@@ -55,6 +62,7 @@ function checkProfileTarget(repo: CommandStore, id: string) {
 
 function applyTargetChange(
   repo: CommandStore,
+  registered: RegisteredExecutor,
   entry: LibraryEntry,
   target: LibraryTarget,
   enabled: boolean,
@@ -62,7 +70,11 @@ function applyTargetChange(
   revision: number | undefined,
 ): LibraryTarget[] | null {
   const { workspaceId, executor } = target;
+  if (!validLibraryTargetChange(target, enabled, inherit))
+    throw new CommandError("invalid", "Invalid assignment scope or action");
   const enabling = enabled || (inherit && restoresGlobalTarget(entry, workspaceId, executor));
+  if (enabling && entry.resource.kind === "suite")
+    throw new CommandError("unsupported", "Suites are selected at launch");
   if (enabling && entry.resource.kind === "hook" && entry.revision !== revision) {
     throw new CommandError("library_changed", "Entry was modified; reopen before saving");
   }
@@ -70,7 +82,7 @@ function applyTargetChange(
     const ws = repo.workspace(workspaceId);
     if (!ws || (enabling && ws.archived)) throw new CommandError("not_found", "Available workspace not found");
   }
-  if (enabling) checkProfileTarget(repo, executor);
+  if (enabling) checkExecutor(repo, registered, executor);
   if (
     enabling &&
     entry.resource.kind === "hook" &&
@@ -80,8 +92,7 @@ function applyTargetChange(
   }
 
   const nextTargets = changeLibraryTarget(entry.targets, target, enabled, inherit);
-  if (JSON.stringify(nextTargets) === JSON.stringify(entry.targets)) return null;
-  return nextTargets;
+  return nextTargets === entry.targets ? null : nextTargets;
 }
 
 /** Check the entire selection before writes invalidate the repository's Library cache. */
@@ -111,6 +122,7 @@ export function changeLibrary(
   repo: CommandStore,
   cmd: LibraryCommand,
   now: () => number,
+  registered: RegisteredExecutor,
   store?: import("./library/skill-store.ts").SkillStoreService,
 ) {
   if (cmd.type === "library.settings.update") {
@@ -216,12 +228,19 @@ export function changeLibrary(
     // Security invariant: Hook entries ALWAYS start with zero targets and require explicit approval via library.target.
     const initialTargets: LibraryTarget[] = [];
     if (cmd.targets?.length && cmd.resource.kind !== "hook") {
+      if (cmd.resource.kind === "suite") throw new CommandError("unsupported", "Suites are selected at launch");
+      const seen = new Set<string>();
       for (const target of cmd.targets) {
+        const slot = JSON.stringify([target.workspaceId, target.executor]);
+        if (seen.has(slot)) throw new CommandError("invalid", "Repeated assignment target");
+        seen.add(slot);
+        if ((target.pinnedRevision ?? 0) > 1 || !validLibraryTargetChange(target, target.mode !== "disable"))
+          throw new CommandError("invalid_revision", "Invalid initial Library revision");
         if (target.workspaceId !== null) {
           const ws = repo.workspace(target.workspaceId);
           if (!ws || ws.archived) throw new CommandError("not_found", "Available workspace not found");
         }
-        checkProfileTarget(repo, target.executor);
+        checkExecutor(repo, registered, target.executor);
         initialTargets.push(target);
       }
     }
@@ -273,6 +292,7 @@ export function changeLibrary(
     for (const entry of entries) {
       const nextTargets = applyTargetChange(
         repo,
+        registered,
         entry,
         { workspaceId: cmd.workspaceId, executor: cmd.executor },
         cmd.enabled,
@@ -280,12 +300,6 @@ export function changeLibrary(
         cmd.revisions?.[entry.id],
       );
       if (!nextTargets) continue;
-      // A batch toggles availability. Preserve the current pin and ordering for already-matching rows.
-      if (
-        !cmd.inherit &&
-        resolveLibraryTarget({ targets: entry.targets }, cmd.workspaceId, cmd.executor).enabled === cmd.enabled
-      )
-        continue;
       repo.saveLibraryEntry({ ...entry, targets: nextTargets, revision: entry.revision + 1, updatedAt: ts });
       updatedCount += 1;
     }
@@ -296,11 +310,14 @@ export function changeLibrary(
   if (!entry) throw new CommandError("not_found", "Library entry not found");
 
   if (
-    (cmd.type === "library.target" || cmd.type === "library.assign") &&
+    (cmd.type === "library.target" ||
+      cmd.type === "library.assign" ||
+      cmd.type === "library.setDisabled" ||
+      cmd.type === "library.setOffHere") &&
     cmd.revision !== undefined &&
     entry.revision !== cmd.revision
   )
-    throw new CommandError("library_changed", "Refresh the Library entry before updating its targets");
+    throw new CommandError("library_changed", "Refresh the Library entry before saving");
   if (
     cmd.type === "library.target" &&
     cmd.target.pinnedRevision &&
@@ -339,6 +356,7 @@ export function changeLibrary(
       seen.add(change.executor);
       const next = applyTargetChange(
         repo,
+        registered,
         { ...entry, targets },
         { workspaceId: cmd.workspaceId, executor: change.executor },
         change.enabled,
@@ -347,9 +365,9 @@ export function changeLibrary(
       );
       if (next) targets = next;
     }
-    if (targets !== entry.targets)
-      repo.saveLibraryEntry({ ...entry, targets, revision: entry.revision + 1, updatedAt: now() });
-    return null;
+    if (targets === entry.targets) return { updatedCount: "0" };
+    repo.saveLibraryEntry({ ...entry, targets, revision: entry.revision + 1, updatedAt: now() });
+    return { updatedCount: "1" };
   }
 
   if (cmd.type === "library.setDisabled" || cmd.type === "library.setOffHere") {
@@ -359,8 +377,9 @@ export function changeLibrary(
         ? { kind: "disabled", value: cmd.disabled }
         : { kind: "offHere", value: cmd.offHere },
     );
-    if (next !== entry) repo.saveLibraryEntry({ ...next, revision: entry.revision + 1, updatedAt: now() });
-    return null;
+    if (next === entry) return { updatedCount: "0" };
+    repo.saveLibraryEntry({ ...next, revision: entry.revision + 1, updatedAt: now() });
+    return { updatedCount: "1" };
   }
 
   if (cmd.type !== "library.target" && entry.revision !== cmd.revision) {
@@ -424,13 +443,13 @@ export function changeLibrary(
   }
 
   // library.target
-  const nextTargets = applyTargetChange(repo, entry, cmd.target, cmd.enabled, cmd.inherit, cmd.revision);
-  if (!nextTargets) return null;
+  const nextTargets = applyTargetChange(repo, registered, entry, cmd.target, cmd.enabled, cmd.inherit, cmd.revision);
+  if (!nextTargets) return { updatedCount: "0" };
   repo.saveLibraryEntry({
     ...entry,
     targets: nextTargets,
     revision: entry.revision + 1,
     updatedAt: now(),
   });
-  return null;
+  return { updatedCount: "1" };
 }

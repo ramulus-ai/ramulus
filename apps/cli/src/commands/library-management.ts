@@ -17,6 +17,7 @@ import { assertReceiptAccepted, CliError } from "../framework/envelope.ts";
 import type { CommandRegistry } from "../framework/registry.ts";
 import { cliText as t } from "../i18n.ts";
 import { registerLibraryOperations } from "./library-operations.ts";
+import { reviewSelection, reviewTarget, revisionFlag } from "./library-review.ts";
 import {
   checked,
   checkVersion,
@@ -29,6 +30,16 @@ import {
   values,
 } from "./manage.ts";
 
+function invalidInput(action: string): never {
+  const command = `ramulus schema library ${action} --json`;
+  throw new CliError({
+    exitCode: 2,
+    code: "invalid_argument",
+    message: t("Invalid Library input. Check the command schema.", "资源库输入格式有误，请查阅命令结构。"),
+    hint: command,
+    nextAction: { command },
+  });
+}
 const one = (args: string[]) => (args.length === 1 && args[0] ? args[0] : invalid("entryId"));
 const revision = (s: string | undefined) => checked(z.coerce.number().int().positive(), s);
 const entryInput = z.strictObject({ entryId: z.string().min(1), revision: z.number().int().positive() });
@@ -91,6 +102,13 @@ const admin = { ...op, ...write };
 export function registerLibraryManagement(registry: CommandRegistry) {
   registerLibraryOperations(registry);
   const add = management(registry, "library");
+  add(
+    "storage",
+    t("Inspect Skill archive counts and sizes against current history", "查看 Skill 快照数量、大小及当前历史引用"),
+    [],
+    async ({ client }) => ({ data: await requireHostMethod(client, "librarySkillStorage")() }),
+    { ...op, usage: "ramulus library storage --json" },
+  );
   add("show", t("Inspect one resource by ID", "查看指定资源"), [], async ({ client, args, env }) => {
     const id = one(args);
     const e = (await client.snapshot()).library.find((e) => e.id === id) ?? missing("entry");
@@ -245,34 +263,61 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       const id = one(args),
         workspaceId = value("workspace") ?? null;
       if (!!workspaceId === flagBool(parsed, "global")) invalid("workspace | global");
-      const items = checked(changes, readJsonInput(parsed));
+      const result = changes.safeParse(readJsonInput(parsed));
+      if (!result.success) invalidInput("assign");
+      const items = result.data;
       if (new Set(items.map((i) => i.executor)).size !== items.length) invalid("duplicate executor");
-      const e = (await client.snapshot()).library.find((e) => e.id === id) ?? missing("entry");
-      if (e.resource.kind === "hook" || e.resource.kind === "suite") invalid("kind");
-      checkVersion(e.revision, value("if-revision"));
-      const targets = items.reduce(
-        (current, item) =>
-          changeLibraryTarget(current, { executor: item.executor, workspaceId }, item.enabled, item.inherit),
-        e.targets,
-      );
-      const data = { entryId: id, revision: e.revision, workspaceId, changes: items, targets };
-      if (dry) return { data };
-      if (!value("if-revision")) invalid("if-revision");
+      if (workspaceId === null && items.some((i) => i.inherit)) invalid("workspace | inherit");
+      const expected = revisionFlag(parsed);
+      if (!dry && !expected) invalid("if-revision");
+      const snap = await client.snapshot();
+      const e = snap.library.find((e) => e.id === id);
+      const replay = await reviewSelection(client, [{ entry: e, revision: expected }], dry ? undefined : commandId);
+      if (e?.resource.kind === "hook" || e?.resource.kind === "suite") invalid("kind");
+      const revision = expected ?? e?.revision ?? missing("entry");
+      const data = { entryId: id, revision, workspaceId, changes: items };
+      const preview =
+        e && !replay
+          ? {
+              targets: items.reduce(
+                (current, item) =>
+                  changeLibraryTarget(current, { executor: item.executor, workspaceId }, item.enabled, item.inherit),
+                e.targets,
+              ),
+              effects: items.map((item) =>
+                reviewTarget(e, { executor: item.executor, workspaceId }, item.enabled, item.inherit, snap.executors),
+              ),
+            }
+          : { replay: true };
+      if (dry) return { data: { ...data, ...preview } };
       return {
-        data,
+        data: { ...data, ...preview },
         receipt: assertReceiptAccepted(
-          await client.command(
-            "library.assign",
-            { entryId: id, workspaceId, changes: items, revision: e.revision },
-            commandId,
-          ),
+          await client.command("library.assign", { entryId: id, workspaceId, changes: items, revision }, commandId),
           "library assign",
         ),
       };
     },
-    { ...write, inputSchema: changes },
+    {
+      ...write,
+      inputSchema: changes,
+      usage:
+        "ramulus library assign <entryId> (--workspace <wsId> | --global) --input <json> (--dry-run | --if-revision <n>)",
+      examples: [
+        `ramulus library assign <entryId> --workspace <wsId> --input '[{"executor":"codex","enabled":true},{"executor":"claude","enabled":false}]' --dry-run --json`,
+        "ramulus schema library assign --json",
+      ],
+    },
   );
   for (const action of ["target-batch", "edit-batch", "remove-batch"] as const) {
+    const example = {
+      entries: [{ entryId: "lib-demo", revision: 3 }],
+      ...(action === "target-batch"
+        ? { workspaceId: "w-demo", executor: "codex", enabled: true }
+        : action === "edit-batch"
+          ? { change: { kind: "disabled", value: true } }
+          : {}),
+    };
     const schema =
       action === "target-batch"
         ? z
@@ -295,15 +340,27 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       [...values("input"), ...switches("dry-run")],
       async ({ client, parsed, dry, commandId }) => {
         const parsedBatch = schema.safeParse(readJsonInput(parsed));
-        if (!parsedBatch.success) invalid("input");
+        if (!parsedBatch.success) invalidInput(action);
         const data = parsedBatch.data,
           entries = data.entries;
         if (new Set(entries.map((e) => e.entryId)).size !== entries.length) invalid("duplicate entry");
-        const byId = new Map((await client.snapshot()).library.map((e) => [e.id, e]));
-        for (const e of entries) {
-          const entry = byId.get(e.entryId) ?? missing("entry");
-          checkVersion(entry.revision, String(e.revision));
-          if (entry.resource.kind === "hook" && ("executor" in data || "change" in data)) invalid("hook");
+        if (data.mode === "target" && data.inherit && data.workspaceId === null) invalid("workspace | inherit");
+        const snap = await client.snapshot();
+        const byId = new Map(snap.library.map((e) => [e.id, e]));
+        const selection = entries.map((item) => ({ entry: byId.get(item.entryId), revision: item.revision }));
+        const replay = await reviewSelection(client, selection, dry ? undefined : commandId);
+        if (data.mode !== "remove" && selection.some(({ entry }) => entry?.resource.kind === "hook")) invalid("hook");
+        if (data.mode === "target" && !replay) {
+          const effects = selection.map(({ entry }) =>
+            reviewTarget(
+              entry ?? missing("entry"),
+              { workspaceId: data.workspaceId, executor: data.executor },
+              data.enabled,
+              data.inherit,
+              snap.executors,
+            ),
+          );
+          if (dry) return { data: { ...data, effects, changedCount: effects.filter((e) => e.changed).length } };
         }
         if (dry) return { data };
         const receipt =
@@ -325,7 +382,16 @@ export function registerLibraryManagement(registry: CommandRegistry) {
               : await client.command("library.removeBatch", { entries }, commandId);
         return { data: receipt.result, receipt: assertReceiptAccepted(receipt, `library ${action}`) };
       },
-      { ...write, operatorOnly: action === "edit-batch", inputSchema: schema.in },
+      {
+        ...write,
+        operatorOnly: action === "edit-batch",
+        inputSchema: schema.in,
+        usage: `ramulus library ${action} --input <json> [--dry-run] [--command-id <id>]`,
+        examples: [
+          `ramulus library ${action} --input '${JSON.stringify(example)}' --dry-run --json`,
+          `ramulus schema library ${action} --json`,
+        ],
+      },
     );
   }
   for (const action of ["list", "save", "remove"]) {

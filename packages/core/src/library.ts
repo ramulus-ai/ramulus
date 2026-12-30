@@ -416,7 +416,16 @@ export function libraryProfileAddress(id: string): { executor: string; profileId
   }
 }
 
-/** Shared optimistic and committed projection. An untouched slot keeps its revision pin. */
+/** Inheritance clears a workspace override. A pin (including explicit latest) is an enable action. */
+export function validLibraryTargetChange(
+  target: Pick<LibraryTarget, "workspaceId" | "pinnedRevision">,
+  enabled: boolean,
+  inherit = false,
+): boolean {
+  return (!inherit || target.workspaceId !== null) && (target.pinnedRevision === undefined || (enabled && !inherit));
+}
+
+/** Shared optimistic and committed projection. Return the input for an unchanged assignment. */
 export function changeLibraryTarget(
   targets: LibraryTarget[],
   target: LibraryTarget,
@@ -424,17 +433,24 @@ export function changeLibraryTarget(
   inherit = false,
 ): LibraryTarget[] {
   const { workspaceId, executor, pinnedRevision } = target;
-  const rest = targets.filter((t) => t.executor !== executor || t.workspaceId !== workspaceId);
-  const globalOn = rest.some((t) => t.executor === executor && t.workspaceId === null && t.mode !== "disable");
-  const next = { workspaceId, executor, ...(pinnedRevision !== undefined ? { pinnedRevision } : {}) };
-  if (workspaceId === null) {
-    return enabled
-      ? [...rest, next]
-      : rest.filter((t) => !(t.workspaceId !== null && t.executor === executor && t.mode === "disable"));
+  if (!validLibraryTargetChange(target, enabled, inherit)) return targets;
+  const current = resolveLibraryTarget({ targets }, workspaceId, executor);
+  if (!inherit && pinnedRevision === undefined && current.enabled === enabled) return targets;
+  const index = targets.findIndex((t) => t.executor === executor && t.workspaceId === workspaceId);
+  if (inherit) return index < 0 ? targets : targets.filter((_, i) => i !== index);
+  if (workspaceId === null && !enabled) {
+    return targets.filter((t) => t.executor !== executor || (t.workspaceId !== null && t.mode !== "disable"));
   }
-  if (inherit) return rest;
-  if (enabled) return globalOn && !pinnedRevision ? rest : [...rest, next];
-  return globalOn ? [...rest, { executor, workspaceId, mode: "disable" }] : rest;
+  if (index >= 0 && current.enabled && current.pinnedRevision === pinnedRevision) return targets;
+  const globalOn = workspaceId !== null && resolveLibraryTarget({ targets }, null, executor).enabled;
+  if (pinnedRevision === undefined && enabled === globalOn) return targets.filter((_, i) => i !== index);
+  const next: LibraryTarget = {
+    workspaceId,
+    executor,
+    ...(!enabled ? { mode: "disable" } : {}),
+    ...(pinnedRevision !== undefined ? { pinnedRevision } : {}),
+  };
+  return index < 0 ? [...targets, next] : targets.map((t, i) => (i === index ? next : t));
 }
 
 export const LibraryEntry = z.object({

@@ -64,6 +64,10 @@ Browsers try Direct first. With `peerRelayIce` and traversal consent, browsers m
 
 `NativeSyncStatus.supportsAssignment` advertises atomic `library.assign` support. Older Hosts accept individual `library.target` commands. Both update the local projection and reconcile through command receipts. Package installs can submit `initialTargets` for inspected new Skills and Profiles when the probe advertises support. Updates retain their targets.
 
+Single and batch Library assignments share the optimistic projection. Matching targets retain their pins and reuse the original object. A pending change with an older reviewed revision leaves newer Host events intact. The optional `librarySkillStorage()` method reads aggregate archive statistics from the selected Host for its local operator. Older Hosts may lack this endpoint.
+
+Library events invalidate the catalog for the affected resource kind. The built-in Skill list refreshes when a managed Skill could hide or reveal a name, or when a built-in changes. Reassigning an existing managed Skill leaves a pending built-in read intact. A deletion with an unknown kind invalidates all three catalogs because it may precede the deferred Library snapshot.
+
 For a manual project write, call `libraryAgentFilesPreviewBlock` with the workspace, file and executor. Submit the returned version to `libraryAgentFilesWriteBlock`. On HTTP 409, reload the preview for another review. A Host without the preview endpoint requires an upgrade for this workflow.
 
 The Host directory scopes `linkedAgentId` in workspace and worktree lists. For `worktree.linkAgent`, it converts the workspace and Agent identifiers to the destination Host’s local IDs. Older Hosts can omit the field.

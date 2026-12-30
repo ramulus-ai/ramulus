@@ -38,6 +38,12 @@ Use `settings manage` with typed JSON to select a preset, manage personal themes
 
 ```sh
 ramulus library show <entryId> --json
+ramulus library target <entryId> --workspace <workspaceId> --executor codex --pin 0 --if-revision 3 --dry-run
+ramulus schema library target-batch --json
+ramulus library target-batch --input '{"entries":[{"entryId":"lib-a","revision":3}],"workspaceId":"w-demo","executor":"codex","enabled":true}' --dry-run
+ramulus library assign <entryId> --workspace <workspaceId> --input '[{"executor":"codex","enabled":true}]' --if-revision 3 --dry-run
+ramulus library remove <entryId> --if-revision 3 --dry-run
+ramulus library storage --json
 ramulus library update <entryId> --input ./patch.json --if-revision <revision> --dry-run
 ramulus library revisions <entryId>
 ramulus library restore <entryId> --revision <old> --if-revision <current> --dry-run
@@ -49,6 +55,10 @@ ramulus agent resolve --workspace <workspaceId> --executor codex
 ramulus agent workspace-defaults --workspace <workspaceId> --profile reviewer --dry-run
 ramulus executors models codex
 ```
+
+Review IDs, revisions and scope. Commit the same input without `--dry-run` and supply a unique `--command-id`. Removal by name requires a unique match. Use an ID with `--if-revision`. Assignment and removal batches accept up to 200 entries. After an uncertain result, check `receipt get <commandId> --json` and retry only with the original request and ID. Reconcile current state if the receipt has expired.
+
+Ordinary enable preserves pins. Use `--pin 0` to follow the latest revision and workspace `--inherit` to restore the global default. Use matching Host and CLI versions for these semantics and optional revision checks on `pause` and `resume`. In an Agent session compare the adopted revision with `library effective --workspace current --compare-agent current --json`. Only the local operator can inspect `library storage`. Archives outside current history can still support recovery.
 
 If the original window loses a read or preview, the CLI reports `workbench_unavailable` (exit 4). Reconnect that window and review the values again. If a submitted change loses its acknowledgement (exit 6), use `receipt get <commandId> --json` to check the original command before retrying. For a combined plan, check each step separately.
 

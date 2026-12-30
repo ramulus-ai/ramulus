@@ -261,6 +261,7 @@ import {
   writeReviewedInstructions,
 } from "./application/library/native-sync/explicit-instructions.ts";
 import { previewProjectMcp } from "./application/library/native-sync/project-mcp-preview.ts";
+import { inspectSkillStorage } from "./application/library/skill-storage.ts";
 import { settingsConnections } from "./application/settings.ts";
 import { UsageError } from "./application/usage.ts";
 import { LEGACY_SESSION_COOKIE, SESSION_MAX_AGE } from "./auth.ts";
@@ -3781,6 +3782,11 @@ export function createApp(
     });
   });
 
+  app.get(Routes.librarySkillStorage, async (c) => {
+    if (!settingsActor(c).operator) return fail(c, 403, "human_only", "Local operator required");
+    c.header("cache-control", "no-store");
+    return c.json(await inspectSkillStorage(host.skillStore, repo.skillHistoryReferences(), c.req.raw.signal));
+  });
   app.get("/api/library/consumers/:id", (c) => {
     if (!settingsActor(c).operator) return fail(c, 403, "human_only", "Local operator required");
     c.header("cache-control", "no-store");

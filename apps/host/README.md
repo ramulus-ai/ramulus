@@ -274,6 +274,10 @@ Devices with full scope and `register` may add, create, and reconcile Workspace 
 
 ## Workspace Library
 
+Single, row and batch toggles return `updatedCount: "0"` on unchanged assignments without writing revisions, emitting change events or scheduling native sync. The Host checks the optional `revision` of `library.setDisabled` and `library.setOffHere` in the transaction. Built-in executors support preconfiguration. Custom executors must be registered. Select Suites at launch.
+
+A local operator can request `GET /api/library/skill-storage` to inspect referenced snapshots, missing directories and archives outside current history. The scan counts shared content once and reports logical bytes. It visits up to 50,000 directory entries and 64 levels of subdirectories. Limits, links or read errors yield `complete: false` and `missingSnapshots: null`. The report does not verify file contents. Backups can depend on archives outside current history. The check leaves all files intact.
+
 The Host stages Skill updates against the selected entry, its revision and the source directory. Reviews identify changed files, explicit calls to other Skills in the same source, and new content warnings. Automated updates leave newly flagged content pending. A successful revision can point to a private, content-addressed file tree. Target-only changes reuse the tree. Pinning, restoring and exporting verify it again, including binary attachments. Historical metadata without verified files remains readable. The Host refuses a complete restore in that case.
 
 Project delivery records the destination, owner, configuration key or Skill tree, link target and revision as applicable. A missing ownership record, a legacy record without proof or a local change preserves the project copy. Only the operator can request a bounded text comparison for a current conflict. The Host checks both directories again before returning any text. The reviewed replacement backs up the affected files. Importing edits requires a managed, unpinned copy.

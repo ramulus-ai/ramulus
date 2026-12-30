@@ -64,6 +64,10 @@ ICE 短暂断开时，备用路径接管新请求，事件流从上次应用的�
 
 `NativeSyncStatus.supportsAssignment` 表明 Host 支持原子命令 `library.assign`，旧版 Host 则逐个调用 `library.target`。两种方式都更新本地投影，并通过命令回执核对结果。安装包探测声明支持时，可用 `initialTargets` 为已检查的新技能和角色指定目标。更新保留原有目标。
 
+单项与批量资源库分配使用同一套乐观投影规则。已匹配的目标保留固定修订并复用原对象。收到更新的 Host 修订后，旧修订上的待处理变更不会覆盖新状态。可选方法 `librarySkillStorage()` 从当前 Host 读取仅本机操作者可见的快照统计。旧版 Host 可能不支持此接口。
+
+客户端根据资源库事件刷新相应类型的目录。托管技能可能遮盖或重新露出同名内置技能时，以及内置技能变更时，会刷新内置列表。调整现有托管技能的分配会保留进行中的内置列表读取。若删除事件先于延迟加载的资源库快照到达，条目类型尚未确定，客户端会刷新技能、角色和套件三个目录。
+
 手动写入项目文件时，先用工作区、文件和执行器调用 `libraryAgentFilesPreviewBlock`，再把返回的版本交给 `libraryAgentFilesWriteBlock`。遇到 HTTP 409 时重新加载预览并请用户再次确认。缺少预览接口的 Host 需要升级后才能使用此流程。
 
 Host 目录在工作区和工作树列表中为 `linkedAgentId` 加上来源前缀。发送 `worktree.linkAgent` 时，目录将工作区与 Agent 标识转换为目标 Host 的本地标识。旧版 Host 可省略该字段。
