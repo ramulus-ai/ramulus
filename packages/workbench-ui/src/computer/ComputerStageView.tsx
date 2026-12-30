@@ -4313,7 +4313,9 @@ export function ComputerStageView({
                         {[6, 5, 4, 3, 2, 1, 0].map((offset) => (
                           <i
                             key={offset}
-                            style={{ transform: `scaleY(${0.15 + 0.85 * (levels.at(-1 - offset) ?? 0)})` }}
+                            style={
+                              { "--bar-level": 0.15 + 0.85 * (levels.at(-1 - offset) ?? 0) } as React.CSSProperties
+                            }
                           />
                         ))}
                       </span>

@@ -62,7 +62,7 @@ export const DictationExtension = Extension.create({
                 span.className = "composer-dictation-preview";
                 // Keep earlier clauses visually quiet. Only mark the last
                 // phrase, where recognizers usually revise the wording.
-                const tail = value.match(/[^，。！？；、,.!?;\s]+[，。！？；、,.!?;\s]*$/u)?.[0] ?? value;
+                const tail = value.match(/[^\p{Terminal_Punctuation}\s]+[\p{Terminal_Punctuation}\s]*$/u)?.[0] ?? value;
                 const pending = document.createElement("span");
                 pending.className = "composer-dictation-tail";
                 pending.textContent = tail;

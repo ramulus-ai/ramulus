@@ -597,8 +597,9 @@ describe("Remote & Multi-Host Voice Dictation", () => {
     editor.insertText("请检查");
     const original = changed.mock.lastCall?.[0];
     changed.mockClear();
-    editor.previewDictation("取消");
-    expect(container.querySelector(".composer-dictation-preview")?.textContent).toBe("取消");
+    editor.previewDictation("检查接口，补测试。");
+    expect(container.querySelector(".composer-dictation-preview")?.textContent).toBe("检查接口，补测试。");
+    expect(container.querySelector(".composer-dictation-tail")?.textContent).toBe("补测试。");
     editor.previewDictation(null);
     expect(changed).not.toHaveBeenCalled();
     editor.previewDictation("接口");

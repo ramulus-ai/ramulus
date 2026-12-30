@@ -154,6 +154,34 @@ describe("Desktop Quick Entry controller: vibrancy, secure mic protocol, and voi
     expect(TRAY_PANEL_COPY["zh-CN"].kindLabel.companion).toBe("伙伴消息");
   });
 
+  it.each([
+    { platform: "darwin", shortcut: "⌥⌘V" },
+    { platform: "win32", shortcut: "Ctrl+Alt+V" },
+  ] as const)("exposes the dictation shortcut on the $platform finish button", async ({ platform, shortcut }) => {
+    const win = new Window();
+    try {
+      const { document } = win;
+      const html = buildQuickEntryHtml({
+        dark: false,
+        transparent: false,
+        nonce: "test",
+        locale: "en",
+        platform,
+        voiceDictateShortcut: "⌥⌘V",
+      });
+      const page = new win.DOMParser().parseFromString(html, "text/html");
+      const script = page.querySelector("script")!;
+      script.remove();
+      document.body.append(...page.body.children);
+      new Function("window", "document", "ResizeObserver", script.textContent)(win, document, win.ResizeObserver);
+      const done = document.querySelector<HTMLButtonElement>("#voice-done-btn")!;
+      expect(done.title).toBe(`Done (${shortcut})`);
+      expect(done.textContent.trim()).toBe("");
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+
   it("filters the rendered lists and keeps the draft when an explicit choice disappears", async () => {
     const win = new Window();
     try {

@@ -4602,7 +4602,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
           at: Date.now(),
         }));
       fireEvent.change(field, { target: { value: "Point to the chart" } });
-      expect(!!within(panel).queryByText(/view changes and action results/)).toBe(continuous);
+      const notice = within(panel).getByText(/may resend earlier images/);
+      expect(notice.textContent?.includes("screen changes and action results")).toBe(continuous);
       fireEvent.click(send);
       expect(await within(panel).findByRole("alert")).toBeTruthy();
       fireEvent.click(send);

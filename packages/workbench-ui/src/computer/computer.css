@@ -4771,6 +4771,7 @@ button.comp-hud-stop {
   height: 100%;
   background: currentColor;
   border-radius: var(--radius-pill);
+  transform: scaleY(var(--bar-level));
   transition: transform var(--motion-feedback) var(--ease-standard);
 }
 @container comp-pane (max-width: 500px) {
@@ -4781,10 +4782,10 @@ button.comp-hud-stop {
 @media (prefers-reduced-motion: reduce) {
   .comp-voice-trace i {
     transition: none;
-    transform: scaleY(0.35) !important;
+    transform: scaleY(0.35);
   }
   .comp-voice-trace i:nth-child(2n) {
-    transform: scaleY(0.7) !important;
+    transform: scaleY(0.7);
   }
   .comp-live-orb:active:enabled {
     transform: none;
