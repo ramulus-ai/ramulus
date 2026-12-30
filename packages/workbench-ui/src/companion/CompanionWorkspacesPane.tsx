@@ -354,9 +354,11 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
             </button>
           )}
           <div className="companion-ws-drill-id">
-            <b className="ell" title={ws.name}>
-              {ws.name}
-            </b>
+            {!workspaceId || !ws.branch ? (
+              <b className="ell" title={ws.name}>
+                {ws.name}
+              </b>
+            ) : null}
             {ws.branch ? (
               wtFamily.length > 1 ? (
                 <button
@@ -534,34 +536,36 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
                     </div>
                   )}
 
-                  <div className="companion-ws-drill-footer">
+                  <div className="companion-ws-drill-footer companion-action-grid">
                     <button
                       type="button"
-                      className={wsAgents.length === 0 ? "btn xs primary" : "btn xs"}
+                      className={wsAgents.length === 0 ? "btn sm primary" : "btn sm"}
                       disabled={Boolean(ws.unavailable)}
                       onClick={() => openTab(draftKey(ws.id))}
                     >
-                      <Icon name="edit" cls="xs" />
+                      <Icon name="edit" />
                       <span>{t("companion.ws.newAgent")}</span>
                     </button>
                     <button
                       type="button"
-                      className="btn xs"
+                      className="btn sm"
+                      aria-label={t("companion.worker.start")}
+                      data-tip={t("companion.worker.start")}
                       disabled={!canAssign || Boolean(ws.unavailable)}
                       onClick={() => startTask(ws)}
                     >
-                      <Icon name="goal" cls="xs" />
-                      <span>{t("companion.worker.start")}</span>
+                      <Icon name="goal" />
+                      <span>{t("companion.ws.newTask")}</span>
                     </button>
                     {ws.git && !ws.unavailable ? (
                       <button
                         type="button"
-                        className="btn xs"
+                        className="btn sm"
                         onClick={() =>
                           void import("../workbench/WorktreeWizard.tsx").then((m) => m.openWorktreeWizard(api, ws))
                         }
                       >
-                        <Icon name="branch" cls="xs" />
+                        <Icon name="branch" />
                         <span>{t("companion.ws.newWorktree")}</span>
                       </button>
                     ) : null}
@@ -713,7 +717,7 @@ function CompanionWsDetailSubtabs({
           onClick={() => onChange("agents")}
         >
           <Icon name={withWorkers ? "goal" : "agent"} cls="xs" />
-          <span>{t(withWorkers ? "companion.ws.tab.work" : "companion.ws.tab.agents")}</span>
+          <span className="ell">{t(withWorkers ? "companion.ws.tab.work" : "companion.ws.tab.agents")}</span>
           {!withWorkers && agentsCount > 0 ? <span className="companion-seg-count num">{agentsCount}</span> : null}
         </button>
         <button
@@ -723,7 +727,7 @@ function CompanionWsDetailSubtabs({
           onClick={() => onChange("files")}
         >
           <Icon name="folder" cls="xs" />
-          <span>{t("companion.ws.tab.files")}</span>
+          <span className="ell">{t("companion.ws.tab.files")}</span>
         </button>
         <button
           ref={thumb.setItemRef("changes")}
@@ -732,7 +736,7 @@ function CompanionWsDetailSubtabs({
           onClick={() => onChange("changes")}
         >
           <Icon name="commit" cls="xs" />
-          <span>{t("companion.ws.tab.changes")}</span>
+          <span className="ell">{t("companion.ws.tab.changes")}</span>
           {changesCount > 0 ? <span className="companion-seg-count num">{changesCount}</span> : null}
         </button>
       </fieldset>

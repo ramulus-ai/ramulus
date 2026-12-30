@@ -541,6 +541,17 @@ describe("Companion inspector workspace navigation", () => {
     });
   });
 
+  it("keeps the full task action name and Worktree context behind the compact shortcut", async () => {
+    mountCompanionWorkspaces();
+    const tree = await screen.findByRole("tree", { name: "Projects" });
+    fireEvent.click(tree.querySelector('[data-node$="|w-renderer"]')!);
+    const task = await screen.findByRole("button", { name: "New background task" });
+    expect(task.textContent).toBe("New task");
+    fireEvent.click(task);
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByRole("button", { name: /渲染器实验.*rebuild-desktop-renderer/ })).toBeTruthy();
+  });
+
   it("preselects a Worktree, lets the operator change it, then projects only the confirmed Worker", async () => {
     const { host } = mountCompanionWorkspaces();
     const tree = await screen.findByRole("tree", { name: "Projects" });

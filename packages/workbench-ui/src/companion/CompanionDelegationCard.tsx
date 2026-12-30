@@ -224,7 +224,6 @@ export function CompanionDelegationCard({
         </div>
         <span className="companion-del-pill" data-tone={tone}>
           {tone === "ok" ? <Icon name="check" cls="xs" /> : null}
-          {active && !needsInput ? <span className="companion-del-dot is-live" aria-hidden="true" /> : null}
           <span>{t(`companion.delegate.status.${delegation.status}`)}</span>
         </span>
       </header>
@@ -257,13 +256,20 @@ export function CompanionDelegationCard({
                 type="text"
                 className="input companion-del-reply-input"
                 value={replyText}
-                placeholder={t("companion.delegate.replyPlaceholder")}
+                aria-label={t("companion.delegate.reply")}
+                aria-description={t("companion.delegate.replyPlaceholder")}
+                placeholder={t("companion.delegate.reply")}
                 disabled={replyBusy}
                 onChange={(e) => setReplyText(e.target.value)}
               />
-              <button type="submit" className="btn xs primary" disabled={!replyText.trim() || replyBusy}>
-                {replyBusy ? <span className="spin" /> : <Icon name="arrowUp" cls="xs" />}
-                <span>{t("common.send")}</span>
+              <button
+                type="submit"
+                className="btn primary"
+                aria-label={t("common.send")}
+                data-tip={t("common.send")}
+                disabled={!replyText.trim() || replyBusy}
+              >
+                {replyBusy ? <span className="spin" /> : <Icon name="arrowUp" cls="sm" />}
               </button>
             </form>
           ) : null}

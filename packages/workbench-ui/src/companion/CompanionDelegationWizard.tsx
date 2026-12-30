@@ -123,7 +123,7 @@ function CompanionDelegationWizard({
   };
 
   return (
-    <div className="wiz-form">
+    <div className="wiz-form companion-task-form">
       <div className="wiz-body">
         <WizardHead title={t("companion.delegate.wizardTitle")} sub={t("companion.delegate.wizardSub")} />
 

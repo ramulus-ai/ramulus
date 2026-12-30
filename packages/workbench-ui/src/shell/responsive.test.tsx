@@ -383,6 +383,16 @@ describe("responsive shell transitions and mobile-native UX", () => {
       ).toBe(target.companionId);
       fireEvent.click(inspector);
       await screen.findByRole("button", { name: "关闭右侧栏" });
+      const tabs = document.querySelector<HTMLElement>('.mob-insp-tabs[data-inspector="companion"]')!;
+      const work = within(tabs).getByRole("button", { name: "事项与委派" });
+      const captions = () =>
+        within(tabs)
+          .getAllByRole("button")
+          .map((tab) => tab.textContent);
+      expect(captions()).toEqual(["概览", "项目", "工作", "文件", "能力"]);
+      fireEvent.click(work);
+      expect(work.getAttribute("aria-pressed")).toBe("true");
+      expect(captions()).toEqual(["概览", "项目", "工作", "文件", "能力"]);
       const back = () => fireEvent(window, new CustomEvent("ramulus:back-navigation", { cancelable: true }));
       back();
       expect(document.querySelector(".app")?.getAttribute("data-mobile-view")).toBe("detail");
