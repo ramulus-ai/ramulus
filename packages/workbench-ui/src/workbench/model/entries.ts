@@ -126,7 +126,7 @@ export interface OptimisticSend {
 /** A final summary can also include progress messages and context compactions. */
 export type ProcessStep =
   | { k: "prose"; id: string; item: ItemOf<"agent_message">; foot: null }
-  | { k: "compact"; id: string; item: ItemOf<"note">; compaction: NonNullable<ReturnType<typeof parseCompactionNote>> }
+  | { k: "note"; id: string; item: ItemOf<"note">; compaction: NonNullable<ReturnType<typeof parseCompactionNote>> }
   | { k: "think"; id: string; item: ItemOf<"reasoning">; seconds: number | null; preview: string | null }
   | { k: "tool"; id: string; item: ToolCallItem }
   | { k: "plan"; id: string; item: ItemOf<"plan"> };
@@ -675,7 +675,7 @@ function prepareCompletedWork(entries: Entry[], turn: Turn, startedAt: number) {
       if (entry.k === "prose") {
         steps.push({ k: "prose", id: entry.id, item: entry.item, foot: null });
       } else if (entry.k === "note" && entry.compaction) {
-        steps.push({ k: "compact", id: entry.id, item: entry.item, compaction: entry.compaction });
+        steps.push({ ...entry, compaction: entry.compaction });
       } else {
         if (entry.k === "process") steps.push(...entry.steps);
         else if (entry.k === "think" || entry.k === "plan" || entry.k === "tool") steps.push(entry);
@@ -690,8 +690,8 @@ function prepareCompletedWork(entries: Entry[], turn: Turn, startedAt: number) {
     // Keep everything from the first prose after the last execution step visible.
     while (end < i && entries[end]?.k === "note") end++;
     steps.length -= i - end;
-    const step = steps.find((s) => s.k !== "compact");
-    if (!step || (step.k === "think" && steps.every((s) => s === step || s.k === "compact"))) continue;
+    const step = steps.find((s) => s.k !== "note");
+    if (!step || (step.k === "think" && steps.every((s) => s === step || s.k === "note"))) continue;
     const from =
       start === 0 || (start === 1 && entries[0]?.k === "user") ? startedAt : (entryCreatedAt(first) ?? startedAt);
     const boundary = entries[end];

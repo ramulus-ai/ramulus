@@ -295,10 +295,10 @@ describe("final work summaries", () => {
       steps: [
         { id: early.id },
         { id: read.id },
-        { k: "compact", id: note.id, compaction: { before: "96k", after: "12k", summary: "Saved" } },
+        { k: "note", id: note.id, compaction: { before: "96k", after: "12k", summary: "Saved" } },
         { id: progress.id },
         { id: call.id },
-        { k: "compact", id: last.id },
+        { k: "note", id: last.id },
       ],
     });
     expect(folded[2]).toBe(raw.at(-2));

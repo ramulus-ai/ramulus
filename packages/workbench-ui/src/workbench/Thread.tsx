@@ -2281,7 +2281,7 @@ function ProcessSteps({
             </DeferredTool>
           );
         }
-        if (step.k === "compact") {
+        if (step.k === "note") {
           return (
             <CompactNote
               key={step.id}
