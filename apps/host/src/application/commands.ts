@@ -124,6 +124,8 @@ export interface CommandContext {
     workspaceIds?: readonly string[];
     capabilities?: readonly string[];
     deviceGrant?: DeviceGrant | null;
+    /** Verified by the receiving Host against the device's dispatch workspace scope. */
+    peerAssignmentId?: string;
     agentPrincipal?: AgentPrincipal | null;
     companionPrincipal?: CompanionTokenPrincipal | null;
   };
@@ -1486,9 +1488,13 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           );
         }
       }
+      const meta =
+        cmd.assignmentId && ctx.authority?.peerAssignmentId === cmd.assignmentId && !repo.assignment(cmd.assignmentId)
+          ? { ...turnMeta, peerAssignmentId: cmd.assignmentId }
+          : turnMeta;
       return (
-        scheduler?.admitInteractive(cmd, authorityId, ctx.authority?.agentPrincipal ?? null, turnMeta) ??
-        dispatchWork(ctx, cmd, now(), ctx.authority?.agentPrincipal ?? null, turnMeta)
+        scheduler?.admitInteractive(cmd, authorityId, ctx.authority?.agentPrincipal ?? null, meta) ??
+        dispatchWork(ctx, cmd, now(), ctx.authority?.agentPrincipal ?? null, meta)
       );
     }
     case "agent.delegate": {

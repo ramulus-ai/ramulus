@@ -9,6 +9,7 @@ import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost, type HostInstance } from "./host.ts";
 import { createControlledAdapter } from "./testing/controlled-adapter.ts";
+import { createHandoffAdapter, handoffAccount } from "./testing/handoff-account.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -109,7 +110,9 @@ describe("Host native subagent child-Agent projection", () => {
   });
 
   it("projects multi-level native subagents into child Agents, isolates streaming, and enforces command guards + context-carry fork", async () => {
-    const h = setupHost();
+    const adapter = createHandoffAdapter();
+    const owner = handoffAccount(adapter.id);
+    const h = setupHost(undefined, adapter);
     const { parentId, session } = await createParentAgent(h);
 
     // 1. Spawn primary native subagent and stream reasoning + tool + text + plan into it.
@@ -273,6 +276,16 @@ describe("Host native subagent child-Agent projection", () => {
     expect(nativeFork.status).toBe("rejected");
     expect(nativeFork.error?.code).toBe("unsupported");
 
+    // The parent's verified login alone cannot establish ownership of the projected child's transcript.
+    const unverified = await h.cmd("agent.fork", { agentId: sub1.id });
+    expect(unverified).toMatchObject({ status: "rejected", error: { code: "handoff_blocked" } });
+    expect(h.host.repo.agents().some((a) => a.forkOf === sub1.id)).toBe(false);
+
+    // Model a child with its own matching account and submitted turn evidence.
+    h.host.repo.write(() => {
+      h.host.repo.saveAgent({ ...h.host.repo.agent(sub1.id)!, accountHistory: owner.accountHistory });
+      h.host.repo.saveTurn({ ...h.host.repo.latestTurn(sub1.id)!, ...owner.turn });
+    });
     const autoFork = await h.cmd("agent.fork", { agentId: sub1.id, title: "Continue auth audit" });
     expect(autoFork.status).toBe("accepted");
     expect(autoFork.result?.forkMode).toBe("context_carry");
@@ -280,6 +293,7 @@ describe("Host native subagent child-Agent projection", () => {
     expect(forkedAgent.nativeSubagent).toBeNull();
     expect(forkedAgent.parentId).toBeNull();
     expect(forkedAgent.forkOf).toBe(sub1.id);
+    expect(h.host.repo.pendingCarriedContext(forkedAgent.id)?.bundle.sourceAgentId).toBe(sub1.id);
   });
 
   it("promotes the exact provisional child without splitting a live transcript or merging siblings", async () => {
@@ -928,8 +942,14 @@ describe("Host native subagent child-Agent projection", () => {
           .some((i) => i.kind === "tool_call" && i.callId === "cm-2" && (i.nestedCalls?.length ?? 0) === 1),
       5_000,
     );
-    await cmd("agent.stop", { agentId });
-    await until(() => host.repo.agent(agentId)?.state === "interrupted", 5_000);
+    expect((await cmd("agent.stop", { agentId })).status).toBe("accepted");
+    // The nested call is cancelled, but the outer tool never reported its outcome.
+    await until(() => host.repo.agent(agentId)?.state === "unknown", 5_000);
+    expect(host.repo.latestTurn(agentId)).toMatchObject({
+      status: "unknown",
+      interruptionKind: "user_stop",
+      interruptedWithOpenTool: true,
+    });
     const tc2 = host.runtime.items(agentId).find((i) => i.kind === "tool_call" && i.callId === "cm-2");
     expect(tc2?.kind === "tool_call" && tc2.nestedCalls?.[0]?.status).toBe("cancelled");
 

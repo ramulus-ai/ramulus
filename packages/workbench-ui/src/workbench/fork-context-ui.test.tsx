@@ -549,6 +549,10 @@ describe("Conversation end-to-end: 5-group context menu, Find-in-chat, pre-send 
 
   it("renders unstarted context_carry fork with CarriedContextCard (not EmptyState) and supports hand-off ContextBundleChip into NewAgent", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    const codex = snapshot.executors.find((executor) => executor.id === "codex")!;
+    codex.accountLifecycle = { ...codex.accountLifecycle, carriedCreate: true };
+    vi.spyOn(client, "snapshot").mockResolvedValueOnce(snapshot);
     const bundleSpy = vi.spyOn(client, "readAgentContextBundle");
     const commandSpy = vi.spyOn(client, "command");
     const store = createHostStore(client, { reconnectDelayMs: 50 });
@@ -582,6 +586,7 @@ describe("Conversation end-to-end: 5-group context menu, Find-in-chat, pre-send 
     await waitFor(() =>
       expect(bundleSpy).toHaveBeenCalledWith("a-fork-carry", expect.objectContaining({ preset: "compact" })),
     );
+    await within(pop).findByRole("button", { name: "精简", pressed: true });
 
     // Submit NewAgent prompt and verify carriedContext is sent cleanly without duplicating markdown into text
     const inputs = await screen.findAllByRole("textbox", { name: "消息输入" });
@@ -603,6 +608,8 @@ describe("Conversation end-to-end: 5-group context menu, Find-in-chat, pre-send 
         expect.any(String),
       ),
     );
+    const create = commandSpy.mock.calls.find(([type]) => type === "agent.create");
+    expect(create?.[1]).not.toHaveProperty("carriedContextConsent");
 
     store.stop();
     client.dispose();

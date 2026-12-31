@@ -229,7 +229,10 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     const env = { ...fx.env, GEMINI_API_KEY: "", GOOGLE_API_KEY: "", ANTIGRAVITY_APP_DATA_DIR: dir };
     const auth = createAcpAdapter(config, { env }).auth!;
     expect(auth.canVerifyProfileIdentity).toBe(false);
-    expect((await config.probeLogin!("agy", env, undefined, args)).auth?.accounts[0]?.id).toBe("agy-account");
+    expect((await config.probeLogin!("agy", env, undefined, args)).auth?.accounts[0]).toMatchObject({
+      id: "agy-account",
+      stableIdentity: false,
+    });
     await expect(auth.probeProfile!(env, args)).resolves.toEqual({ state: "unknown", account: null });
     expect(fx.inbound()).toEqual([]);
   });

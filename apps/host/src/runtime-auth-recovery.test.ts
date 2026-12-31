@@ -17,6 +17,7 @@ import { shouldRecycleSessionOnError } from "./application/agents/auth-fingerpri
 import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost } from "./host.ts";
+import { hostText } from "./i18n.ts";
 
 type TestHost = ReturnType<typeof createHost>;
 
@@ -260,9 +261,12 @@ describe("AgentRuntime auth recycling and cross-account recovery", () => {
     await waitUntil(() => host.repo.turn(failed)?.status === "failed");
     expect(sessions).toMatchObject([{ closed: true, sentTexts: ["hello", rejectedInput] }]);
     expect(host.repo.agent(agentId)?.nativeRef).toEqual(ref);
+    const summary = hostText("Selected model unavailable", "所选模型不可用");
+    expect(host.repo.turn(failed)?.message).toBe(summary);
     expect(host.repo.items(agentId).filter((item) => item.kind === "error")).toMatchObject([
-      { code: "model_unavailable", message, recoveryAction: "switch_model" },
+      { code: "model_unavailable", message: summary, recoveryAction: "switch_model" },
     ]);
+    expect(JSON.stringify(host.repo.eventsSinceRaw(0))).not.toContain("MODEL_PLACEHOLDER_M535");
 
     const retry = await sendTurn(host, agentId, "continue");
     await waitUntil(() => host.repo.turn(retry)?.status === "completed");

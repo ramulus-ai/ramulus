@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   AccountVaultRoutes,
   accountWriteReceiptPayload,
@@ -32,6 +34,8 @@ import { createHostStore } from "./store.ts";
 const receipt: Receipt = { commandId: "c-original", status: "accepted", result: null, error: null, at: 1 };
 const input = { name: "Example" };
 const clientFor = (fetch: typeof globalThis.fetch) => createHostClient({ baseUrl: "http://host", fetch });
+const expectedWriteDigest = (path: string, body: string) =>
+  bytesToHex(sha256(new TextEncoder().encode(accountWriteReceiptPayload("POST", path, undefined, body))));
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -597,7 +601,6 @@ describe("recovering a registered pool creation", () => {
   const result = { poolId: "created", revision: "initial" };
 
   it.each(["lost", "outcome_unknown"])("registers before POST and confirms %s by GET only", async (failure) => {
-    const { createHash } = await import("node:crypto");
     const data = input();
     const commandId = newAccountCommandId();
     const steps: string[] = [];
@@ -625,9 +628,7 @@ describe("recovering a registered pool creation", () => {
     await expect(write).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
     expect(steps).toEqual(["snapshot", "registered", commandId]);
     expect(writes).toEqual([{ path: AccountVaultRoutes.pools, body }]);
-    const digest = createHash("sha256")
-      .update(accountWriteReceiptPayload("POST", AccountVaultRoutes.pools, undefined, body))
-      .digest("hex");
+    const digest = expectedWriteDigest(AccountVaultRoutes.pools, body);
     expect(saved).toEqual({ commandId, hostId: "owner", dataEpoch: "one", grantId: null, executor: "codex", digest });
     const reopened = clientFor(async (url, init) => {
       steps.push(init?.method ?? "GET");
@@ -760,7 +761,6 @@ describe("recovering a targeted login after restart", () => {
     expect(requests).toEqual(["GET"]);
   });
   it("registers only a digest of frozen bytes before dispatch and confirms by GET alone", async () => {
-    const { createHash } = await import("node:crypto");
     const commandId = newAccountCommandId();
     const payload = { accountId: "original-account", provider: "openai" };
     let saved: LoginActionReference | undefined;
@@ -771,11 +771,7 @@ describe("recovering a targeted login after restart", () => {
         requests.push("write");
         expect(path.searchParams.get("commandId")).toBe(commandId);
         expect(JSON.parse(String(init.body))).toEqual({ accountId: "original-account", provider: "openai" });
-        expect(saved?.digest).toBe(
-          createHash("sha256")
-            .update(accountWriteReceiptPayload("POST", path.pathname, undefined, String(init.body)))
-            .digest("hex"),
-        );
+        expect(saved?.digest).toBe(expectedWriteDigest(path.pathname, String(init.body)));
         throw new TypeError("lost");
       }
       if (path.pathname.includes("/receipts/")) {

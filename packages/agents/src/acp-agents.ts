@@ -2542,6 +2542,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
         const apiKeyAuth = usesApiKey;
         const account: AccountSummary = {
           id: "agy-account",
+          stableIdentity: false,
           provider: "google",
           source: apiKeyAuth ? "host_env" : "native_store",
           authKind: apiKeyAuth ? "api_key" : "subscription_oauth",

@@ -126,7 +126,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
         await registry.update(change);
         // A concurrent revision may include other devices. Adopt it through
         // the regular directory refresh after this binding change finishes.
-        refreshBindingsInBackground();
+        void refreshBindingsInBackground();
       }),
     async saveBinding(key, row) {
       const known = connections?.hosts.find(({ binding }) => binding.hostId === key);

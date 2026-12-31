@@ -531,6 +531,7 @@ function reversesPreview(preview: LiveSpeechWheel | undefined, wheel: LiveSpeech
 
 export interface TurnStartMeta {
   accountAdmission?: AccountAdmission;
+  peerAssignmentId?: string;
   accountTransferCommandId?: string;
   /** Answering one message does not dismiss the other questions on the same thread. */
   messageReply?: boolean;

@@ -812,6 +812,7 @@ export type AccountAdmission = ((
   pending: CarriedContextBundle | null,
 ) => boolean) & {
   provenance?: true;
+  peerAssignmentId?: string;
   poolClaim?: Pick<NonNullable<Turn["poolRecovery"]>, "poolId" | "poolRevision" | "memberId" | "memberRevision">;
 };
 
@@ -912,6 +913,8 @@ export function admitAccount(
     if (!source) return false;
     return digest(sources(ctx.repo, ctx.executors, source, pending.upToTurnId, visible)) === manifest;
   };
+  if (meta?.peerAssignmentId && meta.peerAssignmentId === command.assignmentId && !caller && !request)
+    accountAdmission.peerAssignmentId = meta.peerAssignmentId;
   return { accountAdmission: withPoolClaim(accountAdmission, target), bundle };
 }
 
@@ -953,7 +956,17 @@ export function verifyAccountAdmission(
     }
     if (!agent.accountHistory && agent.assignmentId) {
       const assignment = repo.assignment?.(agent.assignmentId);
-      if (!assignment || !route) return false;
+      if (!route) return false;
+      // A peer keeps the assignment on the sending Host. Accept only the
+      // original, authorized first input and recheck the exact launch route.
+      if (!assignment)
+        return (
+          admission?.peerAssignmentId === agent.assignmentId &&
+          !pending &&
+          !agent.forkOf &&
+          !agent.pendingNativeFork &&
+          admission(agent, launch, null)
+        );
       const context = assignment.context;
       const related = new Set<string>();
       if (

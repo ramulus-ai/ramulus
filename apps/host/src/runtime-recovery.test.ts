@@ -1439,7 +1439,7 @@ it("persists structured error diagnostics, live retryNotice lifecycle, failed tu
   const session2 = await scoped.waitForSend(1);
   expect(session2.options.env?.OPENAI_API_KEY).toBe("synthetic-override-credential");
   await expect.poll(() => host.repo.latestTurn(scopedId)?.accountAttempts?.at(-1)?.outcome).toBe("accepted");
-  session2.emit({ type: "error", code: "auth_required", message: "Invalid override key", retryable: false });
+  session2.emit({ type: "error", code: "auth_required", message: "Invalid API key", retryable: false });
   await expect
     .poll(() => host.repo.latestTurn(scopedId)?.accountAttempts?.at(-1))
     .toMatchObject({

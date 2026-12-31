@@ -1,5 +1,13 @@
 import type { Agent, ExecutorAuthInfo, Turn } from "@ramulus/core";
 import { accountHash, accountIdentity } from "../application/agents/account-target.ts";
+import { createControlledAdapter } from "./controlled-adapter.ts";
+
+export function createHandoffAdapter(id = "fake") {
+  const adapter = createControlledAdapter(id);
+  const probe = adapter.probe;
+  adapter.probe = async (...args) => ({ ...(await probe(...args)), auth: handoffAccount(adapter.id).auth });
+  return adapter;
+}
 
 /** A single synthetic identity shared by adapters exercising fork and switch controls. */
 export function handoffAccount(executor: string, workspaceAccountId = "workspace-1") {

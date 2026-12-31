@@ -1505,6 +1505,27 @@ describe("carried first message", () => {
     expect(worker.steered).toHaveLength(0);
   });
 
+  it("binds a remote assignment to the admitted first dispatch, account and receiving Agent", async () => {
+    const { host, repo, run, finish, create, profile } = await fixture();
+    const a = await profile("A");
+    const b = await profile("B");
+    const command = create({ authBindingOverride: fixed(a) });
+    const id = await finish(await run(command));
+    const child = { ...repo.agent(id)!, id: "child", assignmentId: "remote", accountHistory: undefined };
+    const launch = host.authResolver.resolveForAgent(child, null);
+    const input = { ...command, assignmentId: child.assignmentId, pairedDispatch: true };
+    const local = admitAccount(host, child, input, Date.now(), null).accountAdmission;
+    const remote = admitAccount(host, child, input, Date.now(), null, { peerAssignmentId: "remote" }).accountAdmission;
+    expect(verifyAccountAdmission(repo, host.executors, child, launch, local)).toBe(false);
+    expect(verifyAccountAdmission(repo, host.executors, child, launch, remote)).toBe(true);
+    expect(verifyAccountAdmission(repo, host.executors, { ...child, assignmentId: "other" }, launch, remote)).toBe(
+      false,
+    );
+    expect(verifyAccountAdmission(repo, host.executors, { ...child, id: "other" }, launch, remote)).toBe(false);
+    const other = host.authResolver.resolveForAgent({ ...child, authBindingOverride: fixed(b) }, null);
+    expect(verifyAccountAdmission(repo, host.executors, child, other, remote)).toBe(false);
+  });
+
   it("rechecks the sending account for a delegated context and a queued handoff with no interactive receipt", async () => {
     const { host, repo, run, finish, create, profile } = await fixture();
     const a = await profile("Source");

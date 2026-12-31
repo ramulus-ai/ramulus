@@ -708,6 +708,7 @@ describe("RamulusAccountCard", () => {
 
   it("does not turn a failed directory read into an offline verdict for cached Hosts", async () => {
     saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://example.invalid" });
+    resetCloudAccountStateForTest();
     setCloudDirectoryHostsSnapshot([
       {
         hostId: "studio",

@@ -109,6 +109,7 @@ async function mount(mode: ComputerLiveSubMode = "act", create = false) {
   await waitFor(() => expect(current.ready).toBe(true));
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   return {
+    host,
     session,
     command,
     recover,
@@ -554,6 +555,8 @@ describe("Standard Live microphone with useLiveTask", () => {
 
   it("uses the original receipt to settle an uncertain preview without resending or losing a subsequent correction", async () => {
     const task = await mount();
+    const originalScope = task.host.scopeForResource?.(task.session.agentId!);
+    expect(originalScope).toBeTruthy();
     task.command.mockRejectedValueOnce(new Error("lost response"));
     task.preview("打开设置");
     await tick();
@@ -583,6 +586,8 @@ describe("Standard Live microphone with useLiveTask", () => {
           commandId: task.id(),
           computerLiveRunId: task.loop.liveRunId,
         }),
+        undefined,
+        originalScope,
       );
     }
     expect(task.field().value).toBe("返回");

@@ -296,6 +296,7 @@ import { isInternalRelayWebhookRequest, markInternalRelayWebhookRequest } from "
 import { RemoteAccessError } from "./connections/remote-access.ts";
 import {
   allowsCommand,
+  allowsPeerDispatchWorkspace,
   permissionConfirmationVisible,
   scopePermissionSettings,
   scopeSnapshot,
@@ -8600,6 +8601,14 @@ export function createApp(
                   workspaceIds: grant.workspaceIds,
                   capabilities: grant.capabilities,
                   deviceGrant: grant,
+                  ...(parsed.data.type === "agent.create" &&
+                  parsed.data.assignmentId &&
+                  parsed.data.coordinationId &&
+                  !parsed.data.parentId &&
+                  !parsed.data.carriedContext &&
+                  allowsPeerDispatchWorkspace(host, grant, parsed.data.workspaceId)
+                    ? { peerAssignmentId: parsed.data.assignmentId }
+                    : {}),
                 }
               : {}),
             ...(agentPrincipal ? { agentPrincipal } : {}),

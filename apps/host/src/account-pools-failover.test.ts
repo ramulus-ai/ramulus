@@ -1784,7 +1784,7 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
     const resumed = await adapter.waitForSend(3);
     expect(resumed.options.env?.CODEX_HOME).toBe(profiles[1]?.directory);
     expect(host.repo.latestTurn(agentId)?.poolRecovery?.triedMemberIds).toHaveLength(1);
-    resumed.emit({ type: "error", code: "billing_required", message: "Account limit", retryable: false });
+    resumed.emit({ type: "error", code: "billing_required", message: "Insufficient credits", retryable: false });
     await waitUntil(() => host.repo.agent(agentId)?.state === "failed" || adapter.sessions.length > 3);
     expect(adapter.sessions).toHaveLength(3);
     expect(host.repo.agent(agentId)?.poolLease?.switchCount).toBe(1);

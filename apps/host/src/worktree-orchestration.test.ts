@@ -9,9 +9,9 @@ import { assertForkIdentity } from "./application/agents/account-handoff.ts";
 import { resolveForkPlan } from "./application/agents/fork.ts";
 import { CommandError } from "./application/command-error.ts";
 import { createHost, type HostInstance } from "./host.ts";
+import { hostText } from "./i18n.ts";
 import { createApp } from "./server.ts";
-import { createControlledAdapter } from "./testing/controlled-adapter.ts";
-import { handoffAccount } from "./testing/handoff-account.ts";
+import { createHandoffAdapter, handoffAccount } from "./testing/handoff-account.ts";
 import { removeGitWorktree } from "./workspace/worktree.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -38,13 +38,6 @@ function git(cwd: string, args: string[]) {
   });
 }
 
-function createOrchestrationAdapter() {
-  const adapter = createControlledAdapter();
-  const probe = adapter.probe;
-  adapter.probe = async (...args) => ({ ...(await probe(...args)), auth: handoffAccount(adapter.id).auth });
-  return adapter;
-}
-
 async function setupHostWithGitRepo() {
   const root = mkdtempSync(join(tmpdir(), "ramulus-m1-"));
   const dataDir = join(root, "data");
@@ -59,7 +52,7 @@ async function setupHostWithGitRepo() {
   git(repoDir, ["add", "."]);
   git(repoDir, ["commit", "-m", "initial commit"]);
 
-  const adapter = createOrchestrationAdapter();
+  const adapter = createHandoffAdapter();
   const host: HostInstance = createHost(
     {
       host: "127.0.0.1",
@@ -752,7 +745,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     const report = await child.report();
     expect(host.repo.assignment(child.id)?.parentWake).toBe("pending");
     await host.close();
-    const adapter = createOrchestrationAdapter();
+    const adapter = createHandoffAdapter();
     const home = join(root, "home");
     const reopened = createHost(
       {
@@ -1448,7 +1441,9 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     childASession.emit({ type: "error", code: "transport_lost", message: "Child process crashed", retryable: true });
 
     await expect.poll(() => host.repo.assignment(asgnA)?.status).toBe("unknown");
-    expect(host.repo.assignment(asgnA)?.reason).toContain("Child process crashed");
+    expect(host.repo.assignment(asgnA)?.reason).toBe(
+      hostText("Connection to the Agent was lost", "与智能体的连接已断开"),
+    );
     expect(host.repo.assignment(asgnB)?.status).toBe("blocked");
     expect(host.repo.assignment(asgnB)?.reason).toContain("Explore module");
     // Parent delegation card updated IN PLACE (still exactly 1 item per assignment)
@@ -1534,7 +1529,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
 
     // Close Host while C is still running, then reopen a fresh Host on the same dataDir
     await host.close();
-    const adapter2 = createOrchestrationAdapter();
+    const adapter2 = createHandoffAdapter();
     const reopened = createHost(
       {
         host: "127.0.0.1",
@@ -2364,7 +2359,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
         personalDir: join(root, "home", "personal"),
         webDist: null,
       },
-      { adapters: [createOrchestrationAdapter()], probeOnStart: false },
+      { adapters: [createHandoffAdapter()], probeOnStart: false },
     );
     cleanups.push(async () => {
       await reopened.close();
