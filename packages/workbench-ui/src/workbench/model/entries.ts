@@ -368,25 +368,69 @@ const diffStatsCache = new WeakMap<FileDiff, DiffStats>();
 export function diffCounts(d: FileDiff): DiffStats {
   const cached = diffStatsCache.get(d);
   if (cached) return cached;
-  const { addedLines, removedLines } = computeFileDiffLineStats(d);
-  const result = { add: addedLines, del: removedLines };
+  const { addedLines: add, removedLines: del } = computeFileDiffLineStats(d);
+  const result = { add, del };
   diffStatsCache.set(d, result);
   return result;
 }
 
+const diffTotalsCache = new WeakMap<readonly FileDiff[], DiffStats>();
+
+/** Reuse immutable MultiEdit and nested call results across live ticks and group headers. */
+export function sumDiffCounts(diffs: readonly FileDiff[]): DiffStats {
+  if (!diffs.length) return EMPTY_STATS.diffStats;
+  if (diffs.length === 1 && diffs[0]) return diffCounts(diffs[0]);
+  const cached = diffTotalsCache.get(diffs);
+  if (cached) return cached;
+  let add = 0;
+  let del = 0;
+  for (const diff of diffs) {
+    const counts = diffCounts(diff);
+    add += counts.add;
+    del += counts.del;
+  }
+  const result = { add, del };
+  diffTotalsCache.set(diffs, result);
+  return result;
+}
+
+/** Native previews can precede approval. Pi containers retain edits from successful nested calls. */
+function appliedDiffs(item: ToolCallItem): readonly FileDiff[] | null {
+  if (!item.diffs.length) return null;
+  if (item.status === "completed") return item.diffs;
+  const wrote = item.nestedCalls?.some(
+    (call) => call.status === "completed" && (call.toolKind === "edit" || call.toolKind === "write"),
+  );
+  return wrote ? item.diffs : null;
+}
+
+export function toolDiffCounts(item: ToolCallItem): DiffStats {
+  const diffs = appliedDiffs(item);
+  return diffs ? sumDiffCounts(diffs) : EMPTY_STATS.diffStats;
+}
+
 export function summarizeToolCalls(items: readonly ToolCallItem[]): WorkStats {
   const counts = new Map<ToolKind, number>();
+  let editedPaths: Set<string> | undefined;
   let add = 0;
   let del = 0;
   for (const t of items) {
     const kind: ToolKind = t.diffs.length && (t.toolKind === "other" || t.toolKind === "write") ? "edit" : t.toolKind;
-    counts.set(kind, (counts.get(kind) ?? 0) + 1);
-    for (const d of t.diffs) {
-      const c = diffCounts(d);
-      add += c.add;
-      del += c.del;
+    const diffs = appliedDiffs(t);
+    // One call can touch several files, and several calls can edit the same file.
+    // Keep the per-call fallback for successful providers without diff paths.
+    if (kind === "edit" && diffs) {
+      editedPaths ??= new Set();
+      for (const diff of diffs) editedPaths.add(diff.path);
+    } else if ((kind !== "edit" && kind !== "write") || t.status === "completed") {
+      counts.set(kind, (counts.get(kind) ?? 0) + 1);
     }
+    if (!diffs) continue;
+    const stats = sumDiffCounts(diffs);
+    add += stats.add;
+    del += stats.del;
   }
+  if (editedPaths) counts.set("edit", (counts.get("edit") ?? 0) + editedPaths.size);
   const ordered: VerbCount[] = [];
   for (const k of TOOL_ORDER) {
     const n = counts.get(k);

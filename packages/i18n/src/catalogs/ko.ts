@@ -1337,6 +1337,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "tool.exitCompact": "종료 {code}",
   "tool.process": "작업 과정",
   "tool.openDiff": "전체 diff 열기",
+  "tool.diffTotals": "도구가 추가하거나 삭제한 줄 수입니다. 같은 줄을 여러 번 수정하면 각각 집계합니다.",
   "tool.diffTruncated": "Diff 잘림",
   "tool.codemode.label": "코드 모드",
   "tool.codemode.calls": "{n}회 호출",

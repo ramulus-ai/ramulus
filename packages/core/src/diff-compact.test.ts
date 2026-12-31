@@ -15,7 +15,125 @@ import {
   stripRedundantEditToolInput,
 } from "./diff-compact.ts";
 import type { ItemOf } from "./items.ts";
+import { diffLineRanges } from "./line-diff.ts";
 import type { Agent } from "./model.ts";
+
+describe("file line counts", () => {
+  it.each([
+    [null, "one\ntwo\n", 2, 0],
+    ["", "one", 1, 0],
+    ["\n\n", "", 0, 2],
+    ["same\r\n", "same", 0, 0],
+    ["a\r\nb\r\nc\r\n", "a\nB\nc\n", 1, 1],
+    ["a\nb\na\n", "a\na\nb\n", 1, 1],
+    ["a\nb\nc", "a\nb\n\nc", 1, 0],
+  ] as const)("compares %j with %j as ordered logical lines", (oldText, newText, addedLines, removedLines) => {
+    const diff = { path: "x", oldText, newText };
+    expect(computeFileDiffLineStats(diff)).toEqual({ addedLines, removedLines });
+    const compact = compactFileDiff(diff, { inlineMaxChars: 0 });
+    expect(computeFileDiffLineStats(compact)).toEqual({ addedLines, removedLines });
+    expect(computeFileDiffLineStats({ path: "x", oldText: null, newText: "", patch: compact.patch ?? null })).toEqual({
+      addedLines,
+      removedLines,
+    });
+  });
+
+  it("distinguishes file headers from source lines beginning with + or -", () => {
+    const diff = { path: "a", oldText: null, newText: "" };
+    const body = "--- a/a\r\n+++ b/a\r\n@@ -1 +1 @@\r\n--- old\r\n+++ new\r\n\\ No newline at end of file\r\n";
+    const patch = `${body}diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1,2 @@\n a\n+`;
+    expect(computeFileDiffLineStats({ ...diff, patch })).toEqual({ addedLines: 2, removedLines: 1 });
+    expect(computeFileDiffLineStats({ ...diff, patch: "---old\n+++new\n" })).toEqual({
+      addedLines: 1,
+      removedLines: 1,
+    });
+    expect(computeFileDiffLineStats({ ...diff, patch: "--- src\n+++ dst\n-a\n+b\n+c" })).toEqual({
+      addedLines: 2,
+      removedLines: 1,
+    });
+  });
+
+  it("handles native create/delete bodies and preserves precomputed totals", () => {
+    const diff = { path: "a", oldText: null, newText: "", patch: "let i = 0;\n++i;\n--i;\n" };
+    expect(computeFileDiffLineStats({ ...diff, changeKind: "create" })).toEqual({ addedLines: 3, removedLines: 0 });
+    expect(computeFileDiffLineStats({ ...diff, changeKind: "delete" })).toEqual({ addedLines: 0, removedLines: 3 });
+    expect(computeFileDiffLineStats({ ...diff, addedLines: 0, removedLines: 15 })).toEqual({
+      addedLines: 0,
+      removedLines: 15,
+    });
+  });
+
+  it("ignores binary notices and clipping markers in older create and delete events", () => {
+    const diff = { path: "a", oldText: null, newText: "", changeKind: "create" as const };
+    for (const patch of ["Binary files /dev/null and b/a differ\n", "GIT binary patch\nliteral 123\nA01234"]) {
+      expect(computeFileDiffLineStats({ ...diff, patch })).toEqual({ addedLines: 0, removedLines: 0 });
+    }
+    expect(computeFileDiffLineStats({ ...diff, patch: "first\nsecond\n…[diff truncated]" })).toEqual({
+      addedLines: 2,
+      removedLines: 0,
+    });
+  });
+
+  it("counts every native hunk before clipping, including those beyond the preview", () => {
+    const patch = `@@ -1 +1,9000 @@\n-old\n${"+const a = 0;\n".repeat(9000)}@@ -10 +9009 @@\n-last\n+final`;
+    const diff = compactFileDiff({ path: "a", oldText: null, newText: "", patch });
+    expect(diff.patch).toContain("…[diff truncated]");
+    expect(diff.patch).not.toContain("+final");
+    expect(diff).toMatchObject({ addedLines: 9001, removedLines: 2 });
+    expect(compactFileDiff(diff)).toBe(diff);
+    expect(computeFileDiffLineStats({ ...diff, patch: null })).toEqual({ addedLines: 9001, removedLines: 2 });
+  });
+
+  it("keeps unchanged regions between distant edits beyond the search budget", () => {
+    const lines = Array.from({ length: 5000 }, (_, i) => `row ${i}`);
+    const changed = ["start", ...lines, ...Array<string>(2000).fill("end")];
+    const diff = { path: "large", oldText: lines.join("\n"), newText: changed.join("\n") };
+    expect(computeFileDiffLineStats(diff)).toEqual({ addedLines: 2001, removedLines: 0 });
+    const compact = compactFileDiff(diff, { maxPatchChars: 250 });
+    expect(compact).toMatchObject({ addedLines: 2001, removedLines: 0 });
+    expect(compact.patch).not.toContain("row 2500");
+    expect(compact.patch).toContain("@@ -4998,3 +4999,2003 @@");
+    expect(compact.patch).toContain("…[diff truncated]");
+    expect(compact.patch!.length).toBeLessThanOrEqual(250);
+    expect(compactFileDiff(compact, { maxPatchChars: 250 })).toBe(compact);
+  });
+
+  it("matches an independent longest common subsequence on repeated lines", () => {
+    let seed = 27;
+    const random = (n: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % n;
+    };
+    const sample = () => Array.from({ length: random(22) }, () => String(random(5)));
+    for (let i = 0; i < 160; i++) {
+      const a = sample();
+      const b = sample();
+      const lengths = new Uint32Array(b.length + 1);
+      for (const line of a) {
+        let previous = 0;
+        for (let j = 1; j <= b.length; j++) {
+          const prior = lengths[j]!;
+          lengths[j] = line === b[j - 1] ? previous + 1 : Math.max(prior, lengths[j - 1]!);
+          previous = prior;
+        }
+      }
+      const common = lengths[b.length]!;
+      expect(computeFileDiffLineStats({ path: "a", oldText: a.join("\n"), newText: b.join("\n") })).toEqual({
+        addedLines: b.length - common,
+        removedLines: a.length - common,
+      });
+      // Also force the linear fallback and check that all the untouched spans actually match.
+      let x = 0;
+      let y = 0;
+      for (const change of diffLineRanges(a, b, 1)) {
+        expect(a.slice(x, change.oldStart)).toEqual(b.slice(y, change.newStart));
+        x = change.oldEnd;
+        y = change.newEnd;
+      }
+      expect(a.slice(x)).toEqual(b.slice(y));
+    }
+  });
+});
 
 describe("compactFileDiff & compactToolInput", () => {
   it.each([
@@ -76,7 +194,7 @@ describe("compactFileDiff & compactToolInput", () => {
     expect(created.changeKind).toBe("create");
     expect(created.oldText).toBeNull();
     expect(created.newText).toBe("");
-    expect(created.patch!.length).toBeLessThanOrEqual(MAX_COMPACT_PATCH_CHARS + 32);
+    expect(created.patch!.length).toBeLessThanOrEqual(MAX_COMPACT_PATCH_CHARS);
     expect(created.patch).toContain("@@ -0,0 +1,4000 @@");
     expect(created.patch).toContain("…[diff truncated]");
 

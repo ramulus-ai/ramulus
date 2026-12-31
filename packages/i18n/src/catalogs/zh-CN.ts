@@ -2287,6 +2287,7 @@ export const zhCN = {
   "tool.exitCompact": "exit {code}",
   "tool.process": "工作过程",
   "tool.openDiff": "打开完整对比",
+  "tool.diffTotals": "工具报告的累计增删行数。同一行改动多次会分别计入。",
   "tool.diffTruncated": "差异已截断",
   "tool.codemode.label": "codemode",
   "tool.codemode.calls": "{n} 次调用",

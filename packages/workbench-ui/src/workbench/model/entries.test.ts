@@ -12,6 +12,8 @@ import {
   planProgress,
   sameEntry,
   shouldShowTurnStatus,
+  summarizeToolCalls,
+  toolDiffCounts,
 } from "./entries.ts";
 
 const turn = (
@@ -822,6 +824,74 @@ describe("item → entry mapping", () => {
   it("counts diff lines", () => {
     expect(diffCounts({ path: "a", oldText: "a\nb\nc", newText: "a\nB\nc\nd" })).toEqual({ add: 2, del: 1 });
     expect(diffCounts({ path: "a", oldText: null, newText: "x\ny" })).toEqual({ add: 2, del: 0 });
+  });
+
+  it("counts applied edits once per operation and ignores pending or failed patch previews", () => {
+    const edit = tool("x", "completed", "edit") as ItemOf<"tool_call">;
+    const diffs = [
+      { path: "x", oldText: "a\nb\n", newText: "b\na\n" },
+      { path: "x", oldText: "b\na\n", newText: "a\nb\n" },
+    ];
+    const finished = { ...edit, diffs };
+    const pending = { ...finished, id: "next", callId: "c-next", status: "running" as const };
+    const failed = { ...finished, id: "failed", callId: "c-failed", status: "failed" as const };
+    expect(summarizeToolCalls([finished, pending, failed])).toMatchObject({
+      counts: [{ kind: "edit", n: 1 }],
+      stepCount: 3,
+      diffStats: { add: 2, del: 2 },
+    });
+    expect(summarizeToolCalls([pending, failed])).toEqual({
+      counts: [],
+      stepCount: 2,
+      diffStats: { add: 0, del: 0 },
+    });
+    expect(toolDiffCounts({ ...pending, status: "completed" })).toBe(toolDiffCounts(finished));
+    expect(toolDiffCounts({ ...finished, diffs: [diffs[0]!] })).toEqual({ add: 1, del: 1 });
+    expect(
+      toolDiffCounts({
+        ...failed,
+        nestedCalls: [{ id: "nested", name: "read", toolKind: "read", status: "completed" }],
+      }),
+    ).toEqual({ add: 0, del: 0 });
+    expect(
+      toolDiffCounts({
+        ...failed,
+        nestedCalls: [{ id: "nested", name: "edit", toolKind: "edit", status: "completed" }],
+      }),
+    ).toEqual({ add: 2, del: 2 });
+  });
+
+  it("counts distinct reported files, all applied changes and every attempted step separately", () => {
+    const edit = tool("x", "completed", "edit") as ItemOf<"tool_call">;
+    const a = { path: "a", oldText: "x", newText: "y" };
+    const b = { ...a, path: "b" };
+    const c = { ...a, path: "c" };
+    const batch = { ...edit, diffs: [a, b, c] };
+    expect(summarizeToolCalls([batch, { ...edit, toolKind: "write", diffs: [a] }])).toEqual({
+      counts: [{ kind: "edit", n: 3 }],
+      stepCount: 2,
+      diffStats: { add: 4, del: 4 },
+    });
+    expect(summarizeToolCalls([edit]).counts).toEqual([{ kind: "edit", n: 1 }]);
+  });
+
+  it("keeps compact and expanded tool totals consistent across the live row and grouped steps", () => {
+    const edit = tool("x", "completed", "edit") as ItemOf<"tool_call">;
+    const snapshot = { path: "x", oldText: null, newText: "a\nb\n" };
+    const compact = { ...snapshot, newText: "", addedLines: 2, removedLines: 0 };
+    for (const diff of [compact, snapshot]) {
+      const entries = buildEntries(
+        [turn("x", 1, "running")],
+        [user("x"), { ...edit, diffs: [diff] }, tool("x", "running", "read")],
+      );
+      const stats = entries.flatMap((entry) =>
+        entry.k === "process" || entry.k === "live" ? [entry.stats.diffStats] : [],
+      );
+      expect(stats).toEqual([
+        { add: 2, del: 0 },
+        { add: 2, del: 0 },
+      ]);
+    }
   });
 
   it("suppresses duplicate turnEnd and prose TurnStatus when a failed turn already has an error card", () => {

@@ -2861,17 +2861,15 @@ button.compact-pill:active {
 .tool-background[data-live="true"] {
   color: var(--status-running);
 }
-.tool .tm {
+.tool .tool-status {
   font: var(--text-caption) var(--font-mono);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--secondary);
   flex: none;
   margin-left: auto;
 }
-.tool .tm.ok {
-  color: var(--status-accepted);
-}
-.tool .tm.bad {
+.tool .tool-status.bad {
   color: var(--status-error);
   font-weight: 500;
 }
@@ -3028,7 +3026,7 @@ button.compact-pill:active {
   background: color-mix(in oklab, var(--status-running) 12%, transparent);
 }
 .cm-row .cm-head-diff,
-.cm-row .tm {
+.cm-row .tool-status {
   margin-left: 0;
 }
 .cm-live-peek {
@@ -3970,6 +3968,7 @@ button.compact-pill:active {
 }
 .live .live-activity > b {
   flex: none;
+  max-width: 100%;
 }
 /* Retire stale nested calls and closing dock content with their owner. */
 .cm-wrap:not([data-status="running"]),
@@ -4027,18 +4026,13 @@ section[data-activity="closing"] {
 }
 .live .el {
   flex: none;
+  min-width: 3ch;
+  text-align: end;
   white-space: nowrap;
   color: var(--secondary);
   font-size: var(--text-caption);
   font-variant-numeric: tabular-nums;
   line-height: 16px;
-}
-.live[data-kind="replying"] {
-  gap: 4px;
-  font-size: var(--text-caption);
-}
-.live[data-kind="replying"] b {
-  color: var(--secondary);
 }
 .live[data-s="waiting"] .live-mark,
 .live[data-kind="retrying"] .live-mark {
@@ -4381,7 +4375,7 @@ section[data-activity="closing"] {
     opacity: 1;
   }
 }
-.tool .tm.run {
+.tool .tool-status.run {
   color: var(--status-running);
 }
 .tool-tail {

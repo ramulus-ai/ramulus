@@ -3126,7 +3126,7 @@ export function HostConnections({
               </button>
             ) : null}
             {remote ? (
-              <button type="button" className="btn sm primary" onClick={openAdd}>
+              <button type="button" className="btn sm primary host-connect-cta" onClick={openAdd}>
                 <Icon name={api.platform.device?.scanQrCode ? "camera" : "plus"} cls="xs" />
                 <span>{t(isRemoteOnly ? "mob.addHost" : "host.connectRemote")}</span>
               </button>
@@ -3362,7 +3362,15 @@ export function HostConnections({
             })}
           </div>
         ) : (
-          <div className="set-empty-card">{t(remote ? "host.noRemote" : "peers.empty")}</div>
+          <div className="host-empty-state" role="status">
+            <span className="host-empty-state-mark" aria-hidden="true">
+              <Icon name={remote ? "server" : "user"} cls="md" />
+            </span>
+            <div className="host-empty-state-copy">
+              <strong>{t(remote ? "host.noRemote" : "peers.empty")}</strong>
+              {remote ? <span>{t("host.connectionsLead")}</span> : null}
+            </div>
+          </div>
         )}
 
         {sharing ? (
@@ -3384,7 +3392,15 @@ export function HostConnections({
 
         {!isRemoteOnly && peerApi && localLive ? (
           <div className="host-fleet-foot">
-            <span className="set-sub">{t("host.peerSummaryHint")}</span>
+            <div className="host-fleet-foot-copy">
+              <span className="host-fleet-foot-icon" aria-hidden="true">
+                <Icon name="arrowR" cls="xs" />
+              </span>
+              <span className="host-fleet-foot-body">
+                <b>{t("host.cap.dispatch")}</b>
+                <span className="set-sub">{t("host.peerSummaryHint")}</span>
+              </span>
+            </div>
             <button type="button" className="btn xs ghost" onClick={openAddDispatchPeer}>
               <Icon name="plus" cls="xs" />
               <span>{t("host.addDispatchOnlyPeer")}</span>
