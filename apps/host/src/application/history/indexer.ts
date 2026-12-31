@@ -25,6 +25,8 @@ const CARRIED_CONTEXT_AUX_MAX_CHARS = 1_536;
 const MESSAGE_MAX_CHARS = 32 * 1024;
 const REINDEX_CHUNK_SIZE = 200;
 const REINDEX_SLICE_MS = 20;
+const BUSY_REINDEX_SLICE_MS = 5;
+const BUSY_REINDEX_ROWS = 32;
 
 function hashIndexedText(title: string, meta: string, content: string, aux: string): string {
   // Fast non-cryptographic 64-bit pair (two FNV-1a lanes) for O(1) unchanged-doc detection without storing full bodies.
@@ -519,6 +521,7 @@ export interface ConversationSearchIndexerOptions {
     probe: (signal: AbortSignal) => Promise<FtsRepair | null>;
   };
   hasInteractiveWork?: () => boolean;
+  withBlockingCall?: <T>(label: string, fn: () => T) => T;
   onIndexHealth?: (event: { code: "fts_error" | "fts_repaired" | "fts_repair_failed"; detail: string }) => void;
 }
 
@@ -536,6 +539,7 @@ export class ConversationSearchIndexer {
   private readonly now: () => number;
   private readonly fts?: ConversationSearchIndexerOptions["fts"];
   private readonly hasInteractiveWork: () => boolean;
+  private readonly withBlockingCall: NonNullable<ConversationSearchIndexerOptions["withBlockingCall"]>;
   private integrityCheck: { controller: AbortController; retry: boolean } | null = null;
   private readonly onIndexHealth?: ConversationSearchIndexerOptions["onIndexHealth"];
   private reindexing = false;
@@ -571,6 +575,7 @@ export class ConversationSearchIndexer {
     this.now = options.now ?? Date.now;
     this.fts = options.fts;
     this.hasInteractiveWork = options.hasInteractiveWork ?? (() => false);
+    this.withBlockingCall = options.withBlockingCall ?? ((_, fn) => fn());
     this.onIndexHealth = options.onIndexHealth;
     try {
       this.purgePermissionRequestDocs();
@@ -1065,25 +1070,28 @@ export class ConversationSearchIndexer {
         this.agentMetaFingerprints.clear();
 
         // Reset FTS index and rebuild promoted agent summary columns atomically.
-        this.db.transaction(() => {
-          // A restart between batches must resume even if all remaining row counts agree.
-          this.repo.setKv("history_reindex_needed", 1, this.now());
-          this.repo.deleteKv(FTS_VERIFIED_AT);
-          this.repo.deleteKv(FTS_MISSED_WRITES);
-          repair?.prepare();
-          this.db.stmt("INSERT INTO conv_fts(conv_fts) VALUES('delete-all')").run();
-          this.db.stmt("INSERT INTO conv_fts_aux(conv_fts_aux) VALUES('delete-all')").run();
-          this.db.stmt("DELETE FROM conv_fts_docs").run();
-          this.db
-            .stmt(
-              `UPDATE agents SET
+        this.withBlockingCall(
+          "history.reindex.reset",
+          this.db.transaction(() => {
+            // A restart between batches must resume even if all remaining row counts agree.
+            this.repo.setKv("history_reindex_needed", 1, this.now());
+            this.repo.deleteKv(FTS_VERIFIED_AT);
+            this.repo.deleteKv(FTS_MISSED_WRITES);
+            repair?.prepare();
+            this.db.stmt("INSERT INTO conv_fts(conv_fts) VALUES('delete-all')").run();
+            this.db.stmt("INSERT INTO conv_fts_aux(conv_fts_aux) VALUES('delete-all')").run();
+            this.db.stmt("DELETE FROM conv_fts_docs").run();
+            this.db
+              .stmt(
+                `UPDATE agents SET
                  turn_count = COALESCE((SELECT MAX(idx) FROM turns WHERE turns.agent_id = agents.id AND turns.idx > 0), 0),
                  has_diff = 0,
                  has_error = 0,
                  modified_files = NULL`,
-            )
-            .run();
-        })();
+              )
+              .run();
+          }),
+        );
 
         const agents = this.db.stmt<[number, number], { rowid: number; id: string }>(
           "SELECT rowid, id FROM agents WHERE rowid > ? ORDER BY rowid LIMIT ?",
@@ -1162,14 +1170,17 @@ export class ConversationSearchIndexer {
         );
 
         if (!this.disposed) {
-          this.db.transaction(() => {
-            const setFilesStmt = this.db.stmt<[string, string]>("UPDATE agents SET modified_files = ? WHERE id = ?");
-            for (const [aid, files] of modifiedFilesByAgent) {
-              if (files.length > 0) setFilesStmt.run(JSON.stringify(files), aid);
-            }
-            this.repo.deleteKv("history_reindex_needed");
-            if (!this.lastError) this.repo.setKv(FTS_VERIFIED_AT, this.now());
-          })();
+          this.withBlockingCall(
+            "history.reindex.finish",
+            this.db.transaction(() => {
+              const setFilesStmt = this.db.stmt<[string, string]>("UPDATE agents SET modified_files = ? WHERE id = ?");
+              for (const [aid, files] of modifiedFilesByAgent) {
+                if (files.length > 0) setFilesStmt.run(JSON.stringify(files), aid);
+              }
+              this.repo.deleteKv("history_reindex_needed");
+              if (!this.lastError) this.repo.setKv(FTS_VERIFIED_AT, this.now());
+            }),
+          );
           this.lastReindexAt = this.now();
         }
         return indexedCount;
@@ -1214,13 +1225,15 @@ export class ConversationSearchIndexer {
       return processed;
     });
     while (!this.disposed) {
-      const deadline = performance.now() + REINDEX_SLICE_MS;
-      const rows = read(after, limit);
+      const busy = this.hasInteractiveWork();
+      const deadline = performance.now() + (busy ? BUSY_REINDEX_SLICE_MS : REINDEX_SLICE_MS);
+      const pageSize = busy ? Math.min(limit, BUSY_REINDEX_ROWS) : limit;
+      const rows = this.withBlockingCall("history.reindex.read", () => read(after, pageSize));
       if (!rows.length) break;
-      const processed = write(rows, deadline);
+      const processed = this.withBlockingCall("history.reindex.write", () => write(rows, deadline));
       // Resume from the last committed row. Re-read the tail after yielding so
       // an edit or deletion during the yield cannot be overwritten by stale data.
-      if (processed === rows.length && rows.length < limit) break;
+      if (processed === rows.length && rows.length < pageSize) break;
       limit = Math.min(REINDEX_CHUNK_SIZE, processed * 2);
       await new Promise<void>((resolve) => setImmediate(resolve));
     }

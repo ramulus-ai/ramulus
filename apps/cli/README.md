@@ -192,7 +192,7 @@ The Ramulus CLI uses the Client SDK for Host operations.
 | `pnpm ramulus agents`          | List executors and their readiness on the selected Host.                         |
 | `pnpm ramulus projects`        | Show the selected Host's Project, Workspace and Agent tree.                      |
 | `pnpm ramulus extensions`      | Show the selected Host's registered extensions and readiness.                    |
-| `pnpm ramulus host pair`       | Generate a one-time link for a Web/H5 browser on the local Host.                 |
+| `pnpm ramulus host pair`       | Create Web/H5 links, skipping failed Tailscale HTTPS routes.                 |
 | `pnpm ramulus voice status`    | Show the Host's speech provider, active model, and vocabulary count.              |
 | `pnpm ramulus voice terms`     | List or maintain the Host speech vocabulary.                                    |
 

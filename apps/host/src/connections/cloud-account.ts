@@ -490,10 +490,10 @@ export class CloudAccountService {
     return parsed.data;
   }
 
-  private async ensureFreshAccessToken(origin: string): Promise<string> {
+  private async ensureFreshAccessToken(origin: string, rejectedAccess?: string): Promise<string> {
     const access = this.readAccessToken();
     const expiresAt = this.readAccessExpiresAt();
-    if (access && expiresAt > this.now() + ACCESS_REFRESH_MARGIN_MS) {
+    if (access && access !== rejectedAccess && expiresAt > this.now() + ACCESS_REFRESH_MARGIN_MS) {
       return access;
     }
     const refresh = this.readRefreshToken();
@@ -1059,31 +1059,52 @@ export class CloudAccountService {
     const row = this.readRow();
     if (!row) return false;
     try {
+      const cached = this.readAccessToken();
       const token = await this.ensureFreshAccessToken(row.control_plane_origin);
       if (stale()) return false;
-      phase = "directory";
-      const telemetry = this.getTelemetry();
-      const res = await this.requestJson<{ ok?: boolean; lastSeenAt?: number }>(
-        `${row.control_plane_origin}/v1/hosts/${encodeURIComponent(this.identity.identity.hostId)}/heartbeat`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            "content-type": "application/json",
+      const post = (access: string) => {
+        phase = "directory";
+        const telemetry = this.getTelemetry();
+        return this.requestJson<{ ok?: boolean; lastSeenAt?: number }>(
+          `${row.control_plane_origin}/v1/hosts/${encodeURIComponent(this.identity.identity.hostId)}/heartbeat`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${access}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              name: this.hostName,
+              version: this.hostVersion,
+              dataEpoch: this.identity.identity.dataEpoch,
+              routes: this.getRoutes(),
+              relayEdge: this.getRelayEdge(),
+              online,
+              activeAgentCount: telemetry.activeAgentCount,
+              pendingApprovalCount: telemetry.pendingApprovalCount,
+            }),
           },
-          body: JSON.stringify({
-            name: this.hostName,
-            version: this.hostVersion,
-            dataEpoch: this.identity.identity.dataEpoch,
-            routes: this.getRoutes(),
-            relayEdge: this.getRelayEdge(),
-            online,
-            activeAgentCount: telemetry.activeAgentCount,
-            pendingApprovalCount: telemetry.pendingApprovalCount,
-          }),
-        },
-      );
+        );
+      };
+      let res = await post(token);
       if (stale()) return false;
+      // A directory can reject an access token before its local expiry. Reuse
+      // any concurrent rotation. Never refresh a fresh rejection in a loop.
+      if (
+        online &&
+        res.status === 401 &&
+        token === cached &&
+        previousFailure !== "sign_in" &&
+        this.readRefreshToken()
+      ) {
+        phase = "session";
+        const renewed = await this.ensureFreshAccessToken(row.control_plane_origin, token);
+        if (stale()) return false;
+        if (renewed !== token) {
+          res = await post(renewed);
+          if (stale()) return false;
+        }
+      }
       if (res.data?.ok) {
         if (previousFailure) console.info("[cloud] Host heartbeat recovered");
         this.heartbeatFailure = undefined;

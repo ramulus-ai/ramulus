@@ -708,6 +708,36 @@ describe("RemoteAccessCard, StepUpUnlockCard & WebLanQrPairCard", () => {
     expect(await screen.findByText("Relay configured")).toBeTruthy();
   });
 
+  it("labels direct IP separately and keeps the broken HTTPS address editable on recheck", async () => {
+    const status = makeRemoteStatus();
+    const origin = "https://studio.tail-example.ts.net:8444";
+    status.config.tailscaleOrigin = origin;
+    status.lan.lanIps = ["100.80.20.1"];
+    status.lan.lanActive = true;
+    status.lan.suggestedHttpUrls = ["http://100.80.20.1:4317"];
+    status.tailscale = {
+      installed: true,
+      running: true,
+      dnsName: "studio.tail-example.ts.net",
+      suggestedOrigin: null,
+      httpsServeActive: false,
+      serveIssue: "mismatch",
+    };
+    const getRemoteAccess = vi.fn(async () => status);
+    render(
+      <Harness clientPatch={{ getRemoteAccess }}>
+        <RemoteAccessCard />
+      </Harness>,
+    );
+    expect(await screen.findByText("Direct IP")).toBeTruthy();
+    fireEvent.click(screen.getByText("Advanced network"));
+    expect(screen.getByText(/saved HTTPS rule has changed/)).toBeTruthy();
+    expect(screen.getByDisplayValue(origin)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Enable Tailscale HTTPS" })).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Refresh" }).at(-1) as HTMLElement);
+    await waitFor(() => expect(getRemoteAccess).toHaveBeenCalledWith(undefined, { fresh: true }));
+  });
+
   it("shows Tailscale HTTPS Serve command and 1-click enable inside Advanced network when Tailscale is running without Serve", async () => {
     let currentStatus = makeRemoteStatus({
       tailscale: {
