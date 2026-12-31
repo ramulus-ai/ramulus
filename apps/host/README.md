@@ -4,6 +4,8 @@
 
 Ramulus plugins are experimental in Nightly, development and private preview builds. Stable and Beta omit plugin discovery, read APIs, event subscriptions, commands and automatic task recovery. A different client or launch environment cannot enable them. Library still manages native Agent bundles on all channels.
 
+The Host snapshot advertises `plugin-script-loader-v1` in `compatibility.features` when a script runtime or loader is configured. Clients can use this hint without starting the runtime. The plugin capabilities endpoint still checks readiness and caller access.
+
 The [plugin catalog](src/application/plugins/catalog.ts) derives `authoring.update` from the editable original’s current `sourceOrigin` after verifying the installed revision. It checks ownership, write access, safe mode and source support. The configured team directory must match the saved source ID. Details read local metadata without checking upstream. Copies can retain credit without inheriting an update link.
 
 The Host rechecks the caller after a shared runtime probe. During [personal sync](src/application/plugins/sync.ts), it also checks that the GitHub CLI credential still matches before returning private results or saving a binding or import. A login change after dispatch leaves the write outcome unknown. Check the remote history before retrying.

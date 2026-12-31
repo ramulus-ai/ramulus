@@ -3037,6 +3037,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         "companion-model-pins-v1",
         "settings-v1",
         ...(pluginPreview ? ["plugins-v1", "plugin-activity-hints-v1"] : []),
+        // Discovery only. Runtime readiness and caller access still come from plugin capabilities.
+        ...(pluginPreview && (load || options.pluginScripts) ? ["plugin-script-loader-v1"] : []),
       ],
     },
     ...(config.buildSha ? { buildSha: config.buildSha } : {}),

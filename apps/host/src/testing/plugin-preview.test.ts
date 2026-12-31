@@ -35,6 +35,7 @@ it("keeps plugin requests and recovery off in a non-preview Host even when a cli
       expect(features).toContain("settings-v1");
       expect(features).not.toContain("plugins-v1");
       expect(features).not.toContain("plugin-activity-hints-v1");
+      expect(features).not.toContain("plugin-script-loader-v1");
       expect(recover).not.toHaveBeenCalled();
       for (const path of [
         Routes.pluginCapabilities,

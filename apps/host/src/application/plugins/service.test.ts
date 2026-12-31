@@ -158,6 +158,7 @@ it("admits one authorized plugin copy with a new conversation and isolates the s
     pluginScripts: reviewRuntime(),
     runtime: { now: () => now },
   });
+  expect(host.snapshot().host.compatibility?.features).toContain("plugin-script-loader-v1");
   await host.executors.refresh();
   const original = (await client.command("plugin.draft.create", { workspaceId, title: "My private draft" })).result!
     .draftId!;
@@ -394,6 +395,7 @@ it("qualifies a private Host once on demand without blocking builtins or safety"
     return { pluginScripts: reviewRuntime() };
   });
   const { api, host, workspaceId, client } = await fixture({ loadPrivatePlugins });
+  expect(host.snapshot().host.compatibility?.features).toContain("plugin-script-loader-v1");
   expect((await api.list(workspaceId)).items.map((item) => item.installationId)).toEqual([builtinRankingId]);
   await api.tools(workspaceId);
   expect(host.pluginService.support().entries).toEqual(["builtin"]);
@@ -2492,7 +2494,10 @@ it("keeps Agent drafts private from other Agents and reserves activation for hum
 }, 20000);
 
 it("returns the current contract and complete built-in details without prototype query flags", async () => {
-  const { workspaceId, rawPluginRead: rawRead } = await fixture();
+  const { host, workspaceId, rawPluginRead: rawRead } = await fixture();
+  const features = host.snapshot().host.compatibility?.features;
+  expect(features).toContain("plugins-v1");
+  expect(features).not.toContain("plugin-script-loader-v1");
   const support = await rawRead(Routes.pluginCapabilities);
   expect(await support.json()).toMatchObject({ sdkMajor: 1, sdkMinor: 2, entries: ["builtin"] });
   const list = await rawRead(`${Routes.pluginInstallations}?workspaceId=${workspaceId}`);
