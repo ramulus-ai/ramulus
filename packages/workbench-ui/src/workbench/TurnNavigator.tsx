@@ -283,6 +283,12 @@ function TurnControls({
       onPointerEnter={() => clearTimeout(leaveTimer.current)}
       onPointerLeave={(event) => {
         if (open && !touch && event.pointerType !== "touch") {
+          // Without a card there is nothing to travel to. A grace period
+          // here would let a passing pointer start a read after it left.
+          if (!event.currentTarget.querySelector(".turn-preview-copy")) {
+            close();
+            return;
+          }
           // Allow diagonal travel from the first or last tick into the card.
           leaveTimer.current = setTimeout(close, 100);
         }
@@ -329,6 +335,7 @@ function TurnControls({
               bookmark={bookmarks.get(selected)}
               live={live}
               open={open}
+              hovering={source === "pointer"}
               onBookmark={toggle}
               onJump={() => jump(selected)}
             />

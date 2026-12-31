@@ -140,6 +140,10 @@
   pointer-events: auto;
   display: flex;
 }
+/* A transient hover must not cover the transcript or intercept clicks. */
+.turn-pop:has(> .turn-preview:empty) {
+  display: none;
+}
 .turn-preview {
   position: relative;
   display: flex;
@@ -171,6 +175,12 @@
   transform: translateX(-4px) scale(0.98);
 }
 .turn-preview-copy {
+  /* Reserve the same lines for the skeleton, short replies and long excerpts.
+     The bookmark stays put while a read completes under the pointer. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 1lh 3lh;
+  gap: 5px;
   padding: 12px 14px 13px;
   background: none;
   border: 0;
@@ -199,7 +209,6 @@
   overflow: hidden;
   white-space: pre-line;
   overflow-wrap: anywhere;
-  margin-top: 5px;
   color: var(--muted);
 }
 .turn-bookmark.ibtn {
@@ -219,8 +228,8 @@
 }
 .turn-preview-loading {
   display: grid;
-  gap: 10px;
-  padding: 10px 0 5px;
+  grid-template-rows: repeat(3, 1fr);
+  align-items: center;
 }
 .turn-preview-loading .skel {
   height: 11px;
@@ -232,8 +241,7 @@
   width: 61%;
 }
 .turn-preview-title {
-  display: block;
-  margin: 5px 0;
+  align-self: center;
   width: 65%;
 }
 
@@ -313,9 +321,6 @@
 }
 .turn-nav[data-touch="true"] .turn-preview-copy {
   padding: 16px 16px 8px;
-}
-.turn-nav[data-touch="true"] .turn-preview-answer {
-  min-height: 3lh;
 }
 .turn-nav[data-touch="true"] .turn-preview-copy > strong {
   margin-right: 36px;

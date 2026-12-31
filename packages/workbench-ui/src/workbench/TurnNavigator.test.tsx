@@ -177,9 +177,14 @@ describe("conversation turn navigator", () => {
 
   it("defers cold reads, cancels a sweep and reuses a warm excerpt without moving the thread", async () => {
     vi.useFakeTimers();
-    const { hover, container, read, onJump } = setup(page(4, 5));
+    const { hover, tick, container, read, onJump } = setup(page(4, 5));
     hover(1);
-    expect(container.querySelectorAll(".skel")).toHaveLength(4);
+    expect(tick(1).dataset.distance).toBe("0");
+    expect(container.querySelector(".turn-preview-copy")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    hover(3);
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(container.querySelector(".skel")).toBeNull();
     hover(4);
     await act(() => vi.advanceTimersByTimeAsync(200));
     expect(read).not.toHaveBeenCalled();
@@ -195,6 +200,61 @@ describe("conversation turn navigator", () => {
     expect(onJump).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Answer 2"));
     expect(onJump).toHaveBeenCalledWith(2);
+  });
+
+  it("cancels a passing hover on leave but allows diagonal travel into a visible card", async () => {
+    vi.useFakeTimers();
+    const { hover, read } = setup(page(4, 5));
+    const nav = screen.getByRole("navigation");
+    hover(1);
+    await act(() => vi.advanceTimersByTimeAsync(110));
+    fireEvent.pointerLeave(nav, { pointerType: "mouse" });
+    expect(nav.dataset.open).toBe("false");
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(read).not.toHaveBeenCalled();
+    hover(4);
+    fireEvent.pointerLeave(nav, { pointerType: "mouse" });
+    await act(() => vi.advanceTimersByTimeAsync(60));
+    fireEvent.pointerEnter(nav, { pointerType: "mouse" });
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(screen.getByText("Answer 4")).toBeTruthy();
+    expect(nav.dataset.open).toBe("true");
+  });
+
+  it("shows loading only for a sustained cold hover and keeps late answers off the next tick", async () => {
+    vi.useFakeTimers();
+    const { hover, container, read, onJump } = setup(page(4, 5));
+    let finish!: (value: ConversationState) => void;
+    const pending = new Promise<ConversationState>((resolve) => {
+      finish = resolve;
+    });
+    read.mockReturnValueOnce(pending);
+    hover(4);
+    expect(screen.getByText("Answer 4")).toBeTruthy();
+    hover(1);
+    await act(() => vi.advanceTimersByTimeAsync(160));
+    expect(read).toHaveBeenCalledOnce();
+    expect(container.querySelector(".turn-bookmark")).toBeNull();
+    expect(container.querySelector(".skel")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(160));
+    expect(container.querySelectorAll(".skel")).toHaveLength(4);
+    hover(2);
+    expect(container.querySelector(".skel")).toBeNull();
+    await act(async () => finish(page(1)));
+    expect(screen.queryByText("Answer 1")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(160));
+    fireEvent.click(screen.getByText("Answer 2"));
+    expect(onJump).toHaveBeenCalledExactlyOnceWith(2);
+  });
+
+  it("keeps immediate loading feedback for keyboard navigation and the touch scrubber", () => {
+    const { tick, container } = setup(page(4, 5));
+    act(() => tick(1).focus());
+    expect(container.querySelector(".turn-preview-copy")?.getAttribute("aria-busy")).toBe("true");
+    fireEvent.keyDown(tick(1), { key: "Escape" });
+    fireEvent.click(container.querySelector(".turn-handle")!);
+    expect(screen.getByRole("slider")).toBeTruthy();
+    expect(container.querySelector(".turn-preview-copy")?.getAttribute("aria-busy")).toBe("true");
   });
 
   it("recovers from an unavailable historical preview when reopened", async () => {

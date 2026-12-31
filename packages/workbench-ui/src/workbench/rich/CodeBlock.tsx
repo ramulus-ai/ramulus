@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
-import { motionTime } from "../../ui/gesture-motion.ts";
+import { releaseTiming } from "../../ui/gesture-motion.ts";
 import type { StreamingCodeHighlighter } from "../preview/source-highlight.ts";
 import { useStreamHidden } from "../use-now.ts";
 import { prefersReducedMotion } from "../use-smooth-stream.ts";
@@ -129,22 +129,21 @@ export const CodeBlock = memo(function CodeBlock({
     const from = foldStart.current;
     foldStart.current = 0;
     if (!body || !from || (!expanded && !closing)) return;
-    const to = expanded ? body.offsetHeight : collapsedHeight.current;
+    // The previous clip has been cancelled. The full text is still mounted,
+    // so a reversal can use the remaining fraction of the actual travel.
+    const full = body.offsetHeight;
+    const to = expanded ? full : collapsedHeight.current;
     if (Math.abs(to - from) < 1) {
       setClosing(false);
       return;
     }
-    const style = getComputedStyle(body);
+    const timing = releaseTiming(getComputedStyle(body), to - from, full - collapsedHeight.current, 0, !expanded);
     const animation = body.animate(
       [
         { height: `${from}px`, overflowY: "clip" },
         { height: `${to}px`, overflowY: "clip" },
       ],
-      {
-        duration: expanded ? motionTime(style, "--motion-sheet", 300) : motionTime(style, "--motion-sheet-exit", 220),
-        easing: style.getPropertyValue("--ease-standard").trim() || "ease-out",
-        fill: "forwards",
-      },
+      { ...timing, fill: "forwards" },
     );
     animation.onfinish = () => {
       if (closing) setClosing(false);
