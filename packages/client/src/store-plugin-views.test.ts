@@ -62,8 +62,28 @@ it("binds store commands to a verified toggle and invalidates it on a newer even
   const api = client.plugins!;
   const send = (patch: Partial<typeof input> = {}, id = "rejected") =>
     client.command("plugin.input", { ...input, ...patch }, id);
+  const { workspaceId, ...toggle } = input;
+  const sendTyped = () => api.command(workspaceId, "plugin.input", toggle, undefined, "typed-input");
+  await expect(sendTyped()).rejects.toThrow("unsupported_channel");
+  await expect(
+    api.command("ws", "plugin.invoke", {
+      installationId: "private",
+      generation: 1,
+      actionId: "open",
+      resourceRefs: [],
+      input: {},
+    }),
+  ).rejects.toThrow("unsupported_channel");
+  await expect(api.tools("ws")).rejects.toThrow("unsupported_channel");
+  await expect(api.releaseSource("ws", { handle: "review", sourceDigest: "a".repeat(64) })).rejects.toThrow(
+    "unsupported_channel",
+  );
+  await expect(api.watchWorkspaceFiles("ws").next()).rejects.toThrow("unsupported_channel");
+  await expect(api.reviewWorkspaceBatch("ws", { runId: "visible", rootPath: "" })).rejects.toThrow();
   await expect(send()).rejects.toThrow("unsupported_channel");
+  expect(fetch).not.toHaveBeenCalled();
   await api.run("ws", "visible");
+  await expect(sendTyped()).resolves.toMatchObject({ status: "accepted" });
   await expect(send({}, "verified")).resolves.toMatchObject({ status: "accepted" });
   for (const changed of [
     { generation: 2 },
@@ -90,13 +110,169 @@ it("binds store commands to a verified toggle and invalidates it on a newer even
     ],
   });
   await expect(send()).rejects.toThrow("unsupported_channel");
+  await expect(sendTyped()).rejects.toThrow("unsupported_channel");
   await expect(api.run("ws", "visible")).rejects.toThrow("stale_frame");
   current = { ...run, seq: 5, frame: { ...run.frame!, revision: 2 } };
   await api.run("ws", "visible");
   await expect(send({ revision: 2 }, "updated")).resolves.toMatchObject({ status: "accepted" });
   api.clear();
   await expect(send({ revision: 2 })).rejects.toThrow("unsupported_channel");
-  expect(commands).toEqual(["verified", "updated"]);
+  expect(commands).toEqual(["typed-input", "verified", "updated"]);
+});
+
+it("retires store toggles on malformed or stale frames until a valid refresh", async () => {
+  vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
+  const { createHostClient } = await import("./host-client.ts");
+  let wire: unknown = run;
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    if (!init?.body) return Response.json(wire);
+    const { commandId } = JSON.parse(String(init.body));
+    return Response.json({ commandId, status: "accepted", result: {}, error: null, at: 1 });
+  });
+  const client = createHostClient({ baseUrl: "http://host.local", token: "fixture", fetch });
+  const api = client.plugins!;
+  const read = () => api.run("ws", "visible");
+  const send = () => client.command("plugin.input", input, "blocked");
+  await read();
+
+  wire = { ...run, frame: { ...run.frame!, protocol: 2 } };
+  await expect(read()).rejects.toMatchObject({ name: "HostProtocolDecodeError" });
+  await expect(send()).rejects.toThrow("unsupported_channel");
+
+  wire = { ...run, seq: 2, diagnostic: { code: "stale_frame", retry: "refresh" } };
+  await expect(read()).resolves.toMatchObject({ diagnostic: { code: "stale_frame" } });
+  await expect(send()).rejects.toThrow("unsupported_channel");
+
+  wire = { ...run, seq: 3, frame: { ...run.frame!, offlinePage: true } };
+  await expect(read()).rejects.toThrow("unsupported_channel");
+  wire = run;
+  await expect(read()).rejects.toThrow("stale_frame");
+  await expect(send()).rejects.toThrow("unsupported_channel");
+  expect(fetch).toHaveBeenCalledTimes(5);
+
+  wire = { ...run, seq: 4, frame: { ...run.frame!, revision: 2 } };
+  await read();
+  await expect(client.command("plugin.input", { ...input, revision: 2 }, "fresh")).resolves.toMatchObject({
+    status: "accepted",
+  });
+  expect(fetch).toHaveBeenCalledTimes(7);
+});
+
+it("allows ordinary conversations but blocks private plugin copies before sending a store request", async () => {
+  vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
+  const { Command, PluginEditReference } = await import("@ramulus/core");
+  const { createHostClient } = await import("./host-client.ts");
+  const create = {
+    workspaceId: "ws",
+    executor: "codex",
+    model: null,
+    effort: null,
+    permissionMode: "ask" as const,
+    parentId: null,
+    text: "Test",
+    mentions: [],
+  };
+  const pluginDraft = PluginEditReference.parse({
+    hostId: "host",
+    dataEpoch: "epoch",
+    workspaceId: "ws",
+    draftId: "draft",
+    revision: 1,
+    sourceDigest: "a".repeat(64),
+  });
+  const command = { type: "agent.create", commandId: "ordinary-create", ...create };
+  expect(Command.safeParse(command).success).toBe(true);
+  expect(Command.safeParse({ ...command, pluginDraft }).success).toBe(false);
+  const fetch = vi.fn(async () =>
+    Response.json({ commandId: command.commandId, status: "accepted", result: {}, error: null, at: 1 }),
+  );
+  const client = createHostClient({ baseUrl: "http://host.local", token: "fixture", fetch });
+  await expect(client.command("agent.create", { ...create, pluginDraft }, "private-copy")).rejects.toThrow(
+    "unsupported_channel",
+  );
+  expect(fetch).not.toHaveBeenCalled();
+  await expect(client.command("agent.create", create, command.commandId)).resolves.toMatchObject({
+    status: "accepted",
+  });
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it("does not let a full Host enable authoring, source access or an offline WebView in the built-in ranking", async () => {
+  vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
+  const { createHostClient } = await import("./host-client.ts");
+  const support = {
+    protocol: 1,
+    hostApi: 1,
+    sdkMajor: 1,
+    sdkMinor: 2,
+    views: [1],
+    entries: ["builtin", "script"],
+    capabilities: ["workspace.changes.read", "state.write"],
+    features: [
+      "toggle",
+      "web-data-view",
+      "web-sections",
+      "web-graphics",
+      "personal-github",
+      "github-source",
+      "private-source-bundle",
+      "draft-agent-copy",
+    ],
+  };
+  let current = run;
+  const fetch = vi.fn(async (path: unknown) =>
+    Response.json(String(path).includes("/capabilities") ? support : current),
+  );
+  const client = createHostClient({ baseUrl: "http://host.local", token: "fixture", fetch });
+  const api = client.plugins!;
+  await expect(api.capabilities()).resolves.toMatchObject({
+    entries: ["builtin"],
+    capabilities: ["workspace.changes.read"],
+    features: ["toggle"],
+  });
+  await expect(api.drafts("ws")).rejects.toThrow("unsupported_channel");
+  await expect(api.registry("ws", "refresh")).rejects.toThrow("unsupported_channel");
+  await expect(api.prepareSource("ws", "{}")).rejects.toThrow("unsupported_channel");
+  await expect(api.prepareGithub("ws", "fixture")).rejects.toThrow("unsupported_channel");
+  await expect(api.personalSync("ws", { type: "status" })).rejects.toThrow("unsupported_channel");
+  // The typed API also excludes authoring from the wire schema.
+  await expect(api.command("ws", "plugin.draft.create", { title: "Report" })).rejects.toThrow();
+  await expect(client.command("plugin.draft.create", { workspaceId: "ws", title: "Report" }, "create")).rejects.toThrow(
+    "unsupported_channel",
+  );
+  expect(fetch).toHaveBeenCalledOnce();
+
+  await api.run("ws", "visible");
+  const frame = run.frame!;
+  if (frame.root.kind !== "panel") throw Error("Expected the ranking panel");
+  current = {
+    ...run,
+    seq: 2,
+    result: { rows: [{ path: "charts", lines: 96, area: "staged" }], missing: 0, truncated: 0 },
+    frame: {
+      ...frame,
+      revision: 2,
+      root: {
+        ...frame.root,
+        children: [
+          ...frame.root.children,
+          {
+            kind: "webView",
+            key: "report",
+            title: "Test coverage",
+            columns: ["Name", "%"],
+            rows: [["charts", 96]],
+            details: [[{ kind: "meter", key: "value", label: "charts", value: 96, max: 100 }]],
+            chartColumn: 1,
+          },
+        ],
+      },
+    },
+  };
+  await expect(api.run("ws", "visible")).rejects.toThrow("unsupported_channel");
+  const { workspaceId, ...toggle } = input;
+  await expect(api.command(workspaceId, "plugin.input", toggle)).rejects.toThrow("unsupported_channel");
+  expect(fetch).toHaveBeenCalledTimes(3);
 });
 
 it("keeps the store SSE cursor and revocations without exposing draft, publisher or unrelated run identities", async () => {

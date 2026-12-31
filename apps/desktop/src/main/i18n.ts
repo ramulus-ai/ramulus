@@ -9,6 +9,22 @@ export function normalizeDesktopLocale(value: unknown, fallback: Locale = "en"):
   return fallback;
 }
 
+export const PLUGIN_PROFILE_ERROR: Record<Locale, string> = {
+  en: "This data folder can’t be used for the plugin preview. Set RAMULUS_PLUGINS_HOME to the absolute path of a new folder outside other Ramulus installations, then reopen the preview.",
+  "zh-CN":
+    "插件试用版无法使用此数据目录。请将 RAMULUS_PLUGINS_HOME 设为其他 Ramulus 安装目录之外的新目录绝对路径，然后重新打开试用版。",
+  "zh-TW":
+    "外掛試用版無法使用此資料夾。請將 RAMULUS_PLUGINS_HOME 設為其他 Ramulus 安裝目錄以外的新資料夾絕對路徑，再重新開啟試用版。",
+  ja: "このデータフォルダーはプラグインのプレビューに使用できません。他の Ramulus のインストール先とは別の新しいフォルダーの絶対パスを RAMULUS_PLUGINS_HOME に設定し、プレビューを開き直してください。",
+  ko: "이 데이터 폴더는 플러그인 미리 보기에 사용할 수 없습니다. RAMULUS_PLUGINS_HOME을 다른 Ramulus 설치 폴더 외부의 새 폴더 절대 경로로 설정하고 미리 보기를 다시 여세요.",
+  es: "La vista previa de plugins no puede usar esta carpeta. Asigna a RAMULUS_PLUGINS_HOME la ruta absoluta de una carpeta nueva fuera de las demás instalaciones de Ramulus y vuelve a abrir la vista previa.",
+  fr: "L’aperçu des extensions ne peut pas utiliser ce dossier. Définissez RAMULUS_PLUGINS_HOME sur le chemin absolu d’un nouveau dossier en dehors des autres installations de Ramulus, puis rouvrez l’aperçu.",
+  de: "Die Plugin-Vorschau kann diesen Ordner nicht verwenden. Setze RAMULUS_PLUGINS_HOME auf den absoluten Pfad eines neuen Ordners außerhalb anderer Ramulus-Installationen und öffne die Vorschau erneut.",
+  "pt-BR":
+    "A prévia de plugins não pode usar esta pasta. Defina RAMULUS_PLUGINS_HOME com o caminho absoluto de uma nova pasta fora das outras instalações do Ramulus e abra a prévia novamente.",
+  ru: "Эта папка недоступна для предварительного просмотра плагинов. Укажите в RAMULUS_PLUGINS_HOME абсолютный путь к новой папке вне других установок Ramulus и снова откройте предварительный просмотр.",
+};
+
 export const STUDIO_LABEL: Record<Locale, string> = {
   en: "Video Studio",
   "zh-CN": "视频工作室",

@@ -5,7 +5,7 @@ import {
   type PluginModelUsage,
   pluginReviewContent,
 } from "@ramulus/core";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
@@ -13,6 +13,7 @@ import { WizardOptionCard, WizardOptionGroup, WizardToggleList, WizardToggleRow 
 import { type PluginTarget, sendPlugin, usePluginMutation } from "./connection.ts";
 
 type Selection = Extract<PluginModelReview, { kind: "selection" }>;
+type Hook = Extract<PluginModelReview, { kind: "hook" }>;
 type Approval = Extract<PluginModelReview, { kind: "review" }> & { excerpt: string; instruction: string };
 function rangeText(from: number, to: number, locale: string) {
   const first = from.toLocaleString(locale);
@@ -35,29 +36,82 @@ function ReviewUsage({ usage }: { usage?: PluginModelUsage | undefined }) {
   );
 }
 
+type CompletedReview = Extract<PluginModelState, { status: "completed" }>;
+
+function EventOutcome({ eventHook }: Pick<CompletedReview, "eventHook">) {
+  const t = useT();
+  if (!eventHook) return null;
+  return (
+    <span
+      className={eventHook === "unknown" || eventHook === "skipped" ? "plugin-warning" : "plugin-caption"}
+      role="status"
+    >
+      {t(
+        eventHook === "delivered"
+          ? "plugins.modelEventsSent"
+          : eventHook === "unknown"
+            ? "plugins.modelCallbackUnknown"
+            : eventHook === "unavailable"
+              ? "plugins.modelEventsUnavailable"
+              : "plugins.modelEventsSkipped",
+      )}
+    </span>
+  );
+}
+
+function UsageOutcome({ usageHook }: Pick<CompletedReview, "usageHook">) {
+  const t = useT();
+  if (!usageHook) return null;
+  return (
+    <span className={usageHook === "unknown" ? "plugin-warning" : "plugin-caption"} role="status">
+      {t(
+        usageHook === "delivered"
+          ? "plugins.modelCountsSent"
+          : usageHook === "pending"
+            ? "plugins.modelCountsPending"
+            : usageHook === "unknown"
+              ? "plugins.modelCallbackUnknown"
+              : "plugins.modelCountsSkipped",
+      )}
+    </span>
+  );
+}
+
 export function ModelOutcome({
   status,
   usage,
-}: {
+  eventHook,
+  responseHook,
+  usageHook,
+}: Pick<CompletedReview, "usage" | "eventHook" | "responseHook" | "usageHook"> & {
   status: "completed" | "declined" | "unknown";
-  usage?: PluginModelUsage | undefined;
 }) {
   const t = useT();
+  if (status === "completed")
+    return (
+      <div className="plugin-stack plugin-review">
+        <span className="plugin-caption" role="status">
+          {t("plugins.modelCompleted")}
+        </span>
+        <EventOutcome eventHook={eventHook} />
+        {responseHook ? (
+          <span className={responseHook === "applied" ? "plugin-caption" : "plugin-warning"}>
+            {t(
+              responseHook === "applied"
+                ? "plugins.modelReplyProcessed"
+                : responseHook === "unknown"
+                  ? "plugins.modelCallbackUnknown"
+                  : "plugins.modelReplySkipped",
+            )}
+          </span>
+        ) : null}
+        <ReviewUsage usage={usage} />
+        <UsageOutcome usageHook={usageHook} />
+      </div>
+    );
   return (
-    <span className={status === "completed" ? "plugin-caption" : "plugin-warning"} role="status">
-      {t(
-        status === "completed"
-          ? "plugins.modelCompleted"
-          : status === "declined"
-            ? "plugins.modelDeclined"
-            : "plugins.modelUnknown",
-      )}
-      {status === "completed" && usage ? (
-        <>
-          {" "}
-          <ReviewUsage usage={usage} />
-        </>
-      ) : null}
+    <span className="plugin-warning" role="status">
+      {t(status === "declined" ? "plugins.modelDeclined" : "plugins.modelUnknown")}
     </span>
   );
 }
@@ -69,6 +123,7 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
     overlays = useOverlays();
   const { busy, perform, failure, clearFailure } = usePluginMutation();
   const warning = useRef<HTMLSpanElement>(null);
+  const approvalPanel = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [account, setAccount] = useState<PluginModelAccount | null>(null);
   const [models, setModels] = useState<string[]>([]);
@@ -79,7 +134,17 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
     [to, setTo] = useState("");
   const [instruction, setInstruction] = useState(() => t("plugins.modelPrompt"));
   const [transformId, setTransformId] = useState("");
+  const [eventId, setEventId] = useState("");
+  const [responseId, setResponseId] = useState("");
+  const [usageId, setUsageId] = useState("");
+  const resetCallbacks = () => {
+    setEventId("");
+    setResponseId("");
+    setUsageId("");
+  };
   const [required, setRequired] = useState(true);
+  const [hook, setHook] = useState<Hook | null>(null);
+  const [processing, setProcessing] = useState(false);
   const [review, setReview] = useState<Approval | null>(null);
   const [expired, setExpired] = useState(false);
   const { workspaceId, api, session } = target;
@@ -104,29 +169,53 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
   useEffect(() => {
     if (failure || expired) warning.current?.scrollIntoView?.({ block: "nearest" });
   }, [failure, expired]);
+  useLayoutEffect(() => {
+    if (!review && !hook) return;
+    const panel = approvalPanel.current;
+    if (!panel) return;
+    // A shorter step can reset the sheet's scroll position. Fit both the
+    // disclosure and the decision, starting at the top for long messages.
+    const body = panel.closest(".dlg-b");
+    const revealDecision = () => {
+      const block = body && panel.offsetHeight + 24 > body.clientHeight ? "start" : "nearest";
+      panel.scrollIntoView?.({ block, behavior: "instant" });
+    };
+    revealDecision();
+    if (!body || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(revealDecision);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [review, hook]);
   useEffect(() => {
-    if (!review) return;
+    const pending = review ?? hook;
+    if (!pending) return;
     const timer = setTimeout(
       () => {
         setReview(null);
+        setHook(null);
         setExpired(true);
       },
-      Math.max(0, Math.min(60000, review.expiresAt - Date.now())),
+      Math.max(0, Math.min(60000, pending.expiresAt - Date.now())),
     );
     return () => clearTimeout(timer);
-  }, [review]);
+  }, [review, hook]);
   const load = () =>
     void perform(async () => {
+      setSelection(null);
+      setAccount(null);
+      setHook(null);
+      setReview(null);
+      setProcessing(false);
+      setExpired(false);
       const next = await api.reviewModel(workspaceId, { kind: "selection", runId, ...optIn }, session);
       if (session.aborted || next.kind !== "selection") return;
       if (delegate !== !!next.reviewer) throw Error("scope_changed");
       setSelection(next);
+      resetCallbacks();
       setTransformId("");
       setRequired(true);
-      setAccount(null);
       setModels([]);
       setModel("");
-      setExpired(false);
       const rows = next.diff.split("\n");
       const first = rows.findIndex((line) => line.startsWith("@@"));
       const begin = Math.max(0, first);
@@ -135,6 +224,7 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
     });
   const select = (c: PluginModelAccount) =>
     void perform(async () => {
+      resetCallbacks();
       setAccount(null);
       setTransformId("");
       setRequired(true);
@@ -155,26 +245,83 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
   const preview = () =>
     void perform(async () => {
       if (!selection || !account || !model || !valid) return;
-      const approval = await api.reviewModel(
-        workspaceId,
-        {
-          kind: "review",
-          ...(transformId ? { transform: { actionId: transformId, required } } : {}),
-          ...optIn,
-          runId,
-          accountId: account.id,
-          revision: account.revision,
-          model,
-          instruction: instruction.trim(),
-          from: start,
-          to: end,
-          version: selection.version,
-        },
-        session,
-      );
+      const trusted = selection.hooks?.includes(transformId);
+      let hookRunId: string | undefined;
+      if (hook) {
+        if (!trusted || hook.expiresAt <= Date.now()) {
+          setHook(null);
+          setExpired(true);
+          return;
+        }
+        setProcessing(true);
+        try {
+          const result = await sendPlugin(target, "plugin.model.process", {
+            workspaceId,
+            runId,
+            handle: hook.handle,
+            requestDigest: hook.requestDigest,
+          });
+          if (!result.runId) throw Error("outcome_unknown");
+          hookRunId = result.runId;
+        } catch (error) {
+          setHook(null);
+          throw error;
+        }
+      } else setProcessing(false);
+      const approval = await api
+        .reviewModel(
+          workspaceId,
+          {
+            kind: "review",
+            ...(eventId || responseId || usageId
+              ? {
+                  callbacks: {
+                    ...(eventId ? { onEvent: eventId } : {}),
+                    ...(responseId ? { onResponse: responseId } : {}),
+                    ...(usageId ? { onUsage: usageId } : {}),
+                  },
+                }
+              : {}),
+            ...(transformId
+              ? { transform: { actionId: transformId, required, ...(hookRunId ? { hookRunId } : {}) } }
+              : {}),
+            ...optIn,
+            runId,
+            accountId: account.id,
+            revision: account.revision,
+            model,
+            instruction: instruction.trim(),
+            from: start,
+            to: end,
+            version: selection.version,
+          },
+          session,
+        )
+        .finally(() => {
+          if (hook) setHook(null);
+        });
       if (session.aborted) return;
+      if (trusted && !hook) {
+        if (
+          approval.kind !== "hook" ||
+          approval.runId !== runId ||
+          approval.delegate !== optIn.delegate ||
+          approval.version !== selection.version ||
+          approval.from !== start ||
+          approval.to !== end ||
+          approval.excerpt !== excerpt ||
+          approval.actionId !== transformId ||
+          approval.required !== required
+        )
+          throw Error("scope_changed");
+        setExpired(false);
+        setHook(approval);
+        return;
+      }
       if (
         approval.kind !== "review" ||
+        approval.transform?.hook?.runId !== hookRunId ||
+        approval.transform?.hook?.binding !== hook?.binding ||
         approval.account.id !== account.id ||
         approval.account.revision !== account.revision ||
         approval.account.recipient !== account.recipient ||
@@ -184,6 +331,10 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
         approval.version !== selection.version ||
         approval.reviewer?.revision !== selection.reviewer?.revision ||
         approval.reviewer?.version !== selection.reviewer?.version ||
+        (approval.callbacks?.onEvent ?? "") !== eventId ||
+        (approval.callbacks?.onResponse ?? "") !== responseId ||
+        (approval.callbacks?.onUsage ?? "") !== usageId ||
+        (hook && approval.callbacks && approval.callbacks.binding !== hook.binding) ||
         (approval.transform?.actionId ?? "") !== transformId ||
         (approval.transform &&
           (approval.transform.required !== required ||
@@ -192,8 +343,41 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
       )
         throw Error("scope_changed");
       setExpired(false);
+      setProcessing(false);
       setReview({ ...approval, instruction: instruction.trim(), excerpt: approval.transform?.excerpt ?? excerpt });
     });
+  const chooseInput = (id: string) => {
+    setTransformId(id);
+    setRequired(true);
+  };
+  const toolChoices = (label: string, ids: string[] | undefined, selected: string, choose: (id: string) => void) =>
+    ids?.length ? (
+      <div className="plugin-line">
+        <span>{label}</span>
+        {ids.map((id) => (
+          <button
+            type="button"
+            key={id}
+            className={id === selected ? "btn sm primary" : "btn sm"}
+            aria-label={`${label} · ${id}`}
+            aria-pressed={id === selected}
+            disabled={disabled}
+            onClick={() => {
+              clearFailure();
+              choose(id === selected ? "" : id);
+            }}
+          >
+            <bdi>{id}</bdi>
+          </button>
+        ))}
+      </div>
+    ) : null;
+  const callbacks = review?.callbacks;
+  const disclosures = [
+    ...(callbacks?.onEvent ? [t("plugins.modelProgressTo", { tool: callbacks.onEvent })] : []),
+    ...(callbacks?.onResponse ? [t("plugins.modelReplyTo", { tool: callbacks.onResponse })] : []),
+    ...(callbacks?.onUsage ? [t("plugins.modelCountsTo", { tool: callbacks.onUsage })] : []),
+  ];
   const submit = () =>
     void perform(async () => {
       if (!review) return;
@@ -205,6 +389,7 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
           review.account.label,
           review.model,
           review.account.recipient,
+          ...disclosures,
           t("plugins.modelBudget"),
         ].join(" · "),
         danger: true,
@@ -234,38 +419,93 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
           <bdi>{state.path}</bdi> · <bdi>{state.model}</bdi> · {rangeText(state.from, state.to, locale)} ·{" "}
           <code>{state.version.slice(0, 12)}</code>
         </strong>
+        <EventOutcome eventHook={state.eventHook} />
+        {state.responseHook ? (
+          <span role="status" className={state.responseHook === "applied" ? "plugin-caption" : "plugin-warning"}>
+            {t(state.responseHook === "applied" ? "plugins.modelReplyProcessed" : "plugins.modelReplyOriginal")}
+            {state.responseHook === "unknown" ? ` ${t("plugins.modelCallbackUnknown")}` : null}
+          </span>
+        ) : null}
         <pre className="plugin-source" dir="auto">
           {state.answer}
         </pre>
+        {state.originalAnswer ? (
+          <Disclosure summary={t("plugins.modelOriginal")} variant="section" className="plugin-messages">
+            <pre className="plugin-source" dir="auto">
+              {state.originalAnswer}
+            </pre>
+          </Disclosure>
+        ) : null}
         {state.usage ? <ReviewUsage usage={state.usage} /> : null}
+        <UsageOutcome usageHook={state.usageHook} />
       </div>
     );
   if (state.status === "sending") return <span role="status">{t("plugins.modelSending")}</span>;
   if (state.status !== "available")
-    return state.status === "completed" && state.usage ? (
-      <ModelOutcome status={state.status} usage={state.usage} />
-    ) : (
-      <ModelOutcome status={state.status} />
-    );
+    return state.status === "completed" ? <ModelOutcome {...state} /> : <ModelOutcome status={state.status} />;
   if (failure === "outcome_unknown")
     return (
       <div className="plugin-line">
-        <ModelOutcome status="unknown" />
-        <button type="button" className="btn sm" disabled={disabled} onClick={refresh}>
-          {t("right.refresh")}
+        {processing ? (
+          <span className="plugin-warning" role="status">
+            {t("plugins.modelHookUnknown")}
+          </span>
+        ) : (
+          <ModelOutcome status="unknown" />
+        )}
+        <button
+          type="button"
+          className="btn sm"
+          disabled={disabled}
+          onClick={
+            processing
+              ? () => {
+                  clearFailure();
+                  setProcessing(false);
+                  setSelection(null);
+                }
+              : refresh
+          }
+        >
+          {t(processing ? "wizard.back" : "right.refresh")}
         </button>
       </div>
     );
   const filtered = models.filter((s) => s.toLowerCase().includes(filter.trim().toLowerCase()));
   return (
-    <div className="plugin-stack plugin-review">
-      {!selection || !selection.accounts.length ? (
+    <div className="plugin-stack plugin-review" ref={approvalPanel}>
+      {!selection || !selection.accounts.length || failure === "scope_changed" ? (
         <div className="plugin-line">
-          {selection ? <span className="plugin-grow">{t("plugins.modelMissing")}</span> : null}
+          {selection && !selection.accounts.length ? (
+            <span className="plugin-grow">{t("plugins.modelMissing")}</span>
+          ) : null}
           <button type="button" className="btn sm" disabled={disabled} onClick={load}>
             {t(selection ? "right.refresh" : delegate ? "plugins.piReview" : "plugins.modelReview")}
           </button>
         </div>
+      ) : hook ? (
+        <>
+          <strong>
+            {t("plugins.modelHook")} · <bdi>{hook.actionId}</bdi>
+          </strong>
+          <span>
+            <bdi>{selection.path}</bdi> · {rangeText(hook.from, hook.to, locale)} ·{" "}
+            <code>{hook.version.slice(0, 12)}</code>
+          </span>
+          <pre className="plugin-source plugin-excerpt" dir="ltr">
+            {hook.excerpt}
+          </pre>
+          <span className="plugin-warning">{t("plugins.systemRisk", { principal: hook.principal })}</span>
+          <span className="plugin-caption">{t("plugins.modelHookReview")}</span>
+          <div className="plugin-line">
+            <button className="btn sm" type="button" disabled={disabled} onClick={() => setHook(null)}>
+              {t("wizard.back")}
+            </button>
+            <button className="btn primary sm" type="button" disabled={disabled} onClick={preview}>
+              {t("plugins.modelHookRun")}
+            </button>
+          </div>
+        </>
       ) : review ? (
         <>
           <strong>
@@ -306,6 +546,14 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
               </div>
             </Disclosure>
           ) : null}
+          {callbacks ? (
+            <div className="plugin-stack">
+              {disclosures.map((text) => (
+                <strong key={text}>{text}</strong>
+              ))}
+              <span className="plugin-warning">{t("plugins.systemRisk", { principal: callbacks.principal })}</span>
+            </div>
+          ) : null}
           <span className="plugin-caption">{t("plugins.modelBudget")}</span>
           <div className="plugin-line">
             <button className="btn sm" type="button" disabled={disabled} onClick={() => setReview(null)}>
@@ -324,7 +572,7 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
             </strong>
           ) : null}
           {!account ? <span className="plugin-caption">{t("plugins.modelAccount")}</span> : null}
-          <WizardOptionGroup layout="grid" label="Magpie">
+          <WizardOptionGroup layout="grid" label={t("accounts.title")}>
             {selection.accounts.map((c) => (
               <WizardOptionCard
                 compact
@@ -350,6 +598,7 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
                     setFilter(e.target.value);
                     setLimit(24);
                     setModel("");
+                    resetCallbacks();
                   }}
                 />
               ) : null}
@@ -363,7 +612,10 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
                         title={<bdi>{id}</bdi>}
                         selected={model === id}
                         disabled={disabled}
-                        onSelect={() => setModel(id)}
+                        onSelect={() => {
+                          if (id !== model) resetCallbacks();
+                          setModel(id);
+                        }}
                       />
                     ))}
                   </WizardOptionGroup>
@@ -416,46 +668,27 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
                       onChange={(e) => setInstruction(e.target.value)}
                     />
                   </label>
-                  {selection.transforms?.length ? (
-                    <>
-                      <div className="plugin-line">
-                        <span>{t("plugins.modelTransform")}</span>
-                        {selection.transforms.map((id) => (
-                          <button
-                            className={transformId === id ? "btn sm primary" : "btn sm"}
-                            type="button"
-                            key={id}
-                            disabled={disabled}
-                            aria-label={`${t("plugins.modelTransform")} · ${id}`}
-                            aria-pressed={id === transformId}
-                            onClick={() => {
-                              clearFailure();
-                              setTransformId(id === transformId ? "" : id);
-                              setRequired(true);
-                            }}
-                          >
-                            <bdi>{id}</bdi>
-                          </button>
-                        ))}
-                      </div>
-                      {transformId ? (
-                        <WizardToggleList>
-                          <WizardToggleRow
-                            title={t("plugins.modelRequireTransform")}
-                            checked={required}
-                            onChange={(next) => {
-                              clearFailure();
-                              setRequired(next);
-                            }}
-                            disabled={disabled}
-                          />
-                        </WizardToggleList>
-                      ) : null}
-                    </>
+                  {toolChoices(t("plugins.modelTransform"), selection.transforms, transformId, chooseInput)}
+                  {toolChoices(t("plugins.modelHook"), selection.hooks, transformId, chooseInput)}
+                  {transformId ? (
+                    <WizardToggleList>
+                      <WizardToggleRow
+                        title={t("plugins.modelRequireTransform")}
+                        checked={required}
+                        onChange={(next) => {
+                          clearFailure();
+                          setRequired(next);
+                        }}
+                        disabled={disabled}
+                      />
+                    </WizardToggleList>
                   ) : null}
+                  {toolChoices(t("plugins.modelShareProgress"), selection.eventHooks, eventId, setEventId)}
+                  {toolChoices(t("plugins.modelProcessReply"), selection.responseHooks, responseId, setResponseId)}
+                  {toolChoices(t("plugins.modelShareCounts"), selection.usageHooks, usageId, setUsageId)}
                   <span className={valid ? "plugin-caption" : "plugin-warning"}>{t("plugins.modelLimits")}</span>
                   <button type="button" className="btn sm primary" disabled={disabled || !valid} onClick={preview}>
-                    {t("plugins.checkMessage")}
+                    {t(selection.hooks?.includes(transformId) ? "plugins.modelHookCheck" : "plugins.checkMessage")}
                   </button>
                 </>
               ) : null}
@@ -470,7 +703,9 @@ export function ModelReview({ delegate, target, runId, state, refresh }: Props) 
             expired && !failure
               ? "plugins.reviewExpired"
               : failure === "incompatible_contract" && transformId && required
-                ? "plugins.modelProcessingFailed"
+                ? processing
+                  ? "plugins.modelHookFailed"
+                  : "plugins.modelProcessingFailed"
                 : "plugins.modelChanged",
           )}
         </span>

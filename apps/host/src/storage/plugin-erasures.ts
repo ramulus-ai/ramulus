@@ -13,20 +13,22 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { PLUGIN_HOME } from "@ramulus/core";
 import { CommandError } from "../application/command-error.ts";
 import { digestOf } from "../application/plugins/build.ts";
 import type { PluginRemoval, PluginStore } from "../application/plugins/ports.ts";
-import { restoreRemoval } from "../application/plugins/removal.ts";
+import { clearRetainedDraft, restoreRemoval } from "../application/plugins/removal.ts";
 import type { Db } from "./db.ts";
+import { PluginRuntimeData } from "./plugin-runtime-data.ts";
 
 // A legacy marker represents a data deletion. After the first uninstall
 // retain both the last removed generation and the last actual data deletion.
 // A subsequent keep-data uninstall must not undo an earlier erasure.
-type Retirement = { generation: number; owner: string; erasedThrough: number };
+type Retirement = { generation: number; owner: string; erasedThrough: number; draft?: string };
 type Epoch = { version: number; tag: string; removal?: Retirement };
 const erasedThrough = (epoch: Epoch | null) => epoch?.removal?.erasedThrough ?? epoch?.version ?? 0;
 type Scope = { workspace: string; installation: string };
-type Intent = { scope: string; created: boolean };
+type Intent = Scope & { scope: string; created: boolean };
 const digest = (value: unknown) => digestOf(JSON.stringify(value));
 
 function syncDirectory(dir: string) {
@@ -52,7 +54,7 @@ function validate(value: unknown): Epoch {
   const epoch: Epoch = { version: item.version, tag: item.tag };
   if (item.removal !== undefined) {
     if (!item.removal) throw Error("invalid_epoch");
-    const { generation, owner, erasedThrough } = item.removal;
+    const { generation, owner, erasedThrough, draft } = item.removal;
     if (
       !Number.isSafeInteger(generation) ||
       generation < 2 ||
@@ -60,10 +62,13 @@ function validate(value: unknown): Epoch {
       !/^[a-f0-9]{64}$/.test(owner) ||
       !Number.isSafeInteger(erasedThrough) ||
       erasedThrough < 0 ||
-      erasedThrough > item.version
+      erasedThrough > item.version ||
+      (draft !== undefined &&
+        (typeof draft !== "string" || !/^[a-f0-9]{64}$/.test(draft) || erasedThrough === item.version))
     )
       throw Error("invalid_epoch");
     epoch.removal = { generation, owner, erasedThrough };
+    if (draft !== undefined) epoch.removal.draft = draft;
   }
   return epoch;
 }
@@ -74,6 +79,7 @@ function same(a: Epoch | null, b: Epoch | null) {
     a?.version === b?.version &&
     a?.removal?.generation === b?.removal?.generation &&
     a?.removal?.owner === b?.removal?.owner &&
+    a?.removal?.draft === b?.removal?.draft &&
     erasedThrough(a) === erasedThrough(b)
   );
 }
@@ -94,15 +100,21 @@ function advances(previous: Epoch | null, next: Epoch, adjacent = false) {
 }
 
 export function erasePluginValues(db: Db, workspace: string, installation: string) {
-  db.stmt("DELETE FROM plugin_state WHERE workspace=? AND installation=?").run(workspace, installation);
+  // The management marker covers the entire installation, even if the
+  // restored snapshot contains a workspace absent at the time of deletion.
+  const all = workspace === PLUGIN_HOME;
+  if (all) db.stmt("DELETE FROM plugin_state WHERE installation=?").run(installation);
+  else db.stmt("DELETE FROM plugin_state WHERE workspace=? AND installation=?").run(workspace, installation);
   // Drop private history pointers for every viewer. Reconciliation and
   // receipt records remain authoritative and cannot be replayed as effects.
-  const owners = db
-    .stmt<[string], { owner: string }>("SELECT DISTINCT owner FROM plugin_records WHERE kind='recent' AND workspace=?")
-    .all(workspace);
-  for (const { owner } of owners)
+  const query = "SELECT DISTINCT workspace, owner FROM plugin_records WHERE kind='recent'";
+  type Viewer = { workspace: string; owner: string };
+  const owners = all
+    ? db.stmt<[], Viewer>(query).all()
+    : db.stmt<[string], Viewer>(`${query} AND workspace=?`).all(workspace);
+  for (const { workspace: context, owner } of owners)
     db.stmt("DELETE FROM plugin_records WHERE kind='recent' AND workspace=? AND id=?").run(
-      workspace,
+      context,
       digest([owner, installation]),
     );
 }
@@ -112,13 +124,15 @@ export class PluginErasures {
   readonly #db: Db;
   readonly #host: string;
   readonly #store: PluginStore;
+  readonly #runtime: PluginRuntimeData;
   readonly #warn: () => void;
   readonly #pending = new Map<string, Intent>();
   readonly #checked = new Set<string>();
   readonly #checking = new Set<string>();
-  readonly #blocked = new Set<string>();
+  readonly #blocked = new Map<string, Scope>();
   constructor(db: Db, host: string, dir: string, warn: () => void, store: PluginStore) {
     this.#store = store;
+    this.#runtime = new PluginRuntimeData(dir, warn);
     this.#db = db;
     this.#host = host;
     this.#dir = join(dir, "plugin-deletions-v1");
@@ -126,6 +140,21 @@ export class PluginErasures {
   }
   #scope(workspace: string, installation: string) {
     return digest([this.#host, workspace, installation]);
+  }
+  runtimeDirectory(installation: string, group: string) {
+    if (this.#db.inTransaction) throw Error("state_conflict");
+    this.ensure(PLUGIN_HOME, installation);
+    const scope = this.#scope(PLUGIN_HOME, installation);
+    return this.#runtime.open(installation, scope, erasedThrough(this.#epoch(PLUGIN_HOME, installation)), group);
+  }
+  runtimeBytes(installation: string) {
+    const scope = this.#scope(PLUGIN_HOME, installation);
+    try {
+      return this.#runtime.bytes(installation, scope, erasedThrough(this.#epoch(PLUGIN_HOME, installation)));
+    } catch {
+      this.#warn();
+      return 0;
+    }
   }
   #directory() {
     const entry = lstatSync(this.#dir, { throwIfNoEntry: false });
@@ -189,6 +218,9 @@ export class PluginErasures {
   locked(workspace: string, installation: string) {
     return this.#blocked.size > 0 && this.#blocked.has(this.#scope(workspace, installation));
   }
+  lockedScopes(installation: string) {
+    return [...this.#blocked.values()].filter((row) => row.installation === installation).map((row) => row.workspace);
+  }
   // A snapshot may predate even the first installation. Keep the old
   // generation out of circulation and invalidate approvals in that snapshot.
   // Read-only previews never create records. The first write binds the
@@ -203,7 +235,12 @@ export class PluginErasures {
         if (this.#load(scope, true)) return null;
         last = this.#load(scope);
       }
-      if (this.#store.dataBytes(workspace, installation)) return null;
+      if (
+        workspace === PLUGIN_HOME
+          ? this.#store.totalDataBytes(installation)
+          : this.#store.dataBytes(workspace, installation)
+      )
+        return null;
       const removed = last?.removal;
       if (!removed) return 0;
       return removed.owner === digest([scope, subject]) ? removed.generation : null;
@@ -212,6 +249,9 @@ export class PluginErasures {
     }
   }
   ensure(workspace: string, installation: string) {
+    // A backup can contain values but no installation or management epoch.
+    // Check for a later whole-installation deletion before serving any value.
+    if (workspace !== PLUGIN_HOME) this.ensure(PLUGIN_HOME, installation);
     const scope = this.#scope(workspace, installation);
     if (this.#checked.has(scope) || this.#checking.has(scope) || this.#pending.has(scope)) return;
     if (this.#blocked.has(scope)) throw Error("state_conflict");
@@ -233,6 +273,8 @@ export class PluginErasures {
         if (!last || !advances(current, last)) throw Error("inconsistent_history");
         const { removal } = last;
         this.#db.transaction(() => {
+          // Check retained bytes only after applying any intervening deletion.
+          this.#apply(workspace, installation, last, current);
           if (removal && removal.generation !== current?.removal?.generation)
             restoreRemoval(
               this.#store,
@@ -240,16 +282,21 @@ export class PluginErasures {
               installation,
               removal.generation,
               (subject) => digest([scope, subject]) === removal.owner,
+              removal.draft
+                ? (operator, owner) => digest([scope, removal.generation, operator, owner]) === removal.draft
+                : undefined,
             );
-          this.#apply(workspace, installation, last, current);
+          else if (removal && current?.removal?.draft && !removal.draft)
+            clearRetainedDraft(this.#store, workspace, installation, removal.generation);
         })();
       }
+      if (workspace === PLUGIN_HOME) this.#runtime.prune(installation, scope, erasedThrough(last));
       // Several reads can observe the same uncommitted marker. Only the
       // outer Host commit makes that verification valid for later requests.
       if (this.#db.inTransaction) this.#checking.add(scope);
       else this.#checked.add(scope);
     } catch {
-      this.#blocked.add(scope);
+      this.#blocked.set(scope, { workspace, installation });
       this.#warn();
       throw Error("state_conflict");
     }
@@ -274,13 +321,19 @@ export class PluginErasures {
     const pending = this.#load(scope, true);
     if (!same(current, previous) || (this.#blocked.has(scope) && !pending)) throw Error("state_conflict");
     const version = (current?.version ?? 0) + 1;
-    const retirement = removal
+    const retirement: Retirement | undefined = removal
       ? {
           generation: removal.generation,
           owner: digest([scope, removal.operator]),
           erasedThrough: removal.deleteData ? version : erasedThrough(current),
         }
-      : current?.removal && { ...current.removal, erasedThrough: version };
+      : current?.removal && {
+          generation: current.removal.generation,
+          owner: current.removal.owner,
+          erasedThrough: version,
+        };
+    if (retirement && removal?.draftOwner && !removal.deleteData)
+      retirement.draft = digest([scope, removal.generation, removal.operator, removal.draftOwner]);
     const epoch = validate({ version, tag: pending?.tag ?? randomBytes(16).toString("hex"), removal: retirement });
     // An explicit retry can resolve only the same interrupted choice.
     if (!advances(previous, epoch, true) || (pending && !same(pending, epoch))) throw Error("state_conflict");
@@ -303,7 +356,7 @@ export class PluginErasures {
         throw error;
       }
     }
-    this.#pending.set(scope, { scope, created: !pending });
+    this.#pending.set(scope, { scope, created: !pending, workspace, installation });
     syncDirectory(this.#dir);
     this.#apply(workspace, installation, epoch, current);
   }
@@ -313,10 +366,12 @@ export class PluginErasures {
     if (!this.#pending.size) return;
     const changes = [...this.#pending.values()];
     this.#pending.clear();
-    for (const { scope, created } of changes) {
+    for (const { scope, created, workspace, installation } of changes) {
       try {
         if (committed) {
           this.#commit(scope);
+          if (workspace === PLUGIN_HOME)
+            this.#runtime.prune(installation, scope, erasedThrough(this.#epoch(workspace, installation)));
           this.#blocked.delete(scope);
           this.#checked.add(scope);
         } else if (created) {
@@ -324,7 +379,7 @@ export class PluginErasures {
           syncDirectory(this.#dir);
         }
       } catch {
-        this.#blocked.add(scope);
+        this.#blocked.set(scope, { workspace, installation });
         this.#checked.delete(scope);
         this.#warn();
       }

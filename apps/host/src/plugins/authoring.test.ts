@@ -1,8 +1,9 @@
+import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { pluginSampleChanges, rankChanges } from "@ramulus/core";
 import { beforeAll, expect, it, vi } from "vitest";
 import { digestOf } from "../application/plugins/build.ts";
-import { ScriptBudgetError } from "../application/plugins/scripts.ts";
+import { bindScriptFrame, ScriptBudgetError } from "../application/plugins/scripts.ts";
 import { observePluginChildren } from "../testing/plugin-children.ts";
 import * as sandbox from "./darwin-sandbox.ts";
 import { compilePlugin, type ScriptArtifact } from "./portable-builder.ts";
@@ -82,6 +83,232 @@ it("validates typed headless inputs and outputs, resolves the declared graph and
   }
   await expect(evaluatePluginSample(a, "count", { staged: "yes" }, signal)).rejects.toThrow("invalid_input");
 }, 45000);
+
+it("compiles the documented interactive sample page separately and keeps its fallback table usable", async () => {
+  const guide = new URL("../../../../builtins/skills/ramulus-plugin/references/private-scripts.md", import.meta.url);
+  const section = (await readFile(guide, "utf8"))
+    .split(/^## /m)
+    .find((part) => part.startsWith("Interactive sample pages"));
+  const [plugin, page] = Array.from((section ?? "").matchAll(/^```tsx\r?\n(.*?)^```\r?$/gms), (match) => match[1]);
+  if (!plugin || !page) throw Error("Expected plugin.tsx and page.tsx in Interactive sample pages");
+  const script = await build({ "plugin.tsx": plugin, "page.tsx": page });
+  expect(script.page).toContain("export default definePage");
+  expect(script.page).toContain("Next");
+  expect(script.modules.map(([name]) => name)).toEqual(["plugin.tsx"]);
+  expect(JSON.stringify(script.modules)).not.toMatch(/definePage|Next/);
+
+  const output = await evaluatePluginSample(script, "open", {}, signal);
+  if (output.kind !== "view") throw Error("missing view");
+  const { frame } = bindScriptFrame(output.frame.root, "frame", 1, 1, () => false, true);
+  expect(frame.offlinePage).toBe(true);
+  expect(frame.root).toMatchObject({
+    kind: "panel",
+    children: [
+      {
+        kind: "webView",
+        program: "page.tsx",
+        columns: ["Module", "Changes"],
+        rows: [
+          ["Client", 14],
+          ["Host", 8],
+        ],
+      },
+    ],
+  });
+}, 30000);
+
+it("compiles a separate TSX report and authorizes only its proposed sibling action", async () => {
+  const script = await build({
+    "plugin.tsx": `import {Panel,defineAction,schema} from "ramulus";
+      import {Summary} from "./report";
+      export const meta={title:"Notes",uses:[]};
+      export const format=defineAction({id:"format",uses:[],input:schema.string(),output:schema.string(),run(_,s){return s.trim()}});
+      export default ()=><Panel title="Notes"><Summary /></Panel>`,
+    "report.tsx": `import {WebView,Text,Badge,Meter,Notice} from "ramulus";
+      const rows=[["Atlas",2],["Map",0]] as const;
+      export const Summary=()=><WebView title="Summary" columns={["Name","Hits"]} rows={rows} chartColumn={1} actionId="format"
+        renderDetail={([name,hits],index)=>hits===0?null:<>
+          <Text text={name.toUpperCase()}/>
+          {index===0 && <Badge tone="success" label="Top"/>}
+          <Meter label="Coverage" value={hits*10} max={100}/>
+          <Notice text="Check" tone="info"/>
+        </>}/>`,
+  });
+  const output = await evaluatePluginSample(script, "open", {}, signal);
+  if (output.kind !== "view") throw Error("missing view");
+  const { root } = output.frame;
+  expect(root).toMatchObject({
+    children: [
+      {
+        kind: "webView",
+        title: "Summary",
+        chartColumn: 1,
+        rows: [
+          ["Atlas", 2],
+          ["Map", 0],
+        ],
+        details: [
+          [
+            { kind: "text", text: "ATLAS" },
+            { kind: "badge", label: "Top" },
+            { kind: "meter", value: 20 },
+            { kind: "notice", tone: "info" },
+          ],
+          [],
+        ],
+      },
+    ],
+  });
+  expect(bindScriptFrame(root, "frame", 1, 1, (id, note) => id === "format" && !note).slots.size).toBe(0);
+  expect(() => bindScriptFrame(root, "frame", 1, 1, () => false)).toThrow();
+}, 30000);
+
+it("renders an author TSX document in the guest without passing code or event slots to its page", async () => {
+  const script = await build({
+    "plugin.tsx": `import { Panel, defineAction, schema } from "ramulus";
+     import { Report } from "./report";
+     export const meta = {title:"Summary",uses:[]};
+     export const format=defineAction({id:"format",uses:[],input:schema.string(),output:schema.string(),run(_,s){return s.trim()}});
+     export default ()=><Panel title="Quality"><Report /></Panel>`,
+    "report.tsx": `import { WebView, Panel, Badge, Meter, Text } from "ramulus";
+     const rows=[["Search",9],["Sync",6]] as const;
+     export const Report=()=><WebView title="Modules" actionId="format">
+       {rows.map(([name,value])=><Panel key={name} title={name}>
+         <Meter label="Passed" value={value} max={10}/>
+         {value<8 && <Badge tone="warning" label="Review"/>}
+         <Text text={name.toUpperCase()}/>
+       </Panel>)}
+     </WebView>`,
+  });
+  const output = await evaluatePluginSample(script, "open", {}, signal);
+  if (output.kind !== "view") throw Error("missing view");
+  const { root } = output.frame;
+  expect(root).toMatchObject({
+    children: [
+      {
+        kind: "webView",
+        sections: [
+          { title: "Search", children: [{ value: 9 }, { text: "SEARCH" }] },
+          { title: "Sync", children: [{ value: 6 }, { label: "Review" }, { text: "SYNC" }] },
+        ],
+      },
+    ],
+  });
+  expect(bindScriptFrame(root, "frame", 1, 1, (id) => id === "format").slots.size).toBe(0);
+  expect(() => bindScriptFrame(root, "frame", 1, 1, () => false)).toThrow();
+}, 30000);
+
+it("compiles TSX graphics in a separate module for panels, grid sections and row details", async () => {
+  const script = await build({
+    "plugin.tsx": `import { Trend } from "./chart";
+      import { Panel, WebView } from "ramulus";
+      export const meta={title:"Activity",uses:[]};
+      export default ()=><Panel title="Activity">
+        <Trend name="Today"/>
+        <Trend name="Yesterday"/>
+        <WebView title="Overview" layout="grid">
+          <Panel title="Week"><Trend name="Week" id="weekly"/></Panel>
+        </WebView>
+        <WebView title="Details" columns={["Range"]} rows={[["Month"]] as const}
+          renderDetail={([name])=><Trend name={name}/>}/>
+      </Panel>`,
+    "chart.tsx": `const axis=<line key="axis" x1={1.5} y1={40} x2={239} y2={40} stroke="info" strokeWidth={2}/>;
+      export function Trend({name,id}:{name:string;id?:string}){
+        return <svg key={id} width={240} height={48} aria-label={name}>
+          <>{axis}{[8,16].map(n=><rect key={String(n)} x={n} y={40-n} width={6} height={n} rx={2} fill="success"/>)}</>
+          {name==="Today" && <circle cx={19} cy={24} r={2}/>}
+        </svg>
+      }`,
+  });
+  const output = await evaluatePluginSample(script, "open", {}, signal);
+  if (output.kind !== "view") throw Error("missing view");
+  const { root } = output.frame;
+  if (root.kind !== "panel") throw Error("missing panel");
+  const shapes = [
+    { kind: "line", x1: 1.5, y1: 40, x2: 239, y2: 40, stroke: "info", strokeWidth: 2 },
+    { kind: "rect", x: 8, y: 32, width: 6, height: 8, rx: 2, fill: "success" },
+    { kind: "rect", x: 16, y: 24, width: 6, height: 16, rx: 2, fill: "success" },
+  ];
+  expect(root.children[0]).toEqual({
+    kind: "svg",
+    key: expect.any(String),
+    width: 240,
+    height: 48,
+    "aria-label": "Today",
+    shapes: [...shapes, { kind: "circle", cx: 19, cy: 24, r: 2 }],
+  });
+  expect(root.children[1]).toMatchObject({ kind: "svg", "aria-label": "Yesterday", shapes });
+  expect(root.children[1]?.key).not.toBe(root.children[0]?.key);
+  expect(root.children[2]).toMatchObject({
+    kind: "webView",
+    layout: "grid",
+    sections: [{ children: [{ kind: "svg", key: "weekly", "aria-label": "Week", shapes }] }],
+  });
+  expect(root.children[3]).toMatchObject({ details: [[{ kind: "svg", "aria-label": "Month", shapes }]] });
+  expect(bindScriptFrame(root, "frame", 1, 1, () => false).slots.size).toBe(0);
+}, 30000);
+
+it("rejects unsupported TSX graphics tags, attributes and arbitrary strings at the JSX factory", async () => {
+  const source = (shape: string) => `import { Panel, type Context } from "ramulus";
+    export const meta={title:"Activity",uses:[]};
+    export default (ctx:Context)=>{
+      const Tag="image" as any;
+      const drawing=<svg width={40} height={40} aria-label="Activity">${shape}</svg>;
+      return <Panel title="Activity">{drawing}</Panel>;
+    }`;
+  for (const bad of [
+    '<image href="other"/>',
+    "<circle cx={8} cy={8} r={4} onClick={()=>{}}/>",
+    '<circle cx={8} cy={8} r={4} fill="url(#paint)"/>',
+  ]) {
+    expect(await compilePlugin(new Map([["plugin.tsx", source(bad)]]), signal)).toMatchObject({
+      ok: false,
+      diagnostic: { code: "type_error", file: "plugin.tsx" },
+    });
+  }
+  const script = await build({
+    "plugin.tsx": source(`{ctx.flag("tag",false).value
+      ? <Tag/>
+      : <circle cx={8} cy={8} r={4} {...({onClick:()=>{}} as any)}/>}`),
+  });
+  for (const tag of [true, false])
+    await expect(evaluatePluginSample(script, "open", { tag }, signal)).rejects.toThrow("health_failed");
+}, 45000);
+
+it("rejects an interactive control returned from a page detail before issuing an event slot", async () => {
+  const script = await build({
+    "plugin.tsx": `import {WebView,Panel,Button} from "ramulus";
+      export const meta={title:"Notes",uses:[]};
+      export default ()=><Panel title="Notes">
+        <WebView title="Summary" columns={["Name"]} rows={[["Atlas"]]}
+          renderDetail={()=> <Button label="Run" onClick={()=>{}}/>}/>
+      </Panel>`,
+  });
+  await expect(evaluatePluginSample(script, "open", {}, signal)).rejects.toThrow();
+}, 30000);
+
+it("projects local annotations and same-installation action links without scripting the editor", async () => {
+  const source = `import {Annotation,ActionLink,Panel,defineAction,schema} from "ramulus";
+    export const meta={title:"Notes",uses:[]};
+    export const format=defineAction({id:"format",uses:[],input:schema.string(),output:schema.string(),run(_,s){return s.trim()}});
+    export default ()=><Panel title="Notes">
+      <Annotation label="Total" line={2} excerpt="return value" actionId="format"/>
+      <ActionLink label="Start" actionId="format"/>
+    </Panel>`;
+  const script = await build({ "plugin.tsx": source });
+  const output = await evaluatePluginSample(script, "open", {}, signal);
+  if (output.kind !== "view") throw Error("missing view");
+  const { root } = output.frame;
+  expect(root).toMatchObject({
+    children: [
+      { kind: "annotation", line: 2, excerpt: "return value" },
+      { kind: "actionLink", actionId: "format" },
+    ],
+  });
+  expect(bindScriptFrame(root, "frame", 1, 1, (id) => id === "format").slots.size).toBe(0);
+  expect(() => bindScriptFrame(root, "frame", 1, 1, (_, carriesNote) => !carriesNote)).toThrow();
+  expect(() => bindScriptFrame(root, "frame", 1, 1, () => false)).toThrow();
+}, 30000);
 
 it("normalizes TSX fragments and conditional children without accepting untyped text or duplicate keys", async () => {
   const source = `import {Panel,Text,Stack,List,Toggle,type Context,type Child} from "ramulus";
@@ -187,6 +414,19 @@ it("exposes a bounded relative directory snapshot without filesystem primitives"
     kind: "result",
     value: { count: 2, first: "src/index.ts", truncated: false, digest: "plugin-sample-tree-v1" },
   });
+}, 30000);
+
+it("does not allow a watched action to request side effects or selected file contents", async () => {
+  for (const additional of [`"workspace.files.read"`, `"workspace.files.read","workspace.files.write"`]) {
+    const uses = `["workspace.directory.read","workspace.files.watch",${additional}]`;
+    const source = `import {defineAction,schema} from "ramulus";
+      export const meta={title:"Tree",uses:${uses}};
+      export const inspect=defineAction({
+        id:"inspect",uses:${uses},input:schema.object({}),output:schema.integer(),
+        async run(ctx){return (await ctx.workspace.tree()).files.length;}
+      });`;
+    expect(await compilePlugin(new Map([["plugin.ts", source]]), signal)).toMatchObject({ ok: false });
+  }
 }, 30000);
 
 it("records a bounded workspace batch plan without writing during isolated execution", async () => {

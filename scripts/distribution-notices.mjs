@@ -18,6 +18,17 @@ export const toolVersions = { uv: runtimePins.uv.version, rg: runtimePins.rg.ver
 // Some published archives omit the monorepo license. Keep grants scoped to
 // reviewed versions. MIT's permission and warranty text accompanies every build.
 const mitCredits = new Map([
+  // https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE
+  ["@earendil-works/pi-agent-core@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-ai@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-codemode@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-coding-agent@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-mcp@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-schema@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-telemetry@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-tui@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  // https://github.com/TooTallNate/proxy-agents/blob/1428e2994ed1b8344290732a1a22b088dae7169b/packages/negotiate/LICENSE
+  ["proxy-agent-negotiate@1.1.0", "Copyright (c) 2026 Nathan Rajlich <nathan@tootallnate.net>"],
   ["werift@0.29.2", "Copyright (c) 2020 shinyoshiaki"],
   ["convert_case@0.4.0", "Copyright (c) David Purdum (rutrum)"],
   ["jsonschema-regex@0.46.10", "Copyright (c) 2020-2026 Dmitry Dygalo"],
@@ -46,7 +57,7 @@ function missingText(pkg, dir) {
   if (isExpressionAllowed(license, new Set(["Apache-2.0"]))) return "Apache-2.0 (see LICENSE)";
   if (key === "clipboard-win@5.5.0") return supplement("clipboard-win-5.5.0.txt");
   if (license === "MIT") {
-    if (["isarray@1.0.0", "https-proxy-agent@5.0.1", "agent-base@6.0.2"].includes(key)) {
+    if (["isarray@1.0.0", "https-proxy-agent@5.0.1", "agent-base@6.0.2", "data-uri-to-buffer@4.0.1"].includes(key)) {
       const readme = text(join(dir, "README.md"));
       const start = readme.indexOf("Copyright (c)");
       if (start >= 0 && readme.slice(start).includes("Permission is hereby granted")) return readme.slice(start);

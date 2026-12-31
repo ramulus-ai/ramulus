@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   type LibraryEntry,
   LibraryPluginEntry,
@@ -135,7 +136,10 @@ export class BundleInstallations {
               if (!item || matches.length !== 1 || used.has(item.key)) throw new Error("Ambiguous legacy contribution");
               used.add(item.key);
               const { resource, skillDigest } = this.#prepare(item, entry.resource.name);
-              if (resourceDigest(resource) !== resourceDigest(entry.resource))
+              // Old profiles wrote model and effort last. Keep the stored
+              // representation for subsequent local edit and removal checks.
+              const digest = resourceDigest(entry.resource);
+              if (resourceDigest(resource) !== digest && !isDeepStrictEqual(resource, entry.resource))
                 throw new Error("Legacy entry changed locally");
               if (skillDigest && existingTree(this.files.projectionPath(entry.resource.name)) !== skillDigest)
                 throw new Error("Legacy Skill changed locally");
@@ -144,7 +148,7 @@ export class BundleInstallations {
                 id: entry.id,
                 name: entry.resource.name,
                 revision: entry.revision,
-                resourceDigest: resourceDigest(resource),
+                resourceDigest: digest,
                 ...(skillDigest ? { skillDigest } : {}),
                 paused: record.disabled ? !!previouslyActive && !previouslyActive.has(entry.id) : !!entry.disabled,
               });
@@ -618,6 +622,8 @@ export class BundleInstallations {
 
   remove(name: string, now: number, reviewed?: Map<string, string | null>) {
     const head = this.#repo.plugins.bundle(name);
+    if (!head && this.#legacyConflicts.has(name))
+      throw new CommandError("command_conflict", "Resolve the legacy plugin conflict before removing this plugin.");
     if (!head || head.removed) return { removedEntries: 0 };
     const entries = this.#repo
       .library()

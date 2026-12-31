@@ -129,21 +129,40 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 - 执行 `executors switch-account` 或 `executors logout` 后检查命令行 JSON 输出的 `readback`。`observed` 表示已确认目标状态。结果不符时退出码为 1。若为 `unknown` 或旧 Host 省略该字段，重试前先在原生客户端复核。在外部更换账号后刷新执行器探测。锁定的账号须与当前身份一致。
 - 导入预览解析文件，不创建会话。备份预览从标准输入读取口令以校验存档并展示影响范围。缺少口令时只能查看文件大小和模式。恢复时保持文件、模式和口令一致，将 `--dry-run` 换为 `--if-version <version>`。恢复中断后先核对数据，再决定是否重试。
 
-## 工作区插件
+## 插件
 
-用 `ramulus plugin tools --workspace <id>` 查找当前 Agent 可以调用、且绑定了代次的动作，也可以用 `ramulus plugin list --workspace <id>` 查看完整的已安装目录。调用前先用 `ramulus plugin describe <installation> <action>` 查看参数，再传入 `--generation` 和 `--input`。例如全新安装后，`ramulus plugin invoke builtin-changes-ranking count --generation 1 --input '{"staged":true}' --workspace <id>` 会统计已暂存的路径数。用 `ramulus plugin inspect <run>` 查看返回的运行 ID 对应的结果。停用或恢复版本后重新读取代次。`not_found` 也可能表示当前会话没有访问权限，请核对工作区和可用动作。结果不确定时保留原命令 ID 核对回执。
+每个 Host 的各工作区共用一份目录，按调用者筛选可见内容。没有活动工作区时，操作者也可运行 `ramulus plugin list` 和管理草稿。`--workspace <id>` 指定读取、外部操作和授权的执行上下文，不会产生另一份安装。原生 Agent 插件包使用 `ramulus library plugin` 管理。
+
+从其他终端连接运行中的 [Mac 插件试用版](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)时，请仅为本次命令设置 `RAMULUS_HOME` 为试用版数据目录的绝对路径，并设置 `RAMULUS_HOST_PORT=15323`。此操作仅指定连接目标，不转移目录归属。
+
+用 `ramulus plugin tools --workspace <id>` 查找当前 Agent 可以调用、且绑定了代次的动作，也可以用 `ramulus plugin list --workspace <id>` 查看该 Host 上当前会话有权访问的安装。调用前先用 `ramulus plugin describe <installation> <action> --workspace <id>` 查看参数，再传入 `--generation` 和 `--input`。例如全新安装后，`ramulus plugin invoke builtin-changes-ranking count --generation 1 --input '{"staged":true}' --workspace <id>` 会统计已暂存的路径数。用 `ramulus plugin inspect <run> --workspace <id>` 查看返回的运行 ID 对应的结果。停用或恢复版本后重新读取代次。`not_found` 也可能表示当前会话没有访问权限，请核对工作区和可用动作。结果不确定时保留原命令 ID 核对回执。
 
 运行 `ramulus library plugin update <name> --dry-run --json` 并核对 `data.changes`。确认时将同一命令的 `--dry-run` 换成 `--if-version <version>`，版本取自返回的 `data.version`。移除时将子命令换成 `rm`。只有同意丢弃本次复核列出的本地修改时才添加 `--replace-local`。版本冲突后重新预览。包内容有变时，即使命令未变也需要重新授权 Hook。若结果为 `applied` 且含有 `data.delivery`，技能文件仍未全部同步。请在下次重启 Host 前检查本地改动和写入权限。移除的插件不再显示在列表中，请保留这份结果。
 
 `ramulus library plugin list` 会列出已回退版本、暂停待修复的包和未完成的投递。使用 `library plugin update <name>` 从同一来源修复暂停的包。同步前先核对本地修改，再手动启用修复后的包。
 
-先用 `plugin draft create --title <title>` 创建草稿，再用 `plugin draft checkpoint <draft> --base-revision 0 --file - --path plugin.ts` 从标准输入提交 UTF-8 源码。一次保存多个文件时重复传入配对的 `--file` 和 `--path`。每次写入都指定目标工作区。`plugin check <draft>` 显示实际构建阶段和最近成功的修订。先运行 `plugin preview <draft> --revision <n> --sample`，再用 `plugin propose <draft> --revision <n> --digest <sha256> --action <id>` 提交提案。操作者在工作台确认指定构建。写入中断后用 `receipt get <command-id>` 核对回执。
+先用 `plugin draft create --title <title>` 创建草稿，再用 `plugin draft checkpoint <draft> --base-revision 0 --file - --path plugin.ts` 从标准输入提交 UTF-8 源码。一次保存多个文件时重复传入配对的 `--file` 和 `--path`。Agent 写入和运行时操作需指定工作区 ID。`plugin check <draft>` 显示实际构建阶段和最近成功的修订。先运行 `plugin preview <draft> --revision <n> --sample`，再用 `plugin propose <draft> --revision <n> --digest <sha256> --action <id>` 提交提案。操作者在工作台确认指定构建。写入中断后用 `receipt get <command-id>` 核对回执。
 
 使用单个 TS 或 TSX 文件，或以 `plugin.ts` 或 `plugin.tsx` 为根入口的目录。完整修订最多 32 个文件，单文件最多 256 KiB，合计最多 2 MiB。检查点更新草稿，安装、系统授信和 Agent 访问需分别决定。
 
+同时包含隔离动作或视图和内联系统工具工厂时，`plugin check` 会指出工厂的位置。将工厂作为 `host.ts` 的默认导出，并用 `() => import("./host")` 加载。JSON 调用者收到 `incompatible_contract` 及可选的 `split_host` 提示。仅含系统工具的插件可以保留内联工厂。
+
 满足低风险一步保留条件的文本样例可以由操作者运行 `plugin keep <draft> --revision <n> --digest <sha256> --action <id> --run <runId> --confirm`。包含一个或多个动作的已复核包可以运行 `plugin install <draft> --revision <n> --digest <sha256> --action <id> --confirm`，命令会创建提案、重新核对准确范围、准备安装并启用。响应会返回提案和准备阶段的命令 ID。如果后续响应丢失，先复核这些命令的回执，再采取下一步操作。
 
-本机 Host 插件需要操作者明确授信。先用 `plugin describe <installation> <action>` 查看当前运行时，再运行 `plugin host trust <installation> <action> --confirm`。为每个允许使用该高权限运行时的本机 Agent 重复添加 `--agent <agent-id>`。使用 `--revoke --confirm` 撤销授信。命令会同时绑定刚读取的代次、源码摘要和 Host 提供的绑定值，并发更新会被拒绝，不会悄悄扩大权限。
+使用已登记的操作时，先在本机执行 `plugin describe <installation> <action> --workspace <id> --json`。核对 `operation` 中的目录、程序和固定参数或网络目标。仅本机操作者可按返回的 `next` 参数执行 `plugin operation run <installation> <action> --generation <n> --digest <sha256> --handle <handle> --workspace <id> --confirm --wait`，确认本次目标。票据两分钟后过期。若票据过期或目标改变，需重新核对。若结果未知，先查原命令回执。
+
+本机操作者先用 `ramulus --host local plugin describe <installation> <action> --workspace <id> --json` 核对版本、运行时和权限。将这次复核中的 `data.systemAccess.binding` 填入 `ramulus --host local plugin host trust <installation> <action> --workspace <id> --binding <binding> --confirm`。重复指定 `--agent <agent-id>` 设置当前工具的完整名单。省略这个参数会清空当前工具的名单，其他工具的授权保留。受管服务不能授权给 Agent。要撤销当前工作区对此版本的系统信任和全部 Agent 授权，请重新核对，用新绑定值加上 `--revoke --confirm`。版本、运行组或授权变化后，原绑定值失效。
+
+`--confirm` 只能指定一次。若安装涉及需要单独核对的已保存数据或系统授权，`plugin install` 会在准备安装前停下并返回 `review_required`。请在工作台的「插件」中打开草稿复核。若本机写入返回退出码 6，请先按提示在原 Host 核对回执，再决定是否重试。
+
+受信服务只能由本机操作者管理。先用 `plugin describe <installation> <service> --workspace <id>` 检查当前版本和权限。以下命令都应指定 `--workspace <id>`。启动回执中有运行 ID。用 `describe` 查看当前状态、Bun 进程号和最近活动时间。停止后用 `plugin inspect <run>` 核实结果。提交结果不确定时先查询原回执。
+
+```sh
+ramulus plugin service start <installation> <service> --generation <n> --seconds 300 --workspace <id> --confirm
+ramulus plugin service stop <installation> <service> --generation <n> --run <run> --workspace <id> --confirm
+```
+
+若结果未知，确认旧进程已经停止并核对它占用的资源后，用 `plugin service reconcile <installation> <service> --generation <n> --run <serviceIssueRunId> --workspace <id> --confirm` 解除重启保护。已记录的运行结果仍保持未知。换版后传入当前代次，以及服务描述中仍待核对的原运行 ID。
 
 本地 Host 声明 `draft-watch` 时，执行 `plugin draft watch <draft> --base-revision <n> --workspace <id> --path plugin.tsx --path src/limit.ts --seconds 300 --json`。明确指定 1 至 32 个 JS、TS、TSX 或 JSON 包内路径。命令在本地 CLI 主目录下创建私人文件夹，仅取出指定文件的已保存版本。在标准错误首行 JSON 的 `directory` 中编辑。后续保存事件给出已接受的修订和命令 ID。标准输出只返回最终结果。按 Ctrl+C 停止，也可等待 1 至 1800 秒，默认 300 秒。发生冲突时保留尚未保存的编辑。私人文件夹会留在磁盘上，确认无需保留后可自行移除。文件暂时消失不会删除草稿内容，删除需显式提交。缺少安全文件打开能力的系统、旧 Host 和远端目标使用显式保存。
 
@@ -153,13 +172,94 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 
 用 `plugin draft list` 找到已有草稿。用 `plugin draft revision <draft> --revision <n>` 查看文件列表，加 `--path plugin.ts` 只读取这个文件在该修订的源码。要从旧版开始修改，先执行 `plugin draft fork <draft> --revision <n> --title <title>`。新草稿有独立身份，需单独批准。
 
-Host 提供 `private-source-bundle` 时，操作人可执行 `plugin draft export <draft> --revision <n> --file <new.json> --workspace <id> --confirm`。使用新的私有文件，分享前核对内容。在目标端执行 `plugin draft import --file <path|-> --digest <sourceDigest> --workspace <id> --confirm`，填入导出时的源码摘要。成功后得到新草稿的修订 1。先查看样例，再单独决定是否安装。
+操作人可执行 `plugin draft fork <installation> --installed --title <title>`，从当前安装的源码创建新草稿。`--installed` 和 `--revision` 二选一。安装已变化或无法访问原始源码时会停止复制。
+
+Host 提供 `private-source-bundle` 时，操作者可离线传输已保存的修订。请选择新的私有文件路径。源码 ZIP 保留相对路径，文件名可提示标题。要完整保留草稿标题，两条命令都改用 `example.json`。导入时只有 JSON 支持 `--file -`。
+
+可直接导入 Ramulus 原样导出的未压缩源码 ZIP。`--digest` 填入导出时返回的完整 `data.sourceDigest`。两条命令均需 `--confirm`。
+
+```sh
+ramulus plugin draft export <draft> --revision <n> --workspace <id> --confirm --file example.zip --json
+ramulus plugin draft import --file example.zip --digest <sourceDigest> --workspace <id> --confirm
+```
+
+导入成功后得到新草稿的修订 1。先查看样例，再单独决定是否安装。若已修改文件，可在工作台选择源文件或目录重新导入。导出不会发布。分享前请排查私密内容，确认拥有再分发权。
+
+还没有本机 Fork 时，操作者可以从已就绪的本地草稿和已发布的社区目录直接生成 Git 补丁。第一条命令新增条目，第二条按已有标识更新，保留原署名和许可。
+
+```sh
+ramulus plugin draft export <draft> --revision <n> --workspace <id> --confirm \
+  --community sample --summary "统计暂存文件" --attribution "示例团队" \
+  --license MIT --published --file new.patch --json
+ramulus plugin draft export <draft> --revision <n> --workspace <id> --confirm \
+  --community sample --update --published --file update.patch --json
+```
+
+`--published` 按索引中的提交读取公开目录，更新时还会读取所选源码。草稿不会上传。向干净的 Fork 应用补丁前，核对 `data.baseCommit`、变更文件与 `data.systemAccess`。如需完整系统权限，请在拉取请求中明示。标识已占用时可换名，或先核实已有插件再更新。离线时用 `--catalog ./community-plugins/catalog.json` 替换 `--published`，二者不能同时使用。请使用新的输出路径。草稿、目录或 Fork 变化后需重新检查并生成补丁。
+
+准备新投稿前，先在本地草稿里完成当前保存版本的预览。以下命令限操作者本人使用，在本机为 Fork 保存投稿 ZIP。该包包含目录信息，无法导入为草稿。命令保留选中的目录原件，不联系发布服务。
+
+```sh
+ramulus plugin draft export <draft> --revision <n> --workspace <id> --confirm \
+  --file sample.zip --community sample --summary "统计暂存文件" \
+  --attribution "示例团队" --license MIT --catalog ./community-plugins/catalog.json
+```
+
+请使用适用于源码的实际许可和署名。指定 `--catalog` 时，确认目录未被更新后解压到同一份 Fork。重名标识会被拒绝。省略此参数时，将 `catalog.entry.json` 中的一项并入已有的 `catalog.json`，不要提交片段文件。公开前检查全部文件和分发权。详见[贡献指南](../../docs/zh-CN/engineering/plugin-distribution.md#社区投稿与更新)。
+
+更新已有社区插件时，先准备干净的 Fork 和预览成功的本地作者草稿。使用原标识，命令行会从目录读取署名，将草稿与 `plugins/` 下对应的文件或目录比较，在工作副本外保存新补丁并列出变更路径。
+
+```sh
+ramulus plugin draft export <draft> --revision <n> --confirm \
+  --community sample --update --catalog ./community-plugins/catalog.json --file sample.patch
+git -C community-plugins apply --check ../sample.patch
+git -C community-plugins apply ../sample.patch
+git -C community-plugins status --short
+```
+
+核对新增、修改与删除的文件，保留原标识和署名。若源码已经变化，请基于当前工作副本重新生成补丁。整个过程不推送或执行投稿代码。
 
 源码导入和导出需要操作者权限。分享已审阅的副本时使用 [GitHub 贡献流程](../../docs/zh-CN/engineering/plugin-distribution.md)。调用 `host.full` 工具前先在 Host 核对确切的安装和代次。原生 Agent 需要单独授权。
 
 使用返回的 `next` 参数发现动作和跟进结果。`plugin invoke … --wait` 最多等候已接单的运行 30 秒。超时或断线后用 `plugin inspect <runId>` 查询原运行，避免重复提交。操作者可单独分享符合条件的普通动作给本机 Agent。启动服务或确认登记操作需要本机工作台。
 
 先检查 `plugin capabilities` 和动作的 `slots`。在通过相应验证的 Host 上，私人脚本可以要求操作者选择暂存文件或授权私人设置。Agent 可运行合成样例并发起提案。文件选择、写入批准和操作者的私人值留在工作台处理。重启后私人画面会失效，运行元数据仍可能包含最终的 `patchStatus`。
+
+### 查看社区插件与备份私人草稿
+
+仅在本机使用草稿时，无需连接 GitHub。以下可选命令需由本机操作者在支持相应功能的 Host 上运行，无需指定工作区。若 CLI 默认连接其他 Host，请逐条追加 `--host local`。
+
+```sh
+ramulus plugin community list
+ramulus plugin community list --refresh
+ramulus plugin community review change-note
+ramulus plugin community import <handle> --digest <sourceDigest> --confirm
+```
+
+`list` 读取本地索引，加 `--refresh` 从独立的 GitHub 社区仓库刷新。复核时可能下载所选源码。若 Host 随附源码，离线时可在列出和复核两步都加上 `--bundled`。核对作者、许可、权限和各文件后，使用复核结果给出的限时导入命令。导入会创建私人草稿并用示例数据进行隔离预览。安装需要另行批准。
+
+以 `change-note` 为例，导入后执行 `ramulus plugin check <draft> --json`。等到 `ready` 且 `previewRevision` 与 `revision` 一致，用 `ramulus plugin inspect <runId> --workspace plugin-home` 查看示例结果。确认后执行 `ramulus plugin install <draft> --revision <revision> --action note --digest <previewDigest> --confirm`。导入核对源码摘要，安装核对该修订的预览摘要。如果 Host 要求另行核对已保存的数据或系统权限，请在工作台的「插件」中打开草稿。查询项目内调用的结果时，使用实际工作区 ID。
+
+Host 重启后仍保留草稿修订和运行状态。示例输出只在会话中保留。若旧记录没有输出，运行 `ramulus plugin preview <draft> --revision <revision> --sample --action note`，再查看新运行 ID 的结果。这一步仅使用示例数据，已安装版本保持不变。
+
+执行 `ramulus plugin community updates`，用本机目录核对自己关联的草稿。加 `--refresh` 才会检查 GitHub。执行 `ramulus plugin community compare <draft>` 时才可能下载选中的新版。检查文件变化、动作权限和来源提交，在有效期内使用输出中的完整命令。
+
+- `community apply` 更新原稿并启动示例预览。单独批准升级后，已安装版本才会切换。
+- 若更新会覆盖本地编辑或对比时无法编译，使用输出的 `community import` 命令另存草稿。原稿变动后重新对比。条目下架仍保留本机副本。
+
+要备份到私库，请先在 Host 登录 GitHub CLI。可绑定本人拥有的私库，或执行 `ramulus plugin sync create <owner> --confirm` 新建专用私库 `ramulus-plugins`。绑定时不会上传源码。上传后仓库协作者也能读取源码。`repos` 会显示当前账号和本页的绑定命令。如果第一页已列完所有候选且没有专用库，还会给出建库命令。Host 上若设置了 `GH_CONFIG_DIR` 或 `XDG_CONFIG_HOME`，请使用绝对路径。
+
+```sh
+ramulus plugin sync repos
+ramulus plugin sync bind <owner/repo> --confirm
+ramulus plugin sync status
+ramulus plugin sync review <draft>
+ramulus plugin sync apply <handle> --binding <binding-id> --confirm
+```
+
+`status` 只读取本机 Host。每次最多复核八份草稿，核对账号、分支、文件路径和改动后，在两分钟内确认。有冲突时保留两端内容。换机时在新 Host 绑定同一私库，运行 `ramulus plugin sync history`。跟随输出的 `sync restore <plugin> <commit>` 命令预览，再用新的 `sync apply` 命令确认。恢复会创建独立草稿，不会自动安装。
+
+执行 `ramulus plugin sync stop <draft> --binding <binding-id> --confirm` 可停止同步某份草稿，执行 `ramulus plugin sync disconnect --binding <binding-id> --confirm` 可解绑整个 Host。两种操作都保留两端内容。若写入返回退出码 6，请先用 `ramulus receipt get <command-id> --json` 查询回执并核对仓库历史，再决定是否重新写入。
 
 ### 计划成功后运行插件动作
 

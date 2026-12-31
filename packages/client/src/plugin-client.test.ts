@@ -59,60 +59,114 @@ it("rejects a turn hook review that changes the Agent, Library condition or boun
   expect(await api.turnHooks("w-one")).toEqual(wire);
 });
 
-it("provides typed workspace root and batch methods over command receipts", async () => {
-  const root = {
-    handle: "pws-root",
+const comparisonBase = {
+  draftId: "pd-one",
+  revision: 3,
+  baseDigest: "a".repeat(64),
+  sourceDigest: "b".repeat(64),
+};
+
+it("binds source permission comparisons to the staged ticket, saved draft and both digests", async () => {
+  const ref = { ...comparisonBase, handle: "staged" };
+  const actions = [
+    {
+      id: "inspect",
+      before: { required: [], optional: ["workspace.diff.read"] },
+      after: { required: ["workspace.diff.read"], optional: [] },
+    },
+  ];
+  const result = { ...comparisonBase, actions };
+  let wire: unknown = result;
+  const api = createPluginClient(async (schema, path, init) => {
+    expect(path).toBe(`${Routes.pluginSourceComparison}?workspaceId=w-one`);
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("content-type")).toBe("application/json");
+    expect(JSON.parse(String(init?.body))).toEqual(ref);
+    return schema.parse(wire);
+  }, vi.fn());
+  const compare = () => api.compareSource("w-one", ref);
+  expect(await compare()).toEqual(result);
+  for (const change of [
+    { draftId: "pd-other" },
+    { revision: 4 },
+    { baseDigest: ref.sourceDigest },
+    { sourceDigest: ref.baseDigest },
+  ]) {
+    wire = { ...result, ...change };
+    await expect(compare()).rejects.toThrow("scope_changed");
+  }
+  for (const invalid of [{ handle: ref.handle }, { actions: [{ id: "inspect" }] }]) {
+    wire = { ...result, ...invalid };
+    await expect(compare()).rejects.toThrow();
+  }
+});
+
+it("cancels source comparisons independently and aborts pending checks when the session ends", async () => {
+  const api = createPluginClient(async (schema, _path, init) => {
+    await Promise.resolve();
+    init?.signal?.throwIfAborted();
+    return schema.parse({ ...comparisonBase, actions: [] });
+  }, vi.fn());
+  const ref = { ...comparisonBase, handle: "staged" };
+  const caller = new AbortController();
+  const abandoned = api.compareSource("w-one", ref, caller.signal);
+  const active = api.compareSource("w-one", { ...ref, handle: "other" });
+  caller.abort();
+  await expect(abandoned).rejects.toMatchObject({ name: "AbortError" });
+  await expect(active).resolves.toEqual({ ...comparisonBase, actions: [] });
+  const pending = api.compareSource("w-one", ref);
+  api.clear();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+});
+
+it("checks every member and the primary file in a multi-file review", async () => {
+  const primary = { path: "first.ts", version: "a".repeat(64), text: "first" };
+  const other = { path: "other.ts", version: "b".repeat(64), text: "second" };
+  const request = {
+    installationId: "installed",
+    generation: 1,
+    actionId: "plan",
+    path: primary.path,
+    paths: [other.path, primary.path],
+    input: {},
+  };
+  let files = [primary, other];
+  const client = createPluginClient(
+    async (schema) => schema.parse({ ...primary, handle: "lease", expiresAt: 1234, files }),
+    vi.fn(),
+  );
+  const review = () => client.reviewSelection("workspace", request);
+  expect((await review()).files).toEqual([primary, other]);
+  for (const bad of [[primary], [other, primary], [primary, primary], [{ ...primary, text: "changed" }, other]]) {
+    files = bad;
+    await expect(review()).rejects.toThrow("scope_changed");
+  }
+});
+
+it("binds a non-persistent batch review to the exact run, workspace and directory", async () => {
+  const request = { runId: "prun-one", rootPath: "src" };
+  const preview = {
+    ...request,
     workspaceId: "w-one",
-    rootPath: "src",
+    handle: "lease",
     rootDigest: "a".repeat(64),
     treeDigest: "b".repeat(64),
+    requestDigest: "c".repeat(64),
     expiresAt: 10000,
+    changes: [{ type: "create", path: "generated.ts", after: "ok" }],
   };
-  const operations = [{ type: "create" as const, path: "generated.ts", kind: "file" as const, text: "ok\n" }];
-  const preview = {
-    ...root,
-    treeDigest: "c".repeat(64),
-    requestDigest: "d".repeat(64),
-    expiresAt: 9000,
-    operations,
-    changes: [{ type: "create" as const, path: "generated.ts", beforeVersion: null, afterBytes: 3 }],
-  };
-  const calls: string[] = [];
+  let current = preview;
   const client = createPluginClient(async (schema, path, init) => {
-    if (path === Routes.commands) {
-      const body = JSON.parse(String(init?.body));
-      calls.push(body.type);
-      const result =
-        body.type === "plugin.workspace.root.open"
-          ? { workspaceRoot: JSON.stringify(root) }
-          : body.type === "plugin.workspace.batch.preview"
-            ? { workspacePreview: JSON.stringify(preview) }
-            : {
-                handle: root.handle,
-                requestDigest: preview.requestDigest,
-                applied: "1",
-                rootDigest: root.rootDigest,
-                treeDigest: preview.treeDigest,
-              };
-      return schema.parse({ commandId: body.commandId, status: "accepted", result, error: null, at: 1 });
-    }
-    throw new Error(`unexpected path ${path}`);
+    expect(path).toBe(`${Routes.pluginWorkspaceReview}?workspaceId=w-one`);
+    expect(JSON.parse(String(init?.body))).toEqual(request);
+    return schema.parse(current);
   }, vi.fn());
-
-  expect(await client.openWorkspaceRoot("w-one", "src")).toEqual(root);
-  expect(await client.previewWorkspaceBatch("w-one", { handle: root.handle, operations })).toEqual(preview);
-  expect(
-    await client.applyWorkspaceBatch("w-one", {
-      handle: root.handle,
-      requestDigest: preview.requestDigest,
-      operations,
-    }),
-  ).toMatchObject({ applied: 1, handle: root.handle });
-  expect(calls).toEqual([
-    "plugin.workspace.root.open",
-    "plugin.workspace.batch.preview",
-    "plugin.workspace.batch.apply",
-  ]);
+  const review = () => client.reviewWorkspaceBatch("w-one", request);
+  expect(await review()).toEqual(preview);
+  for (const change of [{ runId: "other" }, { rootPath: "" }, { workspaceId: "w-two" }]) {
+    current = { ...preview, ...change };
+    await expect(review()).rejects.toThrow("scope_changed");
+  }
 });
 
 it("reads generation-bound Agent plugin tools through the typed client", async () => {
@@ -650,6 +704,77 @@ const expiredRun = (seq: number, resourceId = "prun-previous") => ({
   resourceId,
 });
 
+const pageFrame = { instance: "prun-previous", generation: 4, revision: 2 };
+function pageReads() {
+  const calls: Array<{ path: string; signal: AbortSignal; finish: (code: string) => void }> = [];
+  const client = createPluginClient(
+    (schema, path, init) =>
+      new Promise((resolve) => {
+        calls.push({ path, signal: init!.signal!, finish: (code) => resolve(schema.parse({ code })) });
+      }),
+    async () => eventStream({ seq: 2, events: [expiredRun(2)], reset: false }),
+  );
+  return { client, calls };
+}
+
+it("shares only an in-flight page program for the exact workspace, run, generation and frame revision", async () => {
+  const { client, calls } = pageReads();
+  const leaving = new AbortController();
+  const interrupted = expect(client.pageProgram("w-one", pageFrame, leaving.signal)).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  const pending = Promise.all([
+    client.pageProgram("w-one", pageFrame),
+    client.pageProgram("w-one", { ...pageFrame, revision: 3 }),
+    client.pageProgram("w-one", { ...pageFrame, generation: 5 }),
+    client.pageProgram("w-one", { ...pageFrame, instance: "prun-other" }),
+    client.pageProgram("w-two", pageFrame),
+  ]);
+  await Promise.resolve();
+  expect(calls).toHaveLength(5);
+  expect(calls[0]?.path).toBe(
+    `${Routes.pluginPageProgram}?workspaceId=w-one&runId=prun-previous&generation=4&revision=2`,
+  );
+  leaving.abort();
+  await interrupted;
+  expect(calls[0]?.signal.aborted).toBe(false);
+  for (const [i, call] of calls.entries()) call.finish(String(i));
+  expect((await pending).map((data) => data.code)).toEqual(["0", "1", "2", "3", "4"]);
+  const again = client.pageProgram("w-one", pageFrame);
+  await Promise.resolve();
+  expect(calls).toHaveLength(6);
+  calls[5]!.finish("fresh");
+  await expect(again).resolves.toEqual({ code: "fresh" });
+});
+
+it.each(["expiry", "restart", "last reader"])("discards late page bytes without retry after %s", async (reason) => {
+  const { client, calls } = pageReads();
+  const controller = new AbortController();
+  const interrupted = expect(client.pageProgram("w-one", pageFrame, controller.signal)).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  await Promise.resolve();
+  if (reason === "expiry") {
+    const feed = client.events("w-one", 1, new AbortController().signal);
+    await feed.next();
+    await feed.return(undefined);
+  } else if (reason === "restart") client.clear("process-restart");
+  else controller.abort();
+  expect(calls[0]?.signal.aborted).toBe(true);
+  calls[0]!.finish("obsolete");
+  await interrupted;
+  expect(calls).toHaveLength(1);
+});
+
+it("limits page code to 64 KiB of UTF-8 and rejects extra fields", async () => {
+  const code = "é".repeat(32768);
+  let wire: unknown = { code };
+  const client = createPluginClient(async (schema) => schema.parse(wire), vi.fn());
+  await expect(client.pageProgram("w-one", pageFrame)).resolves.toEqual({ code });
+  for (wire of [{ code: `${code}x` }, { code: "" }, { code: "ok", source: "other module" }])
+    await expect(client.pageProgram("w-one", pageFrame)).rejects.toThrow();
+});
+
 it.each(["draft", "details"] as const)("shares a new %s read only on an active generation change", async (kind) => {
   const calls: Array<{ signal: AbortSignal; finish: (generation: number) => void }> = [];
   const client = createPluginClient(
@@ -675,6 +800,7 @@ it.each(["draft", "details"] as const)("shares a new %s read only on an active g
                     source: "sample",
                     agents: [],
                     history: [],
+                    seq: 1,
                     storedBytes: 0,
                   };
             resolve(schema.parse(result));
@@ -889,4 +1015,91 @@ it("stops all readers of a denied subscription until a new authorized snapshot",
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("requests fresh operator measurement choices without accepting driver metadata", async () => {
+  const choice = {
+    handle: "once",
+    expiresAt: Date.now() + 30000,
+    kind: "browser",
+    targetId: "tab-1",
+    label: "https://example.test",
+    dimension: "width",
+  };
+  let wire: unknown = [choice];
+  const api = createPluginClient(async (schema, path, init) => {
+    expect(init?.method).toBe("POST");
+    expect(path).toBe(`${Routes.pluginMeasureTargets}?workspaceId=w`);
+    expect(JSON.parse(String(init?.body))).toEqual({ installationId: "demo", actionId: "size" });
+    return schema.parse(wire);
+  }, vi.fn());
+  expect(await api.measureTargets("w", "demo", "size")).toEqual([choice]);
+  wire = [{ ...choice, revision: "host-only" }];
+  await expect(api.measureTargets("w", "demo", "size")).rejects.toThrow();
+  wire = [{ ...choice, dimension: "screenshot" }];
+  await expect(api.measureTargets("w", "demo", "size")).rejects.toThrow();
+});
+
+it("binds a branch push to the reviewed origin, base and one commit, with lookup-only recovery", async () => {
+  const branch = { repo: "team/demo", head: "fix/preview", headSha: "a".repeat(40) };
+  const baseSha = "b".repeat(40);
+  const account = { id: "one", revision: "c".repeat(64), label: "Team" };
+  const input = { ...branch, base: "main", runId: "run", accountId: account.id, revision: account.revision };
+  const review = {
+    ...branch,
+    base: input.base,
+    baseSha,
+    mergeBase: baseSha,
+    commits: [branch.headSha],
+    status: "review",
+    login: "alice",
+    visibility: "private",
+    userId: 4,
+    repositoryId: 7,
+    diff: "+fix",
+    commitText: "author Alice <a@example.test>\n\nFix preview",
+    packDigest: "d".repeat(64),
+    handle: "once",
+    requestDigest: "e".repeat(64),
+    expiresAt: Date.now() + 30000,
+  };
+  let wire: unknown = { ...branch, accounts: [account] };
+  const calls: [string, unknown][] = [];
+  const api = createPluginClient(async (schema, path, init) => {
+    expect(init?.method).toBe("POST");
+    const body = JSON.parse(String(init?.body));
+    calls.push([path, body]);
+    return schema.parse(
+      path === Routes.commands
+        ? { commandId: body.commandId, status: "accepted", result: {}, error: null, at: 7 }
+        : wire,
+    );
+  }, vi.fn());
+  expect(await api.pushTarget("w", "run")).toEqual(wire);
+  wire = review;
+  expect(await api.reviewPush("w", input)).toEqual(review);
+  const approved = { runId: "run", handle: review.handle, requestDigest: review.requestDigest };
+  const commandId = "pplugin-push-once";
+  await api.command("w", "plugin.git.push", approved, undefined, commandId);
+  expect(calls).toEqual([
+    [`${Routes.pluginPushTarget}?workspaceId=w`, { runId: "run" }],
+    [`${Routes.pluginPushReview}?workspaceId=w`, input],
+    [Routes.commands, { type: "plugin.git.push", commandId, workspaceId: "w", ...approved }],
+  ]);
+  await expect(api.reviewPush("w", { ...input, lookupOnly: true })).rejects.toThrow("scope_changed");
+  for (const change of [
+    { repo: "other/repo" },
+    { base: "release" },
+    { head: "existing" },
+    { headSha: "f".repeat(40), commits: ["f".repeat(40)] },
+    { commits: [branch.headSha, baseSha] },
+    { commitText: "" },
+  ]) {
+    wire = { ...review, ...change };
+    await expect(api.reviewPush("w", input)).rejects.toThrow();
+  }
+  wire = { status: "unknown" };
+  expect(await api.reviewPush("w", { ...input, lookupOnly: true })).toEqual(wire);
+  expect(calls.at(-1)?.[1]).toEqual({ ...input, lookupOnly: true });
+  expect(calls.filter(([path]) => path === Routes.commands)).toHaveLength(1);
 });

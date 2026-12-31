@@ -192,7 +192,7 @@ export const commandGroups: readonly CommandGroup[] = [
     load: async () => (await import("./commands/library.ts")).registerLibraryCommands,
   },
   {
-    families: [{ name: "plugin", category: "domains", summary: "Create, preview and use workspace plugins" }],
+    families: [{ name: "plugin", category: "domains", summary: "Create, preview and use Ramulus plugins" }],
     load: async () => (await import("./commands/plugin.ts")).registerPluginCommands,
   },
   {

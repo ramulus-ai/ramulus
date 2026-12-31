@@ -2537,15 +2537,16 @@ function MarketContent({
           source: src,
           names: [...selectedPluginNames],
           executors,
-          replaceExisting: true,
+          replaceExisting: false,
           operationId: opId,
         },
         ac.signal,
       );
-      api.overlays.toast(
-        t("library.plugins.installed", { name: res.installed.map((p) => p.name).join(", ") || pluginProbe.label }),
-        { kind: "ok" },
-      );
+      if (res.installed.length)
+        api.overlays.toast(t("library.plugins.installed", { name: res.installed.map((p) => p.name).join(", ") }), {
+          kind: "ok",
+        });
+      else api.overlays.toast(t("library.market.alreadyInstalled", { name: res.skipped.join(", ") }), { kind: "info" });
       setPluginProbe(null);
       setPluginSourceInput("");
       setShowSourceBar(false);
@@ -3344,6 +3345,7 @@ function MarketContent({
                       mode="check"
                       compact
                       selected={selected}
+                      disabled={cand.alreadyInstalled}
                       leading={
                         <LibraryItemIcon
                           kind="plugin"

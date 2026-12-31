@@ -1,9 +1,8 @@
 import { isAbsolute } from "node:path";
-import type { HostOptions } from "../host.ts";
-import { provideScriptRuntime } from "./launch.ts";
+import type { HostOptions, PrivatePluginAdapters } from "../host.ts";
 import type { PluginProbe } from "./quickjs-runner.ts";
 
-export type PluginConnector = "github" | "magpie" | "pi" | "bun";
+export type PluginConnector = "github" | "magpie" | "providers" | "pi" | "bun";
 export type SourcePluginOptions = {
   command: "doctor" | "start";
   connectors: ReadonlySet<PluginConnector>;
@@ -45,35 +44,39 @@ export function sourceOptions(args: string[]): SourcePluginOptions | undefined {
     return;
   const connectors = new Set<PluginConnector>();
   for (const name of requested) {
-    if (name !== "magpie" && name !== "pi" && name !== "github" && name !== "bun") return;
+    if (name !== "providers" && name !== "magpie" && name !== "pi" && name !== "github" && name !== "bun") return;
     if (connectors.has(name)) return;
     connectors.add(name);
   }
+  // Choose exactly one review scope. The Pi delegate is qualified only for the local gateway.
+  if (connectors.has("magpie") && connectors.has("providers")) return;
   if (connectors.has("pi") && !connectors.has("magpie")) return;
   return { command, connectors, forwarded, ...(directory ? { directory } : {}), ...(operations ? { operations } : {}) };
 }
 
-async function prepareReviewer() {
+async function prepareReviewer(signal: AbortSignal) {
   const [{ qualifyPiReview }, { darwinPiReviewProcess }, { pluginReviewRole }] = await Promise.all([
     import("@ramulus/agents/pi-review"),
     import("./darwin-sandbox.ts"),
     import("@ramulus/core"),
   ]);
-  return qualifyPiReview(darwinPiReviewProcess, pluginReviewRole, AbortSignal.timeout(6500));
+  return qualifyPiReview(darwinPiReviewProcess, pluginReviewRole, AbortSignal.any([signal, AbortSignal.timeout(6500)]));
 }
 
-// Keep the source-only module graph out of every ordinary and packaged entry.
+// Only the source entry and explicit private builds include this graph.
 // No command, environment variable, downloaded policy or plugin can supply code.
 export async function prepareSourcePlugins(
-  command: "doctor" | "start",
+  command: "doctor" | "start" | "desktop",
   requested: ReadonlySet<PluginConnector>,
   config?: string,
   operationsPath?: string,
-): Promise<Report> {
+  signal = new AbortController().signal,
+): Promise<{ report: Report; adapters?: PrivatePluginAdapters }> {
   const report: Report = {
     scripts: "unavailable",
     failedAt: "load",
     connectors: {
+      ...(requested.has("providers") ? { providers: "unavailable" as const } : {}),
       ...(requested.has("bun") ? { bun: "unavailable" as const } : {}),
       github: requested.has("github") ? "unavailable" : "disabled",
       magpie: requested.has("magpie") ? "unavailable" : "disabled",
@@ -82,12 +85,12 @@ export async function prepareSourcePlugins(
   };
   const runtime = await import("./quickjs-runner.ts")
     .then(({ qualifyDarwinScriptRuntime }) =>
-      qualifyDarwinScriptRuntime(AbortSignal.timeout(12000), (probe) => {
+      qualifyDarwinScriptRuntime(AbortSignal.any([signal, AbortSignal.timeout(12000)]), (probe) => {
         report.failedAt = probe;
       }),
     )
     .catch(() => undefined);
-  if (!runtime) return report;
+  if (!runtime || signal.aborted) return { report };
   report.scripts = "ready";
   delete report.failedAt;
 
@@ -97,15 +100,22 @@ export async function prepareSourcePlugins(
     drafts = await import("./github-drafts.ts").then((m) => m.createGithubDrafts).catch(() => undefined);
     if (drafts) report.connectors.github = "ready";
   }
-  if (requested.has("magpie")) {
+  if (requested.has("providers")) {
+    const create = await import("./engine-review.ts").then((m) => m.createEngineReviews).catch(() => undefined);
+    if (create) {
+      models = (vault) => create(vault);
+      report.connectors.providers = "ready";
+    }
+  } else if (requested.has("magpie")) {
     const create = await import("./magpie-review.ts").then((m) => m.createMagpieReviews).catch(() => undefined);
     if (create) {
-      const pi = requested.has("pi") ? await prepareReviewer().catch(() => undefined) : undefined;
+      const pi = requested.has("pi") ? await prepareReviewer(signal).catch(() => undefined) : undefined;
       models = (vault) => create(vault, pi);
       report.connectors.magpie = "ready";
       if (pi) report.connectors.pi = "ready";
     }
   }
+  signal.throwIfAborted();
   const bun = requested.has("bun")
     ? await import("./bun-runtime.ts").then((m) => m.prepareBun(command)).catch(() => undefined)
     : undefined;
@@ -118,23 +128,29 @@ export async function prepareSourcePlugins(
     ? await import("./registered-operations.ts").then((m) => m.readOperations(operationsPath)).catch(() => undefined)
     : undefined;
   if (operationsPath) report.operations = operations ? "ready" : "unavailable";
-  if (command === "start") {
+  if (command !== "doctor") {
     const [github, sync, registry] = await Promise.all([
       import("./github-source.ts").then((m) => m.githubSource()).catch(() => undefined),
       import("./github-sync.ts").then((m) => m.githubSync()).catch(() => undefined),
       import("./registry.ts").then((m) => m.bundledRegistry).catch(() => undefined),
     ]);
-    provideScriptRuntime({
-      pluginScripts: runtime,
-      ...(drafts ? { pluginDrafts: drafts } : {}),
-      ...(models ? { pluginModels: models } : {}),
-      ...(bun ? { pluginBun: bun } : {}),
-      ...(source ? { pluginDirectory: source } : {}),
-      ...(operations ? { pluginOperations: operations } : {}),
-      ...(github ? { pluginGithubSource: github } : {}),
-      ...(sync ? { pluginPersonalGithub: sync } : {}),
-      ...(registry ? { pluginRegistry: registry } : {}),
-    });
+    return {
+      report,
+      adapters: {
+        pluginScripts: runtime,
+        ...(drafts ? { pluginDrafts: drafts } : {}),
+        ...(models ? { pluginModels: models } : {}),
+        ...(bun ? { pluginBun: bun } : {}),
+        ...(report.connectors.bun === "unavailable"
+          ? { pluginBunRepair: command === "desktop" ? "desktop" : "self-managed" }
+          : {}),
+        ...(source ? { pluginDirectory: source } : {}),
+        ...(operations ? { pluginOperations: operations } : {}),
+        ...(github ? { pluginGithubSource: github } : {}),
+        ...(sync ? { pluginPersonalGithub: sync } : {}),
+        ...(registry ? { pluginRegistry: registry } : {}),
+      },
+    };
   }
-  return report;
+  return { report };
 }

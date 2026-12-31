@@ -3,9 +3,12 @@ import {
   boundedJson,
   decodePluginJson,
   examplePluginValue,
+  isPluginMeasurement,
   PluginAction,
+  type PluginDependencySummary,
   PluginDiagnostic,
   PluginDigest,
+  PluginEffects,
   PluginLocalId,
   PluginPath,
   PluginPrivateState,
@@ -13,6 +16,7 @@ import {
   PluginValueSchema,
   pluginSourceEntry,
   pluginSourceLimits,
+  validPluginModelHook,
 } from "@ramulus/core";
 import { optionalSteps, sdkDeclarations } from "@ramulus/core/plugin-author";
 import { z } from "zod";
@@ -26,26 +30,34 @@ import {
 } from "../application/plugins/scripts.ts";
 import { compilerProgram } from "./compile-worker.ts";
 import { CompilerPool } from "./compiler-pool.ts";
-import { lockPath, resolveDependencies } from "./dependencies.ts";
+import { lockPath, resolvePluginLock } from "./dependencies.ts";
 import { typeDigest } from "./system-declarations.ts";
 
 const maxBytes = pluginSourceLimits.bytes;
 const declared = z
-  .array(z.enum(["workspace.changes.read", "git.pr.draft", ...selectionCapabilities, ...stateCapabilities]))
-  .max(2 + selectionCapabilities.length + stateCapabilities.length)
+  .array(z.enum(["workspace.changes.read", "git.pr.draft", "git.push", ...selectionCapabilities, ...stateCapabilities]))
+  .max(3 + selectionCapabilities.length + stateCapabilities.length)
   .refine((caps) => new Set(caps).size === caps.length);
 // A package can offer independent workflows. Only an individual action
 // receives a capability set, and the default view uses the whole declaration.
 const uses = declared.refine(
   (caps) =>
-    (!caps.includes("git.pr.draft") || (caps.length === 2 && caps.includes("workspace.changes.read"))) &&
+    (!(caps.includes("git.pr.draft") || caps.includes("git.push")) ||
+      (caps.length === 2 && caps.includes("workspace.changes.read"))) &&
     (!(caps.includes("agent.delegate") || caps.includes("model.request")) ||
       (caps.length === 2 && caps.includes("workspace.diff.read"))) &&
     (!caps.includes("task.run") || (caps.length === 2 && caps.includes("workspace.files.read"))) &&
     (!caps.includes("state.write") || caps.includes("state.read")) &&
     (!caps.includes("state.read") || !selectsFile(caps)) &&
     (!caps.includes("workspace.files.write") || caps.includes("workspace.files.read")) &&
-    (!caps.includes("workspace.files.watch") || caps.includes("workspace.directory.read")) &&
+    (!caps.includes("workspace.files.watch") ||
+      (caps.includes("workspace.directory.read") &&
+        caps.every(
+          (cap) =>
+            cap === "workspace.files.watch" || cap === "workspace.directory.read" || cap === "workspace.changes.read",
+        ))) &&
+    (!caps.includes("git.stage") ||
+      (caps.includes("workspace.patch.apply") && !caps.includes("workspace.files.write"))) &&
     (!caps.includes("workspace.patch.apply") || caps.includes("workspace.patch.propose")) &&
     (!caps.includes("workspace.patch.propose") || caps.includes("workspace.files.read")),
 );
@@ -58,6 +70,7 @@ const action = z
     input: PluginValueSchema,
     output: PluginValueSchema,
   })
+  .refine((a) => !a.uses.includes("git.stage") && !a.uses.includes("git.push"))
   .refine((a) => !a.optionalUses || uses.safeParse([...a.uses, ...a.optionalUses]).success);
 const compiled = z.strictObject({
   compiler: z.literal("6.0.3"),
@@ -66,8 +79,8 @@ const compiled = z.strictObject({
       z.strictObject({
         id: PluginLocalId,
         opRef: PluginLocalId,
-        capability: z.enum(["tool.invoke", "connector.call"]),
-        sample: z.boolean(),
+        capability: z.enum(["tool.invoke", "connector.call", "network.request", "browser.session", "computer.window"]),
+        sample: z.union([z.boolean(), z.number(), z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,31}$/)]),
       }),
     )
     .min(1)
@@ -83,6 +96,10 @@ const compiled = z.strictObject({
             output: PluginValueSchema,
             stream: z.enum(["text", "items"]).optional(),
             service: z.literal(true).optional(),
+            onRequest: z.literal(true).optional(),
+            onEvent: z.literal(true).optional(),
+            onResponse: z.literal(true).optional(),
+            onUsage: z.literal(true).optional(),
             sample: z.unknown().refine((value) => boundedJson(value, 8, 8192, 32768)),
           }),
         )
@@ -95,7 +112,19 @@ const compiled = z.strictObject({
   meta: z.strictObject({
     title: z.string().trim().min(1).max(128),
     uses: z
-      .array(z.union([declared.element, z.enum(["host.full", "tool.invoke", "connector.call"])]))
+      .array(
+        z.union([
+          declared.element,
+          z.enum([
+            "host.full",
+            "tool.invoke",
+            "connector.call",
+            "network.request",
+            "browser.session",
+            "computer.window",
+          ]),
+        ]),
+      )
       .max(32)
       .refine((caps) => new Set(caps).size === caps.length),
     viewUses: uses.optional(),
@@ -117,6 +146,11 @@ const compiled = z.strictObject({
   imports: z
     .array(z.tuple([PluginPath, z.array(z.tuple([z.string(), z.string()])).max(256)]))
     .max(pluginSourceLimits.files),
+  page: z
+    .string()
+    .min(1)
+    .refine((code) => Buffer.byteLength(code) <= 64 * 1024)
+    .optional(),
 });
 const parsed = z.union([z.strictObject({ diagnostic: PluginDiagnostic }), compiled]);
 export type ScriptArtifact = z.infer<typeof compiled> & { entry: string; lockDigest: string; digest: string };
@@ -134,7 +168,9 @@ export function readScriptArtifact(program: string) {
   return script;
 }
 
-type Compilation = { ok: true; script: ScriptArtifact; lockDigest: string } | Extract<BuildResult, { ok: false }>;
+type Compilation =
+  | { ok: true; script: ScriptArtifact; lockDigest: string; dependencies: PluginDependencySummary[] }
+  | Extract<BuildResult, { ok: false }>;
 const fail = (code: PluginDiagnostic["code"], file?: string): Compilation => ({
   ok: false,
   diagnostic:
@@ -190,9 +226,9 @@ export async function compilePlugin(
       }
     }
   }
-  let dependencies: [string, string][];
+  let lock: ReturnType<typeof resolvePluginLock>;
   try {
-    dependencies = resolveDependencies(input);
+    lock = resolvePluginLock(input);
   } catch (error) {
     return fail(
       error instanceof Error && error.message === "digest_mismatch" ? "digest_mismatch" : "dependency_unsupported",
@@ -201,7 +237,7 @@ export async function compilePlugin(
   }
   const manifest = files.map(([path, source]) => [path, digestOf(source)]);
   try {
-    const output = decodePluginJson(await compile(entry, files, dependencies, signal, runtime), parsed, 4 * maxBytes);
+    const output = decodePluginJson(await compile(entry, files, lock.entries, signal, runtime), parsed, 4 * maxBytes);
     if ("diagnostic" in output) return { ok: false, diagnostic: output.diagnostic };
     const { actions, views, meta } = output;
     const requested = new Set<PluginAction["uses"][number]>(
@@ -209,12 +245,24 @@ export async function compilePlugin(
     );
     // A view with no explicit scope keeps its original contract. Never infer
     // a view grant by subtracting permissions from the other actions.
-    for (const op of output.operations ?? []) requested.add(op.capability);
+    for (const op of output.operations ?? []) {
+      if (
+        isPluginMeasurement(op.capability) &&
+        ((op.opRef !== "width" && op.opRef !== "height") ||
+          typeof op.sample !== "number" ||
+          !Number.isInteger(op.sample) ||
+          op.sample < 1 ||
+          op.sample > 65535)
+      )
+        return fail("incompatible_contract", entry);
+      requested.add(op.capability);
+    }
     if (output.host) {
       requested.add("host.full");
       if (
         output.host.tools.some(
           (t) =>
+            !validPluginModelHook(t, t.input, t.output) ||
             (t.service && (t.stream || t.input.kind !== "object" || Object.keys(t.input.properties).length > 0)) ||
             (t.stream === "items" && t.output.kind !== "array") ||
             (t.stream === "text" && t.output.kind !== "string") ||
@@ -263,7 +311,7 @@ export async function compilePlugin(
     );
     if (!ids.length) return fail("incompatible_contract", entry);
     const script = { ...output, entry, lockDigest, digest: digestOf(JSON.stringify([lockDigest, output])) };
-    return { ok: true, script, lockDigest };
+    return { ok: true, script, lockDigest, dependencies: lock.packages };
   } catch (error) {
     if (signal.aborted) throw signal.reason;
     return fail(
@@ -309,6 +357,7 @@ function selectBuild(result: Compilation, runtime: ScriptPlan["runtime"] | undef
   const script: ScriptPlan = {
     runtime: "quickjs-wasm-v1",
     programDigest: digestOf(program),
+    dependencies: result.dependencies,
     flagKeys: artifact.flagKeys ?? [],
     ...(meta.state ? { state: meta.state } : {}),
     ...(meta.stateKeys ? { stateKeys: meta.stateKeys } : {}),
@@ -323,19 +372,20 @@ function selectBuild(result: Compilation, runtime: ScriptPlan["runtime"] | undef
         optionalUses: action.optionalUses ?? [],
         effects:
           permissions.includes("git.pr.draft") ||
+          permissions.includes("git.push") ||
           permissions.includes("model.request") ||
           permissions.includes("agent.delegate")
             ? ["read", "external"]
             : permissions.includes("task.run")
               ? ["read", "native"]
-            : action.uses.includes("workspace.patch.apply") || action.uses.includes("workspace.files.write")
+              : action.uses.includes("workspace.patch.apply") || action.uses.includes("workspace.files.write")
                 ? ["read", "workspaceWrite"]
                 : action.uses.includes("state.write")
                   ? ["read", "localState"]
                   : ["read"],
         examples: [],
         slots: [
-          ...(permissions.includes("git.pr.draft")
+          ...(permissions.includes("git.pr.draft") || permissions.includes("git.push")
             ? ["workspace.panel"]
             : selectsFile(action.uses)
               ? ["selection"]
@@ -360,10 +410,10 @@ function selectBuild(result: Compilation, runtime: ScriptPlan["runtime"] | undef
       PluginAction.parse({
         id,
         input: empty,
-        output: { kind: "boolean" },
+        output: { kind: typeof sample },
         uses: [capability],
         optionalUses: [],
-        effects: [capability === "tool.invoke" ? "native" : "external"],
+        effects: [PluginEffects[capability]],
         slots: ["workspace.panel"],
         entries: [{ id: "registered", kind: "toolRef", opRef, requires: [capability] }],
         examples: [{ input: {}, output: sample }],
@@ -388,6 +438,10 @@ function selectBuild(result: Compilation, runtime: ScriptPlan["runtime"] | undef
             requires: ["host.full"],
             ...(tool.stream ? { stream: tool.stream } : {}),
             ...(tool.service ? { service: true } : {}),
+            ...(tool.onRequest ? { onRequest: true } : {}),
+            ...(tool.onEvent ? { onEvent: true } : {}),
+            ...(tool.onResponse ? { onResponse: true } : {}),
+            ...(tool.onUsage ? { onUsage: true } : {}),
           },
         ],
         examples: [{ input: examplePluginValue(tool.input), output: tool.sample }],
@@ -405,15 +459,12 @@ function selectBuild(result: Compilation, runtime: ScriptPlan["runtime"] | undef
 
 export function createPortableBuilder(runtime?: ScriptPlan["runtime"]): PluginBuilder {
   const pool = new CompilerPool();
-  const build = cachedBuilder(
-    async (files, signal, scope) =>
-      selectBuild(await compilePlugin(files, signal, scope ? { pool, scope } : undefined), runtime),
+  const build: PluginBuilder = async (files, signal, scope) =>
+    selectBuild(await compilePlugin(files, signal, scope ? { pool, scope } : undefined), runtime);
+  build.clear = (workspace, draft) => pool.clear(workspace, draft);
+  build.close = () => pool.close();
+  return cachedBuilder(
+    build,
     digestOf(JSON.stringify(["typescript-v1", "es2022", "6.0.3", compilerProgram, sdkDeclarations, typeDigest])),
   );
-  const clear = build.close;
-  build.close = (workspace, draft) => {
-    clear?.(workspace, draft);
-    pool.close(workspace, draft);
-  };
-  return build;
 }

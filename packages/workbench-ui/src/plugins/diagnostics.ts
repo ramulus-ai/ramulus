@@ -44,7 +44,7 @@ export function diagnosticFile(data: PluginDetails, includeSettings: boolean) {
             ...(data.stateKeys ? { stateKeys: data.stateKeys } : {}),
           }
         : {}),
-      history: data.history.map(({ generation, digest, source, action }) => ({ generation, digest, source, action })),
+      history: data.history.map(({ generation, digest, source, actions }) => ({ generation, digest, source, actions })),
       ...(data.recent
         ? {
             recent: data.recent.map(({ generation, digest, actionId, status, mode, code, effect, outcome, trace }) => ({

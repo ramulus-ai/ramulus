@@ -1,107 +1,237 @@
-import type { PluginDetails, PluginInstallation } from "@ramulus/core";
-import { useEffect, useState } from "react";
+import { PLUGIN_HOME, type PluginDetails, type PluginInstallation, type Workspace } from "@ramulus/core";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
-import { type PluginTarget, sendPlugin, usePluginMutation } from "./connection.ts";
-import { Diagnostics, RecentRuns } from "./Diagnostics.tsx";
+import { Automations } from "./Automations.tsx";
+import { storeBuild } from "./channel.ts";
+import { type PluginTarget, sendPlugin, usePluginMutation, usePluginProjection } from "./connection.ts";
+import { Diagnostics, WorkspaceDataScope } from "./Diagnostics.tsx";
+import { hasUnsavedSource } from "./draft-edits.ts";
+import { canRestore, useInstallationActions } from "./InstallationActions.tsx";
+import { InstalledRegistry } from "./InstalledRegistry.tsx";
+import { PackageUpdate } from "./PackageUpdate.tsx";
 import { PluginDrafts } from "./PluginDrafts.tsx";
 import { PluginProblem } from "./PluginView.tsx";
 import { StoredBytes, stateChanges } from "./RetainedData.tsx";
+import { SourceProvenance } from "./SourceProvenance.tsx";
+import { InstalledPermissions } from "./VersionChanges.tsx";
+
+function sourceLabel(source: PluginDetails["source"], history = false) {
+  switch (source) {
+    case "state":
+      return history ? "plugins.privateValues" : "plugins.privateScript";
+    case "selection":
+      return "plugins.selectedRead";
+    case "sample":
+      return "plugins.sample";
+    case "workspace.directory.read":
+      return "plugins.directoryRead";
+    case "workspace.changes.read":
+      return "plugins.read";
+  }
+}
 
 export function InstallationDetails({
   target,
+  diagnosticWorkspaces,
   item,
   refresh,
+  openDraft,
+  onReady,
 }: {
   target: PluginTarget;
+  diagnosticWorkspaces?: readonly Pick<Workspace, "id" | "name">[] | undefined;
   item: PluginInstallation;
   refresh: () => void;
+  onReady?: (() => void) | undefined;
+  openDraft?: ((id: string) => void) | undefined;
 }) {
   const t = useT();
   const locale = useLocale();
   const overlays = useOverlays();
-  const { failure, perform, busy } = usePluginMutation();
-  const [snapshot, setSnapshot] = useState<{ data: PluginDetails; session: AbortSignal; id: number } | null>(null);
-  const [failed, setFailed] = useState(false);
+  const { failure, perform, busy, clearFailure } = usePluginMutation();
+  const active = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
   const [refreshId, reload] = useState(0);
   const { installationId, generation, pinned } = item;
-  const data =
-    snapshot?.session === target.session &&
-    snapshot.data.installation.workspaceId === target.workspaceId &&
-    snapshot.data.installation.installationId === installationId
-      ? snapshot.data
-      : null;
-  const scope = { workspaceId: target.workspaceId, installationId, expectedGeneration: generation };
+  const load = useCallback(
+    async (signal: AbortSignal) => {
+      const data = await target.api.details(target.workspaceId, installationId, signal);
+      return { data, seq: data.seq, id: refreshId };
+    },
+    [target, installationId, refreshId],
+  );
+  const {
+    data: snapshot,
+    offline,
+    readFailure,
+    refresh: retry,
+  } = usePluginProjection(target, `details/${installationId}/${generation}`, load, ({ events }, current) =>
+    events.some(
+      (event) =>
+        event.type === "plugin.access.changed" ||
+        (event.type === "plugin.installation.changed" &&
+          event.resourceId === installationId &&
+          current.data.automation?.actionIds.length === 0) ||
+        (event.type === "plugin.draft.changed" &&
+          event.resourceId === installationId &&
+          event.revision !== current.data.authoring?.latestRevision),
+    ),
+  );
+  const data = snapshot?.data;
+  const changed =
+    data &&
+    (data.installation.workspaceId !== target.workspaceId ||
+      data.installation.installationId !== installationId ||
+      data.installation.generation !== generation ||
+      data.installation.digest !== item.digest);
   useEffect(() => {
-    if (!target.online || target.session.aborted) return;
-    const controller = new AbortController();
-    void target.api
-      .details(target.workspaceId, installationId, controller.signal)
-      .then((next) => {
-        if (controller.signal.aborted || target.session.aborted) return;
-        if (next.installation.generation !== generation) {
-          refresh();
-          return;
-        }
-        setSnapshot({ data: next, session: target.session, id: refreshId });
-        setFailed(false);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
-      });
-    return () => controller.abort();
-  }, [installationId, generation, target, refresh, refreshId]);
-  const confirm = (title: string, detail: string, action: () => Promise<unknown>) =>
-    void perform(async () => {
-      if (!(await overlays.confirm({ title, body: `${item.title} · ${detail}`, danger: true }))) return;
-      await action();
-      refresh();
-    });
-  if (failed || !target.online || target.session.aborted || (data && generation !== data.installation.generation))
+    if (changed) refresh();
+  }, [changed, refresh]);
+  useLayoutEffect(() => {
+    if (data && !changed && !offline) onReady?.();
+  }, [data, changed, offline, onReady]);
+  const scope = { workspaceId: target.workspaceId, installationId, expectedGeneration: generation };
+  const { confirm, restore } = useInstallationActions(target, item, perform, refresh);
+  if (changed || offline)
     return (
       <PluginProblem
-        reason={failed ? "unavailable" : "offline"}
+        reason={changed ? "scope_changed" : (readFailure ?? "offline")}
         refresh={() => {
-          setFailed(false);
-          setSnapshot(null);
-          reload((value) => value + 1);
+          retry();
           refresh();
         }}
       />
     );
   if (!data) return <span role="status">{t("common.loading")}</span>;
-  const draft = data.authoring;
+  const draft = item.origin === "private" && data.authoring?.draftId === installationId ? data.authoring : undefined;
+  const installed = draft?.installed;
+  const update =
+    !storeBuild && target.operator && target.online && target.sourceHost && installed && !draft?.agentId
+      ? draft?.update
+      : undefined;
+  const canCopy = installed && (draft?.agentId || installed.revision !== draft?.latestRevision);
+  const version = (n: number) => t("plugins.revision", { n: n.toLocaleString(locale) });
+  const stale = busy || snapshot?.id !== refreshId;
+  const copyInstalled = () => {
+    if (!draft || !installed || !openDraft || stale) return;
+    void perform(async () => {
+      const title = `${t("plugins.installedCopy", { n: installed.revision.toLocaleString(locale) })} · ${item.title}`;
+      const copy = await sendPlugin(target, "plugin.draft.fork", {
+        workspaceId: target.workspaceId,
+        draftId: draft.draftId,
+        revision: installed.revision,
+        title: title.slice(0, 128).replace(/[\uD800-\uDBFF]$/, ""),
+        installed: { expectedGeneration: generation, digest: item.digest, sourceDigest: installed.sourceDigest },
+      });
+      if (
+        !copy.draftId ||
+        copy.draftId === draft.draftId ||
+        copy.revision !== "1" ||
+        copy.sourceDigest !== installed.sourceDigest
+      )
+        throw Error("outcome_unknown");
+      if (active.current && !target.editingSession.aborted) openDraft(copy.draftId);
+    });
+  };
   return (
     <div className="plugin-stack plugin-details">
-      <div className="plugin-line">
-        <span className="plugin-grow">
-          {t(
-            data.source === "state"
-              ? "plugins.privateScript"
-              : data.source === "selection"
-                ? "plugins.selectedRead"
-                : data.source === "sample"
-                  ? "plugins.sample"
-                  : "plugins.read",
-          )}
-        </span>
-        <code>{new Intl.ListFormat(locale).format(item.actions)}</code>
-        {draft && item.origin === "private" && draft.draftId === installationId ? (
+      {item.origin === "private" ? (
+        <div className="plugin-line plugin-caption">
+          {installed ? `${t("library.installedTag")} · ${version(installed.revision)}` : t("library.installedTag")}
+          <code dir="ltr" title={item.digest}>
+            {item.digest.slice(0, 12)}
+          </code>
+        </div>
+      ) : null}
+      <SourceProvenance
+        provenance={installed?.provenance ?? data.retainedCredit?.provenance}
+        adapted={
+          installed ? installed.sourceDigest !== installed.provenance?.sourceDigest : !!data.retainedCredit?.adapted
+        }
+      />
+      {data.actionAccess ? (
+        <InstalledPermissions actions={data.actionAccess} />
+      ) : (
+        <div className="plugin-line">
+          <span className="plugin-grow">
+            {t(item.origin === "private" ? "plugins.permissionsUnavailable" : sourceLabel(data.source))}
+            {item.origin !== "private" &&
+            target.workspaceName &&
+            data.source !== "sample" &&
+            data.source !== "state" ? (
+              <>
+                {" "}
+                · <bdi>{target.workspaceName}</bdi>
+              </>
+            ) : null}
+          </span>
+          {item.origin === "private" ? <code>{new Intl.ListFormat(locale).format(item.actions)}</code> : null}
+        </div>
+      )}
+      {draft && openDraft ? (
+        <div className="plugin-line">
+          {canCopy ? (
+            <button type="button" className="btn sm" disabled={stale} onClick={copyInstalled}>
+              {t("plugins.copyInstalled", { n: installed.revision.toLocaleString(locale) })}
+            </button>
+          ) : null}
           <button
             type="button"
-            className="btn xs"
-            disabled={busy}
+            className="btn sm"
+            disabled={stale}
             onClick={() =>
-              overlays.dialog(() => <PluginDrafts target={target} initial={draft.draftId} agentId={draft.agentId} />, {
-                title: t(draft.agentId ? "plugins.conversationDrafts" : "plugins.drafts"),
-              })
+              draft.agentId
+                ? overlays.dialog(
+                    () => <PluginDrafts target={target} initial={draft.draftId} agentId={draft.agentId} />,
+                    {
+                      title: t("plugins.openSourceDraft"),
+                    },
+                  )
+                : openDraft(draft.draftId)
             }
           >
-            {t("plugins.openSourceDraft")}
+            {!draft.agentId && installed && !canCopy
+              ? t("plugins.continueDraft")
+              : `${t("plugins.openSourceDraft")} · ${version(draft.latestRevision)}`}
           </button>
-        ) : null}
-      </div>
+          {update?.kind === "registry" && installed ? (
+            <InstalledRegistry
+              key={JSON.stringify([target.id, installationId, generation, draft.latestRevision, update.entryId])}
+              target={target}
+              entryId={update.entryId}
+              draftId={installationId}
+              revision={draft.latestRevision}
+              installedDigest={installed.sourceDigest}
+              pinned={!!pinned}
+              disabled={stale}
+              openDraft={openDraft}
+            />
+          ) : update && update.kind !== "registry" ? (
+            <PackageUpdate
+              key={JSON.stringify([target.id, installationId, generation, draft.latestRevision, update.kind])}
+              target={target}
+              installed={{ draftId: draft.draftId, revision: draft.latestRevision, kind: update.kind }}
+              disabled={stale}
+              commit={(save) => {
+                if (stale) return;
+                void perform(async () => {
+                  if (hasUnsavedSource(target, draft.draftId)) throw Error("draft_conflict");
+                  const id = await save();
+                  if (active.current && !target.editingSession.aborted && !target.session.aborted)
+                    openDraft(id ?? draft.draftId);
+                });
+              }}
+            />
+          ) : null}
+        </div>
+      ) : null}
       {data.installation.dataLocked ? (
         <span role="status" className="plugin-warning">
           {t("plugins.dataLocked")}
@@ -113,17 +243,25 @@ export function InstallationDetails({
           <bdi>{new Intl.ListFormat(locale).format(data.installation.unavailableActions)}</bdi>
         </span>
       ) : null}
-      {data.recent ? (
-        <RecentRuns rows={data.recent} loading={snapshot?.id !== refreshId} refresh={() => reload((i) => i + 1)} />
+      {!storeBuild && target.operator && data.automation ? (
+        <Automations
+          key={`${target.id}/${generation}/${item.status}`}
+          target={target}
+          item={item}
+          support={data.automation}
+          seq={data.seq}
+        />
       ) : null}
       <Diagnostics
+        key={target.id}
+        workspaces={diagnosticWorkspaces}
         data={data}
         target={target}
         loading={snapshot?.id !== refreshId}
         refresh={() => reload((i) => i + 1)}
       />
       {data.storedBytes > 0 ? <StoredBytes bytes={data.storedBytes} /> : null}
-      {data.privateState ? (
+      {target.workspaceId !== PLUGIN_HOME && data.privateState ? (
         <Disclosure
           variant="card"
           summary={t("plugins.privateValues")}
@@ -131,6 +269,7 @@ export function InstallationDetails({
             if (open) reload((i) => i + 1);
           }}
         >
+          <WorkspaceDataScope target={target} />
           <pre className="plugin-source" dir="ltr">
             {snapshot?.id === refreshId ? JSON.stringify(data.privateState, null, 2) : t("common.loading")}
           </pre>
@@ -176,18 +315,12 @@ export function InstallationDetails({
       ))}
       {item.origin !== "builtin" &&
         data.history.map((previous) => (
-          <div key={previous.digest} className="plugin-line">
+          <div key={previous.generation} className="plugin-line">
             <span className="plugin-grow">
-              <code>{previous.digest.slice(0, 12)}</code> · {previous.action} ·{" "}
-              {t(
-                previous.source === "state"
-                  ? "plugins.privateValues"
-                  : previous.source === "selection"
-                    ? "plugins.selectedRead"
-                    : previous.source === "sample"
-                      ? "plugins.sample"
-                      : "plugins.read",
-              )}
+              {previous.draftRevision ? `${version(previous.draftRevision)} · ` : null}
+              <code>{previous.digest.slice(0, 12)}</code> ·{" "}
+              <bdi>{new Intl.ListFormat(locale).format(previous.actions)}</bdi> ·{" "}
+              {t(sourceLabel(previous.source, true))}
               {previous.stateChange ? (
                 <span className="plugin-state-changes" dir="auto">
                   {stateChanges(t, previous.stateChange, "restore").join(" · ")}
@@ -196,25 +329,12 @@ export function InstallationDetails({
             </span>
             {previous.rollbackUnavailable ? (
               <span className="plugin-caption">{t("plugins.restoreChanged")}</span>
-            ) : previous.source === data.source && item.actions.includes(previous.action) ? (
+            ) : canRestore(data, previous) ? (
               <button
                 type="button"
                 className="btn xs"
-                disabled={busy || pinned || snapshot?.id !== refreshId}
-                onClick={() =>
-                  confirm(
-                    t("plugins.restore"),
-                    [previous.digest.slice(0, 12), ...stateChanges(t, previous.stateChange, "restore")].join(" · "),
-                    async () => {
-                      return sendPlugin(target, "plugin.rollback", {
-                        ...scope,
-                        digest: previous.digest,
-                        generation: previous.generation,
-                        ...(previous.stateChange ? { stateReview: previous.stateChange.review } : {}),
-                      });
-                    },
-                  )
-                }
+                disabled={stale || pinned || item.dataLocked}
+                onClick={() => restore(previous, !!draft)}
               >
                 {t("plugins.restore")}
               </button>
@@ -253,18 +373,22 @@ export function InstallationDetails({
               {t("plugins.deleteData")}
             </button>
           ) : null}
-          <button
-            type="button"
-            className="btn xs"
-            disabled={busy}
-            onClick={() =>
-              confirm(t("plugins.remove"), item.digest.slice(0, 12), () =>
-                sendPlugin(target, "plugin.uninstall", { ...scope, deleteData: false }),
-              )
-            }
-          >
-            {t("plugins.remove")}
-          </button>
+          {data.storedBytes > 0 && !draft ? (
+            <span className="plugin-caption plugin-grow">{t("plugins.retainedDraftRequired")}</span>
+          ) : (
+            <button
+              type="button"
+              className="btn xs"
+              disabled={busy}
+              onClick={() =>
+                confirm(t("plugins.remove"), item.digest.slice(0, 12), () =>
+                  sendPlugin(target, "plugin.uninstall", { ...scope, deleteData: false }),
+                )
+              }
+            >
+              {t("plugins.remove")}
+            </button>
+          )}
           {data.storedBytes > 0 ? (
             <button
               type="button"
@@ -285,6 +409,7 @@ export function InstallationDetails({
         <PluginProblem
           reason={failure}
           refresh={() => {
+            clearFailure();
             reload((i) => i + 1);
             refresh();
           }}

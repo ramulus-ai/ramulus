@@ -1,16 +1,24 @@
 import type {
   PluginGithubOrigin,
+  PluginRegistryEntry,
   PluginRegistryMode,
   PluginRegistryPage,
   PluginRegistrySelection,
   PluginSourceBundle,
 } from "@ramulus/core";
 export interface SourceRegistry {
-  list(mode: PluginRegistryMode): Promise<PluginRegistryPage>;
+  readonly contributions?: boolean;
+  list(mode: PluginRegistryMode, signal?: AbortSignal): Promise<PluginRegistryPage>;
   load(
     target: PluginRegistrySelection,
     scope: string,
     signal: AbortSignal,
-  ): Promise<{ bundle: PluginSourceBundle; origin?: PluginGithubOrigin }>;
+  ): Promise<{
+    bundle: PluginSourceBundle;
+    origin?: PluginGithubOrigin;
+    entry: Pick<PluginRegistryEntry, "id" | "path" | "attribution" | "license" | "sourceDigest" | "bundleDigest">;
+  }>;
+  /** Check the most recent verified index synchronously at the import commit. */
+  listed(selection: PluginRegistrySelection): boolean;
   clear(): void;
 }

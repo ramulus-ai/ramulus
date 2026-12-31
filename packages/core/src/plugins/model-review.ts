@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { PluginDigest, PluginLocalId, PluginPath, PluginRef, PluginText } from "./values.ts";
 
-const route = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9/_.:@+~-]{0,254}$/);
+export const PluginModelRoute = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9/_.:@+~-]{0,254}$/);
 const number = z.int().min(1).max(65537);
 const label = z
   .string()
@@ -13,7 +13,27 @@ const account = z.strictObject({
   id: PluginRef,
   label,
   revision: PluginDigest,
-  recipient: z.string().regex(/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/v1\/chat\/completions$/),
+  // The Host owns the complete destination. Local HTTP is limited to the
+  // loopback address used by Magpie. Remote Provider accounts must use HTTPS.
+  // Credentials, queries, fragments and redirects are never part of this
+  // public projection.
+  recipient: z
+    .string()
+    .max(2048)
+    .refine((value) => {
+      try {
+        const url = new URL(value);
+        if (url.username || url.password || url.search || url.hash || url.pathname.includes("..")) return false;
+        if (url.protocol === "https:") {
+          if (!url.hostname || (url.port && (!/^\d{1,5}$/.test(url.port) || Number(url.port) > 65535))) return false;
+          return true;
+        }
+        if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") return false;
+        return Boolean(url.port && Number(url.port) > 0 && Number(url.port) <= 65535);
+      } catch {
+        return false;
+      }
+    }),
 });
 export type PluginModelAccount = z.infer<typeof account>;
 // The Pi role is fixed by the Host. Neither instructions nor selected text
@@ -36,6 +56,7 @@ export function pluginReviewContent(instruction: string, diff: string, delegate:
 const transform = z.strictObject({ actionId: PluginLocalId, required: z.boolean() });
 const transformed = transform
   .extend({
+    hook: z.strictObject({ runId: PluginRef, binding: PluginDigest }).optional(),
     status: z.enum(["applied", "skipped"]),
     sourceDigest: PluginDigest,
     excerpt: PluginText,
@@ -44,6 +65,23 @@ const transformed = transform
 const subject = { runId: PluginRef, delegate: z.literal("pi").optional() };
 const target = { ...subject, accountId: PluginRef, revision: PluginDigest };
 const range = { from: number, to: number, version: PluginDigest };
+const callbacks = z.strictObject({
+  onEvent: PluginLocalId.optional(),
+  onResponse: PluginLocalId.optional(),
+  onUsage: PluginLocalId.optional(),
+});
+function selected(c: z.infer<typeof callbacks>) {
+  const ids = [c.onEvent, c.onResponse, c.onUsage].filter(Boolean);
+  return ids.length > 0 && new Set(ids).size === ids.length;
+}
+const approvedCallbacks = callbacks
+  .extend({ binding: PluginDigest, principal: z.string().min(1).max(128) })
+  .refine(selected);
+const callbackResults = {
+  eventHook: z.enum(["delivered", "unavailable", "skipped", "unknown"]).optional(),
+  responseHook: z.enum(["applied", "skipped", "unknown"]).optional(),
+  usageHook: z.enum(["pending", "delivered", "unavailable", "dropped", "unknown"]).optional(),
+};
 export const PluginModelInput = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("selection"), ...subject }),
   z.strictObject({ kind: z.literal("models"), ...target }),
@@ -51,8 +89,9 @@ export const PluginModelInput = z.discriminatedUnion("kind", [
     kind: z.literal("review"),
     ...target,
     ...range,
-    model: route,
-    transform: transform.optional(),
+    model: PluginModelRoute,
+    transform: transform.extend({ hookRunId: PluginRef.optional() }).optional(),
+    callbacks: callbacks.refine(selected).optional(),
     instruction: z
       .string()
       .trim()
@@ -67,19 +106,36 @@ export const PluginModelReview = z.discriminatedUnion("kind", [
     kind: z.literal("selection"),
     accounts: z.array(account).max(64),
     transforms: z.array(PluginLocalId).max(64).optional(),
+    hooks: z.array(PluginLocalId).min(1).max(64).optional(),
+    eventHooks: z.array(PluginLocalId).min(1).max(64).optional(),
+    responseHooks: z.array(PluginLocalId).min(1).max(64).optional(),
+    usageHooks: z.array(PluginLocalId).min(1).max(64).optional(),
     reviewer: PluginReviewer.optional(),
     path: PluginPath,
     version: PluginDigest,
     diff: z.string().min(1).max(65536),
   }),
-  z.strictObject({ kind: z.literal("models"), models: z.array(route).max(512) }),
+  z.strictObject({ kind: z.literal("models"), models: z.array(PluginModelRoute).max(512) }),
+  z.strictObject({
+    kind: z.literal("hook"),
+    ...range,
+    ...subject,
+    ...transform.shape,
+    principal: z.string().min(1).max(128),
+    binding: PluginDigest,
+    excerpt: PluginText,
+    handle: PluginRef,
+    requestDigest: PluginDigest,
+    expiresAt: z.int().positive(),
+  }),
   z.strictObject({
     kind: z.literal("review"),
     ...range,
-    model: route,
+    model: PluginModelRoute,
     account,
     content: PluginText,
     transform: transformed.optional(),
+    callbacks: approvedCallbacks.optional(),
     reviewer: PluginReviewer.optional(),
     outputTokens: z.literal(1024),
     calls: z.literal(1),
@@ -100,16 +156,19 @@ export const PluginModelState = z.discriminatedUnion("status", [
   z.strictObject({ status: z.enum(["sending", "unknown", "declined"]), requestDigest: PluginDigest }),
   z.strictObject({
     status: z.literal("completed"),
+    ...callbackResults,
     requestDigest: PluginDigest,
     usage: PluginModelUsage.optional(),
   }),
   z.strictObject({
     status: z.literal("received"),
+    ...callbackResults,
     usage: PluginModelUsage.optional(),
     path: PluginPath,
     ...range,
-    model: route,
+    model: PluginModelRoute,
     answer: PluginText,
+    originalAnswer: PluginText.optional(),
     requestDigest: PluginDigest,
   }),
 ]);

@@ -12,7 +12,7 @@ import {
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import { digestOf } from "./build.ts";
-import { type PluginCatalogService, type PluginPackage, pluginAction } from "./catalog.ts";
+import { canAutomate, type PluginCatalogService, type PluginPackage, pluginAction } from "./catalog.ts";
 import { type PluginActor, type PluginContext, reject } from "./context.ts";
 import type { PluginRecord } from "./ports.ts";
 import type { PluginRuns } from "./runs.ts";
@@ -82,15 +82,15 @@ export class PluginAutomations {
     this.#hooks.clear();
     this.#reviews.clear();
   }
-  retireHooks(workspace: string, installation?: string) {
-    for (const [agent, lease] of this.#hooks) {
-      if (lease.workspace === workspace && (!installation || installation === lease.installationId))
-        this.#hooks.delete(agent);
-    }
-    for (const [handle, entry] of this.#reviews) {
-      if (entry.review.workspaceId === workspace && (!installation || installation === entry.review.installationId))
-        this.#reviews.delete(handle);
-    }
+  // A deleted workspace retires just its own resources. A new plugin
+  // generation or a safety change invalidates authority across workspaces.
+  retireHooks(workspace?: string, installation?: string) {
+    const matches = (scope: string, id: string) =>
+      (workspace === undefined || workspace === scope) && (installation === undefined || installation === id);
+    for (const [agent, lease] of this.#hooks)
+      if (matches(lease.workspace, lease.installationId)) this.#hooks.delete(agent);
+    for (const [handle, { review }] of this.#reviews)
+      if (matches(review.workspaceId, review.installationId)) this.#reviews.delete(handle);
   }
   #forget(agent: string, lease: Lease) {
     this.#hooks.delete(agent);
@@ -98,7 +98,10 @@ export class PluginAutomations {
     // synchronously, then cancel jobs outside that notification loop.
     queueMicrotask(() =>
       this.#ctx.options.isolateTurnHook?.(() =>
-        this.#ctx.repo.write(() => this.#runs.cancelAutomation(lease.workspace, lease.id)),
+        this.#ctx.repo.write(() => {
+          this.#runs.cancelAutomation(lease.workspace, lease.id);
+          this.#notify(lease.workspace, lease.installationId);
+        }),
       ),
     );
   }
@@ -141,25 +144,34 @@ export class PluginAutomations {
     const [kind, id] = key(data.value);
     this.#ctx.repo.plugins.saveRecord({ workspace: data.value.workspaceId, kind, id, owner, data });
   }
+  // Approval and revocation change local management state, not the global
+  // generation. Use the current installation even for a paused old binding.
+  #notify(workspace: string, installationId: string, commandId?: string) {
+    const actor = this.#ctx.options.resolve(owner, workspace);
+    if (!actor) return;
+    const item = this.#catalog.find(actor, workspace, installationId)?.installation;
+    if (!item || item.status === "removed") return;
+    this.#ctx.notify(
+      owner,
+      {
+        type: "plugin.installation.changed",
+        workspaceId: workspace,
+        resourceId: installationId,
+        revision: item.generation,
+        status: item.status,
+        ...(commandId ? { commandId } : {}),
+      },
+      false,
+    );
+  }
   #target(workspace: string, request: Request, expiresAt: number) {
     const actor = this.#operator(owner, workspace);
     const { installationId, actionId, input, maxRuns, hours } = request;
-    const ws = this.#ctx.repo.workspace(workspace);
-    const safety = this.#ctx.safety(workspace);
-    if (!ws || ws.archived || ws.unavailable || safety.enabled) reject("permission_denied");
     const pkg = this.#catalog.lookup(actor, workspace, installationId);
     const item = pkg.installation;
-    if (item.status !== "active" || (pkg.script?.view && actionId === "open")) reject("permission_denied");
-    this.#catalog.guard(actor, pkg);
+    const { ws, safety } = this.#catalog.automationScope(actor, pkg);
     const action = pluginAction(pkg, actionId);
-    if (
-      action.uses.length !== 1 ||
-      action.uses[0] !== "workspace.changes.read" ||
-      action.optionalUses.length ||
-      action.effects.some((effect) => effect !== "read") ||
-      !acceptsPluginValue(action.input, input)
-    )
-      reject("permission_denied");
+    if (!canAutomate(pkg, action) || !acceptsPluginValue(action.input, input)) reject("permission_denied");
     const common = {
       workspaceId: workspace,
       installationId,
@@ -269,6 +281,9 @@ export class PluginAutomations {
       last: null,
     });
     this.#save({ scope, value });
+    this.#notify(workspace, value.installationId, cmd.commandId);
+    if (previous && previous.value.installationId !== value.installationId)
+      this.#notify(workspace, previous.value.installationId, cmd.commandId);
     // Capture the admission watermark inside the approval transaction.
     const afterTurn = kind === "turnHook" ? (this.#ctx.repo.latestTurn(ref)?.index ?? 0) : 0;
     this.#ctx.repo.afterCommit(() => {
@@ -333,16 +348,20 @@ export class PluginAutomations {
       return { ...value, status };
     });
   }
-  revoke(id: string, workspace: string, authorizationId: string, kind: Kind = "automation") {
+  revoke(id: string, cmd: Extract<PluginCommand, { type: "plugin.automation.revoke" | "plugin.hook.revoke" }>) {
+    const { workspaceId: workspace, authorizationId } = cmd;
+    const kind = cmd.type === "plugin.hook.revoke" ? "turnHook" : "automation";
     this.#operator(id, workspace);
-    const record = this.#ctx.repo.plugins
-      .records(kind, workspace)
-      .find((row) => this.#read(row)?.value.authorizationId === authorizationId);
-    if (!record) reject("not_found");
-    this.#runs.cancelAutomation(workspace, authorizationId);
-    this.#ctx.repo.plugins.eraseRecord(workspace, kind, record.id);
-    if (kind === "turnHook") this.#ctx.repo.afterCommit(() => this.#hooks.delete(record.id));
-    return { authorizationId };
+    for (const record of this.#ctx.repo.plugins.records(kind, workspace)) {
+      const value = this.#read(record)?.value;
+      if (!value || value.authorizationId !== authorizationId) continue;
+      this.#runs.cancelAutomation(workspace, authorizationId);
+      this.#ctx.repo.plugins.eraseRecord(workspace, kind, record.id);
+      this.#notify(workspace, value.installationId, cmd.commandId);
+      if (kind === "turnHook") this.#ctx.repo.afterCommit(() => this.#hooks.delete(record.id));
+      return { authorizationId };
+    }
+    reject("not_found");
   }
   changed(workspace: string, scheduleId: string) {
     const entry = this.#get(workspace, "automation", scheduleId);
@@ -351,6 +370,7 @@ export class PluginAutomations {
     this.#ctx.repo.write(() => {
       this.#runs.cancelAutomation(workspace, entry.value.authorizationId);
       if (!plan || plan.deletedAt !== null) this.#ctx.repo.plugins.eraseRecord(workspace, "automation", scheduleId);
+      this.#notify(workspace, entry.value.installationId);
     });
   }
   /** Called after a committed success only. Never trust event payloads or

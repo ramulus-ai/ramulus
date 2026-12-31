@@ -48,64 +48,30 @@ export const PluginWorkspaceOperation = z.discriminatedUnion("type", [
 ]);
 export type PluginWorkspaceOperation = z.infer<typeof PluginWorkspaceOperation>;
 
-export const PluginWorkspaceRootRequest = z.strictObject({
+export const PluginWorkspaceReviewRequest = z.strictObject({
+  runId: PluginRef,
   rootPath: PluginWorkspaceRootPath,
 });
-export type PluginWorkspaceRootRequest = z.infer<typeof PluginWorkspaceRootRequest>;
-
-export const PluginWorkspaceBatchRequest = z.strictObject({
-  handle: PluginRef,
-  operations: z.array(PluginWorkspaceOperation).min(1).max(64),
-});
-export type PluginWorkspaceBatchRequest = z.infer<typeof PluginWorkspaceBatchRequest>;
+export type PluginWorkspaceReviewRequest = z.infer<typeof PluginWorkspaceReviewRequest>;
 
 export const PluginWorkspaceChange = z.strictObject({
   type: PluginWorkspaceOperationType,
   path: PluginPath,
   from: PluginPath.optional(),
   to: PluginPath.optional(),
-  beforeVersion: PluginWorkspaceVersion.nullable().optional(),
-  afterBytes: z.int().nonnegative().optional(),
+  beforeVersion: PluginWorkspaceVersion.optional(),
+  before: bytes.optional(),
+  after: bytes.optional(),
 });
 export type PluginWorkspaceChange = z.infer<typeof PluginWorkspaceChange>;
 
-export const PluginWorkspaceRoot = z.strictObject({
+export const PluginWorkspacePreview = PluginWorkspaceReviewRequest.extend({
   handle: PluginRef,
   workspaceId: PluginRef,
-  rootPath: PluginWorkspaceRootPath,
-  rootDigest: PluginDigest,
-  treeDigest: PluginDigest,
-  expiresAt: z.int().positive(),
-});
-export type PluginWorkspaceRoot = z.infer<typeof PluginWorkspaceRoot>;
-
-export const PluginWorkspacePreview = z.strictObject({
-  handle: PluginRef,
-  workspaceId: PluginRef,
-  rootPath: PluginWorkspaceRootPath,
   rootDigest: PluginDigest,
   treeDigest: PluginDigest,
   requestDigest: PluginDigest,
   expiresAt: z.int().positive(),
-  operations: z.array(PluginWorkspaceOperation).min(1).max(64),
   changes: z.array(PluginWorkspaceChange).min(1).max(64),
 });
 export type PluginWorkspacePreview = z.infer<typeof PluginWorkspacePreview>;
-
-/** Result returned by the command receipt after a batch has been committed. */
-export const PluginWorkspaceApplyResult = z.strictObject({
-  handle: PluginRef,
-  requestDigest: PluginDigest,
-  applied: z
-    .string()
-    .regex(/^[0-9]+$/)
-    .transform((value) => Number(value)),
-  rootDigest: PluginDigest,
-  treeDigest: PluginDigest,
-});
-export type PluginWorkspaceApplyResult = z.infer<typeof PluginWorkspaceApplyResult>;
-
-export const PluginWorkspaceApplyRequest = PluginWorkspaceBatchRequest.extend({
-  requestDigest: PluginDigest,
-});
-export type PluginWorkspaceApplyRequest = z.infer<typeof PluginWorkspaceApplyRequest>;

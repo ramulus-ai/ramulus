@@ -1,11 +1,13 @@
 import {
   type AgentProfile,
+  changeLibraryTarget,
   type ExecutorInfo,
   type LibraryEntry,
   type LibraryResource,
   libraryNativeHookEvent,
   libraryProfileExecutor,
   type NativeSyncExecutorStatus,
+  type NativeSyncProblem,
   type NativeSyncStatus,
   resolveLibraryTarget,
   sortByExecutorOrder,
@@ -29,6 +31,33 @@ export function rawLibraryId(id: string) {
   } catch {
     return id.slice(sep + 1);
   }
+}
+
+export function pluginConflictHelp(problem: NativeSyncProblem) {
+  if (problem.unavailableRevision) return "plugins.missingRevisionHelp";
+  if (problem.skillIssue === "shared_revision") return "plugins.sharedRevisionHelp";
+  return problem.code === "io_error" ? "library.protect.writeFailed" : "plugins.nativePreserved";
+}
+
+/** Only remove an unambiguous, still-active pin. Inheriting another pin is not "follow latest". */
+export function unavailablePluginPin(problem: NativeSyncProblem, entries: readonly LibraryEntry[]) {
+  if (!problem.pluginSkill || !problem.unavailableRevision || !problem.entryId || problem.kind !== "skill") return;
+  const executor =
+    problem.executor === "shared-agents"
+      ? problem.workspaceId && problem.affectedExecutors?.length === 1 && problem.affectedExecutors[0]
+      : problem.executor;
+  if (!executor || (problem.affectedExecutors && !problem.affectedExecutors.includes(executor))) return;
+  const entry = entries.find((row) => rawLibraryId(row.id) === problem.entryId);
+  if (!entry?.pluginBundle || entry.resource.kind !== "skill" || entry.resource.name !== problem.name) return;
+  const pin = entry.targets.find(
+    (t) =>
+      t.executor === executor && (t.workspaceId ? rawLibraryId(t.workspaceId) : null) === (problem.workspaceId ?? null),
+  );
+  if (!pin || pin.mode === "disable" || pin.pinnedRevision !== problem.unavailableRevision) return;
+  const target = { workspaceId: pin.workspaceId, executor };
+  const targets = changeLibraryTarget(entry.targets, target, true);
+  const next = resolveLibraryTarget({ ...entry, targets }, target.workspaceId, executor);
+  if (next.enabled && !next.pinnedRevision) return { entryId: entry.id, revision: entry.revision, target };
 }
 
 /** Only the Host can advertise destinations. Missing targets stay removable on existing rows. */
@@ -203,8 +232,9 @@ export function targetDetails(
       : undefined;
   const written = !!receipt && !receipt.waitingForTurn;
   const issueKey = problem?.instructionIssue;
-  const issueText =
-    problem?.skillIssue === "shared_revision"
+  const issueText = problem?.unavailableRevision
+    ? t("plugins.missingRevisionHelp")
+    : problem?.skillIssue === "shared_revision"
       ? t("plugins.sharedRevisionHelp")
       : issueKey
         ? t(

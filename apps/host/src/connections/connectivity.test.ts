@@ -530,6 +530,44 @@ describe("Workspace plugin sessions", () => {
     20000,
   );
 
+  it("allows a full device to create a conversation without granting a private plugin copy", async () => {
+    const { f, workspaceId, operator } = await site();
+    const paired = await pairDevice(f.host, { scope: "full", capabilities: ["read", "operate"] });
+    const phone = createHostClient({
+      baseUrl: f.origin,
+      device: { token: paired.token, hostId: paired.invite.hostId, dataEpoch: paired.invite.dataEpoch },
+      retryDelaysMs: [],
+    });
+    const draftId = (await operator.command("plugin.draft.create", { workspaceId, title: "Private" })).result!.draftId!;
+    const { blobId } = await operator.plugins!.upload(workspaceId, draftId, reviewSource("First"));
+    const saved = await operator.command("plugin.draft.checkpoint", {
+      workspaceId,
+      draftId,
+      baseRevision: 0,
+      files: [{ path: "plugin.tsx", blobId }],
+      deletes: [],
+    });
+    expect(saved.status).toBe("accepted");
+    const { hostId, dataEpoch, revision, sourceDigest } = await operator.plugins!.editingBase(workspaceId, draftId);
+    const pluginDraft = { hostId, dataEpoch, workspaceId, draftId, revision, sourceDigest: sourceDigest! };
+    const create = {
+      workspaceId,
+      executor: "codex",
+      permissionMode: "ask" as const,
+      model: null,
+      effort: null,
+      parentId: null,
+      text: "Test",
+      mentions: [],
+    };
+    expect(await phone.command("agent.create", { ...create, pluginDraft })).toMatchObject({
+      status: "rejected",
+      error: { code: "permission_denied" },
+    });
+    expect(f.host.repo.agentsByWorkspace(workspaceId)).toHaveLength(0);
+    expect((await phone.command("agent.create", create)).status).toBe("accepted");
+  }, 20_000);
+
   it("keeps even a full device grant on the shipped view regardless of transport hints", async () => {
     const { f, workspaceId, operator } = await site();
     const paired = await pairDevice(f.host, { scope: "full", capabilities: ["read"] });
@@ -571,6 +609,9 @@ describe("Workspace plugin sessions", () => {
       Routes.pluginPullTarget,
       Routes.pluginPullReview,
       Routes.pluginTaskReview,
+      Routes.pluginWorkspaceReview,
+      Routes.pluginAutomationReview,
+      Routes.pluginTurnHookReview,
       Routes.pluginSelectionReview,
     ]) {
       const result = await request(route, {});

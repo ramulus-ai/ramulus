@@ -4,8 +4,10 @@ import {
   pluginDirectorySource,
   pluginSingleSource,
   pluginSourceEntry,
+  pluginSourceFolderSlug,
   pluginSourceLimits,
   pluginSourceTitle,
+  readPluginSourceZip,
   verifyPluginBundle,
 } from "@ramulus/core";
 import { sha256Hex } from "../workbench/rich/image-processor.ts";
@@ -18,6 +20,11 @@ async function sourceText(file: File) {
 
 export async function readPluginFile(file: File) {
   if (storeBuild || file.size > pluginBundleBytes) throw Error("invalid_source");
+  if (/\.zip$/i.test(file.name)) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.length !== file.size) throw Error("invalid_source");
+    return readPluginSourceZip(bytes, file.name, hashSource, await import("fflate"));
+  }
   if (file.name.endsWith(".json")) {
     const bundle = decodePluginBundle(await sourceText(file));
     await verifyPluginBundle(bundle, hashSource);
@@ -27,12 +34,20 @@ export async function readPluginFile(file: File) {
   return pluginSingleSource(file.name, await sourceText(file), hashSource);
 }
 
+export function sourceZipName(title: string, sourceDigest: string) {
+  const slug = title.toLowerCase().replaceAll(" ", "-");
+  const prefix = pluginSourceTitle(slug) === title ? `${slug}-` : "";
+  return `ramulus-source-${prefix}${sourceDigest.slice(0, 12)}.zip`;
+}
+
 /** Accept a single, explicitly selected directory. Never strip unknown files,
  * merge roots or read any contents before checking all names and sizes. */
 export async function readPluginDirectory(files: readonly File[]) {
   if (storeBuild || !files.length || files.length > pluginSourceLimits.files) throw Error("invalid_source");
   const root = files[0]?.webkitRelativePath.split("/")[0];
-  if (!root || !pluginSourceTitle(root)) throw Error("invalid_source");
+  if (!root) throw Error("invalid_source");
+  const slug = pluginSourceFolderSlug(root);
+  if (!pluginSourceTitle(slug)) throw Error("invalid_source");
   let bytes = 0;
   const paths = files.map((file) => {
     const name = file.webkitRelativePath;
@@ -53,5 +68,5 @@ export async function readPluginDirectory(files: readonly File[]) {
       source: await sourceText(file),
     })),
   );
-  return pluginDirectorySource(root, data, hashSource);
+  return pluginDirectorySource(slug, data, hashSource);
 }

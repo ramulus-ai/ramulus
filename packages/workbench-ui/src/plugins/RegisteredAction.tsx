@@ -1,6 +1,7 @@
-import type { PluginInstallation, PluginOperationReview } from "@ramulus/core";
+import { type PluginInstallation, type PluginOperationReview, pluginOperationCapability } from "@ramulus/core";
 import { useState } from "react";
 import { useT } from "../i18n.tsx";
+import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
 import { type PluginTarget, sendPlugin, usePluginMutation } from "./connection.ts";
 import { PluginProblem, PluginRunView } from "./PluginView.tsx";
@@ -25,7 +26,7 @@ export function RegisteredAction({
   const overlays = useOverlays();
   const { busy, failure, perform } = usePluginMutation();
   const owner = useViewOwner();
-  const [run, setRun] = useState<string>();
+  const [run, setRun] = useState<{ id: string; operation: PluginOperationReview["target"] }>();
   if (!review || !target.operator)
     return (
       <div className="plugin-line">
@@ -38,7 +39,15 @@ export function RegisteredAction({
       </div>
     );
   const program = review.target.kind === "program";
-  const label = t(program ? "plugins.operationProgram" : "plugins.operationHealth");
+  const label = t(
+    program
+      ? "plugins.operationProgram"
+      : review.target.kind === "json"
+        ? review.target.network === "public"
+          ? "plugins.operationPublic"
+          : "plugins.operationField"
+        : "plugins.operationHealth",
+  );
   const invoke = () =>
     void perform(async () => {
       try {
@@ -55,7 +64,8 @@ export function RegisteredAction({
             fresh.installation.digest !== item.digest ||
             fresh.installation.generation !== item.generation ||
             fresh.action.id !== actionId ||
-            fresh.operation.target.kind !== review.target.kind
+            fresh.operation.target.kind !== review.target.kind ||
+            pluginOperationCapability(fresh.operation.target) !== pluginOperationCapability(review.target)
           )
             throw Error("scope_changed");
           current = fresh.operation;
@@ -72,7 +82,19 @@ export function RegisteredAction({
                 <strong>
                   <bdi>{item.title}</bdi> · {actionId} · <code>{item.digest.slice(0, 12)}</code>
                 </strong>
-                <bdi>{current.directory}</bdi>
+                {operation.kind === "json" && operation.network === "public" ? (
+                  <Disclosure
+                    summary={
+                      <>
+                        {t("library.workspace")} · <bdi>{target.workspaceName ?? target.workspaceId}</bdi>
+                      </>
+                    }
+                  >
+                    <bdi>{current.directory}</bdi>
+                  </Disclosure>
+                ) : (
+                  <bdi>{current.directory}</bdi>
+                )}
                 {operation.kind === "program" ? (
                   <>
                     <code dir="ltr">{JSON.stringify([operation.program, ...operation.args])}</code>
@@ -80,6 +102,15 @@ export function RegisteredAction({
                       SHA-256 · <code>{operation.sha256}</code>
                     </span>
                     <span>{t("plugins.operationRisk", { principal: operation.principal })}</span>
+                  </>
+                ) : operation.kind === "json" ? (
+                  <>
+                    <code dir="ltr">GET {operation.url}</code>
+                    <code dir="ltr">
+                      {operation.field.join(".")} ·{" "}
+                      {Array.isArray(operation.output) ? operation.output.join(" | ") : operation.output}
+                    </code>
+                    <span>{t("plugins.operationRead")}</span>
                   </>
                 ) : (
                   <>
@@ -103,7 +134,7 @@ export function RegisteredAction({
             handle: current.handle,
           }).then((receipt) => openedView(target, receipt)),
         );
-        setRun(id);
+        setRun({ id, operation });
       } finally {
         refresh();
       }
@@ -119,7 +150,9 @@ export function RegisteredAction({
         </button>
       </div>
       {failure ? <PluginProblem reason={failure} refresh={refresh} /> : null}
-      {run ? <PluginRunView operation key={run} target={target} runId={run} installed={item} /> : null}
+      {run ? (
+        <PluginRunView operation={run.operation} key={run.id} target={target} runId={run.id} installed={item} />
+      ) : null}
     </>
   );
 }

@@ -1,5 +1,7 @@
 import type { PluginCapability } from "./manifest.ts";
 
+export { authorRealm } from "./author-realm.ts";
+
 /** Both the virtual module and the local editor consume this version of the SDK.
  * Keep insertion order stable. The Host hashes the emitted declarations into the lock. */
 export const authorMethods = {
@@ -48,6 +50,8 @@ export const authorCapabilities = [
   "agent.delegate",
   "task.run",
   "git.pr.draft",
+  "git.push",
+  "git.stage",
   "state.read",
   "state.write",
 ] as const satisfies readonly PluginCapability[];
@@ -57,6 +61,8 @@ export const authorCapabilities = [
 export const optionalSteps = [
   "task.run",
   "git.pr.draft",
+  "git.push",
+  "git.stage",
   "model.request",
   "agent.delegate",
 ] as const satisfies readonly PluginCapability[];
@@ -92,18 +98,19 @@ ${methods("ctx", 2)}
 }
 export type Capability = ${authorCapabilities.map((name) => JSON.stringify(name)).join(" | ")};
 export type ViewCapability = Exclude<Capability,${optionalSteps.map((name) => JSON.stringify(name)).join(" | ")}>;
-export type Meta = {title:string;uses:readonly (Capability|"host.full"|"tool.invoke"|"connector.call")[];viewUses?:readonly ViewCapability[];state?:Readonly<Record<string,boolean|number>>;stateKeys?:Readonly<Record<string,string>>};
+export type Meta = {title:string;uses:readonly (Capability|"host.full"|"tool.invoke"|"connector.call"|"network.request"|"browser.session"|"computer.window")[];viewUses?:readonly ViewCapability[];state?:Readonly<Record<string,boolean|number>>;stateKeys?:Readonly<Record<string,string>>};
 export interface Schema<T> { readonly __output?:T }
 type Value<T> = T extends Schema<infer S>?S:never;
 export const schema:{
 ${methods("schema", 2)}
 };
-export type Action<I,O> = {id:string;input:Schema<I>;output:Schema<O>;uses:readonly Capability[];optionalUses?:readonly [${optionalSteps.map((x) => JSON.stringify(x)).join("|")}];run(ctx:Context,input:I):O|Promise<O>};
+export type Action<I,O> = {id:string;input:Schema<I>;output:Schema<O>;uses:readonly Exclude<Capability,"git.stage"|"git.push">[];optionalUses?:readonly [${optionalSteps.map((x) => JSON.stringify(x)).join("|")}];run(ctx:Context,input:I):O|Promise<O>};
 export function defineAction<I,O>(action:Action<I,O>):Action<I,O>;
 /** The operator binds the implementation. A preview only ever reads the example. */
-export function defineOperation(description:{id:string;opRef:string;capability:"tool.invoke"|"connector.call";sample:boolean}):unknown;
+export function defineOperation(description:{id:string;opRef:"width"|"height";capability:"browser.session"|"computer.window";sample:number}):unknown;
+export function defineOperation(description:{id:string;opRef:string}&({capability:"tool.invoke";sample:boolean}|{capability:"connector.call"|"network.request";sample:boolean|number|string})):unknown;
 /** Host tools are statically described. A preview can use only sample data. */
-export interface HostToolSpec<I,O> { input: Schema<I>; output: Schema<O>; sample: O; stream?:"text"|"items"; service?:true }
+export interface HostToolSpec<I,O> { input: Schema<I>; output: Schema<O>; sample: O; stream?:"text"|"items"; service?:true; onRequest?:true; onEvent?:true; onResponse?:true; onUsage?:true }
 export type HostSignal=AbortSignal;
 export interface HostContext { readonly directory:string; readonly dataDirectory:string;readonly signal:HostSignal }
 export type HostTools=Record<string,HostToolSpec<unknown,unknown>>;
@@ -117,8 +124,15 @@ export function defineHost<T extends HostTools>(description:{tools:T}, factory:(
 declare global {
   namespace JSX {
     interface Element {readonly kind:string}
-    type ElementType = (props:never)=>Element|false|null|undefined;
+    type ElementType = keyof IntrinsicElements | ((props:never)=>Element|false|null|undefined);
     interface ElementChildrenAttribute { children:unknown }
+    /** Inert geometry only. The application draws the shapes using its own palette. */
+    interface IntrinsicElements {
+      svg: {key?:string;width:number;height:number;"aria-label":string;children:Child};
+      line: {key?:string;x1:number;y1:number;x2:number;y2:number;stroke?:Tone;strokeWidth?:number};
+      rect: {key?:string;x:number;y:number;width:number;height:number;rx?:number;fill?:Tone};
+      circle: {key?:string;cx:number;cy:number;r:number;fill?:Tone};
+    }
   }
   function __view(component:unknown, props:unknown, ...children:unknown[]):JSX.Element;
 }
@@ -132,11 +146,34 @@ export const Toggle:View<{label:string;checked:boolean;onChange:(value:boolean)=
 export const Select:View<{label:string;value:string;options:{key:string;label:string}[];onChange:(value:string)=>void}>;
 export const Input:View<{label:string;value:string;onChange:(value:string)=>void}>;
 export const Button:View<{label:string;onClick:()=>void}>;
+/** Opens another action for review. The operator supplies its inputs and runs it separately. */
+export const ActionLink:View<{label:string;actionId:string}>;
+/** A local note beside an excerpt. An optional target must be a zero-capability text action. */
+export const Annotation:View<{label:string;excerpt:string;line?:number;actionId?:string}>;
 export const Text:View<{text:string}>;
 type Tone="neutral"|"info"|"success"|"warning"|"danger";
 export const Badge:View<{label:string;tone:Tone}>;
 export const Notice:View<{text:string;tone:Tone}>;
 export const Diff:View<{before:string;after:string}>;
 export const Table:View<{columns:string[];rows:string[][]}>;
+export type PageContext = Readonly<{
+  columns: readonly string[];
+  rows: readonly (readonly (string | number)[])[];
+  locale: string;
+}>;
+/** Default export of page.tsx. Create local state once per page and render again after each event. */
+export function definePage(create:(ctx:PageContext)=>()=>JSX.Element):(ctx:PageContext)=>()=>JSX.Element;
+/** An offline document with one to sixteen Panel sections. Each Panel contains
+ * up to 32 Text, Badge, Notice, Meter or svg elements. Real reads stay inline. */
+export function WebView(props:{key?:string;title:string;actionId?:string;layout?:"tabs"|"grid";children:Child}):JSX.Element;
+/** Offline, searchable table. chartColumn indexes a nonnegative numeric column from zero.
+ * renderDetail runs once per row in the guest. Return up to eight Text, Badge, Notice, Meter or svg
+ * elements, or null. Use program="page.tsx" to open a custom view of the sample data.
+ * Other clients show the table inline. Opening an action never forwards row values. */
+export function WebView<const Row extends readonly (string|number)[]>(props:{
+  key?:string;title:string;columns:readonly string[];rows:readonly Row[];chartColumn?:number;actionId?:string;
+  program?:"page.tsx";
+  renderDetail?:(row:Row,index:number)=>Child;
+}):JSX.Element;
 export const Progress:View<{label:string;value?:number}>;
 `;

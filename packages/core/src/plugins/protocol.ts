@@ -1,13 +1,17 @@
 import { z } from "zod";
+import { PluginAutomationRequest } from "./automation.ts";
+import { PluginDependencyChanges, PluginInstalledAccess, PluginVersionChanges } from "./changes.ts";
 import { restrictedPluginBuild } from "./channel.ts";
 import { PluginSourceBaseline } from "./directory.ts";
 import { PluginAction, PluginCapability } from "./manifest.ts";
 import { PluginModelState } from "./model-review.ts";
-import { PluginPullState } from "./pulls.ts";
+import { PluginPullState, PluginPushState } from "./pulls.ts";
+import { PluginProvenance, PluginRegistryCopy, PluginRegistryCredit } from "./registry.ts";
 import { pluginSourceLimits } from "./source-files.ts";
 import { PluginTestTarget, stagedHelperLimit } from "./staged-tests.ts";
 import { PluginSyncDecision } from "./sync.ts";
 import {
+  acceptsPluginValue,
   boundedJson,
   decodePluginJson,
   PluginDigest,
@@ -27,7 +31,10 @@ import {
   PluginProgress,
   PluginRunStatus,
 } from "./views.ts";
-import { PluginWorkspaceOperation, PluginWorkspaceRootPath } from "./workspace.ts";
+import { PluginWorkspaceOperation } from "./workspace.ts";
+
+/** Host-owned catalog namespace. This reserved address is not a filesystem workspace or an execution grant. */
+export const PLUGIN_HOME = "plugin-home";
 
 // Unsaved, operator-only calculations do not produce a command receipt, view
 // lease, cached projection or run history. All references are immutable.
@@ -48,6 +55,12 @@ export const PluginTextRequest = z.union([
   }),
 ]);
 export type PluginTextRequest = z.infer<typeof PluginTextRequest>;
+// Presentation hints for both drafts and installations. The Host rechecks
+// the selected action against the exact program before executing it.
+const textActions = z
+  .array(z.strictObject({ actionId: PluginLocalId, maxBytes: z.int().min(0).max(16384) }))
+  .max(64)
+  .optional();
 export const PluginTextResult = z.strictObject({
   revision: z.int().positive(),
   digest: PluginDigest,
@@ -78,6 +91,17 @@ export function decodePluginInput(raw: string) {
   return decodePluginJson(raw, pluginInput);
 }
 const preview = { draftId: PluginRef, revision: z.int().positive() };
+
+/** An operator selects a saved version for a new conversation. No source,
+ * credentials, grants or sample content travel in the chat command. */
+export const PluginEditReference = z.strictObject({
+  ...preview,
+  hostId: PluginRef,
+  dataEpoch: PluginRef,
+  workspaceId: PluginRef,
+  sourceDigest: PluginDigest,
+});
+export type PluginEditReference = z.infer<typeof PluginEditReference>;
 const retainedData = z.enum(["restore", "discard"]).optional();
 const activation = { expectedGeneration: z.int().nonnegative(), digest: PluginDigest };
 
@@ -147,6 +171,18 @@ export const PluginTask = z.discriminatedUnion("status", [
 ]);
 export type PluginTask = z.infer<typeof PluginTask>;
 export const PluginPatch = z.strictObject({
+  stage: z
+    .strictObject({
+      branch: z.string().min(1).max(255),
+      head: z
+        .string()
+        .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+        .nullable(),
+      handle: PluginRef,
+      requestDigest: PluginDigest,
+      expiresAt: z.int().positive(),
+    })
+    .optional(),
   approval: z
     .strictObject({ handle: PluginRef, requestDigest: PluginDigest, expiresAt: z.int().positive() })
     .optional(),
@@ -174,16 +210,6 @@ export const PluginPrivateState = z
   .refine((values) => Object.keys(values).length <= 64);
 export type PluginPrivateState = z.infer<typeof PluginPrivateState>;
 export const PluginCommands = [
-  operation("plugin.workspace.root.open", { rootPath: PluginWorkspaceRootPath }),
-  operation("plugin.workspace.batch.preview", {
-    handle: PluginRef,
-    operations: z.array(PluginWorkspaceOperation).min(1).max(64),
-  }),
-  operation("plugin.workspace.batch.apply", {
-    handle: PluginRef,
-    requestDigest: PluginDigest,
-    operations: z.array(PluginWorkspaceOperation).min(1).max(64),
-  }),
   operation("plugin.selection", {
     installationId: PluginRef,
     generation: z.int().positive(),
@@ -207,13 +233,18 @@ export const PluginCommands = [
   ...(restrictedPluginBuild
     ? []
     : ([
+        operation("plugin.workspace.batch.apply", { runId: PluginRef, handle: PluginRef, requestDigest: PluginDigest }),
         operation("plugin.model.send", { runId: PluginRef, handle: PluginRef, requestDigest: PluginDigest }),
+        operation("plugin.model.process", { runId: PluginRef, handle: PluginRef, requestDigest: PluginDigest }),
         operation("plugin.pull.create", { runId: PluginRef, handle: PluginRef, requestDigest: PluginDigest }),
+
+        operation("plugin.git.push", { runId: PluginRef, handle: PluginRef, requestDigest: PluginDigest }),
         operation("plugin.automation.approve", { handle: PluginRef, requestDigest: PluginDigest }),
         operation("plugin.automation.revoke", { authorizationId: PluginRef }),
         operation("plugin.hook.approve", { handle: PluginRef, requestDigest: PluginDigest }),
         operation("plugin.hook.revoke", { authorizationId: PluginRef }),
         operation("plugin.task.start", { runId: PluginRef, handle: PluginRef, requestDigest: PluginDigest }),
+        operation("plugin.git.stage", { runId: PluginRef, handle: PluginRef, requestDigest: PluginDigest }),
         operation("plugin.patch.apply", { runId: PluginRef, handle: PluginRef, requestDigest: PluginDigest }),
         operation("plugin.safeMode", { enabled: z.boolean(), expectedRevision: z.int().nonnegative() }),
         operation("plugin.enable", installation),
@@ -251,6 +282,7 @@ export const PluginCommands = [
         operation("plugin.draft.cancel", preview),
         operation("plugin.draft.retry", preview),
         operation("plugin.sync", { decision: PluginSyncDecision }),
+        operation("plugin.draft.applyCopy", { ...preview, sourceDigest: PluginDigest, original: PluginEditReference }),
         operation("plugin.draft.import", {
           handle: PluginRef,
           sourceDigest: PluginDigest,
@@ -259,12 +291,19 @@ export const PluginCommands = [
               draftId: PluginRef,
               revision: z.int().positive(),
               sourceDigest: PluginDigest,
+              reviewedBaseline: PluginDigest.optional(),
               hostId: PluginRef,
               dataEpoch: PluginRef,
             })
             .optional(),
         }),
-        operation("plugin.draft.fork", { ...preview, title: z.string().trim().min(1).max(128) }),
+        operation("plugin.draft.fork", {
+          ...preview,
+          title: z.string().trim().min(1).max(128),
+          installed: z
+            .strictObject({ expectedGeneration: z.int().positive(), digest: PluginDigest, sourceDigest: PluginDigest })
+            .optional(),
+        }),
         operation("plugin.draft.checkpoint", {
           draftId: PluginRef,
           baseRevision: z.int().nonnegative(),
@@ -277,6 +316,8 @@ export const PluginCommands = [
         operation("plugin.preview.start", {
           ...preview,
           mode: z.enum(["sample", "read"]),
+          /** Restore the default text sample only if this exact previous view has expired. */
+          resumeRunId: PluginRef.optional(),
           actionId: PluginLocalId.optional(),
           input: pluginInput.optional(),
         }),
@@ -298,6 +339,8 @@ export const PluginCommands = [
         }),
         operation("plugin.host.trust", {
           ...installation,
+          // System trust covers this version. Agent access covers only the reviewed tool.
+          actionId: PluginLocalId,
           digest: PluginDigest,
           binding: PluginDigest,
           trusted: z.boolean(),
@@ -327,7 +370,29 @@ export function isPluginCommand(command: { type: string }): command is PluginCom
 }
 export const PluginChangeSlot = z.enum(["workspace.panel", "selection", "conversation.result"]);
 export type PluginChangeSlot = z.infer<typeof PluginChangeSlot>;
+/** Public display credit for one revision, never an update or trust binding. */
+export const PluginSourceCredit = restrictedPluginBuild
+  ? z.never()
+  : z.discriminatedUnion("kind", [
+      PluginRegistryCredit.pick({ kind: true, attribution: true }).extend({ adapted: z.boolean() }),
+      z.strictObject({
+        kind: z.literal("author"),
+        repository: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_.-]{1,100}$/),
+        adapted: z.boolean(),
+      }),
+    ]);
+export function pluginSourceCredit(provenance: PluginProvenance | undefined, adapted: boolean) {
+  if (!provenance || (provenance.kind !== "registry" && provenance.kind !== "author")) return;
+  const result = PluginSourceCredit.safeParse(
+    provenance.kind === "registry"
+      ? { kind: "registry", attribution: provenance.attribution, adapted }
+      : { kind: "author", repository: provenance.repository, adapted },
+  );
+  return result.success ? result.data : undefined;
+}
+
 export const PluginInstallation = z.strictObject({
+  sourceCredit: PluginSourceCredit.optional(),
   /** First generation since the most recent uninstall. Scoped to an installation and Host. */
   installedGeneration: z.int().positive().optional(),
   /** Opt-in catalog hint for the first action. Never a permission or a persisted grant. */
@@ -336,15 +401,22 @@ export const PluginInstallation = z.strictObject({
     .max(3)
     .refine((slots) => new Set(slots).size === slots.length)
     .optional(),
-  /** Installed zero-permission text operations. This is a catalog hint, never a grant. */
-  textActions: z
-    .array(z.strictObject({ actionId: PluginLocalId, maxBytes: z.int().min(0).max(16384) }))
-    .max(64)
-    .optional(),
+  textActions,
   selectionActions: selections,
   /** Opt-in presentation hint. Action IDs and their order never change when an adapter is absent. */
   unavailableActions: selections,
-  /** Opt-in recovery hints are projections. Neither is used for authorization. */
+  /** Local repair instructions apply only to inaccessible trusted entry points. */
+  bunRepair: z
+    .strictObject({
+      distribution: z.enum(["desktop", "self-managed"]),
+      actions: z
+        .array(PluginLocalId)
+        .min(1)
+        .max(64)
+        .refine((ids) => new Set(ids).size === ids.length),
+    })
+    .optional(),
+  /** Opt-in recovery hints are projections. They are never used for authorization. */
   restoredGeneration: z.int().positive().optional(),
   dataLocked: z.literal(true).optional(),
   unavailable: z.enum(["isolation_unavailable", "incompatible_contract"]).optional(),
@@ -361,8 +433,9 @@ export const PluginInstallation = z.strictObject({
   actions: z.array(PluginLocalId).max(64),
 });
 export type PluginInstallation = z.infer<typeof PluginInstallation>;
-export const PluginDiagnostic = z.strictObject({
+const diagnosticFields = z.strictObject({
   code: z.enum([
+    "endpoint_unavailable",
     "draft_conflict",
     "stale_frame",
     "generation_conflict",
@@ -379,6 +452,7 @@ export const PluginDiagnostic = z.strictObject({
     "policy_expired",
     "quota_exceeded",
     "runner_timeout",
+    "host_cooldown",
     "health_failed",
     "state_conflict",
     "delivery_pending",
@@ -386,11 +460,17 @@ export const PluginDiagnostic = z.strictObject({
     "outcome_unknown",
     "interrupted",
   ]),
+  hint: z.literal("split_host").optional(),
+  /** Earliest time to recheck this group. Never authorizes a replay. */
+  retryAt: z.int().positive().max(8_640_000_000_000_000).optional(),
   file: PluginPath.optional(),
   line: z.int().positive().optional(),
   column: z.int().positive().optional(),
   retry: z.enum(["refresh", "edit", "reauthorize", "reconcile", "none"]),
 });
+export const PluginDiagnostic = diagnosticFields.refine(({ code, retryAt, retry }) =>
+  code === "host_cooldown" ? retryAt !== undefined && retry === "none" : retryAt === undefined,
+);
 export type PluginDiagnostic = z.infer<typeof PluginDiagnostic>;
 
 const diagnosticRef = z.string().regex(/^[0-9a-f]{24}$/);
@@ -418,7 +498,7 @@ export const PluginRunSummary = z.strictObject({
   status: PluginRunStatus,
   mode: z.enum(["read", "sample"]),
   code: PluginDiagnostic.shape.code.optional(),
-  effect: z.enum(["patch", "model", "pull", "test"]).optional(),
+  effect: z.enum(["stage", "patch", "model", "pull", "push", "test"]).optional(),
   outcome: z.enum(["pending", "confirmed", "unknown", "declined", "failed"]).optional(),
 });
 export type PluginRunSummary = z.infer<typeof PluginRunSummary>;
@@ -428,36 +508,118 @@ const stateChange = z.strictObject({
   visible: z.array(stateName).max(64),
   review: PluginDigest,
 });
-export const PluginDetails = z.strictObject({
-  /** A visible draft that produced this installation. Recheck ownership on open. */
-  authoring: z.strictObject({ draftId: PluginRef, agentId: PluginRef.optional() }).optional(),
-  recent: z.array(PluginRunSummary).max(10).optional(),
-  installation: PluginInstallation,
-  source: sourceKind,
-  agents: z.array(z.strictObject({ id: PluginRef, name: z.string().max(512) })).max(64),
-  history: z
-    .array(
-      z.strictObject({
-        generation: z.int().positive(),
-        digest: PluginDigest,
-        source: sourceKind,
-        action: PluginLocalId,
-        rollbackUnavailable: z.literal(true).optional(),
-        stateChange: stateChange.optional(),
-      }),
-    )
-    .max(10),
-  storedBytes: z.int().nonnegative(),
-  privateState: PluginPrivateState.optional(),
-  preservedState: PluginPrivateState.optional(),
-  stateKeys: PluginStateKeys.optional(),
-  preferences: z
-    .record(
-      z.string().regex(/^[a-z][A-Za-z0-9-]{0,47}$/),
-      z.union([z.boolean(), z.enum(["all", "staged", "unstaged"])]),
-    )
-    .optional(),
-});
+
+type AutomationField =
+  | { name: string; kind: "boolean" }
+  | { name: string; kind: "integer"; min: number | undefined; max: number | undefined }
+  | { name: string; kind: "enum"; values: ("all" | "staged" | "unstaged")[] };
+
+/** Only offer forms whose bounded controls can satisfy the installed action.
+ * An optional field the operator cannot supply can be left out. */
+export function pluginAutomationControls(input: PluginValueSchema) {
+  if (input.kind !== "object") return;
+  const fields: AutomationField[] = [];
+  const defaults: PluginAutomationRequest["input"] = {};
+  for (const [name, original] of Object.entries(input.properties)) {
+    if (!/^[a-z][A-Za-z0-9-]{0,47}$/.test(name)) continue;
+    let field = original;
+    while (field.kind === "optional" || field.kind === "nullable") field = field.inner;
+    if (field.kind === "boolean") {
+      fields.push({ name, kind: "boolean" });
+      defaults[name] = false;
+    } else if (field.kind === "integer" || field.kind === "number") {
+      const min = field.min === undefined ? undefined : Math.ceil(field.min);
+      const max = field.max === undefined ? undefined : Math.floor(field.max);
+      const value = Math.max(min ?? -Infinity, Math.min(0, max ?? Infinity));
+      if (!Number.isSafeInteger(value) || !acceptsPluginValue(field, value)) continue;
+      fields.push({ name, kind: "integer", min, max });
+      defaults[name] = value;
+    } else if (field.kind === "enum") {
+      const values = [...new Set(field.values.filter((v) => v === "all" || v === "staged" || v === "unstaged"))];
+      if (!values[0]) continue;
+      fields.push({ name, kind: "enum", values });
+      defaults[name] = values[0];
+    }
+  }
+  if (!acceptsPluginValue(input, defaults) || !PluginAutomationRequest.shape.input.safeParse(defaults).success) return;
+  return { fields, defaults };
+}
+
+export const PluginRetainedCredit = z.strictObject({ provenance: PluginRegistryCredit, adapted: z.boolean() });
+const PluginDraftLink = z.strictObject({ agentId: PluginRef.optional(), latestRevision: z.int().positive() });
+export const PluginDetails = z
+  .strictObject({
+    /** What the installed actions declare. Running them still requires current Host authorization. */
+    actionAccess: (restrictedPluginBuild ? z.never() : PluginInstalledAccess).optional(),
+    seq: z.int().nonnegative(),
+    /** Workspace-local review options. An empty action list permits managing prior subscriptions only. */
+    automation: z
+      .strictObject({
+        actionIds: z
+          .array(PluginLocalId)
+          .max(64)
+          .refine((ids) => new Set(ids).size === ids.length),
+        scheduleSuccess: z.boolean(),
+        turnEnd: z.boolean(),
+      })
+      .optional(),
+    /** A public catalog attribution can outlive the editable source. */
+    retainedCredit: PluginRetainedCredit.optional(),
+    /** A visible draft that produced this installation. Recheck ownership on open. */
+    authoring: PluginDraftLink.extend({
+      draftId: PluginRef,
+      /** A hint for the editable original only. Check the current draft before reading any source. */
+      update: (restrictedPluginBuild
+        ? z.never()
+        : z.union([
+            z.strictObject({ kind: z.literal("registry"), entryId: PluginRegistryCopy.shape.entryId }),
+            z.strictObject({ kind: z.enum(["directory", "author"]) }),
+          ])
+      ).optional(),
+      installed: z
+        .strictObject({
+          revision: z.int().positive(),
+          sourceDigest: PluginDigest,
+          provenance: PluginProvenance.optional(),
+        })
+        .optional(),
+    }).optional(),
+    recent: z.array(PluginRunSummary).max(10).optional(),
+    installation: PluginInstallation,
+    source: sourceKind,
+    agents: z.array(z.strictObject({ id: PluginRef, name: z.string().max(512) })).max(64),
+    history: z
+      .array(
+        z.strictObject({
+          generation: z.int().positive(),
+          draftRevision: z.int().positive().optional(),
+          digest: PluginDigest,
+          source: sourceKind,
+          actions: z.array(PluginLocalId).min(1).max(64),
+          rollbackUnavailable: z.literal(true).optional(),
+          dependencyChanges: PluginDependencyChanges.nullable().optional(),
+          stateChange: stateChange.optional(),
+        }),
+      )
+      .max(10),
+    storedBytes: z.int().nonnegative(),
+    privateState: PluginPrivateState.optional(),
+    preservedState: PluginPrivateState.optional(),
+    stateKeys: PluginStateKeys.optional(),
+    preferences: z
+      .record(
+        z.string().regex(/^[a-z][A-Za-z0-9-]{0,47}$/),
+        z.union([z.boolean(), z.enum(["all", "staged", "unstaged"])]),
+      )
+      .optional(),
+  })
+  .refine(
+    ({ installation, actionAccess }) =>
+      !actionAccess ||
+      (installation.origin === "private" &&
+        actionAccess.length === installation.actions.length &&
+        actionAccess.every((action, index) => action.id === installation.actions[index])),
+  );
 export type PluginDetails = z.infer<typeof PluginDetails>;
 export const PluginCatalog = z.strictObject({
   canManage: z.boolean(),
@@ -467,6 +629,8 @@ export const PluginCatalog = z.strictObject({
     .array(
       PluginInstallation.pick({ installationId: true, title: true, generation: true, digest: true }).extend({
         storedBytes: z.int().positive(),
+        /** Opens the original draft for a new review. No source or permissions are restored here. */
+        reinstall: PluginDraftLink.optional(),
       }),
     )
     .max(50)
@@ -476,7 +640,10 @@ export const PluginCatalog = z.strictObject({
 });
 export type PluginCatalog = z.infer<typeof PluginCatalog>;
 export const PluginSystemAccess = z.strictObject({
-  serviceIssue: z.enum(["outcome_unknown", "interrupted"]).optional(),
+  /** A confirmed initialization error suspended this version's system grant. */
+  loadFailed: z.literal(true).optional(),
+  serviceIssue: z.enum(["outcome_unknown", "interrupted", "host_cooldown"]).optional(),
+  serviceRetryAt: PluginDiagnostic.shape.retryAt,
   /** Identifies the durable run that needs operator reconciliation. It is
    * present only when serviceIssue is present and never acts as authority. */
   serviceIssueRunId: PluginRef.optional(),
@@ -484,6 +651,8 @@ export const PluginSystemAccess = z.strictObject({
     .strictObject({
       runId: PluginRef,
       expiresAt: z.int().positive(),
+      // Only present for the current local operator's live service.
+      worker: z.strictObject({ pid: z.int().positive(), lastActivityAt: z.int().positive() }).optional(),
       state: z.enum(["starting", "running", "stopping"]),
     })
     .optional(),
@@ -530,6 +699,28 @@ export const PluginAgentTool = z.strictObject({
 export type PluginAgentTool = z.infer<typeof PluginAgentTool>;
 export const PluginAgentTools = z.array(PluginAgentTool).max(256);
 export type PluginAgentTools = z.infer<typeof PluginAgentTools>;
+const jsonField = z
+  .string()
+  .regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/)
+  .refine(
+    (name) =>
+      !/^(?:constructor|prototype)$|token|secret|password|authorization|cookie|credential|api[_-]?key/i.test(name),
+  );
+export const PluginJsonRead = z.strictObject({
+  kind: z.literal("json"),
+  network: z.literal("public").optional(),
+  url: z.string().max(1024),
+  field: z.array(jsonField).min(1).max(8),
+  output: z.union([
+    z.enum(["boolean", "number"]),
+    z
+      .array(z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,31}$/))
+      .min(1)
+      .max(16)
+      .refine((values) => new Set(values).size === values.length),
+  ]),
+});
+export type PluginJsonRead = z.infer<typeof PluginJsonRead>;
 export const PluginOperation = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("program"),
@@ -539,8 +730,45 @@ export const PluginOperation = z.discriminatedUnion("kind", [
     principal: z.string().max(128),
   }),
   z.strictObject({ kind: z.literal("health"), url: z.string().max(1024) }),
+  PluginJsonRead,
 ]);
 export type PluginOperation = z.infer<typeof PluginOperation>;
+export function pluginOperationCapability(target: PluginOperation) {
+  if (target.kind === "program") return "tool.invoke";
+  return target.kind === "json" && target.network === "public" ? "network.request" : "connector.call";
+}
+export function pluginOperationOutput(target: PluginOperation) {
+  if (target.kind !== "json") return "boolean";
+  return Array.isArray(target.output) ? "string" : target.output;
+}
+export function acceptsOperationResult(target: PluginOperation, value: unknown): value is boolean | number | string {
+  if (typeof value !== pluginOperationOutput(target)) return false;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "string")
+    return target.kind === "json" && Array.isArray(target.output) && target.output.includes(value);
+  return typeof value === "boolean";
+}
+// A measurement is selected once in the trusted UI. Neither the source URL
+// nor a window title, driver reference or revision may cross this boundary.
+export const PluginMeasurementRequest = z.strictObject({ installationId: PluginRef, actionId: PluginLocalId });
+export const PluginMeasurementReview = z.strictObject({
+  handle: PluginRef,
+  expiresAt: z.int().positive(),
+  kind: z.enum(["browser", "window"]),
+  label: z
+    .string()
+    .min(1)
+    .max(320)
+    .regex(/^[^\p{Cc}\p{Cf}]+$/u),
+  targetId: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^[A-Za-z0-9_.:-]+$/),
+  dimension: z.enum(["width", "height"]),
+});
+export type PluginMeasurementReview = z.infer<typeof PluginMeasurementReview>;
+export const PluginMeasurementReviews = z.array(PluginMeasurementReview).max(16);
 export const PluginOperationReview = z.strictObject({
   handle: PluginRef,
   expiresAt: z.int().positive(),
@@ -561,7 +789,8 @@ export const PluginDescription = z
     ({ action, operation }) =>
       !operation ||
       (action.entries[0]?.kind === "toolRef" &&
-        action.uses[0] === (operation.target.kind === "program" ? "tool.invoke" : "connector.call")),
+        action.output.kind === pluginOperationOutput(operation.target) &&
+        action.uses[0] === pluginOperationCapability(operation.target)),
   )
   .refine(
     ({ action, availableOptional }) =>
@@ -578,9 +807,10 @@ const actionPermissions = z
   .optional();
 export const PluginDraft = z.strictObject({
   sourceOrigin: PluginSourceBaseline.optional(),
+  provenance: PluginProvenance.optional(),
   actionPermissions,
   quickKeep: z.literal(true).optional(),
-  textPreview: z.strictObject({ maxBytes: z.int().min(0).max(16384) }).optional(),
+  textActions,
   draftId: PluginRef,
   workspaceId: PluginRef,
   title: z.string().min(1).max(128),
@@ -615,7 +845,12 @@ export type PluginEditingBase = z.infer<typeof PluginEditingBase>;
 export const PluginDraftIndex = z.strictObject({
   seq: z.int().nonnegative(),
   items: z
-    .array(PluginDraft.pick({ draftId: true, title: true, revision: true, status: true, progress: true }))
+    .array(
+      PluginDraft.pick({ draftId: true, title: true, revision: true, status: true, progress: true }).extend({
+        sourceCredit: PluginSourceCredit.optional(),
+        modifiedSinceImport: z.literal(true).optional(),
+      }),
+    )
     .max(100),
 });
 export const PluginRevision = z.strictObject({
@@ -632,8 +867,10 @@ export const PluginRun = z.strictObject({
   model: PluginModelState.optional(),
   task: PluginTask.optional(),
   pull: PluginPullState.optional(),
+  push: PluginPushState.optional(),
   suggestion: PluginPatch.optional(),
   workspacePlan: z.array(PluginWorkspaceOperation).max(64).optional(),
+  patchTarget: z.literal("index").optional(),
   patchStatus: z.enum(["applying", "applied", "declined", "unknown"]).optional(),
   progress: PluginProgress.optional(),
   seq: z.int().nonnegative().optional(),
@@ -654,6 +891,7 @@ export const PluginRun = z.strictObject({
 });
 export type PluginRun = z.infer<typeof PluginRun>;
 export const PluginProposal = z.strictObject({
+  changes: PluginVersionChanges.optional(),
   systemReview: PluginSystemAccess.pick({
     binding: true,
     members: true,
@@ -719,6 +957,8 @@ export const PluginBuildHistory = z
   .max(5);
 export type PluginBuildHistory = z.infer<typeof PluginBuildHistory>;
 export const PluginActivity = z.strictObject({
+  installedRevision: z.int().positive().optional(),
+  editOriginal: PluginEditReference.optional(),
   conversationDraftCount: z.int().min(1).max(100).optional(),
   buildHistory: PluginBuildHistory.optional(),
   installation: PluginInstallation.nullable(),

@@ -34,9 +34,12 @@ it("keeps only successful script outputs in a bounded, private LRU and copies re
   expect((await call("bad")).ok).toBe(true);
   expect(build).toHaveBeenCalledTimes(8);
   const pending = call("late");
-  cache.close?.(scope.workspace, scope.draft);
+  cache.clear?.(scope.workspace, scope.draft);
   await pending;
   await call("late");
   expect(build).toHaveBeenCalledTimes(10);
+  cache.clear?.();
+  await call("late");
+  expect(build).toHaveBeenCalledTimes(11);
   await expect(cache(new Map(), AbortSignal.abort(), scope)).rejects.toMatchObject({ name: "AbortError" });
 });

@@ -28,11 +28,11 @@ for(const [name] of external){
 const sources=new Map(request.files.map(([k,v])=>[root+k,v]));
 sources.set(sdk,request.sdk);
 const parsed=new Map(), resolved=new Map(), modules=[];
-function problem(file,node,code="incompatible_contract"){
+function problem(file,node,code="incompatible_contract",hint){
   const sf=parsed.get(file);
   const pos=typeof node==="number"?node:node.getStart(sf);
   const {line,character}=sf?sf.getLineAndCharacterOfPosition(pos):{line:0,character:0};
-  throw {code,file:file.startsWith(root)?file.slice(root.length):request.entry,line:line+1,column:character+1,retry:"edit"};
+  throw {code,hint,file:file.startsWith(root)?file.slice(root.length):request.entry,line:line+1,column:character+1,retry:"edit"};
 }
 function read(file){
   if(sources.has(file))return sources.get(file);
@@ -165,7 +165,7 @@ function shape(node,depth=0){
 let hostRange;
 function metadata(sf){
   const exported=n=>n.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword);
-  let meta,host,script=false,extra;
+  let meta,host,hostFactory,script=false,extra;
   for(const statement of sf.statements){
     if(ts.isImportDeclaration(statement)){
       const clause=statement.importClause;
@@ -208,8 +208,14 @@ function metadata(sf){
             const props=fields(decl);
             const stream=props.has("stream")?literal(props.get("stream")):undefined;
             const service=props.has("service")?literal(props.get("service")):undefined;
-            if((service!==undefined&&service!==true)||props.size!==3+Number(stream!==undefined)+Number(service!==undefined)||!props.has("sample")||!props.has("input")||!props.has("output")||!["text","items",undefined].includes(stream))problem(entry,decl);
-            tools.push({id,stream,service,input:shape(props.get("input")),output:shape(props.get("output")),sample:literal(props.get("sample"))});
+            const hooks={};
+            for(const stage of ["onRequest","onEvent","onResponse","onUsage"]){
+              if(!props.has(stage))continue;
+              if(literal(props.get(stage))!==true)problem(entry,decl);
+              hooks[stage]=true;
+            }
+            if((service!==undefined&&service!==true)||props.size!==3+Number(stream!==undefined)+Number(service!==undefined)+Object.keys(hooks).length||!props.has("sample")||!props.has("input")||!props.has("output")||!["text","items",undefined].includes(stream))problem(entry,decl);
+            tools.push({id,stream,service,...hooks,input:shape(props.get("input")),output:shape(props.get("output")),sample:literal(props.get("sample"))});
           }
           const factory=init.arguments[1];
           if(!ts.isArrowFunction(factory)&&!ts.isFunctionExpression(factory))problem(entry,factory);
@@ -226,6 +232,7 @@ function metadata(sf){
             };
             walk(sf);
           }
+          hostFactory=factory;
           host={tools,module};
           hostRange=[statement.getStart(sf),statement.end];
         }
@@ -244,8 +251,89 @@ function metadata(sf){
       constants.set(name.text,d.initializer);
     }
   }
-  if(extra||!meta||(!script&&!host)||(host&&script&&!host.module))problem(entry,extra??0);
+  if(extra||!meta||(!script&&!host))problem(entry,extra??0);
+  if(host&&script&&!host.module)problem(entry,hostFactory,"incompatible_contract","split_host");
   return {meta,host,views,actions,...(operations.length?{operations}:{}),flagKeys:[...flagKeys].sort()};
+}
+// Resolve the actual SDK overload. Imported aliases and helper components
+// work, while an unrelated prop named program cannot publish a source file.
+function pageReference(program,guest){
+  const checker=program.getTypeChecker();
+  let used=false;
+  function webView(node){
+    const decl=checker.getResolvedSignature(node)?.declaration;
+    return decl?.name?.text==="WebView"&&decl.getSourceFile().fileName===sdk;
+  }
+  function maySetProgram(expr){
+    const type=checker.getTypeAtLocation(expr);
+    return (type.isUnion()?type.types:[type]).some(t=>
+      t.flags&(ts.TypeFlags.Any|ts.TypeFlags.Unknown|ts.TypeFlags.TypeParameter)||
+      t.getProperty("program")||t.getStringIndexType());
+  }
+  function visit(node){
+    if(ts.isJsxAttribute(node)&&node.name.text==="program"&&webView(node.parent.parent)){
+      if(!node.initializer||!ts.isStringLiteral(node.initializer)||node.initializer.text!=="page.tsx")
+        problem(node.getSourceFile().fileName,node,"dependency_unsupported");
+      used=true;
+    }
+    if(ts.isJsxSpreadAttribute(node)&&webView(node.parent.parent)&&maySetProgram(node.expression)||
+       ts.isCallExpression(node)&&node.arguments.length&&webView(node)&&maySetProgram(node.arguments[0]))
+      problem(node.getSourceFile().fileName,node,"dependency_unsupported");
+    ts.forEachChild(node,visit);
+  }
+  for(const name of guest){
+    if(!name.endsWith(".json"))visit(program.getSourceFile(name));
+  }
+  return used;
+}
+// Only this module is delivered to an offline page. Validate both the
+// author's imports and the emitted ESM (including compiler-injected imports).
+function compilePage(file,options,host,emit){
+  const allowed=new Set(["Panel","Stack","List","Button","Toggle","Text","Badge","Notice","Meter","Progress","definePage"]);
+  function validate(sf){
+    const factories=new Set();
+    function visit(node){
+      if(ts.isImportDeclaration(node)){
+        const clause=node.importClause;
+        if(clause?.isTypeOnly)return;
+        const names=clause?.namedBindings;
+        if(clause?.name||!names||!ts.isNamedImports(names)||!names.elements.length)
+          problem(file,node,"dependency_unsupported");
+        for(const item of names.elements){
+          if(item.isTypeOnly)continue;
+          const name=(item.propertyName??item.name).text;
+          if(node.moduleSpecifier.text!=="ramulus"||!allowed.has(name))problem(file,node,"dependency_unsupported");
+          if(name==="definePage")factories.add(item.name.text);
+        }
+      }
+      if(ts.isCallExpression(node)&&node.expression.kind===ts.SyntaxKind.ImportKeyword||
+         ts.isExportDeclaration(node)&&node.moduleSpecifier&&!node.isTypeOnly)
+        problem(file,node,"dependency_unsupported");
+      ts.forEachChild(node,visit);
+    }
+    visit(sf);
+    const statement=sf.statements.find(n=>ts.isExportAssignment(n)&&!n.isExportEquals);
+    const call=statement?.expression;
+    if(!call||!ts.isCallExpression(call)||!ts.isIdentifier(call.expression)||!factories.has(call.expression.text)||call.arguments.length!==1)
+      problem(file,0);
+  }
+  validate(parse(file));
+  // Do not inherit a sibling module's ambient declarations, including Bun globals.
+  const isolated=ts.createProgram([file,sdk],options,{
+    ...host,getSourceFile(name){
+      const text=read(name);
+      return text===undefined?undefined:ts.createSourceFile(name,text,ts.ScriptTarget.ES2022,true);
+    }
+  });
+  const error=isolated.getSemanticDiagnostics().find(d=>d.category===ts.DiagnosticCategory.Error);
+  if(error)problem(error.file?.fileName??file,error.start??0,"type_error");
+  // TypeScript preserves the hashbang even when stripping comments.
+  const source=read(file).replace(/^#!.*/,"");
+  const code=ts.transpileModule(source,{fileName:file,compilerOptions:{...emit,removeComments:true}}).outputText;
+  if(Buffer.byteLength(code)>64*1024)problem(file,0,"quota_exceeded");
+  validate(ts.createSourceFile(file,code,ts.ScriptTarget.ES2022,true,ts.ScriptKind.JS));
+  checkMemory();
+  return code;
 }
 async function main(){
   for(const [file] of sources){
@@ -338,6 +426,11 @@ async function main(){
   const error=errors.find(d=>d.category===ts.DiagnosticCategory.Error);
   if(error)problem(error.file?.fileName??entry,error.start??0,"type_error");
   const emit={...options,noEmit:false,allowImportingTsExtensions:false};
+  if(meta.views.length&&pageReference(program,guest)){
+    const file=root+"page.tsx";
+    if(!sources.has(file)||guest.has(file)||system.has(file))problem(file,0,"dependency_unsupported");
+    meta.page=compilePage(file,options,host,emit);
+  }
   const hostFiles=[...system];
   if(trusted){
     // The loader only ever writes numeric module names. Resolve every import

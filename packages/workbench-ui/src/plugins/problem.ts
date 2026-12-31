@@ -4,6 +4,8 @@ import type { MessageKey } from "@ramulus/i18n/runtime";
 /** Draft problems describe the author's next step without echoing untrusted compiler output. */
 export function previewProblemMessage(diagnostic: PluginDraft["diagnostic"]): MessageKey | null {
   switch (diagnostic?.code) {
+    case "incompatible_contract":
+      return diagnostic.hint === "split_host" ? "plugins.splitHost" : null;
     case "type_error":
       return "plugins.checkTypes";
     case "dependency_unsupported":
@@ -25,6 +27,8 @@ export function previewProblemMessage(diagnostic: PluginDraft["diagnostic"]): Me
 
 export function pluginProblemMessage(reason: string): MessageKey {
   switch (reason) {
+    case "endpoint_unavailable":
+      return "plugins.publicUnavailable";
     case "not_found":
       return "plugins.notAvailableHere";
     case "permission_denied":
@@ -53,12 +57,20 @@ export function pluginProblemMessage(reason: string): MessageKey {
       return "plugins.stateChanged";
     case "consent_expired":
       return "plugins.reviewExpired";
+    case "runner_timeout":
+      return "plugins.runTimeout";
+    case "retained_data_exists":
+      return "plugins.retainedDataExists";
+    case "retained_draft_required":
+      return "plugins.retainedDraftRequired";
     case "quota_exceeded":
       return "plugins.scope";
     case "service_unknown":
       return "plugins.serviceUnknown";
     case "service_interrupted":
       return "plugins.serviceInterrupted";
+    case "host_cooldown":
+      return "plugins.hostCooldown";
     case "outcome_unknown":
       return "plugins.unknown";
     case "offline":

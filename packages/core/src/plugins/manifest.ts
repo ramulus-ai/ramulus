@@ -39,6 +39,11 @@ export const PluginEffects = {
 } as const satisfies Record<string, PluginEffect>;
 export const PluginCapability = z.enum(Object.keys(PluginEffects) as (keyof typeof PluginEffects)[]);
 export type PluginCapability = z.infer<typeof PluginCapability>;
+export function isPluginMeasurement(
+  capability: string | undefined,
+): capability is "browser.session" | "computer.window" {
+  return capability === "browser.session" || capability === "computer.window";
+}
 export const PluginSlot = z.enum([
   "palette",
   "workspace.panel",
@@ -79,11 +84,43 @@ export const PluginEntry = z.discriminatedUnion("kind", [
     path: PluginPath,
     stream: z.enum(["text", "items"]).optional(),
     service: z.literal(true).optional(),
+    onRequest: z.literal(true).optional(),
+    onEvent: z.literal(true).optional(),
+    onResponse: z.literal(true).optional(),
+    onUsage: z.literal(true).optional(),
   }),
   z.strictObject({ ...baseEntry, kind: z.literal("web"), path: PluginPath }),
   z.strictObject({ ...baseEntry, kind: z.literal("toolRef"), opRef: PluginLocalId }),
 ]);
 export type PluginEntry = z.infer<typeof PluginEntry>;
+
+/** The compiler and manifest decoder must agree before a tool can receive a model event. */
+export function validPluginModelHook(
+  tool: Pick<
+    Extract<PluginEntry, { kind: "host" }>,
+    "service" | "stream" | "onRequest" | "onEvent" | "onResponse" | "onUsage"
+  >,
+  input: PluginValueSchema,
+  output: PluginValueSchema,
+) {
+  const count = Number(!!tool.onRequest) + Number(!!tool.onEvent) + Number(!!tool.onResponse) + Number(!!tool.onUsage);
+  if (!count) return true;
+  if (count !== 1 || tool.service || tool.stream) return false;
+  if (!tool.onUsage && !tool.onEvent) return input.kind === "string" && output.kind === "string";
+  if (input.kind !== "object" || output.kind !== "boolean") return false;
+  const fields = input.properties;
+  if (tool.onEvent)
+    return (
+      Object.keys(fields).length === 2 && fields.receivedBytes?.kind === "integer" && fields.updates?.kind === "integer"
+    );
+  return (
+    Object.keys(fields).length === 3 &&
+    fields.status?.kind === "string" &&
+    fields.inputTokens?.kind === "optional" &&
+    fields.inputTokens.inner.kind === "integer" &&
+    fields.outputTokens?.kind === "integer"
+  );
+}
 const data = z.unknown().refine((v) => boundedJson(v, 8, 8192, 256 * 1024));
 export const PluginAction = z
   .strictObject({
@@ -100,11 +137,51 @@ export const PluginAction = z
   .superRefine((action, ctx) => {
     const issue = (message: string) => ctx.addIssue({ code: "custom", message });
     const declared = [...action.uses, ...action.optionalUses];
+    if (
+      declared.includes("workspace.files.watch") &&
+      (action.entries[0]?.kind !== "script" ||
+        action.optionalUses.length ||
+        !action.uses.includes("workspace.directory.read") ||
+        action.uses.some(
+          (c) => c !== "workspace.files.watch" && c !== "workspace.directory.read" && c !== "workspace.changes.read",
+        ) ||
+        action.effects.some((effect) => effect !== "read"))
+    )
+      issue("Watching workspace files requires a read-only directory action");
+    if (
+      declared.includes("git.stage") &&
+      (action.entries[0]?.kind !== "script" ||
+        action.optionalUses.length !== 1 ||
+        !action.optionalUses.includes("git.stage") ||
+        !action.uses.includes("workspace.patch.apply") ||
+        !action.uses.includes("workspace.patch.propose") ||
+        !action.uses.includes("workspace.files.read") ||
+        action.uses.includes("workspace.files.write"))
+    )
+      issue("Staging requires an optional step after a single reviewed edit");
+    if (
+      declared.includes("git.push") &&
+      (action.entries[0]?.kind !== "script" ||
+        action.optionalUses.length !== 1 ||
+        action.optionalUses[0] !== "git.push" ||
+        action.uses.length !== 1 ||
+        action.uses[0] !== "workspace.changes.read" ||
+        action.slots.length !== 1 ||
+        action.slots[0] !== "workspace.panel")
+    )
+      issue("Pushing requires a separate operator step on a local changes action");
+
+    if (
+      (declared.includes("network.request") || declared.some(isPluginMeasurement)) &&
+      (action.entries.length !== 1 || action.entries[0]?.kind !== "toolRef")
+    )
+      issue("invalid_operation");
     if (declared.includes("host.full") || action.entries.some((entry) => entry.kind === "host")) {
       const [entry] = action.entries;
       if (
         action.entries.length !== 1 ||
         entry?.kind !== "host" ||
+        !validPluginModelHook(entry, action.input, action.output) ||
         (entry.service &&
           (entry.stream ||
             action.slots.length ||
@@ -132,7 +209,18 @@ export const PluginAction = z
       if (entry.kind === "toolRef") {
         const capability = entry.requires[0];
         if (
-          (capability !== "tool.invoke" && capability !== "connector.call") ||
+          (capability !== "tool.invoke" &&
+            capability !== "connector.call" &&
+            capability !== "network.request" &&
+            !isPluginMeasurement(capability)) ||
+          (isPluginMeasurement(capability) &&
+            ((entry.opRef !== "width" && entry.opRef !== "height") ||
+              action.output.kind !== "number" ||
+              action.slots.length !== 1 ||
+              action.examples.some(
+                ({ output }) =>
+                  typeof output !== "number" || !Number.isSafeInteger(output) || output < 1 || output > 65535,
+              ))) ||
           entry.requires.length !== 1 ||
           action.uses.length !== 1 ||
           action.uses[0] !== capability ||
@@ -140,7 +228,8 @@ export const PluginAction = z
           action.slots.some((slot) => slot !== "workspace.panel") ||
           action.input.kind !== "object" ||
           Object.keys(action.input.properties).length ||
-          action.output.kind !== "boolean" ||
+          (action.output.kind !== "boolean" &&
+            (capability === "tool.invoke" || (action.output.kind !== "number" && action.output.kind !== "string"))) ||
           action.effects.length !== 1
         )
           issue("invalid_operation");
@@ -290,6 +379,7 @@ export function pluginRuntimePolicy(distributionId: PluginDistribution) {
       "workspace.diff.read",
       "workspace.patch.propose",
       "workspace.patch.apply",
+      "git.stage",
       "model.request",
       "agent.delegate",
       "task.run",
@@ -297,7 +387,10 @@ export function pluginRuntimePolicy(distributionId: PluginDistribution) {
       "state.read",
       "state.write",
     );
-  if (direct && entryLimits[distributionId].includes("toolRef")) capabilities.push("tool.invoke", "connector.call");
+  if (distributionId === "desktop" || distributionId === "cli") capabilities.push("git.push");
+
+  if (direct && entryLimits[distributionId].includes("toolRef"))
+    capabilities.push("tool.invoke", "connector.call", "network.request", "browser.session", "computer.window");
   return Object.freeze({
     distributionId,
     policyVersion: 1 as const,

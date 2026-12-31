@@ -19,6 +19,7 @@ import { useLocale, useT } from "../i18n.tsx";
 import { AgentMark, ExecMark, Icon } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import { useHostPermissionPrefs } from "../model/host-permission-settings.ts";
+import { weekName } from "../model/schedule-cadence.ts";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { openAuthWizard } from "../settings/agents/AuthWizard.tsx";
 import { useFormTier, useShell } from "../shell/context.ts";
@@ -57,13 +58,6 @@ const WEEKDAY_NUMBERS = [0, 1, 2, 3, 4, 5, 6] as const;
 
 export function scheduleKey(id: string) {
   return `schedule:${id}`;
-}
-
-export function weekName(day: number, locale: string) {
-  const cjk = isCjkLocale(resolveLocalePreference(locale));
-  return new Intl.DateTimeFormat(locale, { weekday: cjk ? "narrow" : "long", timeZone: "UTC" }).format(
-    Date.UTC(2026, 10, 29 + day),
-  );
 }
 
 function weekShortName(day: number, locale: string) {

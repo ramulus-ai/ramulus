@@ -16,6 +16,7 @@ import { openCompanionViewTab } from "../companion/keys.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { type T, useLocale, useT } from "../i18n.tsx";
 import { ExecLogo, Glyph, Icon } from "../icons.tsx";
+import { cadenceText } from "../model/schedule-cadence.ts";
 import { sortProjects, workspacesOf } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
@@ -32,22 +33,11 @@ import { EntityIdChip } from "../workbench/EntityIdChip.tsx";
 import { agentKey, keyArg, keyType } from "../workbench/keys.ts";
 import { effortLabel } from "../workbench/ModelPicker.tsx";
 import { MobileDestToolbar, RightEmpty, Section, StaticRow } from "./common.tsx";
-import { PlanEditor, scheduleKey, scheduleTime, weekName } from "./plans-editor.tsx";
+import { PlanEditor, scheduleKey, scheduleTime } from "./plans-editor.tsx";
 import { canManagePlansWorkspace, type PlanInput, PlanMutationStatus, usePlanMutation } from "./plans-mutation.tsx";
 
 const overviewKey = "plans:overview";
 const runKey = (id: string) => `run:${id}`;
-const pad = (time: number) => String(time).padStart(2, "0");
-
-function cadenceText(schedule: Schedule, t: T, locale: string) {
-  const { cadence } = schedule;
-  if (cadence.kind === "hourly") return t("plans.cadence.hourlyTime", { minute: pad(cadence.minute) });
-  const time = `${pad(cadence.hour)}:${pad(cadence.minute)}`;
-  return cadence.kind === "weekly"
-    ? t("plans.cadence.weeklyTime", { time, day: weekName(cadence.weekday, locale) })
-    : t(`plans.cadence.${cadence.kind}Time`, { time });
-}
-
 function runReason(run: WorkRun, t: T) {
   return run.reason === SCHEDULE_ACCOUNT_REVIEW ? t("accountChoice.scheduleReview") : run.reason;
 }

@@ -127,19 +127,25 @@ import {
   PackageInitialTargets,
   PeerHostRoutes,
   PermissionPrefs,
+  PLUGIN_HOME,
   PluginAutomationRequest,
   PluginChange,
   PluginDirectoryQuery,
   PluginGithubLink,
+  PluginImportTicket,
+  PluginMeasurementRequest,
   PluginModelInput,
   PluginPullRequest,
+  PluginPushRequest,
   PluginRegistryMode,
   PluginRegistrySelection,
   PluginSelectionRequest,
+  PluginSourceComparison,
   PluginSyncQuery,
   PluginTaskRequest,
   PluginTextRequest,
   PluginTurnHookRequest,
+  PluginWorkspaceReviewRequest,
   ProfileImportPreviewRequest,
   ProfileImportRequest,
   ProjectExportBundle,
@@ -190,7 +196,6 @@ import {
   StudioCameraCommand,
   StudioRequest,
   SystemDoctorRoutes,
-  storePluginSupport,
   studioCameraLimits,
   TailscaleServeEnableInput,
   TERMINAL_INPUT_MAX_LENGTH,
@@ -291,6 +296,7 @@ import { checkCommandPolicy, checkRoutePolicy, emitHostAudit } from "./extension
 import { registerHistoryRoutes } from "./history-routes.ts";
 import type { HostInstance } from "./host.ts";
 import { hostPerfEnd, hostPerfStart } from "./perf-instrumentation.ts";
+import { pluginFileOperations } from "./plugins/plugin-files.ts";
 import { applyStagedEdit, stagedPluginFile } from "./plugins/staged-file.ts";
 import { buildDoctorReport } from "./runtime/doctor.ts";
 import { inspectNativeCli } from "./runtime/native-cli.ts";
@@ -345,7 +351,6 @@ import { ServiceProxyError } from "./workspace/service-proxy.ts";
 import { resolveSiteIconQuery, SITE_ICON_CSP } from "./workspace/site-icon.ts";
 import { TerminalUnavailableError } from "./workspace/terminals.ts";
 import { withGitAbortSignal } from "./workspace/worktree.ts";
-import { pluginFileOperations } from "./plugins/plugin-files.ts";
 
 const gzipAsync = promisify(gzip);
 const brotliRawAsync = promisify(brotliCompress);
@@ -4559,46 +4564,19 @@ export function createApp(
   });
 
   // ── Local MCP Router & OAuth Proxy endpoints (loopback or Bearer-authenticated, browser Origin-guarded) ──
-  // Plugin MCP is different from the shared operator router. It carries private
-  // Agent actions, so loopback alone is not an identity boundary. Native
-  // executors send the existing RAMULUS_AGENT_TOKEN as a Bearer token and the
-  // URL-scoped Agent/workspace pair is checked against the live principal.
-  const checkMcpEndpointAccess = (
-    c: Context,
-    expected?: { agentId: string | null; workspaceId: string | null },
-  ): Response | null => {
+  const checkMcpEndpointAccess = (c: Context): Response | null => {
     const origin = c.req.header("origin");
     if (origin && !isLoopbackOrigin(origin)) {
       return c.json({ error: "Cross-origin MCP requests are forbidden" }, 403);
     }
     const authHeader = c.req.header("authorization");
-    if (expected) {
-      if (!expected.agentId || !expected.workspaceId) {
-        return c.json({ error: "Plugin MCP requires an Agent and workspace binding" }, 400);
-      }
-      if (!isLoopback(c)) {
-        return c.json({ error: "Agent plugin MCP is loopback-only" }, 403);
-      }
-      const bearerToken = authHeader?.match(/^Bearer\s+([A-Za-z0-9_-]{32,128})$/i)?.[1];
-      const agentHeader = authHeader?.startsWith("Ramulus-Agent ")
-        ? authHeader
-        : bearerToken
-          ? `Ramulus-Agent ${bearerToken}`
-          : undefined;
-      const principal = host.agentAccess.verifyHeader(agentHeader);
-      if (!principal) return c.json({ error: "Invalid or expired Agent MCP token" }, 401);
-      if (principal.agentId !== expected.agentId || principal.workspaceId !== expected.workspaceId) {
-        return c.json({ error: "Agent MCP binding does not match the live session" }, 403);
-      }
-      return null;
-    }
     if (isLoopback(c)) return null;
     if (auth.checkOperator(authHeader)) return null;
     return c.json({ error: "Unauthorized MCP endpoint caller" }, 401);
   };
 
-  const mcpRouterMethodNotAllowed = (c: Context, expected?: { agentId: string | null; workspaceId: string | null }) => {
-    const blocked = checkMcpEndpointAccess(c, expected);
+  const mcpRouterMethodNotAllowed = (c: Context) => {
+    const blocked = checkMcpEndpointAccess(c);
     if (blocked) return blocked;
     return c.json(
       { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Use POST for MCP Streamable HTTP requests" } },
@@ -4613,56 +4591,27 @@ export function createApp(
     const forceOnDemand = c.req.query("tools") === "on-demand";
     return host.mcpRouter.handleHttpRequest(c.req.raw, { forceOnDemand });
   });
-  app.on(["GET", "DELETE"], "/mcp/router/shared", (c) => mcpRouterMethodNotAllowed(c));
+  app.on(["GET", "DELETE"], "/mcp/router/shared", mcpRouterMethodNotAllowed);
 
   app.post("/mcp/router/:executor", async (c) => {
-    const pluginOnly = c.req.query("plugins") === "1";
-    const expected = pluginOnly
-      ? { agentId: c.req.query("agentId") ?? null, workspaceId: c.req.query("workspaceId") ?? null }
-      : undefined;
-    const blocked = checkMcpEndpointAccess(c, expected);
+    const blocked = checkMcpEndpointAccess(c);
     if (blocked) return blocked;
     const forceOnDemand = c.req.query("tools") === "on-demand";
-    return host.mcpRouter.handleHttpRequest(c.req.raw, {
-      executor: c.req.param("executor"),
-      agentId: c.req.query("agentId") ?? null,
-      pluginOnly,
-      forceOnDemand,
-    });
+    return host.mcpRouter.handleHttpRequest(c.req.raw, { executor: c.req.param("executor"), forceOnDemand });
   });
-  app.on(["GET", "DELETE"], "/mcp/router/:executor", (c) => {
-    const pluginOnly = c.req.query("plugins") === "1";
-    return mcpRouterMethodNotAllowed(
-      c,
-      pluginOnly
-        ? { agentId: c.req.query("agentId") ?? null, workspaceId: c.req.query("workspaceId") ?? null }
-        : undefined,
-    );
-  });
+  app.on(["GET", "DELETE"], "/mcp/router/:executor", mcpRouterMethodNotAllowed);
 
   app.post("/mcp/router/:executor/:workspaceId", async (c) => {
-    const pluginOnly = c.req.query("plugins") === "1";
-    const expected = pluginOnly
-      ? { agentId: c.req.query("agentId") ?? null, workspaceId: c.req.param("workspaceId") }
-      : undefined;
-    const blocked = checkMcpEndpointAccess(c, expected);
+    const blocked = checkMcpEndpointAccess(c);
     if (blocked) return blocked;
     const forceOnDemand = c.req.query("tools") === "on-demand";
     return host.mcpRouter.handleHttpRequest(c.req.raw, {
       executor: c.req.param("executor"),
       workspaceId: c.req.param("workspaceId"),
-      agentId: c.req.query("agentId") ?? null,
-      pluginOnly,
       forceOnDemand,
     });
   });
-  app.on(["GET", "DELETE"], "/mcp/router/:executor/:workspaceId", (c) => {
-    const pluginOnly = c.req.query("plugins") === "1";
-    return mcpRouterMethodNotAllowed(
-      c,
-      pluginOnly ? { agentId: c.req.query("agentId") ?? null, workspaceId: c.req.param("workspaceId") } : undefined,
-    );
-  });
+  app.on(["GET", "DELETE"], "/mcp/router/:executor/:workspaceId", mcpRouterMethodNotAllowed);
 
   app.all("/mcp/proxy/:entryId", async (c) => {
     const blocked = checkMcpEndpointAccess(c);
@@ -4963,6 +4912,21 @@ export function createApp(
     }
   });
 
+  // Resolving by Agent ID alone after an await could attach an old request
+  // to a newly opened native session for the same Agent.
+  const checkPluginSession = (c: Context<HostEnv>) => {
+    const agent = agentPrincipalOf(c);
+    if (!agent) return;
+    const live = host.agentAccess.verifyHeader(c.req.header("authorization"));
+    if (
+      !live ||
+      live.agentId !== agent.agentId ||
+      live.workspaceId !== agent.workspaceId ||
+      live.scopeFence ||
+      live.permissionMode !== agent.permissionMode
+    )
+      throw new CommandError("agent_scope_forbidden", "Plugin session changed");
+  };
   // A paired credential authenticates the device but cannot prove its distribution.
   // New routes stay private until explicitly included in the built-in view's protocol.
   const pluginReader = (c: Context<HostEnv>, surface?: "catalog" | "run" | "changes") => {
@@ -4982,7 +4946,23 @@ export function createApp(
       throw new CommandError("not_found", "Workspace unavailable");
     return { id: access.authorityId, workspace };
   };
-  app.get(Routes.pluginCapabilities, (c) => {
+  const runtimeReader = async (c: Context<HostEnv>, surface?: "catalog") => {
+    const { id, workspace } = pluginReader(c, surface);
+    const access = c.get("access");
+    if (
+      access?.actorKind !== "device" &&
+      (!access?.agentPrincipal || !host.pluginService.restrictedAgent(id, workspace))
+    ) {
+      const ready = host.pluginService.prepareRuntime(surface ? workspace : undefined);
+      if (ready) {
+        await ready;
+        checkPluginSession(c);
+        return pluginReader(c, surface);
+      }
+    }
+    return { id, workspace };
+  };
+  app.get(Routes.pluginCapabilities, async (c) => {
     c.header("cache-control", "no-store");
     const access = c.get("access");
     if (
@@ -4992,25 +4972,15 @@ export function createApp(
       (access.actorKind === "device" && !access.grant?.capabilities.includes("read"))
     )
       throw new CommandError("not_found", "Workspace unavailable");
-    const restricted =
-      access.actorKind === "device" ||
-      !!(
-        access.agentPrincipal &&
-        host.pluginService.restrictedAgent(access.authorityId, access.agentPrincipal.workspaceId)
-      );
-    const support = host.pluginService.support();
-    if (access.authorityId !== "local-operator")
-      support.features = support.features.filter(
-        (feature) =>
-          feature !== "personal-github" &&
-          feature !== "private-directory" &&
-          feature !== "schedule-success-v1" &&
-          feature !== "turn-end-v1",
-      );
-    return c.json(restricted ? storePluginSupport(support) : support);
+    const capabilities = await host.pluginService.capabilities(
+      access.actorKind === "device" ? undefined : access.authorityId,
+      access.agentPrincipal?.workspaceId,
+    );
+    checkPluginSession(c);
+    return c.json(capabilities);
   });
-  app.get(Routes.pluginTools, (c) => {
-    const { id, workspace } = pluginReader(c, "catalog");
+  app.get(Routes.pluginTools, async (c) => {
+    const { id, workspace } = await runtimeReader(c, "catalog");
     return c.json(host.pluginService.agentTools(id, workspace));
   });
   const actionAvailability = (c: Context<HostEnv>) => {
@@ -5023,68 +4993,97 @@ export function createApp(
       ...(nodes === undefined ? {} : { nodes: new Set(nodes.length <= 256 ? nodes.split(",") : []) }),
     };
   };
-  app.get(Routes.pluginInstallations, (c) => {
-    const { id, workspace } = pluginReader(c, "catalog");
+  app.get(Routes.pluginInstallations, async (c) => {
+    const { id, workspace } = await runtimeReader(c, "catalog");
     return c.json(host.pluginService.list(id, workspace, c.req.query("cursor"), true, actionAvailability(c)));
   });
   app.post(Routes.pluginTextTrial, limitBody(104 * 1024), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     const parsed = PluginTextRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid text trial");
     return c.json(await host.pluginService.textTrial(id, workspace, parsed.data, c.req.raw.signal));
   });
   app.post(Routes.pluginModelReview, limitBody(8192), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     const parsed = PluginModelInput.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid review request");
     return c.json(await host.pluginService.reviewModel(id, workspace, parsed.data, c.req.raw.signal));
   });
   app.post(Routes.pluginPullTarget, limitBody(2048), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     const parsed = PluginTaskRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid run reference");
     return c.json(await host.pluginService.pullTarget(id, workspace, parsed.data.runId, c.req.raw.signal));
   });
   app.post(Routes.pluginPullReview, limitBody(65536), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     const parsed = PluginPullRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid draft request");
     return c.json(await host.pluginService.reviewPull(id, workspace, parsed.data, c.req.raw.signal));
   });
-  app.get(Routes.pluginTurnHooks, (c) => {
-    const { id, workspace } = pluginReader(c);
+  app.post(Routes.pluginMeasureTargets, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginMeasurementRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid measurement request");
+    c.header("Cache-Control", "private, no-store");
+    const { installationId, actionId } = parsed.data;
+    return c.json(await host.pluginService.measureTargets(id, workspace, installationId, actionId, c.req.raw.signal));
+  });
+  app.post(Routes.pluginPushTarget, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginTaskRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid run reference");
+    c.header("Cache-Control", "private, no-store");
+    return c.json(await host.pluginService.pushTarget(id, workspace, parsed.data.runId, c.req.raw.signal));
+  });
+  app.post(Routes.pluginPushReview, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginPushRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid push request");
+    c.header("Cache-Control", "private, no-store");
+    return c.json(await host.pluginService.reviewPush(id, workspace, parsed.data, c.req.raw.signal));
+  });
+
+  app.get(Routes.pluginTurnHooks, async (c) => {
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     return c.json(host.pluginService.automations.list(id, workspace, "turnHook"));
   });
   app.post(Routes.pluginTurnHookReview, limitBody(8192), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     const parsed = PluginTurnHookRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin turn hook");
     return c.json(host.pluginService.automations.review(id, workspace, parsed.data));
   });
-  app.get(Routes.pluginAutomations, (c) => {
-    const { id, workspace } = pluginReader(c);
+  app.get(Routes.pluginAutomations, async (c) => {
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     return c.json(host.pluginService.automations.list(id, workspace));
   });
   app.post(Routes.pluginAutomationReview, limitBody(8192), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     const parsed = PluginAutomationRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin schedule");
     return c.json(host.pluginService.automations.review(id, workspace, parsed.data));
   });
   app.post(Routes.pluginTaskReview, limitBody(2048), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     const parsed = PluginTaskRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid task reference");
     return c.json(await host.pluginService.reviewTest(id, workspace, parsed.data.runId, c.req.raw.signal));
   });
+  app.post(Routes.pluginWorkspaceReview, limitBody(4096), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginWorkspaceReviewRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid workspace review");
+    return c.json(await host.pluginService.reviewWorkspaceBatch(id, workspace, parsed.data, c.req.raw.signal));
+  });
   app.post(Routes.pluginSelectionReview, limitBody(270336), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     const parsed = PluginSelectionRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin selection");
@@ -5094,12 +5093,12 @@ export function createApp(
     const { id, workspace } = pluginReader(c);
     return c.json(host.pluginService.activity(id, workspace, c.req.query("agentId") ?? "", true, true, true));
   });
-  app.get("/api/plugins/installations/:installation/details", (c) => {
-    const { id, workspace } = pluginReader(c);
+  app.get("/api/plugins/installations/:installation/details", async (c) => {
+    const { id, workspace } = await runtimeReader(c);
     return c.json(host.pluginService.details(id, workspace, c.req.param("installation"), true, actionAvailability(c)));
   });
-  app.get("/api/plugins/installations/:installation/actions/:action", (c) => {
-    const { id, workspace } = pluginReader(c);
+  app.get("/api/plugins/installations/:installation/actions/:action", async (c) => {
+    const { id, workspace } = await runtimeReader(c);
     return c.json(
       host.pluginService.describe(
         id,
@@ -5113,6 +5112,19 @@ export function createApp(
   app.get("/api/plugins/runs/:run", async (c) => {
     const { id, workspace } = pluginReader(c, "run");
     return c.json(await host.pluginService.checkedRun(id, workspace, c.req.param("run"), c.req.raw.signal));
+  });
+  app.get(Routes.pluginPageProgram, (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    return c.json(
+      host.pluginService.pageProgram(
+        id,
+        workspace,
+        c.req.query("runId") ?? "",
+        Number(c.req.query("generation")),
+        Number(c.req.query("revision")),
+      ),
+    );
   });
   app.get("/api/plugins/activity/:agent/drafts", (c) => {
     const { id, workspace } = pluginReader(c);
@@ -5129,7 +5141,7 @@ export function createApp(
     );
   });
   app.post(Routes.pluginSync, limitBody(4096), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     if (id !== "local-operator" || !isJson(c)) return fail(c, 404, "not_found", "Unavailable");
     const query = PluginSyncQuery.safeParse(await c.req.json().catch(() => null));
@@ -5137,7 +5149,7 @@ export function createApp(
     return c.json(await host.pluginService.sync.query(id, workspace, query.data, c.req.raw.signal));
   });
   app.post(Routes.pluginDirectory, limitBody(1024), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     if (id !== "local-operator" || !isJson(c)) return fail(c, 404, "not_found", "Unavailable");
     const ref = PluginDirectoryQuery.safeParse(await c.req.json().catch(() => null));
@@ -5145,7 +5157,7 @@ export function createApp(
     return c.json(await host.pluginService.directory(id, workspace, ref.data, c.req.raw.signal));
   });
   app.post(Routes.pluginRegistry, limitBody(2048), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source");
     const body = await c.req.json().catch(() => null);
@@ -5154,15 +5166,32 @@ export function createApp(
     return c.json(await host.pluginService.registry(id, workspace, ref.data, c.req.raw.signal));
   });
   app.post(Routes.pluginGithubSource, limitBody(4096), async (c) => {
-    const { id, workspace } = pluginReader(c);
+    const { id, workspace } = await runtimeReader(c);
     c.header("Cache-Control", "private, no-store");
     if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source");
     const ref = PluginGithubLink.safeParse(await c.req.json().catch(() => null));
     if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
     return c.json(await host.pluginService.prepareGithub(id, workspace, ref.data, c.req.raw.signal));
   });
-  app.post(Routes.pluginSourceImport, limitBody(pluginBundleBytes), async (c) => {
+  app.post(Routes.pluginSourceComparison, limitBody(1024), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source comparison");
+    const ref = PluginSourceComparison.safeParse(await c.req.json().catch(() => null));
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source comparison");
+    return c.json(await host.pluginService.compareSource(id, workspace, ref.data, c.req.raw.signal));
+  });
+  app.delete(Routes.pluginSourceImport, limitBody(1024), async (c) => {
     const { id, workspace } = pluginReader(c);
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source");
+    const ref = PluginImportTicket.pick({ handle: true, sourceDigest: true }).safeParse(
+      await c.req.json().catch(() => null),
+    );
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
+    host.pluginService.releaseSource(id, workspace, ref.data);
+    return c.json(true);
+  });
+  app.post(Routes.pluginSourceImport, limitBody(pluginBundleBytes), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
     if (!isJson(c)) return fail(c, 400, "invalid", "Invalid plugin source");
     const bytes = await c.req.arrayBuffer();
     let raw: string;
@@ -5199,8 +5228,8 @@ export function createApp(
     const { id, workspace } = pluginReader(c);
     return c.json(host.pluginService.draft(id, workspace, c.req.param("draft")));
   });
-  app.get("/api/plugins/proposals/:proposal", (c) => {
-    const { id, workspace } = pluginReader(c);
+  app.get("/api/plugins/proposals/:proposal", async (c) => {
+    const { id, workspace } = await runtimeReader(c);
     return c.json(host.pluginService.proposal(id, workspace, c.req.param("proposal"), true));
   });
   app.post("/api/plugins/drafts/:draft/blobs", limitBody(256 * 1024), async (c) => {
@@ -5212,6 +5241,7 @@ export function createApp(
     } catch {
       return fail(c, 400, "invalid", "Invalid UTF-8 plugin source");
     }
+    checkPluginSession(c);
     return c.json(host.pluginService.upload(id, workspace, c.req.param("draft"), source));
   });
   app.get(Routes.pluginChanges, (c) => {
@@ -8588,11 +8618,10 @@ export function createApp(
     if (!parsed.success)
       return fail(c, 400, "invalid_command", formatZodIssue(parsed.error, "Invalid command parameters"));
     const access = c.get("access");
-    if (
-      isPluginCommand(parsed.data) &&
-      (!access || access.externalPrincipal || !allowedWorkspace(c, host, parsed.data.workspaceId))
-    ) {
-      return fail(c, 403, "forbidden", "Workspace unavailable");
+    if (isPluginCommand(parsed.data)) {
+      if (!access || access.externalPrincipal || !allowedWorkspace(c, host, parsed.data.workspaceId))
+        return fail(c, 403, "forbidden", "Workspace unavailable");
+      checkPluginSession(c);
     }
     const cmdAuditMeta = {
       action: parsed.data.type,
@@ -9561,7 +9590,7 @@ export function createApp(
         let wake: (() => void) | undefined;
         let pending = true;
         const onChange = (changed: string) => {
-          if (changed !== workspace) return;
+          if (changed !== workspace && changed !== PLUGIN_HOME) return;
           pending = true;
           wake?.();
         };

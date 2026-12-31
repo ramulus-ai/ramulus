@@ -33,8 +33,10 @@ import { runWorkbenchCloudE2eeSync } from "../model/use-cloud-e2ee-sync.ts";
 import { useResolvedTheme } from "../model/use-resolved-theme.ts";
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
-import { pluginSourceLabel } from "../plugins/change-routes.ts";
+import { pluginSourceLabel, textActionLabel } from "../plugins/change-routes.ts";
+import { storeBuild } from "../plugins/channel.ts";
 import { pluginTitle } from "../plugins/PluginView.tsx";
+import { textActions } from "../plugins/text-actions.ts";
 import { openPlugin, usePluginList } from "../plugins/WorkspacePlugins.tsx";
 import { openCloudSignInDialog } from "../settings/host/CloudSignInDialog.tsx";
 import { SETTING_ITEMS, SETTING_PAGE_BY_ID, visibleSettingPages } from "../settings/registry.ts";
@@ -62,6 +64,7 @@ import {
   prefetchWorkspaceFile,
   preloadFileViewForPath,
 } from "../workbench/model/file-preload.ts";
+import { usePluginCommandWorkspace } from "../workbench/model/plugin-workspace.ts";
 import { useFormTier, useShell } from "./context.ts";
 import { windowCommands } from "./desktop-windows.tsx";
 import { getInputModality, triggerHaptic, useDeviceEnvironment } from "./environment.ts";
@@ -126,7 +129,8 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     const ui = api.ui.getState();
     return (focusKey && dest.tabs?.wsOf?.(focusKey, s, ui)) || ui.ws;
   });
-  const { target: pluginTarget, data: plugins, offline: pluginOffline } = usePluginList(ws || null);
+  const pluginWs = usePluginCommandWorkspace(ws || null);
+  const { target: pluginTarget, data: plugins, offline: pluginOffline } = usePluginList(pluginWs);
   const activeAgent = useMemo(() => {
     if (!focusKey || !focusKey.startsWith("agent:")) return null;
     const id = focusKey.slice(6);
@@ -653,7 +657,22 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         },
       },
     ];
-    if (ws && pluginTarget && plugins && !pluginOffline) {
+    if (pluginWs && pluginTarget && plugins && !pluginOffline) {
+      const revision = plugins.safeMode?.revision;
+      if (!storeBuild) {
+        for (const { item: plugin, actionId } of textActions(pluginTarget, plugins)) {
+          const label = pluginTitle(t, plugin.origin, plugin.title);
+          common.push({
+            group: "palette.groupCommands",
+            label,
+            sub: textActionLabel(t, plugin, actionId),
+            searchText: [t("library.section.plugins"), plugin.installationId, plugin.digest, actionId].join(" "),
+            icon: "puzzle",
+            run: () =>
+              void openPlugin(api.overlays, pluginWs, pluginTarget, plugin, label, revision, undefined, { actionId }),
+          });
+        }
+      }
       for (const plugin of plugins.items) {
         if (
           plugin.status !== "active" ||
@@ -662,33 +681,18 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         )
           continue;
         const label = pluginTitle(t, plugin.origin, plugin.title);
-        if (plugins.canManage && pluginTarget.operator && plugin.textActions?.length) {
-          for (const { actionId } of plugin.textActions) {
-            common.push({
-              group: "palette.groupCommands",
-              label,
-              sub: [
-                t("library.section.plugins"),
-                actionId,
-                plugin.digest.slice(0, 8),
-                plugin.installationId.slice(-6),
-              ].join(" · "),
-              searchText: actionId,
-              icon: "sparkles",
-              run: () =>
-                void openPlugin(api.overlays, ws, pluginTarget, plugin, label, plugins.safeMode?.revision, undefined, {
-                  actionId,
-                }),
-            });
-          }
-          if (plugin.actions.length === plugin.textActions.length) continue;
-        }
+        if (
+          plugin.textActions?.length &&
+          plugin.actions.every((id) => plugin.textActions?.some((a) => a.actionId === id))
+        )
+          continue;
         common.push({
           group: "palette.groupCommands",
           label,
-          sub: `${t("library.section.plugins")} · ${pluginSourceLabel(t, plugin)} · ${plugin.digest.slice(0, 8)}`,
+          sub: `${t("library.section.plugins")} · ${pluginSourceLabel(t, plugin)}`,
+          searchText: [plugin.installationId, plugin.digest, ...plugin.actions].join(" "),
           icon: "sparkles",
-          run: () => void openPlugin(api.overlays, ws, pluginTarget, plugin, label, plugins.safeMode?.revision),
+          run: () => void openPlugin(api.overlays, pluginWs, pluginTarget, plugin, label, revision),
         });
       }
     }
@@ -825,6 +829,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     appearance,
     ws,
     destCommands,
+    pluginWs,
     plugins,
     pluginTarget,
     pluginOffline,

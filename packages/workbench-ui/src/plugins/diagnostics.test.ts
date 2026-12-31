@@ -5,6 +5,7 @@ import { diagnosticFile, runOutcome } from "./diagnostics.ts";
 it("includes values only after opt-in and never exports identities, timestamps or rollback tokens", () => {
   const digest = "d".repeat(64);
   const data: PluginDetails = {
+    seq: 1,
     installation: {
       installationId: "local",
       workspaceId: "personal",
@@ -27,7 +28,7 @@ it("includes values only after opt-in and never exports identities, timestamps o
         generation: 1,
         digest,
         source: "state",
-        action: "open",
+        actions: ["open"],
         stateChange: { renamed: [{ from: "counter", to: "total" }], visible: [], hidden: [], review: "a".repeat(64) },
       },
     ],

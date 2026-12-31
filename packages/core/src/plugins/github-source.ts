@@ -58,7 +58,9 @@ export function samePluginGithubSource(a: PluginGithubOrigin, b: PluginGithubOri
     a.repositoryId === b.repositoryId &&
     a.ownerId === b.ownerId &&
     a.repository.toLowerCase() === b.repository.toLowerCase() &&
-    a.path === b.path
+    a.path === b.path &&
+    // An immutable author permalink cannot acquire a different set of bytes.
+    (a.kind !== "author" || a.commit !== b.commit || a.sourceDigest === b.sourceDigest)
   );
 }
 export const PluginGithubReview = z.discriminatedUnion("status", [

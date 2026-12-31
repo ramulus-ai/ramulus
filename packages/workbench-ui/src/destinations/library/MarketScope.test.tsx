@@ -9,10 +9,11 @@ import { webPlatform } from "../../platform.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import { ShellContext } from "../../shell/context.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
-import { OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
+import { OverlayLayer, OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
 import { LibraryPage } from "../LibraryViews.tsx";
 import { ComposioLoginWizard } from "./ConnectorsPanel.tsx";
 import { MarketView } from "./MarketView.tsx";
+import { PluginsSection } from "./PluginsSection.tsx";
 
 it("keeps Market installs private to the current workspace and Agent and clears manual choices on scope changes", async () => {
   const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -112,6 +113,124 @@ it("passes the selected plugin name when importing from a marketplace repository
     store.stop();
     client.dispose();
   }
+});
+
+async function withPluginView(
+  client: ReturnType<typeof createFixtureClient>,
+  view: "Library" | "Market",
+  check: (api: ShellApi) => Promise<void>,
+) {
+  const store = createHostStore(client, { treeCacheKey: null });
+  const ui = createUiStore(null);
+  ui.getState().set((s) => ({
+    filter: { ...s.filter, "library:marketKind": "plugins", "library:agentFilter": "codex", "library:scope": "global" },
+  }));
+  const api = { ui, host: store, platform: webPlatform(), overlays: { toast: vi.fn() } } as unknown as ShellApi;
+  try {
+    store.start();
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <HostProvider store={store}>
+          <UiContext.Provider value={ui}>
+            <ShellContext.Provider value={api}>
+              <OverlayProvider>
+                {view === "Market" ? (
+                  <MarketView nativeStatus={null} onAfterInstall={vi.fn()} />
+                ) : (
+                  <PluginsSection
+                    title="Plugins"
+                    lead=""
+                    nativeStatus={null}
+                    onOpenNativeSync={vi.fn()}
+                    onRefreshNative={vi.fn()}
+                  />
+                )}
+                <OverlayLayer />
+              </OverlayProvider>
+            </ShellContext.Provider>
+          </UiContext.Provider>
+        </HostProvider>
+      </I18nProvider>,
+    );
+    await check(api);
+  } finally {
+    cleanup();
+    store.stop();
+    client.dispose();
+  }
+}
+
+it("blocks blind legacy updates while preserving reviewed plugin updates", async () => {
+  const client = createFixtureClient({ script: false, latencyMs: 0 });
+  const legacy = (await client.libraryPluginsInstall?.({ source: "/legacy" }))?.installed[0];
+  if (!legacy) throw Error("Missing plugin fixture");
+  vi.spyOn(client, "libraryPlugins").mockResolvedValue([
+    legacy,
+    { ...legacy, name: "modern", title: "Modern", generation: 1 },
+  ]);
+  const update = vi.spyOn(client, "libraryPluginUpdate");
+  const version = "a".repeat(64);
+  const review = vi.fn<NonNullable<typeof client.libraryPluginChange>>(async (input) => ({
+    ...input,
+    version,
+    status: input.version ? "applied" : "preview",
+    before: "1.0.0",
+    after: "2.0.0",
+    disabled: false,
+    nativeSync: false,
+    bundleEdited: false,
+    changes: [],
+  }));
+  client.libraryPluginChange = review;
+  await withPluginView(client, "Library", async () => {
+    const [blocked, current] = await screen.findAllByRole<HTMLButtonElement>("button", { name: "Update" });
+    if (!blocked || !current) throw Error("Missing plugin update controls");
+    expect(blocked.disabled).toBe(true);
+    fireEvent.click(blocked);
+    expect(review).not.toHaveBeenCalled();
+    fireEvent.click(current);
+    const dialog = await screen.findByRole("dialog", { name: "Review update" });
+    expect(review).toHaveBeenCalledExactlyOnceWith({ name: "modern", action: "update" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update" }));
+    await waitFor(() =>
+      expect(review).toHaveBeenLastCalledWith({ name: "modern", action: "update", version, replaceLocal: false }),
+    );
+    expect(update).not.toHaveBeenCalled();
+  });
+});
+
+it.each(["Library", "Market"] as const)("protects existing plugins on %s import", async (view) => {
+  const client = createFixtureClient({ script: false, latencyMs: 0 });
+  const probe = await client.libraryPluginsProbe?.("/source");
+  const candidate = probe?.candidates[0];
+  if (!probe || !candidate) throw Error("Missing probe fixture");
+  vi.spyOn(client, "libraryPluginsProbe").mockResolvedValue({
+    ...probe,
+    candidates: [{ ...candidate, name: "older", title: "Already here", alreadyInstalled: true }, candidate],
+  });
+  const install = vi
+    .spyOn(client, "libraryPluginsInstall")
+    .mockResolvedValue({ installed: [], skipped: [candidate.name] });
+  await withPluginView(client, view, async (api) => {
+    fireEvent.click(screen.getByRole("button", { name: view === "Library" ? "Import plugin" : "From Git / Folder" }));
+    const source = await screen.findByRole("textbox", { name: /local plugin folder/ });
+    fireEvent.change(source, { target: { value: "/source" } });
+    fireEvent.click(screen.getByRole("button", { name: "Probe source" }));
+    const existing = await screen.findByRole<HTMLButtonElement>("checkbox", { name: /Already here/ });
+    expect(existing.disabled).toBe(true);
+    fireEvent.click(existing);
+    fireEvent.click(screen.getByRole("button", { name: "Install selected (1)" }));
+    await waitFor(() =>
+      expect(api.overlays.toast).toHaveBeenCalledWith(`${candidate.name} is already installed`, { kind: "info" }),
+    );
+    expect(install).toHaveBeenCalledOnce();
+    expect(install.mock.calls[0]?.[0]).toMatchObject({
+      source: "/source",
+      names: [candidate.name],
+      replaceExisting: false,
+    });
+  });
 });
 
 it("connects a Library gateway to the selected workspace Agent without adding Companion bindings", async () => {

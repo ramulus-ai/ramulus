@@ -42,7 +42,7 @@ import {
   useLibrarySettings,
 } from "./shared.tsx";
 import { useLibraryEntries, useTargetCatalog } from "./TargetSelection.tsx";
-import { rawLibraryId } from "./target-catalog.ts";
+import { pluginConflictHelp, rawLibraryId, unavailablePluginPin } from "./target-catalog.ts";
 
 const ALL_SYNC_KINDS: readonly LibrarySyncKind[] = ["instruction", "mcp", "skill", "hook", "profile"];
 
@@ -131,9 +131,11 @@ function inventoryItemPriority(group: AggregatedNativeItem): number {
  */
 export function NativeSyncModal({
   initialTab = "sync",
+  initialStatus,
   focusBuiltins = false,
   close,
 }: {
+  initialStatus?: NativeSyncStatus | null | undefined;
   initialTab?: "sync" | "conflicts" | "inventory" | undefined;
   focusBuiltins?: boolean | undefined;
   close: () => void;
@@ -147,7 +149,7 @@ export function NativeSyncModal({
   const mutation = useLibraryMutation(null);
 
   const [tab, setTab] = useState<"sync" | "conflicts" | "inventory">(initialTab);
-  const [status, setStatus] = useState<NativeSyncStatus | null>(null);
+  const [status, setStatus] = useState<NativeSyncStatus | null>(initialStatus ?? null);
   const [mcpRouterStatus, setMcpRouterStatus] = useState<McpRouterStatus | null>(null);
   const [cliStatus, setCliStatus] = useState<CliInstallStatus | null>(null);
   const [installingCli, setInstallingCli] = useState(false);
@@ -1057,7 +1059,9 @@ export function NativeSyncModal({
         {tab === "conflicts" ? (
           <div key="conflicts" className="lib-sync-stack lib-tab-panel">
             <h4 className="dsec">{t("library.nativeSync.conflictsTitle")}</h4>
-            {problems.length === 0 ? (
+            {!problems.length && loadingStatus ? (
+              <SurfacePending variant="lines" labelKey="library.loading" />
+            ) : !problems.length && statusError ? null : problems.length === 0 ? (
               <p className="empty-note">{t("library.nativeSync.noConflicts")}</p>
             ) : (
               <div className="lib-sync-stack">
@@ -1082,12 +1086,10 @@ export function NativeSyncModal({
                   if (pluginSkill) {
                     const shared = p.executor === "shared-agents";
                     const pins = p.skillIssue === "shared_revision";
-                    const agents =
-                      pins && p.affectedExecutors?.length
-                        ? new Intl.ListFormat(locale).format(
-                            p.affectedExecutors.map((id) => catalog.get(id)?.name ?? id),
-                          )
-                        : null;
+                    const unpin = unavailablePluginPin(p, entries);
+                    const agents = p.affectedExecutors?.length
+                      ? new Intl.ListFormat(locale).format(p.affectedExecutors.map((id) => catalog.get(id)?.name ?? id))
+                      : null;
                     const disabled = syncing || mutation.locked || loadingStatus || !!statusError;
                     return (
                       <div key={p.id} className="lib-conflict-card lib-plugin-conflict">
@@ -1098,21 +1100,17 @@ export function NativeSyncModal({
                             · <bdi>{p.name}</bdi>
                           </strong>
                           <span className="orch-pill is-warn">
-                            {pins ? t("plugins.sharedRevision") : problemCodeLabel(p.code, t)}
+                            {p.unavailableRevision
+                              ? t("library.revisions.pinned", { rev: p.unavailableRevision.toLocaleString(locale) })
+                              : pins
+                                ? t("plugins.sharedRevision")
+                                : problemCodeLabel(p.code, t)}
                           </span>
                         </div>
                         <code className="mono dim" title={p.path}>
                           {displayPath(p.path)}
                         </code>
-                        <p>
-                          {t(
-                            pins
-                              ? "plugins.sharedRevisionHelp"
-                              : p.code === "io_error"
-                                ? "library.protect.writeFailed"
-                                : "plugins.nativePreserved",
-                          )}
-                        </p>
+                        <p>{t(pluginConflictHelp(p))}</p>
                         <div className="acts">
                           {pins && p.sharedRevision && (
                             <button
@@ -1124,7 +1122,28 @@ export function NativeSyncModal({
                               {t("plugins.pinSharedRevision", { n: p.sharedRevision.toLocaleString(locale) })}
                             </button>
                           )}
-                          {!shared && !p.workspaceId && p.pluginSkill && (
+                          {unpin && (
+                            <button
+                              type="button"
+                              className="btn xs primary"
+                              disabled={disabled || !host.client.libraryNativeSyncRun}
+                              onClick={async () => {
+                                if (
+                                  await mutation.perform({
+                                    type: "library.target",
+                                    commandId: newCommandId(),
+                                    ...unpin,
+                                    enabled: true,
+                                  })
+                                ) {
+                                  await handleManualSync(p.id);
+                                }
+                              }}
+                            >
+                              {t("library.revisions.unpin")}
+                            </button>
+                          )}
+                          {!p.unavailableRevision && !shared && !p.workspaceId && p.pluginSkill && (
                             <button
                               type="button"
                               className="btn xs"
@@ -1136,7 +1155,7 @@ export function NativeSyncModal({
                           )}
                           <button
                             type="button"
-                            className={pins && p.sharedRevision ? "btn xs" : "btn xs primary"}
+                            className={unpin || (pins && p.sharedRevision) ? "btn xs" : "btn xs primary"}
                             disabled={disabled || !host.client.libraryNativeSyncRun}
                             onClick={() => void handleManualSync(p.id)}
                           >

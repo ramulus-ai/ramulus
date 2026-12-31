@@ -4,6 +4,7 @@ import { useVisibleHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
+import { useNow } from "../workbench/use-now.ts";
 import { type PluginTarget, sendPlugin, usePluginMutation } from "./connection.ts";
 import { PluginProblem } from "./PluginView.tsx";
 
@@ -11,13 +12,15 @@ export function SystemAccess({
   item,
   target,
   access,
-  serviceId,
+  actionId,
+  service,
   refresh,
 }: {
   item: PluginInstallation;
   target: PluginTarget;
   access: PluginSystemAccess | undefined;
-  serviceId?: string | undefined;
+  actionId: string;
+  service?: boolean;
   refresh: () => void;
 }) {
   const t = useT();
@@ -42,9 +45,10 @@ export function SystemAccess({
             item.title,
             target.workspaceName ?? item.workspaceId,
             item.digest.slice(0, 12),
+            access.loadFailed ? t("plugins.hostLoadFailed") : null,
             t("plugins.systemRisk", { principal }),
             members ? t("plugins.sharedWith", { members }) : null,
-            agent ? t("plugins.allowAgent") : null,
+            agent ? `${t("plugins.allowAgent")} · ${actionId}` : null,
           ]
             .filter(Boolean)
             .join(" · "),
@@ -58,6 +62,7 @@ export function SystemAccess({
         : [];
       const response = await sendPlugin(target, "plugin.host.trust", {
         workspaceId: target.workspaceId,
+        actionId,
         installationId: item.installationId,
         digest: item.digest,
         expectedGeneration: item.generation,
@@ -72,6 +77,11 @@ export function SystemAccess({
   const disabled = busy || !target.online;
   return (
     <div className="plugin-stack">
+      {access.loadFailed ? (
+        <div className="plugin-warning" role="status">
+          {t("plugins.hostLoadFailed")}
+        </div>
+      ) : null}
       <div className="plugin-line">
         <strong className="plugin-grow">{t("plugins.systemAccess")}</strong>
         <button type="button" className="btn sm" disabled={disabled} onClick={() => change(!trusted)}>
@@ -87,11 +97,17 @@ export function SystemAccess({
       </div>
       <div className="plugin-warning">{t("plugins.systemRisk", { principal })}</div>
       {members ? <div className="plugin-caption">{t("plugins.sharedWith", { members })}</div> : null}
-      {trusted && serviceId ? (
-        <ServiceControl item={item} target={target} serviceId={serviceId} access={access} refresh={refresh} />
+      {trusted && service ? (
+        <ServiceControl item={item} target={target} serviceId={actionId} access={access} refresh={refresh} />
       ) : null}
-      {trusted && !serviceId ? (
-        <AgentTools target={target} access={access} disabled={disabled} change={(agent) => change(true, agent)} />
+      {trusted && !service ? (
+        <AgentTools
+          target={target}
+          actionId={actionId}
+          access={access}
+          disabled={disabled}
+          change={(agent) => change(true, agent)}
+        />
       ) : null}
       {failure ? <PluginProblem reason={failure} refresh={refresh} /> : null}
     </div>
@@ -99,11 +115,13 @@ export function SystemAccess({
 }
 function AgentTools({
   target,
+  actionId,
   access,
   disabled,
   change,
 }: {
   target: PluginTarget;
+  actionId: string;
   access: PluginToolAccess;
   disabled: boolean;
   change: (agent: { id: string; title: string }) => void;
@@ -121,7 +139,14 @@ function AgentTools({
   const agents = [...new Set([...titles.keys()].filter((id) => candidates.has(id)).concat(access.agents))];
   if (!agents.length) return null;
   return (
-    <Disclosure variant="card" summary={t("plugins.allowAgent")}>
+    <Disclosure
+      variant="card"
+      summary={
+        <>
+          {t("plugins.allowAgent")} · <bdi>{actionId}</bdi>
+        </>
+      }
+    >
       <div className="plugin-stack">
         {agents.map((id) => {
           const title = titles.get(id) || id;
@@ -194,7 +219,13 @@ export function ToolAccess({
     });
   return (
     <>
-      <AgentTools target={target} access={access} disabled={busy || !target.online} change={change} />
+      <AgentTools
+        target={target}
+        actionId={actionId}
+        access={access}
+        disabled={busy || !target.online}
+        change={change}
+      />
       {failure ? <PluginProblem reason={failure} refresh={refresh} /> : null}
     </>
   );
@@ -220,6 +251,10 @@ function ServiceControl({
   const [minutes, choose] = useState(15);
   const stop = service?.state === "stopping";
   const unknown = !service && access.serviceIssue === "outcome_unknown";
+  const retryAt = !service && access.serviceIssue === "host_cooldown" ? access.serviceRetryAt : undefined;
+  const waiting = !!retryAt && retryAt > Date.now();
+  const now = useNow(waiting);
+  const paused = waiting && retryAt > now;
   const issueRunId = access.serviceIssueRunId;
   const expires = service && new Intl.DateTimeFormat(locale, { timeStyle: "short" }).format(service.expiresAt);
   const change = () =>
@@ -260,7 +295,9 @@ function ServiceControl({
     });
   return (
     <div className="plugin-stack plugin-service">
-      {!service && access.serviceIssue ? (
+      {paused ? (
+        <PluginProblem reason="host_cooldown" retryAt={retryAt} refresh={refresh} />
+      ) : !service && access.serviceIssue && access.serviceIssue !== "host_cooldown" ? (
         <>
           <PluginProblem
             reason={access.serviceIssue === "outcome_unknown" ? "service_unknown" : "service_interrupted"}
@@ -326,10 +363,18 @@ function ServiceControl({
             ))}
           </div>
         )}
-        <button type="button" className="btn sm" onClick={change} disabled={busy || !target.online || stop}>
+        <button type="button" className="btn sm" onClick={change} disabled={busy || !target.online || stop || paused}>
           {t(service ? "plugins.stopService" : "plugins.startService")}
         </button>
       </div>
+      {service?.worker ? (
+        <div className="plugin-caption num">
+          {t("plugins.serviceWorker", {
+            pid: String(service.worker.pid),
+            time: new Intl.DateTimeFormat(locale, { timeStyle: "medium" }).format(service.worker.lastActivityAt),
+          })}
+        </div>
+      ) : null}
       {failure ? <PluginProblem reason={failure} refresh={refresh} /> : null}
     </div>
   );

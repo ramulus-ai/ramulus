@@ -22,7 +22,7 @@
     color-mix(in srgb, var(--surface) var(--mob-status-mid, 28%), transparent) 54%,
     transparent
   );
-  /* Keep the floating 5-tab pill plump (~6.55:1 width-to-height, matching ~375–397dp Android
+  /* Keep the floating navigation pill plump (~6.55:1 width-to-height, matching ~375–397dp Android
      phones) across all portrait phone widths from 375pt iPhone SE/mini through 440pt Pro Max,
      instead of stretching into a flat 7.5:1 strip on wider displays. */
   --mob-bnav-h: clamp(56px, calc(min(420px, var(--vp-w, 100vw) - 16px) / 6.55), 64px);
@@ -3420,15 +3420,19 @@ button.mob-title-btn:active {
   overflow: hidden;
 }
 
-.mob-dest-grid > .mob-dest-tile:last-child:nth-child(odd) {
+:where(.mob-dest-grid) > .mob-dest-tile:where(:last-child:nth-child(odd)) {
   grid-column: 1 / -1;
   flex-direction: row;
   align-items: center;
   gap: 12px;
 }
 
-.mob-dest-grid > .mob-dest-tile:last-child:nth-child(odd) .mob-tile-head {
-  width: auto;
+:where(.mob-dest-grid) > .mob-dest-tile:where(:last-child:nth-child(odd)) .mob-tile-head {
+  display: contents;
+}
+:where(.mob-dest-grid) > .mob-dest-tile:where(:last-child:nth-child(odd)) .mob-tile-head > .i {
+  order: 1;
+  margin-inline-start: auto;
 }
 
 .mob-pref-card {
@@ -3889,7 +3893,7 @@ button.mob-title-btn:active {
     opacity var(--motion-feedback) var(--ease-standard);
 }
 
-/* The center action has its own circular selection. */
+/* Create has its own circular selection. */
 .mob-bnav:has(.mob-btab-create[aria-current="page"]) .mob-bnav-thumb {
   opacity: 0;
 }
@@ -5672,9 +5676,16 @@ button.mob-title-btn:active {
     padding: 3px;
   }
   .app[data-tier="mobile"] .mob-btab {
+    position: relative;
     flex-direction: row;
     gap: 5px;
     font-size: var(--text-caption);
+  }
+  /* Extend the 34px landscape targets vertically without overlapping neighboring tabs. */
+  .app[data-tier="mobile"] .mob-btab::after {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
   }
   .app[data-tier="mobile"] .mob-btab-ic {
     width: 18px;
@@ -5893,26 +5904,27 @@ button.mob-title-btn:active {
     .mob-more-hero .mob-guide-copy > small {
       display: none;
     }
+    /* Keep all five destinations in reach above the floating bar. */
     .mob-dest-deck {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(0, 1fr);
       gap: 8px;
     }
     .mob-plan-grid,
     .mob-dest-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
+      display: contents;
     }
     .mob-plan-tile,
     .mob-dest-tile {
-      padding: 10px;
-      gap: 6px;
-    }
-    .mob-dest-grid > .mob-dest-tile:last-child:nth-child(odd) {
       grid-column: auto;
       flex-direction: column;
       align-items: flex-start;
+      padding: 10px;
       gap: 6px;
+    }
+    .mob-dest-tile .mob-tile-head {
+      display: flex;
     }
     .mob-dest-copy > small,
     .mob-dest-tile > small {

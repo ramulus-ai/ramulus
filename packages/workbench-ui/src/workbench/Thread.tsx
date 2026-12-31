@@ -54,6 +54,7 @@ import {
   workbenchPerfEnd,
   workbenchPerfStart,
 } from "../perf-instrumentation.ts";
+import type { ReplyAction } from "../plugins/ReplyPlugins.tsx";
 import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { triggerHaptic } from "../shell/environment.ts";
@@ -215,6 +216,7 @@ export interface ThreadActions {
   openFile: (path: string, line?: number, opts?: FileOpenTargetOptions) => void;
   focusPin?: (att: AttachmentRef) => void;
   openDiff: (path: string, workspaceId?: string) => void;
+  textForReply?: ReplyAction | undefined;
   reviewChanges?: (paths: string[]) => void;
   workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
   answerPermission: (item: ItemOf<"permission_request">, optionId: string) => void;
@@ -574,6 +576,7 @@ type UserBubbleActions = Pick<
   | "copy"
   | "editAndResend"
   | "quoteMessage"
+  | "textForReply"
   | "forkFromTurn"
   | "forkSubtitleForTurn"
   | "copyContextUpToTurn"
@@ -676,11 +679,14 @@ function MessageMoreButton({
   // The answer already has a dedicated fork button.
   const fork = entry.k === "user" && committed && actions.forkFromTurn;
   const liveUsage = entry.k === "prose" && entry.foot?.computerLive && entry.foot.usage;
-  if (!quoteMessage && !device?.share && !copyContext && !restore && !fork && !liveUsage) return null;
+  const textForReply = entry.k === "prose" && entry.foot?.status === "completed" ? actions.textForReply : undefined;
+  if (!quoteMessage && !device?.share && !copyContext && !restore && !fork && !liveUsage && !textForReply) return null;
 
   const open = (ev: React.MouseEvent<HTMLButtonElement>) => {
     const items: MenuItem[] = [];
     if (quoteMessage) items.push({ label: t("msg.quoteReply"), icon: "reply", run: () => quoteMessage(text) });
+    const run = textForReply?.(entry.item);
+    if (run) items.push({ label: t("plugins.forText"), icon: "puzzle", run });
     if (device?.share) {
       items.push({
         label: t("msg.shareText"),

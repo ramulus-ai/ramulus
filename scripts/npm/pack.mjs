@@ -82,6 +82,7 @@ export function releaseAssets(dir, version, desktopSource) {
       pkg.version !== version ||
       pkg.bin?.["ramulus-host"] !== "./start.mjs" ||
       pkg.scripts ||
+      pkg.privatePlugins !== undefined ||
       pkg.private !== true ||
       pkg.publishConfig
     )
@@ -94,6 +95,7 @@ export function releaseAssets(dir, version, desktopSource) {
     for (const item of [
       "start.mjs",
       "host/main.mjs",
+      "host/build-manifest.json",
       "cli/main.mjs",
       "host/web/index.html",
       "host/supervisor.mjs",
@@ -101,6 +103,14 @@ export function releaseAssets(dir, version, desktopSource) {
     ]) {
       if (!files.has(`package/${item}`)) throw new Error(`Missing ${item} in Host archive`);
     }
+    // Check the final tarball independently of the outer npm manifest.
+    const build = JSON.parse(
+      execFileSync("tar", ["-xOzf", file.name, "package/host/build-manifest.json"], { cwd: dir, encoding: "utf8" }),
+    );
+    const pluginFiles =
+      /^package\/(?:plugin-runtime|host\/(?:plugin-registry|node_modules\/(?:@jitl|quickjs-emscripten-core|typescript|bun-types)))(?:\/|$)/i;
+    if (build.privatePlugins !== undefined || [...files].some((path) => pluginFiles.test(path)))
+      throw new Error("Private plugin resources in Host archive");
     seen.add(match[1]);
     const bytes = readFileSync(join(dir, file.name));
     assets.push({
@@ -116,6 +126,7 @@ export function releaseAssets(dir, version, desktopSource) {
 }
 
 export function distributionTarget(pkg) {
+  if (pkg.privatePlugins !== undefined) throw new Error("Local plugin builds cannot enter release packaging");
   if (/^(?:ramulus-ai|@ramulus-ai\/(?:sdk|relay|plugin-sdk|create-plugin))$/.test(pkg.name)) {
     if (!pkg.private && pkg.publishConfig?.access === "public") return "npm";
   } else if (/^@ramulus-ai\/host(?:-[a-z0-9-]+)?$/.test(pkg.name) && pkg.private === true && !pkg.publishConfig) {

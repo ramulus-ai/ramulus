@@ -5463,11 +5463,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     async command(type, input, commandId = newCommandId()) {
       const body = JSON.stringify({ ...input, type, commandId });
-      if (storeViews && type.startsWith("plugin.")) {
-        const { type: wireType, commandId: wireId, ...wire } = JSON.parse(body);
-        if (wireType !== type || wireId !== commandId || !storeViews.allows(type, wire))
-          throw new Error("unsupported_channel");
-      }
+      storeViews?.checkCommand(type, commandId, body);
       const { timeoutMs, longOp } = commandRequestBudget(type, input);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error("Host command timed out")), timeoutMs);

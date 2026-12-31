@@ -1,9 +1,14 @@
 import type { PluginCommand, PluginDraft, PluginDraftProgress, PluginProposal } from "@ramulus/core";
 import {
-  isPluginTextAction,
+  overwrittenPluginEdits,
+  type PluginEditReference,
+  type PluginSourceAccess,
   PluginSourceBundle,
+  type PluginSourceComparison,
   type PluginSourceOrigin,
   type PluginTextTrial,
+  pluginActionChanges,
+  pluginDependencyChanges,
   pluginSourceChanges,
   pluginSourceLimits,
   samePluginSource,
@@ -11,14 +16,14 @@ import {
 } from "@ramulus/core";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
-import { digestOf, sourceDigest } from "./build.ts";
+import { digestOf, sourceDigest, verifiedRevisionFiles } from "./build.ts";
 import { recordBuildPhase } from "./build-history.ts";
 import { type PluginCatalogService, type PluginPackage, pluginAction } from "./catalog.ts";
-import { type PluginActor, type PluginContext, pluginSessionPolicy, reject } from "./context.ts";
+import { type DraftCopyScope, type PluginActor, type PluginContext, pluginSessionPolicy, reject } from "./context.ts";
 import {
   checkRetainedData,
   hasPrivateState,
-  inspectPrivateState,
+  inspectInstallationState,
   retainedData,
   stateCompatible,
   upgradeState,
@@ -36,21 +41,29 @@ import {
   scriptPermissions,
   selectionActions,
   storeProgram,
+  textActions,
 } from "./scripts.ts";
-import { SourceTransfers } from "./source-transfers.ts";
-import { acceptTrustedUpdate, checkSystemTrust, updateReview } from "./system-trust.ts";
+import { type SourceLineage, SourceTransfers } from "./source-transfers.ts";
+import { acceptTrustedUpdate, checkSystemTrust, type StagedGroup, updateReview } from "./system-trust.ts";
 import type { ServiceLease, TrustedSwap, TrustedVersion } from "./trusted-runtime.ts";
 
 type DraftCommand<T extends PluginCommand["type"]> = Extract<PluginCommand, { type: T }>;
 type Compiled = Extract<PluginProgram, { script: unknown }> & {
   buildRef?: string;
+  sourceDigest?: string;
   ok: true;
   digest: string;
   lockDigest: string;
 };
 // Internal only. A pending repair must survive a restart or cancellation
 // without becoming permission to create a different build at the same revision.
-type StoredDraft = PluginDraft & { repairBuild?: string; transferred?: true; draftSession?: string };
+type StoredDraft = PluginDraft & {
+  sampleWorkspace?: string;
+  repairBuild?: string;
+  transferred?: true;
+  draftSession?: string;
+  registryRevision?: number;
+};
 const key = (id: string, revision: number) => `${id}.${revision}`;
 const bound = (id: string, blobId: string) => `${id}.${blobId}`;
 
@@ -103,14 +116,13 @@ function previewPackage(draft: PluginDraft, revision: number, result: Compiled):
     script: result.script,
     ...(result.buildRef ? { buildRef: result.buildRef } : {}),
     draftRevision: revision,
+    ...(result.sourceDigest ? { draftSourceDigest: result.sourceDigest } : {}),
     subjects: [],
   };
 }
 
-function textPreview(pkg: PluginPackage) {
-  const action = pkg.script?.actions[0];
-  if (!action || !isPluginTextAction(action) || action.input.kind !== "string" || pkg.script?.view) return {};
-  return { textPreview: { maxBytes: action.input.maxBytes ?? 16384 } };
+function canTrial(pkg: PluginPackage, actionId = primaryAction(pkg)) {
+  return textActions(pkg).some((a) => a.actionId === actionId);
 }
 const inProgress = (draft: PluginDraft) => ["queued", "checking", "building", "sampling"].includes(draft.status);
 
@@ -130,21 +142,27 @@ export class PluginDrafts {
     this.#catalog = catalog;
   }
 
-  #get(actor: PluginActor, workspace: string, id: string) {
+  #get(actor: PluginActor, workspace: string, id: string, options?: { compiled: true }) {
     const record = this.#ctx.repo.plugins.record(workspace, "draft", id);
-    if (!record || !this.#ctx.mayInspect(actor, record.owner) || !this.#ctx.mayReadDraft(actor, workspace, id))
-      reject("not_found");
+    if (!record || !this.#ctx.mayOpenDraft(actor, workspace, id, record.owner, options)) reject("not_found");
     return { draft: record.data as StoredDraft, owner: record.owner };
   }
   /** A ready checkpoint may have lost its derived bytes in a partial restore.
    * Check only the requested draft. Never build or start a guest on a read. */
   project(draft: StoredDraft, owner: string): PluginDraft {
-    const { repairBuild: _repair, transferred, draftSession, ...visible } = this.#inspect(draft, owner);
+    const {
+      sampleWorkspace: _sampleWorkspace,
+      repairBuild: _repair,
+      registryRevision: _index,
+      transferred,
+      draftSession,
+      ...visible
+    } = this.#inspect(draft, owner);
     const source = this.#ctx.options.resolve(owner, draft.workspaceId);
     if (
       visible.status === "ready" &&
       !transferred &&
-      visible.textPreview &&
+      visible.textActions?.some((a) => a.actionId === visible.previewAction) &&
       visible.scriptActions?.length === 1 &&
       source &&
       !source.upstream &&
@@ -179,7 +197,7 @@ export class PluginDrafts {
       runId: _run,
       previewRevision: _revision,
       previewDigest: _digest,
-      textPreview: _text,
+      textActions: _text,
       previewAction: _action,
       previewSource: _source,
       scriptActions: _script,
@@ -218,10 +236,14 @@ export class PluginDrafts {
     const { draft, owner } = this.#get(actor, workspace, id);
     return this.project(draft, owner);
   }
-  list(actor: PluginActor, workspace: string) {
-    const items = this.#ctx.repo.plugins
-      .draftSummaries(workspace, actor.id)
+  #summaries(actor: PluginActor, workspace: string, owner: string) {
+    const rows = this.#ctx.repo.plugins
+      .draftSummaries(workspace, owner)
       .filter((row) => this.#ctx.mayReadDraft(actor, workspace, row.draftId));
+    return actor.kind === "operator" ? rows : rows.map(({ sourceCredit: _credit, ...row }) => row);
+  }
+  list(actor: PluginActor, workspace: string) {
+    const items = this.#summaries(actor, workspace, actor.id);
     return { items, seq: this.#ctx.changes(actor.id, workspace, -1).seq };
   }
   #revisionSnapshot(actor: PluginActor, workspace: string, id: string, revision: number) {
@@ -230,15 +252,9 @@ export class PluginDrafts {
     const row = this.#ctx.repo.plugins.record(workspace, "revision", key(id, revision));
     if (!row || row.owner !== owner) reject("not_found");
     const snapshot = row.data as PluginDraft;
-    if (
-      snapshot.workspaceId !== workspace ||
-      snapshot.draftId !== id ||
-      snapshot.revision !== revision ||
-      !validPluginPaths(snapshot.files.map((file) => file.path)) ||
-      sourceDigest(snapshot.files) !== snapshot.sourceDigest
-    )
-      reject("digest_mismatch");
-    return { owner, files: snapshot.files };
+    const files = verifiedRevisionFiles(snapshot, workspace, id, revision);
+    if (!files) reject("digest_mismatch");
+    return { owner, files, provenance: snapshot.provenance };
   }
   revision(actor: PluginActor, workspace: string, id: string, revision: number, path?: string) {
     const { owner, files } = this.#revisionSnapshot(actor, workspace, id, revision);
@@ -295,36 +311,94 @@ export class PluginDrafts {
   prepareGithub(actor: PluginActor, workspace: string, link: string, signal: AbortSignal) {
     return this.#transfers.github(actor, workspace, link, signal);
   }
+  /** A comparison uses a compiler slot, never a sample, guest or Bun. The
+   * temporary build is not cached or recorded as a successful checkpoint. */
+  async compareSource(
+    actor: PluginActor,
+    workspace: string,
+    ref: PluginSourceComparison,
+    signal: AbortSignal,
+  ): Promise<PluginSourceAccess> {
+    const { draftId, revision, baseDigest, sourceDigest } = ref;
+    const checked = () => {
+      const current = this.#ctx.actor(actor.id, workspace, "approve");
+      if (current.session !== actor.session) reject("scope_changed");
+      const pending = this.#transfers.inspect(current, workspace, ref);
+      const { draft, owner, pkg } = this.#compiled(current, workspace, draftId, revision);
+      if (
+        owner !== current.id ||
+        draft.revision !== revision ||
+        draft.previewRevision !== revision ||
+        draft.sourceDigest !== baseDigest ||
+        pkg.draftSourceDigest !== baseDigest ||
+        draft.previewDigest !== pkg.installation.digest ||
+        !pkg.script ||
+        !draft.sourceOrigin ||
+        !samePluginSource(draft.sourceOrigin, pending.origin)
+      )
+        reject("draft_conflict");
+      return { ...pending, actions: pkg.script.actions };
+    };
+    signal.throwIfAborted();
+    if (this.#closed || this.#building.size >= 2 || this.#building.has(draftId)) reject("quota_exceeded");
+    const saved = checked();
+    const job = new AbortController();
+    const deadline = AbortSignal.timeout(15000);
+    const active = AbortSignal.any([signal, job.signal, saved.signal, deadline]);
+    const checkAbort = () => {
+      signal.throwIfAborted();
+      if (saved.signal.aborted) reject("consent_expired");
+      if (deadline.aborted) reject("runner_timeout");
+      if (job.signal.aborted || this.#closed) reject("interrupted");
+    };
+    this.#building.set(draftId, job);
+    try {
+      const files = new Map(saved.bundle.files.map(({ path, source }) => [path, source]));
+      const result = await this.#ctx.options.build(files, active);
+      checkAbort();
+      if (!result.ok) reject(result.diagnostic.code);
+      const current = checked();
+      if (current.bundle !== saved.bundle || result.digest !== programDigest(result)) reject("digest_mismatch");
+      return {
+        draftId,
+        revision,
+        baseDigest,
+        sourceDigest,
+        actions: pluginActionChanges(current.actions, result.script.actions),
+      };
+    } catch (error) {
+      checkAbort();
+      throw error;
+    } finally {
+      this.#building.delete(draftId);
+      this.#drain();
+    }
+  }
+  releaseSource(actor: PluginActor, workspace: string, ticket: Parameters<SourceTransfers["release"]>[2]) {
+    this.#transfers.release(actor, workspace, ticket);
+  }
   prepareSource(actor: PluginActor, workspace: string, raw: string) {
     return this.#transfers.prepare(actor, workspace, raw);
   }
   importSource(actor: PluginActor, cmd: DraftCommand<"plugin.draft.import">, checked?: PluginSourceOrigin) {
-    const { data, origin } = this.#transfers.take(actor, cmd, checked);
-    return this.importVerified(actor, cmd, data, origin);
+    const { data, lineage } = this.#transfers.take(actor, cmd, checked);
+    return this.importVerified(actor, cmd, data, lineage);
   }
   importVerified(
     actor: PluginActor,
     cmd: Pick<DraftCommand<"plugin.draft.import">, "workspaceId" | "commandId" | "replace">,
     bundle: PluginSourceBundle,
-    origin?: PluginSourceOrigin,
+    lineage?: SourceLineage,
   ) {
     const data = this.#transfers.verify(bundle);
+    const origin = lineage?.origin;
+    if (lineage && lineage.provenance.sourceDigest !== data.sourceDigest) reject("digest_mismatch");
     const { workspaceId, commandId } = cmd;
     const base = cmd.replace;
     // A reviewed update replaces the whole source tree, without implicitly
     // activating it or adopting the sender's identity, settings or permissions.
     const current = base ? this.#get(actor, workspaceId, base.draftId) : undefined;
     if (base && current) {
-      if (origin) {
-        const from = current.draft.sourceOrigin;
-        if (
-          !from ||
-          !samePluginSource(origin, from) ||
-          origin.sourceDigest === from.sourceDigest ||
-          from.sourceDigest !== this.exportSource(actor, workspaceId, base.draftId, from.revision).sourceDigest
-        )
-          reject("draft_conflict");
-      }
       if (current.owner !== actor.id) reject("permission_denied");
       if (
         current.draft.revision !== base.revision ||
@@ -332,6 +406,16 @@ export class PluginDrafts {
         data.sourceDigest === base.sourceDigest
       )
         reject("draft_conflict");
+      if (origin) {
+        const from = current.draft.sourceOrigin;
+        if (!from || !samePluginSource(origin, from) || origin.sourceDigest === from.sourceDigest)
+          reject("draft_conflict");
+        const original = this.exportSource(actor, workspaceId, base.draftId, from.revision);
+        if (from.sourceDigest !== original.sourceDigest) reject("draft_conflict");
+        const overwritten = overwrittenPluginEdits(original.files, current.draft.files, data.files);
+        if (base.reviewedBaseline !== (overwritten.length ? original.sourceDigest : undefined))
+          reject("draft_conflict");
+      } else if (base.reviewedBaseline || lineage?.provenance.kind === "registry") reject("draft_conflict");
     }
     const draftId =
       base?.draftId ??
@@ -357,8 +441,11 @@ export class PluginDrafts {
         files,
         deletes,
       },
-      true,
-      origin,
+      // Applying an Agent edit or a private backup to a derived draft
+      // preserves the original credit and the digest used to compare edits.
+      lineage?.provenance.kind === "sync" && current?.draft.provenance && current.draft.provenance.kind !== "sync"
+        ? {}
+        : (lineage ?? {}),
     );
   }
 
@@ -391,7 +478,7 @@ export class PluginDrafts {
       | { id: string; recent?: string[] }
       | undefined;
     const order = new Map((activity?.recent ?? (activity ? [activity.id] : [])).map((id, i) => [id, i]));
-    const items = this.#ctx.repo.plugins.draftSummaries(workspace, owner);
+    const items = this.#summaries(actor, workspace, owner);
     items.sort((a, b) => (order.get(a.draftId) ?? 100) - (order.get(b.draftId) ?? 100));
     return { items, seq: this.#ctx.changesFor(actor, workspace, -1).seq };
   }
@@ -403,12 +490,28 @@ export class PluginDrafts {
     changes?: Parameters<typeof recordBuildPhase>[3],
     detail?: PluginDraftProgress["detail"],
   ) {
-    const prior = this.#ctx.repo.plugins.record(draft.workspaceId, "draft", draft.draftId);
-    const previous = prior?.owner === owner ? (prior.data as PluginDraft) : undefined;
+    const prior = this.#ctx.repo.plugins.draftHead(draft.draftId);
+    const previous = prior?.owner === owner ? (prior.data as StoredDraft) : undefined;
     const next = withDraftProgress(draft, previous, detail);
     const { workspaceId: workspace, draftId: id, revision, status } = next;
+    // A save from another workspace intentionally arrives without a run ID.
+    // Preserve the exact prior sample in storage only, never on the new job.
+    const retained =
+      previous?.runId &&
+      previous.previewRevision &&
+      previous.previewRevision === next.previewRevision &&
+      previous.previewDigest &&
+      previous.previewDigest === next.previewDigest
+        ? { runId: previous.runId, sampleWorkspace: previous.sampleWorkspace ?? previous.workspaceId }
+        : undefined;
     recordBuildPhase(this.#ctx, owner, next, changes);
-    this.#ctx.repo.plugins.saveRecord({ workspace, owner, kind: "draft", id, data: next });
+    this.#ctx.repo.plugins.saveRecord({
+      workspace,
+      owner,
+      kind: "draft",
+      id,
+      data: !next.runId && retained ? { ...next, ...retained } : next,
+    });
     if (commandId && owner.startsWith("agent:")) {
       this.#trackActivity(workspace, owner, id);
     }
@@ -420,24 +523,29 @@ export class PluginDrafts {
       status,
       ...(commandId ? { commandId } : {}),
     });
+    return retained;
   }
 
   create(actor: PluginActor, cmd: DraftCommand<"plugin.draft.create">) {
-    if (this.#ctx.repo.plugins.countDrafts(cmd.workspaceId, actor.id) >= 100) reject("quota_exceeded");
+    return this.#create(actor.id, cmd, actor.upstream ? actor.delegation : undefined);
+  }
+
+  #create(owner: string, cmd: DraftCommand<"plugin.draft.create">, scope?: string | DraftCopyScope) {
+    if (this.#ctx.repo.plugins.countDrafts(cmd.workspaceId, owner) >= 100) reject("quota_exceeded");
     const draftId = newId("pd");
-    if (actor.upstream)
+    if (scope)
       this.#ctx.repo.plugins.saveRecord(
         {
           workspace: cmd.workspaceId,
           id: draftId,
           kind: "draftScope",
-          owner: actor.id,
-          data: actor.delegation,
+          owner,
+          data: scope,
         },
         true,
       );
     this.#save(
-      actor.id,
+      owner,
       { workspaceId: cmd.workspaceId, draftId, revision: 0, title: cmd.title, status: "editing", files: [] },
       cmd.commandId,
     );
@@ -450,7 +558,10 @@ export class PluginDrafts {
     const expected = cmd.agentId === undefined ? actor.id : this.#ctx.conversationOwner(actor, workspace, cmd.agentId);
     if (actor.kind !== "operator" || expected !== owner) reject("permission_denied");
     if (draft.revision !== revision) reject("draft_conflict");
-    const delegated = !!this.#ctx.repo.plugins.record(workspace, "draftScope", id);
+    const installed = this.#ctx.repo.plugins.record(workspace, "installation", id)?.data as PluginPackage | undefined;
+    if (installed?.installation.status === "removed" && this.#ctx.repo.plugins.totalDataBytes(id))
+      reject("retained_data_exists");
+    const scope = this.#ctx.repo.plugins.record(workspace, "draftScope", id);
     this.#ctx.repo.plugins.deleteDraft(workspace, owner, id, this.#ctx.now());
     for (const row of this.#ctx.repo.plugins.records("sync", workspace))
       if (row.owner === owner && row.id.endsWith(["", id].join("/")))
@@ -460,16 +571,21 @@ export class PluginDrafts {
     this.#ctx.repo.afterCommit(() => {
       this.#queue.delete(id);
       this.#building.get(id)?.abort();
-      this.#ctx.options.build.close?.(workspace, id);
+      this.#ctx.options.build.clear?.(workspace, id);
     });
-    this.#ctx.notify(owner, {
-      workspaceId: workspace,
-      type: "plugin.access.changed",
-      resourceId: delegated ? "workspace" : id,
-      revision,
-      status: "revoked",
-      commandId,
-    });
+    this.#ctx.notify(
+      owner,
+      {
+        workspaceId: workspace,
+        type: "plugin.access.changed",
+        resourceId: scope ? "workspace" : id,
+        revision,
+        status: "revoked",
+        commandId,
+      },
+      true,
+      typeof scope?.data === "object" ? actor.id : undefined,
+    );
     return { draftId: id };
   }
 
@@ -507,13 +623,12 @@ export class PluginDrafts {
   checkpoint(
     actor: PluginActor,
     cmd: DraftCommand<"plugin.draft.checkpoint">,
-    transferred = false,
-    origin?: PluginSourceOrigin,
+    transfer?: Partial<SourceLineage> & { recipient?: string },
   ) {
     const { workspaceId: workspace, draftId: id } = cmd;
     if (this.#ctx.safety(workspace).enabled) reject("permission_denied");
     const { draft, owner } = this.#get(actor, workspace, id);
-    if (owner !== actor.id) reject("permission_denied");
+    if (owner !== (transfer?.recipient ?? actor.id)) reject("permission_denied");
     if (draft.revision !== cmd.baseRevision) reject("draft_conflict");
     // Recheck inside the checkpoint transaction. A restore can reuse a
     // revision between the author's last read and the final upload.
@@ -550,8 +665,13 @@ export class PluginDrafts {
     const digest = sourceDigest(nextFiles);
     const buildId = newId("pb");
     const next: StoredDraft = { ...draft, revision, files: nextFiles, buildId, sourceDigest: digest, status: "queued" };
-    if (transferred) next.transferred = true;
-    if (origin) next.sourceOrigin = { ...origin, revision };
+    if (transfer) next.transferred = true;
+    if (transfer?.origin) {
+      next.sourceOrigin = { ...transfer.origin, revision };
+      if (transfer.registryRevision) next.registryRevision = transfer.registryRevision;
+      else delete next.registryRevision;
+    }
+    if (transfer?.provenance) next.provenance = transfer.provenance;
     if (actor.kind === "agent") next.draftSession = digestOf(actor.session);
     delete next.diagnostic;
     delete next.retainedRevisions;
@@ -577,15 +697,141 @@ export class PluginDrafts {
     return { draftId: id, revision: String(revision), sourceDigest: digest, buildId };
   }
 
+  /** Only the fresh Agent admitted in the same operator transaction receives
+   * this snapshot. Never impersonate a live Agent or delegate the original. */
+  startCopy(actor: PluginActor, reference: PluginEditReference, agentId: string, commandId: string) {
+    const { workspaceId, draftId, revision, hostId, dataEpoch } = reference;
+    const { repo, options } = this.#ctx;
+    if (!options.verifySource) reject("unsupported_channel");
+    const agent = repo.agent(agentId);
+    if (
+      actor.kind !== "operator" ||
+      !agent ||
+      agent.workspaceId !== workspaceId ||
+      agent.archived ||
+      agent.nativeSubagent ||
+      agent.spawnedByAgentId ||
+      agent.scopeFence ||
+      agent.permissionMode === "read-only"
+    )
+      reject("permission_denied");
+    const { draft, owner } = this.#get(actor, workspaceId, draftId);
+    if (owner !== actor.id) reject("permission_denied");
+    if (
+      hostId !== options.hostId ||
+      dataEpoch !== options.dataEpoch ||
+      draft.revision !== revision ||
+      draft.sourceDigest !== reference.sourceDigest ||
+      sourceDigest(draft.files) !== reference.sourceDigest
+    )
+      reject("draft_conflict");
+    return this.#copy(
+      actor,
+      { type: "plugin.draft.fork", workspaceId, commandId, draftId, revision, title: draft.title },
+      { owner: `agent:${agentId}`, scope: { operator: actor.id, original: reference } },
+    );
+  }
+
+  /** Reuse verified import and checkpoint rules inside one transaction. No
+   * client upload, additional trust or activation is needed for a source edit. */
+  applyCopy(actor: PluginActor, cmd: DraftCommand<"plugin.draft.applyCopy">) {
+    const { workspaceId: workspace, draftId: id, revision, original } = cmd;
+    const { draft, owner } = this.#get(actor, workspace, id);
+    const store = this.#ctx.repo.plugins;
+    const scope = store.record(workspace, "draftScope", id);
+    const copy = scope?.data as DraftCopyScope | undefined;
+    if (
+      actor.kind !== "operator" ||
+      !owner.startsWith("agent:") ||
+      scope?.owner !== owner ||
+      !copy?.original ||
+      copy.operator !== actor.id ||
+      original.workspaceId !== workspace ||
+      copy.original.draftId !== original.draftId ||
+      copy.original.workspaceId !== workspace
+    )
+      reject("permission_denied");
+    if (
+      copy.original.hostId !== original.hostId ||
+      copy.original.dataEpoch !== original.dataEpoch ||
+      copy.original.revision !== original.revision ||
+      copy.original.sourceDigest !== original.sourceDigest ||
+      draft.revision !== revision ||
+      draft.sourceDigest !== cmd.sourceDigest ||
+      (draft.status !== "ready" && draft.status !== "proposed") ||
+      draft.previewRevision !== revision
+    )
+      reject("draft_conflict");
+    const incoming = this.exportSource(actor, workspace, id, revision);
+    if (incoming.sourceDigest !== cmd.sourceDigest) reject("digest_mismatch");
+    const result = this.importVerified(
+      actor,
+      { workspaceId: workspace, commandId: cmd.commandId, replace: original },
+      incoming,
+    );
+    // Further edits in this conversation compare against the last accepted
+    // version. Changes made elsewhere still require conflict resolution.
+    store.saveRecord({
+      workspace,
+      owner,
+      kind: "draftScope",
+      id,
+      data: {
+        operator: actor.id,
+        original: { ...original, revision: Number(result.revision), sourceDigest: result.sourceDigest },
+      } satisfies DraftCopyScope,
+    });
+    this.#ctx.notify(owner, {
+      type: "plugin.draft.changed",
+      workspaceId: workspace,
+      resourceId: id,
+      revision,
+      status: draft.status,
+    });
+    return result;
+  }
+
   fork(actor: PluginActor, cmd: DraftCommand<"plugin.draft.fork">) {
+    const { installed, workspaceId, draftId, revision } = cmd;
+    if (installed) {
+      const pkg = this.#catalog.lookup(actor, workspaceId, draftId);
+      if (actor.kind !== "operator" || this.#ctx.repo.plugins.stateLocked(workspaceId, draftId))
+        reject("permission_denied");
+      const { generation, digest } = pkg.installation;
+      if (generation !== installed.expectedGeneration || digest !== installed.digest) reject("generation_conflict");
+      const source = this.#catalog.authoring(actor, pkg)?.installed;
+      if (!source) reject("not_found");
+      if (source.revision !== revision || source.sourceDigest !== installed.sourceDigest) reject("digest_mismatch");
+    }
+    return this.#copy(actor, cmd);
+  }
+
+  #copy(
+    actor: PluginActor,
+    cmd: DraftCommand<"plugin.draft.fork">,
+    destination?: { owner: string; scope: DraftCopyScope },
+  ) {
     const { workspaceId: workspace, draftId, revision, title, commandId } = cmd;
-    const { owner, files } = this.#revisionSnapshot(actor, workspace, draftId, revision);
-    const copy = this.create(actor, { type: "plugin.draft.create", workspaceId: workspace, title, commandId });
+    const { owner, files, provenance } = this.#revisionSnapshot(actor, workspace, draftId, revision);
+    // Forking a conversation copy into an unrestricted Agent draft would
+    // let a later operator read it after taking over the conversation.
+    if (
+      actor.kind === "agent" &&
+      typeof this.#ctx.repo.plugins.record(workspace, "draftScope", draftId)?.data === "object"
+    )
+      reject("permission_denied");
+    if (destination && sourceDigest(files) !== destination.scope.original.sourceDigest) reject("digest_mismatch");
+    const recipient = destination?.owner ?? actor.id;
+    const copy = this.#create(
+      recipient,
+      { type: "plugin.draft.create", workspaceId: workspace, title, commandId },
+      destination?.scope ?? (actor.upstream ? actor.delegation : undefined),
+    );
     for (const { blobId } of files) {
       const source = this.#ctx.repo.plugins.record(workspace, "source", bound(draftId, blobId));
       if (source?.owner !== owner || typeof source.data !== "string" || digestOf(source.data) !== blobId)
         reject("digest_mismatch");
-      this.#putSource(actor.id, workspace, copy.draftId, source.data);
+      this.#putSource(recipient, workspace, copy.draftId, source.data);
     }
     if (!files.length) return copy;
     return this.checkpoint(
@@ -599,7 +845,7 @@ export class PluginDrafts {
         files,
         deletes: [],
       },
-      true,
+      { recipient, ...(provenance ? { provenance } : {}) },
     );
   }
 
@@ -719,6 +965,15 @@ export class PluginDrafts {
         if (bytes > pluginSourceLimits.bytes) return fail({ code: "quota_exceeded", retry: "edit" });
         files.set(path, record.data);
       }
+      // Save and publish the checkpoint before the first cold probe. Draft
+      // progress and cancellation remain usable even during qualification.
+      const qualification = this.#ctx.prepareRuntime();
+      if (qualification) {
+        await qualification;
+        if (!current()) return;
+        if (!authorized()) return fail({ code: "scope_changed", retry: "reauthorize" });
+        if (!this.#ctx.options.scripts) return fail({ code: "isolation_unavailable", retry: "refresh" });
+      }
       if (!current()) return;
       this.#ctx.repo.write(() => this.#save(owner, { ...draft, status: "building" }, undefined, undefined, "types"));
       const store = this.#ctx.repo.plugins;
@@ -736,12 +991,8 @@ export class PluginDrafts {
         const snapshot = row?.data as PluginDraft | undefined;
         return (
           row?.owner === owner &&
-          snapshot?.draftId === id &&
-          snapshot.workspaceId === workspace &&
-          snapshot.revision === revision &&
-          snapshot.sourceDigest === draft.sourceDigest &&
-          Array.isArray(snapshot.files) &&
-          sourceDigest(snapshot.files) === draft.sourceDigest &&
+          !!draft.sourceDigest &&
+          !!verifiedRevisionFiles(snapshot, workspace, id, revision, draft.sourceDigest) &&
           JSON.stringify(store.record(workspace, "build", revisionId)) === JSON.stringify(existing)
         );
       };
@@ -782,12 +1033,13 @@ export class PluginDrafts {
       this.#ctx.repo.write(() => {
         if (!current()) return;
         if (!canRepair()) reject("digest_mismatch");
-        this.#save(owner, { ...draft, status: "sampling" }, undefined, undefined, "finalizing");
+        const previous = this.#save(owner, { ...draft, status: "sampling" }, undefined, undefined, "finalizing");
         storeProgram(this.#ctx.repo.plugins, workspace, id, owner, result.script, result.program, this.#ctx.now());
-        const { runId } = this.#runs.sample(sample, pkg, draft.runId, prepared);
+        const { runId } = this.#runs.sample(sample, pkg, previous, prepared);
         const built: Compiled = {
           ok: true,
           digest: result.digest,
+          sourceDigest: sourceDigest(draft.files),
           lockDigest: result.lockDigest,
           script: result.script,
         };
@@ -805,7 +1057,7 @@ export class PluginDrafts {
         const {
           repairBuild: _repair,
           actionPermissions: _grants,
-          textPreview: _text,
+          textActions: _text,
           scriptActions: _previous,
           selectionActions: _selection,
           previewSource: _source,
@@ -821,7 +1073,7 @@ export class PluginDrafts {
           previewRevision: revision,
           previewDigest: result.digest,
           previewAction: primaryAction(pkg),
-          ...textPreview(pkg),
+          textActions: textActions(pkg),
           previewSource: programSource(pkg, [primaryAction(pkg)]),
           lockDigest: result.lockDigest,
         });
@@ -866,7 +1118,7 @@ export class PluginDrafts {
   }
 
   #compiled(actor: PluginActor, workspace: string, id: string, revision: number, activation = false) {
-    const { draft, owner } = this.#get(actor, workspace, id);
+    const { draft, owner } = this.#get(actor, workspace, id, { compiled: true });
     const record = this.#ctx.repo.plugins.record(workspace, "build", key(id, revision));
     if (!record || record.owner !== owner) reject("not_found");
     const result = record.data as Compiled;
@@ -887,8 +1139,7 @@ export class PluginDrafts {
         draft.previewRevision !== revision ||
         draft.previewDigest !== digest ||
         pkg.installation.digest !== digest ||
-        primaryAction(pkg) !== actionId ||
-        !textPreview(pkg).textPreview
+        !canTrial(pkg, actionId)
       )
         reject("scope_changed");
       return pkg;
@@ -897,12 +1148,37 @@ export class PluginDrafts {
   }
   preview(actor: PluginActor, cmd: DraftCommand<"plugin.preview.start">) {
     const { workspaceId, draftId, revision } = cmd;
-    const { pkg } = this.#compiled(actor, workspaceId, draftId, revision);
-    // A separate CLI or comparison trial must never retire the conversation's
-    // last good view. Only a successful replacement checkpoint may do so.
+    const { pkg, draft, owner } = this.#compiled(actor, workspaceId, draftId, revision);
+    // Ordinary comparison runs stay separate. After expiry or Host restart
+    // only the operator can restore the card, using its original synthetic input.
+    if (cmd.resumeRunId) {
+      if (inProgress(draft)) reject("draft_conflict");
+      if (
+        actor.kind !== "operator" ||
+        cmd.mode !== "sample" ||
+        cmd.actionId !== undefined ||
+        cmd.input !== undefined ||
+        draft.runId !== cmd.resumeRunId ||
+        draft.previewRevision !== revision ||
+        draft.previewDigest !== pkg.installation.digest ||
+        !canTrial(pkg)
+      )
+        reject("scope_changed");
+      const previous = this.#runs.inspect(actor, workspaceId, cmd.resumeRunId);
+      if (
+        previous.installationId !== draftId ||
+        previous.mode !== "sample" ||
+        previous.generation !== revision ||
+        previous.actionId !== draft.previewAction ||
+        previous.status === "running" ||
+        previous.status === "queued" ||
+        previous.result !== undefined
+      )
+        reject("draft_conflict");
+    }
     const actionId = cmd.actionId ?? primaryAction(pkg);
     const action = pluginAction(pkg, actionId);
-    return this.#runs.invoke(
+    const result = this.#runs.invoke(
       actor,
       pkg,
       {
@@ -915,8 +1191,10 @@ export class PluginDrafts {
         input: cmd.input === undefined ? sampleInput(action) : cmd.input,
         resourceRefs: [],
       },
-      { preview: cmd.mode },
+      { preview: cmd.mode, defaultSample: cmd.actionId === undefined && cmd.input === undefined },
     );
+    if (cmd.resumeRunId) this.#save(owner, { ...draft, runId: result.runId });
+    return result;
   }
 
   // Confirm the exact preview in a single operator transaction. Reuse the
@@ -929,12 +1207,12 @@ export class PluginDrafts {
       !this.project(draft, owner).quickKeep ||
       draft.revision !== revision ||
       draft.previewRevision !== revision ||
-      draft.runId !== runId ||
+      (draft.runId ? draft.runId !== runId : owner !== actor.id || !this.#runs.ownsDefaultSample(actor, pkg, runId)) ||
       draft.previewDigest !== digest ||
       !pkg.script ||
       pkg.script.actions.length !== 1 ||
       pkg.script.state ||
-      !textPreview(pkg).textPreview ||
+      !canTrial(pkg) ||
       this.#catalog.initialGeneration(workspaceId, draftId, actor.id) !== 0
     )
       reject("consent_expired");
@@ -1026,21 +1304,47 @@ export class PluginDrafts {
       );
       if (systemReview) proposal = { ...proposal, systemReview };
     }
+    if (actor.kind !== "operator" || proposal.entry !== "script") return proposal;
     if (
-      actor.kind !== "operator" ||
-      !current ||
-      !current.subjects.includes(actor.id) ||
-      current.installation.generation !== proposal.expectedGeneration ||
-      current.installation.status === "removed" ||
-      !hasPrivateState(current) ||
-      !proposal.capabilities?.includes("state.read")
+      current &&
+      (!current.subjects.includes(actor.id) || current.installation.generation !== proposal.expectedGeneration)
     )
       return proposal;
     try {
       const { pkg } = this.#compiled(actor, proposal.workspaceId, proposal.draftId, proposal.revision);
-      if (pkg.installation.digest !== proposal.digest) return proposal;
+      if (pkg.installation.digest !== proposal.digest || !pkg.script) return proposal;
       pkg.installation.actions = proposal.requestedActions;
-      if (!hasPrivateState(pkg)) return proposal;
+      // Compare only the two exact selections. A newer draft, unselected action or
+      // an old grant in another workspace cannot stand in for either side.
+      const installed = current && current.installation.status !== "removed" ? current : undefined;
+      if (installed && (!installed.script || programDigest(installed) !== installed.installation.digest))
+        return proposal;
+      const before = installed ? installed.script?.dependencies : [];
+      const after = pkg.script.dependencies;
+      if (installed || after?.length) {
+        const actions = installed?.script
+          ? pluginActionChanges(
+              installed.script.actions.filter((a) => installed.installation.actions.includes(a.id)),
+              pkg.script.actions.filter((a) => proposal.requestedActions.includes(a.id)),
+            )
+          : [];
+        proposal = {
+          ...proposal,
+          changes: {
+            hasBaseline: !!installed,
+            actions,
+            dependencies: before && after ? pluginDependencyChanges(before, after) : null,
+          },
+        };
+      }
+      if (
+        !current ||
+        !installed ||
+        !hasPrivateState(current) ||
+        !proposal.capabilities?.includes("state.read") ||
+        !hasPrivateState(pkg)
+      )
+        return proposal;
       const { review } = upgradeState(current, pkg, actor.id, this.#ctx.repo.plugins, proposal.proposalId);
       return review ? { ...proposal, stateChange: review } : proposal;
     } catch (error) {
@@ -1059,7 +1363,7 @@ export class PluginDrafts {
     const row = this.#ctx.repo.plugins.record(workspace, "proposal", id);
     if (!row || !this.#ctx.mayInspect(actor, row.owner)) reject("not_found");
     const proposal = row.data as PluginProposal;
-    if (!this.#ctx.mayReadDraft(actor, workspace, proposal.draftId)) reject("not_found");
+    if (!this.#ctx.mayOpenDraft(actor, workspace, proposal.draftId, row.owner, { compiled: true })) reject("not_found");
     return reviewState
       ? this.reviewProposal(actor, proposal, this.#catalog.find(actor, workspace, proposal.draftId))
       : proposal;
@@ -1087,6 +1391,7 @@ export class PluginDrafts {
     if (operation.started) reject("outcome_unknown");
     const { draftId, revision, expectedGeneration, digest } = operation;
     let released: { snapshot: ServiceLease[]; resume: ServiceLease[] } | undefined;
+    const group: StagedGroup = {};
     const check = () => {
       const live = this.#ctx.authorize(actor.id, cmd);
       const current = repo.plugins.record(workspace, "operation", id)?.data as Pending | undefined;
@@ -1101,8 +1406,14 @@ export class PluginDrafts {
       const prior = this.#catalog.lookup(live, workspace, draftId);
       if (released) this.#runs.checkReleasedServices(live, workspace, released.snapshot);
       if (
-        updateReview(this.#ctx, live, prior, operation, released?.snapshot ?? this.#runs.serviceLeases(workspace))
-          ?.binding !== operation.systemBinding
+        updateReview(
+          this.#ctx,
+          live,
+          prior,
+          operation,
+          released?.snapshot ?? this.#runs.serviceLeases(workspace),
+          group,
+        )?.binding !== operation.systemBinding
       )
         reject("consent_expired");
       this.#catalog.guard(live, prior);
@@ -1262,9 +1573,8 @@ export class PluginDrafts {
         stateRevision = plan.revision;
         requiredReview = plan.review?.review;
       } else {
-        if (previous && !stateCompatible(previous, pkg) && store.dataBytes(workspace, draftId))
-          reject("state_conflict");
-        if (hasPrivateState(pkg)) stateRevision = inspectPrivateState(pkg, actor.id, store).revision;
+        if (previous && !stateCompatible(previous, pkg) && store.totalDataBytes(draftId)) reject("state_conflict");
+        if (hasPrivateState(pkg)) stateRevision = inspectInstallationState(pkg, actor.id, store).revision;
       }
       if (!prepare && stateRevision !== proposal.stateRevision) reject("state_conflict");
     }
@@ -1292,7 +1602,25 @@ export class PluginDrafts {
       );
       return { operationId };
     }
-    if (choice === "discard") store.deleteData(workspace, draftId);
+    // Keep only public credits with the activated generation. A later draft
+    // deletion drops all editing references, private locations and source files.
+    if (pkg.draftSourceDigest) {
+      const row = store.record(workspace, "revision", key(draftId, revision));
+      const source = row?.data as PluginDraft | undefined;
+      const credit = source?.provenance;
+      if (
+        row?.owner === owner &&
+        (credit?.kind === "registry" || credit?.kind === "author") &&
+        verifiedRevisionFiles(source, workspace, draftId, revision, pkg.draftSourceDigest)
+      ) {
+        const adapted = credit.sourceDigest !== pkg.draftSourceDigest;
+        if (credit.kind === "registry") pkg.communityCredit = { provenance: credit, adapted };
+        else pkg.authorCredit = { kind: "author", repository: credit.repository, adapted };
+      }
+    }
+    if (choice === "discard") store.deleteAllData(draftId);
+    if (previous?.retainedDraft?.owner === owner && previous.retainedDraft.operator === actor.id)
+      pkg.retainedDraft = previous.retainedDraft;
     pkg.subjects = previous
       ? [...previous.subjects]
       : expectedGeneration
@@ -1312,10 +1640,10 @@ export class PluginDrafts {
     return this.#catalog.save(pkg, expectedGeneration, cmd.commandId, choice === "discard" ? "reset" : "update");
   }
 
-  suspend(workspace: string) {
-    this.#ctx.repo.afterCommit(() => this.#transfers.clear(workspace));
-    this.#ctx.repo.afterCommit(() => this.#ctx.options.build.close?.(workspace));
-    for (const record of this.#ctx.repo.plugins.records("draft", workspace)) {
+  suspend() {
+    this.#ctx.repo.afterCommit(() => this.#transfers.clear());
+    this.#ctx.repo.afterCommit(() => this.#ctx.options.build.clear?.());
+    for (const record of this.#ctx.repo.plugins.records("draft")) {
       const draft = record.data as PluginDraft;
       if (!inProgress(draft)) continue;
       const next: PluginDraft = { ...draft, status: "cancelled" };
@@ -1327,8 +1655,8 @@ export class PluginDrafts {
       });
     }
     for (const kind of ["proposal", "operation"] as const) {
-      for (const row of this.#ctx.repo.plugins.records(kind, workspace))
-        this.#ctx.repo.plugins.eraseRecord(workspace, kind, row.id);
+      for (const row of this.#ctx.repo.plugins.records(kind))
+        this.#ctx.repo.plugins.eraseRecord(row.workspace, kind, row.id);
     }
   }
 

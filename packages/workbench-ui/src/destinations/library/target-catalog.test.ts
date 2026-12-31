@@ -1,6 +1,12 @@
-import { type LibraryEntry, NativeSyncExecutorStatus, NativeSyncStatus } from "@ramulus/core";
+import { type LibraryEntry, NativeSyncExecutorStatus, type NativeSyncProblem, NativeSyncStatus } from "@ramulus/core";
 import { expect, it } from "vitest";
-import { inheritsParentTarget, pluginSkillDeliveries, readsSharedSkill, targetDetails } from "./target-catalog.ts";
+import {
+  inheritsParentTarget,
+  pluginSkillDeliveries,
+  readsSharedSkill,
+  targetDetails,
+  unavailablePluginPin,
+} from "./target-catalog.ts";
 
 const skill: LibraryEntry = {
   id: "host~review",
@@ -186,8 +192,61 @@ it("explains conflicting plugin pins only to the affected workspace and executor
   const details = (workspace: string) => targetDetails((k) => k, agent, entry.resource, workspace, status, entry);
   expect(details("host~one")).toMatchObject({ problem: "plugins.sharedRevisionHelp", path });
   expect(details("host~two").problem).toBeUndefined();
+  delete status.problems[0]!.skillIssue;
+  status.problems[0]!.unavailableRevision = 2;
+  expect(details("host~one")).toMatchObject({ problem: "plugins.missingRevisionHelp", path });
   status.problems[0]!.affectedExecutors = ["opencode"];
   expect(details("host~one").problem).toBeUndefined();
+});
+
+it("unpins only a single known plugin target that can follow latest, using its current entry revision", () => {
+  const pin = { workspaceId: "host~one", executor: "codex", pinnedRevision: 2 };
+  const global = { workspaceId: null, executor: "codex" };
+  const entry = { ...skill, revision: 4, pluginBundle: "review-kit", targets: [global, pin] };
+  const active: NativeSyncProblem = {
+    id: "pin",
+    kind: "skill",
+    name: "review",
+    entryId: "review",
+    workspaceId: "one",
+    executor: "shared-agents",
+    affectedExecutors: ["codex"],
+    pluginSkill: true,
+    unavailableRevision: 2,
+    path: "/repo/.agents/skills/review",
+    code: "io_error",
+    message: "Pin",
+    detectedAt: 16,
+  };
+  expect(unavailablePluginPin(active, [entry])).toEqual({
+    entryId: "host~review",
+    revision: 4,
+    target: { workspaceId: "host~one", executor: "codex" },
+  });
+  for (const other of [
+    { ...active, affectedExecutors: ["codex", "opencode"] },
+    { ...active, affectedExecutors: ["opencode"] },
+    { ...active, workspaceId: "two" },
+    { ...active, entryId: "another" },
+    { ...active, unavailableRevision: 3 },
+    { ...active, pluginSkill: undefined },
+  ])
+    expect(unavailablePluginPin(other, [entry])).toBeUndefined();
+  for (const other of [
+    { ...entry, disabled: true },
+    { ...entry, offHere: true },
+    { ...entry, targets: [global] },
+    { ...entry, targets: [{ ...global, pinnedRevision: 1 }, pin] },
+    { ...entry, targets: [{ ...pin, mode: "disable" as const }] },
+  ])
+    expect(unavailablePluginPin(active, [other])).toBeUndefined();
+  const pinned = { ...entry, targets: [{ ...global, pinnedRevision: 2 }, pin] };
+  expect(unavailablePluginPin({ ...active, workspaceId: undefined, executor: "codex" }, [pinned])).toEqual({
+    entryId: "host~review",
+    revision: 4,
+    target: global,
+  });
+  expect(unavailablePluginPin({ ...active, workspaceId: undefined }, [pinned])).toBeUndefined();
 });
 
 it("keeps native failures scoped to the owning Host while other executors advance", () => {

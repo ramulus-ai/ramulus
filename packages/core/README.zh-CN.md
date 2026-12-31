@@ -2,7 +2,39 @@
 
 [English](README.md)
 
+[插件详情](src/plugins/protocol.ts)中的可选字段 `authoring.update` 标明可编辑原稿能从哪里检查更新。仅 `kind: "registry"` 携带 `entryId`，`directory` 和 `author` 只给出来源类型。对比前须核对当前草稿标识、修订号和 `sourceOrigin`。仅凭署名无法建立更新关联。受限构建拒绝该字段。
+
+[WebView](src/plugins/views.ts)可以展示表格（`web-data-view`）或带标题的分区（`web-sections`）。表格最多 100 行、16 列，可指定数值图表列，每行最多八个只读详情元素。排序后详情仍与原行对应。分区页包含 1 至 16 个面板，每个面板放 1 至 32 个只读元素。支持 `web-graphics` 时，分区可排列成自适应网格。每张 TSX 图都带文字说明，最多包含 128 条线、矩形或圆，逐个计入整帧预算。无法绘图的客户端可显示文字说明。降级视图也受每帧四页、512 个节点、12 层和 256 KiB 的限制。两种形式都能提议同包动作。缺少交互页面的客户端使用内置控件。
+
+支持 `web-program` 时，用 `<WebView title={title} program="page.tsx" columns={columns} rows={rows} />` 保留表格作为降级视图。帧中随表格传递的只有固定文件名。在 `page.tsx` 中默认导出 [`definePage`](src/plugins/author-sdk.ts) 的调用结果。工厂函数在初始化时接收一次 `{ columns, rows, locale }`，并返回渲染函数。页面内的组件可以绘制有界图形，通过 `Button.onClick` 和 `Toggle.onChange` 更新本地状态。页面不接受自由文本输入。
+
+[操作契约](src/plugins/protocol.ts)区分已登记程序、内网检查和公网 JSON 字段。`network.request` 仅允许使用独立的空输入 `toolRef`，地址由 Host 管理。派发前无法验证地址时返回 `endpoint_unavailable`。
+
 [源码包](src/plugins/source-bundle.ts)包含单个具名 TS 或 TSX 文件，或以 `plugin.ts` 或 `plugin.tsx` 为根入口的目录。摘要覆盖规范化相对路径和原始 UTF-8 字节。[文件限制](src/plugins/source-files.ts)按完整修订计算，含锁文件和随包依赖。
+
+[目录中的保留数据项](src/plugins/protocol.ts)可通过 `reinstall` 指向原草稿的最新修订。安装 ID 标识该草稿，可选的 Agent ID 指定对话。打开后需要重新复核，不会自动授予权限。
+
+[社区投稿](src/plugins/registry.ts)核对本地草稿、预览、源码摘要和每个文件的哈希。ZIP 包含源码和一项目录信息。显式选择本机目录文件时，可将新条目追加到副本。标识重复或署名数据无效时停止保存。
+
+`pluginContributionCreate` 为一条新记录和完整源码生成 Git 补丁，保留原目录的字节顺序标记和换行格式。使用已发布版本时，`pluginCatalogMatches` 对照同一版索引核对全部标识、介绍、署名和许可。两项操作均不运行插件。
+
+[更新投稿](src/plugins/contribution-update.ts)从明确选中的旧文件或目录确定标识，读取原署名和许可，核验两份源码并列出新增、修改和删除的路径。生成的 Git 补丁只涉及该插件，保留目录文件和其他插件。署名仅供复核，发布权限仍由社区仓库管理。
+
+[GitHub 推送契约](src/plugins/pulls.ts)将 `git.push` 限定为具名变更动作中由操作者单独决定的步骤。比较内容包括一个提交、父提交、完整提交说明、作者信息、补丁和对象摘要。仅本机 CLI 和直装桌面的策略允许这项能力。
+
+[测量请求](src/plugins/protocol.ts)指定已安装的动作。[操作声明](src/plugins/manifest.ts)仅允许在工作区面板中读取一个数值，`width` 或 `height`。预览使用声明的样例。只有具备资格的本机操作者能选择真实目标。
+
+安装项可携带 `bunRepair` 提示，包括发行方式和受影响的动作标识。Host 为当前本机操作者计算这项提示。它不授予权限，也不改变动作可用性。
+
+[工作区操作](src/plugins/workspace.ts)描述插件运行提出的计划。复核请求指定运行和相对目录。命令只携带复核句柄、请求摘要和作用域。监听动作必须使用只读目录快照，可额外读取改动元数据。
+
+`plugin.host.trust` 将复核过的 `actionId` 与安装、代次、摘要和同组决定绑定。`agents` 只替换此工具的调用名单。撤销 `trusted` 清除该版本在本工作区内的全部授权。服务动作的名单必须为空。
+
+[服务描述](src/plugins/protocol.ts)可向本机操作者提供运行中的 Bun 进程号和最近一次派发或进度时间。二者仅供查看。停止服务须使用安装标识、代次和运行标识。
+
+[系统权限](src/plugins/protocol.ts)仅在执行器明确报告本次授权对应的导入或注册失败时，向本机操作者返回 `loadFailed`。该版本的系统授权和 Agent 授权均已撤回。操作者重新决定后清除提示。
+
+`PluginDiagnostic` 含 `code: "host_cooldown"` 时，必须携带 `retry: "none"` 和时间戳 `retryAt`。服务暂停期间，`PluginSystemAccess` 可通过 `serviceRetryAt` 返回同一时间。该时间仅表示最早可重新检查的时刻，到时不会自动重放请求。
 
 原生工具契约区分已连接的 Android 设备、已保存的 AVD 和 iOS 模拟器。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
 
@@ -18,7 +50,11 @@
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 可选的 `DeviceGrant.management` 将受信权限与配对能力、维护权限分开。`ManagementRequest` 和 `ManagementReview` 分别描述设备操作和机主决定。
 
-[公开索引](src/plugins/registry.ts)、[私有目录](src/plugins/directory.ts)和[个人同步](src/plugins/sync.ts)共用完整可核验的源码修订。更新草稿前由 Host 核查调用者、访问策略和版本。
+[公开索引](src/plugins/registry.ts)、[私有目录](src/plugins/directory.ts)和[个人同步](src/plugins/sync.ts)共用完整可核验的源码修订。更新草稿前由 Host 核查调用者、访问策略和版本。恢复列表每页最多 30 条。游标中的分支头和页码用于定位列表，所选提交单独标识待恢复的源码。`pluginSyncFiles` 根据同一条 Git 树记录计算复核与提交路径。仅靠源码摘要无法区分 `plugins/plugin.ts` 和 `plugins/plugin/plugin.ts`。
+
+`PluginRegistryPage.local` 是会话内可选的目录元数据。每个 `PluginRegistryCopy` 标识一份可编辑草稿、已保存修订、当前与导入时的源码摘要以及上游提交。只有署名不能建立更新关系。公开索引和受限客户端均不包含这些字段。
+
+可选字段 [`PluginDetails.automation`](src/plugins/protocol.ts) 描述一个工作区的自动运行选项。`turnEnd` 和 `scheduleSuccess` 分别对应 `turn-end-v1` 和 `schedule-success-v1`。省略该字段时隐藏入口，`actionIds` 为空时只能管理已有规则。`pluginAutomationControls` 从动作的输入模式推导有效的表单默认值。输入最多含 32 个字段，值限布尔值、整数或 `all`、`staged`、`unstaged` 枚举值。Host 再次校验每个请求。
 
 [回合结束契约](src/plugins/automation.ts)使用独立于定时计划的 `PluginTurnHookRequest`。执行器、触发条件和待批准版本由 Host 提供。指定资源库 Hook ID 后，复核结果必须包含条目修订和实际采用的 Hook 修订。请求不接受命令和自由文本。商店构建排除复核路由和授权命令。
 
@@ -28,11 +64,15 @@ Host 声明 `tsx-children` 时，作者虚拟 SDK 的 `Panel`、`Stack` 和 `Lis
 
 支持 `view-uses` 的 Host 可通过 `Meta.viewUses` 指定默认视图 `open` 的权限。该列表必须是 `Meta.uses` 的子集，允许为空。`ViewCapability` 类型排除仅限具名动作的四种后续步骤。省略该字段时保留默认视图的原有契约。
 
-[草稿契约](src/plugins/protocol.ts)将构建绑定到修订和摘要。整包替换还须核对目标草稿、Host 身份和数据世代。替换本身不授予执行权限。
+[源码 ZIP](src/plugins/source-bundle.ts) 按相对路径顺序保留经核验的 UTF-8 文件，包括锁文件和随包依赖源码。`pluginSourceArchiveFiles` 省略草稿元数据、授权和安装状态。工作台和 CLI 将 ZIP 编解码器传给 [`readPluginSourceZip`](src/plugins/source-zip.ts)。该函数在复制前检查条目限额，校验整组路径，并在内存中重建未压缩的归档，核对 Ramulus 的确切格式。重新打包的文件和社区投稿包都会被拒绝。文件名可提示标题，JSON 则保留原始标题。
+
+[草稿契约](src/plugins/protocol.ts)将构建绑定到修订和摘要。整包替换还须核对目标草稿、Host 身份和数据世代。替换本身不授予执行权限。 [源码对比](src/plugins/source-files.ts)根据原始导入、本地文件和候选文件找出替换会丢失的修改。登记操作的契约将 JSON 读取结果限制为布尔值、有限数字或预设标签。 [模型审查契约](src/plugins/model-review.ts)分别确认受信工具的输入和模型消息。`onRequest: true` 限输入输出均为字符串、不使用流或服务租约的宿主工具。`onResponse` 适用相同限制。独立的 `onEvent` 工具接收合并后的 SSE 进度元数据 `{receivedBytes, updates}` 并返回布尔值。独立的 `onUsage` 工具接收状态、可选的输入计数和必需的输出计数，返回布尔值。每个工具只处理一个阶段。
 
 [作者 SDK](src/plugins/author-sdk.ts) 的 `optionalUses` 可声明一个在本地结果之后单独确认的步骤。对应权限也要列入 `meta.uses`。读取输入所需的权限保留在 `uses` 中。可选步骤不增加脚本可读取的数据。经认证的动作说明可以通过 `availableOptional` 返回声明中当前可用的子集。无法执行的 `PluginTask` 可通过 `issue` 标明编译、依赖、隔离或超时问题。只有实际运行的测试能报告退出码 1。
 
 [第一版契约](src/plugins/manifest.ts)将每个动作绑定到唯一入口。Core 维护[内置改动排行](src/plugins/ranking.ts)，第三方清单无法注册该入口。[作者 SDK](src/plugins/author-sdk.ts)描述普通动作、TSX 视图和显式受信工具。宿主工具声明 `host.full` 和样例。文本流或条目流必须符合最终输出模式。
+
+[视图模式](src/plugins/views.ts)用数据表示 `Annotation` 和 `ActionLink`。目标只能是当前插件内除 `open` 外的动作 ID。两者均不携带事件、调用参数或安装 ID。渲染器可降级为纯文本显示摘录和动作标签。
 
 自动恢复后，`PluginInstallation.restoredGeneration` 可选字段指明所用内容来自哪一代。调用仍需匹配当前 `generation`。历史条目标有 `rollbackUnavailable` 时，当前契约不允许直接恢复。`PluginDetails.authoring` 指向可访问的私人草稿，对话草稿还包含所属 Agent。显示字段按需返回。每次读取和操作仍需授权。
 
@@ -48,7 +88,19 @@ Host 声明 `tsx-children` 时，作者虚拟 SDK 的 `Panel`、`Stack` 和 `Lis
 
 共用同一工作区目录的 Skill 固定修订不一致时，Host 返回 `skillIssue: shared_revision` 及受影响的执行器。有 `sharedRevision` 时操作人可通过 `pin_shared_revision` 解决这一组分配的冲突。过时的决定不能改变其他目标。
 
+没有工作区时，获准的操作者可通过 `PLUGIN_HOME`（`plugin-home`）访问所选 Host 的目录。此地址不授予文件系统或执行权限。真实的 `workspaceId` 限定运行时读取、外部操作和授权范围。同一 Host 的各工作区共用对应的安装和代次。
+
 `PluginDraftIndex` 只包含当前作者的草稿。`PluginRevision` 可包含指定文件。`plugin.draft.delete` 核对当前修订，空草稿使用零，已安装代次不受影响。商店构建移除创作命令。
+
+启用 `draft-agent-copy` 后，`agent.create.pluginDraft` 使用[引用](src/plugins/protocol.ts)指明 Host、数据世代、工作区、草稿、修订和源码摘要。发起人可通过 `PluginActivity.editOriginal` 比对原稿。`plugin.draft.applyCopy` 将该引用绑定到已复核的副本 ID、修订和摘要。两条命令都不携带源码或试用输入。
+
+`PluginDetails.authoring` 标明当前可读的最新草稿。安装时的源文件仍可用时，还会给出该修订号和源码摘要。草稿中的 `PluginActivity.installedRevision` 对应已安装的源码修订。固定或解除固定版本时保留安装代次和已有授权。固定版本会让该插件在整个 Host 上待生效的更新审批失效。停用和恢复会改变安装代次。从安装版创建副本时，用 `plugin.draft.fork.installed` 传入当前代次、安装包摘要和源码摘要。受限移动构建拒绝 `agent.create.pluginDraft`。
+
+`PluginInstallation.sourceCredit` 和草稿索引行可携带公开目录的署名或公开作者仓库，以及本地改编标记。这些字段只供展示。按 Host 和安装实例 ID 定位插件，变更时核对当前代次。`PluginDetails.actionAccess` 按已安装动作的顺序列出必需和可选权限。字段缺失表示无法取得详情。
+
+`PluginDraft.provenance` 记录修订的出处。`sourceOrigin` 单独记录对比上游更新所需的基准修订。副本只保留出处。`PluginDetails.authoring.installed.provenance` 对应实际安装的修订。当源码不可用时，`retainedCredit` 仍可标明公开目录条目及安装内容是否经过改编。这些字段均不授予权限。
+
+[PluginVersionChanges](src/plugins/changes.ts) 按标识对比动作，按名称对比依赖。分别核对必需权限、可选权限、操作、服务和钩子。依赖摘要覆盖锁定的元数据和校验过的文件。基线缺失或锁文件无法核对时，不能认定版本没有变化。`PluginDetails.history` 记录每一代实际选中的全部动作。
 
 可选能力 `draft-watch` 向有编辑权的作者提供 `PluginEditingBase`。文件表包含包内路径和内容摘要。修订零表示新草稿。客户端可以通过现有的上传和检查点命令成批保存。本机文件系统路径和监听句柄只留在本地。
 
@@ -88,7 +140,7 @@ SDK 1.2 的 `pi-review` 给三类模型审查请求增加了显式的 `delegate:
 
 Library 按执行器和可选工作区分配资源。`library.assign` 命令对单条资源的多个目标一次提交一个修订。Hook 仍需按当前修订确认。`changeLibraryTarget` 投影保留其他分配。原生写入记录可通过可选字段 `shared` 标识共享目录中的文件，区分共享可见与直接分配。
 
-`NativeSyncStatus.supportsInstructionProtection` 表示 Host 可以通过 `instructionIssue` 和 `affectedExecutors` 报告项目指令问题。可选的 `nativeSync.followWorktrees` 列出 Host 工作区 ID，`nativeSync.localInstructionFiles` 则按工作区 ID 和相对文件名标记本机管理的文件。省略设置时保留原有选择。
+`NativeSyncStatus.supportsInstructionProtection` 表示 Host 可以通过 `instructionIssue` 和 `affectedExecutors` 报告项目指令问题。可选的 `nativeSync.followWorktrees` 列出 Host 工作区 ID，`nativeSync.localInstructionFiles` 则按工作区 ID 和相对文件名标记本机管理的文件。省略设置时保留原有选择。对于插件包中的技能，`NativeSyncProblem.unavailableRevision` 标明 Host 无法核实文件的锁定修订，原有目标保持不变。`affectedExecutors` 标明使用同一项目目录的 Agent。
 
 支持 `NativeSyncStatus.supportsBatchEdit` 的 Host 可通过 `library.editBatch` 一次更改暂停状态、本机可用性或分组。请求包含 1 至 200 个不重复的条目 ID 及核对时的修订号。`library.targetBatch` 可附带分配变更的修订号映射，写入前核对已提供的修订号。
 

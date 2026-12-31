@@ -250,6 +250,11 @@ function requireGitRepo(root: string): { lockKey: string; branch: string } {
   return { lockKey: details.git?.gitCommonDir ?? resolve(root), branch: details.branch };
 }
 
+/** Serialize other index writers with stage, unstage and checkout in the same repository. */
+export function withWorkspaceGitWrite<T>(root: string, task: () => Promise<T>): Promise<T> {
+  return withRepoWriteLock(requireGitRepo(root).lockKey, task);
+}
+
 async function checkout(
   root: string,
   signal: AbortSignal,

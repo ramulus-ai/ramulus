@@ -16,8 +16,10 @@ import {
   type NativeDevice,
   normalizeBuiltinSkillsPolicy,
   type PermissionMode,
+  PluginEditReference,
   parseQuietMinutes,
   type QuietHoursSchedule,
+  restrictedPluginBuild,
   sanitizeAutoResumeSettings,
   type UserPreferencesDocument,
 } from "@ramulus/core";
@@ -84,7 +86,7 @@ import {
 export * from "./custom-themes.ts";
 export * from "./typography.ts";
 
-export const DESTS = ["workbench", "computer", "history", "plans", "spec", "library"] as const;
+export const DESTS = ["workbench", "computer", "history", "plans", "spec", "library", "plugins"] as const;
 export type RailDest = (typeof DESTS)[number];
 export type DestId = RailDest | "companion";
 export const PALETTES = ["ramulus", "paper", "rose", "iris", "slate", "neutral"] as const;
@@ -174,7 +176,7 @@ export const RAIL_PRESETS = ["full", "focused", "none"] as const;
 export type RailPresetId = (typeof RAIL_PRESETS)[number];
 
 /** Essential destinations kept visible in the Focused rail preset (`workbench` stays pinned). */
-const RAIL_FOCUSED_DESTS: readonly RailDest[] = ["workbench", "history", "plans", "library"];
+const RAIL_FOCUSED_DESTS: readonly RailDest[] = ["workbench", "history", "plans", "library", "plugins"];
 
 export interface RailPrefs {
   /** Whether the vertical destination rail is shown on desktop & tablet (`false` switches to header navigation). */
@@ -614,6 +616,10 @@ export interface Prefs {
 
 /** Per-composer target (a draft tab key or `agent:<id>`): settings chosen before sending. */
 export interface ComposerPrefs extends DraftAccountState {
+  /** Local composer intent. Never sent as a grant or inferred from conversation text. */
+  pluginCreation?: { tab: string; address: string; hostId: string; dataEpoch: string } | undefined;
+  /** Only this new conversation can send the selected source reference. */
+  pluginEdit?: { tab: string; address: string; title: string; reference: PluginEditReference } | undefined;
   /** Explicit per-draft permission pick; null inherits dynamically from global defaults & preference memory. */
   perm: PermissionMode | null;
   executor: string | null;
@@ -1994,6 +2000,17 @@ function restoreTalkTargets(saved: Partial<UiState>): UiState["companionTalkTarg
   return typeof legacy === "string" ? { [saved.selectedCompanionRef?.companionId ?? "-"]: legacy } : {};
 }
 
+function initialMobileView(zoom = 1): UiState["mobileView"] {
+  if (typeof window === "undefined") return "detail";
+  const width = window.innerWidth / zoom;
+  return width < 720 || (width <= 900 && window.innerHeight / zoom <= 500) ? "hub" : "detail";
+}
+
+// Back reveals More without changing the Plugins destination underneath it.
+function showingMoreOverPlugins(state: UiState) {
+  return state.dest === "plugins" && state.mobileTab === "more" && state.mobileView === "hub";
+}
+
 function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiState): UiState {
   if (!persisted) return current;
   const p = Object.fromEntries(
@@ -2052,7 +2069,39 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   for (const [key, value] of Object.entries(rawComp)) {
     if (!value || typeof value !== "object") continue;
     const row = value as Partial<ComposerPrefs>;
+    const edit = restrictedPluginBuild ? undefined : row.pluginEdit;
+    const creation = restrictedPluginBuild || edit ? undefined : row.pluginCreation;
+    const reference =
+      edit &&
+      key.startsWith("new:") &&
+      edit.tab === key &&
+      typeof edit.title === "string" &&
+      typeof edit.address === "string" &&
+      edit.address === row.workspaceId
+        ? PluginEditReference.safeParse(edit.reference)
+        : null;
     comp[key] = {
+      ...(creation &&
+      key.startsWith("new:") &&
+      creation.tab === key &&
+      typeof creation.address === "string" &&
+      creation.address === row.workspaceId &&
+      typeof creation.hostId === "string" &&
+      typeof creation.dataEpoch === "string"
+        ? {
+            pluginCreation: {
+              tab: key,
+              address: creation.address,
+              hostId: creation.hostId,
+              dataEpoch: creation.dataEpoch,
+            },
+          }
+        : {}),
+      ...(edit && reference?.success
+        ? {
+            pluginEdit: { tab: key, title: edit.title, address: edit.address, reference: reference.data },
+          }
+        : {}),
       ...defaultComposer(),
       ...readDraftAccount(row),
       perm: isPermissionMode(row.perm) ? row.perm : null,
@@ -2202,7 +2251,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     browsing: null,
     mobileTab: mobileTabForDest(dest),
     mobileReturnTab: null,
-    mobileView: current.mobileView,
+    mobileView: dest === "plugins" && persisted.mobileView !== "hub" ? "detail" : current.mobileView,
     mobileScopeId: null,
     settings: null,
     settingsTarget: null,
@@ -2308,11 +2357,7 @@ export function createUiStore(
     browsing: null,
     mobileTab: "workbench",
     mobileReturnTab: null,
-    mobileView:
-      typeof window !== "undefined" &&
-      (window.innerWidth < 720 || (window.innerWidth <= 900 && window.innerHeight <= 500))
-        ? "hub"
-        : "detail",
+    mobileView: initialMobileView(),
     mobileScopeId: null,
     settings: null,
     settingsTarget: null,
@@ -2367,6 +2412,10 @@ export function createUiStore(
     const local = mergePersistedUiState(persisted, init(set));
     if (seed) local.prefs = sanitizePrefs(seed, local.prefs);
     if (!desktop) {
+      // A tablet may use the phone shell once its saved CSS zoom is applied.
+      if (local.dest === "plugins" && persisted?.mobileView === "hub") {
+        local.mobileView = initialMobileView(local.prefs.zoom);
+      }
       if (
         local.mobileView === "hub" &&
         local.prefs.workbenchView === null &&
@@ -2413,6 +2462,7 @@ export function createUiStore(
   const newDraftStashWriter = new DebouncedNewDraftStashWriter(storageKey, PERSIST_DEBOUNCE_MS);
 
   const initialState = store.getState();
+  let wasShowingMore = showingMoreOverPlugins(initialState);
   const lastSeen = {} as Record<PersistedKey, unknown>;
   for (const k of PERSISTED_KEYS) lastSeen[k] = initialState[k];
   let prevDrafts = initialState.drafts;
@@ -2454,6 +2504,10 @@ export function createUiStore(
         } else {
           basePayload[k] = k === "open" ? boundOpenMap(state.open) : state[k];
         }
+      }
+      if (dirtyKeys.has("dest")) {
+        if (showingMoreOverPlugins(state)) basePayload.mobileView = "hub";
+        else delete basePayload.mobileView;
       }
       storage.setItem(storageKey, JSON.stringify({ state: basePayload, version: PERSIST_VERSION }));
       if (desktop && (dirtyKeys.has("prefs") || dirtyKeys.has("browserData") || dirtyKeys.has("onboarded"))) {
@@ -2516,7 +2570,10 @@ export function createUiStore(
         }
       }
     }
-    let changed = false;
+    const showingMore = showingMoreOverPlugins(state);
+    let changed = showingMore !== wasShowingMore;
+    if (changed) dirtyKeys.add("dest");
+    wasShowingMore = showingMore;
     for (const k of PERSISTED_KEYS) {
       if (!Object.is(state[k], lastSeen[k])) {
         lastSeen[k] = state[k];

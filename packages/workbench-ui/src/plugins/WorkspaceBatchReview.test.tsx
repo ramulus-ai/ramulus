@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
 import { OverlayLayer, OverlayProvider } from "../ui/overlays.tsx";
 import type { PluginTarget } from "./connection.ts";
-import { WorkspaceBatchReview } from "./WorkspaceBatchReview.tsx";
+import { RunDisplay } from "./PluginView.tsx";
 
 afterEach(cleanup);
 
@@ -26,163 +26,162 @@ const run: PluginRun = {
 const preview: PluginWorkspacePreview = {
   handle: "root-handle",
   workspaceId: "w",
-  rootPath: "src",
+  runId: "run",
+  rootPath: "",
   rootDigest: "a".repeat(64),
   treeDigest: "b".repeat(64),
   requestDigest: "c".repeat(64),
   expiresAt: Date.now() + 120000,
-  operations,
   changes: [
-    { type: "create", path: "generated.ts", beforeVersion: null, afterBytes: 28 },
-    { type: "replace", path: "generated.ts", beforeVersion: `sha256:${"d".repeat(24)}`, afterBytes: 29 },
+    { type: "create", path: "generated.ts", after: "export const ready = true;\n" },
+    {
+      type: "replace",
+      path: "generated.ts",
+      beforeVersion: `sha256:${"d".repeat(24)}`,
+      before: "export const ready = true;\n",
+      after: "export const ready = false;\n",
+    },
   ],
 };
-
 function mount(overrides: Partial<PluginTarget["api"]> = {}) {
-  const openWorkspaceRoot = vi.fn(async () => ({
-    handle: "root-handle",
-    workspaceId: "w",
-    rootPath: "src",
-    rootDigest: "a".repeat(64),
-    treeDigest: "b".repeat(64),
-    expiresAt: Date.now() + 120000,
+  const reviewWorkspaceBatch = vi.fn(async (_workspace: string, request: { runId: string; rootPath: string }) => ({
+    ...preview,
+    ...request,
   }));
-  const previewWorkspaceBatch = vi.fn(async () => preview);
-  const applyWorkspaceBatch = vi.fn(async () => ({
-    handle: preview.handle,
-    requestDigest: preview.requestDigest,
-    applied: preview.operations.length,
-    rootDigest: preview.rootDigest,
-    treeDigest: preview.treeDigest,
-  }));
+  const receipt = (commandId: string) => ({
+    commandId,
+    status: "accepted",
+    result: { runId: run.runId, effectId: preview.handle },
+  });
+  const command = vi.fn(async (_type: string, _body: unknown, id: string) => receipt(id));
+  const getReceipt = vi.fn(async (id: string) => receipt(id));
+  const client = {
+    command,
+    getReceipt,
+    workspaceTree: vi.fn(async () => ({ files: ["src/ui/view.tsx", "README.md"], truncated: false })),
+  };
   const target = {
     workspaceId: "w",
     online: true,
     operator: true,
     session: new AbortController().signal,
-    api: { openWorkspaceRoot, previewWorkspaceBatch, applyWorkspaceBatch, ...overrides },
+    api: { reviewWorkspaceBatch, ...overrides },
+    client,
   } as unknown as PluginTarget;
   const refresh = vi.fn();
-  const view = render(
-    <I18nProvider i18n={createI18n("en")}>
+  const i18n = createI18n("en");
+  const display = (state: PluginRun) => (
+    <I18nProvider i18n={i18n}>
       <OverlayProvider>
-        <WorkspaceBatchReview target={target} run={run} offline={false} refresh={refresh} />
+        <RunDisplay target={target} run={state} offline={false} refresh={refresh} />
         <OverlayLayer />
       </OverlayProvider>
-    </I18nProvider>,
+    </I18nProvider>
   );
+  const view = render(display(run));
+  const review = async () => {
+    fireEvent.click(view.getByText("Review changes"));
+    return await view.findByRole("button", { name: "Apply to working copy" });
+  };
+  const browse = async () => {
+    fireEvent.click(view.getByRole("button", { name: "Browse folders" }));
+    fireEvent.click(await view.findByRole("treeitem", { name: "src" }));
+  };
   return {
     view,
-    target,
+    client,
+    review,
+    browse,
     refresh,
-    openWorkspaceRoot: target.api.openWorkspaceRoot,
-    previewWorkspaceBatch: target.api.previewWorkspaceBatch,
-    applyWorkspaceBatch: target.api.applyWorkspaceBatch,
+    reviewWorkspaceBatch,
+    update: (state: PluginRun) => view.rerender(display(state)),
   };
 }
 
-it("previews a plugin directory plan and only applies it after confirmation", async () => {
-  const { view, openWorkspaceRoot, previewWorkspaceBatch, applyWorkspaceBatch, refresh } = mount();
-  fireEvent.change(view.getByLabelText("Workspace"), { target: { value: "src" } });
-  fireEvent.click(view.getByText("Review changes"));
-  await waitFor(() => expect(previewWorkspaceBatch).toHaveBeenCalledTimes(1));
-  expect(openWorkspaceRoot).toHaveBeenCalledWith("w", "src", expect.any(AbortSignal));
-  expect(previewWorkspaceBatch).toHaveBeenCalledWith(
-    "w",
-    { handle: "root-handle", operations },
-    expect.any(AbortSignal),
-  );
-  expect(view.getByText("replace · generated.ts")).toBeTruthy();
-
-  fireEvent.click(view.getByRole("button", { name: "Apply to working copy" }));
-  expect(applyWorkspaceBatch).not.toHaveBeenCalled();
+it("reviews exact changes, sends only the approval and waits for Host completion", async () => {
+  const { view, client, browse, review, refresh, reviewWorkspaceBatch, update } = mount();
+  await browse();
+  expect(client.workspaceTree).toHaveBeenCalledWith("w", expect.any(AbortSignal));
+  expect((view.getByLabelText("Folder") as HTMLInputElement).value).toBe("src");
+  const apply = await review();
+  expect(reviewWorkspaceBatch).toHaveBeenCalledWith("w", { runId: "run", rootPath: "src" }, expect.any(AbortSignal));
+  expect(view.container.querySelector(".plugin-minus")?.textContent).toContain("ready = true");
+  expect(view.container.textContent).toContain("ready = false");
+  fireEvent.click(apply);
+  expect(client.command).not.toHaveBeenCalled();
   fireEvent.click(await view.findByText("Confirm"));
-  await waitFor(() => expect(applyWorkspaceBatch).toHaveBeenCalledTimes(1));
-  expect(applyWorkspaceBatch).toHaveBeenCalledWith(
-    "w",
-    { handle: preview.handle, requestDigest: preview.requestDigest, operations },
-    expect.any(AbortSignal),
+  await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  expect(client.command).toHaveBeenCalledWith(
+    "plugin.workspace.batch.apply",
+    {
+      workspaceId: "w",
+      runId: "run",
+      handle: preview.handle,
+      requestDigest: preview.requestDigest,
+    },
+    expect.any(String),
   );
-  expect(refresh).toHaveBeenCalledOnce();
-  expect(view.getByText("Working copy updated. The staged version is unchanged.")).toBeTruthy();
+  expect(view.queryByText(/Working copy updated/)).toBeNull();
+  expect(view.queryByRole("button", { name: "Apply to working copy" })).toBeNull();
+  const { workspacePlan: _plan, ...finished } = run;
+  update({ ...finished, patchStatus: "applied" });
+  expect(view.getByText(/Working copy updated/)).toBeTruthy();
 });
 
-it("surfaces a stale scope without offering a second write", async () => {
-  const { view, openWorkspaceRoot, applyWorkspaceBatch } = mount({
-    openWorkspaceRoot: vi.fn(async () => {
-      throw Object.assign(Error("scope_changed"), { code: "scope_changed" });
-    }),
-  });
+it("uses the original receipt after a lost response without repeating the write", async () => {
+  const { view, client, review, refresh, update } = mount();
+  client.command.mockRejectedValueOnce(Error("offline"));
+  fireEvent.click(await review());
+  fireEvent.click(await view.findByText("Confirm"));
+  await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  expect(client.command).toHaveBeenCalledOnce();
+  expect(client.getReceipt).toHaveBeenCalledWith(client.command.mock.calls[0]?.[2]);
+  update({ ...run, patchStatus: "unknown" });
+  expect(view.getByText(/Check the working copy before trying again/)).toBeTruthy();
+  expect(view.queryByText(/Working copy updated/)).toBeNull();
+});
+
+it("reports a stale scope and invalidates the old preview on a folder change", async () => {
+  const { view, review, browse, client, reviewWorkspaceBatch } = mount();
+  await review();
+  fireEvent.click(view.getByRole("button", { name: "Back" }));
+  await browse();
+  expect(view.queryByRole("button", { name: "Apply to working copy" })).toBeNull();
+  reviewWorkspaceBatch.mockRejectedValueOnce(Error("scope_changed"));
   fireEvent.click(view.getByText("Review changes"));
-  await waitFor(() => expect(openWorkspaceRoot).toHaveBeenCalledTimes(1));
-  expect(view.getByText(/action or its scope changed/i)).toBeTruthy();
-  expect(applyWorkspaceBatch).not.toHaveBeenCalled();
+  expect(await view.findByText(/action or its scope changed/i)).toBeTruthy();
+  expect(client.command).not.toHaveBeenCalled();
 });
 
-it("withdraws a preview when the watched directory changes", async () => {
+it.each(["", "src"])("withdraws a pending decision when the selected folder '%s' changes", async (rootPath) => {
   let emit!: (event: WorkspaceChangesStreamEvent) => void;
-  const watchWorkspaceFiles = vi.fn(async function* (): AsyncGenerator<WorkspaceChangesStreamEvent> {
+  const watchWorkspaceFiles = vi.fn(async function* () {
     yield await new Promise<WorkspaceChangesStreamEvent>((resolve) => {
       emit = resolve;
     });
   });
-  const { view } = mount({ watchWorkspaceFiles });
-  fireEvent.click(view.getByText("Review changes"));
-  await waitFor(() => {
-    expect(view.getByText("cccccccccccc")).toBeTruthy();
-    expect(emit).toBeTypeOf("function");
-  });
+  const { view, review, browse, client } = mount({ watchWorkspaceFiles });
+  if (rootPath) await browse();
+  fireEvent.click(await review());
+  const confirm = await view.findByText("Confirm");
   emit({
     type: "workspace.changes.dirty",
     workspaceId: "w",
     reason: "fs",
-    paths: ["src/other.ts"],
+    paths: [rootPath ? "src/other.ts" : "any.ts"],
     at: Date.now(),
   });
   await waitFor(() => expect(view.getByText(/action or its scope changed/i)).toBeTruthy());
+  fireEvent.click(confirm);
+  await waitFor(() => expect(view.queryByText("Confirm")).toBeNull());
+  expect(client.command).not.toHaveBeenCalled();
   expect(view.queryByRole("button", { name: "Apply to working copy" })).toBeNull();
 });
 
-it("withdraws a root preview when any workspace path changes", async () => {
-  let emit!: (event: WorkspaceChangesStreamEvent) => void;
-  const watchWorkspaceFiles = vi.fn(async function* (): AsyncGenerator<WorkspaceChangesStreamEvent> {
-    yield await new Promise<WorkspaceChangesStreamEvent>((resolve) => {
-      emit = resolve;
-    });
-  });
-  const rootPreview = { ...preview, rootPath: "" };
-  const { view } = mount({
-    watchWorkspaceFiles,
-    previewWorkspaceBatch: vi.fn(async () => rootPreview),
-  });
+it("expires an idle approval without a filesystem event", async () => {
+  const { view, client } = mount({ reviewWorkspaceBatch: async () => ({ ...preview, expiresAt: Date.now() + 20 }) });
   fireEvent.click(view.getByText("Review changes"));
-  await waitFor(() => {
-    expect(view.getByText("cccccccccccc")).toBeTruthy();
-    expect(emit).toBeTypeOf("function");
-  });
-  emit({
-    type: "workspace.changes.dirty",
-    workspaceId: "w",
-    reason: "fs",
-    paths: ["anywhere.ts"],
-    at: Date.now(),
-  });
-  await waitFor(() => expect(view.getByText(/action or its scope changed/i)).toBeTruthy());
+  expect(await view.findByText(/action or its scope changed/i)).toBeTruthy();
   expect(view.queryByRole("button", { name: "Apply to working copy" })).toBeNull();
-});
-
-it("offers a relative workspace directory tree without exposing the host path", async () => {
-  const workspaceTree = vi.fn(async () => ({
-    files: ["README.md", "src/index.ts", "src/ui/view.tsx"],
-    truncated: false,
-    digest: "tree",
-  }));
-  const { view, target } = mount();
-  Object.assign(target, { client: { workspaceTree } });
-  fireEvent.click(view.getByRole("button", { name: "Workspace" }));
-  await waitFor(() => expect(view.getByRole("treeitem", { name: "src" })).toBeTruthy());
-  expect(workspaceTree).toHaveBeenCalledWith("w", expect.any(AbortSignal));
-  fireEvent.click(view.getByRole("treeitem", { name: "src" }));
-  expect((view.getByLabelText("Workspace") as HTMLInputElement).value).toBe("src");
-  expect(view.queryByText(/\/Users\//)).toBeNull();
+  expect(client.command).not.toHaveBeenCalled();
 });

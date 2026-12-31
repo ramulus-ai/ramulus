@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   decodePluginJson,
   PluginDirectoryInfo,
@@ -50,11 +50,15 @@ async function checked(path: string, directory: boolean, max: number) {
     },
   };
 }
+// Resolve OS aliases such as /var only above the configured entry. Keep the
+// entry itself and every name below it subject to lstat and O_NOFOLLOW.
+async function configuredPath(path: string) {
+  return join(await realpath(dirname(path)), basename(path));
+}
 async function readFile(path: string, max: number, signal: AbortSignal) {
-  const canonical = await realpath(path).catch(() => invalid());
   signal.throwIfAborted();
-  const stat = await checked(canonical, false, max);
-  const file = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const stat = await checked(path, false, max);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (!stat.same(await file.stat({ bigint: true }))) invalid();
     const buf = Buffer.alloc(stat.size + 1);
@@ -76,11 +80,7 @@ async function readFile(path: string, max: number, signal: AbortSignal) {
 /** Enumerate only the configured root. A stable slug survives conversion
  * from one file to a directory. Collisions make just that slug unavailable. */
 async function candidates(root: string, signal: AbortSignal) {
-  // macOS commonly exposes /var as a symlink to /private/var. Resolve the
-  // configured root once, then perform all identity checks on the canonical
-  // path. Nested symlinks still fail in checked(), so this only accepts the
-  // harmless spelling alias for the configured root itself.
-  const canonicalRoot = await realpath(root).catch(() => invalid());
+  const canonicalRoot = await configuredPath(root);
   const stat = await checked(canonicalRoot, true, 0);
   const names = new Map<string, { path: string; folder: boolean } | null>();
   let count = 0;
@@ -96,7 +96,7 @@ async function candidates(root: string, signal: AbortSignal) {
     else names.set(key, { path: entry.name, folder });
   }
   await stat.check();
-  return names;
+  return { names, canonicalRoot, check: stat.check };
 }
 export function privateDirectory(input: z.infer<typeof config>): PluginDirectory {
   const { sourceId, name, root } = config.parse(input);
@@ -104,7 +104,7 @@ export function privateDirectory(input: z.infer<typeof config>): PluginDirectory
     sourceId,
     name,
     async list(after, signal) {
-      const all = await candidates(root, signal);
+      const { names: all } = await candidates(root, signal);
       const ids = [...all.keys()].filter((id) => all.get(id) && (!after || id > after)).sort();
       const entries = ids.slice(0, 32).map((id) => ({ id, folder: all.get(id)?.folder ?? false }));
       const page: PluginDirectoryPage = { sourceId, name, entries };
@@ -113,16 +113,17 @@ export function privateDirectory(input: z.infer<typeof config>): PluginDirectory
     },
     async read(selection: PluginDirectorySelection, signal) {
       if (selection.sourceId !== sourceId) throw Error("scope_changed");
-      const item = (await candidates(root, signal)).get(selection.id);
+      const { names, canonicalRoot, check } = await candidates(root, signal);
+      const item = names.get(selection.id);
       if (!item) throw Error("source_ref_invalid");
-      const canonicalRoot = await realpath(root).catch(() => invalid());
       const base = join(canonicalRoot, item.path);
       if (!item.folder) {
         const { source } = await readFile(base, pluginSourceLimits.fileBytes, signal);
+        await check();
         return pluginSingleSource(item.path, source, hash);
       }
       const files: { path: string; source: string }[] = [];
-      const checks: (() => Promise<void>)[] = [];
+      const checks: (() => Promise<void>)[] = [check];
       let remaining = pluginSourceLimits.bytes;
       async function collect(relative: string) {
         signal.throwIfAborted();
@@ -158,6 +159,6 @@ export function privateDirectory(input: z.infer<typeof config>): PluginDirectory
   };
 }
 export async function readDirectoryConfig(path: string) {
-  const { source } = await readFile(path, 8192, AbortSignal.timeout(2000));
+  const { source } = await readFile(await configuredPath(path), 8192, AbortSignal.timeout(2000));
   return privateDirectory(decodePluginJson(source, config, 8192));
 }

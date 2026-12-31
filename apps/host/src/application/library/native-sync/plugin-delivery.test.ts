@@ -57,6 +57,7 @@ function trial() {
     const stopPluginTurns = native.watchPluginTurns();
     let closed = false;
     return {
+      db,
       repo,
       plugins,
       native,
@@ -100,6 +101,8 @@ function trial() {
   };
   return {
     root,
+    dataDir,
+    source,
     name,
     skill,
     release,
@@ -927,6 +930,35 @@ function project(t: ReturnType<typeof trial>, path: string, pin = 0) {
   return workspaceId;
 }
 
+it("delivers a workspace pin from before migration even when the package updates before first sync", async () => {
+  const t = trial();
+  const [record] = (await t.plugins.install({ source: t.source, executors: ["claude"] })).installed;
+  const root = join(t.root, "workspace");
+  mkdirSync(root);
+  project(t, root, 1);
+  const entry = t.repo.library()[0]!;
+  expect(entry.revision).toBe(2);
+  const legacy = join(t.dataDir, "library", "plugins");
+  const dirPath = join(legacy, t.name);
+  cpSync(record!.dirPath, dirPath, { recursive: true });
+  writeFileSync(join(legacy, "registry.json"), JSON.stringify([{ ...record, generation: undefined, dirPath }]));
+  t.db.exec(
+    "DELETE FROM plugin_deliveries; DELETE FROM plugin_installations; DELETE FROM plugin_generations; DELETE FROM plugin_skill_revisions",
+  );
+  const migrated = t.reopen();
+  const original = migrated.repo.plugins.skillProjection(entry.id, 1);
+  expect(original).toBeTruthy();
+  expect(migrated.repo.plugins.skillProjection(entry.id, 2)).toEqual(original);
+  t.release("2.0.0");
+  await migrated.plugins.update(t.name);
+  const next = t.reopen();
+  expect(next.repo.libraryEntry(entry.id)?.targets).toEqual(entry.targets);
+  expect(next.repo.plugins.skillProjection(entry.id, 1)).toBe(original);
+  expect((await next.native.syncNow()).problems).toEqual([]);
+  expect(t.asset(join(root, ".claude", "skills", t.skill))).toBe("1.0.0");
+  expect(t.asset(t.claude)).toBe("2.0.0");
+});
+
 it("preserves changes made through a plugin link without modifying the package or other targets", async () => {
   const t = trial();
   const entry = await t.install();
@@ -1117,7 +1149,7 @@ it("does not substitute the live plugin revision for a missing native pin", asyn
     }),
   );
   expect((await t.native.syncNow()).problems).toContainEqual(
-    expect.objectContaining({ entryId: entry.id, executor: "codex", code: "io_error" }),
+    expect.objectContaining({ entryId: entry.id, executor: "codex", code: "io_error", unavailableRevision: 89 }),
   );
   expect(t.asset(t.codex)).toBe("1.0.0");
 });

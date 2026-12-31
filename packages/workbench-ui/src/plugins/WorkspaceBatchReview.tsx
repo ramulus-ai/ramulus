@@ -1,10 +1,18 @@
 import type { PluginRun, PluginWorkspaceOperation, PluginWorkspacePreview } from "@ramulus/core";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
+import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
-import { type PluginTarget, usePluginMutation } from "./connection.ts";
+import { type PluginTarget, sendPlugin, usePluginMutation } from "./connection.ts";
+import { PluginDiff } from "./PluginDiff.tsx";
 import { pluginProblemMessage } from "./problem.ts";
 
+const verbs = {
+  create: "files.createOk",
+  replace: "editor.replace",
+  rename: "common.rename",
+  delete: "common.delete",
+} as const;
 function operationPath(operation: PluginWorkspaceOperation) {
   return operation.type === "rename" ? `${operation.from} → ${operation.to}` : operation.path;
 }
@@ -25,10 +33,19 @@ export function WorkspaceBatchReview({
 }) {
   const t = useT();
   const overlays = useOverlays();
-  const { busy, failure, perform } = usePluginMutation();
+  const { busy, failure, perform, clearFailure } = usePluginMutation();
   const [rootPath, setRootPath] = useState("");
   const [preview, setPreview] = useState<PluginWorkspacePreview | null>(null);
-  const [applied, setApplied] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const current = useRef<PluginWorkspacePreview | null>(null);
+  const blocked = busy || offline || submitted;
+  const workspace = target.workspaceName || t("management.workspace");
+  const destination = rootPath ? `${workspace} / ${rootPath}` : workspace;
+  const invalidate = (changed: boolean) => {
+    current.current = null;
+    setPreview(null);
+    setStale(changed);
+  };
   const [stale, setStale] = useState(false);
   const [treePaths, setTreePaths] = useState<readonly string[] | null>(null);
   const [treeOpen, setTreeOpen] = useState(false);
@@ -53,60 +70,66 @@ export function WorkspaceBatchReview({
     });
   }, [treePaths]);
 
-  // The reset intentionally follows the run and plan identity even though the
-  // effect only clears local state.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the plugin plan identity changes
   useEffect(() => {
-    setRootPath("");
-    setPreview(null);
-    setApplied(false);
-    setStale(false);
-    setTreePaths(null);
-    setTreeOpen(false);
-    setTreeFailure(false);
-  }, [run.runId, JSON.stringify(operations)]);
-
-  useEffect(() => {
-    if (!preview || typeof target.api.watchWorkspaceFiles !== "function") return;
+    if (!preview) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, target.session]);
-    const prefix = preview.rootPath ? `${preview.rootPath}/` : "";
-    void (async () => {
-      try {
-        for await (const event of target.api.watchWorkspaceFiles(target.workspaceId, undefined, signal)) {
-          if (signal.aborted) return;
-          const affected =
-            !preview.rootPath ||
-            !event.paths ||
-            event.paths.length === 0 ||
-            event.paths.some((path) => path === preview.rootPath || path.startsWith(prefix));
-          if (affected) {
-            setPreview(null);
-            setStale(true);
-            return;
-          }
-        }
-      } catch {
-        // A closing or revoked stream invalidates the preview through the Host
-        // request itself. It must not turn a background watcher into a crash.
+    const expire = () => {
+      if (current.current === preview) {
+        current.current = null;
+        setPreview(null);
+        setStale(true);
       }
-    })();
-    return () => controller.abort();
-  }, [preview, target]);
+    };
+    const timeout = setTimeout(expire, Math.max(0, preview.expiresAt - Date.now()));
+    const prefix = preview.rootPath ? `${preview.rootPath}/` : "";
+    if (offline || signal.aborted) expire();
+    else if (target.api.watchWorkspaceFiles)
+      void (async () => {
+        try {
+          for await (const event of target.api.watchWorkspaceFiles(target.workspaceId, undefined, signal)) {
+            if (signal.aborted) return;
+            if (
+              !prefix ||
+              !event.paths?.length ||
+              event.paths.some((path) => path === preview.rootPath || path.startsWith(prefix))
+            ) {
+              expire();
+              return;
+            }
+          }
+        } catch {
+          if (!signal.aborted) expire();
+        }
+      })();
+    return () => {
+      clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [preview, offline, target.api, target.session, target.workspaceId]);
 
-  if (!operations.length || !target.operator) return null;
+  useEffect(
+    () => () => {
+      current.current = null;
+    },
+    [],
+  );
+
+  if (!operations.length || !target.operator || run.status !== "succeeded" || run.diagnostic || run.patchStatus)
+    return null;
 
   const previewBatch = () =>
     void perform(async () => {
-      const root = await target.api.openWorkspaceRoot(target.workspaceId, rootPath, target.session);
-      const next = await target.api.previewWorkspaceBatch(
+      invalidate(false);
+      setTreeOpen(false);
+      const next = await target.api.reviewWorkspaceBatch(
         target.workspaceId,
-        { handle: root.handle, operations },
+        { runId: run.runId, rootPath },
         target.session,
       );
+      if (target.session.aborted) return;
+      current.current = next;
       setPreview(next);
-      setStale(false);
-      setApplied(false);
     });
 
   const openTree = () => {
@@ -139,66 +162,74 @@ export function WorkspaceBatchReview({
 
   const chooseRoot = (path: string) => {
     setRootPath(path);
-    setPreview(null);
-    setStale(false);
+    clearFailure();
+    invalidate(false);
     setTreeOpen(false);
   };
 
   const applyBatch = () =>
     void perform(async () => {
-      if (!preview) throw Error("scope_changed");
+      if (!preview) return;
       const confirmed = await overlays.confirm({
         title: t("plugins.applyEdit"),
-        body: [preview.rootPath || ".", `${preview.changes.length} ${t("management.records")}`].join(" · "),
-        danger: true,
+        body: [destination, t("set.backup.importChanges", { count: preview.changes.length })].join(" · "),
+        danger: preview.changes.some((change) => change.type === "delete" || change.type === "replace"),
       });
-      if (!confirmed) return;
-      await target.api.applyWorkspaceBatch(
-        target.workspaceId,
-        {
+      if (!confirmed || current.current !== preview) return;
+      if (preview.expiresAt <= Date.now() || target.session.aborted) {
+        invalidate(true);
+        return;
+      }
+      invalidate(false);
+      try {
+        await sendPlugin(target, "plugin.workspace.batch.apply", {
+          workspaceId: target.workspaceId,
+          runId: run.runId,
           handle: preview.handle,
           requestDigest: preview.requestDigest,
-          operations: preview.operations,
-        },
-        target.session,
-      );
-      setApplied(true);
-      refresh();
+        });
+        setSubmitted(true);
+      } catch (error) {
+        if (error instanceof Error && error.message === "outcome_unknown") setSubmitted(true);
+        throw error;
+      } finally {
+        refresh();
+      }
     });
 
   return (
     <div className="plugin-stack plugin-workspace-batch">
-      <strong>{t("plugins.applyEdit")}</strong>
-      <div className="plugin-line">
-        <label className="plugin-grow">
-          {t("management.workspace")}
-          <input
-            className="input"
-            value={rootPath}
-            disabled={busy || offline || applied}
-            onChange={(event) => {
-              setRootPath(event.target.value);
-              setPreview(null);
-              setStale(false);
-            }}
-            placeholder="."
-            aria-label={t("management.workspace")}
-            dir="ltr"
-          />
-        </label>
-        <button
-          type="button"
-          className="btn sm"
-          disabled={busy || offline || applied || treeBusy}
-          onClick={openTree}
-          aria-expanded={treeOpen}
-        >
-          {treeBusy ? t("common.loading") : t("management.workspace")}
-        </button>
-        <button type="button" className="btn sm" disabled={busy || offline || applied} onClick={previewBatch}>
-          {t("management.preview")}
-        </button>
-      </div>
+      {!preview && !submitted ? (
+        <>
+          <strong>{t("spec.workingCopy")}</strong>
+          <div className="plugin-line plugin-workspace-picker">
+            <label className="plugin-grow">
+              {t("create.ws.path")}
+              <input
+                className="input"
+                value={rootPath}
+                disabled={blocked}
+                onChange={(event) => chooseRoot(event.target.value)}
+                placeholder={workspace}
+                aria-label={t("create.ws.path")}
+                dir="ltr"
+              />
+            </label>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={blocked || treeBusy}
+              onClick={openTree}
+              aria-expanded={treeOpen}
+            >
+              {treeBusy ? t("common.loading") : t("dir.browseFolders")}
+            </button>
+            <button type="button" className="btn sm primary" disabled={blocked || treeBusy} onClick={previewBatch}>
+              {t("plugins.changeReview")}
+            </button>
+          </div>
+        </>
+      ) : null}
       {treeOpen ? (
         <div className="plugin-workspace-tree" role="tree" aria-label={t("management.workspace")}>
           {directories.map((path) => (
@@ -207,11 +238,12 @@ export function WorkspaceBatchReview({
               type="button"
               className="btn sm"
               role="treeitem"
+              disabled={blocked}
               aria-selected={rootPath === path}
               onClick={() => chooseRoot(path)}
               dir="ltr"
             >
-              {path || "."}
+              {path || workspace}
             </button>
           ))}
         </div>
@@ -221,35 +253,69 @@ export function WorkspaceBatchReview({
           {t("plugins.unavailable")}
         </span>
       ) : null}
-      <div className="plugin-entry">
-        <span className="plugin-caption">{operations.length}</span>
-        <div className="plugin-stack">
-          {operations.map((operation) => (
-            <code key={`${operation.type}-${operationPath(operation)}`} dir="ltr">
-              {operation.type} · {operationPath(operation)}
-            </code>
+      {submitted && !failure ? <span role="status">{t("plugins.applying")}</span> : null}
+      {!preview && !submitted ? (
+        <div className="plugin-stack plugin-entry">
+          {operations.map((operation, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a fixed ordered plan can edit the same path more than once.
+            <div className="plugin-line" key={`${i}-${operation.type}-${operationPath(operation)}`}>
+              <span>
+                {t(operation.type === "create" && operation.kind === "dir" ? "files.newFolder" : verbs[operation.type])}
+              </span>
+              <code dir="ltr">{operationPath(operation)}</code>
+            </div>
           ))}
         </div>
-      </div>
+      ) : null}
       {preview ? (
         <div className="plugin-preview plugin-stack">
           <div className="plugin-line">
-            <strong className="plugin-grow">{preview.rootPath || "."}</strong>
-            <span className="plugin-caption" dir="ltr">
-              {preview.requestDigest.slice(0, 12)}
-            </span>
+            <strong className="plugin-grow" dir="auto">
+              {destination}
+            </strong>
+            <span className="plugin-caption">{t("set.backup.importChanges", { count: preview.changes.length })}</span>
+            <button type="button" className="btn xs" disabled={blocked} onClick={() => chooseRoot(rootPath)}>
+              {t("wizard.back")}
+            </button>
           </div>
-          {preview.changes.map((change) => (
-            <div className="plugin-line" key={`${change.type}-${change.path}-${change.to ?? ""}`}>
-              <code>{change.type}</code>
-              <span className="plugin-grow" dir="ltr">
-                {change.type === "rename" ? `${change.path} → ${change.to}` : change.path}
-              </span>
-              {change.afterBytes !== undefined ? <span className="plugin-caption">{change.afterBytes} B</span> : null}
+          {preview.changes.map((change, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: repeated changes in one immutable preview need distinct identities.
+            <div className="plugin-stack" key={`${i}-${change.type}-${change.path}`}>
+              <div className="plugin-line">
+                <strong>
+                  {t(change.type === "create" && change.after === undefined ? "files.newFolder" : verbs[change.type])}
+                </strong>
+                <code className="plugin-grow" dir="ltr">
+                  {change.type === "rename" ? `${change.path} → ${change.to}` : change.path}
+                </code>
+              </div>
+              {change.before !== undefined || change.after !== undefined ? (
+                <>
+                  <PluginDiff before={change.before ?? ""} after={change.after ?? ""} />
+                  <Disclosure summary={t("plugins.selectedText")} variant="card">
+                    {change.before !== undefined ? (
+                      <>
+                        <span className="plugin-caption">{t("genui.kit.before")}</span>
+                        <pre dir="ltr" className="plugin-source">
+                          {change.before}
+                        </pre>
+                      </>
+                    ) : null}
+                    {change.after !== undefined ? (
+                      <>
+                        <span className="plugin-caption">{t("genui.kit.after")}</span>
+                        <pre dir="ltr" className="plugin-source">
+                          {change.after}
+                        </pre>
+                      </>
+                    ) : null}
+                  </Disclosure>
+                </>
+              ) : null}
             </div>
           ))}
-          <button type="button" className="btn sm primary" disabled={busy || offline || applied} onClick={applyBatch}>
-            {applied ? t("plugins.editApplied") : t("plugins.applyEdit")}
+          <button type="button" className="btn sm primary" disabled={blocked} onClick={applyBatch}>
+            {t("plugins.applyEdit")}
           </button>
         </div>
       ) : null}

@@ -43,6 +43,18 @@ test("npm bundles include only the chosen workspaces' closure and verify both li
   assert.throws(() => npmNotices(output, sources, true), /stale distribution notice/);
 });
 
+test("Host notices include the pinned provider dependency closure", (t) => {
+  const output = mkdtempSync(join(tmpdir(), "host-notices-"));
+  t.after(() => rmSync(output, { recursive: true, force: true }));
+  npmNotices(output, ["host"]);
+  const notices = readFileSync(join(output, "legal/dependencies.txt"), "utf8");
+  for (const name of ["@earendil-works/pi-ai", "proxy-agent-negotiate", "data-uri-to-buffer"])
+    assert.ok(notices.includes(`npm ${name}@`), name);
+  assert.match(notices, /Copyright \(c\) 2026 Earendil Inc\./);
+  assert.match(notices, /Copyright \(c\) 2026 Nathan Rajlich/);
+  assert.match(notices, /Copyright \(c\) 2014 Nathan Rajlich/);
+});
+
 test("Linux source archive retains its native license path and has no dangling links", (t) => {
   const root = mkdtempSync(join(tmpdir(), "driver-source-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

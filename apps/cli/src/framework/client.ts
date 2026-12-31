@@ -52,7 +52,7 @@ export function requireHostMethod<Key extends keyof HostClient>(
 }
 
 export function ramulusHome(env: NodeJS.ProcessEnv = process.env): string {
-  return resolveRamulusPaths(env).home;
+  return resolveRamulusPaths(env, undefined, "cli").home;
 }
 
 function readListenOverrideUrl(home: string): string | null {

@@ -1,15 +1,18 @@
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PLUGIN_HOME } from "@ramulus/core";
 import Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
 import { digestOf } from "../application/plugins/build.ts";
@@ -189,6 +192,179 @@ it("does not erase a rolled back change or let an old image revive the first or 
   expect(f.warn).not.toHaveBeenCalled();
 });
 
+it.each(["uninstall", "delete"])("erases every context with one recoverable %s decision", async (action) => {
+  const f = setup();
+  const history = digestOf(JSON.stringify([key.subject, installation]));
+  const remove = () =>
+    action === "uninstall"
+      ? f.store.recordRemoval(PLUGIN_HOME, installation, { generation: 2, deleteData: true, operator: key.subject })
+      : f.store.deleteAllData(installation);
+  f.repo.write(() => {
+    for (const address of [key, peer, neighbor, other]) f.store.setState(address, 0, "12");
+    f.store.saveRecord({ workspace: neighbor.workspace, kind: "recent", owner: key.subject, id: history, data: [] });
+  });
+  const bytes = f.store.dataBytes(workspace, installation) + f.store.dataBytes(neighbor.workspace, installation);
+  expect(f.store.totalDataBytes(installation)).toBe(bytes);
+  expect(f.store.dataScopes(installation)).toEqual([neighbor.workspace, workspace]);
+  await f.db.backup(join(f.dir, "all.db"));
+  expect(() =>
+    f.repo.write(() => {
+      remove();
+      expect(f.store.totalDataBytes(installation)).toBe(0);
+      throw Error("rollback");
+    }),
+  ).toThrow("rollback");
+  expect(f.store.totalDataBytes(installation)).toBe(bytes);
+  f.repo.write(remove);
+  expect(readdirSync(f.journal)).toHaveLength(1);
+  expect(f.store.dataScopes(installation)).toEqual([]);
+  expect(f.store.record(neighbor.workspace, "recent", history)).toBeNull();
+  expect(f.store.state(other)?.value).toBe("12");
+  f.repo.write(() => f.store.setState(neighbor, 0, "34"));
+  f.db.close();
+  const restored = f.open("all.db");
+  expect(restored.store.totalDataBytes(installation)).toBe(0);
+  for (const address of [key, peer, neighbor]) expect(restored.store.state(address)).toBeNull();
+  expect(restored.store.record(neighbor.workspace, "recent", history)).toBeNull();
+  expect(restored.store.state(other)?.value).toBe("12");
+  expect(f.open().store.state(neighbor)?.value).toBe("34");
+  expect(f.warn).not.toHaveBeenCalled();
+});
+
+it.each(["uninstall", "delete"])("detaches Bun data in every workspace only after a committed global %s", (action) => {
+  const f = setup();
+  const a = digestOf(workspace);
+  const b = digestOf(neighbor.workspace);
+  const old = f.store.runtimeDirectory(installation, a);
+  const second = f.store.runtimeDirectory(installation, b);
+  const unrelated = f.store.runtimeDirectory(other.installation, a);
+  const legacy = join(f.dir, "plugin-runtimes", "bun", "data", digestOf("earlier-build"), digestOf(installation));
+  mkdirSync(legacy, { recursive: true });
+  for (const path of [old, second, legacy, unrelated]) writeFileSync(join(path, "saved"), "123");
+  expect(f.store.totalDataBytes(installation)).toBe(9);
+  const remove = () =>
+    action === "uninstall"
+      ? f.store.recordRemoval(PLUGIN_HOME, installation, { generation: 2, deleteData: true, operator: key.subject })
+      : f.store.deleteAllData(installation);
+  expect(() =>
+    f.repo.write(() => {
+      remove();
+      expect(f.store.totalDataBytes(installation)).toBe(0);
+      expect(existsSync(old)).toBe(true);
+      throw Error("rollback");
+    }),
+  ).toThrow("rollback");
+  expect(f.store.totalDataBytes(installation)).toBe(9);
+  f.repo.write(remove);
+  for (const path of [old, second, legacy]) expect(existsSync(path)).toBe(false);
+  expect(readFileSync(join(unrelated, "saved"), "utf8")).toBe("123");
+
+  // An old worker may still have a path after cancellation. Even a late
+  // write there must not be observable by a new factory or a later restore.
+  mkdirSync(old, { recursive: true });
+  writeFileSync(join(old, "late"), "old");
+  const fresh = f.store.runtimeDirectory(installation, a);
+  expect(fresh).not.toBe(old);
+  expect(f.store.totalDataBytes(installation)).toBe(0);
+  writeFileSync(join(fresh, "saved"), "new");
+  f.repo.write(() =>
+    f.store.recordRemoval(PLUGIN_HOME, installation, {
+      generation: 4,
+      deleteData: false,
+      operator: key.subject,
+    }),
+  );
+  f.db.close();
+  const reopened = f.open();
+  expect(reopened.store.runtimeDirectory(installation, a)).toBe(fresh);
+  expect(readFileSync(join(fresh, "saved"), "utf8")).toBe("new");
+  expect(reopened.store.totalDataBytes(installation)).toBe(3);
+  expect(existsSync(old)).toBe(false);
+  expect(f.warn).not.toHaveBeenCalled();
+});
+
+it("recovers Bun cleanup after a committed intent and preserves fresh files over a restored database", async () => {
+  const f = setup();
+  const group = digestOf(workspace);
+  const old = f.store.runtimeDirectory(installation, group);
+  writeFileSync(join(old, "state"), "old");
+  f.put("7");
+  await f.db.backup(join(f.dir, "older.db"));
+  const journal = new PluginErasures(f.db, "h-one", f.dir, f.warn, f.store);
+  f.db.exec("BEGIN IMMEDIATE");
+  journal.prepare(PLUGIN_HOME, installation);
+  f.db.exec("COMMIT");
+  f.db.close();
+  expect(existsSync(old)).toBe(true);
+  const recovered = f.open();
+  expect(existsSync(old)).toBe(false);
+  const fresh = recovered.store.runtimeDirectory(installation, group);
+  writeFileSync(join(fresh, "state"), "fresh");
+  recovered.db.close();
+  const restored = f.open("older.db");
+  expect(restored.store.state(key)).toBeNull();
+  expect(restored.store.runtimeDirectory(installation, group)).toBe(fresh);
+  expect(restored.store.totalDataBytes(installation)).toBe(5);
+  expect(f.warn).not.toHaveBeenCalled();
+});
+
+it.skipIf(process.platform === "win32")("refuses redirected Bun data and retries cleanup after repair", () => {
+  const f = setup();
+  const group = digestOf(workspace);
+  const old = f.store.runtimeDirectory(installation, group);
+  const root = join(f.dir, "plugin-runtimes", "bun", "data");
+  const outside = join(f.dir, "unrelated");
+  const redirected = join(root, group);
+  const saved = join(f.dir, "saved-group");
+  writeFileSync(join(old, "value"), "old");
+  renameSync(redirected, saved);
+  mkdirSync(outside);
+  const sentinel = join(outside, digestOf(installation));
+  mkdirSync(sentinel);
+  writeFileSync(join(sentinel, "value"), "private");
+  symlinkSync(outside, redirected);
+  expect(() => f.store.runtimeDirectory(installation, group)).toThrow();
+  expect(() => f.store.runtimeDirectory(installation, "../unrelated")).toThrow();
+  f.repo.write(() => f.store.deleteAllData(installation));
+  expect(f.warn).toHaveBeenCalled();
+  expect(readFileSync(join(sentinel, "value"), "utf8")).toBe("private");
+  rmSync(redirected);
+  renameSync(saved, redirected);
+  const fresh = f.store.runtimeDirectory(installation, group);
+  expect(fresh).not.toBe(old);
+  expect(existsSync(old)).toBe(true);
+  f.db.close();
+  expect(f.open().store.runtimeDirectory(installation, group)).toBe(fresh);
+  expect(existsSync(old)).toBe(false);
+  expect(readFileSync(join(sentinel, "value"), "utf8")).toBe("private");
+});
+
+it("includes an empty locked context in a global review and refuses to bypass its damaged journal", () => {
+  const f = setup();
+  f.erase();
+  f.db.close();
+  writeFileSync(join(f.journal, readdirSync(f.journal)[0]!), "invalid");
+  const restored = f.open();
+  expect(restored.store.totalDataBytes(installation)).toBe(0);
+  expect(restored.store.dataScopes(installation)).toEqual([workspace]);
+  expect(() => restored.repo.write(() => restored.store.deleteAllData(installation))).toThrow();
+  expect(restored.store.stateLocked(workspace, installation)).toBe(true);
+});
+
+it("keeps an explicitly local grant notification out of other installation feeds", () => {
+  const f = setup();
+  const event = {
+    workspaceId: workspace,
+    type: "plugin.installation.changed",
+    resourceId: installation,
+    revision: 1,
+    status: "active",
+  } as const;
+  const seq = f.repo.write(() => f.store.notify(key.subject, event, false));
+  expect(f.store.changes(workspace, key.subject, 0).events).toEqual([{ ...event, seq }]);
+  expect(f.store.changes(neighbor.workspace, key.subject, 0)).toEqual({ seq, events: [], reset: false });
+});
+
 it.each([true, false])("recovers an interruption after intent flush, SQLite commit %s", (commit) => {
   const f = setup();
   f.put("51");
@@ -262,9 +438,89 @@ it("keeps writes after the last real erasure when a later uninstall retains data
   await snapshot("no-data.db");
   const cleared = f.open("no-data.db");
   expect(cleared.store.initialGeneration(workspace, installation, key.subject)).toBe(6);
+  expect(cleared.store.initialGeneration(neighbor.workspace, installation, key.subject)).toBe(6);
   expect(cleared.store.initialGeneration(workspace, installation, peer.subject)).toBeNull();
   expect(f.warn).not.toHaveBeenCalled();
 });
+
+it.each(["keep", "wrong owner", "wrong operator", "legacy", "delete", "clear later", "older values"])(
+  "replays only the confirmed original draft from a pre-uninstall backup (%s)",
+  async (scenario) => {
+    const f = setup();
+    const owner = "agent:original";
+    const operator = key.subject;
+    const item = {
+      workspaceId: workspace,
+      installationId: installation,
+      title: "Original",
+      status: "active",
+      digest: digestOf("original"),
+      generation: 1,
+      origin: "private",
+      actions: ["open"],
+    };
+    f.repo.write(() => {
+      f.store.saveRecord({
+        workspace,
+        kind: "installation",
+        id: installation,
+        owner: "*",
+        data: { installation: item, subjects: [owner, operator] },
+      });
+      f.store.saveRecord({
+        workspace,
+        kind: "draft",
+        id: installation,
+        owner,
+        data: {
+          workspaceId: workspace,
+          draftId: installation,
+          title: item.title,
+          revision: 1,
+          status: "ready",
+          files: [],
+        },
+      });
+      f.store.setState(neighbor, 0, "42");
+    });
+    await f.db.backup(join(f.dir, "active.db"));
+    if (scenario === "older values") {
+      f.repo.write(() => f.store.deleteAllData(installation));
+      f.put("43");
+    }
+    f.repo.write(() =>
+      f.store.recordRemoval(workspace, installation, {
+        generation: 2,
+        operator: scenario === "wrong operator" ? peer.subject : operator,
+        deleteData: scenario === "delete",
+        ...(scenario === "legacy" ? {} : { draftOwner: scenario === "wrong owner" ? "agent:other" : owner }),
+      }),
+    );
+    if (scenario === "clear later") f.repo.write(() => f.store.deleteAllData(installation));
+    const marker = readFileSync(join(f.journal, readdirSync(f.journal)[0]!), "utf8");
+    expect(marker).not.toMatch(/agent:|local-operator|private-installation/);
+    const restored = f.open("active.db");
+    const row = restored.store.record(PLUGIN_HOME, "installation", installation);
+    if (scenario === "wrong operator") {
+      expect(restored.store.stateLocked(PLUGIN_HOME, installation)).toBe(true);
+      expect(row?.data).not.toHaveProperty("retainedDraft");
+      return;
+    }
+    expect(row?.data).toMatchObject({ installation: { status: "removed", generation: 2 }, subjects: [operator] });
+    if (scenario === "keep") expect(row?.data).toMatchObject({ retainedDraft: { owner, operator } });
+    else expect(row?.data).not.toHaveProperty("retainedDraft");
+    const erased = ["delete", "clear later", "older values"].includes(scenario);
+    expect(restored.store.state(neighbor)?.value).toBe(erased ? undefined : "42");
+    if (scenario === "keep") {
+      await restored.db.backup(join(f.dir, "retained.db"));
+      restored.repo.write(() => restored.store.deleteAllData(installation));
+      const cleared = f.open("retained.db");
+      expect(cleared.store.record(PLUGIN_HOME, "installation", installation)?.data).not.toHaveProperty("retainedDraft");
+      expect(cleared.store.state(neighbor)).toBeNull();
+    }
+    expect(f.warn).not.toHaveBeenCalled();
+  },
+);
 
 it("does not cache a generation bound by an aborted activation in a pre-install backup", async () => {
   const f = setup();

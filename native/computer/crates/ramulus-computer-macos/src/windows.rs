@@ -971,6 +971,52 @@ pub fn window_info_by_id(window_id: u32) -> Option<WindowInfo> {
     all_windows_any_layer().into_iter().find(|w| w.window_id == window_id)
 }
 
+/// Read one exact, already-focused window without waking or activating an
+/// app, asking for permissions or capturing any image.
+pub fn focused_window_size(pid: i32, id: u32, blocked: &[String]) -> Option<(String, u16, u16)> {
+    let allowed = || {
+        crate::permissions::status::accessibility_granted()
+            && crate::permissions::status::screen_recording_granted()
+            && !crate::session::screen_locked()
+            && crate::security_prompt::safe_window_focus(pid, id)
+    };
+    if !allowed() || crate::security_prompt::security_prompt_on_screen() {
+        return None;
+    }
+    let window = describe_window(id)?;
+    if window_on_current_space_by_id(id) != Some(true) || !allowed() {
+        return None;
+    }
+    checked_window_size(window, pid, id, blocked)
+}
+
+fn checked_window_size(window: WindowDescription, pid: i32, id: u32, blocked: &[String]) -> Option<(String, u16, u16)> {
+    if window.window_id != id
+        || window.pid != pid
+        || window.layer != 0
+        || !window.is_on_screen
+        || !window.alpha.is_finite()
+        || window.alpha <= 0.
+        || window.app_name.trim().is_empty()
+    {
+        return None;
+    }
+    let app = window.app_name.to_lowercase();
+    let title = window.title.to_lowercase();
+    if blocked.iter().any(|pattern| {
+        let pattern = pattern.trim().to_lowercase();
+        !pattern.is_empty() && (app.contains(&pattern) || title.contains(&pattern))
+    }) {
+        return None;
+    }
+    let dimension = |n: f64| ((1.0..=65535.0).contains(&n) && n.fract() == 0.).then_some(n as u16);
+    Some((
+        window.app_name,
+        dimension(window.bounds.width)?,
+        dimension(window.bounds.height)?,
+    ))
+}
+
 /// The live owner and logical bounds of an addressable top-level window.
 pub fn window_input_geometry(window_id: u32) -> Option<(i32, WindowBounds)> {
     let window = describe_window(window_id)?;
@@ -1354,6 +1400,28 @@ mod tests {
             layer,
             is_on_screen: true,
             alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn focused_window_size_rejects_changed_owner_protected_title_and_hidden_or_invalid_bounds() {
+        let sample = || surface(42, 30, "My private note", 0, 1., 2.);
+        let mut window = sample();
+        window.app_name = "Notes".into();
+        assert_eq!(
+            checked_window_size(window, 30, 42, &[]),
+            Some(("Notes".into(), 200, 100))
+        );
+        assert_eq!(checked_window_size(sample(), 31, 42, &[]), None);
+        assert_eq!(checked_window_size(sample(), 30, 43, &[]), None);
+        assert_eq!(checked_window_size(sample(), 30, 42, &["PRIVATE".into()]), None);
+        let mut hidden = sample();
+        hidden.is_on_screen = false;
+        assert_eq!(checked_window_size(hidden, 30, 42, &[]), None);
+        for width in [0., 0.5, 65536., f64::NAN] {
+            let mut invalid = sample();
+            invalid.bounds.width = width;
+            assert_eq!(checked_window_size(invalid, 30, 42, &[]), None);
         }
     }
 

@@ -215,7 +215,7 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
       : state.connection === "live",
   );
   const settings = useLibrarySettings();
-  const { scopeWorkspaceId } = useLibraryScope();
+  const { scopeWorkspaceId, workspace } = useLibraryScope();
 
   const invFn = host.client.libraryNativeInventory;
   const invRes = useHostResource<NativeInventorySnapshot>(
@@ -249,7 +249,9 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
     { staleTimeMs: 60_000, tags: ["library:suites"], enabled: live && Boolean(listSuitesFn) },
   );
 
-  const listPluginsFn = host.client.libraryPlugins;
+  // The Library endpoint only counts Agent bundles. Showing it as the
+  // workspace total would hide installed tools behind a misleading zero.
+  const listPluginsFn = workspace ? undefined : host.client.libraryPlugins;
   const pluginsRes = useHostResource<LibraryPluginEntry[]>(
     host,
     listPluginsFn ? "library:plugins" : null,
@@ -282,7 +284,7 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
         managedPlugins: pluginsRes.data,
         composioStatus: composioRes.data,
       }),
-      ...(!pluginsRes.data && { plugins: null }),
+      ...(!listPluginsFn || !pluginsRes.data ? { plugins: null } : {}),
       ...(!composioRes.data && { connectors: null }),
     }),
     [
@@ -294,6 +296,7 @@ export function useLibrarySectionCounts(): LibrarySectionCounts {
       skillsRes.data,
       profilesRes.data,
       suitesRes.data,
+      listPluginsFn,
       pluginsRes.data,
       composioRes.data,
     ],

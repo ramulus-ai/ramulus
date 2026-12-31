@@ -22,13 +22,19 @@ import {
   PluginGithubLink,
   PluginGithubReview,
   PluginImportTicket,
+  PluginMeasurementRequest,
+  PluginMeasurementReviews,
   PluginModelInput,
   PluginModelReview,
   type PluginNode,
+  PluginPageProgram,
   PluginProposal,
   PluginPullRequest,
   PluginPullReview,
   PluginPullTarget,
+  PluginPushRequest,
+  PluginPushReview,
+  type PluginRegistryEntry,
   PluginRegistryMode,
   PluginRegistryPage,
   PluginRegistryReview,
@@ -37,7 +43,9 @@ import {
   PluginRun,
   PluginSelectionRequest,
   PluginSelectionReview,
+  PluginSourceAccess,
   PluginSourceBundle,
+  type PluginSourceComparison,
   PluginSupport,
   PluginSyncQuery,
   PluginSyncReply,
@@ -48,22 +56,20 @@ import {
   PluginTurnHookRequest,
   PluginTurnHookReview,
   PluginTurnHooks,
-  PluginWorkspaceApplyRequest,
-  PluginWorkspaceApplyResult,
-  PluginWorkspaceBatchRequest,
   PluginWorkspacePreview,
-  PluginWorkspaceRoot,
-  PluginWorkspaceRootRequest,
+  PluginWorkspaceReviewRequest,
+  pluginRepository,
   presentPluginFrame,
   Receipt,
   Routes,
   restrictedPluginBuild,
   storePluginSupport,
   storeRanking,
+  verifyPluginBundle,
   WorkspaceChangesStreamEvent,
 } from "@ramulus/core";
 import { z } from "zod";
-import { HostRequestError } from "./errors.ts";
+import { HostProtocolDecodeError, HostRequestError } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { StorePluginViews } from "./store-plugin-views.ts";
 
@@ -86,6 +92,11 @@ function checkedChanges(changes: PluginChanges, workspaceId: string, since: numb
     cursor = event.seq;
   }
   return changes;
+}
+
+/** Only the known expiry of one run can leave unrelated draft reviews open. */
+export function isPluginRunExpiry(event: PluginChanges["events"][number]) {
+  return event.type === "plugin.access.changed" && event.status === "expired" && event.resourceId.startsWith("prun-");
 }
 
 /** Bound to one authenticated Host client. Never persist frames, source, approvals or inputs. */
@@ -233,6 +244,13 @@ export function createPluginClient(
     return value;
   }
   const unavailable = (): Promise<never> => Promise.reject(new Error("unsupported_channel"));
+  const branchTarget = (route: string) => (workspaceId: string, runId: string, signal?: AbortSignal) =>
+    json(PluginPullTarget, query(route, workspaceId), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(PluginTaskRequest.parse({ runId })),
+      signal: signalOf(signal),
+    });
   const newPluginCommandId = () => {
     const uuid = globalThis.crypto?.randomUUID?.();
     return `pplugin-${uuid ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}`;
@@ -252,25 +270,17 @@ export function createPluginClient(
     active.throwIfAborted();
     const id = requestedCommandId ?? newPluginCommandId();
     const command = PluginCommand.parse({ ...input, workspaceId, type, commandId: id });
+    const body = JSON.stringify(command);
+    store?.checkCommand(type, id, body);
     const receipt = await json(Receipt, Routes.commands, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(command),
+      body,
       signal: active,
     });
     active.throwIfAborted();
     if (receipt.commandId !== id) throw new Error("scope_changed");
     return receipt;
-  };
-  const pluginCommand = async <T extends PluginCommandType>(
-    workspaceId: string,
-    type: T,
-    input: PluginCommandInput<T>,
-    signal?: AbortSignal,
-  ) => {
-    const receipt = await sendPluginCommand(workspaceId, type, input, signal);
-    if (receipt.status !== "accepted" || !receipt.result) throw new Error(receipt.error?.code ?? "command_rejected");
-    return receipt.result;
   };
   const catalog = (workspaceId: string) =>
     restrictedPluginBuild
@@ -346,15 +356,38 @@ export function createPluginClient(
             body: JSON.stringify(PluginModelInput.parse(request)),
             signal: signalOf(signal),
           }),
-    pullTarget: restrictedPluginBuild
+    measureTargets: restrictedPluginBuild
       ? unavailable
-      : (workspaceId: string, runId: string, signal?: AbortSignal) =>
-          json(PluginPullTarget, query(Routes.pluginPullTarget, workspaceId), {
+      : (workspaceId: string, installationId: string, actionId: string, signal?: AbortSignal) =>
+          json(PluginMeasurementReviews, query(Routes.pluginMeasureTargets, workspaceId), {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify(PluginTaskRequest.parse({ runId })),
+            body: JSON.stringify(PluginMeasurementRequest.parse({ installationId, actionId })),
             signal: signalOf(signal),
           }),
+    pullTarget: restrictedPluginBuild ? unavailable : branchTarget(Routes.pluginPullTarget),
+    pushTarget: restrictedPluginBuild ? unavailable : branchTarget(Routes.pluginPushTarget),
+    reviewPush: restrictedPluginBuild
+      ? unavailable
+      : async (workspaceId: string, request: PluginPushRequest, signal?: AbortSignal) => {
+          const input = PluginPushRequest.parse(request);
+          const review = await json(PluginPushReview, query(Routes.pluginPushReview, workspaceId), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(input),
+            signal: signalOf(signal),
+          });
+          if (
+            review.status === "review" &&
+            (input.lookupOnly ||
+              review.repo !== input.repo ||
+              review.base !== input.base ||
+              review.head !== input.head ||
+              review.headSha !== input.headSha)
+          )
+            throw new Error("scope_changed");
+          return review;
+        },
     reviewPull: restrictedPluginBuild
       ? unavailable
       : (workspaceId: string, request: PluginPullRequest, signal?: AbortSignal) =>
@@ -397,41 +430,23 @@ export function createPluginClient(
             throw new Error("scope_changed");
           return review;
         },
-    openWorkspaceRoot: restrictedPluginBuild
+    reviewWorkspaceBatch: restrictedPluginBuild
       ? unavailable
-      : async (workspaceId: string, rootPath: string, signal?: AbortSignal) => {
-          const request = PluginWorkspaceRootRequest.parse({ rootPath });
-          const result = await pluginCommand(workspaceId, "plugin.workspace.root.open", request, signal);
-          const raw = result.workspaceRoot;
-          if (!raw) throw new Error("incompatible_contract");
-          const root = PluginWorkspaceRoot.parse(JSON.parse(raw));
-          if (root.workspaceId !== workspaceId) throw new Error("scope_changed");
-          return root;
-        },
-    previewWorkspaceBatch: restrictedPluginBuild
-      ? unavailable
-      : async (
-          workspaceId: string,
-          request: Omit<PluginWorkspaceBatchRequest, "handle"> & { handle: string },
-          signal?: AbortSignal,
-        ) => {
-          const parsed = PluginWorkspaceBatchRequest.parse(request);
-          const result = await pluginCommand(workspaceId, "plugin.workspace.batch.preview", parsed, signal);
-          const raw = result.workspacePreview;
-          if (!raw) throw new Error("incompatible_contract");
-          const preview = PluginWorkspacePreview.parse(JSON.parse(raw));
-          if (preview.workspaceId !== workspaceId || preview.handle !== parsed.handle) throw new Error("scope_changed");
-          return preview;
-        },
-    applyWorkspaceBatch: restrictedPluginBuild
-      ? unavailable
-      : async (workspaceId: string, request: PluginWorkspaceApplyRequest, signal?: AbortSignal) => {
-          const parsed = PluginWorkspaceApplyRequest.parse(request);
-          const result = await pluginCommand(workspaceId, "plugin.workspace.batch.apply", parsed, signal);
-          const applied = PluginWorkspaceApplyResult.parse(result);
-          if (applied.requestDigest !== parsed.requestDigest || applied.handle !== parsed.handle)
+      : async (workspaceId: string, request: PluginWorkspaceReviewRequest, signal?: AbortSignal) => {
+          const input = PluginWorkspaceReviewRequest.parse(request);
+          const preview = await json(PluginWorkspacePreview, query(Routes.pluginWorkspaceReview, workspaceId), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(input),
+            signal: signalOf(signal),
+          });
+          if (
+            preview.workspaceId !== workspaceId ||
+            preview.runId !== input.runId ||
+            preview.rootPath !== input.rootPath
+          )
             throw new Error("scope_changed");
-          return applied;
+          return preview;
         },
     turnHooks: restrictedPluginBuild
       ? unavailable
@@ -476,13 +491,28 @@ export function createPluginClient(
         },
     reviewSelection: restrictedPluginBuild
       ? unavailable
-      : (workspaceId: string, request: PluginSelectionRequest, signal?: AbortSignal) =>
-          json(PluginSelectionReview, query(Routes.pluginSelectionReview, workspaceId), {
+      : async (workspaceId: string, request: PluginSelectionRequest, signal?: AbortSignal) => {
+          const input = PluginSelectionRequest.parse(request);
+          const review = await json(PluginSelectionReview, query(Routes.pluginSelectionReview, workspaceId), {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify(PluginSelectionRequest.parse(request)),
+            body: JSON.stringify(input),
             signal: signalOf(signal),
-          }),
+          });
+          const paths = [input.path, ...(input.paths ?? []).filter((path) => path !== input.path)];
+          const first = review.files[0];
+          if (
+            !first ||
+            review.path !== input.path ||
+            first.version !== review.version ||
+            first.text !== review.text ||
+            first.diff !== review.diff ||
+            review.files.length !== paths.length ||
+            review.files.some((file, index) => file.path !== paths[index])
+          )
+            throw Error("scope_changed");
+          return review;
+        },
     activity: restrictedPluginBuild
       ? unavailable
       : (workspaceId: string, agentId: string, signal?: AbortSignal) =>
@@ -501,8 +531,10 @@ export function createPluginClient(
         Routes.pluginCapabilities,
         { signal: signalOf(signal) },
       ),
-    tools: (workspaceId: string, signal?: AbortSignal) =>
-      read(PluginAgentTools, query(Routes.pluginTools, workspaceId), { signal: signalOf(signal) }),
+    tools: restrictedPluginBuild
+      ? unavailable
+      : (workspaceId: string, signal?: AbortSignal) =>
+          read(PluginAgentTools, query(Routes.pluginTools, workspaceId), { signal: signalOf(signal) }),
     list(workspaceId: string, cursor?: string, signal?: AbortSignal) {
       const path = query(Routes.pluginInstallations, workspaceId, {
         ...(cursor ? { cursor } : {}),
@@ -530,9 +562,29 @@ export function createPluginClient(
           read(PluginDescription, query(Routes.pluginAction(id, action), workspaceId, availability), {
             signal: signalOf(signal),
           }),
+    pageProgram: restrictedPluginBuild
+      ? unavailable
+      : (workspaceId: string, frame: Pick<PluginFrame, "instance" | "generation" | "revision">, signal?: AbortSignal) =>
+          read(
+            PluginPageProgram,
+            query(Routes.pluginPageProgram, workspaceId, {
+              runId: frame.instance,
+              generation: String(frame.generation),
+              revision: String(frame.revision),
+            }),
+            { signal: signalOf(signal) },
+          ),
     async run(workspaceId: string, id: string, signal?: AbortSignal) {
       const path = query(Routes.pluginRun(id), workspaceId);
-      const run = await readCurrent(viewRun, path, signal);
+      const run = await readCurrent(viewRun, path, signal).catch((error: unknown) => {
+        // Protocol failures can occur before observe() sees the new frame.
+        if (
+          store &&
+          (error instanceof HostProtocolDecodeError || error instanceof z.ZodError || error instanceof SyntaxError)
+        )
+          store.invalidate(workspaceId, id);
+        throw error;
+      });
       if (store) return store.observe(run, workspaceId, id);
       if (run.workspaceId !== workspaceId || run.runId !== id) throw new Error("unsupported_channel");
       return run;
@@ -625,6 +677,37 @@ export function createPluginClient(
             headers: { "content-type": "application/json" },
             signal: signalOf(signal),
           }),
+    releaseSource: restrictedPluginBuild
+      ? unavailable
+      : (
+          workspaceId: string,
+          { handle, sourceDigest }: Pick<PluginImportTicket, "handle" | "sourceDigest">,
+          signal?: AbortSignal,
+        ) =>
+          json(z.literal(true), query(Routes.pluginSourceImport, workspaceId), {
+            method: "DELETE",
+            body: JSON.stringify({ handle, sourceDigest }),
+            headers: { "content-type": "application/json" },
+            signal: signalOf(signal),
+          }),
+    compareSource: restrictedPluginBuild
+      ? unavailable
+      : async (workspaceId: string, ref: PluginSourceComparison, signal?: AbortSignal) => {
+          const result = await json(PluginSourceAccess, query(Routes.pluginSourceComparison, workspaceId), {
+            method: "POST",
+            body: JSON.stringify(ref),
+            headers: { "content-type": "application/json" },
+            signal: signalOf(signal),
+          });
+          if (
+            result.draftId !== ref.draftId ||
+            result.revision !== ref.revision ||
+            result.baseDigest !== ref.baseDigest ||
+            result.sourceDigest !== ref.sourceDigest
+          )
+            throw Error("scope_changed");
+          return result;
+        },
     prepareSource: restrictedPluginBuild
       ? unavailable
       : (workspaceId: string, raw: string, signal?: AbortSignal) =>
@@ -694,7 +777,7 @@ export function createPluginClient(
           } else if (event.type === "plugin.access.changed") {
             // The activation transaction can also expire a previous frame.
             // Only a known run expiry can be scoped to an individual read.
-            if (event.status === "expired" && event.resourceId.startsWith("prun-")) {
+            if (isPluginRunExpiry(event)) {
               expiredRuns ??= new Set();
               expiredRuns.add(Routes.pluginRun(event.resourceId));
             } else {
@@ -722,6 +805,7 @@ export function createPluginClient(
      * read through Host APIs before using a changed path.
      */
     async *watchWorkspaceFiles(workspaceId: string, since?: number, signal?: AbortSignal) {
+      if (restrictedPluginBuild) throw new Error("unsupported_channel");
       const active = signalOf(signal);
       const streamId = newPluginCommandId();
       const params = new URLSearchParams({ streamId, workspaceId, workspaceFiles: "1" });
@@ -744,3 +828,74 @@ export function createPluginClient(
   };
 }
 export type PluginClient = ReturnType<typeof createPluginClient>;
+
+/** Verify the exact selected source before offering an import. The caller owns the returned ticket. */
+export async function reviewPluginRegistry(
+  target: { api: PluginClient; workspaceId: string; session: AbortSignal },
+  page: PluginRegistryPage,
+  entry: PluginRegistryEntry,
+  hashSource: (value: string) => Promise<string>,
+  signal = target.session,
+) {
+  if (restrictedPluginBuild) throw Error("unsupported_channel");
+  signal.throwIfAborted();
+  const { registry } = page;
+  if (
+    !registry.entries.some(
+      (item) => item.id === entry.id && item.bundleDigest === entry.bundleDigest && item.path === entry.path,
+    )
+  )
+    throw Error("scope_changed");
+  const result = await target.api.prepareRegistry(
+    target.workspaceId,
+    { revision: registry.revision, id: entry.id, bundleDigest: entry.bundleDigest },
+    signal,
+  );
+  const { ticket, origin, bundle } = result;
+  try {
+    if (
+      entry.sourceDigest !== bundle.sourceDigest ||
+      entry.title !== bundle.title ||
+      entry.files !== bundle.files.length ||
+      ticket.files !== entry.files ||
+      ticket.sourceDigest !== entry.sourceDigest ||
+      ticket.title !== entry.title ||
+      (registry.revision === 0
+        ? origin !== undefined
+        : !origin ||
+          origin.kind !== "registry" ||
+          origin.repository !== pluginRepository ||
+          origin.repositoryId !== registry.repositoryId ||
+          origin.ownerId !== registry.ownerId ||
+          origin.commit !== registry.commit ||
+          origin.sourceDigest !== entry.sourceDigest ||
+          origin.path !== entry.id)
+    )
+      throw Error("scope_changed");
+    await verifyPluginBundle(bundle, hashSource);
+    if ((await hashSource(JSON.stringify(bundle))) !== entry.bundleDigest) throw Error("digest_mismatch");
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    void target.api.releaseSource(target.workspaceId, ticket, target.session).catch(() => {});
+    throw error;
+  }
+}
+
+/** A contribution needs the published bytes but never imports them into a draft. */
+export async function readPublishedPlugin(
+  api: PluginClient,
+  workspaceId: string,
+  page: PluginRegistryPage,
+  entry: PluginRegistryEntry,
+  hashSource: (value: string) => Promise<string>,
+  signal = api.session,
+) {
+  if (!page.catalog || !page.registry.commit || page.status !== "current") throw Error("scope_changed");
+  const session = api.session;
+  const { ticket, bundle } = await reviewPluginRegistry({ api, workspaceId, session }, page, entry, hashSource, signal);
+  await api.releaseSource(workspaceId, ticket, session).catch(() => {});
+  signal.throwIfAborted();
+  session.throwIfAborted();
+  return bundle;
+}

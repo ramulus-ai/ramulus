@@ -10,32 +10,45 @@ import { useT } from "../i18n.tsx";
 import { storeBuild } from "./channel.ts";
 import { hashSource } from "./community-files.ts";
 import { type PluginTarget, usePluginMutation } from "./connection.ts";
+import { SourceButton } from "./SourceButton.tsx";
 
-export async function reviewDirectory(target: PluginTarget, { sourceId, id }: PluginDirectorySelection) {
-  const result = await target.api.prepareDirectory(target.workspaceId, { sourceId, id }, target.session);
+export async function reviewDirectory(
+  target: PluginTarget,
+  { sourceId, id }: PluginDirectorySelection,
+  signal = target.session,
+) {
+  const result = await target.api.prepareDirectory(target.workspaceId, { sourceId, id }, signal);
   const { bundle, ticket, origin } = result;
-  if (
-    origin.sourceId !== sourceId ||
-    origin.id !== id ||
-    origin.sourceDigest !== bundle.sourceDigest ||
-    ticket.sourceDigest !== bundle.sourceDigest ||
-    ticket.title !== bundle.title ||
-    ticket.files !== bundle.files.length
-  )
-    throw Error("digest_mismatch");
-  await verifyPluginBundle(bundle, hashSource);
-  target.session.throwIfAborted();
-  return result;
+  try {
+    signal.throwIfAborted();
+    if (
+      origin.sourceId !== sourceId ||
+      origin.id !== id ||
+      origin.sourceDigest !== bundle.sourceDigest ||
+      ticket.sourceDigest !== bundle.sourceDigest ||
+      ticket.title !== bundle.title ||
+      ticket.files !== bundle.files.length
+    )
+      throw Error("digest_mismatch");
+    await verifyPluginBundle(bundle, hashSource);
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    void target.api.releaseSource(target.workspaceId, ticket, target.session).catch(() => {});
+    throw error;
+  }
 }
 
 export function DirectoryPicker({
   target,
   disabled,
+  compact,
   choose,
   onOpen,
 }: {
   target: PluginTarget;
   disabled: boolean;
+  compact?: boolean;
   onOpen: (value: boolean) => void;
   choose: (read: () => Promise<PluginDirectoryReview>) => void;
 }) {
@@ -53,11 +66,15 @@ export function DirectoryPicker({
     });
   return (
     <div className="plugin-stack">
-      <div className="plugin-line">
+      <div className={page || compact ? "plugin-line" : "plugin-directory-start"}>
         {page ? <strong dir="auto">{page.name}</strong> : null}
-        <button type="button" className="btn sm" disabled={disabled || busy} onClick={() => fetchPage()}>
-          {t(page ? "right.refresh" : "plugins.privateDirectory")}
-        </button>
+        <SourceButton
+          label={t(page ? "right.refresh" : "plugins.privateDirectory")}
+          hint={page || compact ? undefined : t("plugins.privateDirectoryHint")}
+          icon="lock"
+          disabled={disabled || busy}
+          onClick={() => fetchPage()}
+        />
         {page ? (
           <button
             type="button"

@@ -7,6 +7,8 @@ import {
   type PluginPullReview,
   type PluginPullState,
   type PluginPullTarget,
+  type PluginPushComparison,
+  type PluginPushRequest,
   type PluginRun,
 } from "@ramulus/core";
 import { checkCapability, type PluginAccess, type PluginBroker } from "./access.ts";
@@ -25,6 +27,26 @@ export interface DraftMatch {
 }
 export interface DraftConnector {
   target(workspace: string, signal: AbortSignal): Promise<PluginPullTarget>;
+  comparePush?(
+    workspace: string,
+    request: PluginPushRequest,
+    signal: AbortSignal,
+    check: () => void,
+  ): Promise<PluginPushComparison>;
+  push?(
+    workspace: string,
+    request: PluginPushRequest,
+    comparison: PluginPushComparison,
+    signal: AbortSignal,
+    check: () => void,
+    beforeSend: (actual: PluginPushComparison) => void,
+  ): Promise<void>;
+  findPush?(
+    request: PluginPushRequest,
+    match: Pick<DraftMatch, "repositoryId" | "userId" | "head" | "headSha">,
+    signal: AbortSignal,
+    check: () => void,
+  ): Promise<boolean>;
   compare(
     workspace: string,
     request: PluginPullRequest,
@@ -50,6 +72,8 @@ export type PullApproval = {
 export type PullSession = { run: PluginRun; access: () => PluginAccess };
 type Effect = {
   status: "applying" | "created" | "unknown" | "declined";
+  /** Only an explicit false proves that no write could have left the Host. */
+  dispatched?: boolean;
   capability: "git.pr.draft";
   marker: string;
   runId: string;
@@ -70,7 +94,10 @@ const link = (repo: string, number: number) => `https://github.com/${repo}/pull/
 // source, title, body or access token is written into the effect journal.
 const effectId = (r: PluginPullRequest) =>
   digestOf(JSON.stringify(["github-draft-v1", r.repo.toLowerCase(), r.head, r.base]));
-export function matchBranch(target: PluginBranch, request: PluginPullRequest) {
+export function matchBranch(
+  target: PluginBranch,
+  request: Pick<PluginPullRequest, "repo" | "head" | "headSha" | "base">,
+) {
   return (
     target.repo === request.repo &&
     target.head === request.head &&
@@ -78,7 +105,7 @@ export function matchBranch(target: PluginBranch, request: PluginPullRequest) {
     request.base !== target.head
   );
 }
-export function matchAccount(list: PluginPullAccount[], request: PluginPullRequest) {
+export function matchAccount(list: PluginPullAccount[], request: Pick<PluginPullRequest, "accountId" | "revision">) {
   return list.some((a) => a.id === request.accountId && a.revision === request.revision);
 }
 
@@ -161,31 +188,11 @@ export class DraftPulls {
       if (prior.status === "unknown") {
         this.#ctx.repo.write(() => {
           const live = this.#prior(workspaceId, input);
-          if (live?.status !== "unknown" || live.marker !== prior.marker) reject("scope_changed");
+          if (live?.marker !== prior.marker) reject("scope_changed");
+          if (live.status === "created" && live.number === number) return;
+          if (live.status !== "unknown") reject("scope_changed");
           this.#save(workspaceId, effectId(input), { ...prior, status: "created", number });
-          const saved = this.#ctx.repo.plugins.record(workspaceId, "run", prior.runId);
-          const previous = saved?.data as PluginRun | undefined;
-          if (
-            saved &&
-            previous?.pull?.status === "unknown" &&
-            previous.installationId === prior.installationId &&
-            previous.generation === prior.generation
-          ) {
-            const { diagnostic: _old, ...metadata } = previous;
-            const data: PluginRun = {
-              ...metadata,
-              status: previous.status === "cancelled" ? "cancelled" : "succeeded",
-              pull: { status: "confirmed", number },
-            };
-            this.#ctx.repo.plugins.saveRun({ ...saved, data }, this.#ctx.now());
-            this.#ctx.notify(saved.owner, {
-              workspaceId,
-              resourceId: prior.runId,
-              revision: 0,
-              status: data.status,
-              type: "plugin.run.changed",
-            });
-          }
+          this.#settle(workspaceId, prior, { status: "confirmed", number });
         });
       }
       return { status: "existing", url: link(input.repo, number) };
@@ -210,6 +217,39 @@ export class DraftPulls {
   #save(workspace: string, id: string, data: Effect) {
     this.#ctx.repo.plugins.saveRecord({ workspace, kind: "effect", owner: "*", id, data });
   }
+  #settle(
+    workspaceId: string,
+    effect: Effect,
+    pull: { status: "declined" } | { status: "confirmed"; number: number },
+    recovering = false,
+  ) {
+    const saved = this.#ctx.repo.plugins.record(workspaceId, "run", effect.runId);
+    const previous = saved?.data as PluginRun | undefined;
+    if (
+      !saved ||
+      !previous ||
+      previous.runId !== effect.runId ||
+      previous.workspaceId !== workspaceId ||
+      previous.installationId !== effect.installationId ||
+      previous.generation !== effect.generation ||
+      (previous.pull?.status !== "unknown" && !(recovering && previous.pull?.status === "submitting"))
+    )
+      return;
+    const { diagnostic: _old, ...metadata } = previous;
+    const data: PluginRun = {
+      ...metadata,
+      status: previous.status === "cancelled" ? "cancelled" : "succeeded",
+      pull,
+    };
+    this.#ctx.repo.plugins.saveRun({ ...saved, data }, this.#ctx.now());
+    this.#ctx.notify(saved.owner, {
+      workspaceId,
+      resourceId: effect.runId,
+      revision: 0,
+      status: data.status,
+      type: "plugin.run.changed",
+    });
+  }
   reserve(session: PullSession, approval: PullApproval, commandId: string) {
     const { runId, workspaceId, installationId, generation } = session.run;
     const { request, marker, comparison, requestDigest } = approval;
@@ -221,6 +261,7 @@ export class DraftPulls {
     if (this.#ctx.repo.plugins.hasOtherEffect(workspaceId, effectId(request))) reject("scope_changed");
     const record: Effect = {
       status: "applying",
+      dispatched: false,
       capability: "git.pr.draft",
       runId,
       installationId,
@@ -239,14 +280,28 @@ export class DraftPulls {
   }
   async submit(session: PullSession, approval: PullApproval, signal: AbortSignal): Promise<PluginPullState> {
     const { request, comparison, handle, requestDigest } = approval;
-    const { workspaceId } = session.run;
+    const { workspaceId, runId, installationId, generation } = session.run;
     let sent = false;
+    const reserved = () => {
+      const prior = this.#prior(workspaceId, request);
+      if (
+        prior?.status !== "applying" ||
+        prior.dispatched !== false ||
+        prior.marker !== approval.marker ||
+        prior.requestDigest !== requestDigest ||
+        prior.runId !== runId ||
+        prior.installationId !== installationId ||
+        prior.generation !== generation
+      )
+        reject("scope_changed");
+      return prior;
+    };
     const check = () => {
       signal.throwIfAborted();
       const live = session.access();
       checkCapability(live, "git.pr.draft");
-      if (approval.expiresAt <= this.#ctx.now() || this.#prior(workspaceId, request)?.marker !== approval.marker)
-        reject("scope_changed");
+      if (approval.expiresAt <= this.#ctx.now()) reject("scope_changed");
+      reserved();
       return live;
     };
     try {
@@ -262,6 +317,9 @@ export class DraftPulls {
       );
       const number = await connector.create(request, comparison, signal, () => {
         this.#broker.consume(handle, check, this.#intent(session, request, comparison), () => {
+          // Persist before releasing the authenticated POST. A crash from
+          // here on may leave a remote object even with no response.
+          this.#ctx.repo.write(() => this.#save(workspaceId, effectId(request), { ...reserved(), dispatched: true }));
           sent = true;
         });
       });
@@ -273,24 +331,42 @@ export class DraftPulls {
   }
   finish(workspace: string, approval: PullApproval, result: PluginPullState) {
     const previous = this.#prior(workspace, approval.request);
-    if (previous?.marker !== approval.marker || previous.status !== "applying") return;
-    if (result.status === "created")
+    if (
+      previous?.marker !== approval.marker ||
+      previous.status !== "applying" ||
+      previous.requestDigest !== approval.requestDigest ||
+      (result.status === "declined" && previous.dispatched !== false)
+    )
+      return;
+    // A cancellation may have closed the live view while the reply was in
+    // flight. Keep that cancellation and settle only the external outcome.
+    if (result.status === "created") {
+      const number = Number(result.url.split("/").pop());
       this.#save(workspace, effectId(approval.request), {
         ...previous,
         status: "created",
-        number: Number(result.url.split("/").pop()),
+        number,
       });
-    else
+      this.#settle(workspace, previous, { status: "confirmed", number });
+    } else {
       this.#save(workspace, effectId(approval.request), {
         ...previous,
         status: result.status === "declined" ? "declined" : "unknown",
       });
+      if (result.status === "declined") this.#settle(workspace, previous, { status: "declined" });
+    }
   }
   recover() {
     for (const item of this.#ctx.repo.plugins.pending("effect")) {
       const data = item.data as Effect;
-      if (data.capability === "git.pr.draft" && data.status === "applying")
-        this.#ctx.repo.write(() => this.#save(item.workspace, item.id, { ...data, status: "unknown" }));
+      if (data.capability !== "git.pr.draft" || data.status !== "applying") continue;
+      this.#ctx.repo.write(() => {
+        const live = this.#ctx.repo.plugins.record(item.workspace, "effect", item.id)?.data as Effect | undefined;
+        if (live?.status !== "applying" || live.marker !== data.marker) return;
+        const unsent = live.dispatched === false;
+        this.#save(item.workspace, item.id, { ...live, status: unsent ? "declined" : "unknown" });
+        if (unsent) this.#settle(item.workspace, live, { status: "declined" }, true);
+      });
     }
   }
 }

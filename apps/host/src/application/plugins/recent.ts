@@ -76,13 +76,28 @@ export function updateTrace(
   }
   store.saveRecord({ workspace, owner, kind: "recent", id, data: rows });
 }
-export function clearRecent(store: PluginStore, workspace: string, owner: string, installation: string) {
-  store.eraseRecord(workspace, "recent", identity(owner, installation));
+export function clearRecent(store: PluginStore, owner: string, installation: string) {
+  const id = identity(owner, installation);
+  for (const row of store.records("recent", undefined, id)) {
+    if (row.id === id && row.owner === owner) store.eraseRecord(row.workspace, "recent", id);
+  }
 }
 
 function external(run: PluginRun) {
-  const effect = run.model ? "model" : run.pull ? "pull" : run.task ? "test" : run.patchStatus ? "patch" : undefined;
-  const status = run.model?.status ?? run.pull?.status ?? run.task?.status ?? run.patchStatus;
+  const effect = run.model
+    ? "model"
+    : run.push
+      ? "push"
+      : run.pull
+        ? "pull"
+        : run.task
+          ? "test"
+          : run.patchTarget === "index"
+            ? "stage"
+            : run.patchStatus
+              ? "patch"
+              : undefined;
+  const status = run.model?.status ?? run.push?.status ?? run.pull?.status ?? run.task?.status ?? run.patchStatus;
   if (!status || !effect || status === "available") return {};
   const outcome =
     status === "unknown"

@@ -28,7 +28,9 @@ import {
   deviceProofPayload,
   type HostEvent,
   type Item,
+  PluginAgentTools,
   type Receipt,
+  Routes,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RuntimeError } from "./application/agents/runtime.ts";
@@ -1674,7 +1676,7 @@ describe("http", () => {
     ).toBe(403);
   });
 
-  it("binds the private plugin MCP endpoint to the live Agent session", async () => {
+  it("binds native plugin tool discovery to the live Agent session", async () => {
     const h = setup();
     const { workspaceId } = await ready(h);
     const created = await h.cmd("agent.create", {
@@ -1684,60 +1686,37 @@ describe("http", () => {
       effort: null,
       permissionMode: "full",
       parentId: null,
-      text: "plugin MCP auth",
+      text: "Discover plugin tools",
       mentions: [],
     });
     const agentId = created.result?.agentId ?? "";
     expect(agentId).toBeTruthy();
+    await h.adapter.waitForSend(1);
     const token = h.host.agentAccess.issueSessionToken(agentId);
-    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(
-      (
-        await h.cmd("library.settings.update", {
-          settings: {
-            ...h.host.repo.librarySettings(),
-            mcpRouter: { ...h.host.repo.librarySettings().mcpRouter, enabled: true },
-          },
-        })
-      ).status,
-    ).toBe("accepted");
-
+    expect(token).toBeTruthy();
     const app = createApp(h.host);
-    const path = `/mcp/router/fake/${encodeURIComponent(workspaceId)}?agentId=${encodeURIComponent(agentId)}&plugins=1`;
-    const request = (authorization?: string, route = path) =>
+    const request = (authorization?: string) =>
       app.fetch(
-        new Request(`http://127.0.0.1${route}`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...(authorization ? { authorization } : {}),
-          },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        new Request(`http://127.0.0.1${Routes.pluginTools}?workspaceId=${encodeURIComponent(workspaceId)}`, {
+          headers: authorization ? { authorization } : {},
         }),
         { incoming: { socket: { remoteAddress: "127.0.0.1" } } },
       );
-
     expect((await request()).status).toBe(401);
-    expect((await request(`Bearer ${h.host.token}`)).status).toBe(401);
-    expect((await request(`Bearer ${token}`)).status).toBe(200);
-    expect(
-      (
-        await request(
-          `Bearer ${token}`,
-          path.replace(encodeURIComponent(agentId), encodeURIComponent(`${agentId}-spoof`)),
-        )
-      ).status,
-    ).toBe(403);
-    expect(
-      (
-        await request(
-          `Bearer ${token}`,
-          `/mcp/router/fake/other-workspace?agentId=${encodeURIComponent(agentId)}&plugins=1`,
-        )
-      ).status,
-    ).toBe(403);
-    h.host.agentAccess.revokeSession(agentId);
     expect((await request(`Bearer ${token}`)).status).toBe(401);
+    const auth = `Ramulus-Agent ${token}`;
+    const response = await request(auth);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const tools = PluginAgentTools.parse(await response.json());
+    expect(tools).toContainEqual(
+      expect.objectContaining({
+        workspaceId,
+        command: expect.objectContaining({ type: "plugin.invoke", actionId: "open" }),
+      }),
+    );
+    h.host.agentAccess.revokeSession(agentId);
+    expect((await request(auth)).status).toBe(401);
   });
 
   it("retires only active browser listeners at absolute expiry without extending the session", () => {

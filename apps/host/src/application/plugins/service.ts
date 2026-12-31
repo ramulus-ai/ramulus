@@ -1,25 +1,44 @@
 import { createHash } from "node:crypto";
 import {
+  PLUGIN_HOME,
   type PluginActivity,
   type PluginAgentTool,
   type PluginAgentTools,
   type PluginCommand,
   type PluginDraft,
+  type PluginEditReference,
+  PluginPageProgram,
+  type PluginPushRequest,
   type PluginSelectionRequest,
-  type Receipt,
   storeRankingRun,
 } from "@ramulus/core";
-import { newId } from "../../util/ids.ts";
 import { setToolAccess, toolAccess } from "./agent-tools.ts";
 import { PluginAutomations } from "./automation.ts";
+import { sourceDigest } from "./build.ts";
 import { buildHistory } from "./build-history.ts";
-import { type ActionAvailability, PluginCatalogService, type PluginPackage, pluginAction } from "./catalog.ts";
-import { PluginContext, type PluginOptions, pluginDevice, reject } from "./context.ts";
+import {
+  type ActionAvailability,
+  builtinRankingId,
+  PluginCatalogService,
+  type PluginPackage,
+  pluginAction,
+} from "./catalog.ts";
+import {
+  type DraftCopyScope,
+  type PluginActor,
+  PluginContext,
+  type PluginOptions,
+  pluginDevice,
+  pluginSessionPolicy,
+  pluginSupportForActor,
+  reject,
+} from "./context.ts";
 import { PluginDrafts } from "./drafts.ts";
+import { retireExecutionGrants } from "./removal.ts";
 import { PluginRuns } from "./runs.ts";
+import { loadProgram } from "./scripts.ts";
 import { PersonalSync } from "./sync.ts";
 import { setSystemTrust, systemAccess } from "./system-trust.ts";
-import { PluginWorkspaceBatches } from "./workspace-batches.ts";
 
 export function pluginAgentToolId(
   installationId: string,
@@ -36,28 +55,6 @@ export function pluginAgentToolId(
   return `plugin-${hash}${version}`;
 }
 
-function pluginAgentCommandId(
-  authority: string,
-  workspace: string,
-  tool: Pick<PluginAgentTool, "installationId" | "actionId" | "generation" | "digest">,
-  requestId: string | number,
-): string {
-  const hash = createHash("sha256")
-    .update(
-      JSON.stringify([
-        authority,
-        workspace,
-        tool.installationId,
-        tool.actionId,
-        tool.generation,
-        tool.digest,
-        String(requestId),
-      ]),
-    )
-    .digest("hex");
-  return `pmt-mcp-${hash.slice(0, 48)}`;
-}
-
 export class PluginService {
   readonly #ctx: PluginContext;
   readonly #catalog: PluginCatalogService;
@@ -65,22 +62,24 @@ export class PluginService {
   readonly #runs: PluginRuns;
   readonly #drafts: PluginDrafts;
   readonly sync: PersonalSync;
-  readonly #workspaceBatches: PluginWorkspaceBatches;
 
   constructor(options: PluginOptions) {
     this.#ctx = new PluginContext(options);
     this.#catalog = new PluginCatalogService(this.#ctx, (next, change) => {
-      const { workspaceId, installationId } = next.installation;
-      if (options.trusted && change !== "system-update") {
-        options.repo.plugins.eraseRecord(workspaceId, "hostTrust", installationId);
-        options.repo.afterCommit(() => options.trusted?.retire(workspaceId, installationId));
-      }
-      if (change === "update" || change === "system-update") this.#runs.replace(next);
-      else this.#runs.invalidate(workspaceId, installationId, change === "withdraw" ? "all" : "installed");
-      this.#ctx.repo.afterCommit(() => this.automations.retireHooks(workspaceId, installationId));
+      const { workspaceId, installationId, status } = next.installation;
+      const preserveTrust = change === "system-update" ? workspaceId : undefined;
+      const retire = retireExecutionGrants(options.repo.plugins, next.installation, preserveTrust);
+      if (change !== "system-update") retire.add(workspaceId);
+      if (status !== "active" || change === "withdraw" || change === "recovery")
+        this.#runs.invalidate(workspaceId, installationId, "all");
+      else if (change === "update" || change === "system-update") this.#runs.replace(next);
+      else this.#runs.invalidate(workspaceId, installationId);
+      options.repo.afterCommit(() => {
+        this.automations.retireHooks(undefined, installationId);
+        for (const scope of retire) options.trusted?.retire(scope, installationId);
+      });
     });
     this.#runs = new PluginRuns(this.#ctx, this.#catalog);
-    this.#workspaceBatches = new PluginWorkspaceBatches(this.#ctx);
     this.automations = new PluginAutomations(this.#ctx, this.#catalog, this.#runs);
     this.#drafts = new PluginDrafts(this.#ctx, this.#runs, this.#catalog);
     this.sync = new PersonalSync(this.#ctx, this.#drafts);
@@ -117,9 +116,34 @@ export class PluginService {
     );
   }
 
-  restrictedAgent(actorId: string, workspace: string) {
+  #agent(actorId: string, workspace: string) {
     const actor = this.#ctx.options.resolve(actorId, workspace);
-    return !actor || actor.kind !== "agent" || !!pluginDevice(actor);
+    if (
+      actor?.kind !== "agent" ||
+      actor.id !== actorId ||
+      (actor.upstream && !actor.delegation) ||
+      pluginSessionPolicy(actor).distributionId === "unknown"
+    )
+      return;
+    return actor;
+  }
+
+  restrictedAgent(actorId: string, workspace: string) {
+    return !this.#agent(actorId, workspace);
+  }
+
+  /** Recheck browser sessions and Agent turn origins after the shared runtime probe.
+   * Operators use the Host catalog even when no workspace is open. */
+  async capabilities(actorId?: string, agentWorkspace?: string) {
+    const resolve = (): PluginActor | undefined => {
+      if (!actorId) return;
+      if (agentWorkspace !== undefined) return this.#agent(actorId, agentWorkspace);
+      if (actorId === "local-operator" || actorId.startsWith("browser:")) return this.#ctx.actor(actorId, PLUGIN_HOME);
+    };
+    const actor = resolve();
+    const ready = actor && this.prepareRuntime();
+    if (ready) await ready;
+    return pluginSupportForActor(this.support(), ready ? resolve() : actor);
   }
 
   recover() {
@@ -144,7 +168,45 @@ export class PluginService {
     this.#ctx.close();
     this.#drafts.close();
     this.#runs.close();
-    this.#workspaceBatches.close();
+  }
+
+  prepareRuntime(workspace?: string) {
+    if (!this.#ctx.options.prepareRuntime || this.#ctx.options.scripts) return;
+    // Passive catalog and Agent discovery must stay cheap for an empty
+    // workspace. Only a known installation needs an execution projection.
+    if (
+      workspace &&
+      !this.#ctx.repo.plugins
+        .records("installation", workspace)
+        .some((row) => (row.data as PluginPackage).installation.origin === "private")
+    )
+      return;
+    return this.#ctx.prepareRuntime();
+  }
+
+  prepareCommand(actorId: string, cmd: PluginCommand) {
+    if (!this.#ctx.options.prepareRuntime || this.#ctx.options.scripts) return;
+    // Never wait on a probe to stop work, withdraw access or use a builtin.
+    if (
+      ("installationId" in cmd && cmd.installationId === builtinRankingId) ||
+      (cmd.type.startsWith("plugin.draft.") && cmd.type !== "plugin.draft.import") ||
+      [
+        "plugin.safeMode",
+        "plugin.disable",
+        "plugin.uninstall",
+        "plugin.cancel",
+        "plugin.input",
+        "plugin.view.release",
+        "plugin.preview.stop",
+        "plugin.service.stop",
+        "plugin.permission.revoke",
+        "plugin.hook.revoke",
+        "plugin.automation.revoke",
+      ].includes(cmd.type)
+    )
+      return;
+    const actor = this.#ctx.authorize(actorId, cmd);
+    if (!pluginDevice(actor)) return this.prepareRuntime();
   }
 
   support() {
@@ -164,24 +226,24 @@ export class PluginService {
     const tools: PluginAgentTool[] = [];
     let cursor = "";
     for (let pageNo = 0; pageNo < 16; pageNo++) {
-      const page = this.#catalog.list(actor, workspace, cursor, false);
+      // The catalog has already authorized each listed action. Reuse that
+      // synchronous snapshot for descriptors, never for invocation.
+      const visible = new Map<string, PluginPackage>();
+      const page = this.#catalog.list(actor, workspace, cursor, false, {}, visible);
       for (const item of page.items) {
+        if (item.status !== "active" || item.unavailable || (page.safeMode?.enabled && item.origin !== "builtin"))
+          continue;
+        const pkg = visible.get(item.installationId);
+        if (!pkg) continue;
         for (const actionId of item.actions) {
-          let pkg: PluginPackage;
-          try {
-            pkg = this.#catalog.lookupAction(actor, workspace, item.installationId, actionId);
-          } catch {
-            continue;
-          }
+          if (item.unavailableActions?.includes(actionId)) continue;
           const action = pluginAction(pkg, actionId);
           const entry = action.entries[0];
           if (!entry || ("service" in entry && entry.service) || !action.slots.includes("agent.action")) continue;
-          const visible = this.#catalog.discover(actor, pkg);
-          if (!visible?.actions.includes(actionId)) continue;
           const installation = pkg.installation;
           tools.push({
             // Installation and action IDs may both contain '-', so concatenating
-            // the two fields is ambiguous. A short hash keeps the MCP/tool ID
+            // the two fields is ambiguous. A short hash keeps the tool ID
             // bounded while the actual immutable references remain explicit below.
             id: pluginAgentToolId(installation.installationId, action.id, installation.generation, installation.digest),
             title: `${installation.title} · ${action.id}`,
@@ -213,107 +275,6 @@ export class PluginService {
     return tools;
   }
 
-  /** Invoke a discovered Agent action through the same Host-owned run path used
-   * by the command API. This adapter is intentionally small so MCP/native
-   * callers cannot bypass generation, subject, capability or source checks. */
-  async invokeAgentTool(
-    actorId: string,
-    workspace: string,
-    toolId: string,
-    input: unknown,
-    signal?: AbortSignal,
-    requestId?: string | number | null,
-  ): Promise<Record<string, unknown>> {
-    const tool = this.agentTools(actorId, workspace).find((candidate) => candidate.id === toolId);
-    if (!tool) reject("not_found");
-    const authority = this.agentReceiptAuthority(actorId, workspace) ?? actorId;
-    const command = {
-      type: "plugin.invoke" as const,
-      commandId:
-        requestId === undefined || requestId === null
-          ? newId("pmt")
-          : pluginAgentCommandId(authority, workspace, tool, requestId),
-      workspaceId: workspace,
-      installationId: tool.installationId,
-      generation: tool.generation,
-      actionId: tool.actionId,
-      input,
-      resourceRefs: [],
-    };
-    const commandDigest = createHash("sha256").update(JSON.stringify(command)).digest("hex");
-    const started = this.#ctx.repo.write(() => {
-      const prior = this.#ctx.repo.receiptBinding(command.commandId);
-      if (prior) {
-        if (prior.authorityId !== authority || prior.digest !== commandDigest) reject("command_conflict");
-        const receipt = this.#ctx.repo.receipt(command.commandId);
-        if (receipt) return receipt.result;
-        reject("command_conflict");
-      }
-      this.#ctx.repo.bindReceipt(command.commandId, authority, commandDigest);
-      const result = this.apply(actorId, command);
-      if (typeof result === "function") reject("outcome_unknown");
-      const receipt: Receipt = {
-        commandId: command.commandId,
-        status: "accepted",
-        result,
-        error: null,
-        at: this.#ctx.now(),
-      };
-      this.#ctx.repo.saveReceipt(receipt);
-      return result;
-    });
-    const result = started;
-    const runId = result?.runId;
-    if (!runId) return result ?? {};
-
-    let cancelledAt: number | undefined;
-    const abort = () => {
-      cancelledAt ??= Date.now();
-      try {
-        this.#ctx.repo.write(() =>
-          this.apply(actorId, {
-            type: "plugin.cancel",
-            commandId: newId("pmc"),
-            workspaceId: workspace,
-            runId,
-          }),
-        );
-      } catch {
-        // The normal run/source watcher will retire the job if authority is
-        // revoked while the MCP request is being cancelled.
-      }
-    };
-    if (signal?.aborted) abort();
-    else signal?.addEventListener("abort", abort, { once: true });
-    try {
-      const deadline = Date.now() + 60_000;
-      for (;;) {
-        let run: ReturnType<PluginService["run"]>;
-        try {
-          run = this.run(actorId, workspace, runId);
-        } catch (error) {
-          if (cancelledAt !== undefined) {
-            return {
-              runId,
-              status: "outcome_unknown",
-              diagnostic: { code: "outcome_unknown", retry: "none" },
-            };
-          }
-          throw error;
-        }
-        if (["succeeded", "failed", "cancelled", "outcome_unknown"].includes(run.status)) return run;
-        const stopAt = cancelledAt === undefined ? deadline : Math.min(deadline, cancelledAt + 5_000);
-        if (Date.now() >= stopAt) {
-          return cancelledAt === undefined
-            ? run
-            : { ...run, status: "outcome_unknown", diagnostic: { code: "outcome_unknown", retry: "none" } };
-        }
-        await new Promise((resolve) => setTimeout(resolve, Math.min(100, stopAt - Date.now())));
-      }
-    } finally {
-      signal?.removeEventListener("abort", abort);
-    }
-  }
   activity(
     actorId: string,
     workspace: string,
@@ -328,15 +289,27 @@ export class PluginService {
     const agent = this.#ctx.repo.agent(agentId);
     if (!agent || agent.workspaceId !== workspace) reject("not_found");
     const seq = this.#ctx.changes(actorId, workspace, -1).seq;
-    const latest = this.#ctx.repo.plugins.record(workspace, "activity", agentId)?.data as { id: string } | undefined;
+    const latest = this.#ctx.repo.plugins.record(workspace, "activity", agentId)?.data as
+      | { id: string; recent?: string[] }
+      | undefined;
     const empty = { seq, draft: null, run: null, proposal: null, installation: null };
     if (!latest) return empty;
+    if (actor.kind === "operator") {
+      // A private edit must neither displace another operator's last visible
+      // card nor appear in the count next to that operator's draft list.
+      const visible = new Set<string>();
+      for (const { draftId, scope } of this.#ctx.repo.plugins.draftScopes(owner)) {
+        if (this.#ctx.mayReadDraft(actor, workspace, draftId, scope)) visible.add(draftId);
+      }
+      const current = (latest.recent ?? [latest.id]).find((id) => visible.has(id)) ?? visible.values().next().value;
+      if (!current) return empty;
+      const activity = this.#activity(actorId, workspace, current, history, reviewState);
+      if (conversationDrafts) activity.conversationDraftCount = visible.size;
+      return activity;
+    }
     const stored = this.#ctx.repo.plugins.record(workspace, "draft", latest.id);
     if (!stored || stored.owner !== owner || !this.#ctx.mayReadDraft(actor, workspace, latest.id)) return empty;
-    const activity = this.#activity(actorId, workspace, latest.id, history, reviewState);
-    if (conversationDrafts && actor.kind === "operator")
-      activity.conversationDraftCount = this.#ctx.repo.plugins.countDrafts(workspace, owner);
-    return activity;
+    return this.#activity(actorId, workspace, latest.id, history, reviewState);
   }
   conversationDrafts(actorId: string, workspace: string, agentId: string) {
     return this.#drafts.conversationDrafts(this.#ctx.actor(actorId, workspace), workspace, agentId);
@@ -380,6 +353,7 @@ export class PluginService {
       { draftId: installationId, revision: generation, digest, actionId, input },
       signal,
       checked,
+      "installed",
     );
   }
   exportSource(actorId: string, workspace: string, id: string, revision: number) {
@@ -397,9 +371,25 @@ export class PluginService {
   prepareGithub(actorId: string, workspace: string, link: string, signal: AbortSignal) {
     return this.#drafts.prepareGithub(this.#ctx.actor(actorId, workspace, "approve"), workspace, link, signal);
   }
+  compareSource(
+    actorId: string,
+    workspace: string,
+    ref: Parameters<PluginDrafts["compareSource"]>[2],
+    signal: AbortSignal,
+  ) {
+    return this.#drafts.compareSource(this.#ctx.actor(actorId, workspace, "approve"), workspace, ref, signal);
+  }
+  releaseSource(actorId: string, workspace: string, ticket: Parameters<PluginDrafts["releaseSource"]>[2]) {
+    this.#drafts.releaseSource(this.#ctx.actor(actorId, workspace, "approve"), workspace, ticket);
+  }
   prepareSource(actorId: string, workspace: string, raw: string) {
     return this.#drafts.prepareSource(this.#ctx.actor(actorId, workspace, "approve"), workspace, raw);
   }
+  startDraftCopy(actorId: string, reference: PluginEditReference, agentId: string, commandId: string) {
+    const actor = this.#ctx.actor(actorId, reference.workspaceId, "approve");
+    return this.#drafts.startCopy(actor, reference, agentId, commandId);
+  }
+
   draftActivity(
     actorId: string,
     workspace: string,
@@ -410,7 +400,10 @@ export class PluginService {
   ) {
     const actor = this.#ctx.actor(actorId, workspace);
     const record = this.#ctx.repo.plugins.record(workspace, "draft", id);
-    const owner = agentId === undefined ? actor.id : this.#ctx.conversationOwner(actor, workspace, agentId);
+    // The single-card read also serves an explicitly retained draft whose
+    // conversation has since been removed. The index still requires a live Agent.
+    if (agentId !== undefined && actor.kind !== "operator") reject("not_found");
+    const owner = agentId === undefined ? actor.id : `agent:${agentId}`;
     if (!record || record.owner !== owner) reject("not_found");
     return this.#activity(actorId, workspace, id, history, reviewState);
   }
@@ -418,8 +411,7 @@ export class PluginService {
     const actor = this.#ctx.actor(actorId, workspace);
     const seq = this.#ctx.changes(actorId, workspace, -1).seq;
     const stored = this.#ctx.repo.plugins.record(workspace, "draft", id);
-    if (!stored || !this.#ctx.mayInspect(actor, stored.owner) || !this.#ctx.mayReadDraft(actor, workspace, id))
-      reject("not_found");
+    if (!stored || !this.#ctx.mayOpenDraft(actor, workspace, id, stored.owner)) reject("not_found");
     const owner = stored.owner;
     const draft = this.#drafts.project(stored.data as PluginDraft, owner);
     const previous = this.#catalog.find(actor, workspace, draft.draftId);
@@ -443,12 +435,20 @@ export class PluginService {
         /* A revoked session has no interactive frame. */
       }
     }
+    const scope =
+      actor.kind === "operator" && owner.startsWith("agent:")
+        ? (this.#ctx.repo.plugins.record(workspace, "draftScope", id)?.data as DraftCopyScope | string | undefined)
+        : undefined;
     return {
       seq,
       draft,
       run,
+      ...(scope && typeof scope === "object" && scope.operator === actor.id && scope.original.workspaceId === workspace
+        ? { editOriginal: scope.original }
+        : {}),
       proposal: proposal && reviewState ? this.#drafts.reviewProposal(actor, proposal, previous) : proposal,
       installation,
+      ...(installation && previous?.draftRevision ? { installedRevision: previous.draftRevision } : {}),
       ...(history ? { buildHistory: buildHistory(this.#ctx, workspace, owner, id) } : {}),
     };
   }
@@ -522,6 +522,26 @@ export class PluginService {
   pullTarget(actorId: string, workspace: string, id: string, signal: AbortSignal) {
     return this.#runs.pullTarget(this.#ctx.actor(actorId, workspace, "approve"), workspace, id, signal);
   }
+  async measureTargets(
+    actorId: string,
+    workspace: string,
+    installationId: string,
+    actionId: string,
+    signal: AbortSignal,
+  ) {
+    return this.#runs.operations.measureTargets(() => {
+      const actor = this.#ctx.actor(actorId, workspace, "approve");
+      const pkg = this.#catalog.lookup(actor, workspace, installationId);
+      this.#catalog.guard(actor, pkg);
+      return { actor, pkg, action: pluginAction(pkg, actionId) };
+    }, signal);
+  }
+  pushTarget(actorId: string, workspace: string, id: string, signal: AbortSignal) {
+    return this.#runs.pushTarget(this.#ctx.actor(actorId, workspace, "approve"), workspace, id, signal);
+  }
+  reviewPush(actorId: string, workspace: string, request: PluginPushRequest, signal: AbortSignal) {
+    return this.#runs.reviewPush(this.#ctx.actor(actorId, workspace, "approve"), workspace, request, signal);
+  }
   reviewPull(
     actorId: string,
     workspace: string,
@@ -532,6 +552,14 @@ export class PluginService {
   }
   reviewTest(actorId: string, workspace: string, id: string, signal: AbortSignal) {
     return this.#runs.reviewTest(this.#ctx.actor(actorId, workspace, "approve"), workspace, id, signal);
+  }
+  reviewWorkspaceBatch(
+    actorId: string,
+    workspace: string,
+    request: import("@ramulus/core").PluginWorkspaceReviewRequest,
+    signal: AbortSignal,
+  ) {
+    return this.#runs.reviewWorkspaceBatch(this.#ctx.actor(actorId, workspace, "approve"), workspace, request, signal);
   }
   reviewSelection(actorId: string, workspace: string, request: PluginSelectionRequest, signal: AbortSignal) {
     const actor = this.#ctx.actor(actorId, workspace, "approve");
@@ -550,6 +578,7 @@ export class PluginService {
     }
     if (
       declared.entries[0]?.kind === "host" &&
+      workspace !== PLUGIN_HOME &&
       actor.id === "local-operator" &&
       this.#ctx.options.trusted &&
       installation.status === "active"
@@ -558,7 +587,7 @@ export class PluginService {
         installation,
         action: declared,
         systemAccess: {
-          ...systemAccess(this.#ctx, actor, pkg),
+          ...systemAccess(this.#ctx, actor, pkg, action),
           ...(declared.entries[0].service ? this.#runs.serviceInfo(actor, pkg, action) : {}),
         },
       };
@@ -586,6 +615,46 @@ export class PluginService {
     const run = this.#runs.inspect(actor, workspace, id);
     if (pluginDevice(actor) && !storeRankingRun(run, workspace, id)) reject("not_found");
     return { ...run, seq: this.#ctx.changes(actorId, workspace, -1).seq };
+  }
+  /** Page bytes are requested separately and never enter a run, event or receipt. */
+  pageProgram(actorId: string, workspace: string, id: string, generation: number, revision: number) {
+    const actor = this.#ctx.actor(actorId, workspace, "approve");
+    if (actor.upstream || actor.delegation) reject("permission_denied");
+    const { pkg, preview } = this.#runs.pageView(actor, workspace, id, generation, revision);
+    const { installationId, digest } = pkg.installation;
+    const { draftRevision, script } = pkg;
+    if (!script || !draftRevision) reject("not_found");
+    // Use source access, not the broader compiled-preview exception at PLUGIN_HOME.
+    const source = this.#drafts.revision(actor, workspace, installationId, draftRevision, "page.tsx");
+    const store = this.#ctx.repo.plugins;
+    let expected = pkg.draftSourceDigest;
+    if (preview) {
+      // Automatic samples are prepared before the build record is committed.
+      const draft = store.record(workspace, "draft", installationId);
+      const head = draft?.data as PluginDraft | undefined;
+      const build = store.record(workspace, "build", `${installationId}.${draftRevision}`);
+      const compiled = build?.data as { ok?: boolean; digest?: string; sourceDigest?: string } | undefined;
+      if (
+        head?.previewRevision !== draftRevision ||
+        head.previewDigest !== digest ||
+        build?.owner !== draft?.owner ||
+        !compiled?.ok ||
+        compiled.digest !== digest
+      )
+        reject("stale_frame");
+      expected = compiled.sourceDigest;
+    }
+    if (sourceDigest(source.files) !== expected) reject("digest_mismatch");
+    const program = loadProgram(store, workspace, installationId, script);
+    let code: unknown;
+    try {
+      code = JSON.parse(program)?.page;
+    } catch {
+      reject("incompatible_contract");
+    }
+    const page = PluginPageProgram.safeParse({ code });
+    if (!page.success || !page.data.code.trim()) reject("incompatible_contract");
+    return page.data;
   }
   draft(actorId: string, workspace: string, id: string) {
     return this.#drafts.read(this.#ctx.actor(actorId, workspace), workspace, id);
@@ -615,26 +684,12 @@ export class PluginService {
     const actor = this.#ctx.authorize(actorId, cmd);
     const workspace = cmd.workspaceId;
     switch (cmd.type) {
-      case "plugin.workspace.root.open":
-        return async () => ({
-          workspaceRoot: JSON.stringify(await this.#workspaceBatches.open(actor, workspace, cmd)),
-        });
-      case "plugin.workspace.batch.preview":
-        return async () => ({
-          workspacePreview: JSON.stringify(await this.#workspaceBatches.preview(actor, workspace, cmd)),
-        });
-      case "plugin.workspace.batch.apply":
-        return async () => {
-          const result = await this.#workspaceBatches.apply(actor, workspace, cmd);
-          return result;
-        };
       case "plugin.hook.approve":
       case "plugin.automation.approve":
         return this.automations.approve(actor.id, cmd);
       case "plugin.hook.revoke":
-        return this.automations.revoke(actor.id, workspace, cmd.authorizationId, "turnHook");
       case "plugin.automation.revoke":
-        return this.automations.revoke(actor.id, workspace, cmd.authorizationId);
+        return this.automations.revoke(actor.id, cmd);
       case "plugin.safeMode": {
         const previous = this.#ctx.safety(workspace);
         if (previous.revision !== cmd.expectedRevision) reject("generation_conflict");
@@ -647,31 +702,34 @@ export class PluginService {
           data: { enabled: cmd.enabled, revision },
         });
         if (cmd.enabled) {
-          this.#ctx.repo.afterCommit(() => this.#ctx.options.trusted?.retire(workspace));
-          const ids = new Set(
-            [
-              ...this.#ctx.repo.plugins.records("installation", workspace),
-              ...this.#ctx.repo.plugins.records("draft", workspace),
-            ].map((row) => row.id),
-          );
-          for (const id of ids) if (id !== "builtin-changes-ranking") this.#runs.invalidate(workspace, id, "all");
-          this.#runs.cancelAutomation(workspace);
-          this.#ctx.repo.afterCommit(() => this.automations.retireHooks(workspace));
-          this.#drafts.suspend(workspace);
-          this.#ctx.repo.afterCommit(() => this.sync.suspend());
+          const retire = retireExecutionGrants(this.#ctx.repo.plugins);
+          retire.add(workspace);
+          this.#runs.suspend();
+          this.#drafts.suspend();
+          this.#ctx.repo.afterCommit(() => {
+            this.automations.retireHooks();
+            this.sync.suspend();
+            for (const scope of retire) this.#ctx.options.trusted?.retire(scope);
+          });
         }
-        this.#ctx.notify("*", {
-          workspaceId: workspace,
-          type: "plugin.access.changed",
-          status: cmd.enabled ? "revoked" : "granted",
-          resourceId: "workspace",
-          revision,
-          commandId: cmd.commandId,
-        });
+        this.#ctx.notify(
+          "*",
+          {
+            workspaceId: workspace,
+            type: "plugin.access.changed",
+            status: cmd.enabled ? "revoked" : "granted",
+            resourceId: "workspace",
+            revision,
+            commandId: cmd.commandId,
+          },
+          true,
+        );
         return { revision: String(revision) };
       }
       case "plugin.sync":
         return reject("permission_denied");
+      case "plugin.draft.applyCopy":
+        return this.#drafts.applyCopy(actor, cmd);
       case "plugin.draft.import":
         return this.#drafts.importSource(actor, cmd);
       case "plugin.draft.create":
@@ -713,7 +771,7 @@ export class PluginService {
         const pkg = this.#catalog.lookup(actor, workspace, cmd.installationId);
         this.#catalog.guard(actor, pkg);
         const access = {
-          ...systemAccess(this.#ctx, actor, pkg),
+          ...systemAccess(this.#ctx, actor, pkg, cmd.serviceId),
           ...this.#runs.serviceInfo(actor, pkg, cmd.serviceId),
         };
         const entry = pluginAction(pkg, cmd.serviceId).entries[0];
@@ -788,12 +846,18 @@ export class PluginService {
         const pkg = this.#catalog.lookupAction(actor, workspace, cmd.installationId, cmd.actionId);
         return this.#runs.invoke(actor, pkg, cmd);
       }
+      case "plugin.model.process":
+        return this.#runs.processModel(actor, cmd);
       case "plugin.model.send":
         return this.#runs.sendModel(actor, cmd);
       case "plugin.pull.create":
         return this.#runs.createPull(actor, cmd);
+      case "plugin.git.push":
+        return this.#runs.push(actor, cmd);
       case "plugin.task.start":
         return this.#runs.startTest(actor, cmd);
+      case "plugin.workspace.batch.apply":
+      case "plugin.git.stage":
       case "plugin.patch.apply":
         return this.#runs.applyPatch(actor, cmd);
       case "plugin.input":

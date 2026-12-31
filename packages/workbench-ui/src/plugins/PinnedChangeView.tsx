@@ -7,7 +7,7 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import { changeRoutes, panelIdentity, pluginSourceLabel } from "./change-routes.ts";
 import { storeBuild } from "./channel.ts";
 import { type PluginTarget, usePluginMutation } from "./connection.ts";
-import { PluginProblem, PluginRunView, PreviousPluginFrame, pluginTitle } from "./PluginView.tsx";
+import { type OpenPanelAction, PluginProblem, PluginRunView, PreviousPluginFrame, pluginTitle } from "./PluginView.tsx";
 import { type OpenedView, useViewOwner } from "./view-owner.ts";
 
 const panel = { slot: "workspace.panel" } as const;
@@ -59,7 +59,7 @@ export function PinChangeView({ target, item }: { target: PluginTarget; item: Pl
     <button
       type="button"
       className="ibtn sm"
-      aria-label={label}
+      aria-label={item.origin === "private" ? `${label} · ${item.title} · ${pluginSourceLabel(t, item)}` : label}
       title={label}
       aria-pressed={pinned}
       onClick={() => {
@@ -80,12 +80,14 @@ export function PinChangeView({ target, item }: { target: PluginTarget; item: Pl
 }
 
 interface PanelProps {
+  openPanelAction?: OpenPanelAction | undefined;
   target: PluginTarget;
   item: PluginInstallation;
   start: (target: PluginTarget, item: PluginInstallation) => Promise<OpenedView>;
 }
 
 export function PinnedChangeView({
+  openPanelAction,
   target,
   data,
   offline,
@@ -96,6 +98,7 @@ export function PinnedChangeView({
   data: PluginCatalog | null;
   offline: boolean;
   start: PanelProps["start"];
+  openPanelAction?: OpenPanelAction | undefined;
   compact?: ((target: PluginTarget, item: PluginInstallation) => void) | undefined;
 }) {
   const t = useT();
@@ -131,13 +134,14 @@ export function PinnedChangeView({
       target={target}
       item={item}
       catalogSeq={data.seq}
+      openPanelAction={openPanelAction}
       start={start}
     />
   );
 }
 
 /** A pin is local layout, never consent to run at startup or when a revision changes. */
-function Panel({ target, item, start, catalogSeq }: PanelProps & { catalogSeq: number }) {
+function Panel({ target, item, start, catalogSeq, openPanelAction }: PanelProps & { catalogSeq: number }) {
   const t = useT();
   const { perform, busy, failure } = usePluginMutation();
   const owner = useViewOwner();
@@ -148,7 +152,8 @@ function Panel({ target, item, start, catalogSeq }: PanelProps & { catalogSeq: n
       const id = await owner.show(start(target, item));
       if (!target.session.aborted) setRun({ id, session: target.session, generation: item.generation });
     });
-  const label = pluginTitle(t, item.origin, item.title);
+  const title = pluginTitle(t, item.origin, item.title);
+  const label = item.origin === "private" ? `${title} · ${pluginSourceLabel(t, item)}` : title;
   return (
     <div className="plugin-pinned">
       <Disclosure
@@ -184,7 +189,13 @@ function Panel({ target, item, start, catalogSeq }: PanelProps & { catalogSeq: n
             {failure ? <PluginProblem reason={failure} /> : null}
             {run?.session === target.session ? (
               run.generation === item.generation ? (
-                <PluginRunView key={run.id} target={target} runId={run.id} installed={item} />
+                <PluginRunView
+                  key={run.id}
+                  target={target}
+                  runId={run.id}
+                  installed={item}
+                  openPanelAction={openPanelAction}
+                />
               ) : (
                 <>
                   <span role="status">{t("plugins.changedVersion")}</span>

@@ -1,9 +1,12 @@
-import type { PluginDraftProgress, PluginSupport } from "@ramulus/core";
+import type { PluginDraft, PluginDraftProgress, PluginSupport } from "@ramulus/core";
 import { useCallback, useEffect, useState } from "react";
-import { type T, useT } from "../i18n.tsx";
+import { type T, useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { getActivePlatform } from "../platform-io.ts";
+import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
 import { WizardOptionCard, WizardOptionGroup } from "../ui/Wizard.tsx";
+import { pluginCopyId, pluginCreditLabel } from "./change-routes.ts";
 import { storeBuild } from "./channel.ts";
 import {
   type PluginTarget,
@@ -32,15 +35,46 @@ function progressText(t: T, progress: PluginDraftProgress) {
   }
 }
 
-import { forgetEditor, saveSource } from "./DraftSource.tsx";
+import { forgetEditor, saveStarter } from "./DraftSource.tsx";
 import { PersonalSync } from "./PersonalSync.tsx";
 import { PluginProblem } from "./PluginView.tsx";
-import { ImportSource, OpenPlugins } from "./SourceTransfer.tsx";
+import { ImportSource } from "./SourceTransfer.tsx";
 
-import { availableFormats, type SourceFormat, type Starter, starterSource, supportsChangeReview } from "./templates.ts";
+import {
+  availableFormats,
+  comparisonPageSource,
+  type SourceFormat,
+  type Starter,
+  starterSource,
+  supportsChangeReview,
+} from "./templates.ts";
 
-type Props = { target: PluginTarget; initial?: string; agentId?: string | undefined; gallery?: boolean };
-function StartDraft({
+type ConversationDrafts = { agentId?: string | undefined; followUp?: ((prompt: string) => void) | undefined };
+type Props = { target: PluginTarget; initial?: string } & ConversationDrafts;
+function useDraftSupport(target: PluginTarget) {
+  const [attempt, retry] = useState(0);
+  const [response, setResponse] = useState<{ attempt: number; session: AbortSignal; value: PluginSupport | null }>();
+  useEffect(() => {
+    if (!target.online) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([target.session, controller.signal]);
+    const finish = (value: PluginSupport | null) => {
+      if (!signal.aborted) setResponse({ attempt, session: target.session, value });
+    };
+    void target.api.capabilities(signal).then(finish, () => finish(null));
+    return () => controller.abort();
+  }, [target.api, target.session, target.online, attempt]);
+  const result = response?.attempt === attempt && response.session === target.session ? response.value : undefined;
+  return {
+    support: result ?? null,
+    loading: result === undefined,
+    failed: result === null,
+    retry: () => retry((n) => n + 1),
+  };
+}
+
+export function StartDraft({
+  hub = false,
   target,
   draftId,
   title,
@@ -48,6 +82,7 @@ function StartDraft({
   offline,
   refresh,
 }: {
+  hub?: boolean;
   target: PluginTarget;
   draftId?: string;
   title?: string;
@@ -59,9 +94,22 @@ function StartDraft({
   const { busy, failure, perform } = usePluginMutation();
   const [format, setFormat] = useState<SourceFormat>("TS");
   const [starter, setStarter] = useState<Starter>("dedupe");
-  const [support, setSupport] = useState<PluginSupport | null>(null);
+  const [allTemplates, setAllTemplates] = useState(!hub);
+  const { support, loading, failed, retry } = useDraftSupport(target);
   const scripts = support?.entries.includes("script");
-  const choices: Starter[] = scripts ? ["dedupe", "ranking", "changeCount"] : [];
+  const platform = getActivePlatform();
+  const interactive =
+    !storeBuild &&
+    target.operator &&
+    platform?.kind === "web" &&
+    platform.createPluginPageWorker &&
+    globalThis.isSecureContext &&
+    availableFormats("compareModules", support).length > 0;
+  const choices: Starter[] = scripts ? ["dedupe", "ranking", interactive ? "compareModules" : "changeCount"] : [];
+  if (!storeBuild && availableFormats("coverageTrend", support).length) choices.push("coverageTrend");
+  if (interactive) choices.push("changeCount");
+  if (!storeBuild && availableFormats("offlineReport", support).length) choices.push("offlineReport");
+  if (!storeBuild && availableFormats("changeSections", support).length) choices.push("changeSections");
   if (supportsChangeReview(support)) choices.push("changeReview");
   if (scripts && support?.capabilities.includes("state.write")) choices.push("counter");
   if (scripts && support?.capabilities.includes("workspace.patch.apply")) choices.push("finalLine");
@@ -70,21 +118,11 @@ function StartDraft({
     choices.push("piReview");
   if (scripts && support?.capabilities.includes("task.run")) choices.push("stagedTest");
   if (scripts && support?.capabilities.includes("git.pr.draft")) choices.push("pullDraft");
+  if (!storeBuild && target.operator && !target.remoteName) {
+    if (availableFormats("pushBranch", support).length) choices.push("pushBranch");
+    if (availableFormats("checkLayout", support).length) choices.push("checkLayout");
+  }
   const formats = availableFormats(starter, support);
-  useEffect(() => {
-    setSupport(null);
-    const controller = new AbortController();
-    const signal = AbortSignal.any([target.session, controller.signal]);
-    void target.api.capabilities(signal).then(
-      (support) => {
-        if (!signal.aborted) setSupport(support);
-      },
-      () => {
-        if (!signal.aborted) setSupport(null);
-      },
-    );
-    return () => controller.abort();
-  }, [target.api, target.session]);
   const [customName, setName] = useState<string | null>(title ?? null);
   const name = customName ?? t(`plugins.${starter}`);
   const create = () =>
@@ -94,13 +132,44 @@ function StartDraft({
         (await sendPlugin(target, "plugin.draft.create", { workspaceId: target.workspaceId, title: name.trim() }))
           .draftId;
       if (!id) throw Error("outcome_unknown");
-      const source = starterSource(starter, format, name.trim(), {
-        tests: t("plugins.includeTests"),
-        area: t("plugins.stageFilter"),
-        add: t("plugins.increment"),
-      });
+      const source = starterSource(
+        starter,
+        format,
+        name.trim(),
+        {
+          tests: t("plugins.includeTests"),
+          links: { review: t("plugins.modelReview"), test: t("plugins.stagedTest"), draft: t("plugins.pullDraft") },
+          area: t("plugins.stageFilter"),
+          add: t("plugins.increment"),
+          changes: {
+            staged: t("changes.staged"),
+            unstaged: t("changes.unstaged"),
+            empty: t("changes.empty"),
+            files: t("changes.files"),
+          },
+          report: {
+            name: t("common.name"),
+            sample: t("plugins.sample"),
+            coverage: t("plugins.offlineReport"),
+            compare: t("plugins.compareModules"),
+            values: t("plugins.showAllValues"),
+          },
+        },
+        support,
+      );
       try {
-        await saveSource(target, id, 0, starter === "dedupe" ? "dedupe.ts" : `plugin.${format.toLowerCase()}`, source);
+        const path = starter === "dedupe" ? "dedupe.ts" : `plugin.${format.toLowerCase()}`;
+        const sources = [{ path, text: source }];
+        if (starter === "compareModules") {
+          const page = comparisonPageSource({
+            coverage: t("plugins.offlineReport"),
+            next: t("sysPerm.guideNext"),
+            values: t("plugins.showAllValues"),
+            empty: t("plugins.noRows"),
+          });
+          sources.push({ path: "page.tsx", text: page });
+        }
+        await saveStarter(target, id, sources);
         select(id);
       } catch (error) {
         refresh();
@@ -121,10 +190,12 @@ function StartDraft({
           />
         </label>
       ) : null}
+      {loading && !offline ? <span role="status">{t("common.loading")}</span> : null}
+      {failed ? <PluginProblem reason="unavailable" refresh={retry} /> : null}
       {support && !scripts ? <span className="plugin-caption">{t("plugins.unsupportedScript")}</span> : null}
       {scripts ? (
         <WizardOptionGroup layout="grid" label={t("plugins.template")}>
-          {choices.map((id) => (
+          {(allTemplates ? choices : choices.slice(0, 4)).map((id) => (
             <WizardOptionCard
               compact
               key={id}
@@ -144,6 +215,11 @@ function StartDraft({
           ))}
         </WizardOptionGroup>
       ) : null}
+      {!allTemplates && choices.length > 4 ? (
+        <button type="button" className="btn sm ghost" onClick={() => setAllTemplates(true)}>
+          {t("tree.showMore")} <Icon name="plus" cls="xs" />
+        </button>
+      ) : null}
       {formats.length > 1 ? (
         <WizardOptionGroup layout="grid" label={t("plugins.sourceFormat")}>
           {formats.map((type) => (
@@ -158,7 +234,13 @@ function StartDraft({
           ))}
         </WizardOptionGroup>
       ) : null}
-      {starter === "changeReview" ? (
+      {starter === "compareModules" ? (
+        <span className="plugin-caption">
+          {t("plugins.explore")} · <code>plugin.tsx + page.tsx</code>
+        </span>
+      ) : starter === "offlineReport" || starter === "coverageTrend" ? (
+        <span className="plugin-caption">{t(`plugins.${starter}Hint`, { explore: t("plugins.explore") })}</span>
+      ) : starter === "changeReview" ? (
         <span className="plugin-caption">{t("plugins.changeReviewHint")}</span>
       ) : starter === "piReview" ? (
         <span className="plugin-caption">{t("plugins.piSeparate")}</span>
@@ -166,13 +248,18 @@ function StartDraft({
         <span className="plugin-caption">{t("plugins.modelSeparate")}</span>
       ) : starter === "pullDraft" ? (
         <span className="plugin-caption">{t("plugins.pullSeparate")}</span>
+      ) : starter === "pushBranch" ? (
+        <span className="plugin-caption">{t("plugins.pushSeparate")}</span>
+      ) : starter === "checkLayout" ? (
+        <span className="plugin-caption">{t("plugins.measureHint")}</span>
       ) : starter === "stagedTest" ? (
         <span className="plugin-caption">
           {t(support?.features.includes("staged-modules") ? "plugins.testModulesHint" : "plugins.testHint")}
         </span>
       ) : starter === "finalLine" ? (
         <span className="plugin-caption">
-          {t("plugins.selectedRead")} · {t("plugins.editSeparate")}
+          {t("plugins.selectedRead")} ·{" "}
+          {t(support?.capabilities.includes("git.stage") ? "plugins.stageSeparate" : "plugins.editSeparate")}
         </span>
       ) : starter === "counter" ? (
         <span className="plugin-caption">TSX · {t("plugins.stateWrite")}</span>
@@ -191,10 +278,10 @@ function StartDraft({
           )}
         </button>
       ) : null}
-      {!draftId && target.operator && !storeBuild && support?.features.includes("personal-github") ? (
+      {!hub && !draftId && target.operator && !storeBuild && support?.features.includes("personal-github") ? (
         <PersonalSync key={target.id} target={target} select={select} refresh={refresh} disabled={offline || busy} />
       ) : null}
-      {!draftId && target.operator && support?.features.includes("private-source-bundle") ? (
+      {!hub && !draftId && target.operator && support?.features.includes("private-source-bundle") ? (
         <ImportSource target={target} disabled={offline || busy} select={select} />
       ) : null}
       {failure ? <PluginProblem reason={failure} refresh={refresh} /> : null}
@@ -206,13 +293,15 @@ function DraftDetails({
   target,
   id,
   agentId,
+  followUp,
   openCopy,
+  askAgent,
 }: {
+  askAgent?: ((draft: PluginDraft) => void) | undefined;
   target: PluginTarget;
   id: string;
-  agentId?: string | undefined;
   openCopy: (id: string) => void;
-}) {
+} & ConversationDrafts) {
   const t = useT();
   const overlays = useOverlays();
   const load = useCallback(
@@ -244,6 +333,8 @@ function DraftDetails({
   if (agentId)
     return (
       <DraftCard
+        conversation
+        followUp={followUp}
         target={target}
         draft={data.draft}
         data={data}
@@ -266,7 +357,15 @@ function DraftDetails({
       />
     );
   return (
-    <DraftCard target={target} draft={data.draft} data={data} offline={offline} refresh={refresh} openCopy={openCopy} />
+    <DraftCard
+      target={target}
+      draft={data.draft}
+      data={data}
+      offline={offline}
+      refresh={refresh}
+      openCopy={openCopy}
+      askAgent={askAgent}
+    />
   );
 }
 
@@ -274,23 +373,42 @@ export function PluginDrafts(props: Props) {
   const target = usePluginTarget(props.target.address);
   const [selected, setSelected] = useState<string | null>(props.initial ?? null);
   if (!target || !samePluginEditor(target, props.target)) return <PluginProblem reason="offline" />;
-  if (!storeBuild && target.operator && !props.agentId && props.gallery && !selected)
-    return <OpenPlugins target={target} select={setSelected} />;
-  return <DraftIndex target={target} agentId={props.agentId} selected={selected} setSelected={setSelected} />;
+  // An installation links to one revision history. The originating conversation
+  // and its index may no longer exist after the project has been removed.
+  if (props.agentId && props.initial)
+    return (
+      <div className="plugin-stack plugin-dialog">
+        <DraftDetails target={target} id={props.initial} agentId={props.agentId} openCopy={setSelected} />
+      </div>
+    );
+  return (
+    <DraftIndex
+      target={target}
+      agentId={props.agentId}
+      followUp={props.followUp}
+      selected={selected}
+      setSelected={setSelected}
+    />
+  );
 }
 
-function DraftIndex({
+export function DraftIndex({
+  hub = false,
   target,
   agentId,
+  followUp,
+  askAgent,
   selected,
   setSelected,
 }: {
+  hub?: boolean;
   target: PluginTarget;
-  agentId?: string | undefined;
+  askAgent?: ((draft: PluginDraft) => void) | undefined;
   selected: string | null;
   setSelected: (value: string | null) => void;
-}) {
+} & ConversationDrafts) {
   const t = useT();
+  const locale = useLocale();
   const { busy, failure, perform } = usePluginMutation();
   const load = useCallback(
     (signal: AbortSignal) =>
@@ -310,7 +428,7 @@ function DraftIndex({
     void perform(async () => {
       if (
         !(await overlays.confirm({
-          title: `${title} · ${draftId.slice(-6)}`,
+          title,
           body: t("plugins.deleteDraft"),
           danger: true,
         }))
@@ -335,64 +453,112 @@ function DraftIndex({
               {t("shell.back")}
             </button>
           </div>
-          <DraftDetails agentId={agentId} key={selected} id={selected} target={target} openCopy={setSelected} />
+          <DraftDetails
+            followUp={followUp}
+            askAgent={askAgent}
+            agentId={agentId}
+            key={selected}
+            id={selected}
+            target={target}
+            openCopy={setSelected}
+          />
         </>
       ) : (
         <>
-          {!agentId ? (
-            <StartDraft target={target} select={setSelected} offline={offline || busy} refresh={refresh} />
-          ) : null}
           {failure || offline ? <PluginProblem reason={failure ?? "offline"} refresh={refresh} /> : null}
           {!data && !offline ? <span role="status">{t("common.loading")}</span> : null}
-          {data?.items.length === 0 ? (
+          {hub && data?.items.length === 0 ? (
+            <div className="plugin-hub-empty" role="status">
+              <span className="plugin-hub-emblem">
+                <Icon name="edit" />
+              </span>
+              <strong>{t("plugins.emptyDrafts")}</strong>
+            </div>
+          ) : data?.items.length === 0 ? (
             <span>{t(agentId ? "plugins.noConversationDrafts" : "plugins.emptyDrafts")}</span>
           ) : null}
-          {data?.items.map((d) => (
-            <div key={d.draftId} className="plugin-line plugin-draft-row">
-              <div className="plugin-grow">
-                <strong dir="auto">{d.title}</strong>
-                <div className="plugin-caption">
-                  <code dir="ltr">{d.draftId.slice(-6)}</code> ·{" "}
-                  <span className={d.status === "failed" ? "plugin-warning" : undefined}>
-                    {d.progress ? progressText(t, d.progress) : stageText(t, d.status)}
-                  </span>
-                </div>
-                {d.progress ? (
-                  <div className="plugin-draft-row-progress" role="status" aria-live="polite">
-                    <progress
-                      max={d.progress.total}
-                      value={d.progress.completed}
-                      aria-label={progressText(t, d.progress)}
-                    />
-                    <span className="plugin-caption">
-                      {d.progress.completed} / {d.progress.total}
-                    </span>
+          {data?.items.map((d) => {
+            const credit = d.sourceCredit ? pluginCreditLabel(t, d.sourceCredit) : "";
+            const identity = [d.title, credit, pluginCopyId(d.draftId)].filter(Boolean).join(" · ");
+            return (
+              <div key={d.draftId} className="plugin-line plugin-draft-row">
+                <div className="plugin-grow">
+                  <strong dir="auto">{d.title}</strong>
+                  {credit ? (
+                    <div className="plugin-caption">
+                      <bdi>{credit}</bdi>
+                    </div>
+                  ) : null}
+                  <div className="plugin-caption">
+                    {d.modifiedSinceImport ? <strong>{t("plugins.reviewLocal")} · </strong> : null}
+                    {d.revision ? <>{t("plugins.revision", { n: d.revision.toLocaleString(locale) })} · </> : null}
+                    <span className={d.status === "failed" ? "plugin-warning" : undefined}>
+                      {d.progress ? progressText(t, d.progress) : stageText(t, d.status)}
+                    </span>{" "}
+                    · <code dir="ltr">{pluginCopyId(d.draftId)}</code>
                   </div>
-                ) : null}
+                  {d.progress ? (
+                    <div className="plugin-draft-row-progress" role="status" aria-live="polite">
+                      <progress
+                        max={d.progress.total}
+                        value={d.progress.completed}
+                        aria-label={progressText(t, d.progress)}
+                      />
+                      <span className="plugin-caption">
+                        {d.progress.completed} / {d.progress.total}
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  className="btn sm"
+                  aria-label={`${t("shell.enterDest")} · ${identity}`}
+                  onClick={() => setSelected(d.draftId)}
+                  disabled={busy || offline}
+                >
+                  {t("shell.enterDest")}
+                </button>
+                <button
+                  className="ibtn sm"
+                  aria-label={`${t("common.delete")} · ${identity}`}
+                  title={t("common.delete")}
+                  type="button"
+                  onClick={() => remove(d.draftId, d.revision, identity)}
+                  disabled={busy || offline}
+                >
+                  <Icon name="trash" cls="xs" />
+                </button>
               </div>
-              <button
-                type="button"
-                className="btn sm"
-                aria-label={`${t("shell.enterDest")} · ${d.title} · ${d.draftId.slice(-6)}`}
-                onClick={() => setSelected(d.draftId)}
-                disabled={busy || offline}
-              >
-                {t("shell.enterDest")}
-              </button>
-              <button
-                className="ibtn sm"
-                aria-label={`${t("common.delete")} · ${d.title} · ${d.draftId.slice(-6)}`}
-                title={t("common.delete")}
-                type="button"
-                onClick={() => remove(d.draftId, d.revision, d.title)}
-                disabled={busy || offline}
-              >
-                <Icon name="trash" cls="xs" />
-              </button>
-            </div>
-          ))}
+            );
+          })}
+          {!agentId && !hub ? (
+            <DraftStarter target={target} select={setSelected} offline={offline || busy} refresh={refresh} />
+          ) : null}
+          {hub && !storeBuild && !agentId && target.operator && !target.remoteName ? (
+            <DraftSync target={target} disabled={busy || offline} select={setSelected} refresh={refresh} />
+          ) : null}
         </>
       )}
     </div>
   );
+}
+
+function DraftStarter(props: Parameters<typeof StartDraft>[0]) {
+  const t = useT();
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <Disclosure summary={t("plugins.newDraft")} open={expanded} onToggle={setExpanded}>
+      {expanded ? <StartDraft {...props} /> : null}
+    </Disclosure>
+  );
+}
+
+function DraftSync(props: Parameters<typeof PersonalSync>[0]) {
+  const { support } = useDraftSupport(props.target);
+  return support?.features.includes("personal-github") ? (
+    <div className="plugin-hub-sync">
+      <PersonalSync {...props} />
+    </div>
+  ) : null;
 }

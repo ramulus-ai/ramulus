@@ -29,9 +29,22 @@ export class Limited extends Error {
 }
 
 export async function readBytes(response: Response, limit: number, status = 200) {
-  if (response.status !== status || !response.body || Number(response.headers.get("content-length")) > limit) {
+  // fetch decodes the body but keeps the wire length. A tiny module can
+  // grow under gzip. Bound the decoded stream below in every case.
+  const encoded = /^(gzip|br|deflate)$/i.test(response.headers.get("content-encoding") ?? "");
+  const wireLimit = encoded ? limit + 1024 + Math.ceil(limit / 100) : limit;
+  if (
+    response.redirected ||
+    response.status !== status ||
+    !response.body ||
+    Number(response.headers.get("content-length")) > wireLimit
+  ) {
     await response.body?.cancel().catch(() => {});
-    if (response.status === 429 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0")) {
+    if (
+      response.status === 429 ||
+      (response.status === 403 &&
+        (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))
+    ) {
       const now = Date.now();
       const retry = Number(response.headers.get("retry-after")) * 1000;
       const reset = Number(response.headers.get("x-ratelimit-reset")) * 1000;
@@ -82,7 +95,9 @@ export function githubSource(request: typeof fetch = fetch): ReadPluginGithub {
           "user-agent": "Ramulus-Plugin-Source",
         },
       });
-      return readBytes(response, limit);
+      const bytes = await readBytes(response, limit);
+      signal.throwIfAborted();
+      return bytes;
     };
     const json = async (path: string) => {
       const bytes = await get(`https://api.github.com/repos/${ref.repository}${path}`, remaining, true);
@@ -107,9 +122,13 @@ export function githubSource(request: typeof fetch = fetch): ReadPluginGithub {
         repositoryId < 1 ||
         ownerId < 1 ||
         repo.private !== false ||
+        repo.disabled === true ||
         repo.visibility !== "public" ||
         typeof repo.full_name !== "string" ||
-        repo.full_name.toLowerCase() !== ref.repository.toLowerCase()
+        repo.full_name.toLowerCase() !== ref.repository.toLowerCase() ||
+        typeof owner.login !== "string" ||
+        typeof repo.name !== "string" ||
+        `${owner.login}/${repo.name}`.toLowerCase() !== ref.repository.toLowerCase()
       )
         return fail();
       const commit = await json(`/git/commits/${ref.commit}`);
@@ -135,9 +154,12 @@ export function githubSource(request: typeof fetch = fetch): ReadPluginGithub {
         files.push({ path, sha: entry.sha, size: entry.size });
       };
       for (const [i, part] of ref.parts.entries()) {
-        const matches = (await tree(hash)).filter((entry) => entry.path === part);
+        const key = part.toLowerCase().normalize("NFC");
+        const matches = (await tree(hash)).filter(
+          (entry) => typeof entry.path === "string" && entry.path.toLowerCase().normalize("NFC") === key,
+        );
         const e = matches[0];
-        if (!e || matches.length !== 1 || !sha(e.sha)) return fail();
+        if (!e || e.path !== part || matches.length !== 1 || !sha(e.sha)) return fail();
         if (i === ref.parts.length - 1 && ref.kind === "blob") {
           add(e, part);
           break;
@@ -196,6 +218,7 @@ export function githubSource(request: typeof fetch = fetch): ReadPluginGithub {
         ref.kind === "tree"
           ? await pluginDirectorySource(ref.name, sources, sha256)
           : await pluginSingleSource(ref.name, sources[0]?.source ?? "", sha256);
+      signal.throwIfAborted();
       const origin = {
         kind: "author" as const,
         repositoryId,

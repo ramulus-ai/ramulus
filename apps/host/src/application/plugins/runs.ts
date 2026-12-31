@@ -2,6 +2,7 @@ import {
   acceptsPluginValue,
   type ChangedFile,
   isPluginTextAction,
+  PLUGIN_HOME,
   type PluginCommand,
   PluginFrame,
   type PluginModelInput,
@@ -10,14 +11,16 @@ import {
   type PluginPrivateState,
   type PluginProgress,
   type PluginPullRequest,
-  type PluginRun,
+  type PluginPushRequest,
+  PluginRun,
   type PluginRunProgress,
   type PluginSelectionRequest,
   type PluginSystemAccess,
   type PluginTask,
   PluginTextResult,
   type PluginTextTrial,
-  type PluginWorkspaceOperation,
+  PluginWorkspacePreview,
+  type PluginWorkspaceReviewRequest,
   pluginCanonicalJson,
   pluginReviewMaxBytes,
   pluginSampleChanges,
@@ -27,23 +30,26 @@ import {
 } from "@ramulus/core";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
-import { type PluginAccess, PluginBroker } from "./access.ts";
+import { checkCapability, type PluginAccess, PluginBroker, type PluginIntent } from "./access.ts";
 import { sharedTools } from "./agent-tools.ts";
 import { digestOf } from "./build.ts";
-import { type PluginCatalogService, type PluginPackage, pluginAction } from "./catalog.ts";
+import { builtinRankingId, type PluginCatalogService, type PluginPackage, pluginAction } from "./catalog.ts";
 import {
+  type DraftCopyScope,
   hasPluginCapability,
   type PluginActor,
   type PluginContext,
+  type PluginStagePlan,
   pluginChannelSupports,
   pluginDevice,
   reject,
 } from "./context.ts";
-import { type ModelApproval, ModelReviews } from "./model-review.ts";
+import { type HookApproval, type ModelApproval, ModelReviews } from "./model-review.ts";
 import { type OperationApproval, OperationReviews } from "./operations.ts";
 import { readPreferences, updatePreference } from "./preferences.ts";
 import { commitPrivateState, loadPrivateState, type StateSnapshot } from "./private-state.ts";
 import { DraftPulls, type PullApproval } from "./pulls.ts";
+import { GitPushes, type PushApproval, supportsPush } from "./pushes.ts";
 import { recentRuns, rememberRun, updateTrace } from "./recent.ts";
 import { ScriptScheduler } from "./script-scheduler.ts";
 import {
@@ -54,6 +60,7 @@ import {
   programSource,
   ScriptBudgetError,
   type ScriptEvent,
+  type ScriptOutput,
   type SelectedFile,
   StagedTestError,
   sampleInput,
@@ -62,11 +69,13 @@ import {
   syntheticTree,
   type WorkspaceTreeSnapshot,
 } from "./scripts.ts";
-import { checkSystemTrust } from "./system-trust.ts";
+import { checkSystemTrust, pauseFailedLoad, requestHookIdentity } from "./system-trust.ts";
 import { StagedTests, siblingTest, type TestApproval, type TestSelection } from "./tasks.ts";
-import { type ServiceLease, ServiceStopped } from "./trusted-runtime.ts";
+import { type ServiceLease, ServiceStopped, TrustedLoadFailed, TrustedRuntimeCooldown } from "./trusted-runtime.ts";
 
-type ReviewSlot = "modelApproval" | "pullApproval" | "testApproval";
+import { PluginWorkspaceBatches, type WorkspaceBatch } from "./workspace-batches.ts";
+
+type ReviewSlot = "batchApproval" | "modelApproval" | "pullApproval" | "pushApproval" | "testApproval";
 type Drain = { since: number; generation: number; digest: string };
 interface ActiveView {
   draining?: Drain;
@@ -74,11 +83,21 @@ interface ActiveView {
   lease?: { id: string; released: boolean };
   operation?: OperationApproval;
   modelApproval?: ModelApproval;
+  pendingHook?: { approval: HookApproval; accountId: string; revision: string };
+  hookRun?: { id: string; requestDigest: string };
+  hook?: {
+    stage: "onRequest" | "onEvent" | "onResponse" | "onUsage";
+    approval: Pick<HookApproval, "runId" | "requestDigest" | "expiresAt">;
+    check: () => void;
+    verify?: (signal: AbortSignal) => Promise<void>;
+  };
   reviews?: Partial<Record<ReviewSlot, symbol>>;
   pullApproval?: PullApproval;
+  pushApproval?: PushApproval;
   testApproval?: TestApproval;
   input: unknown;
   flags: Record<string, boolean>;
+  hasPrivateInput?: boolean;
   state?: StateSnapshot;
   writes?: PluginPrivateState;
   bindings?: { slots: Map<string, string>; expected: string };
@@ -86,7 +105,14 @@ interface ActiveView {
   selected?: SelectedFile;
   selectedFiles?: readonly SelectedFile[];
   tree?: WorkspaceTreeSnapshot;
-  workspacePlan?: PluginWorkspaceOperation[];
+  stagePlan?: { plan: PluginStagePlan; intent: PluginIntent };
+  batchApproval?: {
+    handle: string;
+    requestDigest: string;
+    expiresAt: number;
+    plan: WorkspaceBatch;
+    intent: PluginIntent;
+  };
   reviewed?: TestSelection;
   issuedAt: number;
   owner: string;
@@ -97,6 +123,7 @@ interface ActiveView {
   prefs: { staged?: boolean; includeTests?: boolean };
   preferenceRevisions?: Map<string, number>;
   preview: boolean;
+  defaultSample?: true;
   expires: number;
   run: PluginRun;
 }
@@ -104,6 +131,16 @@ interface ActiveView {
 function expired(view: ActiveView, now: number) {
   return view.expires <= now || (view.draining?.since ?? view.issuedAt) > now;
 }
+
+function hasPageProgram(node: PluginNode): boolean {
+  if (node.kind === "webView") return "rows" in node && node.program === "page.tsx";
+  return "children" in node && node.children.some(hasPageProgram);
+}
+
+// The exclusive resource follows the service across updates. Keep the
+// original run and generation in its journal entry, not the lookup key.
+const serviceEffect = (installation: string, service: string) =>
+  digestOf(JSON.stringify(["host-service-v1", installation, service]));
 
 export class PluginRuns {
   readonly #selections = new Map<
@@ -122,10 +159,12 @@ export class PluginRuns {
   readonly #catalog: PluginCatalogService;
   readonly #broker: PluginBroker;
   readonly #tests: StagedTests;
+  readonly #batches: PluginWorkspaceBatches;
   readonly #scripts = new ScriptScheduler();
   readonly operations: OperationReviews;
   readonly #models: ModelReviews;
   readonly #pulls: DraftPulls;
+  readonly #pushes: GitPushes;
   readonly #views = new Map<string, ActiveView>();
   #expiry: ReturnType<typeof setTimeout> | undefined;
   #deadline = Number.POSITIVE_INFINITY;
@@ -138,6 +177,7 @@ export class PluginRuns {
       view: ActiveView;
       progress?: PluginProgress;
       lastUpdate?: number;
+      worker?: { pid: number; lastActivityAt: number };
       completion?: Promise<void>;
       userStopped?: boolean;
     }
@@ -147,7 +187,9 @@ export class PluginRuns {
     this.#catalog = catalog;
     this.#broker = new PluginBroker(ctx.now);
     this.#tests = new StagedTests(ctx, this.#broker);
+    this.#batches = new PluginWorkspaceBatches(ctx);
     this.#pulls = new DraftPulls(ctx, this.#broker);
+    this.#pushes = new GitPushes(ctx, this.#broker);
     this.#models = new ModelReviews(ctx, this.#broker);
     this.operations = new OperationReviews(ctx);
   }
@@ -156,16 +198,55 @@ export class PluginRuns {
     // A dispatched system call may already have changed the machine. The
     // worker disappearing, or the caller leaving, cannot prove cancellation.
     if (run.systemCall && run.systemCall !== "stopped" && (run.status === "failed" || run.status === "cancelled"))
-      run = { ...run, status: "outcome_unknown", diagnostic: { code: "outcome_unknown", retry: "none" } };
+      run = {
+        ...run,
+        status: "outcome_unknown",
+        diagnostic: { code: "outcome_unknown", retry: run.serviceExpiresAt ? "reconcile" : "none" },
+      };
     const { workspaceId: workspace, runId: id, status } = run;
+    if (run.serviceExpiresAt && status === "outcome_unknown" && !run.serviceRecovery) {
+      // Preserve only the receipt needed to acknowledge the lease even if
+      // its activity or run history has since been cleared.
+      const lease: PluginRun = {
+        runId: id,
+        workspaceId: workspace,
+        installationId: run.installationId,
+        actionId: run.actionId,
+        generation: run.generation,
+        mode: "read",
+        status,
+        systemCall: run.systemCall,
+        serviceExpiresAt: run.serviceExpiresAt,
+        diagnostic: { code: "outcome_unknown", retry: "reconcile" },
+      };
+      this.#ctx.repo.plugins.saveRecord({
+        workspace,
+        owner,
+        kind: "effect",
+        id: serviceEffect(run.installationId, run.actionId),
+        data: { capability: "host.full", status: "unknown", runId: id, lease },
+      });
+    }
     // Frames and workspace paths live only in the bounded session view.
-    const { frame: _frame, result: _result, suggestion: _suggestion, sampleInput: _sampleInput, ...metadata } = run;
+    const {
+      frame: _frame,
+      result: _result,
+      suggestion: _suggestion,
+      workspacePlan: _plan,
+      sampleInput: _sampleInput,
+      ...metadata
+    } = run;
     if (metadata.model?.status === "available") delete metadata.model;
     if (metadata.model?.status === "received")
       metadata.model = {
         status: "completed",
         requestDigest: metadata.model.requestDigest,
         ...(metadata.model.usage ? { usage: metadata.model.usage } : {}),
+        ...(metadata.model.eventHook ? { eventHook: metadata.model.eventHook } : {}),
+        ...(metadata.model.responseHook ? { responseHook: metadata.model.responseHook } : {}),
+        ...(metadata.model.usageHook
+          ? { usageHook: metadata.model.usageHook === "pending" ? "unknown" : metadata.model.usageHook }
+          : {}),
       };
     if (metadata.model?.status === "sending" && status === "cancelled")
       metadata.model = { status: "unknown", requestDigest: metadata.model.requestDigest };
@@ -173,6 +254,8 @@ export class PluginRuns {
     if (metadata.pull?.status === "created")
       metadata.pull = { status: "confirmed", number: Number(metadata.pull.url.split("/").pop()) };
     if (metadata.pull?.status === "submitting" && status === "cancelled") metadata.pull = { status: "unknown" };
+    if (metadata.push?.status === "available") delete metadata.push;
+    if (metadata.push?.status === "submitting" && status === "cancelled") metadata.push = { status: "unknown" };
     if (metadata.task?.status === "available") delete metadata.task;
     else if (
       metadata.task &&
@@ -184,6 +267,11 @@ export class PluginRuns {
     // expose an earlier device or delegated run, even after its view expires.
     if (start?.actor.kind === "agent" && (start.actor.upstream || start.actor.deviceGrant)) {
       this.#ctx.repo.plugins.saveRecord({ workspace, owner, kind: "runScope", id, data: true }, true);
+    } else if (start?.view.preview) {
+      // Retain only the sender identity alongside the run. Its scope must
+      // survive retirement of the live view and deletion of the draft.
+      const operator = this.#ctx.copyOperator(workspace, run.installationId);
+      if (operator) this.#ctx.repo.plugins.saveRecord({ workspace, owner, kind: "runScope", id, data: operator }, true);
     }
     this.#ctx.repo.plugins.saveRun(
       { kind: "run", workspace, id, owner, data: metadata },
@@ -205,6 +293,7 @@ export class PluginRuns {
       commandId &&
       (run.model?.status === "sending" ||
         run.pull?.status === "submitting" ||
+        run.push?.status === "submitting" ||
         run.task?.status === "checking" ||
         run.patchStatus === "applying")
     )
@@ -461,6 +550,7 @@ export class PluginRuns {
         ordinal: (job.progress?.ordinal ?? 0) + 1,
       };
       job.lastUpdate = now;
+      if (job.worker) job.worker.lastActivityAt = this.#ctx.now();
       this.#ctx.repo.write(() =>
         this.#ctx.notify(view.owner, {
           workspaceId: run.workspaceId,
@@ -510,29 +600,47 @@ export class PluginRuns {
       const check = () => {
         const caller = this.#valid(view);
         if (view.draining || view.automation || this.#closed) reject("scope_changed");
-        return checkSystemTrust(this.#ctx, caller, pkg);
+        view.hook?.check();
+        return checkSystemTrust(this.#ctx, caller, pkg, run.actionId);
       };
+      if (view.hook?.verify) await view.hook.verify(signal);
       const { runtime, operator } = check();
-      const value = await runtime.execute({
-        hostId: this.#ctx.options.hostId,
-        dataEpoch: this.#ctx.options.dataEpoch,
-        operator,
-        workspace: run.workspaceId,
-        installation: run.installationId,
-        generation: run.generation,
-        digest: pkg.installation.digest,
-        action,
-        input: view.input,
-        ...(run.serviceExpiresAt ? { serviceExpiresAt: run.serviceExpiresAt } : {}),
-        program,
-        signal,
-        progress,
-        check,
-        dispatch: (systemCall) => {
-          check();
-          dispatch(systemCall);
-        },
-      });
+      let loadingApproval: string | undefined;
+      const value = await runtime
+        .execute({
+          hostId: this.#ctx.options.hostId,
+          dataEpoch: this.#ctx.options.dataEpoch,
+          operator,
+          workspace: run.workspaceId,
+          installation: run.installationId,
+          generation: run.generation,
+          digest: pkg.installation.digest,
+          action,
+          input: view.input,
+          ...(view.hook ? { invokeTimeoutMs: 1000 } : {}),
+          ...(run.serviceExpiresAt ? { serviceExpiresAt: run.serviceExpiresAt } : {}),
+          program,
+          signal,
+          progress,
+          check,
+          dispatch: (systemCall, pid) => {
+            const { change } = check();
+            dispatch(systemCall);
+            if (systemCall === "loading") loadingApproval = change;
+            // Only the supervisor knows the OS process. Keep this evidence
+            // local to the live lease. Never store a PID for later reuse.
+            if (run.serviceExpiresAt && systemCall === "invoking" && pid) {
+              const job = this.#jobs.get(run.runId);
+              if (job?.view === view) job.worker = { pid, lastActivityAt: this.#ctx.now() };
+            }
+          },
+        })
+        .catch((error: unknown) => {
+          const change = loadingApproval;
+          if (change && error instanceof TrustedLoadFailed)
+            this.#ctx.repo.write(() => pauseFailedLoad(this.#ctx, pkg, change, run.runId));
+          throw error;
+        });
       check();
       if (!acceptsPluginValue(action.output, value)) reject("incompatible_contract");
       return { ...run, status: "succeeded" as const, result: value };
@@ -573,11 +681,19 @@ export class PluginRuns {
       view.writes = output.writes;
       if (view.preview || run.mode === "sample") this.#commitState(view);
     }
-    if (output.workspacePlan !== undefined) {
-      if (!action.uses.includes("workspace.files.write")) reject("permission_denied");
-      view.workspacePlan = [...output.workspacePlan];
-    } else delete view.workspacePlan;
-    const { suggestion: _old, patchStatus: _prior, ...metadata } = run;
+    if (
+      output.workspacePlan !== undefined &&
+      (!action.uses.includes("workspace.files.write") || output.replacement !== undefined)
+    )
+      reject("permission_denied");
+    if (view.batchApproval) this.#broker.discard(view.batchApproval.handle);
+    delete view.batchApproval;
+    const workspacePlan =
+      output.workspacePlan && !view.preview && run.mode === "read" && view.reviewed
+        ? [...output.workspacePlan]
+        : undefined;
+    delete view.stagePlan;
+    const { suggestion: _old, patchTarget: _target, patchStatus: _prior, workspacePlan: _priorPlan, ...metadata } = run;
     let suggestion: PluginPatch | undefined;
     if (output.replacement !== undefined) {
       if (
@@ -627,7 +743,7 @@ export class PluginRuns {
     }
     const updated = {
       ...metadata,
-      ...(view.workspacePlan ? { workspacePlan: view.workspacePlan } : {}),
+      ...(workspacePlan ? { workspacePlan } : {}),
       ...(suggestion ? { suggestion } : {}),
     };
     const isView = pkg.script.view && action.id === "open";
@@ -651,6 +767,9 @@ export class PluginRuns {
         ...(run.mode === "read" && !view.preview && steps.includes("git.pr.draft") && this.#ctx.options.pulls
           ? { pull: { status: "available" as const } }
           : {}),
+        ...(run.mode === "read" && !view.preview && steps.includes("git.push") && supportsPush(this.#ctx.options.pulls)
+          ? { push: { status: "available" as const } }
+          : {}),
         ...(run.mode === "read" &&
         !view.preview &&
         selected &&
@@ -663,7 +782,17 @@ export class PluginRuns {
       };
     }
     if (!isView) reject("incompatible_contract");
-    const { frame, slots } = bindScriptFrame(output.root, run.runId, run.generation, (run.frame?.revision ?? 0) + 1);
+    // A link describes a sibling in this build. Installing just the panel
+    // leaves that link inert. Invocation still requires an approved action.
+    const declared = pkg.script.actions;
+    const { frame, slots } = bindScriptFrame(
+      output.root,
+      run.runId,
+      run.generation,
+      (run.frame?.revision ?? 0) + 1,
+      (id, carriesNote) => declared.some((a) => a.id === id && (!carriesNote || isPluginTextAction(a))),
+      run.mode === "sample" && !view.hasPrivateInput,
+    );
     view.bindings = { slots, expected: output.expected };
     view.flags = output.flags;
     return { ...updated, status: "succeeded" as const, frame };
@@ -684,7 +813,18 @@ export class PluginRuns {
       : null;
   }
 
-  readonly #trialLifetime = new AbortController();
+  // A second workspace may inspect the draft, but never receives the
+  // originating run. Only its own live, Host-generated sample may replace it.
+  ownsDefaultSample(actor: PluginActor, pkg: PluginPackage, runId: string) {
+    const view = this.#ownSample(this.#views.get(runId), actor, pkg);
+    return (
+      !!view?.defaultSample &&
+      view.run.generation === pkg.installation.generation &&
+      view.pkg.installation.digest === pkg.installation.digest
+    );
+  }
+
+  readonly #trials = new Map<AbortController, { installation: string; preview: boolean }>();
   /** Execute only a pure action in a fresh isolated context. Never attach the
    * operator's input to an Agent-owned sample or a durable command. */
   async textTrial(
@@ -693,14 +833,16 @@ export class PluginRuns {
     request: PluginTextTrial,
     cancel: AbortSignal,
     checked: () => PluginPackage,
-    requestHook = false,
+    source: "draft" | "installed" | "transform" = "draft",
   ) {
     const { draftId, revision, digest, actionId, input } = request;
     const runner = this.#ctx.options.scripts;
     if (!runner || this.#closed) reject("isolation_unavailable");
     const revoked = new AbortController();
     const watch = this.#ctx.watchSource(actor, workspace, () => revoked.abort());
-    const signal = AbortSignal.any([revoked.signal, cancel, this.#trialLifetime.signal, AbortSignal.timeout(10000)]);
+    const signal = AbortSignal.any([revoked.signal, cancel, AbortSignal.timeout(10000)]);
+    const requestHook = source === "transform";
+    this.#trials.set(revoked, { installation: draftId, preview: source === "draft" });
     try {
       const run = { workspaceId: workspace, installationId: draftId, generation: revision, mode: "sample" as const };
       return await this.#scripts.run({ owner: actor.id, preview: true, run }, signal, async () => {
@@ -710,22 +852,41 @@ export class PluginRuns {
           reject("permission_denied");
         if (!acceptsPluginValue(action.input, input)) reject("quota_exceeded");
         const program = loadProgram(this.#ctx.repo.plugins, workspace, draftId, pkg.script);
-        const output = await runner
-          .execute({ program, action, input, flags: {}, files: [], signal, requestHook })
-          .catch(() => reject("interrupted"));
-        signal.throwIfAborted();
-        checked();
-        if (!watch.active()) reject("scope_changed");
-        if (
-          output.kind !== "result" ||
-          output.writes !== undefined ||
-          output.replacement !== undefined ||
-          !acceptsPluginValue(action.output, output.value)
-        )
-          reject("incompatible_contract");
-        return PluginTextResult.parse({ revision, digest, actionId, result: output.value });
+        const finish = (healthy: boolean) => {
+          signal.throwIfAborted();
+          const current = checked();
+          if (!watch.active()) reject("scope_changed");
+          // Commit only the health verdict before returning an error. Draft samples
+          // and nested transforms do not count as independent installed calls.
+          if (source === "installed") this.#ctx.repo.write(() => this.#catalog.report(actor, current, healthy));
+        };
+        let output: ScriptOutput;
+        try {
+          output = await runner.execute({ program, action, input, flags: {}, files: [], signal, requestHook });
+        } catch (error) {
+          if (
+            source === "installed" &&
+            !signal.aborted &&
+            (error instanceof ScriptBudgetError ||
+              (error instanceof Error && (error.message === "health_failed" || error.message === "invalid_output")))
+          )
+            finish(false);
+          reject("interrupted");
+        }
+        const result =
+          output.kind === "result" &&
+          output.writes === undefined &&
+          output.replacement === undefined &&
+          output.workspacePlan === undefined &&
+          acceptsPluginValue(action.output, output.value)
+            ? PluginTextResult.safeParse({ revision, digest, actionId, result: output.value })
+            : undefined;
+        finish(result?.success === true);
+        if (!result?.success) reject("incompatible_contract");
+        return result.data;
       });
     } finally {
+      this.#trials.delete(revoked);
       watch.close();
     }
   }
@@ -743,7 +904,11 @@ export class PluginRuns {
     view.files = pluginSampleChanges;
     if (action.uses.includes("workspace.directory.read")) view.tree = syntheticTree();
     const previous = this.#ownSample(previousId ? this.#views.get(previousId) : null, actor, pkg);
-    if (previous?.pkg.script) view.flags = previous.flags;
+    if (previous?.pkg.script) {
+      view.flags = previous.flags;
+      // Flags and subsequent renders can depend on an earlier text field.
+      if (previous.hasPrivateInput) view.hasPrivateInput = true;
+    }
     const checks = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
     return this.#scripts.run(view, checks, async () => {
       this.#valid(view);
@@ -762,16 +927,21 @@ export class PluginRuns {
     });
   }
 
-  sample(actor: PluginActor, pkg: PluginPackage, previousId: string | undefined, view: ActiveView) {
+  sample(
+    actor: PluginActor,
+    pkg: PluginPackage,
+    prior: { runId: string; sampleWorkspace: string } | undefined,
+    view: ActiveView,
+  ) {
     this.#catalog.guard(actor, pkg);
-    const previous = previousId ? this.#views.get(previousId) : null;
-    // This ID is the previous checkpoint from the same draft. Completing a
-    // replacement retires it even when a different session built this sample.
+    const previous = prior ? (this.#views.get(prior.runId) ?? this.#jobs.get(prior.runId)?.view) : null;
+    // Retire only the replaced card, not independent comparison runs. Its
+    // workspace may differ from the one that built the replacement.
     const replaced =
       previous?.preview &&
       previous.run.mode === "sample" &&
       previous.run.installationId === pkg.installation.installationId &&
-      previous.run.workspaceId === pkg.installation.workspaceId
+      previous.run.workspaceId === prior?.sampleWorkspace
         ? previous
         : null;
     if (!pkg.script || view.pkg !== pkg || view.owner !== actor.id || !view.preview || view.run.mode !== "sample")
@@ -779,8 +949,8 @@ export class PluginRuns {
     const viewLease = newId("pview");
     view.lease = { id: viewLease, released: false };
     this.#save(actor.id, view.run, undefined, { view, actor });
-    if (replaced && this.#jobs.has(replaced.run.runId))
-      this.#save(replaced.owner, { ...replaced.run, status: "cancelled" });
+    const pending = replaced && this.#pendingJob(replaced.run.workspaceId, replaced.run.runId);
+    if (pending) this.#save(pending.owner, { ...pending.run, status: "cancelled" });
     this.#ctx.repo.afterCommit(() => {
       if (replaced) this.#stop(replaced.run.runId);
       this.#retain(view);
@@ -866,7 +1036,11 @@ export class PluginRuns {
       const file = await read(
         view.run.workspaceId,
         path,
-        { text, diff, write: action.uses.includes("workspace.patch.apply") },
+        {
+          text,
+          diff,
+          write: action.uses.includes("workspace.patch.apply") || action.uses.includes("workspace.files.write"),
+        },
         signal,
       );
       signal.throwIfAborted();
@@ -933,6 +1107,7 @@ export class PluginRuns {
     const file = files[0];
     if (!file) reject("scope_changed");
     if (this.#closed || revision !== this.#ctx.safety(installation.workspaceId).revision) reject("scope_changed");
+    this.#valid(view);
     const now = this.#ctx.now();
     for (const [id, selection] of this.#selections)
       if (selection.expires <= now || selection.issuedAt > now) this.#dropSelection(id);
@@ -1016,7 +1191,7 @@ export class PluginRuns {
         job.controller.signal.aborted
       )
         reject("generation_conflict");
-      checkSystemTrust(this.#ctx, this.#valid(job.view), job.view.pkg);
+      checkSystemTrust(this.#ctx, this.#valid(job.view), job.view.pkg, job.view.run.actionId);
       return job;
     });
     for (const job of jobs) job.controller.abort();
@@ -1074,14 +1249,41 @@ export class PluginRuns {
     }
   }
 
+  #serviceGuard(actor: PluginActor, pkg: PluginPackage, id: string) {
+    const { workspaceId, installationId, generation } = pkg.installation;
+    const row = this.#ctx.repo.plugins.record(workspaceId, "effect", serviceEffect(installationId, id));
+    if (!row) return;
+    const data = row.data as { capability: string; status: string; runId: string; lease: unknown };
+    const lease = PluginRun.safeParse(data?.lease).data;
+    if (
+      row.owner !== actor.id ||
+      data?.capability !== "host.full" ||
+      data.status !== "unknown" ||
+      !lease ||
+      lease.workspaceId !== workspaceId ||
+      lease.installationId !== installationId ||
+      lease.actionId !== id ||
+      lease.runId !== data.runId ||
+      lease.generation > generation ||
+      lease.mode !== "read" ||
+      lease.status !== "outcome_unknown" ||
+      !lease.serviceExpiresAt ||
+      lease.serviceRecovery
+    )
+      reject("outcome_unknown");
+    return lease;
+  }
+
   serviceInfo(
     actor: PluginActor,
     pkg: PluginPackage,
     id: string,
-  ): Pick<PluginSystemAccess, "service" | "serviceIssue" | "serviceIssueRunId"> {
+  ): Pick<PluginSystemAccess, "service" | "serviceIssue" | "serviceIssueRunId" | "serviceRetryAt"> {
     const service = this.serviceStatus(pkg, id);
     if (service) return { service };
     const { workspaceId, installationId, generation } = pkg.installation;
+    const guard = this.#serviceGuard(actor, pkg, id);
+    if (guard) return { serviceIssue: "outcome_unknown", serviceIssueRunId: guard.runId };
     const last = recentRuns(this.#ctx.repo.plugins, workspaceId, actor.id, installationId).find(
       (row) => row.generation === generation && row.actionId === id && row.mode === "read",
     );
@@ -1090,12 +1292,18 @@ export class PluginRuns {
       : undefined;
     if (last?.status === "outcome_unknown" && !raw?.serviceRecovery)
       return { serviceIssue: "outcome_unknown", serviceIssueRunId: last.runId };
+    if (last?.status === "failed" && raw?.diagnostic?.code === "host_cooldown") {
+      const serviceRetryAt = raw.diagnostic.retryAt;
+      return serviceRetryAt && serviceRetryAt > this.#ctx.now()
+        ? { serviceIssue: "host_cooldown", serviceIssueRunId: last.runId, serviceRetryAt }
+        : {};
+    }
     if (last?.status === "failed") return { serviceIssue: "interrupted", serviceIssueRunId: last.runId };
     return {};
   }
 
   serviceStatus(pkg: PluginPackage, id: string): PluginSystemAccess["service"] {
-    for (const [runId, { view, controller }] of this.#jobs) {
+    for (const [runId, { view, controller, worker }] of this.#jobs) {
       const { run } = view;
       if (
         run.serviceExpiresAt &&
@@ -1107,6 +1315,7 @@ export class PluginRuns {
         return {
           runId,
           expiresAt: run.serviceExpiresAt,
+          ...(worker ? { worker: { ...worker } } : {}),
           state: controller.signal.aborted ? "stopping" : run.systemCall === "invoking" ? "running" : "starting",
         };
       }
@@ -1142,11 +1351,12 @@ export class PluginRuns {
     commandId: string,
   ) {
     const record = this.#ctx.repo.plugins.record(pkg.installation.workspaceId, "run", runId);
-    const run = record?.data as PluginRun | undefined;
+    const guard = this.#serviceGuard(actor, pkg, id);
+    const run = record ? (record.data as PluginRun) : guard;
     if (
-      !record ||
-      record.owner !== actor.id ||
+      (record && record.owner !== actor.id) ||
       run?.workspaceId !== pkg.installation.workspaceId ||
+      run.runId !== runId ||
       run.installationId !== pkg.installation.installationId ||
       run.actionId !== id ||
       run.mode !== "read" ||
@@ -1154,10 +1364,11 @@ export class PluginRuns {
       !run.serviceExpiresAt ||
       run.serviceRecovery ||
       run.diagnostic?.code !== "outcome_unknown" ||
-      run.generation !== expectedGeneration ||
+      run.generation !== (guard?.generation ?? expectedGeneration) ||
+      (guard && (guard.runId !== runId || guard.serviceExpiresAt !== run.serviceExpiresAt)) ||
       expectedGeneration !== pkg.installation.generation ||
       digest !== pkg.installation.digest ||
-      this.serviceStatus(pkg, id)
+      this.serviceInfo(actor, pkg, id).serviceIssueRunId !== runId
     )
       reject("generation_conflict");
     // The binding is checked by PluginService against the current system
@@ -1168,7 +1379,8 @@ export class PluginRuns {
       ...run,
       serviceRecovery: { at: this.#ctx.now(), commandId },
     };
-    this.#save(record.owner, recovered, commandId);
+    this.#save(actor.id, recovered, commandId);
+    this.#ctx.repo.plugins.eraseRecord(run.workspaceId, "effect", serviceEffect(run.installationId, id));
     return { runId };
   }
   invoke(
@@ -1176,10 +1388,11 @@ export class PluginRuns {
     pkg: PluginPackage,
     cmd: Extract<PluginCommand, { type: "plugin.invoke" }>,
     modeOverride?:
-      | { preview: "read" | "sample" }
+      | { preview: "read" | "sample"; defaultSample?: boolean }
       | { automation: NonNullable<ActiveView["automation"]> }
       | { serviceSeconds: number }
       | { serviceUntil: number }
+      | { hook: NonNullable<ActiveView["hook"]> }
       | { operation: OperationApproval },
   ) {
     const preview = !!modeOverride && "preview" in modeOverride;
@@ -1209,7 +1422,9 @@ export class PluginRuns {
           (!Number.isSafeInteger(until) || until <= this.#ctx.now() || until > this.#ctx.now() + 3600000))
       )
         reject("permission_denied");
-      if (this.serviceStatus(pkg, cmd.actionId)) reject("generation_conflict");
+      const info = this.serviceInfo(actor, pkg, cmd.actionId);
+      if (info.service) reject("generation_conflict");
+      if (info.serviceIssue === "outcome_unknown") reject("outcome_unknown");
       if (
         [...this.#jobs.values()].filter(
           (job) => job.view.run.serviceExpiresAt && job.view.run.workspaceId === cmd.workspaceId,
@@ -1219,7 +1434,7 @@ export class PluginRuns {
     }
     if (hostAction && !synthetic) {
       if (preview || automation || cmd.resourceRefs.length) reject("permission_denied");
-      checkSystemTrust(this.#ctx, actor, pkg);
+      checkSystemTrust(this.#ctx, actor, pkg, cmd.actionId);
     }
     const mode =
       synthetic || (!hostAction && !operation && programSource(pkg, [cmd.actionId]) === "sample") ? "sample" : "read";
@@ -1232,6 +1447,12 @@ export class PluginRuns {
     )
       reject("permission_denied");
     const view = this.#start(actor, pkg, cmd.actionId, cmd.input, mode, preview);
+    if (synthetic && modeOverride.defaultSample) view.defaultSample = true;
+    if (modeOverride && "hook" in modeOverride) {
+      if (!hostAction || !entry[modeOverride.hook.stage]) reject("permission_denied");
+      view.hook = modeOverride.hook;
+      view.expires = Math.min(view.expires, view.hook.approval.expiresAt);
+    }
     if (operation) view.operation = operation;
     if (service) {
       view.expires = until ?? view.issuedAt + (duration ?? 0);
@@ -1264,6 +1485,8 @@ export class PluginRuns {
       const persisted = readPreferences(this.#ctx.repo.plugins, pkg, actor.id);
       Object.assign(view.flags, persisted.values);
       view.preferenceRevisions = persisted.revisions;
+      // A saved flag can encode an earlier free-text response, even in a sample.
+      if (persisted.revisions.size) view.hasPrivateInput = true;
     }
     const handle = cmd.resourceRefs[0];
     const requires = selectsFile(action.uses) && !synthetic;
@@ -1294,12 +1517,12 @@ export class PluginRuns {
     if (this.#jobs.size >= 16) reject("quota_exceeded");
     this.#save(actor.id, view.run, cmd.commandId, { view, actor });
     view.lease = { id: newId("pview"), released: false };
-    if (!preview && actor.kind === "operator")
+    if (!preview && !view.hook && actor.kind === "operator")
       rememberRun(this.#ctx.repo.plugins, actor.id, view.run, pkg, view.issuedAt, cmd.commandId);
     this.#ctx.repo.afterCommit(() => {
       const completion = this.#execute(view);
       const job = this.#jobs.get(view.run.runId);
-      if (job && service) job.completion = completion;
+      if (job && (service || view.hook)) job.completion = completion;
       this.#watchSource(actor, cmd.workspaceId, view.run.runId);
     });
     return { runId: view.run.runId, viewLease: view.lease.id };
@@ -1355,7 +1578,7 @@ export class PluginRuns {
     };
   }
 
-  #pullScope(actor: PluginActor, workspace: string, id: string) {
+  #githubScope(actor: PluginActor, workspace: string, id: string, step: "pull" | "push") {
     const view = this.#views.get(id);
     const stored = this.#ctx.repo.plugins.record(workspace, "run", id);
     const saved = stored?.data as PluginRun | undefined;
@@ -1366,7 +1589,7 @@ export class PluginRuns {
       view.preview ||
       !view.pkg.script ||
       view.run.mode !== "read" ||
-      !view.run.pull ||
+      !view.run[step] ||
       view.run.status !== "succeeded" ||
       view.run.workspaceId !== workspace ||
       view.owner !== actor.id ||
@@ -1378,7 +1601,10 @@ export class PluginRuns {
       saved.diagnostic ||
       stored?.owner !== actor.id ||
       saved.generation !== view.run.generation ||
-      !declaredCapabilities(pluginAction(view.pkg, view.run.actionId)).includes("git.pr.draft")
+      !declaredCapabilities(pluginAction(view.pkg, view.run.actionId)).includes(
+        step === "pull" ? "git.pr.draft" : "git.push",
+      ) ||
+      (step === "push" && !hasPluginCapability(actor, "git.push"))
     )
       reject("permission_denied");
     const initial = this.#access(view).scope.policyEpoch;
@@ -1394,7 +1620,10 @@ export class PluginRuns {
     };
   }
   pullTarget(actor: PluginActor, workspace: string, id: string, signal: AbortSignal) {
-    return this.#pulls.target(this.#pullScope(actor, workspace, id), signal);
+    return this.#pulls.target(this.#githubScope(actor, workspace, id, "pull"), signal);
+  }
+  pushTarget(actor: PluginActor, workspace: string, id: string, signal: AbortSignal) {
+    return this.#pushes.target(this.#githubScope(actor, workspace, id, "push"), signal);
   }
   /** Replace only this operation's pending choice. A late result from an
    * earlier selection must never replace the one the operator is viewing. */
@@ -1420,16 +1649,16 @@ export class PluginRuns {
   }
 
   reviewPull(actor: PluginActor, workspace: string, input: PluginPullRequest, signal: AbortSignal) {
-    const scope = this.#pullScope(actor, workspace, input.runId);
+    const scope = this.#githubScope(actor, workspace, input.runId, "pull");
     const verify = this.#beginReview(scope.view, "pullApproval");
     return this.#pulls.review(scope, input, signal, (approval) => {
-      verify(approval, () => this.#pullScope(actor, workspace, input.runId));
+      verify(approval, () => this.#githubScope(actor, workspace, input.runId, "pull"));
       scope.view.pullApproval = approval;
     });
   }
   createPull(actor: PluginActor, cmd: Extract<PluginCommand, { type: "plugin.pull.create" }>) {
     const { workspaceId, runId, handle, requestDigest, commandId } = cmd;
-    const scope = this.#pullScope(actor, workspaceId, runId),
+    const scope = this.#githubScope(actor, workspaceId, runId, "pull"),
       { view } = scope;
     const approval = view.pullApproval;
     if (
@@ -1471,18 +1700,74 @@ export class PluginRuns {
     return { runId, effectId: handle };
   }
 
+  reviewPush(actor: PluginActor, workspace: string, input: PluginPushRequest, signal: AbortSignal) {
+    const scope = this.#githubScope(actor, workspace, input.runId, "push");
+    const verify = this.#beginReview(scope.view, "pushApproval");
+    return this.#pushes.review(scope, input, signal, (approval) => {
+      verify(approval, () => this.#githubScope(actor, workspace, input.runId, "push"));
+      scope.view.pushApproval = approval;
+    });
+  }
+  push(actor: PluginActor, cmd: Extract<PluginCommand, { type: "plugin.git.push" }>) {
+    const { workspaceId, runId, handle, requestDigest, commandId } = cmd;
+    const scope = this.#githubScope(actor, workspaceId, runId, "push");
+    const { view } = scope;
+    const approval = view.pushApproval;
+    if (
+      !approval ||
+      approval.handle !== handle ||
+      approval.requestDigest !== requestDigest ||
+      approval.expiresAt <= this.#ctx.now() ||
+      (view.run.push?.status !== "available" && view.run.push?.status !== "declined")
+    )
+      reject("permission_denied");
+    if (this.#jobs.size >= 16) reject("quota_exceeded");
+    this.#pushes.reserve(scope, approval, commandId);
+    const pending: PluginRun = { ...view.run, status: "running", push: { status: "submitting" } };
+    this.#save(view.owner, pending, commandId);
+    this.#ctx.repo.afterCommit(() => {
+      const controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      delete view.pushApproval;
+      this.#jobs.set(runId, { controller, view });
+      view.run = pending;
+      void this.#pushes
+        .submit(scope, approval, signal)
+        .then((push) => {
+          if (this.#closed) return;
+          this.#ctx.repo.write(() => {
+            this.#pushes.finish(workspaceId, approval, push);
+            if (this.#jobs.get(runId)?.controller !== controller || this.#views.get(runId) !== view) return;
+            const updated: PluginRun = { ...pending, status: "succeeded", push };
+            this.#save(view.owner, updated);
+            this.#ctx.repo.afterCommit(() => {
+              view.run = updated;
+              this.#settled(runId);
+            });
+          });
+        })
+        .catch(() => this.#stop(runId))
+        .finally(() => this.#broker.discard(handle));
+    });
+    return { runId, effectId: handle };
+  }
+
   #selectedScope(
     actor: PluginActor,
     workspace: string,
     id: string,
-    operation: "task.run" | "model.request" | "agent.delegate",
+    operation: "task.run" | "model.request" | "agent.delegate" | "workspace.files.write",
   ) {
     const view = this.#views.get(id);
     if (
       !view ||
       view.lease?.released ||
       !view.reviewed ||
-      (operation === "task.run" ? !view.run.task : !view.run.model) ||
+      (operation === "workspace.files.write"
+        ? !view.run.workspacePlan?.length
+        : operation === "task.run"
+          ? !view.run.task
+          : !view.run.model) ||
       this.#closed ||
       view.preview ||
       !view.pkg.script ||
@@ -1492,7 +1777,11 @@ export class PluginRuns {
       view.session !== actor.session ||
       actor.kind !== "operator" ||
       actor.readOnly ||
-      (operation === "task.run" ? !this.#ctx.options.scripts?.runTest : !this.#ctx.options.models) ||
+      (operation === "workspace.files.write"
+        ? !this.#ctx.options.fileOps
+        : operation === "task.run"
+          ? !this.#ctx.options.scripts?.runTest
+          : !this.#ctx.options.models) ||
       !declaredCapabilities(pluginAction(view.pkg, view.run.actionId)).includes(operation)
     )
       reject("permission_denied");
@@ -1514,13 +1803,15 @@ export class PluginRuns {
     actor: PluginActor,
     workspace: string,
     id: string,
-    operation: "task.run" | "model.request" | "agent.delegate",
+    operation: "task.run" | "model.request" | "agent.delegate" | "workspace.files.write",
   ) {
     const scope = this.#selectedScope(actor, workspace, id, operation);
     const saved = this.#ctx.repo.plugins.record(workspace, "run", id);
     const last = saved?.data as PluginRun | undefined;
     if (
-      (operation === "task.run" ? scope.run.task?.status : scope.run.model?.status) !== "available" ||
+      (operation === "workspace.files.write"
+        ? last?.patchStatus || scope.run.patchStatus || scope.run.diagnostic
+        : (operation === "task.run" ? scope.run.task?.status : scope.run.model?.status) !== "available") ||
       scope.run.status !== "succeeded" ||
       saved?.owner !== actor.id ||
       last?.status !== "succeeded" ||
@@ -1542,9 +1833,135 @@ export class PluginRuns {
     const pkg = scope.view.pkg;
     const { installationId, generation, digest, actions } = pkg.installation;
     const transforms = actions.filter((id) => isPluginTextAction(pluginAction(pkg, id)));
+    const hooks: string[] = [];
+    const eventHooks: string[] = [];
+    const responseHooks: string[] = [];
+    const usageHooks: string[] = [];
+    for (const id of actions) {
+      const entry = pluginAction(pkg, id).entries[0];
+      if (entry?.kind !== "host") continue;
+      if (entry.onRequest) hooks.push(id);
+      if (entry.onEvent) eventHooks.push(id);
+      if (entry.onResponse) responseHooks.push(id);
+      if (entry.onUsage) usageHooks.push(id);
+    }
+    if (hooks.length || eventHooks.length || responseHooks.length || usageHooks.length) {
+      try {
+        checkSystemTrust(this.#ctx, actor, pkg);
+      } catch {
+        // An untrusted host entry must not disable the ordinary review.
+        hooks.length = eventHooks.length = responseHooks.length = usageHooks.length = 0;
+      }
+    }
     return {
       ...scope,
       transforms,
+      hooks,
+      eventHooks,
+      responseHooks,
+      usageHooks,
+      hookIdentity: (actionId: string) => {
+        if (
+          !hooks.includes(actionId) &&
+          !eventHooks.includes(actionId) &&
+          !responseHooks.includes(actionId) &&
+          !usageHooks.includes(actionId)
+        )
+          reject("permission_denied");
+        const live = this.#valid(scope.view);
+        const identity = requestHookIdentity(this.#ctx, live, pkg);
+        return { ...identity, binding: digestOf(JSON.stringify([identity.binding, scope.access().scope.policyEpoch])) };
+      },
+      callback: async (
+        stage: "onEvent" | "onResponse" | "onUsage",
+        actionId: string,
+        input: unknown,
+        requestDigest: string,
+        verify: () => void,
+        signal: AbortSignal,
+      ) => {
+        const check = () => {
+          signal.throwIfAborted();
+          const current = scope.view.run.model;
+          if (
+            scope.view.lease?.released ||
+            this.#jobs.get(id)?.view !== scope.view ||
+            current?.status !== (stage === "onUsage" ? "received" : "sending") ||
+            current.requestDigest !== requestDigest
+          )
+            reject("scope_changed");
+          verify();
+        };
+        check();
+        const approval = { runId: id, requestDigest, expiresAt: this.#ctx.now() + 3000 };
+        // A separate durable run owns the external effect. Its payload and
+        // return value remain private to this one model request.
+        const { runId } = this.#ctx.repo.write(() =>
+          this.invoke(
+            actor,
+            pkg,
+            {
+              type: "plugin.invoke",
+              workspaceId: workspace,
+              commandId: newId("phook"),
+              installationId,
+              generation,
+              actionId,
+              input,
+              resourceRefs: [],
+            },
+            { hook: { stage, approval, check } },
+          ),
+        );
+        const job = this.#jobs.get(runId);
+        const cancel = () => job?.controller.abort();
+        signal.addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) cancel();
+        try {
+          await job?.completion;
+          const child = this.#views.get(runId);
+          if (!child || child !== job?.view || child.hook?.approval !== approval || child.run.status !== "succeeded") {
+            const stored = this.#ctx.repo.plugins.record(workspace, "run", runId)?.data as PluginRun | undefined;
+            reject(stored?.status === "outcome_unknown" ? "outcome_unknown" : "interrupted");
+          }
+          check();
+          this.#valid(child);
+          return child.run.result;
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          this.#stop(runId);
+        }
+      },
+      takeHook: async (childId: string, requestDigest: string) => {
+        const pending = scope.view.hookRun;
+        if (!pending || pending.id !== childId || pending.requestDigest !== requestDigest) reject("scope_changed");
+        delete scope.view.hookRun;
+        const job = this.#jobs.get(childId);
+        await job?.completion;
+        const child = this.#views.get(childId);
+        if (!child) {
+          const record = this.#ctx.repo.plugins.record(workspace, "run", childId)?.data as PluginRun | undefined;
+          reject(record?.status === "outcome_unknown" ? "outcome_unknown" : "incompatible_contract");
+        }
+        const hook = child?.hook;
+        if (
+          hook?.stage !== "onRequest" ||
+          child.owner !== actor.id ||
+          child.session !== actor.session ||
+          child.run.workspaceId !== workspace ||
+          hook.approval.runId !== id ||
+          hook.approval.requestDigest !== requestDigest
+        )
+          reject("scope_changed");
+        try {
+          this.#valid(child);
+          hook.check();
+          if (child.run.status !== "succeeded" || typeof child.run.result !== "string") reject("scope_changed");
+          return child.run.result;
+        } finally {
+          this.#stop(childId);
+        }
+      },
       read: (signal: AbortSignal) => this.#readSelected(scope.view, path, version, signal),
       transform: async (actionId: string, input: string, signal: AbortSignal) => {
         if (!transforms.includes(actionId)) reject("permission_denied");
@@ -1566,7 +1983,7 @@ export class PluginRuns {
           { draftId: installationId, revision: generation, digest, actionId, input },
           signal,
           checked,
-          true,
+          "transform",
         );
         return value.result;
       },
@@ -1576,12 +1993,76 @@ export class PluginRuns {
     const scope = this.#modelScope(actor, workspace, request.runId, !!request.delegate);
     const { view } = scope;
     const verify = this.#beginReview(view, "modelApproval");
+    delete view.pendingHook;
     const review = await this.#models.review(scope, request, signal);
     verify(review.kind === "review" ? review : undefined, () =>
       this.#modelScope(actor, workspace, request.runId, !!request.delegate),
     );
     if (review.kind === "review") view.modelApproval = review;
+    if (review.kind === "hook" && request.kind === "review")
+      view.pendingHook = { approval: review, accountId: request.accountId, revision: request.revision };
     return review;
+  }
+
+  processModel(actor: PluginActor, cmd: Extract<PluginCommand, { type: "plugin.model.process" }>) {
+    const { workspaceId, runId, commandId } = cmd;
+    const pending = this.#views.get(runId)?.pendingHook;
+    if (!pending || pending.approval.handle !== cmd.handle || pending.approval.requestDigest !== cmd.requestDigest)
+      reject("permission_denied");
+    const { approval, accountId, revision } = pending;
+    const scope = this.#modelScope(actor, workspaceId, runId, !!approval.delegate);
+    // Recheck the approved account before releasing a selection to Bun.
+    // Keep its identity on the parent view, out of tool arguments and receipts.
+    const models = this.#ctx.options.models;
+    const account = models?.accounts().find((a) => a.id === accountId && a.revision === revision);
+    if (!models || !account) reject("scope_changed");
+    const { actionId, binding, from, to, excerpt, version } = approval;
+    const { installationId, generation } = scope.view.pkg.installation;
+    const check = () => {
+      checkCapability(scope.access(), approval.delegate ? "agent.delegate" : "model.request");
+      models.checkAccount(account);
+      if (
+        scope.view.run !== scope.run ||
+        scope.view.lease?.released ||
+        this.#ctx.now() >= approval.expiresAt ||
+        scope.hookIdentity(actionId).binding !== binding
+      )
+        reject("scope_changed");
+    };
+    check();
+    const verify = async (signal: AbortSignal) => {
+      const file = await scope.read(signal);
+      if (
+        file.version !== version ||
+        file.diff
+          ?.split("\n")
+          .slice(from - 1, to)
+          .join("\n") !== excerpt
+      )
+        reject("scope_changed");
+    };
+    // A separate durable run owns all external effects. Only this command
+    // can create a model hook result and its receipt never contains text.
+    const child = this.invoke(
+      actor,
+      scope.view.pkg,
+      {
+        type: "plugin.invoke",
+        workspaceId,
+        commandId,
+        installationId,
+        generation,
+        actionId,
+        input: excerpt,
+        resourceRefs: [],
+      },
+      { hook: { stage: "onRequest", approval, check, verify } },
+    );
+    this.#ctx.repo.afterCommit(() => {
+      delete scope.view.pendingHook;
+      scope.view.hookRun = { id: child.runId, requestDigest: approval.requestDigest };
+    });
+    return child;
   }
 
   sendModel(actor: PluginActor, cmd: Extract<PluginCommand, { type: "plugin.model.send" }>) {
@@ -1619,12 +2100,26 @@ export class PluginRuns {
         .send(scope, approval, signal, (completed) =>
           this.#progress(view, signal, { phase: "delivering", completed, total: pluginReviewMaxBytes }),
         )
-        .then((model) => {
+        .then(async (model) => {
           if (this.#closed) return;
+          const current = () =>
+            !this.#closed && this.#jobs.get(runId)?.controller === controller && this.#views.get(runId) === view;
+          const reportUsage = model.status === "received" && model.usageHook === "pending";
           this.#ctx.repo.write(() => {
             this.#models.finish(workspaceId, approval, model);
-            if (this.#jobs.get(runId)?.controller !== controller || this.#views.get(runId) !== view) return;
+            if (!current()) return;
             const updated: PluginRun = { ...pending, status: "succeeded", model };
+            this.#save(view.owner, updated);
+            this.#ctx.repo.afterCommit(() => {
+              view.run = updated;
+              if (!reportUsage) this.#settled(runId);
+            });
+          });
+          if (!current() || !reportUsage) return;
+          const usageHook = await this.#models.deliverUsage(scope, approval, model, signal);
+          if (!current()) return;
+          const updated: PluginRun = { ...view.run, model: { ...model, usageHook } };
+          this.#ctx.repo.write(() => {
             this.#save(view.owner, updated);
             this.#ctx.repo.afterCommit(() => {
               view.run = updated;
@@ -1732,6 +2227,60 @@ export class PluginRuns {
     return { runId };
   }
 
+  #batchFiles(view: ActiveView, signal: AbortSignal) {
+    const files = view.selectedFiles;
+    if (!files?.length || !view.reviewed) reject("scope_changed");
+    const versions = new Map(files.map((file) => [file.path, file.version]));
+    return this.#readSelectedFiles(view, [...versions.keys()], versions, signal);
+  }
+
+  async reviewWorkspaceBatch(
+    actor: PluginActor,
+    workspace: string,
+    { runId, rootPath }: PluginWorkspaceReviewRequest,
+    signal: AbortSignal,
+  ) {
+    const scope = this.#selectedReady(actor, workspace, runId, "workspace.files.write");
+    const { view, run } = scope;
+    const operations = run.workspacePlan;
+    if (!operations?.length) reject("permission_denied");
+    const verify = this.#beginReview(view, "batchApproval");
+    const check = () =>
+      verify(undefined, () => {
+        signal.throwIfAborted();
+        if (view.lease?.released || this.#jobs.has(runId)) reject("scope_changed");
+        checkCapability(scope.access(), "workspace.files.write");
+      });
+    check();
+    const files = await this.#batchFiles(view, signal);
+    const plan = await this.#batches.prepare(workspace, rootPath, operations, files, check, signal);
+    check();
+    const intent: PluginIntent = {
+      capability: "workspace.files.write",
+      purpose: run.actionId,
+      resource: plan.rootDigest,
+      version: plan.treeDigest,
+      payloadDigest: digestOf(
+        pluginCanonicalJson([view.input, files.map(({ path, version }) => [path, version]), operations, plan.changes]),
+      ),
+      dataClass: "workspace",
+    };
+    const issued = this.#broker.issue(scope.access(), intent, Math.min(120000, view.expires - this.#ctx.now()));
+    if (!issued.requestDigest) reject("permission_denied");
+    const approval = { handle: issued.handle, requestDigest: issued.requestDigest, expiresAt: issued.expires };
+    const preview = PluginWorkspacePreview.parse({
+      ...approval,
+      runId,
+      workspaceId: workspace,
+      rootPath,
+      rootDigest: plan.rootDigest,
+      treeDigest: plan.treeDigest,
+      changes: plan.changes,
+    });
+    view.batchApproval = { ...approval, plan, intent };
+    return preview;
+  }
+
   #editIntent(view: ActiveView, patch: PluginPatch) {
     return {
       capability: "workspace.patch.apply" as const,
@@ -1743,20 +2292,51 @@ export class PluginRuns {
     };
   }
 
-  applyPatch(actor: PluginActor, cmd: Extract<PluginCommand, { type: "plugin.patch.apply" }>) {
+  #offerStage(view: ActiveView, patch: PluginPatch, plan: PluginStagePlan) {
+    const intent: PluginIntent = {
+      ...this.#editIntent(view, patch),
+      capability: "git.stage",
+      version: plan.version,
+    };
+    try {
+      const issued = this.#broker.issue(this.#access(view), intent, 300000);
+      if (!issued.requestDigest) return;
+      view.stagePlan = { plan, intent };
+      patch.stage = {
+        branch: plan.branch,
+        head: plan.head,
+        handle: issued.handle,
+        requestDigest: issued.requestDigest,
+        expiresAt: issued.expires,
+      };
+    } catch (error) {
+      // Losing the optional grant cannot undo a successful working-copy edit.
+      if (!(error instanceof CommandError)) throw error;
+    }
+  }
+
+  applyPatch(
+    actor: PluginActor,
+    cmd: Extract<PluginCommand, { type: "plugin.patch.apply" | "plugin.workspace.batch.apply" | "plugin.git.stage" }>,
+  ) {
     const { workspaceId, runId, handle, requestDigest, commandId } = cmd;
     const view = this.#views.get(runId);
-    const patch = view?.run.suggestion;
-    const approval = patch?.approval;
+    const batch = cmd.type === "plugin.workspace.batch.apply" ? view?.batchApproval : undefined;
+    const operations = view?.run.workspacePlan;
+    const staging = cmd.type === "plugin.git.stage";
+    const stage = staging ? view?.stagePlan : undefined;
+    const patch = staging || cmd.type === "plugin.patch.apply" ? view?.run.suggestion : undefined;
+    const approval = staging ? patch?.stage : (batch ?? patch?.approval);
+    const expected = staging ? "applied" : undefined;
     const write = this.#ctx.options.applySelectedEdit;
     const saved = this.#ctx.repo.plugins.record(workspaceId, "run", runId);
     const last = saved?.data as PluginRun | undefined;
     if (
       !view ||
       view.lease?.released ||
-      !patch ||
       !approval ||
-      !write ||
+      (batch ? !operations?.length || !view.reviewed : !patch || !write) ||
+      (staging && !stage) ||
       this.#closed ||
       actor.kind !== "operator" ||
       actor.readOnly ||
@@ -1768,10 +2348,12 @@ export class PluginRuns {
       saved?.owner !== actor.id ||
       last?.status !== "succeeded" ||
       last.diagnostic ||
-      last.patchStatus ||
+      last.patchStatus !== expected ||
+      last.patchTarget ||
       last.generation !== view.run.generation ||
       view.run.status !== "succeeded" ||
-      view.run.patchStatus ||
+      view.run.patchStatus !== expected ||
+      view.run.patchTarget ||
       approval.handle !== handle ||
       requestDigest !== approval.requestDigest ||
       approval.expiresAt <= this.#ctx.now() ||
@@ -1780,7 +2362,9 @@ export class PluginRuns {
       reject("permission_denied");
     if (this.#jobs.size >= 16) reject("quota_exceeded");
     const live = this.#access(view);
-    const intent = this.#editIntent(view, patch);
+    const intent = stage?.intent ?? (patch ? this.#editIntent(view, patch) : batch?.intent);
+    if (!intent) reject("permission_denied");
+    checkCapability(live, intent.capability);
     const effect = { workspace: workspaceId, owner: actor.id, kind: "effect" as const, id: handle };
     const record = {
       runId,
@@ -1792,19 +2376,29 @@ export class PluginRuns {
       installationId: view.run.installationId,
     };
     this.#ctx.repo.plugins.saveRecord({ ...effect, data: { ...record, status: "applying" } }, true);
-    const pending: PluginRun = { ...view.run, patchStatus: "applying", status: "running" };
+    const { workspacePlan: _operations, ...prior } = view.run;
+    const pending: PluginRun = {
+      ...prior,
+      ...(staging ? { patchTarget: "index" as const } : {}),
+      patchStatus: "applying",
+      status: "running",
+    };
     this.#save(view.owner, pending, commandId);
     this.#ctx.repo.afterCommit(() => {
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
       this.#jobs.set(runId, { view, controller });
       view.run = pending;
+      delete view.batchApproval;
+      delete view.stagePlan;
+      let nextStage: PluginStagePlan | void;
       const check = () => {
         signal.throwIfAborted();
         if (
           this.#closed ||
           this.#views.get(runId) !== view ||
           this.#jobs.get(runId)?.controller !== controller ||
+          view.lease?.released ||
           approval.expiresAt <= this.#ctx.now() ||
           this.#access(view).scope.policyEpoch !== live.scope.policyEpoch
         )
@@ -1824,8 +2418,12 @@ export class PluginRuns {
               this.#save(record.owner, { ...saved, patchStatus: status });
             return;
           }
-          const { approval: _used, ...suggestion } = patch;
-          const result: PluginRun = { ...pending, status: "succeeded", patchStatus: status, suggestion };
+          const result: PluginRun = { ...pending, status: "succeeded", patchStatus: status };
+          if (patch) {
+            const { approval: _used, stage: _stage, ...suggestion } = patch;
+            if (nextStage && status === "applied") this.#offerStage(view, suggestion, nextStage);
+            result.suggestion = suggestion;
+          }
           this.#save(view.owner, result);
           this.#ctx.repo.afterCommit(() => {
             view.run = result;
@@ -1840,7 +2438,22 @@ export class PluginRuns {
           handle,
           () => this.#access(view),
           intent,
-          () => write(workspaceId, patch, live.action.uses.includes("workspace.diff.read"), check, signal),
+          async () => {
+            if (stage) return stage.plan.apply(check, signal);
+            if (batch && operations) {
+              const selected = await this.#batchFiles(view, signal);
+              return this.#batches.apply(batch.plan, operations, selected, check, signal);
+            }
+            if (!patch || !write) reject("permission_denied");
+            nextStage = await write(
+              workspaceId,
+              patch,
+              live.action.uses.includes("workspace.diff.read"),
+              check,
+              signal,
+              live.granted.has("git.stage"),
+            );
+          },
         );
       };
       void apply()
@@ -1871,19 +2484,21 @@ export class PluginRuns {
     const current = () => this.#jobs.get(runId)?.controller === controller;
     const timeout = setTimeout(
       () => controller.abort(),
-      view.run.serviceExpiresAt
-        ? Math.max(0, view.expires - this.#ctx.now())
-        : view.automation
-          ? Math.max(0, Math.min(15000, view.expires - this.#ctx.now()))
-          : pluginAction(view.pkg, view.run.actionId).entries[0]?.kind === "host"
-            ? 30000
-            : 15000,
+      view.hook
+        ? 3000
+        : view.run.serviceExpiresAt
+          ? Math.max(0, view.expires - this.#ctx.now())
+          : view.automation
+            ? Math.max(0, Math.min(15000, view.expires - this.#ctx.now()))
+            : pluginAction(view.pkg, view.run.actionId).entries[0]?.kind === "host"
+              ? 30000
+              : 15000,
     );
     // Long-lived calls recheck live authority even without output.
     const recheck = view.run.serviceExpiresAt
       ? setInterval(() => {
           try {
-            checkSystemTrust(this.#ctx, this.#valid(view), view.pkg);
+            checkSystemTrust(this.#ctx, this.#valid(view), view.pkg, view.run.actionId);
           } catch {
             controller.abort();
           }
@@ -2026,11 +2641,22 @@ export class PluginRuns {
         this.#ctx.repo.write(() => this.#save(view.owner, { ...view.run, status: "cancelled", systemCall: "stopped" }));
         return;
       }
+      if (error instanceof TrustedRuntimeCooldown && !controller.signal.aborted && !view.run.systemCall) {
+        this.#ctx.repo.write(() =>
+          this.#save(view.owner, {
+            ...view.run,
+            status: "failed",
+            diagnostic: { code: "host_cooldown", retry: "none", retryAt: error.retryAt },
+          }),
+        );
+        return;
+      }
       const reason = error instanceof Error ? ("code" in error ? error.code : error.message) : null;
       const code =
         controller.signal.aborted || reason === "runner_timeout"
           ? "runner_timeout"
-          : reason === "quota_exceeded" ||
+          : (view.operation && reason === "endpoint_unavailable") ||
+              reason === "quota_exceeded" ||
               reason === "interrupted" ||
               reason === "state_conflict" ||
               reason === "isolation_unavailable" ||
@@ -2057,9 +2683,22 @@ export class PluginRuns {
    * their own history. Check the draft too for samples from older Hosts. */
   visibleToCaller(actor: PluginActor, workspace: string, id: string) {
     if (!actor.deviceGrant && !actor.upstream) {
-      if (actor.kind !== "agent") return true;
       const store = this.#ctx.repo.plugins;
-      if (store.record(workspace, "runScope", id)) return false;
+      const scope = store.record(workspace, "runScope", id);
+      if (typeof scope?.data === "string") {
+        if (!this.#ctx.mayInspect(actor, scope.owner)) return false;
+        const run = store.record(workspace, "run", id)?.data as PluginRun | undefined;
+        if (!run) return false;
+        const draft = store.record(workspace, "draftScope", run.installationId);
+        return (
+          !!draft &&
+          typeof draft.data === "object" &&
+          (draft.data as DraftCopyScope | null)?.operator === scope.data &&
+          this.#ctx.mayReadDraft(actor, workspace, run.installationId, draft)
+        );
+      }
+      if (actor.kind !== "agent") return true;
+      if (scope) return false;
       const record = store.record(workspace, "run", id);
       if (record?.owner !== actor.id) return false;
       const run = record.data as PluginRun;
@@ -2075,17 +2714,69 @@ export class PluginRuns {
         (!view.preview && view.run.installationId === "builtin-changes-ranking" && view.run.actionId === "open"))
     );
   }
+  /** Seeing a sample in a conversation does not transfer its author's lease. */
+  pageView(actor: PluginActor, workspace: string, id: string, generation: number, revision: number) {
+    const view = this.#views.get(id);
+    if (
+      !view ||
+      this.#closed ||
+      this.#jobs.has(id) ||
+      !view.lease ||
+      view.lease.released ||
+      view.draining ||
+      view.viewer ||
+      view.owner !== actor.id ||
+      view.session !== actor.session ||
+      view.run.workspaceId !== workspace ||
+      view.run.mode !== "sample" ||
+      view.run.actionId !== "open" ||
+      view.hasPrivateInput ||
+      pluginCanonicalJson(view.input) !== "{}" ||
+      view.files !== pluginSampleChanges ||
+      view.paths ||
+      view.reviewed ||
+      view.selected ||
+      view.selectedFiles ||
+      !view.pkg.script?.view
+    )
+      reject("not_found");
+    const action = pluginAction(view.pkg, "open");
+    if (action.entries[0]?.kind !== "script" || action.uses.some((cap) => !hasPluginCapability(actor, cap)))
+      reject("permission_denied");
+    const run = this.inspect(actor, workspace, id);
+    const frame = run.frame;
+    if (
+      run.status !== "succeeded" ||
+      run.generation !== generation ||
+      !frame?.offlinePage ||
+      frame.instance !== id ||
+      frame.generation !== generation ||
+      frame.revision !== revision ||
+      !hasPageProgram(frame.root)
+    )
+      reject("stale_frame");
+    return { pkg: view.pkg, preview: view.preview };
+  }
+
   inspect(actor: PluginActor, workspace: string, id: string): PluginRun {
     if (!this.visibleToCaller(actor, workspace, id)) reject("not_found");
     const stored = this.#ctx.repo.plugins.record(workspace, "run", id);
     if (!stored || !this.#ctx.mayInspect(actor, stored.owner)) reject("not_found");
     const job = this.#jobs.get(id);
     const active = this.#views.get(id) ?? (job?.view.draining ? job.view : undefined);
+    // Only model review may consume the unvalidated tool output.
+    if (active?.hook || job?.view.hook) return stored.data as PluginRun;
     const now = this.#ctx.now();
     if (active && expired(active, now)) {
       this.#expire([active]);
       const saved = this.#ctx.repo.plugins.record(workspace, "run", id)?.data as PluginRun | undefined;
-      if (saved?.model || saved?.pull?.status === "confirmed" || (active.draining && saved?.status === "cancelled"))
+      if (
+        saved?.patchStatus ||
+        saved?.model ||
+        saved?.pull?.status === "confirmed" ||
+        saved?.push ||
+        (active.draining && saved?.status === "cancelled")
+      )
         return saved;
       if (active.draining && saved?.status === "succeeded")
         return { ...saved, diagnostic: { code: "stale_frame", retry: "refresh" } };
@@ -2108,6 +2799,10 @@ export class PluginRuns {
         this.#valid(view);
         if (view.owner === actor.id) return { ...view.run, pull: saved.pull };
       }
+      if (saved.push?.status === "confirmed" && view.run.push?.status === "unknown") {
+        this.#valid(view);
+        if (view.owner === actor.id) return { ...view.run, push: saved.push };
+      }
       const projection: PluginRun =
         saved.status === "succeeded"
           ? view.run
@@ -2122,7 +2817,7 @@ export class PluginRuns {
       if (view.owner === actor.id || (view.preview && view.run.mode === "sample")) return projection;
     }
     const run = stored.data as PluginRun;
-    if (run.pull?.status === "confirmed" || run.model) return run;
+    if (run.pull?.status === "confirmed" || run.push || run.model || run.patchStatus) return run;
     if (run.status === "succeeded") return { ...run, diagnostic: { code: "stale_frame", retry: "refresh" } };
     return run;
   }
@@ -2132,6 +2827,7 @@ export class PluginRuns {
     const view = this.#views.get(cmd.instance);
     if (!view || view.draining || view.lease?.released || view.run.workspaceId !== cmd.workspaceId || !view.run.frame)
       reject("stale_frame");
+    if (cmd.workspaceId === PLUGIN_HOME && !(view.preview && view.run.mode === "sample")) reject("permission_denied");
     if (
       view.owner !== actor.id &&
       !(view.preview && view.run.mode === "sample" && this.#ctx.mayInspect(actor, view.owner))
@@ -2153,6 +2849,7 @@ export class PluginRuns {
       };
       if (actor.id !== view.owner && item.kind === "input") reject("permission_denied");
       const next = { ...view, expires: this.#ctx.now() + 300000 };
+      if (item.kind === "input") next.hasPrivateInput = true;
       if (actor.id !== view.owner) next.viewer = { id: actor.id, session: actor.session };
       else delete next.viewer;
       this.#save(view.owner, { ...view.run, status: "queued" }, cmd.commandId);
@@ -2253,6 +2950,8 @@ export class PluginRuns {
     delete view.bindings;
     delete view.preferenceRevisions;
     delete view.reviewed;
+    delete view.batchApproval;
+    delete view.run.workspacePlan;
     delete view.selected;
     delete view.selectedFiles;
     delete view.tree;
@@ -2268,8 +2967,12 @@ export class PluginRuns {
     const { generation, digest } = next.installation;
     const { actionId } = view.run;
     if (
+      view.run.workspaceId !== next.installation.workspaceId ||
       view.preview ||
       view.automation ||
+      view.hook ||
+      view.operation ||
+      view.run.serviceExpiresAt ||
       expired(view, now) ||
       (view.draining?.generation ?? view.run.generation) !== generation - 1 ||
       view.pkg.installation.origin !== next.installation.origin ||
@@ -2280,6 +2983,8 @@ export class PluginRuns {
     const action = pluginAction(view.pkg, actionId);
     const grant = pluginAction(next, actionId);
     if (
+      action.entries[0]?.kind !== "script" ||
+      grant.entries[0]?.kind !== "script" ||
       action.effects.some((effect) => effect !== "read") ||
       action.optionalUses.length ||
       action.uses.includes("workspace.patch.propose") ||
@@ -2299,21 +3004,38 @@ export class PluginRuns {
   /** Run inside the activation transaction, after saving the new pointer.
    * No in-memory state changes if activation or its receipt rolls back. */
   replace(next: PluginPackage) {
-    const { workspaceId, installationId } = next.installation;
-    this.#retire(workspaceId, installationId, "installed", next);
+    this.#retire(next.installation.installationId, "installed", next);
   }
 
-  invalidate(workspace: string, installation: string, scope: "installed" | "previews" | "all" = "installed") {
-    this.#retire(workspace, installation, scope);
+  invalidate(_workspace: string, installation: string, scope: "installed" | "previews" | "all" = "installed") {
+    this.#retire(installation, scope);
   }
 
-  #retire(workspace: string, installation: string, scope: "installed" | "previews" | "all", next?: PluginPackage) {
+  suspend() {
+    this.#retire(undefined, "all");
+  }
+
+  // A definition is shared. Every run and external effect still belongs to
+  // the workspace where it started, including when another workspace retires it.
+  #retire(installation: string | undefined, scope: "installed" | "previews" | "all", next?: PluginPackage) {
+    const matches = (id: string) => (installation === undefined ? id !== builtinRankingId : id === installation);
     const now = this.#ctx.now();
     const affected = new Map(this.#views);
     for (const [id, job] of this.#jobs) affected.set(id, job.view);
     for (const [id, view] of affected) {
-      if (view.run.workspaceId !== workspace || view.run.installationId !== installation) continue;
-      if (view.preview ? scope === "installed" : scope === "previews") continue;
+      if (!matches(view.run.installationId) && !(installation === undefined && view.automation)) continue;
+      if (scope === "previews" && !view.preview) continue;
+      const workspace = view.run.workspaceId;
+      // Keep the synthetic sample being installed. Other workspaces cannot
+      // inherit its interactive callbacks, even when the digests match.
+      if (
+        scope === "installed" &&
+        view.preview &&
+        view.run.mode === "sample" &&
+        (!next ||
+          (workspace === next.installation.workspaceId && view.pkg.installation.digest === next.installation.digest))
+      )
+        continue;
       const busy = this.#jobs.has(id);
       const pending = this.#pendingJob(workspace, id);
       // Only an initial read already past admission can finish. A callback,
@@ -2337,9 +3059,15 @@ export class PluginRuns {
       }
     }
     this.#ctx.repo.afterCommit(() => {
+      for (const [controller, trial] of this.#trials) {
+        if (matches(trial.installation) && (scope === "all" || trial.preview === (scope === "previews")))
+          controller.abort();
+      }
+      if (scope === "previews") return;
+      this.#broker.revoke((lease) => matches(lease.installation));
       for (const [id, selection] of this.#selections) {
-        const [, , ws, installed] = JSON.parse(selection.scope);
-        if (scope !== "previews" && ws === workspace && installed === installation) this.#dropSelection(id);
+        const [, , , installed] = JSON.parse(selection.scope);
+        if (matches(installed)) this.#dropSelection(id);
       }
     });
   }
@@ -2351,9 +3079,9 @@ export class PluginRuns {
     for (const [id, job] of this.#jobs) affected.set(id, job.view);
     for (const view of affected.values()) if (test(view.pkg, view.owner)) this.#endAccess(view, "revoked");
   }
-  previewRevisions(workspace: string, id: string) {
+  previewRevisions(_workspace: string, id: string) {
     return [...this.#views.values(), ...Array.from(this.#jobs.values(), (job) => job.view)]
-      .filter((view) => view.preview && view.run.workspaceId === workspace && view.run.installationId === id)
+      .filter((view) => view.preview && view.run.installationId === id)
       .map((view) => view.run.generation);
   }
   #scheduleCleanup(delay: number) {
@@ -2378,18 +3106,24 @@ export class PluginRuns {
   recover() {
     this.#scheduleCleanup(60_000);
     this.#pulls.recover();
+    this.#pushes.recover();
     const runs = this.#ctx.repo.plugins.pending("run");
     const interrupted = runs.some((r) => (r.data as PluginRun).patchStatus === "applying");
     const effects = interrupted ? this.#ctx.repo.plugins.records("effect") : this.#ctx.repo.plugins.pending("effect");
     const patches = new Map<string, "applied" | "declined">();
     for (const entry of effects) {
       const data = entry.data as { status: string; capability: string; runId: string };
-      if (data.capability === "workspace.patch.apply" && (data.status === "applied" || data.status === "declined"))
-        patches.set(JSON.stringify([entry.workspace, entry.owner, data.runId]), data.status);
+      const isEdit =
+        data.capability === "git.stage" ||
+        data.capability === "workspace.patch.apply" ||
+        data.capability === "workspace.files.write";
+      if (isEdit && (data.status === "applied" || data.status === "declined"))
+        patches.set(
+          JSON.stringify([entry.workspace, entry.owner, data.runId, data.capability === "git.stage"]),
+          data.status,
+        );
       if (
-        (data.capability === "workspace.patch.apply" ||
-          data.capability === "model.request" ||
-          data.capability === "agent.delegate") &&
+        (isEdit || data.capability === "model.request" || data.capability === "agent.delegate") &&
         data.status === "applying"
       ) {
         this.#ctx.repo.write(() =>
@@ -2418,8 +3152,19 @@ export class PluginRuns {
             diagnostic: { code: "outcome_unknown", retry: "reconcile" },
           }),
         );
+      } else if (run.push?.status === "submitting") {
+        this.#ctx.repo.write(() =>
+          this.#save(record.owner, {
+            ...run,
+            status: "outcome_unknown",
+            push: { status: "unknown" },
+            diagnostic: { code: "outcome_unknown", retry: "reconcile" },
+          }),
+        );
       } else if (run.patchStatus === "applying") {
-        const terminal = patches.get(JSON.stringify([record.workspace, record.owner, run.runId]));
+        const terminal = patches.get(
+          JSON.stringify([record.workspace, record.owner, run.runId, run.patchTarget === "index"]),
+        );
         if (terminal) {
           this.#ctx.repo.write(() =>
             this.#save(record.owner, {
@@ -2477,7 +3222,8 @@ export class PluginRuns {
 
   close() {
     this.#closed = true;
-    this.#trialLifetime.abort();
+    for (const trial of this.#trials.keys()) trial.abort();
+    this.#trials.clear();
     this.#deadline = Number.POSITIVE_INFINITY;
     clearTimeout(this.#cleanup);
     clearTimeout(this.#expiry);

@@ -88,14 +88,17 @@ export function verifyHostStamp(dir, version) {
   }
 }
 
-function copyRuntime(source, dir, version) {
+function copyRuntime(source, dir, version, privatePlugins) {
   verifyPackagedResources(source, {
     platform: process.platform,
     arch: process.arch,
     requireRuntimes: true,
     requireWeb: true,
+    standalonePluginStage: privatePlugins,
   });
   const manifest = json(join(source, "host/build-manifest.json"));
+  if (manifest.privatePlugins !== (privatePlugins ? true : undefined))
+    throw new Error("Host plugin profile does not match the requested build");
   const tools = json(join(source, entries.runtimes));
   if (manifest.schemaVersion !== 1 || tools.platform !== process.platform || tools.arch !== process.arch) {
     throw new Error("Build a Host package on its target platform");
@@ -200,12 +203,12 @@ function notices(root, dir) {
   npmNotices(dir, ["host", "cli", "web"], true);
 }
 
-async function stage(root, temp, version) {
+async function stage(root, temp, version, privatePlugins) {
   const { bundleHostRuntime } = await import(pathToFileURL(join(root, "apps/desktop/scripts/bundle-computer.ts")).href);
   const previous = process.env.RAMULUS_RELEASE_VERSION;
   try {
     process.env.RAMULUS_RELEASE_VERSION = version;
-    bundleHostRuntime(temp, { distribution: "npm", managedRuntimes: { requireBundled: true } });
+    bundleHostRuntime(temp, { distribution: "npm", privatePlugins, managedRuntimes: { requireBundled: true } });
   } finally {
     if (previous === undefined) delete process.env.RAMULUS_RELEASE_VERSION;
     else process.env.RAMULUS_RELEASE_VERSION = previous;
@@ -217,18 +220,25 @@ export async function buildHost({
   dir,
   version,
   runtime,
+  privatePlugins = false,
   buildSha: configuredBuildSha = process.env.RAMULUS_BUILD_SHA,
 }) {
   buildVersion(version);
   const buildSha = resolveBuildSha(configuredBuildSha, version);
   const platform = target();
   if (!platform) throw new Error("Unsupported Host platform");
+  if (privatePlugins && (runtime || process.platform !== "darwin" || process.arch !== "arm64"))
+    throw new Error("Build the standalone plugin Host from source on macOS ARM64");
   mkdirSync(dir, { recursive: true });
   if (!lstatSync(dir).isDirectory() || readdirSync(dir).length) throw new Error("Use an empty Host package directory");
   const source = runtime || mkdtempSync(join(tmpdir(), "ramulus-host-build-"));
   try {
-    if (!runtime) await stage(root, source, version);
-    copyRuntime(source, dir, version);
+    if (!runtime) await stage(root, source, version, privatePlugins);
+    copyRuntime(source, dir, version, privatePlugins);
+    if (privatePlugins) {
+      const { stagePluginFiles } = await import("./plugin-files.mjs");
+      await stagePluginFiles(root, dir);
+    }
     const dependencies = {};
     for (const name of ["better-sqlite3", "node-pty"])
       dependencies[name] = stageAddon(root, source, dir, name, platform);
@@ -273,6 +283,7 @@ export async function buildHost({
     const manifest = {
       ...platform,
       version,
+      ...(privatePlugins ? { privatePlugins: true } : {}),
       ...(buildSha ? { buildSha } : {}),
       description: "Local Ramulus Host, browser workbench and CLI",
       license: "Apache-2.0",

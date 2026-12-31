@@ -1,8 +1,21 @@
 import type { PluginSupport } from "@ramulus/core";
 import { expect, it } from "vitest";
-import { availableFormats, starterSource, supportsChangeReview } from "./templates.ts";
+import { availableFormats, comparisonPageSource, starterSource, supportsChangeReview } from "./templates.ts";
 
-const labels = { tests: "tests", area: "area", add: "add" };
+const labels = {
+  tests: "tests",
+  area: "area",
+  add: "add",
+  changes: { staged: "Staged", unstaged: "Unstaged", empty: "No files", files: "Changed files" },
+  report: {
+    name: "Name",
+    sample: "Sample data",
+    coverage: "Test coverage",
+    compare: "Compare modules",
+    values: "Show all values",
+  },
+  links: { review: "Review", test: "Test", draft: 'Prepare "PR"' },
+};
 const host: PluginSupport = {
   protocol: 1,
   sdkMajor: 1,
@@ -13,6 +26,100 @@ const host: PluginSupport = {
   entries: ["script"],
   capabilities: ["workspace.diff.read", "workspace.files.read", "workspace.changes.read"],
 };
+
+it("offers the section starter only for capable Hosts with changes access", () => {
+  const current = { ...host, features: ["web-sections"] };
+  expect(availableFormats("changeSections", host)).toEqual([]);
+  expect(availableFormats("changeSections", { ...current, capabilities: [] })).toEqual([]);
+  expect(availableFormats("changeSections", current)).toEqual(["TSX"]);
+  const source = starterSource("changeSections", "TSX", 'Review "A"', labels, current);
+  expect(source).toContain("ctx.workspace.changes()");
+  expect(source).toContain("group.slice(0, 12)");
+  expect(source).toContain('<WebView title={"Changed files"}>');
+  expect(source).toContain("No files");
+});
+
+it("generates independent read-once width and height operations for supported local targets", () => {
+  const local: PluginSupport = {
+    ...host,
+    entries: ["script", "toolRef"],
+    capabilities: ["browser.session", "computer.window"],
+  };
+  expect(availableFormats("checkLayout", host)).toEqual([]);
+  expect(availableFormats("checkLayout", local)).toEqual(["TS"]);
+  expect(() => starterSource("checkLayout", "TS", "Layout", labels, host)).toThrow();
+  const source = starterSource("checkLayout", "TS", "Layout", labels, local);
+  expect(source).toContain('uses: ["browser.session","computer.window"]');
+  expect(source.match(/defineOperation\(/g)).toHaveLength(4);
+  expect(source).toContain('opRef: "width", sample: 1280');
+  expect(source).toContain('opRef: "height", sample: 720');
+  expect(source).not.toMatch(/network|screenshot|navigate|targetId|handle/);
+  for (const selected of local.capabilities) {
+    const single = starterSource("checkLayout", "TS", "Layout", labels, { ...local, capabilities: [selected] });
+    expect(single).toContain(selected);
+    expect(single.match(/defineOperation\(/g)).toHaveLength(2);
+    expect(single).not.toContain(selected === "browser.session" ? "computer.window" : "browser.session");
+  }
+});
+
+it("offers the coverage grid only for TSX on a graphics-capable script Host", () => {
+  const current = { ...host, features: ["web-graphics"], capabilities: [] };
+  expect(availableFormats("coverageTrend", { ...host, features: ["web-data-view", "web-sections"] })).toEqual([]);
+  expect(availableFormats("coverageTrend", { ...current, entries: ["builtin"] })).toEqual([]);
+  expect(availableFormats("coverageTrend", current)).toEqual(["TSX"]);
+  expect(() => starterSource("coverageTrend", "TS", "Coverage", labels, current)).toThrow("incompatible_contract");
+  const source = starterSource("coverageTrend", "TSX", 'Coverage "A"', labels, current);
+  expect(source).toContain(JSON.stringify('Coverage "A"'));
+  expect(source).toContain("uses: []");
+  expect(source).toContain('<WebView title={"Compare modules"} layout="grid">');
+  expect(source).toContain('<Toggle label={"Show all values"}');
+  expect(source).toContain("show.value && <Text text={series}");
+  expect(source).toContain('values.join("% → ")');
+  expect(source).toContain("<line ");
+  expect(source).toContain("<circle ");
+  expect(source).not.toMatch(/workspace\.|https?:|fetch\(/);
+});
+
+it("pairs a static TSX table with an independent page that cycles through the same series", () => {
+  const current = { ...host, features: ["web-program"], capabilities: [] };
+  expect(availableFormats("compareModules", { ...host, features: ["web-data-view"] })).toEqual([]);
+  expect(availableFormats("compareModules", { ...current, entries: ["builtin"] })).toEqual([]);
+  expect(availableFormats("compareModules", current)).toEqual(["TSX"]);
+  expect(() => starterSource("compareModules", "TSX", "Review", labels, host)).toThrow("incompatible_contract");
+  const entry = starterSource("compareModules", "TSX", 'Compare "A"', labels, current);
+  expect(entry).toContain(JSON.stringify('Compare "A"'));
+  expect(entry).toContain('program="page.tsx"');
+  expect(entry).toContain("uses: []");
+  expect(entry).toContain("rows={rows} chartColumn={4}");
+  const next = 'Next "module"';
+  const page = comparisonPageSource({ ...labels.report, next, empty: "No rows" });
+  expect(page).toContain(JSON.stringify(next));
+  expect(page).toContain("index = (index + 1) % rows.length");
+  expect(page).toContain("showValues = value");
+  expect(page).toContain("showValues && <Text");
+  expect(page).not.toMatch(/Editor|Search|Sync|workspace\.|fetch\(|https?:/);
+});
+
+it("offers the offline report only for TSX on a page-capable script Host", () => {
+  const current = { ...host, features: ["web-data-view"], capabilities: [] };
+  expect(availableFormats("offlineReport", host)).toEqual([]);
+  expect(availableFormats("offlineReport", { ...current, entries: ["builtin"] })).toEqual([]);
+  expect(availableFormats("offlineReport", current)).toEqual(["TSX"]);
+  expect(() => starterSource("offlineReport", "TS", "Report", labels)).toThrow("incompatible_contract");
+  const source = starterSource("offlineReport", "TSX", 'Report "A"', labels);
+  expect(source).toContain(JSON.stringify('Report "A"'));
+  expect(source).toContain("uses: []");
+  expect(source).toContain("renderDetail={(row, index)");
+  expect(source).toContain("chartColumn={1}");
+  expect(source).toContain("sync/History.test.ts");
+});
+
+it("offers staging only as a separately approved follow-up to the newline fix", () => {
+  const source = starterSource("finalLine", "TS", "Newline", labels);
+  expect(source).toContain('optionalUses: ["git.stage"]');
+  expect(source).toContain('uses: ["workspace.files.read","workspace.patch.propose","workspace.patch.apply"],');
+  expect(source).not.toContain("git.push");
+});
 
 it("requires three local reads and optional steps, even when all connectors are absent", () => {
   expect(supportsChangeReview(host)).toBe(true);
@@ -41,6 +148,19 @@ it.each(["TS"] as const)("offers independent %s review, test and pull actions wi
     expect(action).toContain(`optionalUses: ${JSON.stringify([steps[i]])}`);
   }
   expect(src).not.toContain("agent.delegate");
+  expect(src).not.toContain("git.push");
+});
+
+it("keeps push optional on one local changes action, separate from staging and PRs", () => {
+  expect(availableFormats("pushBranch", host)).toEqual([]);
+  expect(availableFormats("pushBranch", { ...host, capabilities: [...host.capabilities, "git.push"] })).toEqual(["TS"]);
+  const src = starterSource("pushBranch", "TS", "Publish", labels);
+  expect(src).toContain('uses: ["workspace.changes.read","git.push"]');
+  expect(src).toContain('id: "push"');
+  expect(src).toContain('uses: ["workspace.changes.read"],');
+  expect(src).toContain('optionalUses: ["git.push"]');
+  expect(src).toContain("await ctx.workspace.changes()");
+  expect(src).not.toMatch(/git\.pr\.draft|git\.stage|ctx\.git|request\(/);
 });
 
 it("offers the TSX ranking alongside the three local actions only on a Host that scopes views", () => {
@@ -54,6 +174,8 @@ it("offers the TSX ranking alongside the three local actions only on a Host that
   expect(src).toContain('viewUses: ["workspace.changes.read"]');
   expect(src).toContain("export default async function Review");
   expect(src).toContain('ctx.flag("includeTests", false)');
+  for (const [action, label] of Object.entries(labels.links))
+    expect(src).toContain(`<ActionLink actionId="${action}" label={${JSON.stringify(label)}} />`);
   expect(src.split("defineAction({")).toHaveLength(4);
 });
 

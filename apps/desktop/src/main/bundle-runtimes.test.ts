@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   rebrandMacAppBundle,
+  recordSignedRuntimes,
   type StagedRuntimesManifest,
   stageBuiltinsCatalog,
   stageManagedRuntimes,
@@ -339,6 +340,48 @@ describe("stageManagedRuntimes", () => {
         requireWeb: true,
       }),
     ).not.toThrow();
+
+    const target = { platform: "darwin", arch: "arm64" } as const;
+    const build = join(resDir, "host", "build-manifest.json");
+    const runtime = join(resDir, "plugin-runtime");
+    const managed = join(resDir, "runtimes", "bin", "uv");
+    writeFileSync(managed, Buffer.concat([readFileSync(managed), Buffer.from("signed")]));
+    expect(() => verifyPackagedResources(resDir, target)).toThrow(/SHA-256 mismatch/);
+    recordSignedRuntimes(resDir);
+    expect(() => verifyPackagedResources(resDir, target)).not.toThrow();
+    const signedManifest = readFileSync(join(resDir, "runtimes", "manifest.json"));
+    expect(JSON.parse(readFileSync(build, "utf8")).runtimes).toBe(
+      createHash("sha256").update(signedManifest).digest("hex"),
+    );
+    expect(() => verifyPackagedResources(resDir, { ...target, localPluginPreview: true })).toThrow(/private macOS/);
+    const standalone = { ...target, requireWeb: true, requireRuntimes: true, standalonePluginStage: true };
+    writeFileSync(build, JSON.stringify({ schemaVersion: 1, distribution: "npm" }));
+    expect(() => verifyPackagedResources(resDir, standalone)).toThrow(/standalone Host/);
+    writeFileSync(build, JSON.stringify({ schemaVersion: 1, distribution: "npm", privatePlugins: true }));
+    expect(() => verifyPackagedResources(resDir, standalone)).not.toThrow();
+    expect(() => verifyPackagedResources(resDir, target)).toThrow(/Private plugin runtimes/);
+    expect(() => verifyPackagedResources(resDir, { ...target, localPluginPreview: true })).toThrow(/Desktop Host/);
+    expect(() => verifyPackagedResources(resDir, { ...standalone, platform: "linux" })).toThrow(/standalone Host/);
+    expect(() => verifyPackagedResources(resDir, { ...standalone, arch: "x64" })).toThrow(/standalone Host/);
+    const host = join(resDir, "host");
+    for (const extra of [runtime, join(host, "plugin-registry"), join(host, "node_modules", "@jitl")]) {
+      mkdirSync(extra);
+      expect(() => verifyPackagedResources(resDir, standalone)).toThrow(/Private plugin runtimes/);
+      rmSync(extra, { recursive: true });
+    }
+    writeFileSync(build, JSON.stringify({ schemaVersion: 1, distribution: "desktop", privatePlugins: true }));
+    expect(() => verifyPackagedResources(resDir, standalone)).toThrow(/standalone Host/);
+    expect(() => verifyPackagedResources(resDir, target)).toThrow(/Private plugin runtimes/);
+    mkdirSync(runtime);
+    for (const tool of ["node", "bun"]) writeFileSync(join(runtime, tool), makeFakeMachOBuf("arm64"), { mode: 0o755 });
+    expect(() => verifyPackagedResources(resDir, { ...target, localPluginPreview: true })).not.toThrow();
+    const conflicting = { ...standalone, localPluginPreview: true };
+    expect(() => verifyPackagedResources(resDir, conflicting)).toThrow(/standalone Host/);
+    writeFileSync(join(runtime, "bun"), "#!/bin/sh\nexit 0\n");
+    expect(() => verifyPackagedResources(resDir, { ...target, localPluginPreview: true })).toThrow(/runtime bun/);
+    writeFileSync(build, '{"schemaVersion":1}\n');
+    expect(() => verifyPackagedResources(resDir, target)).toThrow(/Private plugin runtimes/);
+    rmSync(runtime, { recursive: true });
 
     // Arch mismatch fails loudly (e.g. packaging arm64 binaries for x64)
     expect(() =>

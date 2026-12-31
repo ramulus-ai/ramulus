@@ -1,6 +1,20 @@
 import { type PluginDraft, type PluginNode, type PluginRun, pluginSampleChanges } from "@ramulus/core";
 
 export const sampleLifetime = 30 * 60_000;
+
+// Match the Host's sampleInput and the two built-in dedupe examples exactly.
+// A string returned by a plugin, even for a synthetic input, can be private.
+const textInput = "Atlas\nMaple\nAtlas\natlas\nCedar";
+const textExamples = [
+  { input: textInput, result: textInput },
+  { input: textInput, result: "Atlas\nMaple\natlas\nCedar" },
+  { input: textInput, result: "Atlas\nMaple\nCedar" },
+] as const;
+
+export function textSample(input: string, result: string | undefined) {
+  return textExamples.find((item) => item.input === input && item.result === result);
+}
+
 const examples = pluginSampleChanges.map(({ path, area, additions, deletions }) => ({
   path,
   area,

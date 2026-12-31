@@ -72,7 +72,7 @@ import { McpEditorModal, McpHealthBadge, McpInlineToolsDrawer } from "./library/
 import { NativeAssets } from "./library/NativeAssets.tsx";
 import { NativeSyncModal } from "./library/NativeSyncModal.tsx";
 import { PackageInstallModal } from "./library/PackageInstallModal.tsx";
-import { PluginsSection } from "./library/PluginsSection.tsx";
+import { LibraryPluginLink, PluginsSection } from "./library/PluginsSection.tsx";
 import { ProfileGallery } from "./library/ProfileGallery.tsx";
 import { ProfileEditorModal, SuiteEditorModal, SuiteTopologyPreview } from "./library/ProfilesAndSuites.tsx";
 import { ProjectSyncSection } from "./library/ProjectSyncSection.tsx";
@@ -108,7 +108,7 @@ import {
   useTargetExecutors,
 } from "./library/shared.tsx";
 import { GroupTargets, useLibraryEntries, useLibraryOwner, useTargetCatalog } from "./library/TargetSelection.tsx";
-import { rawLibraryId, targetEligibility } from "./library/target-catalog.ts";
+import { pluginConflictHelp, rawLibraryId, targetEligibility } from "./library/target-catalog.ts";
 import { hookEventLabel } from "./library-hooks.tsx";
 import { useActiveStrip } from "./use-active-strip.ts";
 
@@ -2118,7 +2118,8 @@ const ResourcePage = memo(function ResourcePage({
       ) : null}
       {inlineConflicts.length > 0 ? (
         <div className="lib-conflict-banner lib-conflict-inline" role="alert">
-          {inlineConflicts.length === 1 && inlineConflicts[0]?.instructionIssue ? null : (
+          {inlineConflicts.length === 1 &&
+          (inlineConflicts[0]?.instructionIssue || inlineConflicts[0]?.pluginSkill) ? null : (
             <div className="lib-conflict-banner-head">
               <div className="lib-inline-title">
                 <span className="lib-sync-dot is-warn-dot" aria-hidden="true" />
@@ -2149,6 +2150,18 @@ const ResourcePage = memo(function ResourcePage({
                       setCollapsedGroups(new Set());
                     }}
                   />
+                );
+              if (p.pluginSkill)
+                return (
+                  <div key={p.id} className="lib-conflict-quick-row">
+                    <span className="lib-sync-agent-id">
+                      <strong className="mono">{p.name}</strong>
+                      <span className="dim ell">{t(pluginConflictHelp(p))}</span>
+                    </span>
+                    <button type="button" className="btn xs" onClick={() => onOpenNativeSync("conflicts")}>
+                      {t("library.nativeSync.tab.conflicts")}
+                    </button>
+                  </div>
                 );
               const isCopyEdit = !p.workspaceId && !p.nativeAsset && p.kind === "skill" && p.code === "user_modified";
               return (
@@ -2822,6 +2835,7 @@ export function LibraryPage() {
         (close) => (
           <NativeSyncModal
             initialTab={initialTab}
+            initialStatus={nativeSyncStatus}
             focusBuiltins={options?.includeBuiltins}
             close={() => {
               refreshNativeStatus();
@@ -2836,7 +2850,7 @@ export function LibraryPage() {
         },
       );
     },
-    [api, remote, overlays, refreshNativeStatus, t],
+    [api, remote, overlays, refreshNativeStatus, nativeSyncStatus, t],
   );
 
   // A search may contain pasted configuration. Only the destination and kind belong in persisted filters.
@@ -2944,6 +2958,7 @@ export function LibraryPage() {
                   <div className="head-row">
                     <h1>{secTitle}</h1>
                     {key === "files" ? instructionsSwitch : null}
+                    {key === "plugins" ? <LibraryPluginLink /> : null}
                   </div>
                   {key === "hooks" ? (
                     <p>{t("management.hooks", { host: host.getState().host?.name ?? "" })}</p>

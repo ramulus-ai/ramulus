@@ -30,7 +30,7 @@ const chunk = envelope.extend({
   choices: z
     .array(
       z.object({
-        index: z.literal(0),
+        index: z.literal(0).optional(),
         finish_reason: z.literal("stop").nullish(),
         delta: message.extend({
           role: z.literal("assistant").optional(),
@@ -73,6 +73,7 @@ export async function readReviewResponse(
       if (!answer || Buffer.byteLength(answer) > pluginReviewMaxBytes) invalid();
       return { answer, ...(result.usage ? { usage: result.usage } : {}) };
     } finally {
+      void reader.cancel().catch(() => {});
       reader.releaseLock();
     }
   }
@@ -107,5 +108,6 @@ export async function readReviewResponse(
       counts = part.usage;
     }
   }
+  signal.throwIfAborted();
   return invalid();
 }

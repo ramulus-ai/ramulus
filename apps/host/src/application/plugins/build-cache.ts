@@ -36,7 +36,7 @@ export function cachedBuilder(build: PluginBuilder, toolchain: string, capacity 
     }
     return output;
   };
-  compile.close = (workspace, draft) => {
+  compile.clear = (workspace, draft) => {
     // An in-flight build must not repopulate data cleared on logout or deletion.
     generation++;
     for (const [id, data] of cache) {
@@ -44,7 +44,13 @@ export function cachedBuilder(build: PluginBuilder, toolchain: string, capacity 
       bytes -= Buffer.byteLength(data.record) + id.length;
       cache.delete(id);
     }
-    build.close?.(workspace, draft);
+    build.clear?.(workspace, draft);
+  };
+  compile.close = () => {
+    generation++;
+    cache.clear();
+    bytes = 0;
+    build.close?.();
   };
   return compile;
 }

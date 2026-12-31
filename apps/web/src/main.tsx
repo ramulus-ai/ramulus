@@ -249,6 +249,12 @@ function startWebWorkbench(
   const webRelease = documentRelease();
   const platform = {
     ...webPlatform(),
+    ...(!remoteMode.remote
+      ? {
+          createPluginPageWorker: () =>
+            new Worker(new URL("./plugin-page.worker.ts", import.meta.url), { type: "module" }),
+        }
+      : {}),
     ...(webRelease ? { webRelease } : {}),
     ...(webUpdates ? { webUpdates: webUpdates.updates } : {}),
   };

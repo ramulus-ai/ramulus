@@ -164,6 +164,8 @@ export const NativeSyncProblem = z.object({
   /** The installed package owns this Skill. Never offer to import or force-overwrite its files. */
   pluginSkill: z.literal(true).optional(),
   skillIssue: z.literal("shared_revision").optional(),
+  /** The Host has no verified files for this pin. Never substitute the current revision. */
+  unavailableRevision: z.number().int().positive().optional(),
   sharedRevision: z.number().int().positive().optional(),
   instructionIssue: z.enum(["shared_path", "modified", "unreadable", "backup_failed", "write_failed"]).optional(),
   affectedExecutors: z.array(ExecutorId).optional(),

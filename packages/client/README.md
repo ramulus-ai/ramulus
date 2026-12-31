@@ -16,17 +16,33 @@ On a local operator connection advertising `schedule-success-v1`, call `plugins.
 
 Use `plugins.upload` to send one UTF-8 source file of up to 256 KiB as `application/octet-stream`. Preserve the byte order mark and line endings when computing the file digest. Browser uploads require a same-origin paired session and a Host that accepts binary draft uploads. Earlier Hosts may reject them. A session rejection aborts both the plugin and editing signals. After pairing again, read a fresh editing base and request a new installation review. Keep installation IDs opaque.
 
-Use `previewRevision` and `previewDigest` for the last successful build. The current revision can be newer while building or after a failed check. The private `textTrial` request bypasses durable commands and the projection cache. Keep its text and response local to the active view.
+Use `previewRevision` and `previewDigest` for the last successful build. The current revision can be newer while building or after a failed check. The private `textTrial` request bypasses durable commands and the projection cache. Keep its text and response local to the active view. Choose an `actionId` from the draft’s `textActions` and check its `maxBytes` against UTF-8 input. Keep input separate for each action. `previewAction` identifies the default sample.
 
 `describe` returns declared capabilities and available optional steps separately. Never infer a grant from availability.
 
 [PluginClient](src/plugin-client.ts) is available through `HostClient.plugins`. Negotiate support before opening the catalog. Use `command(workspaceId, type, input, signal?, commandId?)` for a typed plugin mutation. It validates the complete command before sending, creates one command ID when none is supplied, and returns the Host receipt unchanged. Supplying an existing ID is reserved for recovering the same intent and payload. Rejected receipts keep their error code and message for UI recovery. A lost response must be recovered with the same command ID through `getReceipt`, never by replaying the command. A missing receipt returns `null`, which leaves the outcome unresolved. On reconnect, pass the last applied plugin sequence to `events`. A reset requires a fresh authorized catalog and a new cursor. Concurrent catalog requests without a caller signal share one in-flight read. Clearing the authentication scope aborts reads and subscriptions. The SDK never writes plugin previews, private source or permission decisions to persistent cache.
 
+For `web-program`, call `plugins.pageProgram(workspaceId, frame, signal)` only when the operator opens an eligible sample. The SDK sends the frame’s `instance` as `runId` with its exact `generation` and `revision` to `GET /api/plugins/sources/page`. Keep the returned code in memory for that view only, outside projections and persistent storage. Restricted builds reject the call locally.
+
+Restricted clients validate built-in ranking frames before displaying them. An unexpected interactive page invalidates the previous control identity. Private source, sync and contribution operations remain unavailable. See [store projection tests](src/store-plugin-views.test.ts).
+
+When the operator dismisses an import preview, call `plugins.releaseSource(workspaceId, ticket, signal)` while the original session is active. The request contains only the handle and source digest. Keep a submitted ticket for receipt recovery. Unreleased tickets expire after 60 seconds. Restricted clients reject the operation locally.
+
+Draft summaries set `modifiedSinceImport` when saved files differ from their imported revision. If a replacement would discard local edits, send `replace.reviewedBaseline` with the original import digest only after explicit review. Omit it for a clean update. Saving a separate draft omits `replace` entirely.
+
+Call `plugins.reviewWorkspaceBatch(workspaceId, { runId, rootPath }, signal)` to review a proposed batch. Keep the response in memory. After human confirmation send `plugin.workspace.batch.apply` with the same workspace, run, handle and request digest. An accepted receipt starts the operation. Check the run’s `patchStatus` before reporting success. Use `watchWorkspaceFiles` for invalidation only. Recheck the selection after a disconnect.
+
 `activity` returns the current conversation view and build history. Use `conversationDrafts` to pick another draft, then read its activity under the same Agent scope.
 
 A paired device can use the built-in ranking even when the Host has more capabilities. The restricted build accepts one selection, the `open` action, a boolean toggle from the most recent validated frame, cancellation and view release. It discards private events and command identifiers while advancing the cursor. Refresh the view after an access change or cursor reset.
 
+The Host sends catalog, draft and safe mode changes to eligible subscriptions across workspaces. Each subscription sees only the changes its caller may read. Run results and grants stay scoped to the execution workspace.
+
 [Workspace subscriptions](src/plugin-projection.ts) share one cursor per authorization and workspace. Validate the workspace, event order and upper cursor on every batch. Policy changes, installation changes and resets invalidate outstanding reads for that workspace, even if the transport ignores cancellation. Reconnect from the last accepted cursor and request a fresh snapshot on recovery. A rejected subscription or six consecutive short connections without events ends the subscription. Discard the old projection and start again only after an authorized read.
+
+Use the optional `sourceCredit` in catalog and draft rows to distinguish copies without fetching source. Read `actionAccess` from the current installation details. Its entries describe declarations, including optional capabilities. Only the Host can authorize a run. When details are missing, leave permissions unknown instead of inferring them from the sample input.
+
+Use the `PluginDetails.seq` cursor to follow changes while installation details are open. Refresh details when the source revision changes or access is revoked. After a fork, check the receipt for a new draft ID, revision one and the requested source digest. Restricted mobile clients reject serialized conversation commands that attach a private plugin draft before sending a request.
 
 When an active installation change interrupts `plugins.draft`, `plugins.details` or `plugins.run`, unrestricted clients can fetch that same resource once more in the original session. The SDK checks the workspace and resource ID before delivering a response. Concurrent readers share the fresh request. If the same batch expires a previous run, only that run loses the refresh. A second interruption, caller cancellation, session change, reset, other access event or inactive installation stops the read. An expiry alone never triggers a retry. The SDK never replays the command. A previous generation can return a temporary read-only frame. Block its controls and refresh against the current generation. Treat `stale_frame` as a request to refresh even if the original run succeeded.
 
@@ -42,7 +58,15 @@ The Client reads the current plugin contract from `capabilities`. The Host enfor
 
 For a Host advertising `pi-review`, pass `delegate: "pi"` on each `reviewModel` request for an `agent.delegate` action. Compare the reviewer identity and role with the preview before confirming. A rejected delegation cannot fall through to a direct model request.
 
-Use the [plugin client](src/plugin-client.ts) to review source from the static registry, a commit permalink or the administrator’s directory. `personalSync` returns a private comparison, and a human confirms a specific `plugin.sync` command. Recover a lost reply using its command ID.
+Calling [`plugins.details`](src/plugin-client.ts) leaves upstream sources untouched. Use `authoring.update` to offer an explicit comparison from the installation. For community updates, match the entry, draft ID and revision against the current index. For a team entry, call `prepareDirectory` with the saved binding. For an author link, pass a permalink pinned to a full commit to `prepareGithub`. Release unused tickets with `releaseSource` when the comparison is cancelled or replaced. `plugin.draft.import` saves a draft. If its reply is lost, recover the receipt by command ID.
+
+`personalSync` returns a private comparison, and a human confirms a specific `plugin.sync` command. Recover a lost reply using its command ID. Omit `cursor` on the first `browse` request. To page through history, change only the returned cursor’s `page` and preserve both `tip` and the selected `commit`. Use `more` to check for older entries.
+
+Use `registry(workspaceId, "refresh")` for a manual check. When an upstream ticket advertises `compareAccess`, `compareSource(workspaceId, ref, signal)` returns the changes to declared actions. Send only the staged handle and revision identities. The SDK checks the draft ID, revision and both digests and cancels pending reads on session change. Continue to use the proposal for the permissions of the selected actions.
+
+Offer `registry(workspaceId, "contribution")` only with `registry-contribution` and on explicit request. It returns the matching catalog for patch generation. For an update, `readPublishedPlugin` uses `reviewPluginRegistry` to check the selected source, origin, commit and digest. It releases the source ticket after reading and issues no import command.
+
+Read `plugins.registry(workspaceId, "local")` before offering an online check. When `page.local` is present, join `observePlugins` at `page.local.seq`. Revalidate draft or access changes with a local read, preserving an explicit bundled selection. Discard private references when the authorized session ends. Only an explicit selection may request a source bundle.
 
 Restricted builds use a [session-local view registry](src/store-plugin-views.ts) for at most 128 ranking controls. A toggle must match the authenticated client, Workspace, run, generation, revision and event. A newer event retires the old control. A reset, release, cancellation or session change removes its binding. Polling and SSE advance the validated cursor even when filtering unrelated activity. Access changes are delivered as Workspace invalidations with no private resource or command IDs.
 
@@ -56,7 +80,13 @@ The catalog includes change slots, text actions and unavailable actions. Details
 
 For `github-draft`, use `pullTarget` and `reviewPull` only on operator request. Use `lookupOnly` with empty title and body to reconcile an uncertain result. Never persist the comparison or retry `plugin.pull.create` with a different command ID.
 
+When `github-push` is available, call `pushTarget` and `reviewPush` on explicit local operator request. Keep the comparison in memory. Send `plugin.git.push` only with the approved run, handle and request digest. For an uncertain outcome, recover the original receipt and use `lookupOnly` to check the remote branch. Never repeat a push on reconnect.
+
+Call `measureTargets(workspaceId, installationId, actionId, signal)` only when the operator opens the target picker. Keep the choices in memory for up to 30 seconds. Send `plugin.operation.run` with the chosen handle, action, installation, digest and generation. Selecting a new target requires a new list. Never cache the list in the plugin projection.
+
 Use `reviewModel` for an operator’s selection, route list and final request. Only the reference and digest accompany the run ID in `plugin.model.send`. After a disconnect, inspect the original outcome. For `private-source-bundle`, verify the bytes from `exportSource` before writing a file. Send verified source to `prepareSource` and use its ticket for `plugin.draft.import`. Never cache source, model data or tickets in a projection.
+
+A `hook` review asks the local operator to share specific lines with a trusted system tool. Confirm with `plugin.model.process` using the parent run ID, handle and digest. Use the returned run ID once as `transform.hookRunId` on the otherwise identical review request. Only a final `review` can authorize a model send.
 
 The `@ramulus/client/release-policy` entry reads bounded public policy responses without credentials. The native client retains its verified policy and rollout bucket in origin-local storage. Install handoff requires a fresh verification. [Release policy](../../docs/en/engineering/releases.md#roll-out-a-fix-across-clients) Policy reads can retry once on HTTP 502, 503 or 504 within the original deadline. The default wait is 250 ms. If the server sends `Retry-After`, only 0 or 1 second permits an immediate or delayed retry.
 

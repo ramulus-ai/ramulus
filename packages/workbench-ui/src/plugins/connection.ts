@@ -127,20 +127,24 @@ export function usePluginProjection<T extends Snapshot>(
   target: PluginTarget | null,
   resource: string,
   load: (signal: AbortSignal) => Promise<T>,
-  relevant: (updates: PluginChanges, data: T) => boolean | "retire",
+  relevant: (updates: PluginChanges, data: T) => boolean | "retire" | "suspend" | { interim: T },
   listen = true,
 ) {
   const key = `${target?.id}/${resource}`;
   const [data, setData] = useState<Data<T> | null>(null);
-  const [interruption, setInterruption] = useState<{ session: AbortSignal; key: string } | null>(null);
-  const interrupted = interruption?.session === target?.session && interruption?.key === key;
+  const [interruption, setInterruption] = useState<{
+    session: AbortSignal;
+    key: string;
+    reason?: string | undefined;
+  } | null>(null);
+  const interrupted = interruption?.session === target?.session && interruption?.key === key ? interruption : null;
   const reader = useRef<() => void>(() => {});
   const refresh = useCallback(() => reader.current(), []);
   const check = useRef(relevant);
   check.current = relevant;
   useEffect(() => {
     if (!target?.online) return;
-    const interrupt = () => setInterruption({ session: target.session, key });
+    const interrupt = (reason?: string) => setInterruption({ session: target.session, key, reason });
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, target.session]);
     let unsubscribe: (() => void) | undefined;
@@ -201,17 +205,27 @@ export function usePluginProjection<T extends Snapshot>(
                 (e) => e.type === "plugin.access.changed" || e.type === "plugin.installation.changed",
               );
             if (invalidated) epoch++;
-            if (updates.reset || revoked) {
+            if (updates.reset || revoked || action === "suspend") {
               value = undefined;
               setData(null);
+            } else if (typeof action === "object") {
+              // Suspend only the withdrawn controls while the authoritative
+              // snapshot is in flight. A reset or revocation always wins.
+              value = action.interim;
+              setData({ session: target.session, key, value });
             }
             if (!value || (inFlight && invalidated)) void read();
             else if (action) void read(invalidated ? Infinity : updates.seq);
           });
       } catch (error) {
         if (signal.aborted || started !== epoch) return;
-        interrupt();
-        if (error instanceof Error && "status" in error && [401, 403, 404, 409, 410].includes(Number(error.status))) {
+        const status = error instanceof Error && "status" in error ? Number(error.status) : 0;
+        if ([401, 403, 404, 409, 410].includes(status)) {
+          // Keep controls suspended. A rejected read on a live connection
+          // needs a different recovery hint from an interrupted transport.
+          interrupt(
+            status === 401 || status === 403 ? "permission_denied" : status === 409 ? "scope_changed" : "unavailable",
+          );
           pendingThrough = 0;
           unsubscribe?.();
           unsubscribe = undefined;
@@ -220,6 +234,7 @@ export function usePluginProjection<T extends Snapshot>(
           clearTimeout(retry);
           return;
         }
+        interrupt();
         clearTimeout(retry);
         retry = setTimeout(() => void read(), 8000);
       } finally {
@@ -240,7 +255,8 @@ export function usePluginProjection<T extends Snapshot>(
   }, [target, load, listen, key]);
   return {
     data: target && !target.session.aborted && data?.session === target.session && data.key === key ? data.value : null,
-    offline: interrupted || !target?.online || target.session.aborted,
+    offline: !!interrupted || !target?.online || target.session.aborted,
+    ...(interrupted?.reason && target?.online && !target.session.aborted ? { readFailure: interrupted.reason } : {}),
     refresh,
   };
 }

@@ -34,6 +34,8 @@ export interface VerifyPackagedResourcesOptions {
   requireSupervisor?: boolean | undefined;
   requireBuiltins?: boolean | undefined;
   allowScriptRuntimes?: boolean | undefined;
+  localPluginPreview?: boolean | undefined;
+  standalonePluginStage?: boolean | undefined;
 }
 
 export declare function inspectNativeExecutable(filePath: string): NativeExecutableInfo;

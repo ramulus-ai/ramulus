@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -12,6 +12,7 @@ import {
   type PluginRegistryPage,
   type PluginRegistrySelection,
   pluginBundleBytes,
+  pluginCatalogMatches,
   pluginRegistryLimit,
   pluginRepository,
   pluginSourceEntry,
@@ -20,9 +21,11 @@ import {
 import { digestOf } from "../application/plugins/build.ts";
 import type { SourceRegistry } from "../application/plugins/registry-port.ts";
 import { Limited, readBytes } from "./github-source.ts";
+import { compilePlugin } from "./portable-builder.ts";
+import { bundledRegistryDigest, bundledRegistryIndex } from "./registry-release.ts";
 import { verifyPluginSource } from "./source-policy.ts";
 
-const url = `https://raw.githubusercontent.com/${pluginRepository}/dist/`;
+const url = `https://raw.githubusercontent.com/${pluginRepository}/`;
 const decode = (bytes: Uint8Array) => new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(bytes);
 async function file(path: string, limit: number) {
   const stat = await lstat(path);
@@ -50,12 +53,19 @@ export async function verifyRegistryBundle(raw: string, entry: PluginRegistryEnt
   return bundle;
 }
 type Snapshot = { registry: PluginRegistry; raw: string; checkedAt: number; etag: string };
-type Config = { directory: string; digest: string; cache: string; request?: typeof fetch; now?: () => number };
+type SavedIndex = { revision: number; digest: string; path: string };
+type Config = { directory?: string; digest: string; cache: string; request?: typeof fetch; now?: () => number };
 const ttl = 6 * 3600000;
 const etag = (tag: unknown) => (typeof tag === "string" && /^(?:W\/)?"[!-~]{1,200}"$/.test(tag) ? tag : "");
 const allowed = (a: PluginRegistry, b: PluginRegistry) => a.repositoryId === b.repositoryId && a.ownerId === b.ownerId;
-function check(previous: Snapshot, raw: string) {
+function readIndex(raw: string) {
   const registry = decodeRegistry(raw);
+  if (registry.entries.some((entry) => entry.features.includes("host") !== entry.risks.includes("host.full")))
+    throw Error("digest_mismatch");
+  return registry;
+}
+function check(previous: Snapshot, raw: string) {
+  const registry = readIndex(raw);
   if (
     !allowed(previous.registry, registry) ||
     registry.revision < previous.registry.revision ||
@@ -68,11 +78,13 @@ function check(previous: Snapshot, raw: string) {
 /** Read only the pinned source and its fixed public dist branch. A local
  * snapshot has no GitHub identity, so it can never enable network refresh. */
 export class StaticRegistry implements SourceRegistry {
+  readonly contributions: boolean;
   readonly #config: Config;
   readonly #request: typeof fetch;
   readonly #now: () => number;
   #current?: Snapshot;
   #seed?: Snapshot;
+  #saved?: SavedIndex;
   #opening: Promise<void> | undefined;
   #refresh: Promise<PluginRegistryPage> | undefined;
   #limited = 0;
@@ -81,35 +93,63 @@ export class StaticRegistry implements SourceRegistry {
   readonly #packages = new Map<string, { raw: string; at: number; size: number }>();
   constructor(config: Config) {
     this.#config = config;
+    this.contributions = config.digest === bundledRegistryDigest;
     this.#request = config.request ?? fetch;
     this.#now = config.now ?? Date.now;
   }
-  #location(registry: PluginRegistry) {
-    return join(this.#config.cache, `public-v1-${registry.ownerId}-${registry.repositoryId}.json`);
+  #prefix(registry: PluginRegistry) {
+    return `public-v1-${registry.ownerId}-${registry.repositoryId}-`;
+  }
+  // The atomic rename commits both the contents and the revision floor.
+  // A torn or corrupted body cannot make an earlier listing current again.
+  async #latest(registry: PluginRegistry) {
+    const prefix = this.#prefix(registry);
+    const names = await readdir(this.#config.cache).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return [];
+    });
+    let latest: SavedIndex | undefined;
+    for (const name of names) {
+      if (!name.startsWith(prefix)) continue;
+      const match = /^(\d+)-([a-f0-9]{64})\.json$/.exec(name.slice(prefix.length));
+      if (!match?.[2]) continue;
+      const revision = Number(match[1]);
+      if (!Number.isSafeInteger(revision) || revision < registry.revision) continue;
+      if (latest?.revision === revision && latest.digest !== match[2]) throw Error("registry_conflict");
+      if (!latest || revision > latest.revision)
+        latest = { revision, digest: match[2], path: join(this.#config.cache, name) };
+    }
+    return latest;
   }
   async #open() {
-    const raw = await file(join(this.#config.directory, "registry.json"), pluginRegistryLimit);
+    const raw = this.#config.directory
+      ? await file(join(this.#config.directory, "registry.json"), pluginRegistryLimit)
+      : bundledRegistryIndex;
     if (digestOf(raw) !== this.#config.digest) throw Error("digest_mismatch");
-    const seed = { raw, registry: decodeRegistry(raw), checkedAt: 0, etag: "" };
+    const seed = { raw, registry: readIndex(raw), checkedAt: 0, etag: "" };
     let current: Snapshot = seed;
     if (seed.registry.revision > 0) {
-      try {
-        const cached = JSON.parse(await file(this.#location(seed.registry), pluginRegistryLimit * 3)) as Snapshot & {
-          digest: string;
-        };
-        if (digestOf(cached.raw) !== cached.digest || !Number.isSafeInteger(cached.checkedAt))
-          throw Error("digest_mismatch");
-        const registry = decodeRegistry(cached.raw);
-        if (registry.revision >= seed.registry.revision) {
+      const saved = await this.#latest(seed.registry);
+      if (saved) {
+        this.#saved = saved;
+        try {
+          const cached = JSON.parse(await file(saved.path, pluginRegistryLimit * 3)) as Snapshot;
+          if (digestOf(cached.raw) !== saved.digest || !Number.isSafeInteger(cached.checkedAt) || cached.checkedAt < 0)
+            throw Error("digest_mismatch");
+          const registry = check(seed, cached.raw);
+          if (registry.revision !== saved.revision) throw Error("digest_mismatch");
           current = {
-            registry: check(seed, cached.raw),
+            registry,
             raw: cached.raw,
             checkedAt: cached.checkedAt,
             etag: etag(cached.etag),
           };
+        } catch {
+          // Only the exact pinned release is safe to reconstruct offline.
+          // Suppress all older entries until an unconditional refresh succeeds.
+          if (saved.revision !== seed.registry.revision || saved.digest !== this.#config.digest)
+            current = { ...seed, registry: { ...seed.registry, entries: [] } };
         }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
     this.#seed = seed;
@@ -125,8 +165,8 @@ export class StaticRegistry implements SourceRegistry {
     if (!this.#current || !this.#seed) throw Error("invalid_source");
     return { current: this.#current, seed: this.#seed };
   }
-  #get(path: string, signal: AbortSignal, tag = "") {
-    return this.#request(url + path, {
+  #get(path: string, signal: AbortSignal, tag = "", ref = "dist") {
+    return this.#request(`${url}${ref}/${path}`, {
       signal,
       redirect: "error",
       credentials: "omit",
@@ -144,16 +184,21 @@ export class StaticRegistry implements SourceRegistry {
       checkedAt: snapshot.checkedAt,
       status,
       online: snapshot.registry.revision > 0,
+      ...(!this.#config.directory ? { indexOnly: true as const } : {}),
       ...(this.#limited > this.#now() ? { retryAt: this.#limited } : {}),
     };
   }
-  async list(mode: PluginRegistryMode) {
+  async list(mode: PluginRegistryMode, signal?: AbortSignal): Promise<PluginRegistryPage> {
+    if (mode === "contribution") return this.#contribution(signal);
     const { current, seed } = await this.#ready();
     if (mode === "bundled" || !seed.registry.revision) {
-      const entries = seed.registry.entries.filter((e) => current.registry.entries.some((c) => c.id === e.id));
+      const entries = this.#config.directory
+        ? seed.registry.entries.filter((e) => current.registry.entries.some((c) => c.id === e.id))
+        : [];
       return this.#page({ ...seed, registry: { ...seed.registry, entries } }, "bundled");
     }
-    if (mode === "local") return this.#page(current, current === seed ? "bundled" : "cached");
+    if (mode === "local")
+      return this.#page(current, current === seed ? "bundled" : current.checkedAt ? "cached" : "offline");
     if (this.#limited > this.#now()) return this.#page(current, "limited");
     const age = this.#now() - current.checkedAt;
     if (mode === "automatic" && current.checkedAt > 0 && age >= 0 && age < ttl) return this.#page(current, "cached");
@@ -162,19 +207,54 @@ export class StaticRegistry implements SourceRegistry {
     });
     return this.#refresh;
   }
+  async #contribution(signal?: AbortSignal): Promise<PluginRegistryPage> {
+    if (!this.contributions) throw Error("unsupported_channel");
+    const epoch = this.#epoch;
+    signal?.throwIfAborted();
+    const page = await this.list("refresh");
+    signal?.throwIfAborted();
+    const { registry, status } = page;
+    if (status !== "current" || !registry.commit) return page;
+    if (epoch !== this.#epoch) throw Error("scope_changed");
+    const deadline = AbortSignal.timeout(15000);
+    const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    let catalog: string;
+    try {
+      const response = await this.#get("catalog.json", active, "", registry.commit);
+      catalog = decode(await readBytes(response, pluginRegistryLimit));
+    } catch (error) {
+      active.throwIfAborted();
+      if (error instanceof Limited) {
+        this.#limited = error.retryAt;
+        return { ...page, status: "limited", retryAt: error.retryAt };
+      }
+      return { ...page, status: "offline" };
+    }
+    active.throwIfAborted();
+    if (epoch !== this.#epoch || registry !== this.#current?.registry || !pluginCatalogMatches(registry, catalog))
+      throw Error("registry_conflict");
+    return { ...page, catalog };
+  }
   async #update(previous: Snapshot) {
     try {
       const response = await this.#get("registry.json", AbortSignal.timeout(15000), previous.etag);
       const same = response.status === 304 && !!previous.etag;
       const raw = same ? previous.raw : decode(await readBytes(response, pluginRegistryLimit));
       const registry = check(previous, raw);
+      const saved = this.#saved;
+      const digest = digestOf(raw);
+      if (
+        saved &&
+        (registry.revision < saved.revision || (registry.revision === saved.revision && digest !== saved.digest))
+      )
+        throw Error("registry_conflict");
       const checkedAt = this.#now();
       const tag = etag(response.headers.get("etag")) || (same ? previous.etag : "");
       await mkdir(this.#config.cache, { recursive: true, mode: 0o700 });
-      const filename = this.#location(registry);
+      const filename = join(this.#config.cache, `${this.#prefix(registry)}${registry.revision}-${digest}.json`);
       const staging = `${filename}.${randomUUID()}`;
       try {
-        await writeFile(staging, JSON.stringify({ raw, digest: digestOf(raw), checkedAt, etag: tag }), {
+        await writeFile(staging, JSON.stringify({ raw, checkedAt, etag: tag }), {
           flag: "wx",
           mode: 0o600,
         });
@@ -183,6 +263,8 @@ export class StaticRegistry implements SourceRegistry {
         await rm(staging, { force: true }).catch(() => {});
       }
       this.#current = { raw, registry, checkedAt, etag: tag };
+      this.#saved = { revision: registry.revision, digest, path: filename };
+      if (saved && saved.path !== filename) await rm(saved.path, { force: true }).catch(() => {});
       return this.#page(this.#current, "current");
     } catch (error) {
       if (error instanceof Limited) this.#limited = error.retryAt;
@@ -194,18 +276,20 @@ export class StaticRegistry implements SourceRegistry {
     this.#packages.clear();
     this.#bytes = 0;
   }
+  listed(selection: PluginRegistrySelection) {
+    const bundled = !!this.#config.directory && selection.revision === this.#seed?.registry.revision;
+    return !!this.#current?.registry.entries.some(
+      (e) => e.id === selection.id && (bundled || e.bundleDigest === selection.bundleDigest),
+    );
+  }
   async load(selection: PluginRegistrySelection, scope: string, signal: AbortSignal) {
     const epoch = this.#epoch;
     signal.throwIfAborted();
     const { current, seed } = await this.#ready();
-    const bundled = selection.revision === seed.registry.revision;
+    const bundled = !!this.#config.directory && selection.revision === seed.registry.revision;
     const { registry } = bundled ? seed : current;
     const entry = registry.entries.find((e) => e.id === selection.id && e.bundleDigest === selection.bundleDigest);
-    const listed = () =>
-      this.#current?.registry.entries.some(
-        (e) => e.id === selection.id && (bundled || e.bundleDigest === selection.bundleDigest),
-      );
-    if (!entry || registry.revision !== selection.revision || !listed()) throw Error("registry_conflict");
+    if (!entry || registry.revision !== selection.revision || !this.listed(selection)) throw Error("registry_conflict");
     const path = `sources/${entry.bundleDigest}.json`;
     const key = digestOf(JSON.stringify([scope, entry.bundleDigest]));
     const now = this.#now();
@@ -217,7 +301,7 @@ export class StaticRegistry implements SourceRegistry {
     const cached = this.#packages.get(key);
     let raw = cached?.raw;
     if (!raw) {
-      if (seed.registry.entries.some((e) => e.bundleDigest === entry.bundleDigest))
+      if (this.#config.directory && seed.registry.entries.some((e) => e.bundleDigest === entry.bundleDigest))
         raw = await file(join(this.#config.directory, path), pluginBundleBytes);
       else {
         if (bundled || this.#limited > now) throw Error("unavailable");
@@ -235,8 +319,19 @@ export class StaticRegistry implements SourceRegistry {
       }
     }
     const bundle = await verifyRegistryBundle(raw, entry);
+    // The bundle hash does not cover the listing's system-access badge.
+    // Only the entry can declare host tools. Escaped names and aliases must
+    // go through the same isolated compiler as the community build.
+    const files = new Map(bundle.files.map((f) => [f.path, f.source]));
+    const main = files.get(pluginSourceEntry([...files.keys()]) ?? "");
+    const system = entry.risks.includes("host.full");
+    if (!main) throw Error("invalid_source");
+    if (system || /defineHost|\\/.test(main)) {
+      const result = await compilePlugin(files, AbortSignal.any([signal, AbortSignal.timeout(15000)]));
+      if (!result.ok || !!result.script.host !== system) throw Error("digest_mismatch");
+    }
     signal.throwIfAborted();
-    if (epoch !== this.#epoch || !listed()) throw Error("scope_changed");
+    if (epoch !== this.#epoch || !this.listed(selection)) throw Error("scope_changed");
     if (!bundled) {
       const size = Buffer.byteLength(raw);
       const existing = this.#packages.get(key);
@@ -254,6 +349,7 @@ export class StaticRegistry implements SourceRegistry {
     return repositoryId && ownerId && commit
       ? {
           bundle,
+          entry,
           origin: {
             kind: "registry" as const,
             repository: pluginRepository,
@@ -264,19 +360,27 @@ export class StaticRegistry implements SourceRegistry {
             sourceDigest: bundle.sourceDigest,
           },
         }
-      : { bundle };
+      : { bundle, entry };
   }
 }
 
-// This pin is a local source snapshot. Only a verified release snapshot
-// with stable repository IDs can turn on the fixed GitHub read path.
-export const bundledRegistryDigest = "6a4afd5b1863a44eaaeec7b19ef8f55714341b102798b5125a616c39d6ebc341";
-export function bundledRegistry(dataDir: string) {
+// Source checkouts can browse the reviewed index before downloading any
+// sources. A packaged copy takes precedence and must pass the same pin.
+export function bundledRegistry(dataDir: string, root?: string) {
   if (!import.meta.url?.startsWith("file:")) return;
   const directory = join(
-    fileURLToPath(new URL("../../../../dist/plugin-registry/", import.meta.url)),
+    root ??
+      fileURLToPath(
+        new URL(
+          import.meta.url.endsWith(".mjs") ? "./plugin-registry/" : "../../../../dist/plugin-registry/",
+          import.meta.url,
+        ),
+      ),
     bundledRegistryDigest,
   );
-  if (!existsSync(join(directory, "registry.json"))) return;
-  return new StaticRegistry({ directory, digest: bundledRegistryDigest, cache: join(dataDir, "plugin-registry") });
+  return new StaticRegistry({
+    ...(existsSync(directory) ? { directory } : {}),
+    digest: bundledRegistryDigest,
+    cache: join(dataDir, "plugin-registry"),
+  });
 }

@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type LibraryPluginFormat, PluginImpact } from "@ramulus/core";
+import { type LibraryPluginEntry, type LibraryPluginFormat, PluginImpact } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
 import { openDb } from "../../storage/db.ts";
 import { Repo } from "../../storage/repo.ts";
@@ -819,19 +819,98 @@ it("never follows a candidate link and leaves user data intact on rejection or r
   expect(readFileSync(data, "utf8")).toBe("private");
 });
 
-it("imports the read-only legacy registry exactly once and remembers removal", { timeout: 30_000 }, async () => {
-  const f = fixture();
-  const [record] = (await f.plugins.install({ source: f.source })).installed;
-  const id = record!.entryIds[0]!;
+function legacyRegistry(f: ReturnType<typeof fixture>, record: LibraryPluginEntry) {
   const legacy = join(f.dataDir, "library", "plugins");
   const dirPath = join(legacy, f.name);
-  cpSync(record!.dirPath, dirPath, { recursive: true });
+  cpSync(record.dirPath, dirPath, { recursive: true });
   const path = join(legacy, "registry.json");
   const raw = JSON.stringify([{ ...record, generation: undefined, dirPath }]);
   writeFileSync(path, raw);
   f.db.exec(
     "DELETE FROM plugin_deliveries; DELETE FROM plugin_installations; DELETE FROM plugin_generations; DELETE FROM plugin_skill_revisions",
   );
+  return { path, raw, dirPath };
+}
+
+it("keeps the imported original exact when old asset edits did not change the resource JSON", async () => {
+  const f = fixture();
+  const [record] = (await f.plugins.install({ source: f.source })).installed;
+  const entry = f.repo.library()[0]!;
+  // Old Skill resources listed asset paths only. An edit followed by a restore
+  // could produce three identical resources despite different revision 2 bytes.
+  f.repo.write(() => {
+    f.repo.saveLibraryEntry({ ...entry, revision: 2 });
+    f.repo.saveLibraryEntry({ ...entry, revision: 3 });
+  });
+  legacyRegistry(f, record!);
+  const migrated = f.reopen();
+  const original = migrated.repo.plugins.skillProjection(entry.id, 3);
+  expect(original).toBeTruthy();
+  expect(migrated.repo.plugins.skillProjection(entry.id, 1)).toBe(original);
+  expect(migrated.repo.plugins.skillProjection(entry.id, 2)).toBeNull();
+  f.version("2.0.0");
+  await migrated.plugins.update(f.name);
+  const { repo } = f.reopen();
+  expect(repo.plugins.skillProjection(entry.id, 1)).toBe(original);
+  expect(repo.plugins.skillProjection(entry.id, 2)).toBeNull();
+  expect(repo.plugins.skillProjection(entry.id, 4)).not.toBe(original);
+});
+
+it.each(["missing", "edited"])("does not infer legacy Skill bytes across a %s revision", async (history) => {
+  const f = fixture();
+  const [record] = (await f.plugins.install({ source: f.source })).installed;
+  const entry = f.repo.library()[0]!;
+  f.repo.write(() => {
+    if (history === "edited" && entry.resource.kind === "skill")
+      f.repo.saveLibraryEntry({ ...entry, revision: 2, resource: { ...entry.resource, text: "local version" } });
+    f.repo.saveLibraryEntry({ ...entry, revision: 3 });
+  });
+  legacyRegistry(f, record!);
+  const { repo } = f.reopen();
+  expect(repo.plugins.skillProjection(entry.id, 1)).toBeNull();
+  expect(repo.plugins.skillProjection(entry.id, 2)).toBeNull();
+  expect(repo.plugins.skillProjection(entry.id, 3)).toBeTruthy();
+});
+
+it.each([false, true])(
+  "checks legacy profiles by value and preserves their stored shape (edited %s)",
+  async (edited) => {
+    const f = fixture();
+    mkdirSync(join(f.source, "agents"));
+    writeFileSync(
+      join(f.source, "agents", "reviewer.md"),
+      "---\nname: reviewer\ndescription: Review tests\nmodel: sonnet\neffort: high\n---\nRead summaries.\n",
+    );
+    const [record] = (await f.plugins.install({ source: f.source, executors: ["claude"] })).installed;
+    const entry = f.repo.library().find((e) => e.resource.kind === "profile")!;
+    if (entry.resource.kind !== "profile") throw new Error("Missing profile");
+    const { model, effort, ...fields } = entry.resource;
+    const resource = { ...fields, model, effort: edited ? "low" : effort };
+    f.repo.write(() => f.repo.saveLibraryEntry({ ...entry, resource }));
+    legacyRegistry(f, record!);
+    const { plugins, repo } = f.reopen();
+    expect(repo.libraryEntry(entry.id)).toEqual({ ...entry, resource });
+    if (edited) {
+      expect(plugins.list()).toMatchObject([{ delivery: "needsAttention" }]);
+      expect(() => plugins.remove(f.name)).toThrow(expect.objectContaining({ code: "command_conflict" }));
+      expect(f.reopen().repo.libraryEntry(entry.id)?.resource).toEqual(resource);
+      return;
+    }
+    expect(plugins.list()).toMatchObject([{ generation: 1 }]);
+    expect(repo.plugins.bundle(f.name)?.members.find((m) => m.id === entry.id)?.resourceDigest).toEqual(
+      resourceDigest(resource),
+    );
+    f.version("2.0.0");
+    await plugins.update(f.name);
+    expect(f.reopen().repo.libraryEntry(entry.id)).toMatchObject({ targets: entry.targets, resource });
+  },
+);
+
+it("imports the read-only legacy registry exactly once and remembers removal", { timeout: 30_000 }, async () => {
+  const f = fixture();
+  const [record] = (await f.plugins.install({ source: f.source })).installed;
+  const id = record!.entryIds[0]!;
+  const { path, raw, dirPath } = legacyRegistry(f, record!);
   f.interrupt("migrating");
   const migrated = f.reopen();
   expect(migrated.plugins.list()).toMatchObject([{ entryIds: [id], generation: 1, dirPath }]);

@@ -11,6 +11,7 @@ import { nativeSkillLink as linkTarget, retireNativeSkillLink, writeNativeSkill 
 const refresh = { workspace: "@native", kind: "nativeDeferred", id: "refresh", owner: "native" } as const;
 
 interface SkillTarget {
+  affectedExecutors?: string[];
   executor: string;
   entryId: string;
   revision: number;
@@ -167,7 +168,7 @@ export class NativePluginSkills {
     const suffix = mirror ? `:${resourceDigest(path)}` : "";
     const entryKey = target.routed ? `routed:${name}` : name;
     const id = `${key}:skill:${entryKey}${suffix}`;
-    const problem = (code: NativeSyncProblem["code"]) =>
+    const problem = (code: NativeSyncProblem["code"], unavailableRevision?: number) =>
       problems.push({
         id: workspaceId ? id : `skill:${executor}:${entryKey}`,
         executor,
@@ -175,12 +176,17 @@ export class NativePluginSkills {
         name,
         path,
         ...(workspaceId ? { workspaceId } : {}),
+        ...(target.affectedExecutors ? { affectedExecutors: target.affectedExecutors } : {}),
+        ...(unavailableRevision ? { unavailableRevision } : {}),
         pluginSkill: true,
         kind: "skill",
         code,
         detectedAt: now,
-        message:
-          code === "io_error" ? "Plugin Skill delivery failed. Retry sync." : "Local Skill files were preserved.",
+        message: unavailableRevision
+          ? "Cannot verify files for the pinned Skill revision. Choose another revision or unpin it."
+          : code === "io_error"
+            ? "Plugin Skill delivery failed. Retry sync."
+            : "Local Skill files were preserved.",
       });
     try {
       if (target.root) containedPluginPath(target.root, dirname(path));
@@ -192,7 +198,12 @@ export class NativePluginSkills {
         return;
       }
       const digest = this.#repo.plugins.skillProjection(entryId, revision);
-      if (!digest) throw new Error("Plugin revision unavailable");
+      if (!digest) {
+        this.#waiting.delete(id);
+        const current = this.#repo.libraryEntry(entryId)?.revision;
+        problem("io_error", current !== revision && revision > 0 ? revision : undefined);
+        return;
+      }
       // Never defer withdrawal, a first write or a local conflict. Only a
       // verified existing file can still be in use by this Host's native turns.
       if (

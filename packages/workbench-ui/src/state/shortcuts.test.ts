@@ -5,6 +5,7 @@ import {
   chordKeyTokens,
   chordSearchKey,
   countModifiedShortcuts,
+  DEST_SHORTCUT_ID,
   defaultChords,
   defaultShortcutPrefs,
   detectShortcutPreset,
@@ -25,6 +26,7 @@ import {
   resetAllShortcuts,
   resetShortcut,
   resolveShortcutEvent,
+  SHORTCUT_BY_ID,
   type ShortcutPrefs,
   sanitizeShortcutPrefs,
   scopesOverlap,
@@ -253,6 +255,17 @@ describe("shortcuts model", () => {
     expect(resolveShortcutEvent(archive, custom, true)).toBe("next-attention");
     expect(resolveShortcutEvent({ ...archive, key: "}", code: "BracketRight" }, custom, true)).toBe("quick-open");
     expect(resolveShortcutEvent({ ...mods, key: "a", code: "KeyA" }, null, true)).toBeNull();
+  });
+
+  it("leaves Plugins unbound and resolves an assigned shortcut to its own destination", () => {
+    const id = DEST_SHORTCUT_ID.plugins;
+    expect(SHORTCUT_BY_ID[id].dest).toBe("plugins");
+    expect(defaultChords(id)).toEqual([]);
+    expect(primaryChord(id, applyShortcutPreset(defaultShortcutPrefs(), "web-safe"))).toBeUndefined();
+    const prefs = sanitizeShortcutPrefs({ bindings: { "go-plugins": ["⌘8"] } });
+    const event = { key: "8", code: "Digit8", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+    expect(resolveShortcutEvent(event, prefs, true)).toBe(id);
+    expect(primaryChord("go-computer", prefs)).toBe("⌘2");
   });
 
   it("manages overrides, clearing, conflicts, sanitization and reset", () => {

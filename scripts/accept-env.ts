@@ -74,6 +74,8 @@ interface AcceptEnvState {
   pluginScripts?: boolean;
   pluginLocalOnly?: boolean;
   pluginBun?: boolean;
+  pluginMagpie?: boolean;
+  pluginProviders?: boolean;
   pluginDirectory?: string;
   pluginOperations?: string;
   rootDir: string;
@@ -131,14 +133,27 @@ const pluginHostEntry = resolve(repoRoot, "apps/host/src/private-plugins.ts");
 function hostLaunch(
   state: Pick<
     AcceptEnvState,
-    "hotReload" | "pluginScripts" | "pluginLocalOnly" | "pluginBun" | "pluginDirectory" | "pluginOperations"
+    | "hotReload"
+    | "pluginScripts"
+    | "pluginLocalOnly"
+    | "pluginBun"
+    | "pluginProviders"
+    | "pluginMagpie"
+    | "pluginDirectory"
+    | "pluginOperations"
   >,
 ) {
   const directory = state.pluginDirectory ? [`--plugin-directory=${state.pluginDirectory}`] : [];
   if (state.pluginOperations) directory.push(`--plugin-operations=${state.pluginOperations}`);
   if (!state.pluginScripts) return [state.hotReload ? hostDevEntry : hostMainEntry];
   const connectors = state.pluginBun
-    ? ["--plugin-connectors=bun"]
+    ? [
+        state.pluginProviders
+          ? "--plugin-connectors=bun,providers"
+          : state.pluginMagpie
+            ? "--plugin-connectors=bun,magpie"
+            : "--plugin-connectors=bun",
+      ]
     : state.pluginLocalOnly
       ? []
       : ["--plugin-connectors=github,magpie,pi"];
@@ -258,7 +273,7 @@ function usage(): string {
     "  --computer-bin <path>      Explicit ramulus-computer binary when --computer isolated",
     "  --host-port <port>         Explicit primary Host port (never 4317; auto-picked if omitted)",
     "  --web-port <port>          Explicit Vite dev H5 port (auto-picked if omitted)",
-    "  --plugin-scripts [local|bun]  Use local for isolated scripts or bun to include trusted tools without external adapters",
+    "  --plugin-scripts [local|bun|bun,magpie|bun,providers]  Isolated scripts, trusted tools, or trusted tools with model review",
     "  --plugin-operations <file> Use an absolute operator-owned operation registry with --plugin-scripts",
     "  --plugin-directory <file>  Use an absolute read-only source directory config with --plugin-scripts",
     "  --hot-reload               Use apps/host/src/dev.ts instead of apps/host/src/main.ts",
@@ -1017,12 +1032,17 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
   const computerBin = strFlag(parsed.flags, "computer-bin")?.trim() || null;
   const hotReload = boolFlag(parsed.flags, "hot-reload");
   const pluginMode = strFlag(parsed.flags, "plugin-scripts");
-  if (pluginMode !== undefined && !["local", "bun", "true", "false", "1", "0"].includes(pluginMode))
+  if (
+    pluginMode !== undefined &&
+    !["local", "bun", "bun,magpie", "bun,providers", "true", "false", "1", "0"].includes(pluginMode)
+  )
     throw Error("Invalid --plugin-scripts mode");
-  const pluginBun = pluginMode === "bun";
-  const pluginLocalOnly = pluginBun || pluginMode === "local";
+  const pluginMagpie = pluginMode === "bun,magpie";
+  const pluginProviders = pluginMode === "bun,providers";
+  const pluginBun = pluginMode === "bun" || pluginMagpie || pluginProviders;
+  const pluginLocalOnly = pluginMode === "bun" || pluginMode === "local";
   const pluginDirectory = strFlag(parsed.flags, "plugin-directory");
-  const pluginScripts = pluginLocalOnly || boolFlag(parsed.flags, "plugin-scripts");
+  const pluginScripts = pluginBun || pluginLocalOnly || boolFlag(parsed.flags, "plugin-scripts");
   const pluginOperations = strFlag(parsed.flags, "plugin-operations");
   if (pluginOperations !== undefined) {
     if (!pluginScripts || !isAbsolute(pluginOperations))
@@ -1054,7 +1074,9 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
       reuse &&
       (!!existing.pluginScripts !== pluginScripts ||
         !!existing.pluginLocalOnly !== pluginLocalOnly ||
-        !!existing.pluginBun !== pluginBun)
+        !!existing.pluginBun !== pluginBun ||
+        !!existing.pluginMagpie !== pluginMagpie ||
+        !!existing.pluginProviders !== pluginProviders)
     )
       throw new Error("The existing environment has a different --plugin-scripts setting");
     if (reuse && existing.pluginOperations !== pluginOperations)
@@ -1175,6 +1197,8 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
     pluginScripts,
     pluginLocalOnly,
     pluginBun,
+    pluginMagpie,
+    pluginProviders,
     ...(pluginDirectory ? { pluginDirectory } : {}),
     ...(pluginOperations ? { pluginOperations } : {}),
     rootDir: envDir,

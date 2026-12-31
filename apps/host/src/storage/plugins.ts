@@ -1,4 +1,10 @@
-import { PluginDraftProgress, type PluginProposal } from "@ramulus/core";
+import {
+  PLUGIN_HOME,
+  PluginDraftProgress,
+  type PluginProposal,
+  PluginProvenance,
+  pluginSourceCredit,
+} from "@ramulus/core";
 import type {
   BundleHead,
   BundleVersion,
@@ -12,10 +18,63 @@ import type {
   PluginStateValue,
   PluginStore,
   PluginUpdate,
+  RegistryDraft,
   SkillDelivery,
 } from "../application/plugins/ports.ts";
 import type { Db } from "./db.ts";
 import { erasePluginValues, PluginErasures } from "./plugin-erasures.ts";
+
+// Keep a single copy of each definition in this Host's database. The default
+// is deliberately local for new kinds, in particular grants, runs and effects.
+const definitions = new Set<PluginRecordKind>([
+  "draft",
+  "draftScope",
+  "revision",
+  "source",
+  "upload",
+  "build",
+  "buildHistory",
+  "program",
+  "installation",
+  "activation",
+  "health",
+  "sync",
+  "safety",
+]);
+function recordScope(workspace: string, kind: PluginRecordKind) {
+  return definitions.has(kind) ? PLUGIN_HOME : workspace;
+}
+
+// Validate the embedded scope before projecting it. Otherwise a damaged
+// activation could acquire a valid identity merely by being read.
+function inScope(data: unknown, from: string, to: string) {
+  const pkg = data as { installation?: { workspaceId?: string } };
+  if (pkg?.installation?.workspaceId !== from) throw new SyntaxError("Invalid plugin installation scope");
+  return from === to ? data : { ...pkg, installation: { ...pkg.installation, workspaceId: to } };
+}
+
+function projectRecord(row: PluginRecord, workspace?: string): PluginRecord {
+  const { kind, data } = row;
+  if (kind === "installation" || kind === "activation")
+    return { ...row, workspace: workspace ?? PLUGIN_HOME, data: inScope(data, PLUGIN_HOME, workspace ?? PLUGIN_HOME) };
+  if (kind === "draft" || kind === "revision") {
+    // Recovery follows the latest build. Its last successful sample can
+    // belong to another workspace, and only that workspace may see its run.
+    const draft = data as { workspaceId: string; runId?: string; sampleWorkspace?: string };
+    const { runId, sampleWorkspace = draft.workspaceId, ...fields } = draft;
+    const target = workspace ?? draft.workspaceId;
+    return {
+      ...row,
+      workspace: target,
+      data: { ...fields, workspaceId: target, ...(runId && sampleWorkspace === target ? { runId } : {}) },
+    };
+  }
+  return workspace === undefined ? row : { ...row, workspace };
+}
+
+// A management session at PLUGIN_HOME can also run a private sample.
+// Store broadcasts separately so that sample and approval events stay private.
+const broadcast = `@${PLUGIN_HOME}`;
 
 // The same predicate is used by the partial index and recovery query. Avoid
 // opening every historical run or parsing stored source while starting a Host.
@@ -108,12 +167,16 @@ CREATE TABLE IF NOT EXISTS plugin_state (
 );
 `;
 
-type DraftSummaryRow = Omit<DraftSummary, "progress"> & { progress: string | null };
+type DraftSummaryRow = Omit<DraftSummary, "progress" | "modifiedSinceImport" | "sourceCredit"> & {
+  credit: string | null;
+  progress: string | null;
+  edited: number | null;
+};
 
 const heads = `SELECT g.generation, g.data FROM plugin_installations i
   JOIN plugin_generations g USING (id, generation) WHERE i.id LIKE 'library:%'`;
 
-// A settings change also advances the generation. Keep the newest active
+// Disabling and re-enabling advance the generation. Keep the newest active
 // generation of each distinct, non-failed digest, stopping at uninstall.
 // The history projection and automatic recovery have different stopping
 // points. Limit retention during collection, never during candidate selection.
@@ -122,13 +185,18 @@ const recovery = `WITH
   unreadable AS (
     SELECT 1 FROM target t JOIN plugin_records r ON r.workspace=t.workspace AND r.kind='activation'
       AND r.id>=t.installation||'.' AND r.id<t.installation||'/'
-    WHERE NOT json_valid(r.data)
+    WHERE CASE WHEN json_valid(r.data) THEN
+      json_extract(r.data,'$.installation.workspaceId') IS NOT t.workspace
+      OR json_extract(r.data,'$.installation.installationId') IS NOT t.installation
+      OR r.id IS NOT t.installation||'.'||json_extract(r.data,'$.installation.generation')
+    ELSE 1 END
   ),
   versions AS MATERIALIZED (
     SELECT json_extract(r.data,'$.installation.generation') AS generation,
       json_extract(r.data,'$.installation.status') AS status,
       json_extract(r.data,'$.installation.digest') AS digest,
       json_extract(r.data,'$.script.programDigest') AS program,
+      json_extract(r.data,'$.draftRevision') AS draft_revision,
       json_extract(r.data,'$.activatedAt') AS activated_at
     FROM target t JOIN plugin_records r ON r.workspace=t.workspace AND r.kind='activation'
       AND r.id>=t.installation||'.' AND r.id<t.installation||'/'
@@ -153,6 +221,9 @@ const recovery = `WITH
         AND h.id='failed/'||t.installation||'/'||v.digest
     )
     GROUP BY v.digest
+  ),
+  recovery_window AS (
+    SELECT generation FROM healthy ORDER BY generation DESC LIMIT 11
   )`;
 
 function decodeBundle(row: { generation: number; data: string }): BundleHead {
@@ -161,6 +232,17 @@ function decodeBundle(row: { generation: number; data: string }): BundleHead {
 
 export class SqlitePluginStore implements PluginStore {
   private readonly db: Db;
+  #trustRevision = 0;
+  trustRevision() {
+    // SQLite's data_version sees commits by other connections. Our own
+    // operation journal writes must not invalidate an unchanged group.
+    const other = this.db.stmt<[], { data_version: number }>("PRAGMA data_version").get();
+    if (!other) throw Error("Missing database revision");
+    return `${other.data_version}/${this.#trustRevision}`;
+  }
+  #changed(kind: PluginRecordKind) {
+    if (kind === "installation" || kind === "hostTrust" || kind === "safety") this.#trustRevision++;
+  }
   #erasures?: PluginErasures;
   protectRestores(hostId: string, dir: string, warn: () => void) {
     if (this.#erasures) throw Error("already_initialized");
@@ -168,6 +250,7 @@ export class SqlitePluginStore implements PluginStore {
     this.#erasures.recover();
   }
   finishTransaction(committed: boolean) {
+    if (!committed) this.#trustRevision++;
     this.#erasures?.settle(committed);
   }
   constructor(db: Db) {
@@ -178,20 +261,42 @@ export class SqlitePluginStore implements PluginStore {
     if (!this.db.inTransaction) throw new Error("Plugin mutation outside Host transaction");
   }
 
-  countDrafts(workspace: string, owner: string) {
+  countDrafts(_workspace: string, owner: string) {
     return (
       this.db
         .stmt<[string, string], { count: number }>(
           "SELECT count(*) AS count FROM plugin_records WHERE kind='draft' AND workspace=? AND owner=?",
         )
-        .get(workspace, owner)?.count ?? 0
+        .get(PLUGIN_HOME, owner)?.count ?? 0
     );
   }
 
-  draftSummaries(workspace: string, owner: string, personalOnly = false) {
+  // Conversation cards refresh on every build phase. Check all candidate
+  // scopes in one query without reading private draft bodies or artifacts.
+  draftScopes(owner: string) {
+    type Row = { draftId: string; scopeOwner: string | null; scopeData: string | null };
+    const rows = this.db
+      .stmt<[string, string], Row>(`SELECT d.id AS draftId, s.owner AS scopeOwner, s.data AS scopeData
+      FROM plugin_records d LEFT JOIN plugin_records s
+        ON s.workspace=d.workspace AND s.kind='draftScope' AND s.id=d.id
+      WHERE d.workspace=? AND d.kind='draft' AND d.owner=? AND (s.id IS NULL OR json_valid(s.data))
+      ORDER BY d.id LIMIT 100`)
+      .all(PLUGIN_HOME, owner);
+    return rows.map(({ draftId, scopeOwner, scopeData }) => ({
+      draftId,
+      scope: scopeOwner !== null && scopeData !== null ? { owner: scopeOwner, data: JSON.parse(scopeData) } : null,
+    }));
+  }
+
+  draftSummaries(_workspace: string, owner: string, personalOnly = false) {
     const rows = this.db
       .stmt<[string, string], DraftSummaryRow>(`SELECT id AS draftId,
       json_extract(data,'$.title') AS title,json_extract(data,'$.revision') AS revision,
+      json_extract(data,'$.sourceDigest') <> COALESCE(
+        json_extract(data,'$.provenance.sourceDigest'),json_extract(data,'$.sourceOrigin.sourceDigest')
+      ) AS edited,
+      CASE WHEN json_extract(data,'$.provenance.kind') IN ('registry','author')
+        THEN json_extract(data,'$.provenance') END AS credit,
       json_extract(data,'$.progress') AS progress,
       CASE WHEN json_extract(data,'$.status')='ready' AND json_type(data,'$.scriptActions')='array'
         AND NOT EXISTS (
@@ -201,9 +306,20 @@ export class SqlitePluginStore implements PluginStore {
           WHERE b.workspace=d.workspace AND b.kind='build' AND b.owner=d.owner AND
             b.id=d.id||'.'||json_extract(d.data,'$.revision')
         ) THEN 'interrupted' ELSE json_extract(data,'$.status') END AS status FROM plugin_records d
-      WHERE kind='draft' AND workspace=? AND owner=? ${personalOnly ? "AND json_extract(data,'$.revision')>0 AND json_extract(data,'$.sourceOrigin.kind') IS NOT 'directory'" : ""} ORDER BY id LIMIT 100`)
-      .all(workspace, owner);
-    return rows.map(({ progress, ...summary }) => {
+      WHERE kind='draft' AND workspace=? AND owner=? ${
+        personalOnly
+          ? `AND json_extract(data,'$.revision')>0
+        AND json_extract(data,'$.sourceOrigin.kind') IS NOT 'directory'
+        AND json_extract(data,'$.provenance.kind') IS NOT 'directory'`
+          : ""
+      } ORDER BY id LIMIT 100`)
+      .all(PLUGIN_HOME, owner);
+    return rows.map(({ progress, edited, credit, ...fields }) => {
+      const summary: DraftSummary = edited ? { ...fields, modifiedSinceImport: true } : fields;
+      if (credit) {
+        const provenance = PluginProvenance.safeParse(JSON.parse(credit));
+        if (provenance.success) summary.sourceCredit = pluginSourceCredit(provenance.data, !!edited);
+      }
       if (!progress) return summary as DraftSummary;
       try {
         if (!["queued", "checking", "building", "sampling"].includes(summary.status)) return summary as DraftSummary;
@@ -213,6 +329,35 @@ export class SqlitePluginStore implements PluginStore {
         return summary as DraftSummary;
       }
     });
+  }
+
+  // Read only heads and their access scopes. Listing the community index
+  // must not open a draft's sources, compilation artifacts or installation.
+  registryDrafts(owner: string): RegistryDraft[] {
+    type Row = Omit<RegistryDraft, "sourceOrigin" | "scope"> & {
+      sourceOrigin: string;
+      scopeOwner: string | null;
+      scopeData: string | null;
+    };
+    const rows = this.db
+      .stmt<[string, string], Row>(`SELECT d.id AS draftId, json_extract(d.data,'$.title') AS title,
+        json_extract(d.data,'$.revision') AS revision, json_extract(d.data,'$.sourceDigest') AS sourceDigest,
+        json_extract(d.data,'$.sourceOrigin') AS sourceOrigin,
+        json_extract(d.data,'$.registryRevision') AS registryRevision,
+        s.owner AS scopeOwner, s.data AS scopeData
+      FROM plugin_records d LEFT JOIN plugin_records s
+        ON s.workspace=d.workspace AND s.kind='draftScope' AND s.id=d.id
+      WHERE d.kind='draft' AND d.workspace=? AND d.owner=?
+        AND CASE WHEN json_valid(d.data) THEN
+          json_extract(d.data,'$.draftId')=d.id AND json_extract(d.data,'$.sourceOrigin.kind')='registry'
+        END AND (s.id IS NULL OR json_valid(s.data))
+      ORDER BY d.id LIMIT 100`)
+      .all(PLUGIN_HOME, owner);
+    return rows.map(({ sourceOrigin, scopeOwner, scopeData, ...draft }) => ({
+      ...draft,
+      sourceOrigin: JSON.parse(sourceOrigin),
+      scope: scopeOwner !== null && scopeData !== null ? { owner: scopeOwner, data: JSON.parse(scopeData) } : null,
+    }));
   }
 
   latestProposal(workspace: string, owner: string, draft: string, generation: number, now: number) {
@@ -228,6 +373,17 @@ export class SqlitePluginStore implements PluginStore {
       ORDER BY json_extract(data,'$.expiresAt') DESC, rowid DESC LIMIT 1`)
       .get(workspace, owner, draft, generation, now);
     return row ? (JSON.parse(row.data) as PluginProposal) : null;
+  }
+
+  expireApprovals(draftId: string, now: number) {
+    this.assertWriting();
+    // A Host-wide pin must invalidate pending updates even after unpinning.
+    // Keep started operations so a preflight interrupted mid-swap remains auditable.
+    this.db
+      .stmt(`UPDATE plugin_records SET data=json_set(data,'$.expiresAt',CAST(? AS INTEGER))
+        WHERE kind IN ('proposal','operation') AND json_valid(data)
+          AND json_extract(data,'$.draftId')=? AND json_extract(data,'$.expiresAt')>?`)
+      .run(now, draftId, now);
   }
 
   collectApprovals(workspace: string, now: number) {
@@ -252,16 +408,26 @@ export class SqlitePluginStore implements PluginStore {
         .stmt<[string, PluginRecordKind, string], { count: number; bytes: number }>(
           "SELECT count(*) AS count,coalesce(sum(length(CAST(data AS BLOB))),0) AS bytes FROM plugin_records WHERE workspace=? AND kind=? AND owner=?",
         )
-        .get(workspace, kind, owner) ?? { count: 0, bytes: 0 }
+        .get(recordScope(workspace, kind), kind, owner) ?? { count: 0, bytes: 0 }
     );
   }
 
+  draftHead(id: string) {
+    this.assertWriting();
+    return this.#storedRecord(PLUGIN_HOME, "draft", id);
+  }
+
   record(workspace: string, kind: PluginRecordKind, id: string) {
+    const row = this.#storedRecord(workspace, kind, id);
+    return row && projectRecord(row, workspace);
+  }
+
+  #storedRecord(workspace: string, kind: PluginRecordKind, id: string) {
     const row = this.db
       .stmt<[string, string, string], { owner: string; data: string }>(
         "SELECT owner,data FROM plugin_records WHERE workspace=? AND kind=? AND id=?",
       )
-      .get(workspace, kind, id);
+      .get(recordScope(workspace, kind), kind, id);
     if (!row) return null;
     let data: unknown;
     try {
@@ -276,8 +442,9 @@ export class SqlitePluginStore implements PluginStore {
   }
 
   records(kind: PluginRecordKind, workspace?: string, idPrefix?: string) {
-    let where = workspace === undefined ? "kind=?" : "kind=? AND workspace=?";
-    const params: string[] = workspace === undefined ? [kind] : [kind, workspace];
+    const scope = definitions.has(kind) ? PLUGIN_HOME : workspace;
+    let where = scope === undefined ? "kind=?" : "kind=? AND workspace=?";
+    const params: string[] = scope === undefined ? [kind] : [kind, scope];
     if (idPrefix !== undefined) {
       where += " AND substr(id,1,length(?))=?";
       params.push(idPrefix, idPrefix);
@@ -287,7 +454,7 @@ export class SqlitePluginStore implements PluginStore {
         `SELECT workspace,kind,id,owner,data FROM plugin_records WHERE ${where} ORDER BY id`,
       )
       .all(...params)
-      .map((row) => ({ ...row, data: JSON.parse(row.data) }));
+      .map((row) => projectRecord({ ...row, data: JSON.parse(row.data) }, workspace));
   }
 
   hasOtherEffect(workspace: string, id: string) {
@@ -301,10 +468,11 @@ export class SqlitePluginStore implements PluginStore {
   pending(kind: "run" | "effect" | "draft") {
     return this.db
       .stmt<[string], PluginRecord & { data: string }>(
-        `SELECT workspace,kind,id,owner,data FROM plugin_records WHERE kind=? AND ${pendingWork}`,
+        `SELECT workspace,kind,id,owner,data FROM plugin_records WHERE kind=? AND ${pendingWork}
+         AND (kind<>'draft' OR workspace='${PLUGIN_HOME}')`,
       )
       .all(kind)
-      .map((row) => ({ ...row, data: JSON.parse(row.data) }));
+      .map((row) => projectRecord({ ...row, data: JSON.parse(row.data) }));
   }
 
   saveRun(record: PluginRecord, now: number, initial?: PluginRunAudit) {
@@ -334,7 +502,7 @@ export class SqlitePluginStore implements PluginStore {
   collectRuns(now: number, before: number, live: ReadonlySet<string>) {
     this.assertWriting();
     const rows = this.db
-      .stmt<[number], { workspace: string; id: string; eligible: number }>(`
+      .stmt<[number, string], { workspace: string; id: string; eligible: number }>(`
       WITH candidates AS MATERIALIZED (
         SELECT workspace,run_id FROM plugin_run_audit WHERE inspect_after<=?
         ORDER BY inspect_after LIMIT 128
@@ -345,13 +513,14 @@ export class SqlitePluginStore implements PluginStore {
           AND coalesce(json_extract(r.data,'$.pull.status'),'') NOT IN ('submitting','unknown')
           AND coalesce(json_extract(r.data,'$.patchStatus'),'') NOT IN ('applying','unknown')
           AND coalesce(json_extract(r.data,'$.task.status'),'') NOT IN ('checking','running','rechecking')
-          AND NOT EXISTS (SELECT 1 FROM plugin_records d WHERE d.workspace=c.workspace AND d.kind='draft'
-            AND d.id=json_extract(r.data,'$.installationId') AND json_extract(d.data,'$.runId')=c.run_id)
+          AND NOT EXISTS (SELECT 1 FROM plugin_records d WHERE d.workspace=? AND d.kind='draft'
+            AND d.id=json_extract(r.data,'$.installationId') AND json_extract(d.data,'$.runId')=c.run_id
+            AND coalesce(json_extract(d.data,'$.sampleWorkspace'),json_extract(d.data,'$.workspaceId'))=c.workspace)
           AND NOT EXISTS (SELECT 1 FROM plugin_records f WHERE f.workspace=c.workspace AND f.kind='effect'
             AND json_extract(f.data,'$.status') IN ('applying','unknown') AND json_extract(f.data,'$.runId')=c.run_id)
         )) AS eligible
       FROM candidates c LEFT JOIN plugin_records r ON r.workspace=c.workspace AND r.kind='run' AND r.id=c.run_id`)
-      .all(before);
+      .all(before, PLUGIN_HOME);
     for (const { workspace, id, eligible } of rows) {
       if (!eligible || live.has(id)) {
         // Move held rows behind the rest of the queue until the next daily pass.
@@ -369,42 +538,56 @@ export class SqlitePluginStore implements PluginStore {
 
   saveRecord(record: PluginRecord, insertOnly = false) {
     this.assertWriting();
+    const { workspace, kind, id, owner } = record;
+    const scope = recordScope(workspace, kind);
+    const data =
+      kind === "installation" || kind === "activation" ? inScope(record.data, workspace, scope) : record.data;
     const onConflict = insertOnly
       ? ""
       : "ON CONFLICT(workspace,kind,id) DO UPDATE SET data=excluded.data WHERE owner=excluded.owner";
     const result = this.db
       .stmt(`INSERT INTO plugin_records(workspace,kind,id,owner,data) VALUES(?,?,?,?,?) ${onConflict}`)
-      .run(record.workspace, record.kind, record.id, record.owner, JSON.stringify(record.data));
+      .run(scope, kind, id, owner, JSON.stringify(data));
     if (!result.changes) throw new Error("Plugin ownership conflict");
+    this.#changed(record.kind);
   }
 
   eraseRecord(workspace: string, kind: PluginRecordKind, id: string) {
     this.assertWriting();
-    this.db.stmt("DELETE FROM plugin_records WHERE workspace=? AND kind=? AND id=?").run(workspace, kind, id);
+    this.db
+      .stmt("DELETE FROM plugin_records WHERE workspace=? AND kind=? AND id=?")
+      .run(recordScope(workspace, kind), kind, id);
+    this.#changed(kind);
   }
 
   deleteInputSources(workspace: string) {
     this.assertWriting();
     this.db
-      .stmt("DELETE FROM plugin_records WHERE workspace=? AND kind IN ('agentSource','queuedSource','draftScope')")
+      .stmt("DELETE FROM plugin_records WHERE workspace=? AND kind IN ('agentSource','queuedSource')")
       .run(workspace);
   }
 
   deleteDraft(workspace: string, owner: string, draftId: string, now: number) {
     this.assertWriting();
+    const draft = this.record(workspace, "draft", draftId);
+    if (draft && draft.owner !== owner) throw new Error("Plugin ownership conflict");
     // Use an exact prefix. IDs may contain SQL LIKE metacharacters.
     const prefix = `${draftId}.`;
     this.db
       .stmt(`DELETE FROM plugin_records WHERE workspace=? AND owner=? AND (
       (kind IN ('draft','buildHistory','draftScope') AND id=?) OR
-      (kind IN ('source','upload','revision','build') AND substr(id,1,length(?))=?) OR
-      (kind IN ('operation','proposal') AND json_extract(data,'$.draftId')=?)
+      (kind IN ('source','upload','revision','build') AND substr(id,1,length(?))=?)
     )`)
-      .run(workspace, owner, draftId, prefix, prefix, draftId);
+      .run(PLUGIN_HOME, owner, draftId, prefix, prefix);
+    // An approval only authorizes one context, but its source disappears
+    // everywhere when the draft is deleted.
+    this.db
+      .stmt("DELETE FROM plugin_records WHERE kind IN ('operation','proposal') AND json_extract(data,'$.draftId')=?")
+      .run(draftId);
     this.collectPrograms(workspace, draftId, now);
   }
 
-  expireUploads(workspace: string, owner: string, now: number) {
+  expireUploads(_workspace: string, owner: string, now: number) {
     this.assertWriting();
     // Upload receipts use the same scoped ID as the source. Keep any bytes
     // already referenced by a checkpoint, including a repeated upload.
@@ -417,12 +600,12 @@ export class SqlitePluginStore implements PluginStore {
       WHERE r.workspace=? AND r.owner=? AND r.kind='revision'
     ) DELETE FROM plugin_records WHERE workspace=? AND owner=? AND kind='source' AND id IN
       (SELECT id FROM expired EXCEPT SELECT id FROM referenced)`)
-      .run(workspace, owner, now, workspace, owner, workspace, owner);
+      .run(PLUGIN_HOME, owner, now, PLUGIN_HOME, owner, PLUGIN_HOME, owner);
     this.db
       .stmt(
         "DELETE FROM plugin_records WHERE workspace=? AND owner=? AND kind='upload' AND json_extract(data,'$.expiresAt')<=?",
       )
-      .run(workspace, owner, now);
+      .run(PLUGIN_HOME, owner, now);
   }
 
   /** Remove only superseded snapshots. Blobs uploaded independently of a
@@ -439,20 +622,29 @@ export class SqlitePluginStore implements PluginStore {
     this.assertWriting();
     const prefix = `${id}.`;
     const keep = new Set(protectedRevisions);
+    // Keep the exact sources behind the same distinct versions as collectPrograms.
+    // Re-enabling advances the installation generation without creating a new draft.
+    const recoverable = this.db
+      .stmt<[string, string], { revision: number }>(`${recovery}
+        SELECT draft_revision AS revision FROM installed JOIN recovery_window USING(generation)
+        WHERE typeof(draft_revision)='integer' AND draft_revision>0`)
+      .all(PLUGIN_HOME, id);
+    for (const row of recoverable) keep.add(row.revision);
+    // A still-live proposal in any context protects this shared revision.
     const approved = this.db
-      .stmt<[string, string, number], { revision: number }>(
+      .stmt<[string, number], { revision: number }>(
         `SELECT json_extract(data,'$.revision') AS revision FROM plugin_records
-       WHERE workspace=? AND kind IN ('proposal','operation') AND json_extract(data,'$.draftId')=?
+       WHERE kind IN ('proposal','operation') AND json_extract(data,'$.draftId')=?
          AND json_extract(data,'$.expiresAt')>?`,
       )
-      .all(workspace, id, now);
+      .all(id, now);
     for (const row of approved) keep.add(row.revision);
     const rows = this.db
       .stmt<[string, string, string, string], { id: string; revision: number }>(
         `SELECT id,json_extract(data,'$.revision') AS revision FROM plugin_records
        WHERE workspace=? AND owner=? AND kind='revision' AND substr(id,1,length(?))=? ORDER BY revision`,
       )
-      .all(workspace, owner, prefix, prefix);
+      .all(PLUGIN_HOME, owner, prefix, prefix);
     const retained: number[] = [];
     const blobs = new Set<string>();
     for (const row of rows) {
@@ -465,7 +657,7 @@ export class SqlitePluginStore implements PluginStore {
           `SELECT json_extract(f.value,'$.blobId') AS hash FROM plugin_records r,json_each(r.data,'$.files') f
          WHERE r.workspace=? AND r.kind='revision' AND r.id=?`,
         )
-        .all(workspace, row.id);
+        .all(PLUGIN_HOME, row.id);
       for (const ref of refs) blobs.add(ref.hash);
       this.eraseRecord(workspace, "revision", row.id);
       this.eraseRecord(workspace, "build", row.id);
@@ -476,7 +668,7 @@ export class SqlitePluginStore implements PluginStore {
           `SELECT DISTINCT json_extract(f.value,'$.blobId') AS hash FROM plugin_records r,json_each(r.data,'$.files') f
          WHERE r.workspace=? AND r.owner=? AND r.kind='revision' AND substr(r.id,1,length(?))=?`,
         )
-        .all(workspace, owner, prefix, prefix);
+        .all(PLUGIN_HOME, owner, prefix, prefix);
       for (const ref of references) blobs.delete(ref.hash);
       for (const blob of blobs) {
         const ref = prefix + blob;
@@ -492,21 +684,21 @@ export class SqlitePluginStore implements PluginStore {
 
   activePrivateInstallations() {
     return this.db
-      .stmt<[], { workspace: string; id: string }>(`SELECT workspace,id FROM plugin_records
-        WHERE kind='installation' AND json_valid(data)
+      .stmt<[string], { workspace: string; id: string }>(`SELECT workspace,id FROM plugin_records
+        WHERE kind='installation' AND workspace=? AND json_valid(data)
           AND json_extract(data,'$.installation.origin')='private'
           AND json_extract(data,'$.installation.status')='active'`)
-      .all();
+      .all(PLUGIN_HOME);
   }
 
-  *recoveryGenerations(workspace: string, installation: string, since?: number) {
+  *recoveryGenerations(_workspace: string, installation: string, since?: number) {
     // Without a recorded installation boundary a damaged row could be the
     // previous uninstall. Never offer content from a different installation.
     for (const row of this.db
       .stmt<[string, string, number, number], { generation: number }>(`${recovery}
       SELECT generation FROM healthy WHERE generation>=?
         AND (? OR NOT EXISTS (SELECT 1 FROM unreadable)) ORDER BY generation DESC`)
-      .iterate(workspace, installation, since ?? 1, since === undefined ? 0 : 1))
+      .iterate(PLUGIN_HOME, installation, since ?? 1, since === undefined ? 0 : 1))
       yield row.generation;
   }
 
@@ -518,14 +710,14 @@ export class SqlitePluginStore implements PluginStore {
       .stmt<[string, string], { installation: string }>(`
         SELECT DISTINCT substr(id,1,length(id)-65) AS installation FROM plugin_records
         WHERE workspace=? AND owner=? AND kind='program' AND length(id)>65 AND substr(id,-65,1)='.'`)
-      .all(workspace, owner);
+      .all(PLUGIN_HOME, owner);
     for (const { installation } of ids) this.collectPrograms(workspace, installation, now);
   }
 
   /** Keep a week after replacement, plus the independent recovery, active
    * and draft references. Never age out a release with an unknown boundary.
    * An uninstall closes only the installation's window, not the draft's. */
-  collectPrograms(workspace: string, installation: string, now: number) {
+  collectPrograms(_workspace: string, installation: string, now: number) {
     this.assertWriting();
     const before = now - 7 * 86_400_000;
     this.db
@@ -537,7 +729,7 @@ export class SqlitePluginStore implements PluginStore {
       ),
       refs AS (
         SELECT program FROM lifetime WHERE replaced_at IS NULL OR replaced_at<last_seen OR replaced_at>=?
-          OR generation IN (SELECT generation FROM healthy ORDER BY generation DESC LIMIT 11)
+          OR generation IN (SELECT generation FROM recovery_window)
         UNION ALL
         SELECT json_extract(b.data,'$.script.programDigest')
         FROM target t JOIN plugin_records b ON b.workspace=t.workspace
@@ -552,22 +744,31 @@ export class SqlitePluginStore implements PluginStore {
         AND NOT EXISTS (SELECT 1 FROM unreadable)
         AND substr(id,-64) NOT IN (SELECT program FROM refs WHERE program IS NOT NULL)`)
       .run(
-        workspace,
+        PLUGIN_HOME,
         installation,
         before,
-        workspace,
+        PLUGIN_HOME,
         `${installation}.`,
         `${installation}/`,
         installation.length + 65,
       );
   }
 
-  notify(audience: string, update: PluginUpdate) {
+  notify(
+    audience: string,
+    update: PluginUpdate,
+    global = update.type === "plugin.installation.changed" || update.type === "plugin.draft.changed",
+  ) {
     this.assertWriting();
+    const shared =
+      global &&
+      (update.type === "plugin.installation.changed" ||
+        update.type === "plugin.draft.changed" ||
+        update.type === "plugin.access.changed");
     const seq = Number(
       this.db
         .stmt("INSERT INTO plugin_events(workspace,audience,data) VALUES(?,?,?)")
-        .run(update.workspaceId, audience, JSON.stringify(update)).lastInsertRowid,
+        .run(shared ? broadcast : update.workspaceId, audience, JSON.stringify(update)).lastInsertRowid,
     );
     if (seq % 100 === 0) this.db.stmt("DELETE FROM plugin_events WHERE seq<=?").run(seq - 10000);
     return seq;
@@ -583,11 +784,11 @@ export class SqlitePluginStore implements PluginStore {
     if (since < 0 || since > last || (since > 0 && since < (bounds?.first ?? 0) - 1))
       return { seq: last, events: [], reset: true };
     const rows = this.db
-      .stmt<[string, string, string, number], { seq: number; data: string }>(
-        "SELECT seq,data FROM plugin_events WHERE workspace=? AND audience IN (?, ?, '*') AND seq>? ORDER BY seq LIMIT 100",
+      .stmt<[string, string, string, string, number], { seq: number; data: string }>(
+        "SELECT seq,data FROM plugin_events WHERE workspace IN (?,?) AND audience IN (?, ?, '*') AND seq>? ORDER BY seq LIMIT 100",
       )
-      .all(workspace, audience, includeAgentEvents ? "operators:agents" : audience, since);
-    const events = rows.map((row) => ({ ...JSON.parse(row.data), seq: row.seq }));
+      .all(workspace, broadcast, audience, includeAgentEvents ? "operators:agents" : audience, since);
+    const events = rows.map((row) => ({ ...JSON.parse(row.data), workspaceId: workspace, seq: row.seq }));
     return { events, seq: rows.length === 100 ? (rows[99]?.seq ?? last) : last, reset: false };
   }
 
@@ -708,9 +909,8 @@ export class SqlitePluginStore implements PluginStore {
   // revision without creating package bytes. Only inherit the nearest
   // preceding release if both stored resources are byte-for-byte identical.
   skillProjection(entryId: string, revision: number) {
-    return (
-      this.db
-        .stmt<[string, number, number], { digest: string }>(`
+    const match = this.db
+      .stmt<[string, number, number], { digest: string }>(`
       WITH candidate AS (
         SELECT entry_id,revision,digest FROM plugin_skill_revisions
         WHERE entry_id=? AND revision<=? ORDER BY revision DESC LIMIT 1
@@ -720,8 +920,35 @@ export class SqlitePluginStore implements PluginStore {
       JOIN library_entry_revisions selected ON selected.entry_id=candidate.entry_id AND selected.revision=?
       WHERE original.data=selected.data
     `)
-        .get(entryId, revision, revision)?.digest ?? null
-    );
+      .get(entryId, revision, revision);
+    if (match || revision !== 1) return match?.digest ?? null;
+
+    // The released installer allocated a new entry ID on replacement. Only
+    // an imported bundle can start above revision 1 in its first generation.
+    // The verified original can satisfy an exact pin to 1. Never insert it
+    // as a baseline for intermediate pins: asset edits left the same JSON.
+    const first = this.db
+      .stmt<[string], { generation: number; data: string }>(
+        `SELECT g.generation,g.data FROM library_entries e
+         JOIN plugin_generations g ON g.id='library:'||json_extract(e.data,'$.pluginBundle')
+         WHERE e.id=? AND g.generation=1`,
+      )
+      .get(entryId);
+    const member = first && decodeBundle(first).members.find((m) => m.id === entryId);
+    if (
+      !member?.skillDigest ||
+      member.revision <= 1 ||
+      this.skillRevision(entryId, member.revision) !== member.skillDigest
+    )
+      return null;
+    const history = this.db
+      .stmt<[number, string, number], { count: number }>(
+        `SELECT COUNT(*) AS count FROM library_entry_revisions r
+         JOIN library_entry_revisions imported ON imported.entry_id=r.entry_id AND imported.revision=?
+         WHERE r.entry_id=? AND r.revision BETWEEN 1 AND ? AND r.data=imported.data`,
+      )
+      .get(member.revision, entryId, member.revision);
+    return history?.count === member.revision ? member.skillDigest : null;
   }
 
   pendingDeliveries() {
@@ -760,10 +987,13 @@ export class SqlitePluginStore implements PluginStore {
   }
 
   initialGeneration(workspace: string, installation: string, subject: string) {
-    return this.#erasures ? this.#erasures.initialGeneration(workspace, installation, subject) : 0;
+    if (!this.#erasures) return 0;
+    if (workspace !== PLUGIN_HOME && this.#erasures.initialGeneration(workspace, installation, subject) === null)
+      return null;
+    return this.#erasures.initialGeneration(PLUGIN_HOME, installation, subject);
   }
   stateLocked(workspace: string, installation: string) {
-    return this.#erasures?.locked(workspace, installation) ?? false;
+    return !!(this.#erasures?.locked(PLUGIN_HOME, installation) || this.#erasures?.locked(workspace, installation));
   }
   dataBytes(workspace: string, installation: string) {
     return (
@@ -774,10 +1004,43 @@ export class SqlitePluginStore implements PluginStore {
         .get(workspace, installation)?.total ?? 0
     );
   }
-  recordRemoval(workspace: string, installation: string, removal: PluginRemoval) {
+  dataScopes(installation: string) {
+    const scopes = new Set(this.#erasures?.lockedScopes(installation));
+    const rows = this.db
+      .stmt<[string], { workspace: string }>("SELECT DISTINCT workspace FROM plugin_state WHERE installation=?")
+      .all(installation);
+    for (const row of rows) scopes.add(row.workspace);
+    return [...scopes].sort();
+  }
+  runtimeDirectory(installation: string, group: string) {
+    if (!this.#erasures) throw Error("state_conflict");
+    return this.#erasures.runtimeDirectory(installation, group);
+  }
+  totalDataBytes(installation: string) {
+    const bytes =
+      this.db
+        .stmt<[string], { total: number }>(
+          "SELECT coalesce(sum(bytes),0) AS total FROM plugin_state WHERE installation=?",
+        )
+        .get(installation)?.total ?? 0;
+    return Math.min(Number.MAX_SAFE_INTEGER, bytes + (this.#erasures?.runtimeBytes(installation) ?? 0));
+  }
+  recordRemoval(_workspace: string, installation: string, removal: PluginRemoval) {
+    this.#recordGlobalChange(installation, removal);
+  }
+  deleteAllData(installation: string) {
+    this.#recordGlobalChange(installation);
+  }
+  #recordGlobalChange(installation: string, removal?: PluginRemoval) {
     this.assertWriting();
-    if (this.#erasures) this.#erasures.prepare(workspace, installation, removal);
-    else if (removal.deleteData) erasePluginValues(this.db, workspace, installation);
+    if (removal?.deleteData !== false) {
+      if (!this.#erasures) return erasePluginValues(this.db, PLUGIN_HOME, installation);
+      // A global delete may confirm an interrupted local erasure, but it
+      // cannot bypass a malformed marker or a different pending choice.
+      for (const scope of this.#erasures.lockedScopes(installation))
+        if (scope !== PLUGIN_HOME) this.#erasures.prepare(scope, installation);
+    }
+    this.#erasures?.prepare(PLUGIN_HOME, installation, removal);
   }
   deleteData(workspace: string, installation: string) {
     this.assertWriting();

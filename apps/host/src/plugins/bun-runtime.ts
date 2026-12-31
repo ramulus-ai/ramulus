@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { acceptsPluginValue } from "@ramulus/core";
 import {
   restartDelay,
+  restartWindowMs,
   type TrustedCall,
   type TrustedFailures,
   type TrustedRuntime,
@@ -22,23 +23,33 @@ type Waiting = {
   reject: (error: unknown) => void;
   abort: () => void;
 };
+type PendingSwitch = { child?: BunProcess; discard: () => void };
 type Group = {
   workspace: string;
   directory: string;
   services: Set<string>;
   jobs: Map<string, Waiting[]>;
   active: Map<string, number>;
+  retired: AbortController;
   process?: Promise<BunProcess>;
-  switching?: boolean;
-  candidate?: BunProcess;
+  switching?: PendingSwitch;
   draining?: BunProcess;
   inFlight: Map<BunProcess, number>;
   idle?: ReturnType<typeof setTimeout>;
 };
-type Options = { failures?: TrustedFailures; root: string; workspace: (workspace: string) => string; idleMs?: number };
-export async function prepareBun(mode?: "start" | "doctor") {
-  const binary = mode ? await resolveBun(mode) : localBun();
-  if (!mode) await verify(binary);
+type Options = {
+  failures?: TrustedFailures;
+  dataDirectory?: (installation: string, group: string) => string;
+  root: string;
+  workspace: (workspace: string) => string;
+  idleMs?: number;
+};
+export async function prepareBun(mode?: "start" | "doctor" | "desktop") {
+  // A private Desktop always uses the sibling of its signed Node. A damaged
+  // bundle must never silently pick up a different runtime from the account.
+  const binary =
+    mode === "desktop" ? join(dirname(process.execPath), "bun") : mode ? await resolveBun(mode) : localBun();
+  if (!mode || mode === "desktop") await verify(binary);
   const bytes = release.bytes;
   const principal = String(userInfo().uid);
   const identity = { version: release.version, digest: release.digest, bytes, principal };
@@ -65,15 +76,34 @@ class SharedBun implements TrustedRuntime {
     }
   }
   #crashed(group: Group, key: string) {
+    delete group.process;
     if (this.#groups.get(key) !== group) return;
     try {
       const now = Date.now();
-      const times = [...this.#failures(group, key).filter((t) => t > now - 300_000), now].slice(-3);
+      const times = [...this.#failures(group, key).filter((t) => t > now - restartWindowMs), now].slice(-3);
       if (this.#options.failures) this.#options.failures.save(group.workspace, key, times);
       else this.#crashes.set(key, times);
     } catch {
       this.#recoveryUnavailable = true;
     }
+    // A prepared worker belongs to this exact route. Drop it immediately
+    // so peers can recover without waiting for the activation transaction.
+    group.switching?.discard();
+  }
+  // Keep the long-lived exit callback outside stage(). Otherwise each live
+  // worker can retain the preceding generation and its activation context.
+  #spawn(key: string, group: Group, pending?: Promise<BunProcess>) {
+    let route = pending;
+    const child: BunProcess = new BunProcess(
+      { root: this.#options.root, binary: this.#binary, version: this.identity.version },
+      () => {
+        if (!route) return;
+        if (group.process === route) this.#crashed(group, key);
+        else if (group.switching?.child === child) group.switching.discard();
+      },
+    );
+    route ??= Promise.resolve(child);
+    return { child, route };
   }
   #closed = false;
   constructor(options: Options, binary: string, identity: TrustedRuntime["identity"]) {
@@ -83,6 +113,7 @@ class SharedBun implements TrustedRuntime {
   }
   // One setup per loaded generation, shared by concurrent first calls.
   async #dataDirectory(key: string, installation: string) {
+    if (this.#options.dataDirectory) return this.#options.dataDirectory(installation, key);
     const directory = join(this.#options.root, "data", key, sha(installation));
     await mkdir(directory, { recursive: true, mode: 0o700 });
     return directory;
@@ -123,26 +154,24 @@ class SharedBun implements TrustedRuntime {
     if ((group?.services.size && !update.releaseServices) || group?.switching || group?.draining)
       throw Error("generation_conflict");
     if (!group || !active) return { check: current, commit: () => {}, discard: () => {} };
-    group.switching = true;
     clearTimeout(group.idle);
-    let child: BunProcess | undefined;
-    let done = false;
     const deadline = Date.now() + 30000;
     const timer = setTimeout(() => discard(), 30000);
     const discard = () => {
-      if (done) return;
-      done = true;
+      if (group.switching !== swap) return;
       clearTimeout(timer);
-      child?.stop();
-      delete group.candidate;
-      group.switching = false;
+      delete group.switching;
+      swap.child?.stop();
       this.#pump(key, group);
     };
+    const swap: PendingSwitch = { discard };
+    group.switching = swap;
     try {
       const old = await active;
       const check = () => {
         current();
-        if (done || old.stopped || child?.stopped || Date.now() >= deadline) throw Error("generation_conflict");
+        if (group.switching !== swap || old.stopped || swap.child?.stopped || Date.now() >= deadline)
+          throw Error("generation_conflict");
       };
       check();
       const prior = old.loaded.get(update.installation);
@@ -166,18 +195,8 @@ class SharedBun implements TrustedRuntime {
       check();
       await verify(this.#binary);
       check();
-      let replacement: Promise<BunProcess> | undefined;
-      const next: BunProcess = new BunProcess(
-        { root: this.#options.root, binary: this.#binary, version: this.identity.version },
-        () => {
-          if (replacement && group.process === replacement) {
-            delete group.process;
-            this.#crashed(group, key);
-          }
-        },
-      );
-      replacement = Promise.resolve(next);
-      group.candidate = child = next;
+      const { child: next, route: replacement } = this.#spawn(key, group);
+      swap.child = next;
       await next.ready;
       check();
       for (const member of members) {
@@ -204,12 +223,10 @@ class SharedBun implements TrustedRuntime {
         if (group.services.size) throw Error("generation_conflict");
       }
       const commit = () => {
-        if (done) return;
-        done = true;
+        if (group.switching !== swap) return;
         clearTimeout(timer);
-        delete group.candidate;
+        delete group.switching;
         group.process = replacement;
-        group.switching = false;
         group.draining = old;
         const limit = setTimeout(() => old.stop(), 30000);
         limit.unref();
@@ -253,6 +270,7 @@ class SharedBun implements TrustedRuntime {
         inFlight: new Map(),
         jobs: new Map(),
         active: new Map(),
+        retired: new AbortController(),
       };
       this.#groups.set(key, group);
     }
@@ -329,25 +347,29 @@ class SharedBun implements TrustedRuntime {
       call.check();
     };
     check();
-    if (!group.process) {
+    while (!group.process) {
       const wait = restartDelay(this.#failures(group, key), Date.now());
-      const pending = (wait ? delay(wait) : Promise.resolve())
+      // Backoff belongs to the caller. Only share verification and startup
+      // once a still-authorized caller actually needs the next process.
+      if (wait) {
+        const signal = AbortSignal.any([call.signal, group.retired.signal]);
+        try {
+          await delay(wait, undefined, { signal });
+        } catch (error) {
+          signal.throwIfAborted();
+          throw error;
+        }
+        check();
+        continue;
+      }
+      const pending: Promise<BunProcess> = Promise.resolve()
         .then(() => {
           if (this.#groups.get(key) !== group || !group.active.size) throw Error("scope_changed");
           return verify(this.#binary);
         })
         .then(() => {
           if (this.#groups.get(key) !== group) throw Error("scope_changed");
-          const child = new BunProcess(
-            { root: this.#options.root, binary: this.#binary, version: this.identity.version },
-            () => {
-              if (group.process === pending) {
-                delete group.process;
-                this.#crashed(group, key);
-              }
-            },
-          );
-          return child;
+          return this.#spawn(key, group, pending).child;
         });
       group.process = pending;
       void pending.catch(() => {
@@ -364,7 +386,11 @@ class SharedBun implements TrustedRuntime {
       await proc.load({ ...call, check }, group.directory, () => this.#dataDirectory(key, call.installation));
       check();
       if (group.process !== route) throw Error("scope_changed");
-      const value = await proc.invoke({ ...call, check });
+      const signal = call.invokeTimeoutMs
+        ? AbortSignal.any([call.signal, AbortSignal.timeout(call.invokeTimeoutMs)])
+        : call.signal;
+      const value = await proc.invoke({ ...call, signal, check });
+      signal.throwIfAborted();
       check();
       if (!acceptsPluginValue(call.action.output, value)) throw Error("incompatible_contract");
       return value;
@@ -380,7 +406,8 @@ class SharedBun implements TrustedRuntime {
   #retire(key: string, group: Group, idle: boolean) {
     if (this.#groups.get(key) !== group) return;
     this.#groups.delete(key);
-    group.candidate?.stop();
+    group.retired.abort(Error("scope_changed"));
+    group.switching?.discard();
     group.draining?.stop();
     clearTimeout(group.idle);
     for (const list of group.jobs.values())
@@ -397,6 +424,9 @@ class SharedBun implements TrustedRuntime {
   retire(workspace: string, installation?: string) {
     for (const [key, group] of this.#groups) {
       if (group.workspace !== workspace) continue;
+      // The replacement may have crashed or restarted with fewer members.
+      // A peer's in-flight request can still keep the old module alive.
+      if (installation && group.draining?.loaded.has(installation)) group.draining.stop();
       if (installation && !group.active.has(installation) && !group.jobs.has(installation)) {
         void group.process?.then(
           (child) => {

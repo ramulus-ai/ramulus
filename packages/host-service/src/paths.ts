@@ -130,6 +130,7 @@ export function assertRamulusPathsIsolated(
   paths: Pick<RamulusPaths, "home" | "spacesDir" | "personalDir" | "distribution">,
   userHome = homedir(),
   platform: NodeJS.Platform = process.platform,
+  pluginPreview = false,
 ): void {
   const home = comparisonPath(paths.home, platform);
   const spaces = comparisonPath(paths.spacesDir, platform);
@@ -145,11 +146,14 @@ export function assertRamulusPathsIsolated(
   }
 
   const canonicalUserHome = comparisonPath(userHome, platform);
-  const stableHome = comparisonPath(join(canonicalUserHome, DEFAULT_RAMULUS_HOME_DIR_NAME), platform);
-  const stableSpaces = comparisonPath(join(canonicalUserHome, DEFAULT_RAMULUS_SPACES_DIR_NAME), platform);
-  const nightlyHome = comparisonPath(join(canonicalUserHome, NIGHTLY_RAMULUS_HOME_DIR_NAME), platform);
-  const nightlySpaces = comparisonPath(join(nightlyHome, "spaces"), platform);
-  const protectedRoots = paths.distribution === "nightly" ? [stableHome, stableSpaces] : [nightlyHome, nightlySpaces];
+  const stable = [DEFAULT_RAMULUS_HOME_DIR_NAME, DEFAULT_RAMULUS_SPACES_DIR_NAME];
+  const nightly = [NIGHTLY_RAMULUS_HOME_DIR_NAME, join(NIGHTLY_RAMULUS_HOME_DIR_NAME, "spaces")];
+  const protectedNames = pluginPreview
+    ? [...stable, ...nightly, ".ramulus-host-preview", ".ramulus-host-nightly"]
+    : paths.distribution === "nightly"
+      ? stable
+      : nightly;
+  const protectedRoots = protectedNames.map((name) => comparisonPath(join(userHome, name), platform));
   // A separate parent directory is insufficient if a private child aliases the other app.
   const privateRoots = [
     "host",
@@ -165,10 +169,15 @@ export function assertRamulusPathsIsolated(
   // A portable installation can set HOME and RAMULUS_HOME to the same sandbox.
   // Only its concrete subdirectories must be disjoint from the sibling installation.
   const activeRoots = [spaces, personal, worktrees, ...privateRoots];
-  if (home !== canonicalUserHome) activeRoots.push(home);
+  if (pluginPreview && activeRoots.some((root) => root === home || !containsPath(home, root))) {
+    throw new Error("Keep preview data inside an independent RAMULUS_PLUGINS_HOME.");
+  }
+  if (pluginPreview || home !== canonicalUserHome) activeRoots.push(home);
   for (const active of activeRoots) {
     for (const protectedRoot of protectedRoots) {
       if (pathsOverlap(active, protectedRoot)) {
+        if (pluginPreview)
+          throw new Error("Choose an independent RAMULUS_PLUGINS_HOME outside existing installations.");
         const other = paths.distribution === "nightly" ? "Stable / Beta" : "Nightly";
         throw new Error(
           `${ramulusProductName(paths.distribution)} paths overlap the ${other} installation after resolving symlinks. Set RAMULUS_HOME, RAMULUS_SPACES_DIR, and RAMULUS_PERSONAL_DIR to independent directories.`,
@@ -187,39 +196,55 @@ export function assertRamulusPathsIsolated(
 
 // Custom product homes can be set to the same path in two shells, even when
 // neither application is running. Stable and Beta deliberately share one owner.
-const profileOwner = (distribution: RamulusDistribution) => (distribution === "nightly" ? "nightly" : "official");
+const profileOwner = (distribution: RamulusDistribution, env: NodeJS.ProcessEnv) =>
+  env.RAMULUS_PLUGIN_PREVIEW === "1" ? "plugin-preview" : distribution === "nightly" ? "nightly" : "official";
 const ownerPath = (home: string) => join(home, ".ramulus-distribution");
-function checkProfileOwner(home: string, distribution: RamulusDistribution): boolean {
+function checkProfileOwner(home: string, owner: ReturnType<typeof profileOwner>, previewClient = false) {
   const file = ownerPath(home);
   const stat = lstatSync(file, { throwIfNoEntry: false });
-  if (!stat) return false;
-  if (!stat.isFile() || stat.size > 32 || readFileSync(file, "utf8").trim() !== profileOwner(distribution)) {
+  if (!stat) return;
+  const actual = stat.isFile() && stat.size <= 32 ? readFileSync(file, "utf8").trim() : "";
+  if (previewClient && actual === "plugin-preview") return actual;
+  if (actual !== owner) {
+    if (owner === "plugin-preview")
+      throw new Error("Another Ramulus installation owns this profile. Choose a fresh RAMULUS_PLUGINS_HOME.");
     throw new Error("Another Ramulus installation owns this profile. Choose an independent RAMULUS_HOME.");
   }
-  return true;
+  return owner;
 }
 
 /** Called only on application startup, never from CLI reads or database preflight. */
-export function claimRamulusProfile(home: string, distribution: RamulusDistribution): void {
-  if (checkProfileOwner(home, distribution)) return;
+export function claimRamulusProfile(
+  home: string,
+  distribution: RamulusDistribution,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const owner = profileOwner(distribution, env);
+  if (checkProfileOwner(home, owner)) return;
   const file = ownerPath(home);
   // Treat pre-Nightly user data in custom directories as an official profile.
   if (
-    distribution === "nightly" &&
+    owner !== "official" &&
     (existsSync(join(home, "host", "host.db")) || existsSync(join(home, "desktop", "Local State")))
   ) {
+    if (owner === "plugin-preview")
+      throw new Error("This profile already contains Ramulus data. Choose a fresh RAMULUS_PLUGINS_HOME.");
     throw new Error("This profile already contains Ramulus data. Choose an empty RAMULUS_HOME for Nightly.");
   }
   mkdirSync(home, { recursive: true, mode: 0o700 });
   try {
-    writeFileSync(file, profileOwner(distribution), { flag: "wx", mode: 0o600 });
+    writeFileSync(file, owner, { flag: "wx", mode: 0o600 });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    if (!checkProfileOwner(home, distribution)) throw error;
+    if (!checkProfileOwner(home, owner)) throw error;
   }
 }
 
-export function resolveRamulusPaths(env: NodeJS.ProcessEnv = process.env, userHome = homedir()): RamulusPaths {
+export function resolveRamulusPaths(
+  env: NodeJS.ProcessEnv = process.env,
+  userHome = homedir(),
+  usage: "runtime" | "cli" = "runtime",
+): RamulusPaths {
   const distribution = resolveRamulusDistribution(env);
   const defaultHomeName = distribution === "nightly" ? NIGHTLY_RAMULUS_HOME_DIR_NAME : DEFAULT_RAMULUS_HOME_DIR_NAME;
   const defaultHome = resolve(join(userHome, defaultHomeName));
@@ -254,7 +279,17 @@ export function resolveRamulusPaths(env: NodeJS.ProcessEnv = process.env, userHo
     companionsDir: join(home, COMPANIONS_DIR_NAME),
     worktreesDir: join(spacesDir, WORKTREES_DIR_NAME),
   };
-  assertRamulusPathsIsolated(paths, userHome);
-  checkProfileOwner(home, distribution);
+  const owner = profileOwner(distribution, env);
+  const absoluteHome = isAbsolute(env.RAMULUS_HOME?.trim() ?? "");
+  if (owner === "plugin-preview" && !absoluteHome) {
+    throw new Error("RAMULUS_PLUGINS_HOME must be an absolute path.");
+  }
+  assertRamulusPathsIsolated(paths, userHome, process.platform, owner === "plugin-preview");
+  // An explicitly targeted CLI can connect to a running preview, but cannot claim its profile.
+  const previewClient =
+    usage === "cli" && absoluteHome && Boolean(env.RAMULUS_HOST_URL?.trim() || env.RAMULUS_HOST_PORT?.trim());
+  if (checkProfileOwner(home, owner, previewClient) === "plugin-preview" && owner !== "plugin-preview") {
+    assertRamulusPathsIsolated(paths, userHome, process.platform, true);
+  }
   return paths;
 }

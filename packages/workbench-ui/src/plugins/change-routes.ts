@@ -75,8 +75,26 @@ export function panelIdentity(item: PluginInstallation) {
   return [item.origin, item.installationId, installed, action].join("/");
 }
 
-export function pluginSourceLabel(t: T, item: PluginInstallation) {
+export function pluginCopyId(installationId: string) {
+  return installationId.slice(-8);
+}
+
+/** Credit is public display data. Commands always use the full installation ID and generation. */
+export function pluginSourceLabel(t: T, item: PluginInstallation, includeCopy = true) {
   if (item.origin === "builtin") return t("library.suite.builtinTag");
-  const source = t("plugins.privateScript");
-  return `${source} · ${item.installationId.slice(-8)}`;
+  const source = item.sourceCredit ? pluginCreditLabel(t, item.sourceCredit) : t("plugins.privateScript");
+  return includeCopy ? [source, pluginCopyId(item.installationId)].join(" · ") : source;
+}
+
+export function pluginCreditLabel(t: T, credit: NonNullable<PluginInstallation["sourceCredit"]>) {
+  const source =
+    credit.kind === "registry"
+      ? [t("plugins.provenance.registry"), credit.attribution]
+      : [t("plugins.provenance.author"), credit.repository];
+  if (credit.adapted) source.push(t("plugins.provenance.adapted"));
+  return source.join(" · ");
+}
+
+export function textActionLabel(t: T, item: PluginInstallation, actionId: string) {
+  return [actionId, pluginSourceLabel(t, item)].join(" · ");
 }

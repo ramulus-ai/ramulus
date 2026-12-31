@@ -22,10 +22,17 @@ export class StorePluginViews {
     this.#views.clear();
   }
 
+  // Keep the sequence and revision floor when a response cannot be trusted.
+  // A delayed earlier frame must not re-enable the previous control.
+  invalidate(workspace: string, id: string) {
+    const previous = this.#views.get(id);
+    if (previous?.workspace === workspace) delete previous.event;
+  }
+
   observe(run: PluginRun, workspace: string, id: string) {
     const previous = this.#views.get(id);
     if (!storeRankingRun(run, workspace, id)) {
-      if (previous?.workspace === workspace) this.#views.delete(id);
+      this.invalidate(workspace, id);
       throw new Error("unsupported_channel");
     }
     const frame = run.frame;
@@ -49,9 +56,16 @@ export class StorePluginViews {
       seq,
       generation: run.generation,
       revision: frame?.revision ?? 0,
-      ...(control?.kind === "toggle" ? { event: control.event } : {}),
+      ...(!run.diagnostic && control?.kind === "toggle" ? { event: control.event } : {}),
     });
     return run;
+  }
+
+  /** Validate the serialized request so both command APIs enforce the same
+   * callback identity, including after JSON serialization. */
+  checkCommand(type: string, commandId: string, body: string) {
+    const { type: wireType, commandId: wireId, ...input } = JSON.parse(body);
+    if (wireType !== type || wireId !== commandId || !this.allows(type, input)) throw new Error("unsupported_channel");
   }
 
   allows(type: string, input: unknown) {

@@ -79,6 +79,10 @@ function entryKey(entry: PluginEntry) {
     entry.kind === "script" ? entry.export : null,
     entry.kind === "host" ? (entry.stream ?? null) : null,
     entry.kind === "host" && !!entry.service,
+    entry.kind === "host" && !!entry.onRequest,
+    entry.kind === "host" && !!entry.onEvent,
+    entry.kind === "host" && !!entry.onResponse,
+    entry.kind === "host" && !!entry.onUsage,
     entry.requires,
   ]);
 }
@@ -119,6 +123,13 @@ export function checkCapability(live: PluginAccess, cap: PluginCapability): Plug
   const effect = PluginEffects[cap];
   if (
     !live.enabled ||
+    (cap === "git.push" &&
+      (live.scope.principal !== "local-operator" ||
+        live.entry.kind !== "script" ||
+        live.action.uses.length !== 1 ||
+        live.action.uses[0] !== "workspace.changes.read" ||
+        live.action.optionalUses.length !== 1 ||
+        live.action.optionalUses[0] !== "git.push")) ||
     live.action.id !== live.scope.action ||
     !live.action.entries.some((e) => e === live.entry || entryKey(e) === entryKey(live.entry)) ||
     ![...live.action.uses, ...live.action.optionalUses].includes(cap)
@@ -141,7 +152,10 @@ function enforce(live: PluginAccess, intent: PluginIntent): PluginEffect {
   if (combinePluginData(intent.dataClass) === "credential") deny();
   if (effect === "external") {
     if (!intent.recipient?.trim() || !intent.payloadDigest.trim()) deny();
-    if (["model.request", "agent.delegate", "git.pr.draft"].includes(intent.capability) && !intent.account?.trim())
+    if (
+      ["model.request", "agent.delegate", "git.pr.draft", "git.push"].includes(intent.capability) &&
+      !intent.account?.trim()
+    )
       deny();
   }
   return effect;

@@ -72,6 +72,47 @@ test("Host targets include only matching native platforms, with Linux libc metad
   assert.equal(target({ platform: "darwin", arch: "ia32" }), null);
 });
 
+test("only private builds expose the operator's explicit Bun install and repair commands", () => {
+  const source = join(tmpdir(), "signed bun");
+  for (const args of [[], ["--download"], [`--import=${source}`]]) {
+    const argv = ["plugin-bun", ...args];
+    assert.equal(parseCommand(argv, {}), null);
+    assert.deepEqual(parseCommand(argv, {}, "0.0.1", true), { mode: "plugin-bun", port: "14317", rest: args });
+  }
+  for (const args of [
+    ["--download", `--import=${source}`],
+    ["--import=download"],
+    ["--import="],
+    ["--eval"],
+    ["--plugin-scripts"],
+  ])
+    assert.equal(parseCommand(["plugin-bun", ...args], {}, "0.0.1", true), null);
+});
+
+test("only an explicit standalone plugin build accepts private launcher options", () => {
+  for (const mode of ["serve", "doctor"]) {
+    const args = [
+      "--port",
+      "15321",
+      mode,
+      "--plugin-scripts",
+      "--plugin-connectors=bun",
+      "--plugin-directory=/approved",
+    ];
+    assert.equal(parseCommand(args, { RAMULUS_PLUGIN_SCRIPTS: "1" }), null);
+    assert.deepEqual(parseCommand(args, {}, "0.0.1", true), { mode, port: "15321", rest: args.slice(3) });
+    for (const extra of ["--listen", "--plugin-scripts", "status", "--virtual-desktop", "--eval=1"])
+      assert.equal(parseCommand([...args, extra], {}, "0.0.1", true), null);
+    assert.equal(parseCommand([mode, "--plugin-connectors=bun"], {}, "0.0.1", true), null);
+  }
+  assert.deepEqual(parseCommand(["serve"], {}, "0.0.1", true), { mode: "serve", port: "14317", rest: [] });
+  assert.deepEqual(parseCommand(["doctor"], {}, "0.0.1", true), {
+    mode: "cli",
+    port: "14317",
+    rest: ["host", "doctor"],
+  });
+});
+
 test("the standalone entry never forwards arbitrary Host flags", () => {
   assert.deepEqual(parseCommand([], {}), { mode: "serve", port: "14317", rest: [] });
   assert.deepEqual(parseCommand(["serve", "--port", "15321"], {}), { mode: "serve", port: "15321", rest: [] });
@@ -204,6 +245,8 @@ test("standalone profiles are separate from Ramulus homes and workspaces, privat
   for (const dir of [
     join(user, ".ramulus"),
     join(user, ".ramulus", "host"),
+    join(user, ".ramulus-plugins"),
+    join(user, ".ramulus-plugins", "host"),
     nightly,
     join(nightly, "host"),
     stableSpaces,
@@ -214,6 +257,7 @@ test("standalone profiles are separate from Ramulus homes and workspaces, privat
     assert.throws(() => resolveProfile(user, dir, "14317", true));
   }
   assert.equal(existsSync(join(user, ".ramulus", "host")), false);
+  assert.equal(existsSync(join(user, ".ramulus-plugins")), false);
   const custom = join(user, "private");
   assert.equal(resolveProfile(user, custom, "15321", true), custom);
   if (process.getuid) {
@@ -228,6 +272,49 @@ test("standalone profiles are separate from Ramulus homes and workspaces, privat
   }
 });
 
+test("the standalone launcher rejects links into the plugin preview before creating data", {
+  skip: !process.getuid,
+}, (t) => {
+  const user = fixture(t);
+  const preview = join(user, ".ramulus-plugins");
+  mkdirSync(preview, { mode: 0o700 });
+  const alias = join(user, "alias");
+  symlinkSync(preview, alias);
+  for (const version of ["1.2.3", "1.2.3-nightly.1"]) {
+    assert.throws(() => resolveProfile(user, join(alias, "nested"), "14317", true, version));
+    assert.equal(existsSync(join(preview, "nested")), false);
+  }
+  for (const name of ["host", "host-service", "spaces", "spaces/Personal"]) {
+    const profile = mkdtempSync(join(user, "standalone-"));
+    const child = join(profile, name);
+    mkdirSync(dirname(child), { recursive: true });
+    symlinkSync(preview, child);
+    assert.throws(() => resolveProfile(user, profile, "14317", true));
+  }
+});
+
+test("standalone startup leaves a custom preview profile and its service files untouched", (t) => {
+  const user = fixture(t);
+  const preview = join(user, "other-preview");
+  mkdirSync(preview, { mode: 0o700 });
+  const marker = join(preview, ".ramulus-distribution");
+  writeFileSync(marker, "plugin-preview");
+  for (const path of [preview, join(preview, "host-service")]) {
+    assert.throws(() => resolveProfile(user, path, "14317", true));
+  }
+  if (process.getuid) {
+    const profile = mkdtempSync(join(user, "standalone-"));
+    const target = join(preview, "host");
+    mkdirSync(target, { mode: 0o700 });
+    symlinkSync(target, join(profile, "host"));
+    assert.throws(() => resolveProfile(user, profile, "14317", true));
+  }
+  assert.equal(existsSync(join(preview, "host-service")), false);
+  const regular = mkdtempSync(join(user, "regular-"));
+  writeFileSync(join(regular, ".ramulus-distribution"), "official");
+  assert.equal(resolveProfile(user, regular, "14317", false), regular);
+});
+
 test("only explicit launcher overrides survive inherited Ramulus environment keys", (t) => {
   const root = fixture(t);
   const env = runtimeEnv(root, join(root, "profile"), "14222", {
@@ -238,6 +325,7 @@ test("only explicit launcher overrides survive inherited Ramulus environment key
     RAMULUS_COMPUTER_AUTOSTART: "1",
     RAMULUS_DESKTOP_BROWSER_BRIDGE_TOKEN: "other",
     RAMULUS_BUILD_SHA: "b".repeat(40),
+    RAMULUS_PLUGIN_PREVIEW: "1",
     RAMULUS_HOST_LISTEN: "0.0.0.0",
     RAMULUS_HOST_URL: "http://example.invalid",
     RAMULUS_RELAY_URL: "wss://example.invalid",
@@ -261,6 +349,7 @@ test("only explicit launcher overrides survive inherited Ramulus environment key
     "RAMULUS_DESKTOP_BROWSER_BRIDGE_TOKEN",
     "RAMULUS_RELAY_URL",
     "RAMULUS_BUILD_SHA",
+    "RAMULUS_PLUGIN_PREVIEW",
     "RAMULUS_CLI_ENTRY",
     "RAMULUS_AGENT_TOKEN",
     "RAMULUS_HOST_SOCKET",
@@ -268,6 +357,49 @@ test("only explicit launcher overrides survive inherited Ramulus environment key
     "RAMULUS_HOST_DEV",
   ]) {
     assert.equal(Object.hasOwn(env, key), false);
+  }
+});
+
+test("only an explicit private plugin trial isolates the vault, services and native sync", (t) => {
+  const root = fixture(t);
+  const home = join(root, "profile");
+  const inherited = {
+    RAMULUS_VAULT_FILE_ONLY: "1",
+    RAMULUS_OFFICIAL_RELAY_DISABLED: "1",
+    RAMULUS_PTY_HOLDER: "off",
+    RAMULUS_AGENT_HOLDER: "off",
+    RAMULUS_NATIVE_SYNC_HOME: "outside",
+    RAMULUS_SHELL_ENV_CACHE: "0",
+  };
+  const launch = (privatePlugins, env) => runtimeEnv(root, home, "14222", env, "1.2.3", undefined, privatePlugins);
+  const marked = { ...inherited, RAMULUS_PLUGIN_TRIAL: "1" };
+  for (const env of [
+    launch(false, marked),
+    launch("true", marked),
+    launch(true, inherited),
+    launch(true, { ...inherited, RAMULUS_PLUGIN_TRIAL: "true" }),
+  ]) {
+    for (const key of Object.keys(marked)) assert.equal(Object.hasOwn(env, key), false, key);
+  }
+  const trial = launch(true, {
+    RAMULUS_PLUGIN_TRIAL: "1",
+    RAMULUS_NATIVE_SYNC_HOME: "outside",
+    RAMULUS_VAULT_KEY_FILE: "outside",
+    RAMULUS_AGENT_TOKEN: "outside",
+    RAMULUS_COMPUTER_AUTOSTART: "1",
+    RAMULUS_AGENT_HOLDER: "auto",
+    RAMULUS_PTY_HOLDER: "auto",
+  });
+  assert.equal(trial.RAMULUS_VAULT_FILE_ONLY, "1");
+  assert.equal(trial.RAMULUS_OFFICIAL_RELAY_DISABLED, "1");
+  assert.equal(trial.RAMULUS_PTY_HOLDER, "off");
+  assert.equal(trial.RAMULUS_AGENT_HOLDER, "off");
+  assert.equal(trial.RAMULUS_NATIVE_SYNC_HOME, home);
+  assert.equal(trial.RAMULUS_SHELL_ENV_CACHE, "0");
+  assert.equal(trial.RAMULUS_SKIP_SHELL_ENV, "1");
+  assert.equal(trial.RAMULUS_COMPUTER_AUTOSTART, "0");
+  for (const key of ["RAMULUS_PLUGIN_TRIAL", "RAMULUS_VAULT_KEY_FILE", "RAMULUS_AGENT_TOKEN"]) {
+    assert.equal(Object.hasOwn(trial, key), false);
   }
 });
 

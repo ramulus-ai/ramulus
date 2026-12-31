@@ -211,7 +211,7 @@ export async function watchDraft({
   let saved = 0;
   let folder: DraftFiles;
   try {
-    folder = new DraftFiles(join(resolveRamulusPaths(env).cliDir, "plugin-drafts"), paths, initial);
+    folder = new DraftFiles(join(resolveRamulusPaths(env, undefined, "cli").cliDir, "plugin-drafts"), paths, initial);
   } catch {
     throw invalid();
   }

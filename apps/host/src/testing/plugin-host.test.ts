@@ -23,9 +23,10 @@ it.each(["missing runner", "failed qualification", "missing connector", "ready"]
       return { createGithubDrafts: drafts };
     });
     const main = vi.fn();
+    const qualify = vi.fn(async () => (condition === "failed qualification" ? undefined : runtime));
     vi.doMock("../plugins/quickjs-runner.ts", () => {
       if (condition === "missing runner") throw Error("private fixture detail");
-      return { qualifyDarwinScriptRuntime: async () => (condition === "failed qualification" ? undefined : runtime) };
+      return { qualifyDarwinScriptRuntime: qualify };
     });
     vi.doMock("../plugins/github-drafts.ts", connector);
     vi.doMock("../plugins/magpie-review.ts", () => ({ createMagpieReviews: reviews }));
@@ -43,7 +44,12 @@ it.each(["missing runner", "failed qualification", "missing connector", "ready"]
       process.argv = argv;
     }
     const ready = condition === "ready" || condition === "missing connector";
-    expect(main).toHaveBeenCalledExactlyOnceWith(
+    expect(main).toHaveBeenCalledExactlyOnceWith({ loadPrivatePlugins: expect.any(Function) });
+    expect(qualify).not.toHaveBeenCalled();
+    expect(connector).not.toHaveBeenCalled();
+    expect(warning).not.toHaveBeenCalled();
+    const adapters = await main.mock.calls[0]![0].loadPrivatePlugins(new AbortController().signal);
+    expect(adapters).toEqual(
       ready
         ? {
             pluginScripts: runtime,
@@ -53,11 +59,11 @@ it.each(["missing runner", "failed qualification", "missing connector", "ready"]
             ...(condition === "ready" ? { pluginDrafts: drafts } : {}),
             pluginModels: expect.any(Function),
           }
-        : {},
+        : undefined,
     );
     if (ready) {
       const vault = {};
-      main.mock.calls[0]![0].pluginModels(vault);
+      adapters.pluginModels(vault);
       expect(reviews).toHaveBeenCalledExactlyOnceWith(vault, undefined);
     }
     if (condition === "ready") expect(warning).not.toHaveBeenCalled();

@@ -8,52 +8,65 @@ import { allowsStagedSource, safePluginText } from "./source-policy.ts";
 
 const execute = promisify(execFile);
 const sha = /^[0-9a-f]{40}$/;
+export async function readGitBytes(root: string, signal: AbortSignal, args: string[], input?: string) {
+  signal.throwIfAborted();
+  try {
+    const { stdout } = await hostGitLimiter.run(() => {
+      const result = execute(
+        "git",
+        [
+          "--no-pager",
+          "--no-optional-locks",
+          "--no-replace-objects",
+          "--literal-pathspecs",
+          "-c",
+          "protocol.allow=never",
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "core.attributesFile=/dev/null",
+          "-c",
+          "core.quotePath=false",
+          "-c",
+          "submodule.recurse=false",
+          "-c",
+          "diff.noprefix=false",
+          ...args,
+        ],
+        {
+          env: {
+            PATH: "/usr/bin:/bin",
+            LANG: "C",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_NO_LAZY_FETCH: "1",
+            GIT_ATTR_NOSYSTEM: "1",
+          },
+          cwd: root,
+          encoding: "buffer",
+          maxBuffer: input ? 1024 * 1024 : 65536,
+          timeout: 3500,
+          signal,
+        },
+      );
+      if (input) {
+        result.child.stdin?.on("error", () => {});
+        result.child.stdin?.end(input);
+      }
+      return result;
+    }, signal);
+    return stdout;
+  } catch {
+    reject("scope_changed");
+  }
+}
 function reader(root: string, signal: AbortSignal) {
   return async (...args: string[]) => {
-    signal.throwIfAborted();
+    const bytes = await readGitBytes(root, signal, args);
     try {
-      const { stdout } = await hostGitLimiter.run(
-        () =>
-          execute(
-            "git",
-            [
-              "--no-pager",
-              "--no-optional-locks",
-              "--no-replace-objects",
-              "--literal-pathspecs",
-              "-c",
-              "protocol.allow=never",
-              "-c",
-              "core.fsmonitor=false",
-              "-c",
-              "core.attributesFile=/dev/null",
-              "-c",
-              "core.quotePath=false",
-              "-c",
-              "submodule.recurse=false",
-              "-c",
-              "diff.noprefix=false",
-              ...args,
-            ],
-            {
-              env: {
-                PATH: "/usr/bin:/bin",
-                LANG: "C",
-                GIT_CONFIG_GLOBAL: "/dev/null",
-                GIT_CONFIG_NOSYSTEM: "1",
-                GIT_NO_LAZY_FETCH: "1",
-                GIT_ATTR_NOSYSTEM: "1",
-              },
-              cwd: root,
-              encoding: "buffer",
-              maxBuffer: 65536,
-              timeout: 3500,
-              signal,
-            },
-          ),
-        signal,
-      );
-      return new TextDecoder("utf-8", { fatal: true }).decode(stdout);
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     } catch {
       reject("scope_changed");
     }
@@ -80,16 +93,27 @@ export async function localBranch(root: string, signal: AbortSignal) {
   return result.data;
 }
 
-// Only already-pushed commits are eligible. No index, worktree content,
+export async function localBase(root: string, base: string, signal: AbortSignal) {
+  const read = reader(root, signal);
+  const commit = (
+    await read("rev-parse", "--verify", "--end-of-options", `refs/remotes/origin/${base}^{commit}`)
+  ).trim();
+  if (!sha.test(commit)) reject("scope_changed");
+  return commit;
+}
+
+// Compare only local objects. No index, worktree content,
 // external diff programs, checkout filters or project build steps.
-export async function localComparison(root: string, r: PluginPullRequest, signal: AbortSignal) {
+export async function localComparison(
+  root: string,
+  r: Pick<PluginPullRequest, "repo" | "head" | "headSha" | "base">,
+  signal: AbortSignal,
+) {
   const target = await localBranch(root, signal);
   if (!matchBranch(target, r)) reject("scope_changed");
   const read = reader(root, signal);
-  const baseSha = (
-    await read("rev-parse", "--verify", "--end-of-options", `refs/remotes/origin/${r.base}^{commit}`)
-  ).trim();
-  if (!sha.test(baseSha) || baseSha === target.headSha) reject("scope_changed");
+  const baseSha = await localBase(root, r.base, signal);
+  if (baseSha === target.headSha) reject("scope_changed");
   const mergeBase = (await read("merge-base", "--all", baseSha, target.headSha)).trim();
   if (!sha.test(mergeBase) || mergeBase === target.headSha) reject("scope_changed");
   if ((await read("rev-parse", "--is-shallow-repository")).trim() !== "false") reject("scope_changed");

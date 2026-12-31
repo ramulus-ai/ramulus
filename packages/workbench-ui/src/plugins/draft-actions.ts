@@ -1,6 +1,58 @@
-import type { PluginActivity, PluginDraft } from "@ramulus/core";
+import type { PluginActivity, PluginDraft, PluginProposal } from "@ramulus/core";
 
 export type DraftActionChoice = { revision: number; digest: string; actions: string[] };
+
+/** Undo keeps the installation. Resume only the approved text action shown
+ * in this card. A different selection or version needs the normal review. */
+export function canResumeText(draft: PluginDraft, item: NonNullable<PluginActivity["installation"]>) {
+  return (
+    item.status === "disabled" &&
+    item.entry === "script" &&
+    item.origin === "private" &&
+    !item.dataLocked &&
+    !item.unavailable &&
+    !item.view &&
+    item.installationId === draft.draftId &&
+    item.workspaceId === draft.workspaceId &&
+    item.digest === draft.previewDigest &&
+    draft.status === "ready" &&
+    draft.revision === draft.previewRevision &&
+    draft.textActions?.some((action) => action.actionId === draft.previewAction) === true &&
+    draft.scriptActions?.length === 1 &&
+    draft.scriptActions[0] === draft.previewAction &&
+    draft.actionPermissions?.length === 1 &&
+    draft.actionPermissions[0]?.id === draft.previewAction &&
+    draft.actionPermissions[0]?.uses.length === 0 &&
+    item.actions.length === 1 &&
+    item.actions[0] === draft.previewAction
+  );
+}
+
+/** The reviewed Install button is the confirmation for a new, permission-free
+ * text action. Still require the Host proposal, prepare and activate steps. */
+export function inlineInstall(draft: PluginDraft, proposal: PluginProposal) {
+  return (
+    proposal.workspaceId === draft.workspaceId &&
+    proposal.draftId === draft.draftId &&
+    proposal.revision === draft.revision &&
+    proposal.revision === draft.previewRevision &&
+    proposal.digest === draft.previewDigest &&
+    proposal.expectedGeneration === 0 &&
+    proposal.source === "sample" &&
+    proposal.entry === "script" &&
+    proposal.requestedActions.length === 1 &&
+    proposal.requestedActions[0] === draft.previewAction &&
+    proposal.capabilities?.length === 0 &&
+    proposal.actionPermissions?.length === 1 &&
+    proposal.actionPermissions[0]?.id === draft.previewAction &&
+    proposal.actionPermissions[0]?.uses.length === 0 &&
+    proposal.retainedBytes === undefined &&
+    !proposal.stateChange &&
+    !proposal.stateKeys &&
+    !proposal.stateConflict &&
+    !proposal.systemReview
+  );
+}
 
 function sameSelection(a: string[], b: string[]) {
   return a.length === b.length && a.every((id) => b.includes(id));

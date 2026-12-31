@@ -43,7 +43,8 @@ import { useWindowForeground } from "../model/window-foreground.ts";
 import { useWorkspaceFiles, WorkspaceFileLookupContext, workspaceReferencePaths } from "../model/workspace-files.ts";
 import { storeBuild } from "../plugins/channel.ts";
 import { PluginActivityCard } from "../plugins/PluginActivityCard.tsx";
-import { useChangePlugins } from "../plugins/WorkspacePlugins.tsx";
+import { replyAction } from "../plugins/ReplyPlugins.tsx";
+import { usePluginLaunchers } from "../plugins/WorkspacePlugins.tsx";
 import { createQuickEncryptedShare, isCloudShareSignedIn } from "../settings/quick-encrypted-share.ts";
 import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
 import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
@@ -233,6 +234,14 @@ function resolveEntryIdForTurn(entries: readonly Entry[], items: readonly Item[]
     if (entries.some((e) => entryHasItemId(e, it.id))) return it.id;
   }
   return null;
+}
+
+// Plugin previews and other cards can have their own textareas before the reply dock.
+function focusReplyEditor(scroll: { current: HTMLElement | null }) {
+  requestAnimationFrame(() => {
+    const dock = scroll.current?.closest(".conv")?.querySelector(".dock");
+    (dock?.querySelector<HTMLElement>(".composer-editor") ?? dock?.querySelector("textarea"))?.focus();
+  });
 }
 
 function matchesNeedle(text: string, lowNeedle: string): boolean {
@@ -1585,15 +1594,20 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           comp: { ...s.comp, [target]: { ...composerOf(s, target), mode: "agent" } },
         };
       });
-      requestAnimationFrame(() =>
-        scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
-      );
+      focusReplyEditor(scrollRef);
     },
     [agentId, api, scrollRef, t, target],
   );
 
   const wsId = agent?.workspaceId ?? "";
-  const openChangePlugins = useChangePlugins(wsId || null);
+  const { openChangePlugins, target: pluginTarget } = usePluginLaunchers(wsId || null);
+  const textForReply = useMemo(
+    () =>
+      !storeBuild && pluginTarget?.online && pluginTarget.operator
+        ? replyAction(api, pluginTarget, agentId, t)
+        : undefined,
+    [api, pluginTarget, agentId, t],
+  );
   const [fileLookupWorkspace, setFileLookupWorkspace] = useState<string | null>(null);
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
@@ -3020,6 +3034,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 paneId,
               });
             },
+            textForReply,
             ...(openChangePlugins
               ? { reviewChanges: (paths: string[]) => openChangePlugins("conversation.result", paths) }
               : {}),
@@ -3080,9 +3095,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 },
               }));
               api.overlays.toast(`${t("media.lightbox.quote")}: ${att.name}`);
-              requestAnimationFrame(() =>
-                scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
-              );
+              focusReplyEditor(scrollRef);
             },
             answerPermission: (item: ItemOf<"permission_request">, optionId: string) => {
               if (!canQueueAnswer) return;
@@ -3205,21 +3218,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 const next = opts?.append && cur.trim() ? `${cur}\n\n${cleaned}` : cleaned;
                 return { drafts: { ...s.drafts, [target]: next } };
               });
-              requestAnimationFrame(() =>
-                scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
-              );
+              focusReplyEditor(scrollRef);
             },
             sendComposer: (text) => {
               const cleaned = text.trim();
               if (!cleaned) return;
               if (!canRun || agentRef.current?.archived || ws?.archived) {
                 api.ui.getState().set((s) => ({ drafts: { ...s.drafts, [target]: cleaned } }));
-                requestAnimationFrame(() =>
-                  scrollRef.current
-                    ?.closest(".conv")
-                    ?.querySelector<HTMLElement>(".composer-editor, textarea")
-                    ?.focus(),
-                );
+                focusReplyEditor(scrollRef);
                 return;
               }
               const commandId = newId("cmd");
@@ -3269,9 +3275,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 const next = cur.trim() ? `${cur}\n\n${quoted}\n\n` : `${quoted}\n\n`;
                 return { drafts: { ...s.drafts, [target]: next } };
               });
-              requestAnimationFrame(() =>
-                scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
-              );
+              focusReplyEditor(scrollRef);
             },
             onLink: (href) => {
               openWorkspaceFileLink(api, {
@@ -3421,6 +3425,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       openAuthSwitcherForRetry,
       openLibrary,
       openChangePlugins,
+      textForReply,
       openModelPicker,
       openSystemSettings,
       authBillingUrl,
@@ -4233,6 +4238,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             });
           }
         }
+        if (msgItem?.kind === "agent_message" && msgItem.turnId === msgTurnId) {
+          const run = textForReply?.(msgItem);
+          if (run) items.push({ label: t("plugins.forText"), icon: "puzzle", run });
+        }
         if (openChangePlugins && msgItem?.kind === "agent_message" && msgItem.turnId === msgTurnId) {
           const changes = api.host
             .getState()
@@ -4284,6 +4293,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       canSwitchConvAuth,
       convAuth,
       openChangePlugins,
+      textForReply,
       copyContextUpToTurn,
       exec,
       forkFromTurn,
@@ -5275,7 +5285,24 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               </WorkspaceFileLookupContext.Provider>
             ) : null}
             {!storeBuild && !conv?.hasNewer && convReady ? (
-              <PluginActivityCard workspaceId={wsId} agentId={agent.id} />
+              <PluginActivityCard
+                workspaceId={wsId}
+                agentId={agent.id}
+                writing={live && agent.state === "running"}
+                followUp={
+                  canRun &&
+                  !agent.archived &&
+                  !ws?.archived &&
+                  agent.permissionMode !== "read-only" &&
+                  actions?.fillComposer
+                    ? (prompt) => {
+                        if (!api.ui.getState().drafts[target]?.includes(prompt))
+                          actions.fillComposer?.(prompt, { append: true });
+                        focusComposerForTarget(api, target);
+                      }
+                    : undefined
+                }
+              />
             ) : null}
             {historyRecovery}
           </div>
@@ -5366,6 +5393,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           containerRef={stageRef}
           scrollRef={scrollRef}
           surface="conversation"
+          textForReply={textForReply}
           disabled={agentArchived || isNativeSubagent}
           onAddToChat={handleSelectionAddToChat}
           onAskInFork={!agentArchived && !isNativeSubagent ? handleSelectionAskInFork : undefined}

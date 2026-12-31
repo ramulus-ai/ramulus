@@ -1188,6 +1188,7 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                 global_kill_switch: true,
                 ai_vision_tap: true,
                 scoped_vision_frames: true,
+                focused_window: cfg!(target_os = "macos"),
                 ax_prune_v2: true,
             },
         }
@@ -1244,6 +1245,40 @@ impl IpcV2Backend for DaemonIpcV2Backend {
     async fn permissions_request(&self) -> Result<PermissionsStatusResult, RpcError> {
         let _ = self.sdk.invoke_raw("check_permissions", json!({})).await;
         Ok(self.permissions_status().await)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn focused_window(
+        &self,
+        pid: i32,
+        window_id: u32,
+    ) -> Result<Option<ramulus_computer_core::ipc_v2::FocusedWindow>, RpcError> {
+        use ramulus_computer_core::ipc_v2::FocusedWindow;
+        let geometry_epoch = self.epoch.load(Ordering::Acquire);
+        let privacy = self.blackout_changed_us.load(Ordering::Acquire);
+        let cfg = self.blackout_masker.config();
+        if privacy == 0 || (cfg.is_active() && !cfg.custom_rects.is_empty()) {
+            return Ok(None);
+        }
+        let observed = tokio::task::spawn_blocking(move || {
+            ramulus_computer_macos::windows::focused_window_size(pid, window_id, &cfg.blocked_apps)
+        })
+        .await
+        .ok()
+        .flatten();
+        if self.epoch.load(Ordering::Acquire) != geometry_epoch
+            || self.blackout_changed_us.load(Ordering::Acquire) != privacy
+        {
+            return Ok(None);
+        }
+        Ok(observed.map(|(app_name, width, height)| FocusedWindow {
+            pid,
+            window_id,
+            app_name,
+            geometry_epoch,
+            width,
+            height,
+        }))
     }
 
     async fn targets_list(&self) -> Result<Vec<TargetSummary>, RpcError> {

@@ -1,22 +1,40 @@
-import { type PluginDraft, type PluginEditingBase, pluginSourceLimits } from "@ramulus/core";
+import {
+  type PluginDraft,
+  pluginSourceChanges,
+  pluginSourceEntry,
+  pluginSourceLimits,
+  verifyPluginBundle,
+} from "@ramulus/core";
+import { formatList } from "@ramulus/i18n/runtime";
 import { type ComponentType, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { resolveShortcutEvent } from "../state/shortcuts.ts";
 import { useShortcutChord, useUi } from "../state/ui-store.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { useOverlays } from "../ui/overlays.tsx";
 import type { EditorInput } from "./CodeEditor.tsx";
+import { hashSource } from "./community-files.ts";
 import { type PluginTarget, sendPlugin, usePluginMutation } from "./connection.ts";
+import { DraftFiles } from "./DraftFiles.tsx";
+import { cacheKey, forgetEditor, hasUnsavedSource, localEdits } from "./draft-edits.ts";
 import { PackageUpdate } from "./PackageUpdate.tsx";
 import { PluginDiff } from "./PluginDiff.tsx";
 import { PluginProblem } from "./PluginView.tsx";
+import { SourceProvenance } from "./SourceProvenance.tsx";
+import { compareSources, type Review, ReviewChanges } from "./SourceReview.tsx";
 import { ComparePluginFile, ExportSource } from "./SourceTransfer.tsx";
+import { type SourceEditor as Editor, editorText, fileText, sourcePosition } from "./source-editor.ts";
 import {
-  type SourceEditor as Editor,
-  editorText,
-  fileText,
-  savedSourceEditor,
-  sourcePosition,
-} from "./source-editor.ts";
+  changedFile,
+  forkProject,
+  included,
+  prepareProject,
+  type SourceFile,
+  type SourceProject,
+  savedProject,
+  selectSource,
+  sourceProject,
+} from "./source-project.ts";
 
 function SourceExcerpt({ text, problem, onLocated }: { text: string } & Pick<EditorInput, "problem" | "onLocated">) {
   const mark = useRef<HTMLSpanElement>(null);
@@ -110,33 +128,12 @@ function DraftEditor({ path, value, disabled, problem, change, onLocated }: Omit
   );
 }
 
-type ExpectedSource = Pick<PluginEditingBase, "hostId" | "dataEpoch"> & { sourceDigest: string };
-// Keep unsaved private edits only in the current authenticated UI session.
-// A reopened editor must still obtain the draft from the Host first.
-const edits = new WeakMap<AbortSignal, Map<string, Editor>>();
-function localEdits(target: PluginTarget) {
-  const { editingSession: session } = target;
-  let cache = edits.get(session);
-  if (!cache) {
-    cache = new Map();
-    if (!session.aborted) {
-      edits.set(session, cache);
-      session.addEventListener("abort", () => edits.delete(session), { once: true });
-    }
-  }
-  return cache;
-}
-const cacheKey = (target: PluginTarget, id: string) => JSON.stringify([target.id, id]);
-export function hasUnsavedSource(target: PluginTarget, id: string) {
-  const edit = edits.get(target.editingSession)?.get(cacheKey(target, id));
-  return !!edit && edit.text !== edit.original;
-}
-export function forgetEditor(target: PluginTarget, id: string) {
-  edits.get(target.editingSession)?.delete(cacheKey(target, id));
-}
+export { forgetEditor, hasUnsavedSource } from "./draft-edits.ts";
+
 type Props = {
   target: PluginTarget;
   draft: PluginDraft;
+  askAgent?: ((draft: PluginDraft) => void) | undefined;
   offline: boolean;
   refresh: () => void;
   openCopy?: ((id: string) => void) | undefined;
@@ -144,24 +141,25 @@ type Props = {
   copyToLibrary?: ((id: string) => void) | undefined;
 };
 
-export async function saveSource(
-  target: PluginTarget,
-  draftId: string,
-  baseRevision: number,
-  path: string,
-  text: string,
-  base?: ExpectedSource,
-) {
-  if (new TextEncoder().encode(text).length > pluginSourceLimits.fileBytes) throw new Error("quota_exceeded");
-  const { workspaceId, api } = target;
-  target.session.throwIfAborted();
-  const { blobId } = await api.upload(workspaceId, draftId, text);
+/** A starter is one revision. Never build a table before its companion page is available. */
+export async function saveStarter(target: PluginTarget, draftId: string, sources: { path: string; text: string }[]) {
+  const { workspaceId, session, api } = target;
+  session.throwIfAborted();
+  const encoder = new TextEncoder();
+  if (sources.some(({ text }) => encoder.encode(text).length > pluginSourceLimits.fileBytes))
+    throw new Error("quota_exceeded");
+  const files = await Promise.all(
+    sources.map(async ({ path, text }) => {
+      const { blobId } = await api.upload(workspaceId, draftId, text, session);
+      return { path, blobId };
+    }),
+  );
+  session.throwIfAborted();
   return sendPlugin(target, "plugin.draft.checkpoint", {
     workspaceId,
     draftId,
-    baseRevision,
-    ...(base ? { editingBase: base } : {}),
-    files: [{ path, blobId }],
+    baseRevision: 0,
+    files,
     deletes: [],
   });
 }
@@ -225,37 +223,58 @@ function CompareDraft({
   );
 }
 
-export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, refresh }: Props) {
+export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, askAgent, refresh }: Props) {
   const t = useT(),
     locale = useLocale();
   const { workspaceId, api } = target;
   const { revision, draftId, files } = draft;
   const { perform, busy, failure } = usePluginMutation();
-  const [editor, setEditor] = useState<Editor | null>(() =>
+  const overlays = useOverlays();
+  // Reads belong to this view. A checkpoint can outlive it, but must never
+  // clear a newer buffer or navigate away from a reopened draft.
+  const lifetime = useRef<AbortSignal | null>(null);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller.signal;
+    return () => controller.abort();
+  }, []);
+  const active = () => !lifetime.current?.aborted && !target.editingSession.aborted && !target.session.aborted;
+  const [working, setWorking] = useState<SourceProject | null>(() =>
     openCopy ? (localEdits(target).get(cacheKey(target, draftId)) ?? null) : null,
   );
-  const [expanded, setExpanded] = useState(!!editor);
+  const [expanded, setExpanded] = useState(!!working);
   const [jump, setJump] = useState<{ key: string; opening: boolean } | null>(null);
   const [history, setHistory] = useState<number | null>(null);
+  const [restore, setRestore] = useState<{ key: string; review: Review }>();
   const retained = draft.retainedRevisions;
   const compared = history && (!retained || retained.includes(history)) ? history : revision - 1;
   const [prior, setPrior] = useState<{ revision: number; files: PluginDraft["files"] } | null>(null);
   const [failed, setFailed] = useState(false);
   const previous = prior?.revision === compared ? prior.files : [];
-  const dirty = !!editor && editor.text !== editor.original;
-  const restored = !!editor && editor.file.revision === revision && editor.file.digest !== draft.sourceDigest;
+  const dirty = !!working?.files.some(changedFile);
+  const restored =
+    !!working &&
+    (working.revision > revision ||
+      (working.revision === revision && working.digest !== draft.sourceDigest) ||
+      (working.revision < revision && !!retained && !retained.includes(working.revision)));
   const [savingInPlace, setSavingInPlace] = useState(false);
+  const [uploading, setUploading] = useState<{ done: number; total: number } | null>(null);
   const [acknowledged, setAcknowledged] = useState<number | null>(null);
   // The receipt and the live projection can arrive in either order.
   const catchingUp = acknowledged !== null && acknowledged > revision;
   useEffect(() => {
     if (acknowledged !== null && revision >= acknowledged) setAcknowledged(null);
   }, [acknowledged, revision]);
-  const stale = !!editor && !savingInPlace && !catchingUp && (editor.file.revision !== revision || restored);
+  const outdated = !!working && !savingInPlace && !catchingUp && (working.revision !== revision || restored);
+  const stale = outdated && dirty;
+  const project = working && (!outdated || dirty) ? working : sourceProject(draft);
+  const ownsSnapshot = () => localEdits(target).get(cacheKey(target, draftId)) === project;
+  const selected = project.files.find((f) => f.path === project.active);
+  const editor = selected?.editor;
   const [features, setFeatures] = useState<readonly string[]>([]);
+  const needSupport = expanded || !!askAgent;
   useEffect(() => {
-    setFeatures([]);
-    if (!expanded || !target.operator || offline) return;
+    if (!needSupport || !target.operator || offline) return;
     const ctrl = new AbortController();
     const signal = AbortSignal.any([target.session, ctrl.signal]);
     void api.capabilities(signal).then(
@@ -267,8 +286,16 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
       () => {},
     );
     return () => ctrl.abort();
-  }, [expanded, offline, target.operator, target.session, api]);
+  }, [needSupport, offline, target.operator, target.session, api]);
   const conditional = features.includes("draft-watch") && !!target.sourceHost;
+  const canRestore =
+    !!openCopy && target.operator && conditional && !!draft.sourceDigest && features.includes("private-source-bundle");
+  const restoreKey = JSON.stringify([target.id, draftId, revision, draft.sourceDigest, compared]);
+  const review =
+    canRestore && restore?.key === restoreKey && !dirty && !offline && !catchingUp ? restore.review : undefined;
+  useEffect(() => {
+    if (!expanded || !review) setRestore(undefined);
+  }, [expanded, review]);
   const editPath = editor?.file.path;
   const version = (n: number) => t("plugins.revision", { n: n.toLocaleString(locale) });
   useEffect(() => {
@@ -287,33 +314,40 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
       });
     return () => ctrl.abort();
   }, [expanded, offline, revision, api, workspaceId, draftId, failed, compared]);
-  const open = (path: string) =>
+  const open = (row: SourceFile) =>
     void perform(async () => {
-      const read = async (n: number) => {
-        const snapshot = await api.revision(workspaceId, draftId, n, path, target.session);
-        const expected = (n === revision ? files : previous).find((f) => f.path === path)?.blobId;
+      if (row.editor) {
+        remember(selectSource(project, row));
+        return;
+      }
+      const view = lifetime.current;
+      if (!view) return;
+      const signal = AbortSignal.any([view, target.session]);
+      const read = async (n: number, file: { path: string; blobId: string }) => {
+        const snapshot = await api.revision(workspaceId, draftId, n, file.path, signal);
+        signal.throwIfAborted();
         if (
           snapshot.revision !== n ||
-          !expected ||
           snapshot.source === undefined ||
-          !snapshot.files.some((f) => f.path === path && f.blobId === expected)
+          !snapshot.files.some((f) => f.path === file.path && f.blobId === file.blobId)
         )
           throw Error("scope_changed");
         return snapshot.source;
       };
-      const deleted = !files.some((f) => f.path === path);
+      const priorFile = previous.find((f) => f.path === row.path);
       const [original, priorText] = await Promise.all([
-        deleted ? "" : read(revision),
-        previous.some((f) => f.path === path) ? read(compared) : null,
+        row.origin ? read(project.revision, row.origin) : "",
+        priorFile ? read(compared, priorFile) : null,
       ]);
-      setEditor({
-        file: { revision, path, digest: draft.sourceDigest },
+      const editor: Editor = {
+        file: { revision: project.revision, path: row.path, digest: project.digest },
         original,
         previous: priorText,
         compared,
-        deleted,
+        deleted: !row.origin,
         text: original,
-      });
+      };
+      remember(selectSource(project, { ...row, editor }));
     });
   const diagnostic = draft.diagnostic;
   const path = diagnostic?.file;
@@ -338,7 +372,10 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
   const onLocated = problem && jump && jump.key === destination ? () => setJump(null) : undefined;
   // Reuse the file picker’s comparison snapshot. Only an explicit click may
   // move the caret. A newer checkpoint or local keystroke cancels the request.
-  const reveal = useEffectEvent(open);
+  const reveal = useEffectEvent((path: string) => {
+    const row = project.files.find((f) => f.path === path);
+    if (row) open(row);
+  });
   const comparisonReady = revision <= 1 || prior?.revision === compared;
   useEffect(() => {
     if (!jump) return;
@@ -359,30 +396,21 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
   const shortcuts = useUi((state) => state.prefs.shortcuts);
   const saveKbd = useShortcutChord("file-save");
   const composing = useRef(false);
-  const remember = (next: Editor) => {
-    if (target.editingSession.aborted || target.session.aborted) return;
-    if (next.text === next.original && !savingInPlace) forgetEditor(target, draftId);
-    else {
-      const cache = localEdits(target);
-      const key = cacheKey(target, draftId);
-      if (!cache.has(key) && cache.size >= 16) {
-        const first = cache.keys().next().value;
-        if (first) cache.delete(first);
-      }
-      cache.set(key, next);
-    }
-    setEditor(next);
+  const pendingInput = useRef<SourceProject | null>(null);
+  const remember = (next: SourceProject) => {
+    if (!active()) return;
+    if (savingInPlace) pendingInput.current = next;
+    if (!next.files.some(changedFile) && !savingInPlace) forgetEditor(target, draftId);
+    else localEdits(target).set(cacheKey(target, draftId), next);
+    setWorking(next);
   };
   const save = (copy: boolean, stay = false) =>
     void perform(async () => {
-      if (!editor || !openCopy || restored) return;
-      const { file, text } = editor;
+      if (!dirty || !openCopy || restored || catchingUp || offline) return;
       const expected =
-        conditional && target.sourceHost && file.digest
-          ? { ...target.sourceHost, sourceDigest: file.digest }
-          : undefined;
+        target.sourceHost && project.digest ? { ...target.sourceHost, sourceDigest: project.digest } : undefined;
       let id = draftId;
-      let base = file.revision;
+      let base = project.revision;
       if (copy) {
         const fork = await sendPlugin(target, "plugin.draft.fork", {
           workspaceId,
@@ -390,59 +418,111 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
           revision: base,
           title: draft.title,
         });
-        if (!fork.draftId) throw Error("outcome_unknown");
+        if (
+          !fork.draftId ||
+          fork.draftId === id ||
+          fork.revision !== "1" ||
+          (expected && fork.sourceDigest !== expected.sourceDigest)
+        )
+          throw Error("outcome_unknown");
         id = fork.draftId;
-        base = Number(fork.revision);
+        base = 1;
       }
-      const inPlace = stay && !!expected && !copy;
+      // Only submitted paths can receive edits while rebasing the receipt.
+      const inPlace = stay && !!expected && !copy && !!selected && included(selected);
       if (inPlace) setSavingInPlace(true);
       try {
-        const receipt = await saveSource(target, id, base, file.path, text, expected);
+        const { after, changes } = await prepareProject(
+          project,
+          (text) => {
+            target.session.throwIfAborted();
+            return api.upload(workspaceId, id, text, target.session);
+          },
+          (done, total) => setUploading({ done, total }),
+        );
+        const receipt = await sendPlugin(target, "plugin.draft.checkpoint", {
+          workspaceId,
+          draftId: id,
+          baseRevision: base,
+          ...(expected ? { editingBase: expected } : {}),
+          ...changes,
+        });
+        if (
+          receipt.draftId !== id ||
+          receipt.revision !== String(base + 1) ||
+          (expected && !/^[a-f0-9]{64}$/.test(receipt.sourceDigest ?? ""))
+        )
+          throw Error("outcome_unknown");
         if (inPlace) {
           // A shortcut saves only the submitted snapshot. Rebase any later
           // typing (even an undo to the original) on the confirmed revision.
           const current = localEdits(target).get(cacheKey(target, id));
-          if (current?.file === editor.file) {
-            const next = savedSourceEditor(editor, current, id, receipt);
-            if (next.original === next.text) forgetEditor(target, id);
+          // Rebase our own input even after leaving, never a new editor's buffer.
+          if (current && (current === project || current === pendingInput.current)) {
+            const next = savedProject(project, current, after, id, receipt);
+            if (!next.files.some(changedFile)) forgetEditor(target, id);
             else localEdits(target).set(cacheKey(target, id), next);
-            setEditor(next);
-            setAcknowledged(next.file.revision);
+            if (active()) setWorking(next);
           }
+          if (!active()) return;
+          setAcknowledged(base + 1);
           setHistory(null);
           refresh();
           return;
         }
       } catch (error) {
-        // The fork already exists. Keep the user's pending text attached to
-        // that identity so a retry cannot create another copy.
-        if (copy && !target.editingSession.aborted && !target.session.aborted) {
-          const pending = { ...editor, file: { ...file, revision: base }, previous: null, compared: 0 };
+        // A failed checkpoint must not cause a second fork on retry.
+        if (!active()) return;
+        if (copy && ownsSnapshot()) {
           forgetEditor(target, draftId);
-          localEdits(target).set(cacheKey(target, id), pending);
+          localEdits(target).set(cacheKey(target, id), forkProject(project, base));
           openCopy(id);
         }
         refresh();
         throw error;
       } finally {
-        if (inPlace) setSavingInPlace(false);
+        setUploading(null);
+        if (inPlace) {
+          pendingInput.current = null;
+          setSavingInPlace(false);
+        }
       }
-      forgetEditor(target, draftId);
-      setEditor(null);
+      if (ownsSnapshot()) forgetEditor(target, draftId);
+      if (!active()) return;
+      setWorking(null);
       setHistory(null);
+      if (!copy) setAcknowledged(base + 1);
       refresh();
       if (copy) openCopy(id);
     });
   const change = (text: string) => {
-    if (!editor || !openCopy) return;
-    const next = { ...editor, text };
-    remember(next);
+    if (!editor || !openCopy || !selected || selected.removed) return;
+    remember(selectSource(project, { ...selected, editor: { ...editor, text } }));
+  };
+  const close = async () => {
+    const names = project.files.filter(changedFile).map((file) => file.path);
+    if (
+      names.length &&
+      !(await overlays.confirm({
+        title: t("file.unsavedCloseTitle"),
+        body:
+          names.length === 1
+            ? t("file.unsavedCloseOne", { path: names[0] ?? "" })
+            : t("file.unsavedCloseMany", { n: names.length, list: formatList(names.slice(0, 4), locale) }),
+        ok: t("file.discardAndClose"),
+        danger: true,
+      }))
+    )
+      return;
+    if (!active() || (dirty && !ownsSnapshot())) return;
+    if (dirty) forgetEditor(target, draftId);
+    setWorking(null);
   };
   const choose = (n: number) => {
     if (busy || dirty || n < 1 || n >= revision) return;
     setHistory(n === revision - 1 ? null : n);
     setFailed(false);
-    setEditor(null);
+    setWorking(null);
   };
   const copyRevision = (number: number) =>
     void perform(async () => {
@@ -455,21 +535,63 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
         title: draft.title,
       });
       if (!copy.draftId) throw Error("outcome_unknown");
-      show(copy.draftId);
+      if (active()) show(copy.draftId);
     });
-  const commitPackage = (save: () => Promise<void>) => {
+  const commitPackage = (save: () => Promise<string | undefined>) => {
     if (!openCopy || busy || dirty || catchingUp || stale || offline) return;
     void perform(async () => {
-      await save();
-      forgetEditor(target, draftId);
-      setEditor(null);
+      const copy = await save();
+      if (!active()) return;
+      if (copy) {
+        refresh();
+        openCopy(copy);
+        return;
+      }
+      setWorking(null);
       setHistory(null);
       setAcknowledged(revision + 1);
       refresh();
     });
   };
-  const removed = previous.filter((p) => !files.some((f) => f.path === p.path));
-  const paths = [...files, ...removed];
+  const inspectRevision = () =>
+    void perform(async () => {
+      if (hasUnsavedSource(target, draftId)) throw Error("draft_conflict");
+      const result = await compareSources(target, draft, async () => {
+        const bundle = await api.exportSource(workspaceId, draftId, compared, target.session);
+        await verifyPluginBundle(bundle, hashSource);
+        const diff = pluginSourceChanges(previous, bundle.files);
+        if (diff.files.length || diff.deletes.length) throw Error("draft_conflict");
+        return bundle;
+      });
+      if (active()) setRestore({ key: restoreKey, review: result });
+    });
+  const restoreRevision = (snapshot: Review) =>
+    commitPackage(async () => {
+      if (!target.sourceHost || hasUnsavedSource(target, draftId)) throw Error("draft_conflict");
+      // History belongs to this draft. Save one conditional edit using its
+      // existing blobs, preserving upstream identity and the running version.
+      setRestore(undefined);
+      const receipt = await sendPlugin(target, "plugin.draft.checkpoint", {
+        workspaceId,
+        draftId,
+        baseRevision: revision,
+        editingBase: { ...target.sourceHost, sourceDigest: snapshot.base.sourceDigest },
+        ...pluginSourceChanges(snapshot.base.files, snapshot.next.files),
+      });
+      if (
+        receipt.draftId !== draftId ||
+        receipt.revision !== String(revision + 1) ||
+        receipt.sourceDigest !== snapshot.next.sourceDigest
+      )
+        throw Error("outcome_unknown");
+      return undefined;
+    });
+  const currentFiles = project.files.filter(included);
+  const count = currentFiles.length;
+  const cannotRestore =
+    !!selected?.historical &&
+    !included(selected) &&
+    !pluginSourceEntry([...currentFiles.map((file) => file.path), selected.path]);
   return (
     <div className="plugin-stack">
       {path ? (
@@ -492,31 +614,54 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
           ) : null}
         </div>
       ) : null}
-      <button type="button" className="btn sm ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-        {t("plugins.source")} · {files.length.toLocaleString(locale)}
-      </button>
+      <div className="plugin-line">
+        {askAgent && draft.sourceDigest && features.includes("draft-agent-copy") ? (
+          <button
+            type="button"
+            className="btn sm"
+            disabled={offline || busy || dirty || stale || catchingUp}
+            onClick={() => !hasUnsavedSource(target, draftId) && askAgent(draft)}
+          >
+            {t("plugins.askAgent")}
+          </button>
+        ) : null}
+        <button type="button" className="btn sm ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {t("plugins.source")} · {count.toLocaleString(locale)}
+          {dirty && !expanded ? ` · ${t("file.unsaved")}` : ""}
+        </button>
+      </div>
       {expanded ? (
         <div className="plugin-stack">
+          <SourceProvenance
+            provenance={draft.provenance}
+            adapted={!!draft.sourceDigest && draft.sourceDigest !== draft.provenance?.sourceDigest}
+          />
           {copyToLibrary ? (
             <button type="button" className="btn sm" disabled={busy || offline} onClick={() => copyRevision(revision)}>
               {t("plugins.fork")} · {version(revision)}
             </button>
           ) : null}
-          {target.operator && features.includes("private-source-bundle") ? (
-            <>
-              <ExportSource target={target} draft={draft} disabled={offline || busy || dirty} />
+          {!review && target.operator && features.includes("private-source-bundle") ? (
+            <Disclosure summary={t("file.actions")} bodyClassName="plugin-stack">
+              <ExportSource
+                target={target}
+                draft={draft}
+                published={features.includes("registry-contribution")}
+                disabled={offline || busy || dirty || stale || catchingUp}
+              />
               {openCopy && conditional && revision > 0 ? (
                 <PackageUpdate
-                  key={JSON.stringify([target.id, draftId, revision, draft.sourceDigest])}
+                  key={JSON.stringify([target.id, draftId, revision, draft.sourceDigest, features])}
                   target={target}
                   draft={draft}
+                  features={features}
                   disabled={offline || busy || dirty || stale || catchingUp}
                   commit={commitPackage}
                 />
               ) : null}
-            </>
+            </Disclosure>
           ) : null}
-          {failed || failure ? (
+          {!offline && (failed || failure) ? (
             <PluginProblem
               reason={failure ?? "unavailable"}
               refresh={() => {
@@ -545,7 +690,17 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
                   />
                 ) : null}
               </div>
-              {openCopy || copyToLibrary ? (
+              {canRestore && !review ? (
+                <button
+                  type="button"
+                  className="btn xs"
+                  disabled={dirty || busy || offline || stale || catchingUp || !comparisonReady}
+                  onClick={inspectRevision}
+                >
+                  {t("plugins.restore")}
+                </button>
+              ) : null}
+              {!review && (openCopy || copyToLibrary) ? (
                 <button
                   className="btn xs"
                   type="button"
@@ -558,35 +713,29 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
               ) : null}
             </div>
           ) : null}
-          {paths.map((file) => {
-            const priorFile = previous.find((f) => f.path === file.path);
-            const mark =
-              revision > 1 && prior?.revision !== compared
-                ? ""
-                : removed.includes(file)
-                  ? "−"
-                  : !priorFile
-                    ? "+"
-                    : priorFile.blobId !== file.blobId
-                      ? "±"
-                      : "";
-            return (
-              <div className="plugin-line" key={file.path}>
-                <button
-                  type="button"
-                  className="btn xs ghost plugin-grow"
-                  disabled={offline || busy || catchingUp || dirty || (revision > 1 && prior?.revision !== compared)}
-                  onClick={() => open(file.path)}
-                >
-                  <bdi>
-                    {mark} {file.path}
-                  </bdi>
-                </button>
-                <code>{file.blobId.slice(0, 10)}</code>
-              </div>
-            );
-          })}
-          {editor ? (
+          {review ? (
+            <ReviewChanges
+              key={restoreKey}
+              target={target}
+              draft={draft}
+              review={review}
+              disabled={busy}
+              cancel={() => setRestore(undefined)}
+              commit={() => restoreRevision(review)}
+            />
+          ) : (
+            <DraftFiles
+              key={JSON.stringify([project.revision, project.digest])}
+              project={project}
+              previous={stale || !comparisonReady ? undefined : previous}
+              open={open}
+              update={remember}
+              manage={!!openCopy && conditional && !stale}
+              disabled={busy || catchingUp}
+              localOnly={offline || stale || (revision > 1 && prior?.revision !== compared)}
+            />
+          )}
+          {editor && !review ? (
             <div
               className="plugin-stack"
               onCompositionStartCapture={() => {
@@ -626,11 +775,19 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
                 {[
                   editPath,
                   version(editor.file.revision),
-                  savingInPlace ? t("file.saving") : dirty && t("file.unsaved"),
+                  uploading || savingInPlace ? t("file.saving") : dirty && t("file.unsaved"),
                 ]
                   .filter(Boolean)
                   .join(" · ")}
               </strong>
+              {uploading && uploading.total > 1 ? (
+                <div className="plugin-build-progress">
+                  <progress aria-label={t("file.saving")} max={uploading.total} value={uploading.done} />
+                  <span>
+                    {uploading.done.toLocaleString(locale)} / {uploading.total.toLocaleString(locale)}
+                  </span>
+                </div>
+              ) : null}
               {openCopy &&
               target.operator &&
               conditional &&
@@ -649,27 +806,13 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
                   edit={change}
                 />
               ) : null}
-              {editor.file.revision > 1 ? <PluginDiff before={editor.previous ?? ""} after={editor.original} /> : null}
-              {openCopy ? (
-                <DraftEditor
-                  key={`${editPath}/${editor.openedAt ?? editor.file.revision}`}
-                  path={editPath ?? editor.file.path}
-                  value={editorText(editor.text)}
-                  disabled={busy && !savingInPlace}
-                  change={(next) => change(fileText(editor.text, next, editor.original))}
-                  problem={problem}
-                  onLocated={onLocated}
-                />
-              ) : (
-                <SourceExcerpt text={editor.original} problem={problem} onLocated={onLocated} />
-              )}
-              {dirty ? (
-                <Disclosure summary={t("plugins.source")}>
-                  <PluginDiff before={editor.original} after={editor.text} />
+              {editor.file.revision > 1 && editor.compared > 0 && (editor.previous ?? "") !== editor.original ? (
+                <Disclosure summary={t("wt.compareFileWith", { branch: version(editor.compared) })}>
+                  <PluginDiff before={editor.previous ?? ""} after={editor.original} />
                 </Disclosure>
               ) : null}
               {offline && openCopy ? <span role="status">{t("file.offlineDraft")}</span> : null}
-              {stale && dirty ? (
+              {stale ? (
                 <>
                   <span className="plugin-warning" role="status">
                     {t(restored ? "plugins.restoredConflict" : "plugins.conflictingDraft")}
@@ -693,31 +836,60 @@ export function DraftSource({ target, draft, offline, openCopy, copyToLibrary, r
                     data-kbd={stale ? undefined : saveKbd}
                     onClick={() => save(stale)}
                   >
-                    {t(stale ? "plugins.fork" : "plugins.savePreview")}
+                    {t(
+                      stale
+                        ? "plugins.fork"
+                        : project.files.filter(changedFile).length > 1
+                          ? "plugins.saveProject"
+                          : "plugins.savePreview",
+                    )}
                   </button>
                 ) : null}
-                {openCopy && editor.file.revision > 1 && editor.previous !== null && editor.previous !== editor.text ? (
+                {openCopy &&
+                !selected?.removed &&
+                editor.file.revision > 1 &&
+                editor.previous !== null &&
+                editor.previous !== editor.text ? (
                   <button
                     className="btn sm"
                     type="button"
-                    disabled={busy || dirty}
+                    disabled={busy || cannotRestore || (selected && changedFile(selected))}
                     onClick={() => change(editor.previous ?? "")}
                   >
                     {t("plugins.restore")} · {version(editor.compared)}
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  className="btn xs"
-                  disabled={busy}
-                  onClick={() => {
-                    forgetEditor(target, draftId);
-                    setEditor(null);
-                  }}
-                >
-                  {t(dirty ? "common.cancel" : "common.close")}
+                <button type="button" className="btn xs" disabled={busy} onClick={() => void close()}>
+                  {t(dirty ? "file.discardChanges" : "common.close")}
                 </button>
               </div>
+              {openCopy && cannotRestore ? (
+                <span role="status" className="plugin-warning">
+                  {count >= pluginSourceLimits.files
+                    ? t("plugins.packageLimit", { count: count + 1, extra: 1, limit: pluginSourceLimits.files })
+                    : t("plugins.sourcePath")}
+                </span>
+              ) : null}
+              {selected?.removed ? (
+                <PluginDiff before={editor.original} after="" />
+              ) : openCopy ? (
+                <DraftEditor
+                  key={`${editPath}/${editor.openedAt ?? editor.file.revision}`}
+                  path={editPath ?? editor.file.path}
+                  value={editorText(editor.text)}
+                  disabled={cannotRestore || (busy && !savingInPlace)}
+                  change={(next) => change(fileText(editor.text, next, editor.original))}
+                  problem={problem}
+                  onLocated={onLocated}
+                />
+              ) : (
+                <SourceExcerpt text={editor.original} problem={problem} onLocated={onLocated} />
+              )}
+              {!selected?.removed && editor.original !== editor.text ? (
+                <Disclosure summary={t("plugins.source")}>
+                  <PluginDiff before={editor.original} after={editor.text} />
+                </Disclosure>
+              ) : null}
             </div>
           ) : null}
         </div>

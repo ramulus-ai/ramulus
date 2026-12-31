@@ -78,6 +78,28 @@ export function stateChange(current: PluginPackage, candidate: PluginPackage, re
   return { renamed, hidden, visible, review };
 }
 
+/** Installation changes affect every workspace. Only the current workspace's
+ * values are shown. Bind approval to the full revision set so a concurrent
+ * write or a previously hidden field in another workspace cannot slip through. */
+export function inspectInstallationState(pkg: PluginPackage, subject: string, store: PluginStore) {
+  const { workspaceId, installationId } = pkg.installation;
+  const current = inspectPrivateState(pkg, subject, store);
+  const preserved = new Set<string>();
+  const revisions = [];
+  const scopes = new Set(store.dataScopes(installationId));
+  scopes.add(workspaceId);
+  for (const scope of [...scopes].sort()) {
+    if (store.stateLocked(scope, installationId)) reject("state_conflict");
+    const state =
+      scope === workspaceId
+        ? current
+        : inspectPrivateState({ ...pkg, installation: { ...pkg.installation, workspaceId: scope } }, subject, store);
+    revisions.push([scope, state.revision]);
+    for (const id of Object.keys(state.details.preservedState ?? {})) preserved.add(id);
+  }
+  return { details: current.details, preserved, revision: digestOf(JSON.stringify(revisions)) };
+}
+
 /** A change in the visible schema is a projection over the same rows.
  * Validate both shapes in memory. Never replace values with a prior snapshot. */
 export function upgradeState(
@@ -87,12 +109,10 @@ export function upgradeState(
   store: PluginStore,
   proposalId: string,
 ) {
-  const before = inspectPrivateState(current, subject, store);
+  const before = inspectInstallationState(current, subject, store);
   if (!canShareState(current, next)) reject("state_conflict");
-  const after = inspectPrivateState(next, subject, store);
-  const hidden = before.details.preservedState;
-  const reopens =
-    hidden && Object.keys(next.script?.state ?? {}).some((key) => Object.hasOwn(hidden, storageId(next, key)));
+  const after = inspectInstallationState(next, subject, store);
+  const reopens = Object.keys(next.script?.state ?? {}).some((key) => before.preserved.has(storageId(next, key)));
   const review =
     !stateCompatible(current, next) || reopens
       ? stateChange(current, next, digestOf(JSON.stringify([subject, proposalId, after.revision])))
@@ -104,7 +124,7 @@ export function upgradeState(
  * presence of a saved value or reuse an earlier operator's approval. */
 export function retainedData(store: PluginStore, previous?: PluginPackage["installation"]) {
   if (previous?.status !== "removed") return {};
-  return { retainedBytes: store.dataBytes(previous.workspaceId, previous.installationId) };
+  return { retainedBytes: store.totalDataBytes(previous.installationId) };
 }
 
 export function checkRetainedData(

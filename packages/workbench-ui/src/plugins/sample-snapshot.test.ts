@@ -1,6 +1,16 @@
 import type { PluginDraft, PluginRun } from "@ramulus/core";
 import { expect, it } from "vitest";
-import { sampleLifetime, sampleRow, sampleSnapshot } from "./sample-snapshot.ts";
+import { sampleLifetime, sampleRow, sampleSnapshot, textSample } from "./sample-snapshot.ts";
+
+it("matches only the exact bundled text input and known results", () => {
+  const input = "Atlas\nMaple\nAtlas\natlas\nCedar";
+  for (const result of [input, "Atlas\nMaple\natlas\nCedar", "Atlas\nMaple\nCedar"]) {
+    expect(textSample(input, result)).toEqual({ input, result });
+    expect(textSample(`${input} private`, result)).toBeUndefined();
+    expect(textSample(input, `${result} private`)).toBeUndefined();
+  }
+  expect(textSample(input, undefined)).toBeUndefined();
+});
 
 const draft: PluginDraft = {
   draftId: "draft",

@@ -71,7 +71,7 @@ function projectExecKey(workspaceId: string, executor: string): string {
   return `ws:${workspaceId}:${executor}`;
 }
 
-type ProjectSkill = { entryId: string; skill: LibrarySkill; revision: number };
+type ProjectSkill = { entryId: string; skill: LibrarySkill; revision: number; affectedExecutors?: string[] };
 
 type ProjectSyncOptions = {
   withdrawn?: Set<string>;
@@ -710,7 +710,7 @@ export class ProjectSyncService {
       const mismatch = choices.some((s) => s.entryId !== first.entryId || s.revision !== first.revision);
       const plugin = mismatch ? choices.find((s) => this.#repo.libraryEntry(s.entryId)?.pluginBundle) : undefined;
       if (!plugin) {
-        sharedSkillTargets.push(first);
+        sharedSkillTargets.push({ ...first, affectedExecutors: choices.map((s) => s.executor) });
         continue;
       }
       const affectedExecutors = choices.map((s) => s.executor);
@@ -835,7 +835,7 @@ export class ProjectSyncService {
       this.#repo.deleteNativeApplied(prev.id);
     }
 
-    for (const { entryId, skill, revision } of items) {
+    for (const { entryId, skill, revision, affectedExecutors } of items) {
       const relPath = `${relSkillsDir}/${skill.name}`;
       if (this.#repo.libraryEntry(entryId)?.pluginBundle) {
         for (const root of mirrorRoots) {
@@ -848,6 +848,7 @@ export class ProjectSyncService {
               executor,
               entryId,
               revision,
+              ...(affectedExecutors ? { affectedExecutors } : {}),
               name: skill.name,
               path,
               delivery,

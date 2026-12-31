@@ -5,6 +5,7 @@ import {
   isPluginTextAction,
   type PluginAction,
   type PluginCapability,
+  type PluginDependencySummary,
   PluginFrame,
   type PluginNode,
   type PluginPrivateState,
@@ -23,6 +24,8 @@ import type { PluginStore } from "./ports.ts";
 export interface ScriptPlan {
   runtime: "quickjs-wasm-v1";
   programDigest: string;
+  /** Verified lock metadata, in the plan digest but never sent to the guest. */
+  dependencies?: PluginDependencySummary[];
   actions: PluginAction[];
   view: boolean;
   flagKeys?: string[];
@@ -105,6 +108,13 @@ export function primaryAction(pkg: PluginProgram) {
   if (!id) reject("incompatible_contract");
   return id;
 }
+export function textActions(pkg: PluginProgram) {
+  return (pkg.script?.actions ?? []).flatMap((action) =>
+    isPluginTextAction(action) && action.input.kind === "string" && !(pkg.script?.view && action.id === "open")
+      ? [{ actionId: action.id, maxBytes: Math.min(16384, action.input.maxBytes ?? 16384) }]
+      : [],
+  );
+}
 export type SelectedFile = { path: string; version: string; text?: string; diff?: string };
 export type ReadSelectedFile = (
   workspace: string,
@@ -121,6 +131,7 @@ export const selectionCapabilities = [
   "workspace.diff.read",
   "workspace.patch.propose",
   "workspace.patch.apply",
+  "git.stage",
   "model.request",
   "agent.delegate",
   "task.run",
@@ -222,13 +233,27 @@ export function storeProgram(
 
 /** Give the client fresh opaque tokens on every successful render. Guest slots
  * never double as authority, even if a guest supplies its own serialized nodes. */
-export function bindScriptFrame(root: PluginNode, instance: string, generation: number, revision: number) {
+export function bindScriptFrame(
+  root: PluginNode,
+  instance: string,
+  generation: number,
+  revision: number,
+  acceptsLink: (actionId: string, carriesNote: boolean) => boolean,
+  allowOfflinePage = false,
+) {
   const frame = PluginFrame.parse({ protocol: 1, instance, generation, revision, root });
   const slots = new Map<string, string>();
   const queue = [frame.root];
   while (queue.length) {
     const node = queue.pop();
     if (!node) break;
+    if (
+      (node.kind === "actionLink" || node.kind === "annotation" || node.kind === "webView") &&
+      node.actionId &&
+      !acceptsLink(node.actionId, node.kind === "annotation")
+    )
+      reject("incompatible_contract");
+    if (allowOfflinePage && node.kind === "webView") frame.offlinePage = true;
     if ("children" in node) queue.push(...node.children);
     if ("event" in node) {
       const token = newId("pe");

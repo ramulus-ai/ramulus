@@ -4,6 +4,61 @@ import { compilerProgram } from "./compile-worker.ts";
 import { CompilerPool } from "./compiler-pool.ts";
 import { compilePlugin, createPortableBuilder, readScriptArtifact } from "./portable-builder.ts";
 
+it("compiles numeric site and window samples without allowing live navigation or arbitrary queries", async () => {
+  const build = createPortableBuilder("quickjs-wasm-v1");
+  const source = `import {defineOperation} from "ramulus";
+ export const meta = {title:"Layout",uses:["browser.session","computer.window"] as const};
+ export const site=defineOperation({id:"site",opRef:"width",capability:"browser.session",sample:390});
+ export const app=defineOperation({id:"app",opRef:"height",capability:"computer.window",sample:740});`;
+  const compile = (text: string) =>
+    build(new Map([["plugin.ts", text]]), new AbortController().signal, { workspace: "w", owner: "o", draft: "s" });
+  try {
+    const result = await compile(source);
+    if (!result.ok || !result.script) throw Error(JSON.stringify(result));
+    expect(result.script.actions.map(({ entries, effects, uses }) => [entries[0]?.kind, effects, uses])).toEqual([
+      ["toolRef", ["native"], ["browser.session"]],
+      ["toolRef", ["native"], ["computer.window"]],
+    ]);
+    for (const invalid of [
+      source.replace("width", "navigate"),
+      source.replace("740", "99999"),
+      source.replace("390", "true"),
+    ])
+      expect((await compile(invalid)).ok).toBe(false);
+  } finally {
+    build.close?.();
+  }
+}, 30000);
+
+it("infers registered connector outputs from isolated samples and keeps program checks boolean", async () => {
+  const build = createPortableBuilder("quickjs-wasm-v1");
+  const source = `import {defineOperation} from "ramulus";
+    export const meta={title:"Service",uses:["connector.call"] as const};
+    export const queue=defineOperation({id:"queue",opRef:"count",capability:"connector.call",sample:7});
+    export const status=defineOperation({id:"status",opRef:"state",capability:"connector.call",sample:"running"});`;
+  const compile = (text: string) =>
+    build(new Map([["plugin.ts", text]]), new AbortController().signal, { workspace: "w", owner: "o", draft: "s" });
+  try {
+    const result = await compile(source);
+    if (!result.ok || !result.script) throw Error(JSON.stringify(result));
+    expect(result.script.actions.map((a) => [a.output.kind, a.examples[0]?.output])).toEqual([
+      ["number", 7],
+      ["string", "running"],
+    ]);
+    const internet = await compile(source.replaceAll("connector.call", "network.request"));
+    if (!internet.ok || !internet.script) throw Error(JSON.stringify(internet));
+    expect(internet.script.actions[0]).toMatchObject({
+      uses: ["network.request"],
+      effects: ["external"],
+      entries: [{ kind: "toolRef", opRef: "count" }],
+    });
+    expect((await compile(source.replaceAll("connector.call", "tool.invoke"))).ok).toBe(false);
+    expect((await compile(source.replace('sample:"running"', 'sample:"arbitrary text"'))).ok).toBe(false);
+  } finally {
+    build.close?.();
+  }
+}, 30000);
+
 it("permits a separately confirmed step without making the local action depend on that step", async () => {
   const build = createPortableBuilder("quickjs-wasm-v1");
   const steps = [
@@ -11,6 +66,7 @@ it("permits a separately confirmed step without making the local action depend o
     ["workspace.diff.read", "model.request"],
     ["workspace.diff.read", "agent.delegate"],
     ["workspace.changes.read", "git.pr.draft"],
+    ["workspace.changes.read", "git.push"],
   ] as const;
   const source = `import {defineAction,schema} from "ramulus";
     export const meta={title:"Local first",uses:${JSON.stringify([...new Set(steps.flat())])}};
@@ -32,6 +88,8 @@ it("permits a separately confirmed step without making the local action depend o
     );
     for (const invalid of [
       '["model.request"]',
+      '["git.stage"]',
+      '["git.push"]',
       '["task.run","agent.delegate"]',
       '["workspace.files.read"]',
       "[]",
@@ -39,6 +97,13 @@ it("permits a separately confirmed step without making the local action depend o
     ]) {
       expect((await compile(source.replace('optionalUses:["task.run"]', `optionalUses:${invalid}`))).ok).toBe(false);
     }
+    const direct = source.replace(
+      'uses:["workspace.changes.read"],optionalUses:["git.push"]',
+      'uses:["workspace.changes.read","git.push"]',
+    );
+    expect(direct).not.toBe(source);
+    expect((await compile(direct)).ok).toBe(false);
+
     expect((await compile(source.replace(',"task.run"', ""))).ok).toBe(false);
   } finally {
     build.close?.();
@@ -121,6 +186,157 @@ const caps=["workspace.changes.read"] as const;
 export const meta={title:"Ranking",uses:caps};
 export const count=defineAction({id:"count",uses:["workspace.changes.read"],input:schema.object({}),output:schema.integer(),async run(ctx){return (await ctx.workspace.changes()).files.length}});`;
 const build = (source: string) => compilePlugin(new Map([["plugin.ts", source]]), new AbortController().signal);
+
+const pagePanel = `import {Panel, WebView as Report} from "ramulus";
+  export const meta={title:"Guest only",uses:[]};
+  export default ()=><Panel title={meta.title}>
+    <Report title="Results" columns={["Count"]} rows={[[3]]} program="page.tsx"/>
+  </Panel>;`;
+const pageProgram = `import {definePage, type PageContext, Panel, Button, Toggle, Text} from "ramulus";
+  // Author comment
+  export default definePage(({columns,rows,locale}:PageContext)=>{
+    let count=1;
+    return ()=><Panel title={locale}>
+      <Text text={columns[0]+String(rows[0][0])+count}/>
+      <Button label="Increment" onClick={()=>{count++}}/>
+      <Toggle label="Reset" checked={count===0} onChange={reset=>{if(reset)count=0}}/>
+      <svg width={20} height={10} aria-label="Count"><circle cx={count} cy={5} r={2}/></svg>
+    </Panel>;
+  });
+  //# sourceMappingURL=private.map`;
+
+it("isolates the author page and binds the emitted module to the build digest", async () => {
+  const build = createPortableBuilder("quickjs-wasm-v1");
+  const scope = { workspace: "w", owner: "o", draft: "custom-page" };
+  const run = async (page: string) => {
+    const files = new Map([
+      ["plugin.tsx", pagePanel],
+      ["page.tsx", page],
+      ["other.ts", 'export const value="Other module";'],
+    ]);
+    const result = await build(files, new AbortController().signal, scope);
+    if (!result.ok || !result.script) throw Error(JSON.stringify(result));
+    return { artifact: readScriptArtifact(result.program), digest: result.script.programDigest };
+  };
+  try {
+    const { artifact, digest } = await run(`#!private.map\n${pageProgram}`);
+    expect(artifact.page).toContain("export default definePage");
+    expect(artifact.page).toContain("__view(Button");
+    expect(artifact.page).toContain("onClick");
+    expect(artifact.page).not.toMatch(
+      /Guest only|Other module|Author comment|sourceMappingURL|private\.map|PageContext/,
+    );
+    expect(artifact.modules.map(([name]) => name)).toEqual(["plugin.tsx"]);
+    expect(JSON.stringify(artifact.modules)).not.toContain("Increment");
+    expect(artifact.imports).toEqual([["plugin.tsx", [["ramulus", "ramulus"]]]]);
+    const edit = await run(`#!private.map\n${pageProgram.replace("Increment", "Advance")}`);
+    expect(edit.digest).not.toBe(digest);
+    expect(edit.artifact.page).toContain("Advance");
+    expect(() => readScriptArtifact(JSON.stringify({ ...artifact, page: edit.artifact.page }))).toThrow(
+      "digest_mismatch",
+    );
+  } finally {
+    build.close?.();
+  }
+}, 30000);
+
+it("requires an explicit literal WebView reference and keeps ordinary page.tsx files in the guest", async () => {
+  const pool = new CompilerPool();
+  const scope = { workspace: "w", owner: "o", draft: "page-reference" };
+  const run = (entry: string, page?: string) => {
+    const input = new Map([["plugin.tsx", entry]]);
+    if (page) input.set("page.tsx", page);
+    return compilePlugin(input, new AbortController().signal, { pool, scope });
+  };
+  try {
+    const without = pagePanel.replace('program="page.tsx"', "");
+    const ordinary = await run(`import "./page";\n${without}`, "export const helper=1;");
+    if (!ordinary.ok) throw Error(JSON.stringify(ordinary));
+    expect(ordinary.script.page).toBeUndefined();
+    expect(ordinary.script.modules.map(([file]) => file)).toContain("page.tsx");
+    expect(await run(pagePanel)).toMatchObject({ ok: false, diagnostic: { file: "page.tsx" } });
+    for (const entry of [
+      `import "./page";\n${pagePanel}`,
+      pagePanel.replace('program="page.tsx"', 'program={"page.tsx"}'),
+      pagePanel.replace('program="page.tsx"', '{...{program:"page.tsx" as const}}'),
+      pagePanel.replace('program="page.tsx"', 'program="other.tsx"'),
+      pagePanel.replace('columns={["Count"]} rows={[[3]]}', 'children={<Panel title="Group"/>}'),
+    ])
+      expect((await run(entry, pageProgram)).ok).toBe(false);
+  } finally {
+    pool.close();
+  }
+}, 30000);
+
+it("keeps the page outside the Bun module graph and its ambient types", async () => {
+  const pool = new CompilerPool();
+  const scope = { workspace: "w", owner: "o", draft: "page-split" };
+  const entry = `import {defineHost,schema} from "ramulus";
+    ${pagePanel.replace("uses:[]", 'uses:["host.full"],viewUses:[]')}
+    export const host=defineHost({tools:{revision:{input:schema.string(),output:schema.string(),sample:"v"}}},()=>import("./host"));`;
+  const factory = "export default async function make(){return {tools:{async revision(){return Bun.version}}}}";
+  const run = (host: string, page: string) =>
+    compilePlugin(
+      new Map([
+        ["plugin.tsx", entry],
+        ["host.ts", host],
+        ["page.tsx", page],
+      ]),
+      new AbortController().signal,
+      { pool, scope },
+    );
+  try {
+    const mixed = await run(factory, pageProgram);
+    if (!mixed.ok) throw Error(JSON.stringify(mixed));
+    expect(mixed.script.page).not.toContain("Bun");
+    expect(mixed.script.host?.modules).toHaveLength(1);
+    expect(await run(`import "./page";\n${factory}`, pageProgram)).toMatchObject({
+      ok: false,
+      diagnostic: { code: "dependency_unsupported", file: "page.tsx" },
+    });
+    expect(await run(factory, pageProgram.replace("title={locale}", "title={Bun.version}"))).toMatchObject({
+      ok: false,
+      diagnostic: { code: "type_error", file: "page.tsx" },
+    });
+  } finally {
+    pool.close();
+  }
+}, 30000);
+
+it("rejects additional runtime imports, invalid factories, mutable rows and oversized UTF-8 page programs", async () => {
+  const pool = new CompilerPool();
+  const scope = { workspace: "w", owner: "o", draft: "page-boundary" };
+  const run = (page: string) =>
+    compilePlugin(
+      new Map([
+        ["plugin.tsx", pagePanel],
+        ["page.tsx", page],
+        ["helper.ts", 'export const name="helper";'],
+      ]),
+      new AbortController().signal,
+      { pool, scope },
+    );
+  try {
+    for (const page of [
+      `import {name} from "./helper";\n${pageProgram}`,
+      `import * as sdk from "ramulus";\n${pageProgram}`,
+      `import {Input} from "ramulus";\n${pageProgram}`,
+      `export * from "./helper";\n${pageProgram}`,
+      `void import("./helper");\n${pageProgram}`,
+      pageProgram.replace("export default", "const factory="),
+      pageProgram.replace("definePage(({", "(({"),
+      pageProgram.replace("let count=1;", "rows[0][0]=1;let count=1;"),
+      pageProgram.replace("let count=1;", "columns.push(locale);let count=1;"),
+    ])
+      expect(await run(page)).toMatchObject({ ok: false, diagnostic: { file: "page.tsx" } });
+    expect(await run(pageProgram.replace("Increment", "界".repeat(22000)))).toMatchObject({
+      ok: false,
+      diagnostic: { code: "quota_exceeded", file: "page.tsx" },
+    });
+  } finally {
+    pool.close();
+  }
+}, 45000);
 
 it("requires an explicit, valid subset for a panel alongside privileged actions", async () => {
   const build = createPortableBuilder("quickjs-wasm-v1");
@@ -316,10 +532,14 @@ it("keeps compiler processes private and bounded, recovers after cancellation an
     await expect(flight).rejects.toMatchObject({ name: "AbortError" });
     expect(pool.size).toBe(1);
     expect(await run(valid, "w3")).toEqual(before);
-    pool.close("w3");
+    pool.clear("w3");
     expect(pool.size).toBe(1);
+    pool.clear();
+    expect(pool.size).toBe(0);
+    expect(await run(valid)).toEqual(before);
   } finally {
     pool.close();
   }
   expect(pool.size).toBe(0);
+  expect(await run(valid)).toMatchObject({ ok: false, diagnostic: { code: "interrupted" } });
 }, 30000);

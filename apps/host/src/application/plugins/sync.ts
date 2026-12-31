@@ -1,4 +1,5 @@
 import {
+  canSyncPlugin,
   type PluginCommand,
   type PluginSourceBundle,
   PluginSyncBinding,
@@ -13,15 +14,17 @@ import {
   pluginSyncFiles,
   verifyPluginBundle,
 } from "@ramulus/core";
+import { z } from "zod";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
-import { digestOf } from "./build.ts";
+import { digestOf, sourceDigest } from "./build.ts";
 import { type PluginActor, type PluginContext, pluginDevice, reject } from "./context.ts";
 import type { PluginDrafts } from "./drafts.ts";
 
 type Decision = Extract<PluginCommand, { type: "plugin.sync" }>;
 type Pending = {
   review: PluginSyncReview;
+  current: boolean;
   session: string;
   workspace: string;
   version: number;
@@ -30,15 +33,41 @@ type Pending = {
 const operator = "local-operator";
 const hostScope = "@host";
 const hash = async (s: string) => digestOf(s);
+// A tip restore remembers the common version without opting the draft into sync.
+// The first confirmed sync replaces this record. Stop, deletion and unlink erase it.
+const syncRecord = PluginSyncLink.extend({ restored: z.literal(true).optional() });
+
+function singleName(bundle: PluginSourceBundle) {
+  const paths = bundle.files.map((f) => f.path);
+  return pluginSourceEntry(paths, true) ? undefined : paths[0]?.replace(/\.tsx?$/, "");
+}
 
 function entryId(bundle: PluginSourceBundle, draft: string) {
-  const paths = bundle.files.map((f) => f.path);
-  if (!pluginSourceEntry(paths, true)) return paths[0]?.replace(/\.tsx?$/, "") ?? reject("invalid_source");
+  const name = singleName(bundle);
+  if (name) return name;
   const title = bundle.title
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
   return pluginSourceTitle(title) ? title : `plugin-${digestOf(draft).slice(0, 12)}`;
+}
+
+// Two copies of the same template can have identical entry names. Use a stable
+// suffix so a retry after a lost reply can recognize an already uploaded copy.
+function copyId(base: string, draft: string) {
+  const suffix = digestOf(draft).slice(0, 10);
+  const prefix = base.slice(0, 37).replace(/-$/, "");
+  return `${pluginSourceTitle(prefix) ? prefix : "plugin"}-${suffix}`;
+}
+
+// Single-file digests cover the entry name. Compare the precise repository
+// representation, retaining the original filename for writes back to this Host.
+function atEntry(bundle: PluginSourceBundle, name: string | undefined, kind?: PluginSyncItem["remoteKind"]) {
+  const file = bundle.files[0];
+  const current = kind === "file" ? file?.path.replace(/\.tsx?$/, "") : singleName(bundle);
+  if (!name || !current || current === name || !file) return bundle;
+  const files = [{ ...file, path: name + file.path.slice(current.length) }];
+  return { ...bundle, files, sourceDigest: sourceDigest(files) };
 }
 
 /** The selection lives on this Host. A comparison is short-lived and
@@ -48,7 +77,7 @@ export class PersonalSync {
   readonly #drafts: PluginDrafts;
   readonly #stop = new AbortController();
   #pending: Pending | undefined;
-  #busy = false;
+  #active: AbortController | undefined;
   #version = 0;
   constructor(ctx: PluginContext, drafts: PluginDrafts) {
     this.#ctx = ctx;
@@ -61,6 +90,7 @@ export class PersonalSync {
   }
   suspend() {
     this.#clear();
+    this.#active?.abort();
   }
   close() {
     this.#stop.abort();
@@ -91,17 +121,17 @@ export class PersonalSync {
     if (!binding || binding.bindingId !== id) reject("scope_changed");
     return binding;
   }
-  #links(workspace: string, binding: PluginSyncBinding) {
+  #records(workspace: string, binding: PluginSyncBinding) {
     return this.#ctx.repo.plugins
       .records("sync", workspace, `${binding.bindingId}/`)
       .filter((r) => r.owner === operator)
-      .map((r) => PluginSyncLink.parse(r.data));
+      .map((r) => syncRecord.parse(r.data));
   }
   #local(actor: PluginActor, workspace: string, draftId: string) {
     const row = this.#ctx.repo.plugins.record(workspace, "draft", draftId);
     if (row?.owner !== actor.id) reject("permission_denied");
     const draft = this.#drafts.read(actor, workspace, draftId);
-    if (!draft.revision || draft.sourceOrigin?.kind === "directory") reject("permission_denied");
+    if (!canSyncPlugin(draft)) reject("permission_denied");
     return { revision: draft.revision, bundle: this.#drafts.exportSource(actor, workspace, draftId, draft.revision) };
   }
   #access(actor: PluginActor, workspace: string, version: number, signal: AbortSignal) {
@@ -122,14 +152,16 @@ export class PersonalSync {
             .draftSummaries(workspace, operator, true)
             .map(({ draftId, title, revision }) => ({ draftId, title, revision }))
         : [];
-      return { type: "status", binding, drafts, links: binding ? this.#links(workspace, binding) : [] };
+      const links = binding ? this.#records(workspace, binding).filter((l) => !l.restored) : [];
+      return { type: "status", binding, drafts, links };
     }
-    if (this.#busy) reject("busy");
-    const signal = AbortSignal.any([outer, this.#stop.signal, AbortSignal.timeout(45000)]);
+    if (this.#active) reject("busy");
+    const active = new AbortController();
+    const signal = AbortSignal.any([outer, this.#stop.signal, active.signal, AbortSignal.timeout(45000)]);
     const version = this.#version;
     const check = () => this.#access(actor, workspace, version, signal);
     check();
-    this.#busy = true;
+    this.#active = active;
     try {
       const open = this.#ctx.options.personalGithub ?? reject("unsupported_channel");
       const binding = query.type === "account" ? null : this.#bound(query.bindingId);
@@ -137,51 +169,95 @@ export class PersonalSync {
       check();
       if (query.type === "account") {
         const result = await github.repositories(query.page ?? 1);
+        await github.confirmCredential();
         check();
         return { type: "account", account: github.account, ...result };
       }
       if (!binding || binding.account.id !== github.account.id || binding.account.login !== github.account.login)
         reject("scope_changed");
-      const reader = await github.open(binding.repository, "commit" in query ? query.commit : undefined);
+      const selected =
+        query.type === "browse"
+          ? (query.commit ?? query.cursor?.tip)
+          : query.type === "restore"
+            ? query.commit
+            : undefined;
+      const reader = await github.open(binding.repository, selected);
       check();
+      if (selected && reader.head !== selected) reject("scope_changed");
       if (query.type === "browse") {
-        const history = await reader.history();
+        const page = await reader.history(query.cursor);
+        await github.confirmCredential();
         check();
-        return { type: "browse", entries: reader.entries, commit: reader.head, history };
+        return { type: "browse", entries: reader.entries, commit: reader.head, ...page };
       }
-      const links = this.#links(workspace, binding);
       const items: PluginSyncItem[] = [];
       let bytes = 0;
       const remote = async (slug: string) => {
         const value = await reader.read(slug);
         check();
         if (value) {
-          await verifyPluginBundle(value, hash);
-          this.#ctx.options.verifySource?.(value);
-          pluginSyncFiles(slug, value);
+          await verifyPluginBundle(value.remote, hash);
+          this.#ctx.options.verifySource?.(value.remote);
         }
         return value;
       };
       if (query.type === "restore") {
         const copy = await remote(query.id);
-        if (!copy || query.commit !== reader.head) reject("source_ref_invalid");
-        items.push({ id: query.id, action: "copy", remote: copy });
+        if (!copy) reject("source_ref_invalid");
+        items.push({ id: query.id, action: "copy", ...copy });
       } else {
-        for (const draftId of query.drafts) {
-          const { revision, bundle: local } = this.#local(actor, workspace, draftId);
-          const link = links.find((l) => l.draftId === draftId);
-          const slug = link?.id ?? entryId(local, draftId);
-          pluginSyncFiles(slug, local);
-          if (items.some((i) => i.id === slug) || links.some((l) => l.id === slug && l.draftId !== draftId))
-            reject("draft_conflict");
+        const records = this.#records(workspace, binding);
+        const links = new Map(records.filter((link) => !link.restored).map((link) => [link.draftId, link]));
+        const reserved = new Set(Array.from(links.values(), (link) => link.id));
+        const entries = new Set(reader.entries);
+        const selected = query.drafts.map((draftId) => {
+          const { revision, bundle } = this.#local(actor, workspace, draftId);
+          // A local rename between a lost upload and its retry must not
+          // change the copy's remote name or give it the original's base.
+          const base = records.find((r) => r.draftId === draftId)?.id ?? entryId(bundle, draftId);
+          return { draftId, revision, bundle, base, alternate: copyId(base, draftId) };
+        });
+        // An earlier batch may have reached GitHub without a local receipt.
+        // Find its copies before a smaller retry can reclaim the original.
+        const copies = new Map<string, string>();
+        for (const { draftId, alternate } of selected) {
+          if (links.has(draftId) || !entries.has(alternate) || reserved.has(alternate)) continue;
+          copies.set(draftId, alternate);
+          reserved.add(alternate);
+        }
+        // An explicitly selected tip restore already has a common version.
+        // Reserve its path before naming new copies, regardless of selection order.
+        for (const link of records) {
+          if (
+            !link.restored ||
+            !query.drafts.includes(link.draftId) ||
+            copies.has(link.draftId) ||
+            reserved.has(link.id)
+          )
+            continue;
+          links.set(link.draftId, link);
+          reserved.add(link.id);
+        }
+        for (const { draftId, revision, bundle, base, alternate } of selected) {
+          const link = links.get(draftId);
+          const assigned = link?.id ?? copies.get(draftId);
+          const slug = assigned ?? (reserved.has(base) ? alternate : base);
+          if (!assigned && reserved.has(slug)) reject("draft_conflict");
+          reserved.add(slug);
+          const local = atEntry(bundle, slug);
           const value = await remote(slug);
-          const action = pluginSyncAction(local.sourceDigest, value?.sourceDigest, link?.digest);
-          const item = { id: slug, draftId, revision, local, ...(value ? { remote: value } : {}), action };
+          const action = pluginSyncAction(local.sourceDigest, value?.remote.sourceDigest, link?.digest);
+          const item = { id: slug, draftId, revision, local, ...value, action };
           bytes += Buffer.byteLength(JSON.stringify(item));
           if (bytes > 12 * 1024 * 1024) reject("quota_exceeded");
           items.push(item);
         }
       }
+      for (const item of items) {
+        pluginSyncFiles(item, "remote");
+        pluginSyncFiles(item, "local");
+      }
+      await github.confirmCredential();
       check();
       const review: PluginSyncReview = {
         type: "review",
@@ -194,13 +270,21 @@ export class PersonalSync {
       this.#clear();
       const timer = setTimeout(() => this.#clear(), 120000);
       timer.unref();
-      this.#pending = { workspace, version: this.#version, session: actor.session, review, timer };
+      this.#pending = {
+        workspace,
+        version: this.#version,
+        session: actor.session,
+        review,
+        current: reader.current,
+        timer,
+      };
       return review;
     } catch (error) {
+      if (active.signal.aborted) reject("scope_changed");
       if (error instanceof CommandError) throw error;
       reject("source_ref_invalid");
     } finally {
-      this.#busy = false;
+      this.#active = undefined;
     }
   }
   #validate(actor: PluginActor, workspace: string, handle: string) {
@@ -215,13 +299,16 @@ export class PersonalSync {
       p.review.expiresAt > this.#ctx.now() + 120000
     )
       reject("consent_expired");
+    const originals = new Map<string, PluginSourceBundle>();
     for (const item of p.review.items) {
       if (item.action === "conflict" || item.action === "removed") reject("draft_conflict");
       if (!item.draftId) continue;
       const { revision, bundle } = this.#local(actor, workspace, item.draftId);
-      if (revision !== item.revision || bundle.sourceDigest !== item.local?.sourceDigest) reject("draft_conflict");
+      if (revision !== item.revision || atEntry(bundle, item.id).sourceDigest !== item.local?.sourceDigest)
+        reject("draft_conflict");
+      originals.set(item.draftId, bundle);
     }
-    return p.review;
+    return { review: p.review, current: p.current, originals };
   }
   /** Called after admission has durably reserved this command ID. A lost
    * response can be checked by comparing again without replaying a write. */
@@ -232,7 +319,7 @@ export class PersonalSync {
     const store = ctx.repo.plugins;
     if (decision.type === "disconnect" || decision.type === "stop") {
       const { bindingId } = this.#bound(decision.bindingId);
-      this.#clear();
+      this.suspend();
       ctx.repo.write(() => {
         if (decision.type === "stop") store.eraseRecord(workspace, "sync", `${bindingId}/${decision.draftId}`);
         else {
@@ -243,19 +330,21 @@ export class PersonalSync {
       });
       return { bindingId };
     }
-    if (this.#busy) reject("busy");
+    if (this.#active) reject("busy");
+    const active = new AbortController();
     const version = this.#version;
-    const signal = AbortSignal.any([this.#stop.signal, AbortSignal.timeout(45000)]);
+    const signal = AbortSignal.any([this.#stop.signal, active.signal, AbortSignal.timeout(45000)]);
     const check = () => this.#access(actor, workspace, version, signal);
     check();
     let sent = false;
-    this.#busy = true;
+    this.#active = active;
     try {
       const open = ctx.options.personalGithub ?? reject("unsupported_channel");
       if (decision.type !== "apply" && this.#binding()) reject("scope_changed");
       const binding = decision.type === "apply" ? this.#bound(decision.bindingId) : null;
       const account = decision.type === "apply" ? binding?.account : decision.account;
-      const review = decision.type === "apply" ? this.#validate(actor, workspace, decision.handle) : null;
+      const pending = decision.type === "apply" ? this.#validate(actor, workspace, decision.handle) : null;
+      const review = pending?.review;
       if (review && review.bindingId !== binding?.bindingId) reject("scope_changed");
       const github = await open(signal);
       check();
@@ -270,6 +359,7 @@ export class PersonalSync {
                 sent = true;
               });
         await github.open(repository);
+        await github.confirmCredential();
         check();
         const data = PluginSyncBinding.parse({ account, repository, bindingId: newId("psr") });
         ctx.repo.write(() =>
@@ -295,18 +385,25 @@ export class PersonalSync {
             sent = true;
           })
         : reader.head;
+      await github.confirmCredential();
       validate();
       const result: Record<string, string> = { commit };
       ctx.repo.write(() => {
         for (const item of review.items) {
+          let draftId = item.draftId;
           if (item.action === "copy" || item.action === "pull") {
-            const remote = item.remote ?? reject("source_ref_invalid");
+            const original = item.draftId ? pending?.originals.get(item.draftId) : undefined;
+            const remote = atEntry(
+              item.remote ?? reject("source_ref_invalid"),
+              original && singleName(original),
+              item.remoteKind,
+            );
             const replace =
-              item.draftId && item.local && item.revision
+              item.draftId && original && item.revision
                 ? {
                     draftId: item.draftId,
                     revision: item.revision,
-                    sourceDigest: item.local.sourceDigest,
+                    sourceDigest: original.sourceDigest,
                     hostId: ctx.options.hostId,
                     dataEpoch: ctx.options.dataEpoch,
                   }
@@ -315,14 +412,23 @@ export class PersonalSync {
               actor,
               { workspaceId: workspace, commandId, ...(replace ? { replace } : {}) },
               remote,
+              { provenance: { kind: "sync", sourceDigest: remote.sourceDigest } },
             );
             if (item.action === "copy") {
               result.draftId = saved.draftId;
-              continue;
+              if (!pending?.current || !reader.current) continue;
+              draftId = saved.draftId;
             }
           }
           const digest = (item.action === "push" ? item.local : item.remote)?.sourceDigest;
-          const link = PluginSyncLink.parse({ id: item.id, draftId: item.draftId, digest, commit, at: ctx.now() });
+          const link = syncRecord.parse({
+            id: item.id,
+            draftId,
+            digest,
+            commit,
+            at: ctx.now(),
+            ...(item.action === "copy" ? { restored: true } : {}),
+          });
           store.saveRecord({
             workspace,
             owner: actor.id,
@@ -339,10 +445,11 @@ export class PersonalSync {
         this.#clear();
         reject("outcome_unknown");
       }
+      if (active.signal.aborted) reject("scope_changed");
       if (error instanceof CommandError) throw error;
       reject("source_ref_invalid");
     } finally {
-      this.#busy = false;
+      this.#active = undefined;
     }
   }
 }

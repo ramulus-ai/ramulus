@@ -42,8 +42,11 @@ export class CompilerPool {
     worker.child.kill("SIGKILL");
     worker.job?.finish(null, reason);
   }
-  close(workspace?: string, draft?: string) {
-    if (workspace === undefined) this.#closed = true;
+  close() {
+    this.#closed = true;
+    this.clear();
+  }
+  clear(workspace?: string, draft?: string) {
     for (const [key, worker] of this.#workers)
       if ((!workspace || worker.workspace === workspace) && (!draft || draft === worker.draft))
         this.#retire(key, worker);

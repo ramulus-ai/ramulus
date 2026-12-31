@@ -9,17 +9,27 @@ import { reject } from "../application/plugins/context.ts";
 import { type DraftConnector, type DraftMatch, matchAccount } from "../application/plugins/pulls.ts";
 import type { SecretVault } from "../security/vault.ts";
 import { isPrivateOrReservedIp } from "../workspace/site-icon.ts";
-import { localBranch, localComparison } from "./draft-repository.ts";
+import { localBase, localBranch, localComparison } from "./draft-repository.ts";
+import { githubPush, type ReceivePack } from "./github-push.ts";
 import { safePluginText } from "./source-policy.ts";
 
-const origin = "api.github.com";
+type AccountRequest = Pick<PluginPullRequest, "repo" | "head" | "base" | "accountId" | "revision">;
 type Vault = Pick<SecretVault, "get" | "list" | "readSecrets">;
-type Exchange = (path: string, authorize: () => string, signal: AbortSignal, payload?: string) => Promise<unknown>;
+type Exchange = (
+  path: string,
+  authorize: () => string,
+  signal: AbortSignal,
+  payload?: string,
+  git?: ReceivePack,
+) => Promise<unknown>;
 
 // Only fixed GitHub routes, never a request supplied by the plugin. Disable
 // redirects, proxies, pooling and retries. Recheck authority after TLS and
 // before committing any credential or body to the verified connection.
-const exchange: Exchange = async (path, authorize, signal, payload) => {
+const exchange: Exchange = async (path, authorize, signal, payload, git) => {
+  const origin = git ? "github.com" : "api.github.com";
+  const body = git ? git.bytes : payload;
+  const contentType = git ? `application/x-git-receive-pack-${body ? "result" : "advertisement"}` : "application/json";
   signal.throwIfAborted();
   const timeout = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
   const abort = () => interrupt(timeout.reason);
@@ -43,16 +53,21 @@ const exchange: Exchange = async (path, authorize, signal, payload) => {
         port: 443,
         path,
         servername: origin,
-        method: payload ? "POST" : "GET",
+        method: body ? "POST" : "GET",
         agent: false,
         rejectUnauthorized: true,
         signal: timeout,
         headers: {
           Host: origin,
-          Accept: "application/vnd.github+json",
+          Accept: git ? contentType : "application/vnd.github+json",
           "User-Agent": "ramulus-host",
-          "X-GitHub-Api-Version": "2026-03-10",
-          ...(payload ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) } : {}),
+          ...(!git ? { "X-GitHub-Api-Version": "2026-03-10" } : {}),
+          ...(body
+            ? {
+                "Content-Type": git ? "application/x-git-receive-pack-request" : "application/json",
+                "Content-Length": Buffer.byteLength(body),
+              }
+            : {}),
         },
       },
       (res) => {
@@ -62,7 +77,10 @@ const exchange: Exchange = async (path, authorize, signal, payload) => {
           res.destroy();
           fail(Error("remote_unavailable"));
         };
-        if (res.statusCode !== (payload ? 201 : 200) || !res.headers["content-type"]?.includes("application/json"))
+        if (
+          res.statusCode !== (payload ? 201 : 200) ||
+          res.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== contentType
+        )
           return bad();
         res.on("data", (chunk: Buffer) => {
           length += chunk.length;
@@ -73,7 +91,8 @@ const exchange: Exchange = async (path, authorize, signal, payload) => {
         res.on("aborted", bad);
         res.once("end", () => {
           try {
-            resolve(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts))));
+            const bytes = Buffer.concat(parts);
+            resolve(git ? bytes : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
           } catch {
             bad();
           }
@@ -83,12 +102,19 @@ const exchange: Exchange = async (path, authorize, signal, payload) => {
     req.once("error", () => fail(Error("remote_unavailable")));
     req.once("socket", (socket) => {
       const tls = socket as TLSSocket;
-      tls.once("secureConnect", () => {
+      tls.once("secureConnect", async () => {
         try {
           signal.throwIfAborted();
           if (!tls.authorized || tls.remoteAddress !== address || tls.remotePort !== 443) throw Error();
-          req.setHeader("Authorization", `Bearer ${authorize()}`);
-          req.end(payload);
+          if (git?.recheck) await git.recheck();
+          timeout.throwIfAborted();
+          if (req.destroyed || tls.destroyed) throw Error();
+          const token = authorize();
+          req.setHeader(
+            "Authorization",
+            git ? `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` : `Bearer ${token}`,
+          );
+          req.end(body);
         } catch {
           req.destroy();
           fail(Error("permission_denied"));
@@ -129,6 +155,7 @@ const publicAccount = (credential: HostCredential) => ({
 });
 function checkMatch(item: z.infer<typeof pull>, match: DraftMatch) {
   return (
+    item.draft === true &&
     item.user.id === match.userId &&
     item.head.repo.id === match.repositoryId &&
     item.base.repo.id === match.repositoryId &&
@@ -146,7 +173,7 @@ export function createGithubDrafts(
   root: (workspace: string) => string,
   send: Exchange = exchange,
 ): DraftConnector {
-  function authorize(r: PluginPullRequest, check: () => void) {
+  function authorize(r: AccountRequest, check: () => void) {
     return () => {
       const credential = vault.get(r.accountId);
       if (!credential || !accounts(credential) || !matchAccount([publicAccount(credential)], r))
@@ -159,18 +186,42 @@ export function createGithubDrafts(
       return token;
     };
   }
-  async function metadata(r: PluginPullRequest, signal: AbortSignal, check: () => void) {
+  async function metadata(r: AccountRequest, signal: AbortSignal, check: () => void, push = false) {
     if (![r.repo, r.head, r.base].every(safePluginText)) reject("permission_denied");
     const call = (path: string) => {
       check();
       return send(path, authorize(r, check), signal);
     };
     const user = profile.parse(await call("/user"));
-    const repository = repo.parse(await call(`/repos/${r.repo}`));
+    const raw = await call(`/repos/${r.repo}`);
+    const repository = repo.parse(raw);
+    if (push) {
+      const info = z
+        .object({
+          default_branch: z.string().min(1),
+          archived: z.literal(false),
+          disabled: z.literal(false),
+          permissions: z.object({ push: z.literal(true) }),
+        })
+        .parse(raw);
+      if (info.default_branch.toLowerCase() === r.head.toLowerCase()) reject("permission_denied");
+    }
     if (repository.full_name !== r.repo) reject("scope_changed");
     return { userId: user.id, login: user.login, repositoryId: repository.id, visibility: repository.visibility };
   }
   return {
+    ...githubPush({
+      root,
+      metadata: (r, signal, check) => metadata(r, signal, check, true),
+      transfer: (r, signal, check, git) =>
+        send(
+          `/${r.repo}.git/${git.bytes ? "git-receive-pack" : "info/refs?service=git-receive-pack"}`,
+          authorize(r, check),
+          signal,
+          undefined,
+          git,
+        ),
+    }),
     async target(workspace, signal) {
       const branch = await localBranch(root(workspace), signal);
       return PluginPullTarget.parse({
@@ -180,7 +231,8 @@ export function createGithubDrafts(
     },
     async compare(workspace, r, signal, check) {
       if (![r.title, r.body, r.repo, r.head, r.base].every(safePluginText)) reject("permission_denied");
-      const current = await localComparison(root(workspace), r, signal);
+      const directory = root(workspace);
+      const current = await localComparison(directory, r, signal);
       const remote = await metadata(r, signal, check);
       for (const [branch, expected] of [
         [r.base, current.baseSha],
@@ -191,8 +243,17 @@ export function createGithubDrafts(
         );
         if (branchRef.name !== branch || branchRef.commit.sha !== expected) reject("scope_changed");
       }
-      const latest = await localBranch(root(workspace), signal);
-      if (latest.headSha !== current.headSha || latest.repo !== current.repo || latest.head !== current.head)
+      // A fetch or workspace change while checking GitHub can invalidate
+      // either end of the approved comparison, even when HEAD is unchanged.
+      const latest = await localBranch(directory, signal);
+      const baseSha = await localBase(directory, r.base, signal);
+      if (
+        root(workspace) !== directory ||
+        baseSha !== current.baseSha ||
+        latest.headSha !== current.headSha ||
+        latest.repo !== current.repo ||
+        latest.head !== current.head
+      )
         reject("scope_changed");
       return { ...current, ...remote };
     },

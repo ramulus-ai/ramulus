@@ -145,13 +145,17 @@ export function setToolAccess(
     data: { scope: record.scope, change: cmd.commandId, grants },
   });
   for (const subject of [actor.id, `agent:${cmd.agentId}`])
-    ctx.notify(subject, {
-      type: "plugin.installation.changed",
-      workspaceId: workspace,
-      resourceId: id,
-      revision: generation,
-      status: "active",
-      commandId: cmd.commandId,
-    });
+    ctx.notify(
+      subject,
+      {
+        type: "plugin.installation.changed",
+        workspaceId: workspace,
+        resourceId: id,
+        revision: generation,
+        status: "active",
+        commandId: cmd.commandId,
+      },
+      false,
+    );
   return { installationId: id, generation: String(generation) };
 }

@@ -38,9 +38,12 @@ export function storePluginChanges(changes: PluginChanges): PluginChanges {
 export function storeRanking(item: PluginInstallation, workspaceId: string) {
   return (
     item.origin === "builtin" &&
+    !item.sourceCredit &&
+    !item.textActions &&
     !item.selectionActions &&
     !item.unavailable &&
     !item.dataLocked &&
+    !item.bunRepair &&
     !item.restoredGeneration &&
     !item.unavailableActions &&
     !item.entry &&
@@ -55,9 +58,20 @@ export function storeRanking(item: PluginInstallation, workspaceId: string) {
 
 export function storeRankingRun(run: PluginRun, workspaceId: string, runId: string) {
   if (
+    run.frame?.offlinePage ||
+    run.diagnostic?.hint !== undefined ||
+    run.diagnostic?.file !== undefined ||
+    run.diagnostic?.line !== undefined ||
+    run.diagnostic?.column !== undefined ||
+    run.workspacePlan !== undefined ||
+    run.systemCall !== undefined ||
+    run.serviceExpiresAt !== undefined ||
+    run.serviceRecovery !== undefined ||
     run.model !== undefined ||
     run.task !== undefined ||
     run.pull !== undefined ||
+    run.push !== undefined ||
+    run.patchTarget !== undefined ||
     run.patchStatus !== undefined ||
     run.suggestion !== undefined ||
     run.progress !== undefined ||
@@ -132,6 +146,9 @@ function positive(value: unknown) {
 /** Limit the wire payload as well as the operation. The Client also
  * checks callback identity against the last validated frame. */
 export function storePluginCommand(type: string, input: unknown) {
+  // A private source copy can also be requested through the general conversation command.
+  if (type === "agent.create" && input && typeof input === "object" && Object.hasOwn(input, "pluginDraft"))
+    return false;
   if (!type.startsWith("plugin.")) return true;
   if (!input || typeof input !== "object" || Array.isArray(input)) return false;
   const data = input as Record<string, unknown>;

@@ -51,7 +51,8 @@ import {
   PermissionMode,
 } from "./model.ts";
 import { AssignmentRetryPolicy, ContextBundle, ReportArtifact, ReportFinding } from "./orchestration.ts";
-import { PluginCommands } from "./plugins/protocol.ts";
+import { restrictedPluginBuild } from "./plugins/channel.ts";
+import { PluginCommands, PluginEditReference } from "./plugins/protocol.ts";
 import { ScheduleSpec } from "./scheduling.ts";
 import { SettingsQuery } from "./settings.ts";
 import { PackageSlug } from "./skills.ts";
@@ -327,6 +328,7 @@ export const Command = z
       pushFirst: z.boolean().default(true).optional(),
     }),
     cmd("agent.create", {
+      pluginDraft: (restrictedPluginBuild ? z.never() : PluginEditReference).optional(),
       expectedDefault: AccountBindingPreview.optional(),
       startAsGoal: z.boolean().optional(),
       workspaceId: Id,

@@ -36,6 +36,7 @@ import { computerDestination } from "./destinations/computer/index.tsx";
 import { historyDestination } from "./destinations/history.tsx";
 import { libraryDestination } from "./destinations/library.tsx";
 import { plansDestination } from "./destinations/plans.tsx";
+import { pluginsDestination } from "./destinations/plugins.tsx";
 import { specDestination } from "./destinations/spec.tsx";
 import { HostProvider, runCommand, useHostStore, useHostTree } from "./host.tsx";
 import { I18nProvider, useResolvedLocale, useT } from "./i18n.tsx";
@@ -170,6 +171,7 @@ export const preloadSettings = (): Promise<void> => Settings.preload();
 
 const destinations = {
   workbench: workbenchDest(),
+  plugins: pluginsDestination,
   computer: computerDestination,
   companion: companionDestination,
   history: historyDestination,

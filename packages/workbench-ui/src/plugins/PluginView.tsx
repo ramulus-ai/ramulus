@@ -1,4 +1,15 @@
-import type { PluginFrame, PluginInstallation, PluginNode, PluginRun } from "@ramulus/core";
+import {
+  acceptsOperationResult,
+  type PluginFrame,
+  type PluginInstallation,
+  type PluginNode,
+  type PluginOperation,
+  type PluginRun,
+  pluginPageContent,
+  pluginPageFallback,
+  storeRanking,
+  storeRankingRun,
+} from "@ramulus/core";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { type T, useLocale, useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -6,8 +17,14 @@ import { useOverlays } from "../ui/overlays.tsx";
 import { storeBuild } from "./channel.ts";
 import { type PluginTarget, sendPlugin, usePluginMutation, usePluginProjection } from "./connection.ts";
 import { ModelOutcome, ModelReview } from "./ModelReview.tsx";
+import { InlineAnnotation, type OpenPanelAction, type PanelLinks, panelLinks } from "./PanelLinks.tsx";
+
+export type { OpenPanelAction } from "./PanelLinks.tsx";
+
 import { PluginDiff } from "./PluginDiff.tsx";
-import { PullDraft } from "./PullDraft.tsx";
+import { PluginPage } from "./PluginPage.tsx";
+import { GitDelivery } from "./PullDraft.tsx";
+import type { PageLoader } from "./page-program.ts";
 import { pluginProblemMessage } from "./problem.ts";
 import { StagedTest } from "./StagedTest.tsx";
 import { WorkspaceBatchReview } from "./WorkspaceBatchReview.tsx";
@@ -16,11 +33,26 @@ import "./plugins.css";
 export function pluginTitle(t: T, origin: string, title: string) {
   return origin === "builtin" && title === "plugins.ranking" ? t("plugins.ranking") : title;
 }
-export function PluginProblem({ reason, refresh }: { reason: string; refresh?: () => void }) {
+export function PluginProblem({
+  reason,
+  refresh,
+  retryAt,
+}: {
+  reason: string;
+  refresh?: (() => void) | undefined;
+  retryAt?: number | undefined;
+}) {
   const t = useT();
+  const locale = useLocale();
+  const message =
+    reason === "host_cooldown" && retryAt
+      ? t("plugins.hostCooldownUntil", {
+          time: new Intl.DateTimeFormat(locale, { timeStyle: "medium" }).format(Math.ceil(retryAt / 1000) * 1000),
+        })
+      : t(pluginProblemMessage(reason));
   return (
     <div className="plugin-line plugin-warning plugin-problem" role="status">
-      <span className="plugin-grow">{t(pluginProblemMessage(reason))}</span>
+      <span className="plugin-grow">{message}</span>
       {refresh ? (
         <button type="button" className="btn xs" onClick={refresh}>
           {t("right.refresh")}
@@ -40,7 +72,13 @@ function keyed<T>(items: T[]) {
   });
 }
 
+type DraftPage = { selected: string } | { disabled: boolean; open: (key: string) => void };
+
 interface ViewOptions {
+  draftPage?: DraftPage | undefined;
+  pageSession?: AbortSignal | undefined;
+  loadProgram?: PageLoader | undefined;
+  links?: PanelLinks;
   frame: PluginFrame;
   builtin: boolean;
   disabled: boolean;
@@ -49,12 +87,22 @@ interface ViewOptions {
 
 /** Only schema-validated data reaches this tree. Labels are text and never markup,
  * URLs, UI commands, arbitrary translation keys or selectors. */
-export function PluginView({ frame, builtin, disabled, onInput }: ViewOptions) {
+export function PluginView({
+  frame,
+  builtin,
+  disabled,
+  onInput,
+  links,
+  pageSession,
+  loadProgram,
+  draftPage,
+}: ViewOptions) {
   const t = useT();
   const locale = useLocale();
   const number = new Intl.NumberFormat(locale);
   const area = (key: string) =>
     key === "all" ? t("changes.allShort") : key === "staged" ? t("changes.staged") : t("changes.unstaged");
+  let pageIndex = 0;
   const node = (item: PluginNode): ReactNode => {
     switch (item.kind) {
       case "panel":
@@ -82,6 +130,54 @@ export function PluginView({ frame, builtin, disabled, onInput }: ViewOptions) {
           <div key={item.key} className="notice" data-tone={item.tone}>
             {item.text}
           </div>
+        );
+      case "svg":
+        if (storeBuild || builtin)
+          return (
+            <span key={item.key} dir="auto">
+              {item["aria-label"]}
+            </span>
+          );
+        return (
+          <svg
+            key={item.key}
+            className="plugin-drawing"
+            viewBox={`0 0 ${item.width} ${item.height}`}
+            role="img"
+            aria-label={item["aria-label"]}
+          >
+            <title>{item["aria-label"]}</title>
+            {keyed(item.shapes).map(({ key, value: s }) => {
+              if (s.kind === "line")
+                return (
+                  <line
+                    key={key}
+                    x1={s.x1}
+                    y1={s.y1}
+                    x2={s.x2}
+                    y2={s.y2}
+                    stroke="currentColor"
+                    strokeWidth={s.strokeWidth ?? 2}
+                    strokeLinecap="round"
+                    data-tone={s.stroke ?? "info"}
+                  />
+                );
+              if (s.kind === "rect")
+                return (
+                  <rect
+                    key={key}
+                    x={s.x}
+                    y={s.y}
+                    width={s.width}
+                    height={s.height}
+                    rx={s.rx}
+                    fill="currentColor"
+                    data-tone={s.fill ?? "info"}
+                  />
+                );
+              return <circle key={key} cx={s.cx} cy={s.cy} r={s.r} fill="currentColor" data-tone={s.fill ?? "info"} />;
+            })}
+          </svg>
         );
       case "meter":
         return (
@@ -133,6 +229,26 @@ export function PluginView({ frame, builtin, disabled, onInput }: ViewOptions) {
             ))}
           </div>
         );
+      case "annotation":
+        return (
+          <InlineAnnotation
+            key={JSON.stringify([frame.instance, frame.generation, item.key, item.line, item.excerpt, item.actionId])}
+            item={item}
+            disabled={disabled}
+            links={links}
+          />
+        );
+      case "actionLink": {
+        const link = links?.(item.actionId, false);
+        return (
+          <div className="plugin-line" key={item.key}>
+            <bdi>{item.label}</bdi>
+            <button type="button" className="btn sm" disabled={disabled || !link} onClick={() => link?.show()}>
+              {t("plugins.openAction", { action: item.actionId })}
+            </button>
+          </div>
+        );
+      }
       case "button":
         return (
           <button
@@ -172,6 +288,42 @@ export function PluginView({ frame, builtin, disabled, onInput }: ViewOptions) {
             <progress max={1} value={item.value} />
           </label>
         );
+      case "webView": {
+        if (storeBuild || builtin) return node(pluginPageFallback(item));
+        // Keys need only be unique among siblings. Match one selected
+        // page in the new frame even when two panels reuse the same key.
+        const id = JSON.stringify([pageIndex++, item.key]);
+        const request = draftPage && "open" in draftPage && "program" in item && item.program ? draftPage : undefined;
+        const grid = "sections" in item && item.layout === "grid";
+        const session = !disabled && frame.offlinePage ? pageSession : undefined;
+        if (!session && !grid) return node(pluginPageFallback(item));
+        return (
+          <PluginPage
+            key={JSON.stringify([frame.instance, frame.generation, frame.revision, item.key])}
+            page={item}
+            initiallyOpen={!!draftPage && "selected" in draftPage && draftPage.selected === id && frame.revision === 1}
+            requestSample={request ? () => request.open(id) : undefined}
+            sampleBusy={!!request?.disabled}
+            loadProgram={loadProgram}
+            links={disabled ? undefined : links}
+            session={session}
+            fallback={
+              grid ? (
+                <div className="plugin-page-grid">
+                  {item.sections.map((part) => (
+                    <section className="plugin-stack" key={part.key}>
+                      <strong dir="auto">{part.title}</strong>
+                      {part.children.map(node)}
+                    </section>
+                  ))}
+                </div>
+              ) : (
+                node(pluginPageContent(item))
+              )
+            }
+          />
+        );
+      }
       case "table":
         return (
           <div key={item.key} className="plugin-table">
@@ -212,7 +364,10 @@ export function PluginView({ frame, builtin, disabled, onInput }: ViewOptions) {
 }
 
 export function RunDisplay({
-  operation = false,
+  draftPage,
+  links,
+  inputVisible = false,
+  operation,
   delegate = false,
   run,
   target,
@@ -220,7 +375,10 @@ export function RunDisplay({
   refresh,
 }: {
   run: PluginRun;
-  operation?: boolean;
+  draftPage?: DraftPage | undefined;
+  links?: PanelLinks;
+  inputVisible?: boolean;
+  operation?: PluginOperation | undefined;
   delegate?: boolean;
   target: PluginTarget;
   offline: boolean;
@@ -231,9 +389,46 @@ export function RunDisplay({
   const { busy, failure, perform } = usePluginMutation();
   const overlays = useOverlays();
   const frame = run.frame;
-  const approval = run.suggestion?.approval;
   const patch = run.suggestion;
+  const stage = run.patchStatus === "applied" && !run.patchTarget ? patch?.stage : undefined;
+  const approval = stage ?? (!run.patchStatus ? patch?.approval : undefined);
+  const staging = run.patchTarget === "index";
+  const statusLabel =
+    run.patchStatus === "applied"
+      ? staging
+        ? "plugins.stageApplied"
+        : "plugins.editApplied"
+      : run.patchStatus === "declined"
+        ? staging
+          ? "plugins.stageDeclined"
+          : "plugins.editDeclined"
+        : run.patchStatus === "unknown"
+          ? staging
+            ? "plugins.stageUnknown"
+            : "plugins.unknown"
+          : "plugins.suggestion";
   const builtin = run.installationId === "builtin-changes-ranking";
+  if (!storeBuild && run.push) {
+    if (
+      !target.operator ||
+      target.remoteName ||
+      run.workspaceId !== target.workspaceId ||
+      run.mode !== "read" ||
+      run.pull ||
+      run.task ||
+      run.model ||
+      run.suggestion ||
+      run.workspacePlan ||
+      run.patchStatus ||
+      frame ||
+      builtin
+    )
+      return <PluginProblem reason="permission_denied" />;
+    // Delivery is independent of script execution. A pending or uncertain
+    // external write has no cancel/replay action, even if the script stopped.
+    if (run.push.status !== "available" && run.push.status !== "declined")
+      return <GitDelivery key={run.runId} run={run} target={target} refresh={refresh} offline={offline} />;
+  }
   if (
     !storeBuild &&
     target.operator &&
@@ -242,17 +437,30 @@ export function RunDisplay({
     run.model.status !== "received" &&
     run.model.status !== "sending"
   )
-    return run.model.status === "completed" && run.model.usage ? (
-      <ModelOutcome status={run.model.status} usage={run.model.usage} />
+    return run.model.status === "completed" ? (
+      <ModelOutcome {...run.model} />
     ) : (
       <ModelOutcome status={run.model.status} />
     );
-  if (run.diagnostic && !frame) return <PluginProblem reason={run.diagnostic.code} refresh={refresh} />;
+  if (!storeBuild && !patch && run.patchStatus === "unknown")
+    return (
+      <strong role="status" className="plugin-warning">
+        {t(staging ? "plugins.stageUnknown" : "plugins.batchUnknown")}
+      </strong>
+    );
+  if (run.diagnostic && !frame)
+    return (
+      <PluginProblem
+        reason={run.diagnostic.code}
+        retryAt={run.diagnostic.retryAt}
+        refresh={timedOut(run) || run.diagnostic.code === "host_cooldown" ? undefined : refresh}
+      />
+    );
   if (run.patchStatus === "applying")
     return (
       <div className="plugin-line" role="status">
         <span className="spin" />
-        {t("plugins.applying")}
+        {t(staging ? "plugins.stageApplying" : "plugins.applying")}
       </div>
     );
   if (run.status === "cancelled") return <span>{t("plans.status.cancelled")}</span>;
@@ -301,6 +509,23 @@ export function RunDisplay({
         {failure ? <PluginProblem reason={failure} refresh={refresh} /> : null}
       </>
     );
+  if (operation?.kind === "json" && run.status === "succeeded") {
+    const value = run.result;
+    if (!acceptsOperationResult(operation, value))
+      return <PluginProblem reason="incompatible_contract" refresh={refresh} />;
+    const display =
+      typeof value === "number"
+        ? value.toLocaleString(locale, { maximumSignificantDigits: 17 })
+        : typeof value === "boolean"
+          ? t(value ? "question.yes" : "question.no")
+          : value;
+    return (
+      <div role="status" className="plugin-line">
+        <code dir="ltr">{operation.field.join(".")}</code>
+        <strong dir="auto">{display}</strong>
+      </div>
+    );
+  }
   if (operation && run.status === "succeeded" && typeof run.result === "boolean")
     return (
       <span role="status" className={run.result ? "plugin-line" : "plugin-warning"}>
@@ -328,23 +553,48 @@ export function RunDisplay({
       {frame ? (
         <PluginView
           frame={frame}
+          draftPage={draftPage}
           builtin={builtin}
           disabled={busy || offline || run.status === "running" || run.status === "queued"}
           onInput={onInput}
+          loadProgram={
+            storeBuild || builtin ? undefined : (signal) => target.api.pageProgram(target.workspaceId, frame, signal)
+          }
+          pageSession={
+            run.mode === "sample" &&
+            run.status === "succeeded" &&
+            run.actionId === "open" &&
+            frame.instance === run.runId &&
+            frame.generation === run.generation &&
+            target.operator &&
+            target.online &&
+            run.workspaceId === target.workspaceId
+              ? target.session
+              : undefined
+          }
+          links={links}
         />
       ) : (
         <>
           {run.sampleInput !== undefined ? (
             <>
-              <span className="plugin-caption">{t("composer.ctx.input")}</span>
-              <pre className="plugin-source">{JSON.stringify(run.sampleInput, null, 2)}</pre>
+              {!inputVisible ? (
+                <>
+                  <span className="plugin-caption">{t("composer.ctx.input")}</span>
+                  <pre className="plugin-source">{JSON.stringify(run.sampleInput, null, 2)}</pre>
+                </>
+              ) : null}
               <span className="plugin-caption">{t("composer.ctx.output")}</span>
             </>
           ) : null}
-          {run.pull || run.task || run.model ? (
+          {run.pull || run.push || run.task || run.model || run.workspacePlan ? (
             <Disclosure summary={t("composer.ctx.output")}>
               <pre className="plugin-source">{JSON.stringify(run.result, null, 2)}</pre>
             </Disclosure>
+          ) : inputVisible && typeof run.result === "string" ? (
+            <pre className="plugin-source" dir="auto">
+              {run.result || t("plugins.emptyText")}
+            </pre>
           ) : (
             <pre className="plugin-source">{JSON.stringify(run.result, null, 2)}</pre>
           )}
@@ -360,24 +610,24 @@ export function RunDisplay({
           refresh={refresh}
         />
       ) : null}
-      {!storeBuild && run.pull && target.operator ? (
-        <PullDraft key={run.runId} run={run} target={target} refresh={refresh} />
+      {!storeBuild && (run.pull || run.push) && target.operator ? (
+        <GitDelivery key={run.runId} run={run} target={target} refresh={refresh} offline={offline} />
       ) : null}
       {!storeBuild && run.task && target.operator ? (
         <StagedTest key={run.runId} runId={run.runId} task={run.task} target={target} refresh={refresh} />
       ) : null}
+      {!storeBuild && !patch && run.patchStatus ? (
+        <strong role="status" className={run.patchStatus === "applied" ? "" : "plugin-warning"}>
+          {t(statusLabel)}
+        </strong>
+      ) : null}
       {run.suggestion ? (
         <div className="plugin-stack plugin-preview">
-          <strong role="status">
-            {t(
-              run.patchStatus === "applied"
-                ? "plugins.editApplied"
-                : run.patchStatus === "declined"
-                  ? "plugins.editDeclined"
-                  : run.patchStatus === "unknown"
-                    ? "plugins.unknown"
-                    : "plugins.suggestion",
-            )}
+          <strong
+            role="status"
+            className={run.patchStatus === "declined" || run.patchStatus === "unknown" ? "plugin-warning" : ""}
+          >
+            {t(statusLabel)}
           </strong>
           <bdi>{run.suggestion.path}</bdi>
           <PluginDiff before={run.suggestion.before} after={run.suggestion.after} />
@@ -395,7 +645,6 @@ export function RunDisplay({
           approval &&
           patch &&
           target.operator &&
-          !run.patchStatus &&
           run.mode === "read" &&
           run.status === "succeeded" &&
           !run.diagnostic ? (
@@ -405,16 +654,20 @@ export function RunDisplay({
               disabled={busy || offline}
               onClick={() =>
                 void perform(async () => {
-                  const title = t("plugins.applyEdit");
+                  const title = t(stage ? "plugins.stageEdit" : "plugins.applyEdit");
                   if (
                     !(await overlays.confirm({
                       title,
-                      body: [patch.path, t("plugins.editApproval"), approval.requestDigest.slice(0, 12)].join(" · "),
+                      body: stage
+                        ? [patch.path, stage.branch, stage.head?.slice(0, 12), t("plugins.stageApproval")]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : [patch.path, t("plugins.editApproval"), approval.requestDigest.slice(0, 12)].join(" · "),
                       danger: true,
                     }))
                   )
                     return;
-                  await sendPlugin(target, "plugin.patch.apply", {
+                  await sendPlugin(target, stage ? "plugin.git.stage" : "plugin.patch.apply", {
                     workspaceId: target.workspaceId,
                     runId: run.runId,
                     handle: approval.handle,
@@ -424,13 +677,13 @@ export function RunDisplay({
                 })
               }
             >
-              {t("plugins.applyEdit")}
+              {t(stage ? "plugins.stageEdit" : "plugins.applyEdit")}
             </button>
           ) : null}
         </div>
       ) : null}
-      {run.workspacePlan && target.operator ? (
-        <WorkspaceBatchReview target={target} run={run} offline={offline} refresh={refresh} />
+      {!storeBuild && run.mode === "read" && run.workspacePlan && target.operator ? (
+        <WorkspaceBatchReview key={run.runId} target={target} run={run} offline={offline} refresh={refresh} />
       ) : null}
       {frame && run.diagnostic ? (
         <span className="plugin-warning" role="status">
@@ -504,8 +757,11 @@ export function PreviousPluginFrame({
         !run.diagnostic &&
         !run.model &&
         !run.pull &&
+        !run.push &&
         !run.task &&
         !run.suggestion &&
+        !run.workspacePlan &&
+        !run.patchStatus &&
         run.frame?.instance === runId &&
         run.frame.generation === generation;
       return { seq: run.seq ?? 0, frame: matches ? run.frame : undefined };
@@ -540,8 +796,21 @@ export function PreviousPluginFrame({
   );
 }
 
+export type ActionOutcome = "success" | "failed" | "timeout";
+
+// Fetching a finished run again cannot restart it. Only the action's own
+// submit button knows the current input and which approvals must be renewed.
+function timedOut(run: PluginRun) {
+  return run.status === "failed" && run.diagnostic?.code === "runner_timeout" && !run.frame;
+}
+
 export function PluginRunView({
-  operation = false,
+  catalogOffline = false,
+  renderSample,
+  openPanelAction,
+  onResult,
+  operation,
+  measurement,
   target,
   runId,
   delegate = false,
@@ -550,20 +819,31 @@ export function PluginRunView({
   target: PluginTarget;
   runId: string;
   delegate?: boolean;
-  operation?: boolean;
+  operation?: PluginOperation | undefined;
   installed?: PluginInstallation;
+  measurement?: string;
+  openPanelAction?: OpenPanelAction | undefined;
+  onResult?: ((id: string, result: ActionOutcome) => void) | undefined;
+  catalogOffline?: boolean;
+  renderSample?: ((run: PluginRun) => ReactNode) | undefined;
 }) {
   const t = useT();
+  const locale = useLocale();
   const load = useCallback(
     async (signal: AbortSignal) => {
       const run = await target.api.run(target.workspaceId, runId, signal);
-      return { ...run, seq: run.seq ?? 0 };
+      return { run, seq: run.seq ?? 0, target };
     },
     [target, runId],
   );
   // A result check can mark the snapshot stale and emit a run event.
   // Its response already includes every change up to the returned cursor.
-  const { data, offline, refresh } = usePluginProjection(target, runId, load, ({ events }, current) => {
+  const {
+    data: snapshot,
+    offline: interrupted,
+    readFailure,
+    refresh,
+  } = usePluginProjection(target, runId, load, ({ events }, current) => {
     if (
       installed &&
       events.some(
@@ -581,11 +861,88 @@ export function PluginRunView({
         e.type === "plugin.installation.changed",
     );
   });
+  // Reconnection creates a new target. Wait for a fresh Host read before
+  // accepting input on a previously displayed ranking.
+  const data = snapshot?.target === target ? snapshot.run : undefined;
+  const offline = interrupted || catalogOffline;
+  useEffect(() => {
+    if (!onResult) return;
+    if (offline) onResult(runId, "failed");
+    else if (data && data.status !== "queued" && data.status !== "running")
+      onResult(
+        runId,
+        data.status === "succeeded" && !data.diagnostic ? "success" : timedOut(data) ? "timeout" : "failed",
+      );
+  }, [onResult, runId, data, offline]);
+  const prior = snapshot?.run;
+  if (
+    offline &&
+    !readFailure &&
+    prior?.frame &&
+    !prior.diagnostic &&
+    installed?.status === "active" &&
+    installed.generation === prior.generation &&
+    storeRanking(installed, target.workspaceId) &&
+    storeRankingRun(prior, target.workspaceId, runId)
+  )
+    return (
+      <div className="plugin-stack">
+        <span className="plugin-caption" role="status">
+          {t("plugins.offlineRanking")}
+        </span>
+        <PluginView frame={prior.frame} builtin disabled onInput={() => {}} />
+      </div>
+    );
+  if (!storeBuild && measurement && data && !offline) {
+    if (
+      data.runId !== runId ||
+      data.workspaceId !== target.workspaceId ||
+      data.installationId !== installed?.installationId ||
+      data.generation !== installed?.generation ||
+      data.mode !== "read" ||
+      data.actionId !== measurement ||
+      data.frame ||
+      data.model ||
+      data.pull ||
+      data.push ||
+      data.task ||
+      data.suggestion ||
+      data.workspacePlan ||
+      data.patchStatus
+    )
+      return <PluginProblem reason="scope_changed" />;
+    if (data.diagnostic)
+      return <PluginProblem reason={data.diagnostic.code} retryAt={data.diagnostic.retryAt} refresh={refresh} />;
+    if (data.status === "succeeded")
+      return typeof data.result === "number" &&
+        Number.isInteger(data.result) &&
+        data.result >= 1 &&
+        data.result <= 65535 ? (
+        <strong role="status" className="num">
+          {data.result.toLocaleString(locale)}
+        </strong>
+      ) : (
+        <PluginProblem reason="incompatible_contract" />
+      );
+  }
+  // A global draft may have been built in another workspace. Keep this
+  // session's new sample local to the card that requested it.
+  if (!storeBuild && renderSample && !installed && !offline && data?.runId === runId && data.mode === "sample") {
+    const sample = renderSample(data);
+    if (sample) return sample;
+  }
   return (
     <div className="plugin-stack">
-      {offline ? <PluginProblem reason="offline" refresh={refresh} /> : null}
+      {offline ? (
+        <PluginProblem
+          reason={readFailure ?? "offline"}
+          refresh={target.online && installed?.origin !== "builtin" ? refresh : undefined}
+        />
+      ) : null}
       {data && !offline ? (
         <RunDisplay
+          links={panelLinks(target, data, installed, openPanelAction)}
+          inputVisible={installed?.entry === "script"}
           operation={operation}
           delegate={delegate}
           run={data}

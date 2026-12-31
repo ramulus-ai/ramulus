@@ -1,3 +1,5 @@
+import { pluginSourceLimits } from "@ramulus/core";
+
 // This program runs only inside a pinned Bun process, never in the Node Host.
 // A group shares the OS account. Its pipes provide routing, not a sandbox.
 export const trustedSdk = `
@@ -7,8 +9,40 @@ export const schema=Object.freeze(Object.fromEntries(
 ));
 `;
 export const bunWorker = String.raw`
+import {lstatSync,rmdirSync,unlinkSync} from "node:fs";
+import {basename,dirname,join} from "node:path";
 import {createInterface} from "node:readline";
 import {pathToFileURL} from "node:url";
+// Dynamic imports need the files until the process stops. On pipe loss the
+// Host cannot clean up, so remember only the files it staged before import.
+// Never enumerate a workspace, sweep sibling workers or follow a replacement.
+const scratch=process.cwd(),owner=process.argv[2],stages=[];
+const identity=(path,dir)=>{
+  try{
+    const st=lstatSync(path,{bigint:true});
+    if(dir?st.isDirectory():st.isFile())return st.dev+":"+st.ino;
+  }catch{}
+};
+function remember(dir,tag,names){
+  if(!owner||!tag||identity(scratch,true)!==owner||identity(dir,true)!==tag)throw Error();
+  const files=names.map(name=>{
+    const path=join(dir,name),id=identity(path,false);
+    if(!id)throw Error();
+    return {path,id};
+  });
+  stages.push({dir,tag,files});
+}
+if(owner)remember(scratch,owner,["worker.mjs","bunfig.toml"]);
+function releaseStages(){
+  if(!owner||identity(scratch,true)!==owner)return;
+  for(const {dir,tag,files} of stages.reverse()){
+    if(identity(dir,true)!==tag)continue;
+    for(const {path,id} of files){
+      if(identity(path,false)===id)try{unlinkSync(path)}catch{}
+    }
+    try{rmdirSync(dir)}catch{}
+  }
+}
 const output=process.stdout.write.bind(process.stdout);
 const limits={protocol:1,frame:65536,window:262144,features:["chunks","progress","abort"]};
 const size=limits.frame;
@@ -96,10 +130,20 @@ const receive=async({id,method,params,installation,generation,runtime:expected})
     const key=keyOf({installation,generation});
     if(method==="load"){
       if(tools.has(key))throw Error();
+      if(owner){
+        const name=basename(dirname(params.path)),n=params.moduleCount;
+        if(!/^module-[a-zA-Z0-9]{6}$/.test(name)||!Number.isInteger(n)||n<1||n>${pluginSourceLimits.files})throw Error();
+        remember(join(scratch,name),params.stage,["api.mjs",...Array.from({length:n},(_,i)=>"m"+i+".mjs")]);
+      }
       const module=await import(pathToFileURL(params.path).href);
+      signal.throwIfAborted();
       const factory=params.split?module.default:module.host?.factory;
       if(typeof factory!=="function")throw Error();
       const hooks=await factory({directory:params.directory,dataDirectory:params.dataDirectory,signal},{});
+      if(signal.aborted){
+        try{await hooks?.dispose?.()}catch{process.exit(2)}
+        signal.throwIfAborted();
+      }
       const names=Object.keys(hooks.tools).sort();
       if(JSON.stringify(names)!==JSON.stringify(params.tools)||names.some(name=>typeof hooks.tools[name]!=="function")||
          Object.keys(hooks).some(k=>!["tools","dispose"].includes(k))||
@@ -132,6 +176,7 @@ lines.on("line",line=>{
 const group = -process.pid;
 const signalGroup = process.kill.bind(process);
 const lostParent = () => {
+  try { releaseStages(); } catch { /* Cleanup must not prevent group teardown. */ }
   try { if(group < -1) signalGroup(group,"SIGKILL"); }
   catch { /* no group on an unsupported launcher */ }
   process.exit(0);

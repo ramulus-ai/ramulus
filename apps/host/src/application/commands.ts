@@ -359,6 +359,10 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
   let reserved = false;
   let staged: Awaited<ReturnType<NonNullable<CommandContext["pluginService"]>["stageActivation"]>>;
   try {
+    if (isPluginCommand(cmd) && ctx.pluginService && !repo.receiptBinding(commandId)) {
+      const ready = ctx.pluginService.prepareCommand(ctx.authority?.id ?? "local-operator", cmd);
+      if (ready) await ready;
+    }
     if (cmd.type === "plugin.activate" && ctx.pluginService && !repo.receiptBinding(commandId)) {
       staged = await ctx.pluginService.stageActivation(ctx.authority?.id ?? "local-operator", cmd);
     }
@@ -366,6 +370,20 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
       cmd.type === "plugin.draft.import" && ctx.pluginService && !repo.receiptBinding(commandId)
         ? await ctx.pluginService.stageImport(ctx.authority?.id ?? "local-operator", cmd)
         : undefined;
+    if (cmd.type === "agent.create" && cmd.pluginDraft && !repo.receiptBinding(commandId)) {
+      if (
+        !ctx.pluginService ||
+        ctx.authority?.agentPrincipal ||
+        ctx.authority?.companionPrincipal ||
+        ctx.authority?.deviceGrant ||
+        ctx.authority?.workspaceIds ||
+        cmd.parentId ||
+        cmd.pairedDispatch ||
+        cmd.workspaceId !== cmd.pluginDraft.workspaceId ||
+        cmd.permissionMode === "read-only"
+      )
+        throw new CommandError("permission_denied", "Cannot attach a plugin draft to this conversation");
+    }
     const live =
       (cmd.type === "agent.create" || cmd.type === "agent.send") &&
       (cmd.computerLiveRunId || cmd.computerLiveFollow) &&
@@ -391,6 +409,11 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
         : staged
           ? staged.activate()
           : apply(ctx, live?.input ?? cmd, now, live ? { protectedInput: live.protectedInput } : undefined);
+      if (cmd.type === "agent.create" && cmd.pluginDraft) {
+        if (!ctx.pluginService || typeof result === "function" || !result?.agentId)
+          throw new CommandError("permission_denied", "No conversation for this plugin draft");
+        ctx.pluginService.startDraftCopy(actor ?? "local-operator", cmd.pluginDraft, result.agentId, commandId);
+      }
       if (ctx.pluginService) {
         const changed = bindPluginInput(
           repo,

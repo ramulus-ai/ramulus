@@ -1,9 +1,14 @@
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { ServiceStopped, type TrustedCall, type TrustedModule } from "../application/plugins/trusted-runtime.ts";
+import {
+  ServiceStopped,
+  type TrustedCall,
+  TrustedLoadFailed,
+  type TrustedModule,
+} from "../application/plugins/trusted-runtime.ts";
 import { BunReply, bunProtocol } from "./bun-reply.ts";
 import { bunWorker, trustedSdk } from "./bun-worker.ts";
 import { readScriptArtifact } from "./portable-builder.ts";
@@ -12,12 +17,39 @@ const { frame } = bunProtocol;
 const emptyBuffer = Buffer.alloc(0);
 const decode = new TextDecoder("utf8", { fatal: true });
 type Pending = {
+  loading: boolean;
   service: boolean;
   decoder?: BunReply;
   signal?: AbortSignal;
   credit: number;
   settle: (value: unknown, failed: boolean) => void;
 };
+class LoadCancelled extends Error {}
+type ModuleLoad = {
+  generation: number;
+  digest: string;
+  ready: Promise<void>;
+  pending?: { controller: AbortController; waiters: number };
+};
+// A factory belongs to the installation. Keep its dispatch and any failure
+// tied to the original run, even when that caller leaves before its peers.
+async function waitForLoad(entry: ModuleLoad, signal?: AbortSignal) {
+  const pending = entry.pending;
+  if (!pending || pending.controller.signal.aborted) return entry.ready;
+  pending.waiters++;
+  // A handover has no per-call cancellation and must keep its reservation.
+  if (!signal) return entry.ready;
+  const leave = () => {
+    if (--pending.waiters === 0) pending.controller.abort(signal.reason);
+  };
+  signal.addEventListener("abort", leave, { once: true });
+  try {
+    await entry.ready;
+    signal.throwIfAborted();
+  } finally {
+    signal.removeEventListener("abort", leave);
+  }
+}
 type Subject = Pick<TrustedCall, "installation" | "generation" | "serviceExpiresAt">;
 export interface BunConfig {
   binary: string;
@@ -25,12 +57,18 @@ export interface BunConfig {
   root: string;
 }
 const write = (file: string, source: string) => writeFileSync(file, source, { mode: 0o600, flag: "wx" });
+function directoryId(path: string) {
+  const st = lstatSync(path, { bigint: true });
+  if (!st.isDirectory()) throw Error("isolation_unavailable");
+  return `${st.dev}:${st.ino}`;
+}
 export class BunProcess {
   readonly id = randomUUID();
   readonly #process: ChildProcessByStdio<Writable, Readable, null>;
   readonly #dir: string;
+  readonly #owner: string;
   readonly #pending = new Map<string, Pending>();
-  readonly loaded = new Map<string, { generation: number; digest: string; ready: Promise<void> }>();
+  readonly loaded = new Map<string, ModuleLoad>();
   readonly ready: Promise<void>;
   readonly exited: Promise<void>;
   #buffer: Buffer = emptyBuffer;
@@ -44,20 +82,32 @@ export class BunProcess {
   constructor(config: BunConfig, onClose: () => void) {
     mkdirSync(config.root, { recursive: true, mode: 0o700 });
     this.#dir = mkdtempSync(join(config.root, "worker-"));
+    this.#owner = directoryId(this.#dir);
     const file = join(this.#dir, "worker.mjs");
     const settings = join(this.#dir, "bunfig.toml");
     try {
       write(file, bunWorker);
       write(settings, '[install]\nauto = "disable"\noffline = true\n');
-      this.#process = spawn(config.binary, ["--no-install", "--no-env-file", `--config=${settings}`, file], {
-        cwd: this.#dir,
-        detached: true,
-        windowsHide: true,
-        env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: this.#dir, TMPDIR: this.#dir, BUN_INSTALL_AUTO: "disable" },
-        stdio: ["pipe", "pipe", "ignore"],
-      });
+      this.#process = spawn(
+        config.binary,
+        ["--no-install", "--no-env-file", `--config=${settings}`, file, this.#owner],
+        {
+          cwd: this.#dir,
+          detached: true,
+          windowsHide: true,
+          env: {
+            PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+            HOME: this.#dir,
+            TMPDIR: this.#dir,
+            BUN_INSTALL_AUTO: "disable",
+            // A private, single-use worker must not leave a second copy of plugin code in its cache.
+            BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+          },
+          stdio: ["pipe", "pipe", "ignore"],
+        },
+      );
     } catch (err) {
-      rmSync(this.#dir, { recursive: true, force: true });
+      this.#cleanup();
       throw err;
     }
     const child = this.#process;
@@ -70,12 +120,7 @@ export class BunProcess {
     child.once("exit", () => this.stop());
     child.once("close", () => {
       this.stop();
-
-      try {
-        rmSync(this.#dir, { recursive: true, force: true });
-      } catch {
-        /* Do not fail the Host on cleanup. */
-      }
+      this.#cleanup();
     });
     this.ready = this.#request("init", { protocol: 1, version: config.version }, 5000)
       .then((response) => {
@@ -87,6 +132,13 @@ export class BunProcess {
       });
     // The process may exit before the owner finishes async directory checks.
     void this.ready.catch(() => {});
+  }
+  #cleanup() {
+    try {
+      if (directoryId(this.#dir) === this.#owner) rmSync(this.#dir, { recursive: true, force: true });
+    } catch {
+      /* Already removed by the worker, or no longer ours. */
+    }
   }
   readonly #onStop: () => void;
   #watch() {
@@ -125,7 +177,7 @@ export class BunProcess {
         if (reply.runtime !== this.id || typeof reply.id !== "string") throw Error("invalid_frame");
         const pending = this.#pending.get(reply.id);
         if (!pending) continue;
-        if (pending.signal?.aborted) {
+        if (pending.signal?.aborted && !pending.loading) {
           if (pending.service && reply.stopped === true && Object.keys(reply).length === 3) {
             pending.settle(new ServiceStopped(), true);
             continue;
@@ -137,8 +189,19 @@ export class BunProcess {
           continue;
         }
         if (!pending.decoder) {
-          if (Object.hasOwn(reply, "result") === Object.hasOwn(reply, "error")) throw Error("invalid_frame");
-          pending.settle(reply.result, Object.hasOwn(reply, "error"));
+          if (
+            pending.loading &&
+            pending.signal?.aborted &&
+            reply.error === "cancelled" &&
+            Object.keys(reply).length === 3
+          ) {
+            pending.settle(new LoadCancelled(), true);
+            continue;
+          }
+          const failed = Object.hasOwn(reply, "error");
+          if (Object.hasOwn(reply, "result") === failed || (failed && reply.error !== "failed"))
+            throw Error("invalid_frame");
+          pending.settle(reply.result, failed);
           continue;
         }
         const result = pending.decoder.receive(reply);
@@ -213,13 +276,17 @@ export class BunProcess {
         signal?.removeEventListener("abort", cancel);
         clearTimeout(timeout);
         clearTimeout(grace);
-        if (failed && value instanceof ServiceStopped) reject(value);
-        else if (signal?.aborted) reject(signal.reason);
+        // A registration may already have succeeded when our abort crossed
+        // its reply. Keep the registered module and cancel only the caller.
+        if (failed && (value instanceof ServiceStopped || value instanceof LoadCancelled)) reject(value);
+        else if (signal?.aborted && method !== "load") reject(signal.reason);
+        else if (failed && method === "load" && !this.#closed) reject(new TrustedLoadFailed("interrupted"));
         else if (failed) reject(Error(this.#closed ? "outcome_unknown" : "interrupted"));
         else resolve(value);
       };
       this.#pending.set(id, {
         settle,
+        loading: method === "load",
         service: method === "invoke" && !!subject?.serviceExpiresAt,
         credit: 0,
         ...(decoder ? { decoder } : {}),
@@ -235,51 +302,99 @@ export class BunProcess {
         settle(undefined, true);
         return;
       }
-      if (cancelled || signal?.aborted) {
-        settle(undefined, true);
-        return;
-      }
       this.#write(line);
     });
   }
-  async load(call: TrustedModule, directory: string, dataDirectory: () => Promise<string>) {
-    const { installation, generation, digest } = call;
+  async load(
+    call: TrustedModule & { signal?: AbortSignal },
+    directory: string,
+    dataDirectory: () => Promise<string>,
+  ): Promise<void> {
+    const { installation, generation, digest, signal } = call;
+    signal?.throwIfAborted();
     const current = this.loaded.get(installation);
     if (current) {
       if (current.generation !== generation || current.digest !== digest) throw Error("generation_conflict");
-      return current.ready;
+      try {
+        return await waitForLoad(current, signal);
+      } catch (error) {
+        // A fresh caller can arrive during cancellation or a failed admission.
+        // It must pass its own checks before reserving another load.
+        if (this.stopped || this.loaded.get(installation) === current) throw error;
+        call.check();
+        return this.load(call, directory, dataDirectory);
+      }
     }
-    const ready = this.#load(call, directory, dataDirectory);
-    this.loaded.set(installation, { generation, digest, ready });
-    try {
-      await ready;
-    } catch (error) {
-      this.stop();
-      throw error;
-    }
+    let dispatched = false;
+    const controller = new AbortController();
+    const ready = this.#load(call, directory, dataDirectory, controller.signal, () => {
+      call.dispatch?.("loading");
+      controller.signal.throwIfAborted();
+      dispatched = true;
+    })
+      .catch((error) => {
+        // Only a confirmed cancellation or a pre-dispatch rejection can
+        // release this reservation without retiring the shared process.
+        if (dispatched && !(error instanceof LoadCancelled)) this.stop();
+        else this.loaded.delete(installation);
+        throw error instanceof LoadCancelled ? (signal?.reason ?? controller.signal.reason) : error;
+      })
+      .finally(() => {
+        delete entry.pending;
+      });
+    const entry: ModuleLoad = { generation, digest, ready, pending: { controller, waiters: 0 } };
+    this.loaded.set(installation, entry);
+    return waitForLoad(entry, signal);
   }
-  async #load(call: TrustedModule, directory: string, prepareData: () => Promise<string>) {
+  async #load(
+    call: TrustedModule,
+    directory: string,
+    prepareData: () => Promise<string>,
+    signal: AbortSignal,
+    dispatch: () => void,
+  ) {
     await this.ready;
     call.check();
     const dataDirectory = await prepareData();
     call.check();
     const { host } = readScriptArtifact(call.program);
     if (!host) throw Error("incompatible_contract");
+    if (directoryId(this.#dir) !== this.#owner) throw Error("isolation_unavailable");
     const dir = mkdtempSync(join(this.#dir, "module-"));
-    write(join(dir, "api.mjs"), trustedSdk);
-    for (const [i, text] of host.modules.entries()) write(join(dir, `m${i}.mjs`), text);
-    const tools = host.tools.map((tool) => tool.id).sort();
-    call.check();
-    const result = await this.#request(
-      "load",
-      { directory, dataDirectory, tools, digest: call.digest, path: join(dir, "m0.mjs"), split: host.split },
-      30000,
-      call,
-      undefined,
-      undefined,
-      () => call.dispatch?.("loading"),
-    );
-    if (JSON.stringify(result) !== JSON.stringify(tools)) throw Error("incompatible_contract");
+    const stage = directoryId(dir);
+    try {
+      write(join(dir, "api.mjs"), trustedSdk);
+      for (const [i, text] of host.modules.entries()) write(join(dir, `m${i}.mjs`), text);
+      const tools = host.tools.map((tool) => tool.id).sort();
+      call.check();
+      const result = await this.#request(
+        "load",
+        {
+          directory,
+          dataDirectory,
+          tools,
+          digest: call.digest,
+          path: join(dir, "m0.mjs"),
+          split: host.split,
+          stage,
+          moduleCount: host.modules.length,
+        },
+        30000,
+        call,
+        signal,
+        undefined,
+        dispatch,
+      );
+      if (JSON.stringify(result) !== JSON.stringify(tools)) throw Error("incompatible_contract");
+    } catch (error) {
+      try {
+        if (directoryId(this.#dir) === this.#owner && directoryId(dir) === stage)
+          rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Keep the original load outcome. Worker cleanup retries the whole tree.
+      }
+      throw error;
+    }
   }
   invoke(call: TrustedCall) {
     call.check();
@@ -292,7 +407,7 @@ export class BunProcess {
       call,
       call.signal,
       new BunReply(entry.stream, call.progress),
-      () => call.dispatch?.("invoking"),
+      () => call.dispatch?.("invoking", this.#process.pid),
     );
   }
   async dispose() {
@@ -314,10 +429,31 @@ export class BunProcess {
     this.#onStop();
     for (const request of this.#pending.values()) request.settle(undefined, true);
     if (this.#process.pid) {
+      if (process.platform === "win32") {
+        // Windows has no portable negative-PID process-group kill. `taskkill`
+        // with `/T` is the supported way to reclaim descendants when a Bun
+        // worker ignores the protocol shutdown or dies during a service lease.
+        try {
+          const killer = spawn("taskkill", ["/PID", String(this.#process.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          killer.unref();
+        } catch {
+          // Fall back to the direct child below when taskkill is unavailable.
+        }
+      } else {
+        try {
+          process.kill(-this.#process.pid, "SIGKILL");
+        } catch {
+          // The group leader may have exited. The direct-child fallback below
+          // still closes the pipe and settles all pending requests.
+        }
+      }
       try {
-        process.kill(-this.#process.pid, "SIGKILL");
-      } catch {
         this.#process.kill("SIGKILL");
+      } catch {
+        /* The child may have exited between the tree kill and this fallback. */
       }
     }
     this.#process.stdin.destroy();

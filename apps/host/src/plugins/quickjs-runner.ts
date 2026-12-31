@@ -29,6 +29,9 @@ import { allowsStagedSource, safePluginText } from "./source-policy.ts";
 
 const expected = "105c3bed22d457e43e3d1c3c1c6959fda62a8fe06f0fc8a985303c3a2be72232";
 const requireModule = createRequire(import.meta.url);
+// Guest imports target the in-memory SDK. Encode the specifier just as for
+// plugin entries so the Host bundle carries no external SDK import.
+const guestSdk = JSON.stringify("ramulus");
 let running = 0;
 function interrupted(signal: unknown) {
   return signal === "SIGTERM" || signal === "SIGINT" || signal === "SIGHUP";
@@ -190,7 +193,7 @@ async function evaluate(
   };
   const quoted = (value: unknown) => `JSON.parse(${JSON.stringify(JSON.stringify(value))})`;
   const start = `import * as plugin from ${JSON.stringify(script.entry)};
-    import {render} from "ramulus";
+    import {render} from ${guestSdk};
     const input=${quoted(input)};
     const result=await render(${action ? `ctx=>plugin[${JSON.stringify(action.export)}].run(ctx,input)` : "plugin.default"},${quoted(data)},${quoted(event ?? null)});
     globalThis.__out=JSON.stringify(result);`;
@@ -303,7 +306,7 @@ export function supportsDarwinRuntime() {
   );
 }
 
-async function verifyLauncher(signal: AbortSignal) {
+export async function verifyLauncher(signal: AbortSignal) {
   if (!supportsDarwinRuntime()) throw Error("isolation_unavailable");
   signal.throwIfAborted();
   try {
@@ -347,7 +350,7 @@ const isolatedTest: NonNullable<PluginScriptRuntime["runTest"]> = async (
   const file = local(subject.path),
     spec = local(test.path);
   const entry = [
-    'import { defineAction, schema } from "ramulus";',
+    `import { defineAction, schema } from ${guestSdk};`,
     `import ${JSON.stringify(`./${file}`)};`,
     `import { test } from ${JSON.stringify(`./${spec}`)};`,
     'export const meta={title:"Staged test",uses:[]};',
@@ -422,7 +425,7 @@ export async function qualifyDarwinScriptRuntime(
         [
           "plugin.ts",
           `
-      import {defineAction,schema} from "ramulus";
+      import {defineAction,schema} from ${guestSdk};
       export const meta = {title:"Probe",uses:[]};
       export const probe = defineAction({
         id:"probe",input:schema.object({}),output:schema.boolean(),uses:[],
@@ -449,8 +452,7 @@ export async function qualifyDarwinScriptRuntime(
           ],
         ],
         imports: [[entry, []]],
-        start:
-          'import { ready } from "check.ts"; import { defineAction } from "ramulus"; globalThis.__out = ready && typeof defineAction === "function" ? "ready" : "unavailable";',
+        start: `import { ready } from "check.ts"; import { defineAction } from ${guestSdk}; globalThis.__out = ready && typeof defineAction === "function" ? "ready" : "unavailable";`,
       },
       signal,
     );

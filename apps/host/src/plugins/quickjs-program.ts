@@ -1,3 +1,5 @@
+import { authorRealm } from "@ramulus/core/plugin-author";
+
 /** Trusted launcher. Each evaluation gets a distinct process, Wasm memory, runtime
  * and realm. The module resolver knows only the graph validated by the compiler. */
 export const quickJsProgram = `
@@ -92,17 +94,7 @@ run().then(text=>process.stdout.write(text),()=>{process.exitCode=interrupt()?8:
 // This code runs inside QuickJS only. All values returned by it remain untrusted.
 export const realmSetup = `
 Object.defineProperty(globalThis,"__report",{value:globalThis.__report,configurable:false,writable:false});
-for(const fn of [Function, Object.getPrototypeOf(async()=>{}).constructor,
-  Object.getPrototypeOf(function*(){}).constructor,Object.getPrototypeOf(async function*(){}).constructor]){
-  Object.defineProperty(fn.prototype,"constructor",{value:undefined,configurable:false,writable:false});
-}
-for(const key of ["eval","Function","Date","WebAssembly","SharedArrayBuffer","Atomics"]){
-  Object.defineProperty(globalThis,key,{value:undefined,configurable:false,writable:false});
-}
-Object.defineProperty(globalThis,"__view",{value:Object.assign((component,props,...children)=>{
-  if(typeof component!=="function")throw Error();
-  return component({...props,...(children.length?{children:children.flat(4)}:{})});
-},{Fragment:({children})=>children??[]}),configurable:false,writable:false});
+${authorRealm}
 `;
 
 export const runtimeSdk = `
@@ -119,13 +111,32 @@ const leaf=kind=>props=>{
   }
   return {kind,key,...values};
 };
-// Normalize JSX conveniences only on group children. Invalid values (such
-// as raw text, true or 0) must still fail the Host's frame validation.
+// Invalid values such as raw text, true or 0 must still fail Host validation.
+// Intrinsics can be constructed before the SDK loads. Assign a graphic's
+// implicit key when it joins the tree, using this render pass's sequence.
+const childrenOf=value=>[value].flat(5).filter(item=>item!==false&&item!=null).map(item=>
+  item.kind==="svg"&&item.key===undefined?{...item,key:String(++serial)}:item);
 const group=kind=>{
   const make=leaf(kind);
-  return ({children,...props})=>make({...props,children:[children].flat(5).filter(item=>item!==false&&item!=null)});
+  return ({children,...props})=>make({...props,children:childrenOf(children)});
+};
+const page=leaf("webView");
+export const WebView=({renderDetail,children,...props})=>{
+  if(children!==undefined){
+    if(renderDetail!==undefined)throw Error();
+    return page({...props,sections:childrenOf(children)});
+  }
+  if(renderDetail===undefined)return page(props);
+  if(typeof renderDetail!=="function"||!Array.isArray(props.rows)||props.rows.length>100)throw Error();
+  const details=props.rows.map((row,index)=>{
+    const items=childrenOf(renderDetail(row,index));
+    if(items.length>8)throw Error("quota_exceeded");
+    return items;
+  });
+  return page({...props,details});
 };
 export const Panel=group("panel"),Stack=group("stack"),List=group("list"),Text=leaf("text"),Meter=leaf("meter"),
+  Annotation=leaf("annotation"),ActionLink=leaf("actionLink"),
   Toggle=leaf("toggle"),Input=leaf("input"),Select=leaf("select"),Button=leaf("button"),Notice=leaf("notice"),
   Badge=leaf("badge"),Table=leaf("table"),Diff=leaf("diff"),Progress=leaf("progress");
 export const defineAction=value=>value,defineOperation=value=>value;

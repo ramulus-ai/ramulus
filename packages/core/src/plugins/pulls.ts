@@ -88,3 +88,39 @@ export const PluginPullReview = z.discriminatedUnion("status", [
   z.strictObject({ status: z.enum(["unknown", "absent"]) }),
 ]);
 export type PluginPullReview = z.infer<typeof PluginPullReview>;
+
+// A push never accepts a refspec, destination URL or commit contents from
+// the guest. The operator selects one base branch and an account. The Host
+// derives the proposed new branch and the entire commit from the workspace.
+export const PluginPushRequest = PluginBranch.extend({
+  runId: PluginRef,
+  base: branch,
+  accountId: PluginRef,
+  revision: PluginDigest,
+  lookupOnly: z.boolean().optional(),
+}).refine((r) => r.head !== r.base);
+export type PluginPushRequest = z.infer<typeof PluginPushRequest>;
+export const PluginPushComparison = PluginPullComparison.extend({
+  commits: z.array(commit).length(1),
+  commitText: z
+    .string()
+    .min(1)
+    .max(16384)
+    .refine((s) => !/(?![\n\t])\p{Cc}|\p{Cf}|\p{Cs}/u.test(s)),
+  packDigest: PluginDigest,
+}).refine((v) => v.commits[0] === v.headSha && v.baseSha === v.mergeBase && v.headSha !== v.baseSha);
+export type PluginPushComparison = z.infer<typeof PluginPushComparison>;
+export const PluginPushState = z.strictObject({
+  status: z.enum(["available", "submitting", "declined", "unknown", "confirmed"]),
+});
+export type PluginPushState = z.infer<typeof PluginPushState>;
+export const PluginPushReview = z.discriminatedUnion("status", [
+  PluginPushComparison.safeExtend({
+    status: z.literal("review"),
+    handle: PluginRef,
+    requestDigest: PluginDigest,
+    expiresAt: z.int().positive(),
+  }),
+  z.strictObject({ status: z.enum(["existing", "unknown", "absent"]) }),
+]);
+export type PluginPushReview = z.infer<typeof PluginPushReview>;

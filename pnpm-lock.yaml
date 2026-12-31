@@ -462,6 +462,9 @@ importers:
       '@ramulus/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@ramulus/engine':
+        specifier: workspace:*
+        version: link:../../packages/engine
       '@ramulus/extensions':
         specifier: workspace:*
         version: link:../../packages/extensions
@@ -685,6 +688,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@jitl/quickjs-wasmfile-release-sync':
+        specifier: 'catalog:'
+        version: 0.32.0
       '@ramulus/client':
         specifier: workspace:*
         version: link:../../packages/client
@@ -697,6 +703,9 @@ importers:
       '@ramulus/workbench-ui':
         specifier: workspace:*
         version: link:../../packages/workbench-ui
+      quickjs-emscripten-core:
+        specifier: 'catalog:'
+        version: 0.32.0
       react:
         specifier: 'catalog:'
         version: 19.3.1

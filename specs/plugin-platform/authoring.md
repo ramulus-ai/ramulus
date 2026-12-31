@@ -32,7 +32,7 @@ export const dedupe = defineAction({
 
 ### 需要面板时
 
-下面是可用合成样本验证的 `script` 面板。只申请[改动元数据](../../packages/core/src/events.ts#L547-L561)，不读取正文。`flag` 以常量键标识可延续的视图偏好。切换只重算已获准的数据快照，主动刷新才请求新快照。系统不把 TSX 回调交给客户端执行。
+下面是可用合成样本验证的 `script` 面板。只申请[改动元数据](../../packages/core/src/events.ts#L547-L561)，不读取正文。`flag` 以常量键标识可延续的视图偏好。切换只重算已获准的数据快照，主动刷新才请求新快照。普通面板的 TSX 回调留在 Host 隔离执行器中。
 
 ```tsx
 import { Panel, Toggle, Meter, type Context } from "ramulus";
@@ -63,6 +63,158 @@ export default async function Review(ctx: Context) {
 
 用于四条合成记录。再加 `.slice(0, 2)` 即可测试保留偏好。投入真实工作区前，模板还要用 `[area,path]` 做稳定行键并展示区域，区分未统计条目、空结果和截断提示，给长列表分页并为标签提供本地化。无键列表仅用于不会保留逐行状态的只读内容。
 
+### 从批注打开动作
+
+一个文件就可以同时提供面板和文本动作。以下示例只处理用户填写的批注。摘录来自示例代码，无需读取工作区。
+
+```tsx
+import { Annotation, ActionLink, Panel, defineAction, schema } from "ramulus";
+
+export const meta = { title: "代码批注", uses: [] };
+
+export default function Notes() {
+  return <Panel title={meta.title}>
+    <Annotation key="cart" label="cart.ts" line={21}
+      excerpt="return Math.max(0, subtotal - discount);" actionId="format" />
+    <ActionLink actionId="inspect" label="检查舍入精度" />
+  </Panel>;
+}
+
+export const format = defineAction({
+  id: "format", uses: [], input: schema.string({ maxBytes: 120 }), output: schema.string(),
+  run(_, input) { return "代码批注 · " + input.trim() }
+});
+
+export const inspect = defineAction({
+  id: "inspect", uses: [], input: schema.object({}), output: schema.integer(),
+  run() { return 2 }
+});
+```
+
+1. 只启用 `open` 即可在面板里编辑和复制批注。关闭面板会丢弃未保存的文字。省略 `Annotation.actionId` 可提供只供复制的批注。
+2. 同时启用 `format` 后，点击“带批注打开”可预填一份独立表单。只传批注，不带文件名、行号或摘录。用户可修改或取消，点击运行才把输入交给所选 Host。目标须为无必需或可选权限、字符串输入和输出的普通只读脚本。本例按 UTF-8 限制 120 字节。
+3. 同时启用 `inspect` 后，`ActionLink` 可打开它的独立表单。它不能给动作传参、指定其他安装或继承面板的权限。改动审查模板同样允许从排行面板进入审查、测试和起草拉取请求，各自另行确认。
+
+两个控件只接受同一份构建中除 `open` 外的具名动作。样例预览不能跳转到已安装的动作。旧版面板也不能把批注交给新版。客户端缺少控件时可展示纯文本。
+
+### 离线数据页
+
+当 Host 提供 `web-data-view` 时，可以在 TSX 面板里用 `WebView` 展示可筛选、排序的表格。每帧最多 4 页，每页最多 100 行、16 列。每行都要和表头等宽，只填文本或数字。可选的 `chartColumn` 从 0 开始，该列必须全部为非负数。
+
+```tsx
+import { Panel, Text, WebView, defineAction, schema } from "ramulus";
+
+export const meta = { title: "变更概览", uses: [] };
+
+export const summarize = defineAction({
+  id: "summarize", uses: [], input: schema.string(), output: schema.string(),
+  run(_, text) { return "发布说明 · " + text.trim() }
+});
+
+export default () => <Panel title={meta.title}>
+  <WebView title="按模块统计" columns={["模块", "变更数"]}
+    rows={[["工作台", 24], ["主机", 18], ["客户端", 14]]}
+    chartColumn={1} actionId="summarize"
+    renderDetail={(row, index) => <Text text={`${index + 1}. ${row[0]} · ${row[1]} 项`} />} />
+</Panel>;
+```
+
+可选的 `renderDetail(row, index)` 在隔离执行器中按原始顺序逐行计算，`index` 从 0 开始。返回空值或最多 8 个 `Text`、`Badge`、`Notice`、`Meter` 或受支持的[图形](#用-tsx-画图)，仍受整帧预算限制。页面只收到校验过的值。排序不会改变行与详情的对应关系。搜索详情文字会展开命中行。可从“测试覆盖率”模板开始，用 `History` 检查第 3 行。
+
+操作者在安全 Web 环境里手动打开当前样例页。页面用随应用发布的模板在本地处理数据。可选的 `actionId` 只能请求打开同包动作的空白表单，用户填入参数后另行运行。不要向页面传 HTML、脚本、网址、凭据或事件回调。读取真实数据、查看历史结果、页面失联或渠道受限时，改用内置表格或分区。失联后可以重试。如果 Host 没有对应特性，直接写 `Table` 或 `Panel`。
+
+### 自定义样例页
+
+在支持交互页的浏览器里，从「插件」选「从模板创建」→「按模块对比」→「创建并预览」→「探索数据」，就能切换模块、查看折线和每次的数值。「源码与变更」里能看到表格入口 `plugin.tsx` 和负责交互的 `page.tsx`。
+
+Host 提供 `web-program` 时，可为表格增加一页交互视图。将下面两个文件放在同一目录，一起导入草稿。用安全上下文中的 Web/H5 直连同源 Host，打开样例，先看表格，再点“探索数据”。点“下一项”切换模块，打开“显示变更数”查看数量。选择“显示表格”即可退出，重开时从第一项开始。
+
+`plugin.tsx` 提供样例与后备表格。
+
+```tsx
+import { Panel, WebView } from "ramulus";
+
+export const meta = { title: "模块速览", uses: [] };
+export default () => <Panel title={meta.title}>
+  <WebView title="按模块查看" program="page.tsx"
+    columns={["模块", "变更数"]} rows={[["工作台", 24], ["主机", 18]]} />
+</Panel>;
+```
+
+`page.tsx` 默认导出 `definePage` 的调用结果。初始化函数收到 `columns`、`rows` 和 `locale`，返回一个每次交互后重新执行的渲染函数。
+
+```tsx
+import { Button, Panel, Text, Toggle, definePage } from "ramulus";
+
+export default definePage(({ columns, rows }) => {
+  let index = 0;
+  let show = false;
+  return () => <Panel title={columns[0]}>
+    <Text text={String(rows[index][0])} />
+    {show && <Text text={columns[1] + " · " + rows[index][1]} />}
+    <Toggle label="显示变更数" checked={show} onChange={value => { show = value }} />
+    <Button label="下一项" onClick={() => { index = (index + 1) % rows.length }} />
+  </Panel>;
+});
+```
+
+- 仅表格支持字面量 `program="page.tsx"`。不要从其他模块导入该文件。单独编译的页面产物最多 64 KiB，运行时仅允许从 `ramulus` 具名导入页面 API。可以在同一文件里写组件和[图形](#用-tsx-画图)。
+- 根节点为单个 `Panel`，内部支持 `Stack`、`List`、`Text`、`Badge`、`Notice`、`Meter`、`Progress`、有界 `svg` 和上述两个交互控件。仅支持同步的 `Button.onClick` 和 `Toggle.onChange`。没有自由输入、DOM、网络或 Host 动作接口。
+- 只有仍可查看对应源码的原操作者才能打开当前样例页。真实数据、提交过文字的样例和远程 Relay 模式使用内置表格。加载失败、超时或返回无效节点时恢复表格，可重试。原生移动包不含此功能。
+
+### 分区浏览
+
+Host 提供 `web-sections` 时，可以在同一个 `WebView` 内用 TSX 生成带标题的分区。每页 1 至 16 个 `Panel`，每个分区 1 至 32 个 `Text`、`Badge`、`Notice`、`Meter` 或受支持的[图形](#用-tsx-画图)。分区与表格二选一。每帧仍限 4 页、512 个节点、12 层和 256 KiB，降级后的结构也必须合规。
+
+```tsx
+import { Panel, Text, WebView } from "ramulus";
+
+export const meta = { title: "发布检查", uses: [] };
+const groups = [
+  { name: "已完成", tasks: ["类型检查", "本机试用"] },
+  { name: "待确认", tasks: ["发布说明"] },
+];
+
+export default () => <Panel title={meta.title}>
+  <WebView title="按进度查看">
+    {groups.map(group => <Panel key={group.name} title={group.name}>
+      {group.tasks.map(task => <Text key={task} text={task} />)}
+    </Panel>)}
+  </WebView>
+</Panel>;
+```
+
+组件、条件和 `map` 在隔离执行器内运行。交互页面只收到校验后的样例值。工作台负责切换分区、键盘导航和筛选。“按暂存状态看改动”模板每组最多展示前 12 个文件，截断时显示可见数量和总数。真实文件名只在内置面板显示。
+
+### 用 TSX 画图
+
+Host 提供 `web-graphics` 时，直接在面板里使用小写的 `svg`、`line`、`rect` 和 `circle`。不需要安装绘图库。可以用函数、循环和包内模块计算位置。选择“测试覆盖率趋势”模板可以试用模块对比、显示每次的数值和按名称筛选。
+
+```tsx
+import { Panel, WebView } from "ramulus";
+
+export const meta = { title: "每日构建", uses: [] };
+
+function Builds({ counts }: { counts: number[] }) {
+  return <svg width={200} height={60} aria-label={counts.join("、") + " 次构建"}>
+    {counts.map((n, i) => <rect x={i * 40 + 4} y={60 - n * 5}
+      width={32} height={n * 5} rx={4} fill="info" />)}
+  </svg>;
+}
+
+export default () => <Panel title={meta.title}>
+  <WebView title="本周" layout="grid">
+    <Panel title="桌面端"><Builds counts={[4, 8, 5, 7, 9]} /></Panel>
+    <Panel title="网页端"><Builds counts={[6, 2, 5, 8, 7]} /></Panel>
+  </WebView>
+</Panel>;
+```
+
+- `layout="grid"` 将各分区并排展示，窄窗口自动换行。省略时按标签切换。图形也可直接放进普通面板或表格的 `renderDetail`。
+- 画布宽高为 1 至 4096，各坐标为 −4096 至 4096。矩形宽高和圆半径须大于零且不超过 4096，圆角 `rx` 可为零。线宽 `strokeWidth` 默认为 2，须大于零且不超过 32。描边 `stroke` 和填充 `fill` 使用 `neutral`、`info`、`success`、`warning` 或 `danger`，默认 `info`。每张图 1 至 128 个图形，逐个计入整帧 512 节点和 12 层限制。
+- 必填的 `aria-label` 应概括关键数值，供读屏、搜索和纯文字降级使用。传给工作台的只有校验过的数值、色调和说明。不能传外部资源、事件、标签字符串或样式。Host 未提供该特性时用 `Meter` 或 `Text`。
+- 提交过 `Input` 的样例继续在内置面板展示。切换开关或沿用该样例状态热更新后仍保留这个限制。单独打开的离线页只处理 Host 允许的样例，页面内筛选不会提交输入。
+
 ### 需要参数和授权时
 
 下面的无界面动作读取工作区的变更记录。输入和输出由静态模式推导，同时在运行前后验证。`ctx.signal` 传播取消，`ctx.progress` 只接受结构化的阶段或已知计数。动作也能被视图调用。
@@ -85,6 +237,12 @@ export const count = defineAction({
 
 `staged=false` 统计所有改动条目，同一路径在两个区域算两条。`true` 只统计已暂存。动作 ID 与导出变量名相互独立。默认视图自动获得 `open` 动作，纯隔离脚本省略 `meta.viewUses` 时使用 `meta.uses`。具名动作通过 `defineAction` 注册，其必需与可选能力必须为顶层声明的子集。普通脚本无默认视图时至少需要一个具名动作。服务端扩展通过下述静态描述提供具名操作。禁止重复 ID 或运行期注册新的权限和入口。
 
+### 让动作支持自动运行
+
+上面的 `count` 安装后即可供本机操作者选择。打开「已安装」中的插件详情，选择「自动运行」→「添加触发条件」，绑定本地对话成功结束一轮或计划自动执行成功，选择 `count` 并开启 `staged`。用户单独确认运行次数和期限。安装本身不会注册触发条件，手动执行计划也不会触发插件。
+
+私人脚本提供具名的无界面动作，只声明 `workspace.changes.read`，不附加可选权限。输入使用扁平的 `schema.object`，最多传 32 个布尔值、整数或 `all`、`staged`、`unstaged` 枚举值。工作台可以略过不支持的可选字段。必填自由文本或嵌套对象会让动作无法在向导中选择。动作只收到确认的参数，可读取工作区改动元数据，收不到对话和计划正文。
+
 ### 在模型审查前处理选中行
 
 同一插件中可以给审查动作配一个普通文本动作。用户同时安装这两个动作后，可在发送前选用文本动作处理选中的差异。动作只能读这次给它的字符串，不能读取指令、账号或凭据。用户看到变换后的完整文本，再决定是否发送。默认情况下，处理失败会阻止发送。需要强制处理时保持此项开启。
@@ -103,9 +261,82 @@ export const mask = defineAction({
 
 此例只替换一个固定名称，不保证去除所有敏感内容。
 
+如果处理选段需要系统 I/O，在同一插件中把已经受信的字符串工具标为 `onRequest: true`。例如，在入口的 `defineHost` 声明中加入以下工具。保留审查动作的权限，并将 `host.full` 加到 `meta.uses`。
+
+```ts
+export const host = defineHost({
+  tools: {
+    rename: {
+      input: schema.string(), output: schema.string(),
+      sample: "customerTotal", onRequest: true,
+    },
+    summarize: {
+      input: schema.string(), output: schema.string(),
+      sample: "已检查", onResponse: true,
+    },
+    meter: {
+      input: schema.object({
+        status: schema.string(),
+        inputTokens: schema.optional(schema.integer()),
+        outputTokens: schema.integer(),
+      }),
+      output: schema.boolean(), sample: true, onUsage: true,
+    },
+  },
+}, () => import("./host"));
+```
+
+`host.ts` 默认导出的工厂返回 `tools.rename`。它可用异步代码处理本次选段，限时一秒，返回字符串。不能同时声明流或后台服务。用户先核对选段、系统账号与风险，再点“运行一次”。插件获得选段，不会通过参数收到指令、模型凭据和路由。受信代码本身能以系统账号读写文件、联网和启动程序。下一步单独核对结果与接收方，确认后才提交给模型。普通字符串处理优先使用上面的隔离动作。
+
+同一安装还可以提供两个默认关闭的工具。只保留需要的声明和对应实现。以下是配套的 `host.ts` 示例。
+
+```ts
+export default async function start() {
+  let outputTotal = 0;
+  return {
+    tools: {
+      async rename(lines: string) {
+        return lines.replaceAll("privateTotal", "customerTotal");
+      },
+      async summarize(reply: string) {
+        return reply.split("\n")[0] || reply;
+      },
+      async meter(usage: { status: string; inputTokens?: number; outputTokens: number }) {
+        outputTotal += usage.outputTokens;
+        return true;
+      },
+    },
+  };
+}
+```
+
+- `onResponse` 只在完整回复通过校验后运行一次。返回非空字符串，最多 16 KiB。用户能对照原文。超时、空白或无效返回会保留原文，并跳过后面的回调。
+- `onUsage` 在回复可见后异步收到 `status: "completed"` 和真实的整数计数。只有上游返回输入计数时才有 `inputTokens`。没有计数时不运行。返回 `true` 表示已处理。示例只在当前进程内累加，重载后清零。忙时允许丢弃，不能据此结算。
+- 每个工具只声明一个阶段。模型发送前逐项显示将收到完整回复或统计的工具。参数限制不隔离受信进程。用量工具同样有本机系统权限，无需系统权限时避免启用。
+
+### 检查布局
+
+同一份 TS 入口可以提供宽度和高度两个独立动作。每个动作的样例是 1 到 65535 的整数。以下例子可直接保存为 `plugin.ts`。
+
+```ts
+import { defineOperation } from "ramulus";
+
+export const meta = { title: "视口尺寸", uses: ["browser.session"] as const };
+export const width = defineOperation({
+  id: "browser-width",
+  capability: "browser.session",
+  opRef: "width",
+  sample: 1280,
+});
+```
+
+使用 `browser.session` 读取浏览器视口的 CSS 像素尺寸。Host 公布 `computer.window` 时，可用相同形式读取当前聚焦窗口的逻辑尺寸。目标来自本机选择器，作者只能声明 `width` 或 `height`。样例不连接浏览器或电脑，运行时也不向脚本交付页面、窗口、连接或输入接口。
+
+macOS 测量要求同工作区已有用户观察会话，原生驱动已连接并同步隐私设置。选择与执行时必须是同一个前台窗口。确认对话框若改变焦点，旧选择可能被拒绝。插件不会为测量切换窗口或创建观察会话。
+
 ### 调用已登记的检查
 
-只需执行已知工作区检查时，用逻辑名称引用本机操作。程序、固定参数和地址由操作者登记。插件作者只提供一个布尔样例。这个动作不需要 Bun。可以在同一份源码里继续导出普通动作。
+只需执行已知工作区检查时，用逻辑名称引用本机操作。程序、固定参数、地址和可读取的字段由操作者登记。插件作者提供同类型的合成样例。这个动作不需要 Bun。可以在同一份源码里继续导出普通动作。
 
 ```ts
 import { defineOperation } from "ramulus";
@@ -121,6 +352,24 @@ export const check = defineOperation({
 ```
 
 程序退出码为零时结果为真。端点健康检查使用 `connector.call`，只对登记的地址发出一次 `HEAD`，2xx 为真。两者只接受空输入。预览不检查真实目标。安装后本机操作者逐次确认。目标未连接时该动作不能运行，不允许脚本自选替代程序或权限。详见[配置与撤销](../../docs/zh-CN/architecture/plugins.md#本机登记的检查)。
+
+读取队列长度时声明 `meta.uses: ["connector.call"]`，并导出 `defineOperation({ id: "pending", opRef: "queue", capability: "connector.call", sample: 3 })`。样例显示 3。由操作者把 `queue` 绑定到固定地址的 GET 和字段路径，如 `["queue", "pending"]`。结果限布尔值、有限数字或至多 16 个预设标签之一。脚本不能选择地址、拼接参数或读取原始响应。实际结果只显示在本机操作界面。
+
+对公网 JSON 字段，先检查 Host 提供 `network.request`。本机操作者在工作区外[登记固定 HTTPS 地址](../../docs/zh-CN/architecture/plugins.md#本机登记的检查)、字段和类型，插件只填逻辑名称。示例如下。
+
+```ts
+import { defineOperation } from "ramulus";
+
+export const meta = { title: "仓库可见性", uses: ["network.request"] };
+export const visibility = defineOperation({
+  id: "visibility",
+  opRef: "repository",
+  capability: "network.request",
+  sample: false,
+});
+```
+
+该动作没有参数。每次 GET 前由本机操作者核对完整目标与返回字段。结果仅供用户查看。无法验证公网地址时不发请求，同包其他获准动作仍可运行。内网、程序和公网目标分别登记，不能互换。
 
 ## 编写受信宿主插件
 
@@ -154,10 +403,10 @@ export const host = defineHost({
 ```
 
 1. **作者只维护一个入口。** `defineHost(description, factory)` 的第一项为可静态解析的声明。`tools` 中每个键生成一个同名具名动作，可在核心界面试用。`sample` 只允许有界数据，须符合输出模式。工具签名、宿主信任提示和所有接收方都在运行前展示。用户另选是否让本机 Agent 调用。`host.full` 是整段代码的系统信任标记。仅在包级 `meta.uses` 和生成的宿主动作描述中出现，不能放在普通动作、可选步骤或页面上。含宿主代码和普通视图时必须显式给出 `meta.viewUses`，不得包含 `host.full`。构建器按入口生成独立的能力清单。
-2. **工厂按安装初始化。** 同一工作区内获准共用的插件在一个 Bun 进程运行。每个安装在每个[运行时代次](design.md#执行器与流式协议)按需执行一次 `async (input, options) => hooks`。同组任一插件换版，自己的工厂也可能再运行。`input` 提供工作区路径 `directory`、本安装的数据目录、SDK、能力探测和取消信号。`options` 只含本插件已校验的设置，敏感配置用账号引用。`ctx` 每次调用重新创建，提供进度、取消和获准资源。按安装注册处理函数，拒绝同一安装内重名、漏项、额外入口或替换内置能力。不同插件可以使用相同的本地工具名。
+2. **工厂按执行工作区初始化。** 同一 Host 上的安装可以在多个工作区使用。各工作区独立授信，同一工作区内获准共用的插件在一个 Bun 进程运行。每份安装在该工作区的每个[运行时代次](design.md#执行器与流式协议)按需执行一次 `async (input, options) => hooks`。同组任一插件换版，自己的工厂也可能再运行。`input` 提供工作区路径 `directory`、本安装的数据目录、SDK、能力探测和取消信号。`options` 只含本插件已校验的设置，敏感配置用账号引用。`ctx` 每次调用重新创建，提供进度、取消和获准资源。按安装注册处理函数，拒绝同一安装内重名、漏项、额外入口或替换内置能力。不同插件可以使用相同的本地工具名。
 3. **系统 API 直接可用。** 支持经验证的 `Bun.file`、`Bun.write`、`Bun.spawn`、`Bun.$`、`fetch`、流及兼容的 `node:fs`、`node:path` 和 `node:child_process` 等。将参数与命令分开，别把模型生成的文本拼进 Shell。示例没有安装 Git、没有提交或命令超时时，显示该工具不可用及恢复办法，保留上次结果的时间。仅需执行预设操作时可选 `toolRef`，无需给整个插件系统权限。
 4. **同包可组合。** 纯宿主插件可直接导入系统模块。同包有普通视图或隔离动作时，把工厂放入单独的 `host.ts`，在唯一的 `plugin.ts` 或 `plugin.tsx` 中用 `defineHost(description, () => import("./host"))` 引用默认导出的工厂。构建器把该字面量引用识别为独立依赖图的根。普通图、预览和页面不得加载它或经过共享模块间接引入系统 API。只共享无系统依赖的类型和纯函数，全部文件仍计入 32 个。不能安全分图时拒绝构建。
-5. **无需实现新协议。** 工具可返回符合模式的数据或经声明的流。后续按特性增加 `provider`、`onRequest`、`onResponse`、`onUsage`、`onEvent` 和 `service`。只处理输入数据的钩子用 `defineHooks`，沿用普通脚本隔离。每类扩展独立声明、启用、超时和释放，详见[运行协议](design.md#执行器与流式协议)。不要求安装 OpenCode、pi、MCP 或新的项目工具链，不承诺任意外部 npm 插件直接兼容。
+5. **无需实现新协议。** 工具可返回符合模式的数据或经声明的流。已支持 `onRequest`、`onEvent`、`onResponse`、`onUsage` 和 `service`，不能在同一工具上同时开启。`onEvent` 只接收当前 SSE 回复的累计字节数和更新次数，返回布尔值，默认最多合并八次调用，不能看到片段、凭据或正文。`onResponse` 只接收完整且已校验的回复，`onUsage` 只接收完成状态和整数计数。仅处理选段时使用普通的 `defineAction`，沿用脚本隔离。每类扩展独立声明、启用、超时和释放，详见[运行协议](design.md#执行器与流式协议)。不要求安装 OpenCode、pi、MCP 或新的项目工具链，不承诺任意外部 npm 插件直接兼容。
 
 ### 让插件可以随共享进程重启
 
@@ -179,6 +428,10 @@ export const host = defineHost({
 
 从 `review.tsx` 起步。需要拆分时，将入口移到 `review/plugin.tsx`，通过 `import { rank } from "./src/rank"` 引用排序逻辑。一个入口可以声明多个动作，按动作分别授权。只拆自己的代码无需锁文件。
 
+在工作台的「我的草稿」中展开「源码与变更」，点「新建文件」输入 `src/rank.ts`。如果原入口叫 `review.tsx`，添加前会提示将它改名为 `plugin.tsx`。切回入口写好导入，点「全部保存并预览」。重命名模块时请自行更新导入路径。移除非入口文件后，保存前可以撤销。保存快捷键也提交整份修订，在保存期间继续输入的内容会作为下一次修改保留。
+
+未保存的编辑只留在本次授权会话的内存中。断线时可以编辑已经打开的文件，重新连上后再保存。刷新页面或退出登录前请先保存。另一端先提交时，逐文件对比新版本。如果最初修订仍在，可以将全套修改另存为私人草稿。如果修订已被回收或同号修订内容已变，先复制需要保留的文字再重新打开草稿。
+
 ```text
 review/
 ├── plugin.tsx         # 入口、能力声明和动作
@@ -187,15 +440,17 @@ review/
     └── Results.tsx    # 结果组件
 ```
 
-- **入口。** 单文件为 `.ts` 或 `.tsx`。目录根下的 `plugin.ts`、`plugin.tsx` 必须恰有一个。可以导入包内 TS、TSX 和纯 JS 模块。JSON 仅承载样例、翻译、锁等数据，不能作为插件入口或执行步骤。复杂 Web 视图从包内代码构建为独立产物。依赖使用 `plugin.lock.json` 与 `vendor/` 中锁定的纯 ESM，不安装 npm 包或执行项目脚本。
+- **入口。** 单文件为 `.ts` 或 `.tsx`。目录根下的 `plugin.ts`、`plugin.tsx` 必须恰有一个。可以导入包内 TS、TSX 和纯 JS 模块。JSON 仅承载样例、翻译、锁等数据，不能作为插件入口或执行步骤。[自定义样例页](#自定义样例页)从根目录的 `page.tsx` 单独编译。依赖使用 `plugin.lock.json` 与 `vendor/` 中锁定的纯 ESM，不安装 npm 包或执行项目脚本。
 - **命名。** 交付目录用单文件去掉后缀后的名称或目录名标识条目。最长 48 个字符，从小写字母开始，只用小写字母、数字和分隔单词的单个连字符。拒绝保留名、敏感名和大小写或规范化冲突。同一来源下 `review.tsx` 与 `review/` 只能保留一个。
 - **范围。** 每个插件最多 32 个文件。本地草稿、热加载、个人同步、团队目录和社区投稿共用这一上限。入口、模块、样例、翻译、锁和随包依赖都计入，目录本身和传输封装不计。源码单文件最多 256 KiB，合计最多 2 MiB。仅跟踪明确选定的路径，不自动扫描开发仓库或运行自定义构建。
-- **保存。** 只处理用户选中的插件。一次提交增删改和锁变更，预览失败保留上一版。导出时保留相对路径和锁。无法选择目录的客户端可继续使用现有源码包。
+- **保存。** 只处理用户选中的插件。一次提交增删改和锁变更，预览失败保留上一版。单文件可以直接保存源码，多文件可以保存源码 ZIP。按相对路径排序，保留每个文件的原始 UTF-8 字节、锁和随包依赖。工作台和 CLI 都能直接读取 Ramulus 导出的源码 ZIP 和 JSON，无须登录。需要完整保留原始标题时用 JSON。
 
 ## 工程、编译与可重建性
 
 - 入口遵循[插件目录约定](#单文件与插件目录)。可用 `fixtures/` 放合成输入，`locales/` 放翻译数据。不引入工作区的 `node_modules`、`.env`、`package.json`、`tsconfig.json`、声明文件、用户配置、路径别名、编译器插件或启动脚本。
 - 私人纯动作项目可在 `meta.uses` 声明多个动作所需能力的并集。每个动作必须独立声明自己的子集，每次执行创建独立的调用上下文。用户可以只启用审查动作，保留测试和创建草稿为未授权。默认视图不能持有测试、模型、委派或草稿拉取请求权限。默认视图和具名动作可分开声明权限。每次扩大权限都需要重新核对。
+- 推送新分支使用独立的具名动作，声明 `uses: ["workspace.changes.read"]`、`optionalUses: ["git.push"]`，两项同时放进 `meta.uses`。动作可以统计尚未提交的文件。只有本机操作者可在具备 `github-push` 的 Host 选择账号和基准，核对当前提交、作者信息和完整差异，再明确批准新分支。提交必须是直接基于该基准的单个普通未签名提交。未提交改动留在本机。已有同名分支时停止。响应丢失后只能核对原分支。
+
 - 草稿拉取请求动作限 `workspace.changes.read` 与 `git.pr.draft`。建议返回 `{ title, body }`。样例和只读试用不接触 GitHub。启用后由人选择已连接的 GitHub 账号和基准分支，核对目标仓库、可见范围、已推送的两端提交、差异和最终文案，再确认创建。核对结果只读取状态，不重发创建。没有真实账号时只显示本地建议。
 - 用于隔离测试的私人无界面动作同时声明 `workspace.files.read` 与 `task.run`，不混用其他能力。操作人可选 JS 或 TS 主文件和同名的 `.test` 或 `.spec` 文件，并明确选中最多四个同目录 JS 或 TS 辅助模块。测试须直接导入主文件，导出 `test(): boolean | Promise<boolean>`，所有辅助模块都须从测试可达。只有主文件会交给插件。隔离测试前另行展示全部暂存文件，绑定其路径、版本、内容和动作输入，只批准一次。任一变化都会使结果过期。测试环境无法从项目读取缺失依赖、运行任意命令或加载项目测试框架。
 - TSX 支持展开片段和有界嵌套的组件数组，去掉 `false`、`null` 和 `undefined` 子节点，允许空容器。根节点仍为单个 `Panel`。文本经 `Text` 表示，禁止用数字、字符串或布尔真值替代组件。同层键、事件和帧限额按展开后的结果校验。
@@ -213,19 +468,64 @@ Host 只公布当前可用的特性，包括 `trusted-host-v1`、`agent-tools-v1
 
 GitHub 源码无需作者填写版本。用仓库身份、条目路径和完整提交定位来源，用整包 `sourceDigest` 比较内容。工具生成清单和本地修订。推荐记录只覆盖索引对应的原始内容，编辑后显示为本地改编。来源、批准与运行时在包外保存。
 
+工作台用「社区目录」标明来源。复制任意修订时，副本沿用该修订的署名、许可和来源摘要，独立维护后续版本。已安装详情按实际运行的版本判断「本地改编」。恢复旧版不会改变当前草稿的标记。删稿后，安装仍可保留公开目录署名，私有目录、个人账号和编辑入口不会随之保留。
+
 ## 视图、可选操作与状态
 
 - 可以将 `meta.viewUses` 设为 `meta.uses` 的子集。只对默认视图有效，允许空数组。具名动作仍各自声明权限。视图不能接收 `task.run`、`model.request`、`agent.delegate` 或 `git.pr.draft`。例如顶层声明 `["workspace.changes.read","workspace.files.read","task.run"]`，面板只声明 `viewUses: ["workspace.changes.read"]`，具名动作只读待测文件并可选运行测试。仅安装 `open` 时无需授权文件或测试。
-- 具名动作可以将本地结果和后续步骤分开。`meta.uses` 列出全部权限。例如 `uses: ["workspace.files.read"], optionalUses: ["task.run"]` 允许只统计暂存文件，另选配套测试才产生运行入口。差异读取可搭配模型或 Pi，改动元数据可搭配草稿拉取请求。每次最多一个可选步骤，不允许将数据读取、写入、外发账号或任意程序放进可选列表。组合权限仍须通过单动作检查。提案与审批覆盖完整权限。动作说明保留声明并用 `availableOptional` 返回当前身份可选择的步骤。适配器恢复不补发历史操作。
+- 具名动作可以将本地结果和后续步骤分开。`meta.uses` 列出全部权限。例如 `uses: ["workspace.files.read"], optionalUses: ["task.run"]` 允许只统计暂存文件，另选配套测试才产生运行入口。差异读取可搭配模型或 Pi，改动元数据可搭配草稿拉取请求。每次最多一个可选步骤。数据读取、工作副本写入、外发账号和任意程序都不能放进可选列表。
+- “补齐文件末尾换行”示范了独立的暂存确认。私人具名动作声明 `uses: ["workspace.files.read", "workspace.patch.propose", "workspace.patch.apply"]`、`optionalUses: ["git.stage"]`，并将四项都列入 `meta.uses`。先用 `ctx.workspace.propose(after)` 建议修改一个文件，确认应用后仅改变工作副本。受支持的 Host 随后可另行确认把该版本暂存到当前分支。取消仍保留工作副本。批量计划、视图和 Agent 不能代为暂存。该操作不创建提交或推送。组合权限仍须通过单动作检查。提案与审批覆盖完整权限。动作说明保留声明并用 `availableOptional` 返回当前身份可选择的步骤。适配器恢复不补发历史操作。
 - “改动审查”模板提供独立的 `review`、`test`、`draft` 三个动作，分别以暂存差异、暂存源码和改动元数据为输入。缺少后续连接器时仍可在本地统计。TS 只生成具名动作。TSX 另加一个只读的排行面板。
 - `pi-review` 要求独立无界面动作只声明 `workspace.diff.read` 和 `agent.delegate`。调用 `ctx.workspace.diff()` 可生成本地统计。操作者在核心界面分三步调用 `reviewModel`，每次均选 `delegate: "pi"`。Host 把审查要求和选段编码为独立 JSON 字段，系统角色固定，预览给出 Pi 版本、程序包摘要及完整消息。复用下一项的选段、费用提示和单次批准限制，每次调用只允许一个无工具、无历史且不可再委派的 Pi 回合，Host 最多并发两次。缺少受限 Pi 时没有自动代发。
-- `model-review` 仅用于声明 `workspace.diff.read`、`model.request` 的独立无界面动作。插件在本地统计一次暂存差异，操作人选择 1 至 200 行和一条指令，合计最多 8 KiB。一次确认绑定运行、文件版本、选段、账号修订、线路和完整正文，60 秒过期。Host 在发送前再次核对，通过已验证的本机 Magpie 网关只发一次，最多输出 1,024 个令牌。网关可能转发给云端。没有金额硬上限。回复仅在操作人的当前运行中可见。脚本不能选择接收方、读取答案或继续请求。已送达但未保存与送达未知分开提示。
+- `model-review` 仅用于声明 `workspace.diff.read`、`model.request` 的独立无界面动作。插件在本地统计一次暂存差异，操作人选择 1 至 200 行和一条指令，合计最多 8 KiB。一次确认绑定运行、文件版本、选段、账号修订、线路和完整正文，60 秒过期。Host 在发送前再次核对，只发一次，最多输出 1,024 个令牌。自管 Host 显式启用 `magpie` 时仅使用已验证的本机网关，网关可能转发给云端。改用 `providers` 时可以选择凭据库里受支持的 API 密钥或自定义网关账号，覆盖兼容 OpenAI 的接口、Anthropic 和 Gemini。该选项与 `magpie`、`pi` 互斥。没有金额硬上限。回复仅在操作人的当前运行中可见。脚本不能选择接收方、读取答案或继续请求。已送达但未保存与送达未知分开提示。
 - `meta.stateKeys` 可以把当前字段名绑定到长期存储键。将 `total` 改名为 `visits` 时声明 `state: { visits: 0 }, stateKeys: { visits: "total" }`，后续版本沿用同一键。省略的字段使用自己的名字。不得重名、重复引用或改变同一存储键的类型。若把 `progress` 从整数改为开关，可声明 `state: { progress: false }, stateKeys: { progress: "done" }`，分别保留旧数值和新开关。新版隐藏字段或重新开放已保留值时，操作人客户端展示 `stateChange`，确认后用 `plugin.prepare.stateReview` 传回摘要。数据变动使旧确认失效。人核对映射后才允许 `acceptStateKeys`，启用时复查修订。回退保留新版本的写入，旧版看不到的新增键可单独查看、导出，重新升级仍能使用。两类合计最多 64 个，删除时一起清除。
 - 私人修订的源码包格式为 `ramulus.plugin.source.v1`。只含标题、`sourceDigest` 和文件项 `{ path, blobId, source }`。摘要按路径排序，以路径和内容哈希组成的数组计算。这里的 JSON 外壳只用于传输，收到后仍从包内唯一的 TS 或 TSX 入口构建。标题不参与源码摘要，不能据此推断作者。最多 32 个文件、单文件 256 KiB、源码合计 2 MiB、外层 5 MiB。分享前人工检查源码和依赖。接收端校验字节，Host 再查一遍，凭 60 秒一次性票据创建独立修订 1，并按本地策略重建样例。不携带运行产物、权限、安装或保存的设置。
+- 编辑、分享或迁入自己的仓库时，工作台从“我的草稿 → 源码与变更 → 文件操作”保存源码 ZIP。CLI 使用 `plugin draft export <draft> --workspace <id> --revision <n> --confirm --file example.zip`。归档根即源码根，不加入投稿描述、个人配置或运行状态。桌面版可以选择保存位置或改名。取消后保留草稿，可重新保存。
+- 在“发现”中用“将源码导入为草稿”直接选择源码 ZIP，或在已有草稿的“文件操作”里选它进行对比。导入建立独立草稿。对比只在本地读取文件，核对变更后才能保存新修订，已安装动作另行更新。CLI 使用 `plugin draft import --file example.zip --digest <完整源码摘要> --confirm`。摘要取自导出结果，指向按路径和字节核对的源码，与 ZIP 文件哈希不同。标准输入只接收 JSON。
+- 直接读取仅支持 Ramulus 按固定格式导出的未压缩源码 ZIP。先核对封装大小、条目、路径和容量，再按原格式重建比对，拒绝重复路径、压缩条目、损坏内容和社区投稿 ZIP。文件名只用于给多文件草稿建议标题，可改名，不能据此推断内容、作者或权限。需要修改代码时，解压后选文件夹或单个入口。导入前重新计算源码摘要。
 
-目录返回可用动作和当前安装代次。文件与差异按已授权的资源引用定位。一次选区复核可包含最多 32 个操作者明确选定的路径，`ctx.workspace.files()` 只返回这些经过 Host 读取和版本复核的成员，`file(path?)` 与 `diff(path?)` 只能定位这组快照。`ctx.workspace.propose(after)` 仍绑定第一项文件，目录写入走单独的 Host 批处理边界。操作者先用 `plugin.workspace.root.open` 绑定工作区内的相对目录，再用 `plugin.workspace.batch.preview` 生成完整差异，最后以同一 `requestDigest` 调用 `plugin.workspace.batch.apply`。创建、替换、重命名和删除最多 64 个操作，现有条目必须提供预览时的版本摘要，新建条目可以在同一批次中继续替换、改名或删除。任一文件、目录或根身份漂移都会拒绝整批，执行中发生外部错误则返回 `outcome_unknown`，不得自动重发。目录句柄只存于 Host 内存，重启、撤权或过期后必须重新选择。Client SDK 另提供 `watchWorkspaceFiles(workspaceId, since?)`，复用 Host 已授权的 SSE 变更信号，只返回路径、大小和原因等失效元数据，调用方必须重新读取正文。省略 `since` 时，Host 从建立连接时的实时边界开始，不重放此前的 durable Host 事件。传入 `since` 只用于恢复既有游标，收到的事件仍只包含目标工作区的 `workspace.changes.dirty`。事件没有路径或路径为空时，必须让该工作区下的全部目录预览失效。目录根为 `""` 时，任意工作区文件事件都视为受影响。子目录根只在事件路径等于根或以 `根/` 开头时失效。预览失效后必须重新绑定目录句柄并重新生成 preview，不能复用旧 `requestDigest`。`workspace.files.watch` 仍只作为作者运行时能力声明，插件内部长连接和页面桥接尚未纳入首发实现。对话不附带试用正文。选区请求不能扩大为全工作区。视图通过 `plugin.invoke` 或独立 `plugin.preview.start` 返回的 `viewLease` 释放。原会话提交 `plugin.view.release {workspaceId, runId, lease}`。释放只退役界面和回调，取消任务单独使用 `plugin.cancel`，已发出的效果必须核对。
+### 选区、目录和变更
 
-详情展示回退造成的改名、隐藏和重新可见字段。把 `stateChange.review` 原样作为 `stateReview` 提交。并发写入后需重新复核。最近记录仅索引操作人自己的最近十次已安装调用。以 Host 终态为准，遇到 `outcome_unknown` 时不重发。
+一次选择最多 32 个暂存路径。由操作者在工作台选择，Host 读取并在执行前复核各版本。用 `await ctx.workspace.files()` 取得整组，用 `file(path?)` 或 `diff(path?)` 定位已选成员。读取内容和差异分别声明 `workspace.files.read` 和 `workspace.diff.read`。单文件 `ctx.workspace.propose(after)` 始终指向第一项。
+
+批量改动在具名动作上同时声明 `workspace.files.read` 与 `workspace.files.write`。下面的例子生成替换计划，操作者复核时应选择工作区根目录。若计划相对于子目录编写，路径只写该目录内的相对部分。
+
+```ts
+import { defineAction, schema } from "ramulus";
+
+export const meta = {
+  title: "Normalize line endings",
+  uses: ["workspace.files.read", "workspace.files.write"],
+} as const;
+
+export const normalize = defineAction({
+  id: "normalize",
+  uses: ["workspace.files.read", "workspace.files.write"],
+  input: schema.object({}),
+  output: schema.integer(),
+  async run(ctx) {
+    const files = await ctx.workspace.files();
+    const changes = files.flatMap(file => {
+      if (file.text === undefined) return [];
+      const text = file.text.replaceAll("\r\n", "\n");
+      return text === file.text ? [] : [
+        { type: "replace" as const, path: file.path, text, expectedVersion: file.version },
+      ];
+    });
+    if (changes.length) ctx.workspace.plan(changes);
+    return changes.length;
+  },
+});
+```
+
+- 每次执行只能提交一份计划，含 1 至 64 项 `create`、`replace`、`rename` 或 `delete`。新文件显式给出正文，已有文件修改须绑定版本。禁止覆盖重命名目标、递归删除、链接和 Git 内部路径。复核前后正文合计不超过 2 MiB。隔离执行器不能落盘。
+- 用户选择目录后，工作台调用 `plugins.reviewWorkspaceBatch(workspaceId, { runId, rootPath })`。空字符串表示工作区根。对应的 `POST /api/plugins/workspace-review` 只接收运行标识和相对目录。Host 从活动运行取回计划，生成逐项差异和最长 120 秒的复核凭据。确认后提交 `plugin.workspace.batch.apply { workspaceId, runId, handle, requestDigest }`。命令不带源码和操作数组。
+- Host 写入前重读选区、目录身份、版本与权限，按预览顺序写工作副本，保留暂存区。工作区变化或复核过期须重新预览。收到命令回执后继续看运行的 `patchStatus`。部分写入或中断可能得到 `unknown`，先检查实际文件，不自动重试。
+- 只读文件监听在具名动作上同时声明 `workspace.directory.read` 和 `workspace.files.watch`，可以增加 `workspace.changes.read`。用 `await ctx.workspace.tree()` 获取本次文件名快照。操作者运行成功后可打开“打开期间随文件变化刷新”。工作台复用当前工作区事件，合并短时间内的变化，上一轮结束后再读。关闭、切换动作、页面隐藏、换版、断线或失败均停止监听。事件路径不会传给插件。后台服务另行授权。
+
+对话不附带试用正文。视图通过 `plugin.invoke` 或独立 `plugin.preview.start` 返回的 `viewLease` 释放。原会话提交 `plugin.view.release {workspaceId, runId, lease}`。释放只退役界面和回调，取消任务单独使用 `plugin.cancel`，已发出的效果必须核对。
+
+详情展示回退造成的改名、隐藏和重新可见字段。把 `stateChange.review` 原样作为 `stateReview` 提交。并发写入后需重新复核。每个工作区分别索引当前操作人最近十次已安装调用。全局插件详情中的最近运行与诊断导出共用查看范围。切换查看范围时清除导出中的私人值选项，执行目标与授权保持不变。以 Host 终态为准，遇到 `outcome_unknown` 时不重发。
 
 ## v1 清单和事件
 

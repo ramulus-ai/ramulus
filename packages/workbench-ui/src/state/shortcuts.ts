@@ -61,6 +61,7 @@ export type ShortcutId =
   | "nav-back"
   | "nav-forward"
   | "go-workbench"
+  | "go-plugins"
   | "go-computer"
   | "go-history"
   | "go-plans"
@@ -299,6 +300,15 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     defaults: ["⌘6"],
   },
   {
+    id: "go-plugins",
+    group: "navigation",
+    scope: "global",
+    label: "keys.goDest",
+    dest: "plugins",
+    destLabel: "library.section.plugins",
+    defaults: [],
+  },
+  {
     id: "go-companion",
     group: "navigation",
     scope: "global",
@@ -371,6 +381,7 @@ export const DEST_SHORTCUT_ID: Readonly<Record<DestId, ShortcutId>> = {
   plans: "go-plans",
   spec: "go-spec",
   library: "go-library",
+  plugins: "go-plugins",
   companion: "go-companion",
 };
 

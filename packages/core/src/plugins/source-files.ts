@@ -7,6 +7,16 @@ const sensitive =
   /(?:^|[. _-])(?:env|secrets?|credentials?|passwords?|tokens?|id_rsa|id_ed25519|kubeconfig|keychain|private[-_]?key|service[-_]?account|auth|netrc|npmrc)(?:[. _-]|$)/i;
 const forbidden = /^(?:node_modules|package\.json|tsconfig\.json|.*\.d\.ts)$/i;
 
+const tokenLike =
+  /\b(?:github_pat_[a-zA-Z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|sk-(?:proj-)?[A-Za-z0-9_-]{24,}|xox[baprs]-[\w-]{20,}|Bearer\s+[a-zA-Z\d._-]{12,})\b/iu;
+const unsafeText =
+  /[\u202a-\u202e\u2066-\u2069]|-----BEGIN [\w ]*PRIVATE KEY-----|(?:^[-+]?|\s)(?:authorization|api[-_]?key|access[-_]?token|password)\s*[:=]\s*['"]?\S{6,}/im;
+
+// Shared by Host source checks and local contribution metadata validation.
+export function containsSensitivePluginText(value: string) {
+  return unsafeText.test(value) || tokenLike.test(value);
+}
+
 export function pluginSourceTitle(slug: string) {
   if (slug.length > 48 || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(slug) || reserved.test(slug) || sensitive.test(slug))
     return null;
@@ -63,6 +73,21 @@ export function pluginSourceEntry(paths: readonly string[], directory = false) {
 }
 
 export type PluginSourceRef = { path: string; blobId: string };
+
+/** A whole-package update would lose these edits, including local removals
+ * and files added only in the working copy. Convergent edits are harmless. */
+export function overwrittenPluginEdits(
+  original: readonly PluginSourceRef[],
+  local: readonly PluginSourceRef[],
+  incoming: readonly PluginSourceRef[],
+) {
+  const localChanges = pluginSourceChanges(original, local);
+  const replacement = pluginSourceChanges(local, incoming);
+  const paths = new Set([...localChanges.deletes, ...localChanges.files.map((file) => file.path)]);
+  return [...replacement.deletes, ...replacement.files.map((file) => file.path)]
+    .filter((path) => paths.has(path))
+    .sort();
+}
 
 /** Diff exact paths. An entry rename and all accompanying module/lock changes
  * belong to the same checkpoint, including at the file-count limit. */

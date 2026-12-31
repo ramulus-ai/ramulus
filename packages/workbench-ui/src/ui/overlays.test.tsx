@@ -36,6 +36,23 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("cancels only the requested confirmation, even before the dialog first renders", async () => {
+  const { api } = mountOverlays();
+  const controller = new AbortController();
+  let first!: Promise<boolean>, second!: Promise<boolean>;
+  act(() => {
+    first = api.confirm({ title: "Remain" });
+    second = api.confirm({ title: "Late", signal: controller.signal });
+    controller.abort();
+  });
+  await expect(second).resolves.toBe(false);
+  expect(screen.queryByText("Late")).toBeNull();
+  expect(screen.getByText("Remain")).toBeTruthy();
+  await expect(api.confirm({ title: "Stale", signal: controller.signal })).resolves.toBe(false);
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  await expect(first).resolves.toBe(false);
+});
+
 describe("Dialog focus recovery", () => {
   it("keeps the original opener when Strict Mode repeats the dialog focus effect", () => {
     let overlays!: Overlays;

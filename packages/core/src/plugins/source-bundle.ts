@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PluginVersionChanges } from "./changes.ts";
 import {
   PluginSourcePath,
   pluginFileTitle,
@@ -115,10 +116,21 @@ export async function verifyPluginBundle(bundle: PluginSourceBundle, hash: (valu
   for (const file of bundle.files) if ((await hash(file.source)) !== file.blobId) throw Error("digest_mismatch");
 }
 
+/** A local source archive preserves the exact plugin root, including the lock
+ * and vendored files. It carries no catalog entry or local draft metadata. */
+export async function pluginSourceArchiveFiles(bundle: PluginSourceBundle, hash: (value: string) => Promise<string>) {
+  await verifyPluginBundle(bundle, hash);
+  const entries: Record<string, Uint8Array> = Object.create(null);
+  for (const { path, source } of [...bundle.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)))
+    entries[path] = utf8.encode(source);
+  return entries;
+}
+
 export function decodePluginBundle(raw: string) {
   return decodePluginJson(raw, PluginSourceBundle, pluginBundleBytes);
 }
 export const PluginImportTicket = z.strictObject({
+  compareAccess: z.literal(true).optional(),
   handle: PluginRef,
   sourceDigest: PluginDigest,
   title,
@@ -126,3 +138,16 @@ export const PluginImportTicket = z.strictObject({
   expiresAt: z.int().positive(),
 });
 export type PluginImportTicket = z.infer<typeof PluginImportTicket>;
+
+/** Bind a read-only check to an already staged upstream bundle and a saved draft.
+ * Neither source nor a permission grant crosses the wire. */
+const comparison = z.strictObject({
+  draftId: PluginRef,
+  revision: z.int().positive(),
+  baseDigest: PluginDigest,
+  sourceDigest: PluginDigest,
+});
+export const PluginSourceComparison = comparison.extend({ handle: PluginRef });
+export type PluginSourceComparison = z.infer<typeof PluginSourceComparison>;
+export const PluginSourceAccess = comparison.extend({ actions: PluginVersionChanges.shape.actions });
+export type PluginSourceAccess = z.infer<typeof PluginSourceAccess>;

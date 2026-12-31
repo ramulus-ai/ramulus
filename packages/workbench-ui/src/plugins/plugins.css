@@ -9,6 +9,36 @@
   overflow-wrap: anywhere;
 }
 
+.plugin-auto-form .wiz-opt-t .ell {
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.plugin-auto-choices {
+  max-block-size: min(34dvh, 22rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+}
+
+.plugin-auto-facts :is(dt, dd, code),
+.plugin-auto-choices bdi {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.plugin-auto-facts dt {
+  max-inline-size: 45%;
+}
+
+.plugin-contribution-id {
+  overflow-wrap: anywhere;
+}
+.wiz-facts.plugin-contribution-facts dt {
+  max-width: 45%;
+  overflow-wrap: anywhere;
+}
+
 .plugin-pinned {
   margin: 0 8px 8px;
   min-inline-size: 0;
@@ -85,6 +115,12 @@
   width: 100%;
   margin-block-start: 4px;
 }
+.plugin-workspace-batch .plugin-workspace-picker {
+  align-items: flex-end;
+}
+.plugin-workspace-picker .btn {
+  min-height: var(--input-h);
+}
 .plugin-workspace-batch .plugin-entry,
 .plugin-workspace-batch .plugin-preview {
   padding: 10px;
@@ -127,6 +163,66 @@
 }
 .plugin-draft button.btn {
   scroll-margin-block: 12px;
+}
+
+.plugin-files {
+  margin: 0;
+  border: 0;
+  min-inline-size: 0;
+  display: grid;
+  gap: 2px;
+  max-block-size: min(28dvh, 15rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  padding: 4px;
+}
+
+.plugin-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: var(--radius-nav);
+  text-align: start;
+  color: inherit;
+}
+
+.plugin-file bdi {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.plugin-file span {
+  color: var(--brand-accent);
+  font-size: var(--text-meta);
+  flex: none;
+}
+
+.plugin-file[aria-pressed="true"] {
+  background: var(--hover-strong);
+  font-weight: 600;
+}
+
+.plugin-file:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .plugin-file[aria-pressed="false"]:enabled:hover {
+    background: var(--hover);
+  }
+}
+
+@media (pointer: coarse) {
+  .plugin-file {
+    min-height: 44px;
+  }
 }
 
 .plugin-code {
@@ -230,6 +326,26 @@
   box-shadow: var(--elevation-raised);
   margin-block: 12px;
 }
+.plugin-edit-attachment {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  font-size: var(--text-control);
+  min-width: 0;
+}
+.plugin-edit-attachment .plugin-grow {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.plugin-edit-attachment strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .plugin-draft {
   width: min(100%, 640px);
   margin-inline: auto;
@@ -245,6 +361,12 @@
 .plugin-line > * {
   min-width: 0;
   max-width: 100%;
+}
+.plugin-sync-choice > .plugin-grow {
+  flex-basis: 17em;
+}
+.plugin-sync-choice > .plugin-line {
+  margin-inline-start: auto;
 }
 .plugin-draft-row .plugin-grow {
   flex-basis: 7em;
@@ -350,6 +472,71 @@
   color: var(--secondary);
   font-size: var(--text-meta);
 }
+.plugin-version-changes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-nav);
+  background: var(--inset);
+  overflow-wrap: anywhere;
+}
+.plugin-version-entry {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.plugin-version-entry code {
+  white-space: normal;
+  user-select: text;
+}
+.plugin-version-access {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+.plugin-version-access > .tag {
+  flex-shrink: 0;
+}
+.plugin-version-values {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+.plugin-provenance {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
+}
+.plugin-provenance :is(.tag, code) {
+  white-space: normal;
+}
+.plugin-credit {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.plugin-credit .copy-btn {
+  flex-shrink: 0;
+}
+.plugin-credit-fallback {
+  display: grid;
+  gap: var(--space-1);
+  flex-basis: 100%;
+}
+.plugin-credit-fallback textarea {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  field-sizing: content;
+  max-height: 10lh;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 .plugin-warning {
   color: var(--status-attention);
 }
@@ -363,6 +550,27 @@
   text-wrap: balance;
 }
 
+.plugin-reply-excerpt {
+  white-space: pre-wrap;
+  max-block-size: min(18dvh, 9em);
+  overflow: auto;
+  user-select: text;
+}
+.plugin-reply-choice.plugin-line {
+  flex-wrap: nowrap;
+  padding: 12px;
+  text-align: start;
+  border-radius: var(--radius-nav);
+  background: var(--surface);
+  transition: background var(--motion-surface) var(--ease-standard);
+}
+.plugin-reply-choice :is(strong, bdi.plugin-caption) {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.plugin-reply-choice:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
 .plugin-preview {
   padding: 12px;
   background: var(--surface);
@@ -391,6 +599,11 @@
   transform: rotate(90deg);
 }
 @media (max-height: 768px) {
+  /* The veil already reserves the keyboard and safe-area insets. Use its
+     remaining height for the excerpt, risk notice and approval controls. */
+  .dlg:not(.is-mobile-sheet):has(> .dlg-b .plugin-dialog .plugin-review) {
+    max-height: 100%;
+  }
   /* In a short dialog the Back row already separates the draft from the
      header. Keep the sample and review action together above the fold. */
   .plugin-dialog:has(> .plugin-draft),
@@ -432,6 +645,7 @@
   unicode-bidi: plaintext;
 }
 .plugin-review .plugin-excerpt {
+  max-height: min(220px, 22dvh);
   padding: 10px 12px;
   background: var(--surface);
   border-radius: var(--radius-nav);
@@ -454,11 +668,45 @@
 .plugin-review > .plugin-line:last-child {
   padding-block-end: 8px;
 }
+.plugin-review,
+.plugin-review > .plugin-warning:last-child {
+  scroll-margin-block: 12px;
+}
 .plugin-frame {
   max-height: min(440px, 50dvh);
   overflow: auto;
   overscroll-behavior: contain;
   padding: 4px;
+}
+/* Keep the editor, offline page and their actions in the dialog's scroll area. A second
+   scroll boundary can cut the final row in half on a short tablet. */
+.plugin-dialog .plugin-frame:has(.plugin-annotation, .plugin-web-window),
+:is(.plugin-dialog, .plugin-draft) .plugin-frame:has(.plugin-page-grid) {
+  max-height: none;
+  overflow: visible;
+}
+.plugin-annotation {
+  padding: 12px;
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  border: 1px solid var(--border);
+}
+.plugin-annotation .plugin-source {
+  margin: 0;
+  max-height: 7em;
+}
+.plugin-annotation textarea.input {
+  width: 100%;
+  min-height: 4em;
+  max-height: 18dvh;
+  resize: vertical;
+  line-height: 1.5;
+}
+.plugin-frame .btn.sm {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: var(--ctl-h-sm, 28px);
 }
 .plugin-meter .plugin-line > bdi {
   flex: 1 1 40%;
@@ -482,8 +730,90 @@
   background: var(--brand-accent);
   transition: width var(--motion-surface) var(--ease-standard);
 }
+.plugin-page-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 10px;
+}
+.plugin-page-grid > section {
+  padding: 12px;
+  gap: 8px;
+  border-radius: var(--radius-card);
+  background: var(--inset);
+}
+.plugin-page-grid > section > .orch-pill {
+  align-self: flex-start;
+}
+.plugin-drawing {
+  display: block;
+  width: 100%;
+  max-height: 12rem;
+  flex: none;
+  overflow: hidden;
+}
+.plugin-drawing [data-tone="neutral"] {
+  color: var(--secondary);
+}
+.plugin-drawing [data-tone="info"] {
+  color: var(--status-running);
+}
+.plugin-drawing [data-tone="success"] {
+  color: var(--status-accepted);
+}
+.plugin-drawing [data-tone="warning"] {
+  color: var(--status-attention);
+}
+.plugin-drawing [data-tone="danger"] {
+  color: var(--status-error);
+}
+.plugin-web-page {
+  min-inline-size: 0;
+}
+.plugin-web-window {
+  inline-size: 100%;
+  min-inline-size: 0;
+  block-size: clamp(190px, 84dvh - 224px, 340px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--raised);
+}
+.plugin-web-window[data-compact] {
+  max-block-size: 224px;
+}
+.plugin-web-window[data-program] {
+  max-block-size: 294px;
+}
+@container (width < 420px) {
+  .plugin-web-window[data-program] {
+    max-block-size: 260px;
+  }
+}
 .plugin-table {
-  overflow-x: auto;
+  overflow: auto;
+  max-block-size: min(40dvh, 340px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+.plugin-table table {
+  inline-size: 100%;
+  border-spacing: 0;
+  text-align: start;
+  font-variant-numeric: tabular-nums;
+}
+.plugin-table :is(th, td) {
+  padding: 8px 12px;
+  min-inline-size: 5em;
+  text-align: start;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.plugin-table th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--raised);
+}
+.plugin-table td {
+  border-block-start: 1px solid var(--border);
 }
 .plugin-frame pre,
 .plugin-stack > pre {
@@ -510,6 +840,7 @@
   .plugin-draft input[type="range"] {
     min-block-size: 44px;
   }
+  :root .plugin-frame button.btn.sm,
   :root .plugin-service button.btn.sm,
   :root .plugin-details button.btn:is(.xs, .sm),
   :root .plugin-entry-actions > button.btn:is(.xs, .sm),
@@ -519,6 +850,7 @@
   }
   /* These targets already reach 44px. Extra hit padding would overlap
      adjacent controls and extend beyond the scrolling sheet. */
+  :root .plugin-frame button.btn.sm::after,
   :root .plugin-service button.btn.sm::after,
   :root .plugin-details button.btn:is(.xs, .sm)::after,
   :root .plugin-entry-actions > button.btn:is(.xs, .sm)::after,
@@ -543,9 +875,48 @@
   }
 }
 
+.plugin-card.plugin-line {
+  flex-direction: row;
+}
+.plugin-card.plugin-line .plugin-grow {
+  flex-basis: 10em;
+}
+.plugin-trial-previous time {
+  text-wrap: balance;
+}
+.plugin-trial-previous {
+  margin-block-start: 10px;
+  gap: 4px;
+}
 .plugin-text-trial textarea.input {
   min-block-size: 5lh;
   resize: vertical;
+}
+.plugin-draft .plugin-preview:has(> .plugin-text-trial) {
+  container: text-preview / inline-size;
+}
+/* Keep the result alongside the editable sample when both fit in the card. */
+@container text-preview (min-width: 30rem) {
+  .plugin-text-trial {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto 1fr;
+    column-gap: 20px;
+    row-gap: 8px;
+  }
+  .plugin-text-trial > label {
+    grid-row: span 2;
+    display: grid;
+    grid-template-rows: subgrid;
+    row-gap: inherit;
+  }
+  .plugin-text-trial > label > span {
+    align-self: center;
+  }
+  .plugin-text-trial > [aria-live] {
+    min-inline-size: 0;
+    padding-block: 8px;
+  }
 }
 .plugin-text-trial pre {
   margin: 0;

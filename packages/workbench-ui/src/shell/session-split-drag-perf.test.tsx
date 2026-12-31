@@ -246,6 +246,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
     });
     const dests: Record<DestDef["id"], DestDef> = {
       workbench: wbDest,
+      plugins: singleDest("plugins"),
       computer: singleDest("computer"),
       companion: singleDest("companion"),
       history: singleDest("history"),
@@ -709,6 +710,13 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       platform: webPlatform(),
       dests: {
         workbench: { id: "workbench", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+        plugins: {
+          id: "plugins",
+          label: "library.section.plugins",
+          icon: "puzzle",
+          Crumb: () => null,
+          Single: () => null,
+        },
         computer: { id: "computer", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
         companion: { id: "companion", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
         history: { id: "history", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
@@ -956,6 +964,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
     });
     const dests: Record<DestDef["id"], DestDef> = {
       workbench: dest,
+      plugins: singleDest("plugins"),
       computer: singleDest("computer"),
       companion: singleDest("companion"),
       history: singleDest("history"),
@@ -1070,6 +1079,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
     });
     const dests: Record<DestDef["id"], DestDef> = {
       workbench: dest,
+      plugins: singleDest("plugins"),
       computer: singleDest("computer"),
       companion: singleDest("companion"),
       history: singleDest("history"),

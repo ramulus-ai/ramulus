@@ -40,10 +40,13 @@ export const PluginSyncLink = z.strictObject({
 });
 export type PluginSyncLink = z.infer<typeof PluginSyncLink>;
 const bound = { bindingId: PluginRef };
+// Page numbers are relative to one immutable branch tip, even when a newer
+// commit arrives while a user is choosing an earlier draft.
+const cursor = z.strictObject({ tip: commit, page: z.int().positive().max(2_147_483_647) });
 export const PluginSyncQuery = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("status") }),
   z.strictObject({ type: z.literal("account"), page: z.int().min(1).max(100).optional() }),
-  z.strictObject({ type: z.literal("browse"), ...bound, commit: commit.optional() }),
+  z.strictObject({ type: z.literal("browse"), ...bound, commit: commit.optional(), cursor: cursor.optional() }),
   z.strictObject({
     type: z.literal("compare"),
     ...bound,
@@ -71,6 +74,7 @@ const item = z.strictObject({
   action: z.enum(["push", "pull", "copy", "same", "conflict", "removed"]),
   local: PluginSourceBundle.optional(),
   remote: PluginSourceBundle.optional(),
+  remoteKind: z.enum(["file", "directory"]).optional(),
 });
 export type PluginSyncItem = z.infer<typeof item>;
 export const PluginSyncReply = z.discriminatedUnion("type", [
@@ -92,7 +96,11 @@ export const PluginSyncReply = z.discriminatedUnion("type", [
     type: z.literal("browse"),
     commit,
     entries: z.array(slug).max(4096),
-    history: z.array(commit).max(30),
+    cursor,
+    history: z
+      .array(z.strictObject({ commit, at: z.int().nonnegative().max(8_640_000_000_000_000).optional() }))
+      .max(30),
+    more: z.boolean(),
   }),
   z.strictObject({
     type: z.literal("review"),
@@ -106,15 +114,17 @@ export const PluginSyncReply = z.discriminatedUnion("type", [
 export type PluginSyncReply = z.infer<typeof PluginSyncReply>;
 export type PluginSyncReview = Extract<PluginSyncReply, { type: "review" }>;
 
-/** Every remote path comes from a checked slug and a validated source path.
- * Keep a stable folder when the entry file has a different name. */
-export function pluginSyncFiles(id: string, bundle: PluginSourceBundle | undefined) {
+/** A lone plugin.ts can mean plugins/plugin.ts or plugins/plugin/plugin.ts.
+ * Preserve the reviewed tree's location until adding modules requires a folder. */
+export function pluginSyncFiles(item: PluginSyncItem, side: "local" | "remote") {
+  const { id, remoteKind } = item;
+  const bundle = item[side];
   if (!bundle) return [];
   slug.parse(id);
-  const folder = !!pluginSourceEntry(
-    bundle.files.map((f) => f.path),
-    true,
-  );
+  const paths = bundle.files.map((f) => f.path);
+  const single = paths.length === 1 && (paths[0] === `${id}.ts` || paths[0] === `${id}.tsx`);
+  const folder = !(remoteKind === "file" && single) && !!pluginSourceEntry(paths, true);
+  if (side === "remote" && remoteKind && folder !== (remoteKind === "directory")) throw Error("invalid_source");
   return bundle.files.map((file) => {
     if (!folder && file.path !== `${id}.ts` && file.path !== `${id}.tsx`) throw Error("invalid_source");
     return { ...file, path: folder ? `plugins/${id}/${file.path}` : `plugins/${file.path}` };

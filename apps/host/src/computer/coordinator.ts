@@ -570,6 +570,15 @@ export class ComputerCoordinator {
   private humanAuditTimer: NodeJS.Timeout | null = null;
   private lastBgConnectAt = 0;
   private closed = false;
+  private windowScope?: { stop: AbortController; nonce: string };
+  private windowPermissionRevoked = false;
+  private windowPrivacyConfirmed = false;
+
+  private retireWindowScope() {
+    const scope = this.windowScope;
+    delete this.windowScope;
+    scope?.stop.abort();
+  }
 
   private readonly onTargetsChangedListener = ({
     targets,
@@ -583,6 +592,11 @@ export class ComputerCoordinator {
   };
 
   private readonly onPermissionsChangedListener = (permissions?: DaemonPermissionsStatus) => {
+    this.retireWindowScope();
+    this.windowPermissionRevoked =
+      !permissions?.accessibility ||
+      !permissions.screen_recording ||
+      !!(permissions.restart_required || permissions.restartRequired);
     this.inspectReads.clear();
     this.permissionsCache.clear();
     if (this.closed || this.platform !== "darwin" || !permissions) return;
@@ -593,6 +607,7 @@ export class ComputerCoordinator {
 
   private readonly onPhysicalPreemptListener = (ev: DaemonPhysicalPreemptNotify) => {
     if (this.closed) return;
+    this.retireWindowScope();
     const reason = ev.reason?.trim() || "physical_preempt";
     const systemActor: ComputerActor = { kind: "local-operator", actorId: "physical_preempt" };
     const candidates = ev.sessionId
@@ -822,7 +837,12 @@ export class ComputerCoordinator {
             ? ("legacy" as const)
             : false,
         );
-    this.privacySync = previous ? previous.then(sync, sync) : sync();
+    const pending = previous ? previous.then(sync, sync) : sync();
+    this.privacySync = pending;
+    this.windowPrivacyConfirmed = false;
+    void pending.then((ok) => {
+      if (pending === this.privacySync) this.windowPrivacyConfirmed = ok === true;
+    });
   }
 
   private async ensureLivePrivacy(signal?: AbortSignal, requireConfirmation = false): Promise<void> {
@@ -844,6 +864,8 @@ export class ComputerCoordinator {
 
   private readonly onIpcConnectedListener = () => {
     if (this.closed) return;
+    this.retireWindowScope();
+    this.windowPermissionRevoked = false;
     this.targetsCache.clear();
     this.permissionsCache.clear();
     this.inspectReads.clear();
@@ -861,6 +883,7 @@ export class ComputerCoordinator {
 
   private ipcGeneration = 0;
   private readonly onIpcDisconnectedListener = () => {
+    this.retireWindowScope();
     this.inspectReads.clear();
     this.ipcGeneration++;
     this.privacySync = null;
@@ -957,6 +980,7 @@ export class ComputerCoordinator {
           this.invalidateSettingsCache();
           for (const sessionId of this.leases.keys()) this.syncAgentCursor(sessionId);
         } else if (ev.type === "computer.session.upserted") {
+          if (ev.session.target.kind === "window" && ev.session.state !== "observing") this.retireWindowScope();
           const previous = this.sessionCache.get(ev.session.id);
           this.sessionCache.set(ev.session.id, ev.session);
           if (previous?.name !== ev.session.name || previous?.customTitle !== ev.session.customTitle) {
@@ -972,6 +996,7 @@ export class ComputerCoordinator {
             }
           }
         } else if (ev.type === "computer.session.removed") {
+          this.retireWindowScope();
           this.sessionCache.delete(ev.sessionId);
           this.inspectReads.delete(ev.sessionId);
         }
@@ -992,6 +1017,7 @@ export class ComputerCoordinator {
   }
 
   private invalidateSettingsCache(): void {
+    this.retireWindowScope();
     this.inspectReads.clear();
     this.cachedSettings = null;
     this.cachedSensitivePatterns = null;
@@ -1139,6 +1165,7 @@ export class ComputerCoordinator {
 
   private onTargetsChanged(targets: readonly ComputerTarget[], geometryEpoch: number): void {
     if (this.closed) return;
+    this.retireWindowScope();
     this.targetsCache.clear();
     const byId = new Map(targets.map((t) => [t.id, t]));
     const existing = this.repo.computerSessions();
@@ -1198,6 +1225,7 @@ export class ComputerCoordinator {
       });
     });
     const saved = this.repo.computerSettings();
+    this.retireWindowScope();
     this.cachedSettings = saved;
     this.cachedSensitivePatterns = null;
     const privacyChanged =
@@ -1494,6 +1522,148 @@ export class ComputerCoordinator {
       }
     }
     return tags;
+  }
+
+  private windowCandidates(workspace?: string) {
+    if (
+      this.closed ||
+      this.platform !== "darwin" ||
+      this.windowPermissionRevoked ||
+      !this.privacySync ||
+      !this.windowPrivacyConfirmed ||
+      !this.ipc.isConnected()
+    )
+      return [];
+    const hello = this.ipc.helloInfo();
+    if (hello?.platform !== "macos" || hello.capabilities?.focusedWindow !== true) return [];
+    const settings = this.getSettings();
+    if (
+      settings.safety.scopeMode !== "smart" ||
+      (settings.live.blackoutMode !== "off" && settings.live.customRedactedRects.length)
+    )
+      return [];
+    const sessions = this.repo.computerSessions();
+    const blocked = new Set(
+      sessions
+        .filter(
+          (s) =>
+            s.state !== "closed" &&
+            (s.state !== "observing" ||
+              s.mode === "live" ||
+              s.preempted ||
+              s.curtainActive ||
+              s.pendingApproval ||
+              s.controller.kind !== "none" ||
+              s.controller.leaseId ||
+              s.handoff?.status === "waiting" ||
+              s.handoff?.status === "human_taking_over" ||
+              this.leases.has(s.id) ||
+              this.pendingApprovals.has(s.id) ||
+              this.secureFocus.has(s.id) ||
+              this.sensitiveTokensBySession.has(s.id) ||
+              this.closingSessions.has(s.id) ||
+              this.stoppingSessions.has(s.id)),
+        )
+        .map((s) => s.targetId),
+    );
+    return sessions.filter((s) => {
+      const t = s.target;
+      return !!(
+        s.workspaceId &&
+        (workspace === undefined || workspace === s.workspaceId) &&
+        s.ownerKind === "user" &&
+        s.agentId === null &&
+        s.state === "observing" &&
+        !blocked.has(s.targetId) &&
+        t.kind === "window" &&
+        t.id === s.targetId &&
+        t.id === `window:${t.windowId}` &&
+        Number.isSafeInteger(t.windowId) &&
+        (t.windowId ?? 0) > 0 &&
+        Number.isSafeInteger(t.pid) &&
+        (t.pid ?? 0) > 0 &&
+        t.onCurrentSpace === true &&
+        t.appName?.trim() &&
+        !this.getBaseSensitivePatterns(settings).some((p) => isSensitiveAppMatch(t, p))
+      );
+    });
+  }
+
+  canMeasureWindow() {
+    return this.windowCandidates().length > 0;
+  }
+
+  /** The existing session is a candidate, not proof. Check exact native
+   * focus independently at review and dispatch. Never inspect a tree,
+   * refresh the target cache, open a resource, or change the controller. */
+  async focusedWindow(
+    workspace: string,
+    signal: AbortSignal,
+    expected?: { targetId: string; label: string; revision: string },
+    check?: () => void,
+  ) {
+    const candidates = this.windowCandidates(workspace);
+    if (!workspace || !candidates.length) return;
+    this.windowScope ??= { stop: new AbortController(), nonce: randomUUID() };
+    const scope = this.windowScope;
+    const bounded = AbortSignal.any([signal, scope.stop.signal, AbortSignal.timeout(2000)]);
+    const privacy = this.privacySync;
+    for (const session of candidates.slice(0, 16)) {
+      const { target, targetId } = session;
+      const { pid, windowId, appName } = target;
+      if (!pid || !windowId || !appName || (expected && (expected.targetId !== targetId || expected.label !== appName)))
+        continue;
+      const current = () => {
+        bounded.throwIfAborted();
+        check?.();
+        const live = this.windowCandidates(workspace).find((s) => s.id === session.id);
+        if (
+          !live ||
+          this.privacySync !== privacy ||
+          !sameComputerSurface(live.target, target) ||
+          !sameComputerGeometry(live.target, target) ||
+          live.target.appName !== appName ||
+          live.createdAt !== session.createdAt ||
+          live.updatedAt !== session.updatedAt
+        )
+          throw Error("scope_changed");
+        this.assertSessionViewable(live, { kind: "local-operator", actorId: "local-operator" });
+      };
+      const binding = createHash("sha256")
+        .update(
+          JSON.stringify([
+            scope.nonce,
+            workspace,
+            session.id,
+            session.createdAt,
+            session.updatedAt,
+            targetId,
+            pid,
+            windowId,
+            appName,
+            target.geometryEpoch,
+          ]),
+        )
+        .digest("hex");
+      if (expected && expected.revision !== binding) continue;
+      current();
+      const result = await this.ipc.focusedWindow(pid, windowId, bounded);
+      current();
+      if (!result) continue;
+      if (
+        result.pid !== pid ||
+        result.windowId !== windowId ||
+        result.appName !== appName ||
+        result.geometryEpoch !== target.geometryEpoch ||
+        ![result.width, result.height].every((n) => Number.isSafeInteger(n) && n >= 1 && n <= 65535)
+      )
+        return;
+      return {
+        target: { kind: "window" as const, targetId, label: appName, revision: binding },
+        width: result.width,
+        height: result.height,
+      };
+    }
   }
 
   async listTargets(
@@ -1935,6 +2105,7 @@ export class ComputerCoordinator {
 
   private async cleanupSessionRuntime(session: ComputerSession, actor: ComputerActor): Promise<void> {
     const sessionId = session.id;
+    if (session.target.kind === "window") this.retireWindowScope();
     this.cancelLiveStart(sessionId);
     await this.liveRunner.stop(sessionId).catch(() => {});
     this.cancelInFlightForSession(sessionId);
@@ -2204,6 +2375,7 @@ export class ComputerCoordinator {
 
     const deviceGrantId = actor.kind === "device" ? (actor.deviceGrant?.id ?? null) : null;
     const actorId = autonomousComputerActorId(actor) ?? actor.actorId;
+    this.retireWindowScope();
     this.leases.set(sessionId, {
       lease,
       ...(holderKind === "agent" && {
@@ -3593,6 +3765,7 @@ export class ComputerCoordinator {
     if (focusedPassword) this.secureFocus.add(sessionId);
     else this.secureFocus.delete(sessionId);
     if (sensitiveSet.size > 0) {
+      this.retireWindowScope();
       this.sensitiveTokensBySession.set(sessionId, sensitiveSet);
     } else {
       this.sensitiveTokensBySession.delete(sessionId);
@@ -4306,6 +4479,7 @@ export class ComputerCoordinator {
     this.assertCanControl(session, actor);
     this.assertSessionViewable(session, actor);
 
+    this.retireWindowScope();
     const active = this.leases.get(sessionId);
     this.dropLease(sessionId);
     void this.revokeLeaseInRust({
@@ -4548,6 +4722,7 @@ export class ComputerCoordinator {
   }
 
   private async revokeForEmergency(session: ComputerSession, actor: ComputerActor, reason: string | undefined) {
+    this.retireWindowScope();
     const id = session.id;
     const generation = this.ipcGeneration;
     this.cancelLiveStart(id);
@@ -6391,6 +6566,7 @@ export class ComputerCoordinator {
 
   async shutdown(): Promise<void> {
     if (this.closed) return;
+    this.retireWindowScope();
     this.closed = true;
     this.cancelStudioPoll();
     this.ipc.off("targets.changed", this.onTargetsChangedListener);
@@ -7266,6 +7442,7 @@ export class ComputerCoordinator {
         }
       }, timeout);
       timer.unref?.();
+      this.retireWindowScope();
       this.pendingApprovals.set(session.id, { approval, resolve, timer, cleanupAbort });
       if (signal?.aborted) {
         onAbort();

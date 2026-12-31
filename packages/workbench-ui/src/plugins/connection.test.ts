@@ -1,9 +1,34 @@
-import type { PluginChanges } from "@ramulus/core";
+import { HostRequestError } from "@ramulus/client";
+import type { PluginCatalog, PluginChanges, PluginInstallation } from "@ramulus/core";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import * as connection from "./connection.ts";
 import { type PluginTarget, usePluginProjection } from "./connection.ts";
+import { textActions } from "./text-actions.ts";
+import { usePluginList } from "./WorkspacePlugins.tsx";
 
 afterEach(cleanup);
+
+it.each([
+  [403, "permission_denied"],
+  [404, "unavailable"],
+  [409, "scope_changed"],
+  [503, undefined],
+] as const)(
+  "distinguishes a rejected catalog read (%i) from transport loss and clears it on refresh",
+  async (status, reason) => {
+    const { target } = feed();
+    const load = vi.fn(async () => ({ seq: 1 })).mockRejectedValueOnce(new HostRequestError(status, "test", "test"));
+    const { result } = renderHook(() => usePluginProjection(target, "list", load, () => true));
+    await act(async () => {});
+    expect(result.current.data).toBeNull();
+    expect(result.current.readFailure).toBe(reason);
+    await act(async () => result.current.refresh());
+    expect(result.current.readFailure).toBeUndefined();
+    expect(result.current.offline).toBe(false);
+    expect(result.current.data?.seq).toBe(1);
+  },
+);
 
 function feed() {
   const session = new AbortController().signal;
@@ -54,6 +79,157 @@ function change(seq: number, reset = false): PluginChanges {
       : [{ seq, resourceId: "one", workspaceId: "w", revision: 1, type: "plugin.run.changed", status: "succeeded" }],
   };
 }
+
+function pendingCatalog() {
+  const { target, notify } = feed();
+  const copy = (installationId: string): PluginInstallation => ({
+    workspaceId: "w",
+    installationId,
+    title: "Format",
+    origin: "private",
+    generation: 1,
+    status: "active",
+    digest: "a".repeat(64),
+    actions: ["format"],
+    entry: "script",
+    textActions: [{ actionId: "format", maxBytes: 120 }],
+  });
+  const first = copy("first");
+  const second = copy("second");
+  const catalog: PluginCatalog = {
+    items: [first, second],
+    canManage: true,
+    safeMode: { enabled: false, revision: 1 },
+    cursor: null,
+    seq: 1,
+  };
+  let deliver!: (snapshot: PluginCatalog) => void;
+  const pending = new Promise<PluginCatalog>((resolve) => {
+    deliver = resolve;
+  });
+  const list = vi.fn().mockResolvedValueOnce(catalog).mockReturnValue(pending);
+  Object.assign(target, { operator: true });
+  Object.assign(target.api, { list });
+  const scope = vi.spyOn(connection, "usePluginTarget").mockReturnValue(target);
+  return { target, notify, first, second, catalog, list, deliver, scope };
+}
+
+it("reads past 500 installations and continues in bounded batches from the last visible cursor", async () => {
+  const { first, catalog, list, scope } = pendingCatalog();
+  let seq = 1;
+  const id = (n: number) => String(n).padStart(4, "0");
+  list.mockReset().mockImplementation(async (_workspace: string, cursor = "0") => {
+    const start = Number(cursor);
+    return {
+      ...catalog,
+      seq,
+      items: Array.from({ length: 50 }, (_, index) => ({
+        ...first,
+        installationId: id(start + index + 1),
+        generation: seq,
+      })),
+      cursor: start < 800 ? id(start + 50) : null,
+    };
+  });
+  try {
+    const { result } = renderHook(() => usePluginList("w"));
+    await act(async () => {});
+    expect(result.current.data?.items).toHaveLength(800);
+    expect(list).toHaveBeenCalledTimes(16);
+    await act(async () => result.current.loadMore?.());
+    expect(list.mock.calls.slice(16).map((call) => call[1])).toEqual([undefined, "0800"]);
+    expect(result.current.data?.items.at(-1)?.installationId).toBe("0850");
+    expect(result.current.data?.items).toHaveLength(850);
+    expect(result.current.loadMore).toBeUndefined();
+    seq++;
+    await act(async () => result.current.refresh());
+    expect(result.current.data?.items[0]?.generation).toBe(2);
+    expect(result.current.data?.items.at(-1)?.generation).toBe(2);
+  } finally {
+    scope.mockRestore();
+  }
+});
+
+it("interrupts a repeated plugin cursor before exposing a partial management list", async () => {
+  const { catalog, list, scope } = pendingCatalog();
+  list.mockReset().mockResolvedValue({ ...catalog, cursor: "second" });
+  try {
+    const { result } = renderHook(() => usePluginList("w"));
+    await act(async () => {});
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(result.current.data).toBeNull();
+    expect(result.current.offline).toBe(true);
+  } finally {
+    scope.mockRestore();
+  }
+});
+
+it.each(["disabled", "removed", "quarantined"] as const)(
+  "withdraws a %s text action before the catalog refresh resolves and keeps the other copy",
+  async (status) => {
+    const { target, notify, first, second, catalog, list, deliver, scope } = pendingCatalog();
+    try {
+      const { result } = renderHook(() => usePluginList("w"));
+      const actions = () => textActions(target, result.current.data!).map((a) => a.item.installationId);
+      await act(async () => {});
+      expect(actions()).toEqual(["first", "second"]);
+      await act(async () =>
+        notify({
+          seq: 2,
+          reset: false,
+          events: [
+            { type: "plugin.installation.changed", seq: 2, workspaceId: "w", resourceId: "first", revision: 2, status },
+          ],
+        }),
+      );
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(actions()).toEqual(["second"]);
+      expect(result.current.data?.items).toEqual([second]);
+      const items = status === "removed" ? [second] : [{ ...first, generation: 2, status }, second];
+      await act(async () => deliver({ ...catalog, items, seq: 2 }));
+      expect(result.current.data?.items).toEqual(items);
+      expect(actions()).toEqual(["second"]);
+      expect(list).toHaveBeenCalledTimes(2);
+    } finally {
+      scope.mockRestore();
+    }
+  },
+);
+
+it.each([
+  ["first", 2, true],
+  ["first", 1, false],
+  ["second", 2, false],
+] as const)(
+  "checks editor authority during a slow update to %s generation %i",
+  async (resourceId, revision, suspend) => {
+    const { notify, first, second, catalog, list, deliver, scope } = pendingCatalog();
+    try {
+      const { result } = renderHook(() => usePluginList("w", "first"));
+      await act(async () => {});
+      expect(result.current.data?.items).toEqual([first, second]);
+      await act(async () =>
+        notify({
+          seq: 2,
+          reset: false,
+          events: [
+            { type: "plugin.installation.changed", seq: 2, workspaceId: "w", resourceId, revision, status: "active" },
+          ],
+        }),
+      );
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(result.current.data === null).toBe(suspend);
+      const items = catalog.items.map((item) =>
+        item.installationId === resourceId ? { ...item, generation: revision } : item,
+      );
+      await act(async () => deliver({ ...catalog, seq: 2, items }));
+      expect(result.current.data?.items).toEqual(items);
+      expect(result.current.offline).toBe(false);
+    } finally {
+      scope.mockRestore();
+    }
+  },
+);
 
 it("removes retired controls immediately, even when a pending read ignores cancellation", async () => {
   const { target, notify, release } = feed();

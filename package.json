@@ -34,6 +34,7 @@
     "ramulus": "node apps/cli/src/main.ts",
     "plugins:registry": "node apps/host/src/plugins/build-registry.ts",
     "plugins:snapshot": "node apps/host/src/plugins/install-registry.ts",
+    "plugins:host": "node scripts/npm/host/plugin-host.mjs",
     "build": "node scripts/verify-task.mjs build",
     "release": "node scripts/release.mjs",
     "typecheck": "node scripts/verify-task.mjs typecheck",

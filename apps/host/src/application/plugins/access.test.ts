@@ -1,5 +1,7 @@
 import { expect, it } from "vitest";
 import { checkCapability, combinePluginData, type PluginAccess, PluginBroker, type PluginIntent } from "./access.ts";
+import type { PluginContext } from "./context.ts";
+import { type ModelApproval, ModelReviews } from "./model-review.ts";
 
 const capability = "workspace.patch.apply" as const;
 function permit(): PluginAccess {
@@ -65,6 +67,94 @@ const outbound: PluginIntent = {
   account: "local-profile",
   recipient: "review.example",
 };
+
+it("bounds usage deliveries across reviews without queuing payloads or reusing expired access", async () => {
+  const live = modelAccess();
+  const account = {
+    id: "account",
+    label: "Local",
+    revision: "a".repeat(64),
+    recipient: "http://127.0.0.1:8888/v1/chat/completions",
+  };
+  let active = true;
+  const reviews = new ModelReviews(
+    {
+      options: {
+        models: {
+          checkAccount: () => {
+            if (!active) throw Error("account revoked");
+          },
+        },
+      },
+    } as unknown as PluginContext,
+    new PluginBroker(),
+  );
+  const binding = { principal: "p", binding: "b".repeat(64) };
+  let release!: (value: boolean) => void;
+  const gate = new Promise<boolean>((resolve) => {
+    release = resolve;
+  });
+  const delivered: unknown[] = [];
+  const scope = {
+    access: () => live,
+    hookIdentity: () => binding,
+    usageHooks: ["meter"],
+    eventHooks: [],
+    responseHooks: [],
+    callback: async (_stage: string, _action: string, payload: unknown) => {
+      delivered.push(payload);
+      return gate;
+    },
+  } as unknown as Parameters<ModelReviews["deliverUsage"]>[0];
+  const send = (id: number, signal = new AbortController().signal) => {
+    const requestDigest = String(id).padStart(64, "0");
+    const approval = {
+      kind: "review",
+      account,
+      requestDigest,
+      content: "private",
+      calls: 1,
+      outputTokens: 1024,
+      model: "review",
+      from: 1,
+      to: 1,
+      version: account.revision,
+      expiresAt: Date.now() + 60000,
+      handle: `handle-${id}`,
+      callbacks: { ...binding, onUsage: "meter" },
+    } satisfies ModelApproval;
+    return reviews.deliverUsage(
+      scope,
+      approval,
+      {
+        status: "received",
+        requestDigest,
+        version: approval.version,
+        path: "private.ts",
+        from: 1,
+        to: 1,
+        model: "review",
+        usageHook: "pending",
+        usage: { outputTokens: id },
+        answer: "private",
+      },
+      signal,
+    );
+  };
+  const first = [1, 2, 3, 4].map((id) => send(id));
+  await expect(send(5)).resolves.toBe("dropped");
+  release(true);
+  expect(await Promise.all(first)).toEqual(Array(4).fill("delivered"));
+  await expect(send(6, AbortSignal.abort())).resolves.toBe("dropped");
+  live.enabled = false;
+  await expect(send(7)).resolves.toBe("dropped");
+  live.enabled = true;
+  active = false;
+  await expect(send(8)).resolves.toBe("dropped");
+  active = true;
+  await expect(send(9)).resolves.toBe("delivered");
+  expect(delivered).toEqual([1, 2, 3, 4, 9].map((outputTokens) => ({ status: "completed", outputTokens })));
+});
 
 it.each([99, 110, Number.NaN])("rechecks the deadline after resolving live authority at %s", (time) => {
   let now = 100;

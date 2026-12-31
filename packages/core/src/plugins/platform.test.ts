@@ -5,9 +5,11 @@ import {
   compatiblePlugin,
   decodePluginJson,
   LibraryPluginEntry,
+  PluginAction,
   type PluginAdmission,
   PluginAutomationRequest,
   PluginContract,
+  PluginDiagnostic,
   PluginDraft,
   PluginDraftIndex,
   PluginDraftProgress,
@@ -16,6 +18,8 @@ import {
   PluginManifest,
   PluginPath,
   PluginProgress,
+  PluginPushRequest,
+  PluginPushReview,
   type PluginRun,
   PluginSelectionRequest,
   PluginSupport,
@@ -23,6 +27,8 @@ import {
   PluginValueSchema,
   pluginRuntimePolicy,
   pluginSampleChanges,
+  pluginSourceCredit,
+  presentPluginFrame,
   rankChanges,
   resolvePluginInput,
   selectPluginEntry,
@@ -33,6 +39,85 @@ import {
   storeRankingRun,
   validTestTarget,
 } from "../index.ts";
+
+it("requires a bounded retry time only for a paused host runtime", () => {
+  const pause = { code: "host_cooldown", retry: "none", retryAt: 300000 };
+  expect(PluginDiagnostic.parse(pause)).toEqual(pause);
+  expect(PluginDiagnostic.safeParse({ ...pause, retry: "refresh" }).success).toBe(false);
+  for (const retryAt of [undefined, -1, 0, 1.5, Number.MAX_SAFE_INTEGER])
+    expect(PluginDiagnostic.safeParse({ ...pause, retryAt }).success).toBe(false);
+  for (const code of ["outcome_unknown", "isolation_unavailable"])
+    expect(PluginDiagnostic.safeParse({ ...pause, code }).success).toBe(false);
+});
+
+it("restricts native measurements to isolated, one-dimensional operator actions", () => {
+  for (const capability of ["browser.session", "computer.window"]) {
+    const entry = { kind: "toolRef", id: "registered", opRef: "width", requires: [capability] };
+    const action = {
+      id: "size",
+      uses: [capability],
+      optionalUses: [],
+      effects: ["native"],
+      slots: ["workspace.panel"],
+      entries: [entry],
+      input: { kind: "object", properties: {} },
+      output: { kind: "number" },
+      examples: [{ input: {}, output: 390 }],
+    };
+    expect(PluginAction.parse(action)).toMatchObject(action);
+    for (const changed of [
+      { entries: [{ ...entry, opRef: "title" }] },
+      { entries: [{ kind: "script", id: "source", path: "plugin.ts", export: "size", requires: [capability] }] },
+      { slots: ["cli"] },
+      { slots: [] },
+      { output: { kind: "string" }, examples: [] },
+      { examples: [{ input: {}, output: 0 }] },
+      { uses: [capability, "workspace.files.read"], effects: ["read", "native"] },
+    ])
+      expect(PluginAction.safeParse({ ...action, ...changed }).success).toBe(false);
+  }
+});
+
+it("only accepts a single new commit on the selected base for an operator push", () => {
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const target = { repo: "example/code", head: "feat/docs", base: "main", headSha };
+  const query = { ...target, runId: "job", accountId: "account", revision: "1".repeat(64) };
+  expect(PluginPushRequest.safeParse(query).success).toBe(true);
+  for (const extra of [
+    { head: "main" },
+    { force: true },
+    { remote: "origin" },
+    { title: "pr" },
+    { head: "+refs/heads/a" },
+  ])
+    expect(PluginPushRequest.safeParse({ ...query, ...extra }).success).toBe(false);
+  const review = {
+    ...target,
+    status: "review",
+    baseSha,
+    mergeBase: baseSha,
+    commits: [headSha],
+    visibility: "private",
+    repositoryId: 1,
+    userId: 2,
+    login: "operator",
+    diff: "+docs",
+    commitText: "message\n",
+    packDigest: "2".repeat(64),
+    handle: "approval",
+    requestDigest: "3".repeat(64),
+    expiresAt: 1,
+  };
+  expect(PluginPushReview.safeParse(review).success).toBe(true);
+  for (const invalid of [
+    { commits: [baseSha, headSha] },
+    { commits: [baseSha] },
+    { mergeBase: headSha },
+    { commitText: "\u202Ehidden" },
+  ])
+    expect(PluginPushReview.safeParse({ ...review, ...invalid }).success).toBe(false);
+});
 
 it("rejects automatic delivery outside a separately approved local subscription", () => {
   const target = {
@@ -295,10 +380,15 @@ it("keeps deployed channels within independently compiled feature and effect lis
     expect(policy.compiledFeatures).toContain("private-script");
     expect(policy.capabilities).toContain("model.request");
     expect(policy.capabilities).toContain("agent.delegate");
-    for (const cap of ["tool.invoke", "connector.call"] as const)
+    for (const cap of [
+      "tool.invoke",
+      "connector.call",
+      "network.request",
+      "git.push",
+      "browser.session",
+      "computer.window",
+    ] as const)
       expect(policy.capabilities.includes(cap)).toBe(channel !== "web");
-    expect(policy.capabilities).not.toContain("network.request");
-    expect(policy.capabilities).not.toContain("computer.window");
   }
 });
 
@@ -336,6 +426,227 @@ it("ranks current changes and caps results with an exact count of omitted files"
   expect(changed).toMatchObject({ rows: [{ area: "staged" }, { area: "unstaged" }], missing: 1 });
   expect(rankChanges([])).toMatchObject({ rows: [] });
   expect(() => rankChanges(Array(1001).fill(file))).toThrow("quota_exceeded");
+});
+
+it("validates bounded drawing instructions and keeps their description on smaller clients", () => {
+  const circle = { kind: "circle", cx: 10, cy: 10, r: 3, fill: "success" };
+  const line = { kind: "line", x1: 0, y1: 5, x2: 10, y2: 10, strokeWidth: 1.5 };
+  const rect = { kind: "rect", x: 2, y: 4, width: 3, height: 5, rx: 1 };
+  const svg = {
+    kind: "svg",
+    key: "plot",
+    width: 32,
+    height: 24,
+    "aria-label": "Coverage 60%, 84%",
+    shapes: [circle, line, rect],
+  };
+  const section = { kind: "panel", key: "card", title: "Client", children: [svg] };
+  const page = { kind: "webView", key: "report", title: "Coverage", layout: "grid", sections: [section] };
+  const sample = (...children: unknown[]) => ({
+    protocol: 1,
+    instance: "one",
+    generation: 1,
+    revision: 1,
+    offlinePage: true,
+    root: { kind: "panel", key: "root", title: "Report", children },
+  });
+  const frame = PluginFrame.parse(sample(svg, page));
+  const plain = presentPluginFrame(frame, new Set(["panel", "stack", "text"]));
+  expect(plain?.root).toMatchObject({ children: [{ kind: "text", text: svg["aria-label"] }, { kind: "stack" }] });
+  expect(JSON.stringify(plain)).not.toContain("shapes");
+  const smaller = presentPluginFrame(frame, new Set(["panel", "text", "webView"]));
+  expect(smaller?.root).toMatchObject({
+    children: [
+      { kind: "text" },
+      { layout: "grid", sections: [{ children: [{ kind: "text", text: svg["aria-label"] }] }] },
+    ],
+  });
+  expect(presentPluginFrame(frame, new Set(["panel", "webView", "svg"]))).toEqual(frame);
+  for (const change of [
+    { shapes: [] },
+    { shapes: Array(129).fill(circle) },
+    { "aria-label": "  " },
+    { width: 0 },
+    { height: 4097 },
+    { style: {} },
+    { event: "no" },
+    ...[
+      { kind: "path" },
+      { ...circle, r: 0 },
+      { ...line, strokeWidth: 33 },
+      { ...line, x1: Infinity },
+      { ...rect, fill: "red" },
+      { ...rect, href: "file" },
+    ].map((shape) => ({ shapes: [shape] })),
+  ]) {
+    expect(PluginFrame.safeParse(sample({ ...svg, ...change })).success).toBe(false);
+    expect(
+      PluginFrame.safeParse(sample({ ...page, sections: [{ ...section, children: [{ ...svg, ...change }] }] })).success,
+    ).toBe(false);
+  }
+  expect(PluginFrame.safeParse(sample({ ...page, layout: "free" })).success).toBe(false);
+  const plots = (n: number) =>
+    Array.from({ length: 4 }, (_, i) => ({ ...svg, key: String(i), shapes: Array(n).fill(circle) }));
+  expect(PluginFrame.safeParse(sample(...plots(126))).success).toBe(true);
+  expect(PluginFrame.safeParse(sample(...plots(127))).success).toBe(false);
+  expect(PluginFrame.safeParse(sample({ ...page, sections: [{ ...section, children: plots(126) }] })).success).toBe(
+    false,
+  );
+});
+
+it("preserves TSX sections inline and rejects interactive or mixed offline content", () => {
+  const first = { kind: "text", key: "heading", text: "<b>Only text</b>" };
+  const part = {
+    kind: "panel",
+    key: "section",
+    title: "Sync",
+    children: [first, { kind: "meter", key: "hits", label: "Passed", value: 8, max: 10 }],
+  };
+  const page = { kind: "webView", key: "page", title: "Quality", sections: [part], actionId: "format" };
+  const shape = (change: object = {}) => ({
+    protocol: 1,
+    instance: "one",
+    generation: 1,
+    revision: 1,
+    root: { kind: "panel", key: "p", title: "Report", children: [{ ...page, ...change }] },
+  });
+  const parsed = PluginFrame.parse(shape());
+  const minimal = presentPluginFrame(parsed, new Set(["panel", "stack", "text"]));
+  expect(minimal?.root).toMatchObject({
+    children: [
+      {
+        children: [
+          { kind: "text", text: "Quality · format" },
+          { children: [{ children: [{ text: "Sync" }, { text: first.text }, { text: "Passed · 8 / 10" }] }] },
+        ],
+      },
+    ],
+  });
+  expect(presentPluginFrame(parsed, new Set(["panel", "webView"]))).toEqual(parsed);
+  const sections = (total: number, size: number) =>
+    Array.from({ length: total }, (_, i) => ({
+      ...part,
+      key: String(i),
+      children: Array.from({ length: size }, (_, j) => ({ ...first, key: String(j) })),
+    }));
+  expect(PluginFrame.safeParse(shape({ sections: sections(16, 1) })).success).toBe(true);
+  for (const change of [
+    { sections: [] },
+    { sections: [part, part] },
+    { sections: sections(1, 0) },
+    { sections: sections(17, 1) },
+    { sections: sections(1, 33) },
+    { sections: sections(16, 32) },
+    { rows: [], columns: ["mixed"] },
+    { html: "<div>" },
+    { sections: [{ ...part, children: [first, first] }] },
+    { sections: [{ ...part, src: "outside" }] },
+    ...[
+      page,
+      { ...first, event: "read" },
+      { kind: "button", key: "tap", label: "Run", event: "run" },
+      { kind: "actionLink", key: "link", label: "Send", actionId: "send" },
+    ].map((item) => ({ sections: [{ ...part, children: [item] }] })),
+  ])
+    expect(PluginFrame.safeParse(shape(change)).success).toBe(false);
+});
+
+it("keeps notes and action links outside the guest event channel", () => {
+  const link = { kind: "actionLink", key: "a", label: "Review", actionId: "review" };
+  const note = { kind: "annotation", key: "n", label: "File", line: 3, excerpt: "value", actionId: "format" };
+  const shape = (children: unknown[]) => ({
+    protocol: 1,
+    instance: "one",
+    generation: 1,
+    revision: 1,
+    root: { kind: "panel", key: "root", title: "Panel", children },
+  });
+  const page = {
+    kind: "webView",
+    key: "report",
+    title: "Lines",
+    columns: ["File", "Count"],
+    rows: [["a.ts", 5]],
+    chartColumn: 1,
+    actionId: "format",
+  };
+  const report = PluginFrame.parse(shape([page]));
+  const badge = { kind: "badge", key: "row", label: "Ready", tone: "success" };
+  const detail = [badge, { kind: "meter", key: "rate", label: "Coverage", value: 90, max: 100 }];
+  const detailed = PluginFrame.parse(shape([{ ...page, details: [detail] }]));
+  const compact = presentPluginFrame(detailed, new Set(["panel", "stack", "text", "table"]));
+  expect(compact?.root).toMatchObject({
+    children: [
+      {
+        children: [
+          { kind: "text", text: "Lines · format" },
+          {
+            kind: "stack",
+            children: [
+              { kind: "table", rows: [["a.ts", "5"]] },
+              { kind: "stack", children: [{ text: "#1 · a.ts" }, { text: "Ready" }, { text: "Coverage · 90 / 100" }] },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  const items = Array.from({ length: 8 }, (_, i) => ({ ...badge, key: String(i) }));
+  expect(PluginFrame.safeParse(shape([{ ...page, details: [items] }])).success).toBe(true);
+  const inline = presentPluginFrame(report, new Set(["stack", "text", "panel", "table", "actionLink"]));
+  expect(inline?.root).toMatchObject({
+    children: [
+      {
+        kind: "stack",
+        children: [
+          { kind: "actionLink", actionId: "format", label: "Lines" },
+          { kind: "table", rows: [["a.ts", "5"]] },
+        ],
+      },
+    ],
+  });
+  for (const invalid of [
+    { html: "<b>" },
+    { src: "https://example.org" },
+    { chartColumn: 0 },
+    { chartColumn: 2 },
+    { rows: [["a.ts"]] },
+    { rows: [["a.ts", -1]] },
+    { actionId: "open" },
+    { event: "fake" },
+    { details: [] },
+    { details: [[badge, badge]] },
+    { details: [[...items, badge]] },
+    { details: [[{ ...badge, event: "hidden" }]] },
+    { details: [[{ kind: "button", key: "b", label: "Run", event: "hidden" }]] },
+    { details: [[link]] },
+    { details: [[page]] },
+    { rows: Array(65).fill(page.rows[0]), details: Array(65).fill(items) },
+  ])
+    expect(PluginFrame.safeParse(shape([{ ...page, ...invalid }])).success).toBe(false);
+  expect(PluginFrame.safeParse(shape(Array.from({ length: 5 }, (_, i) => ({ ...page, key: String(i) })))).success).toBe(
+    false,
+  );
+  const frame = PluginFrame.parse(shape([link, note]));
+  expect(
+    resolvePluginInput(frame, { commandId: "cmd", instance: "one", generation: 1, revision: 1, event: "review" }),
+  ).toBeNull();
+  for (const invalid of [
+    { ...link, actionId: "open" },
+    { ...link, actionId: "../other" },
+    { ...link, input: "hidden" },
+    { ...note, event: "x" },
+    { ...note, line: 0 },
+    { ...note, excerpt: " " },
+    { ...note, value: "hidden" },
+  ])
+    expect(PluginFrame.safeParse(shape([invalid])).success).toBe(false);
+  expect(presentPluginFrame(frame, new Set(["panel", "text", "stack"]))?.root).toMatchObject({
+    children: [
+      { kind: "text", text: "Review · review" },
+      { kind: "stack", children: [{ text: "File" }, { text: "value" }] },
+    ],
+  });
 });
 
 it("checks frame size, event identity, input shape and real progress counts", () => {
@@ -384,6 +695,21 @@ it("checks frame size, event identity, input shape and real progress counts", ()
   ).toEqual(draft.progress);
 });
 
+it("keeps private locations and control characters out of short source labels", () => {
+  const sourceDigest = "a".repeat(64);
+  expect(pluginSourceCredit({ kind: "directory", id: "team", name: "private", sourceDigest }, false)).toBeUndefined();
+  expect(pluginSourceCredit({ kind: "sync", sourceDigest }, true)).toBeUndefined();
+  const author = {
+    kind: "author" as const,
+    repository: "sample/demo",
+    path: "demo.ts",
+    commit: "2".repeat(40),
+    sourceDigest,
+  };
+  expect(pluginSourceCredit(author, true)).toEqual({ kind: "author", repository: author.repository, adapted: true });
+  expect(pluginSourceCredit({ ...author, repository: "user/\u202Edemo" }, false)).toBeUndefined();
+});
+
 it("accepts only the shipped ranking on restricted clients, even with a hostile Host", () => {
   const item = {
     installationId: "builtin-changes-ranking",
@@ -396,8 +722,13 @@ it("accepts only the shipped ranking on restricted clients, even with a hostile 
     workspaceId: "one",
   };
   expect(storeRanking(item, "one")).toBe(true);
+  expect(
+    storeRanking({ ...item, sourceCredit: { kind: "registry", attribution: "Community", adapted: false } }, "one"),
+  ).toBe(false);
+  expect(storeRanking({ ...item, textActions: [{ actionId: "open", maxBytes: 2 }] }, "one")).toBe(false);
   expect(storeRanking({ ...item, selectionActions: ["open"] }, "one")).toBe(false);
   expect(storeRanking({ ...item, dataLocked: true }, "one")).toBe(false);
+  expect(storeRanking({ ...item, bunRepair: { distribution: "desktop", actions: ["open"] } }, "one")).toBe(false);
   expect(storeRanking({ ...item, restoredGeneration: 1 }, "one")).toBe(false);
   expect(storeRanking({ ...item, unavailable: "isolation_unavailable" }, "one")).toBe(false);
   expect(storeRanking({ ...item, origin: "private" }, "one")).toBe(false);
@@ -429,6 +760,17 @@ it("accepts only the shipped ranking on restricted clients, even with a hostile 
     },
   };
   expect(storeRankingRun(run, "one", "id")).toBe(true);
+  for (const field of [
+    { frame: { ...run.frame!, offlinePage: true as const } },
+    { diagnostic: { code: "type_error" as const, file: "secret.ts", retry: "edit" as const } },
+    { diagnostic: { code: "type_error" as const, hint: "split_host" as const, retry: "edit" as const } },
+    { workspacePlan: [{ type: "delete" as const, path: "work.ts" }] },
+    { systemCall: "loading" as const },
+    { serviceExpiresAt: 1000 },
+    { serviceRecovery: { at: 1 } },
+    { push: { status: "available" as const } },
+  ])
+    expect(storeRankingRun({ ...run, ...field }, "one", "id")).toBe(false);
   expect(storeRankingRun({ ...run, patchStatus: "applied" }, "one", "id")).toBe(false);
   expect(
     storeRankingRun(
@@ -454,15 +796,21 @@ it("accepts only the shipped ranking on restricted clients, even with a hostile 
   run.frame.root.children.push({ kind: "input", key: "other", label: "Unexpected", event: "evt2", value: "" });
   expect(storeRankingRun(run, "one", "id")).toBe(false);
   for (const type of [
+    "plugin.model.process",
     "plugin.model.send",
     "plugin.pull.create",
+    "plugin.git.push",
     "plugin.task.start",
     "plugin.patch.apply",
+    "plugin.git.stage",
     "plugin.activate",
     "plugin.draft.create",
+    "plugin.draft.applyCopy",
     "plugin.disable",
   ])
-    expect(storePluginCommand(type, {})).toBe(false);
+    expect(storePluginCommand(type, { workspaceId: "one" })).toBe(false);
+  expect(storePluginCommand("agent.create", { workspaceId: "one" })).toBe(true);
+  expect(storePluginCommand("agent.create", { workspaceId: "one", pluginDraft: null })).toBe(false);
   const scope = { workspaceId: "one", installationId: item.installationId, generation: 1, actionId: "open" };
   const invoke = { ...scope, input: { includeTests: true }, resourceRefs: ["ref"] };
   expect(storePluginCommand("plugin.invoke", invoke)).toBe(true);

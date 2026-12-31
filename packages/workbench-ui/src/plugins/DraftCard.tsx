@@ -1,24 +1,38 @@
-import type { PluginActivity, PluginDraft, PluginDraftProgress, PluginProposal } from "@ramulus/core";
-import { type ReactNode, useEffect, useState } from "react";
+import {
+  PLUGIN_HOME,
+  type PluginActivity,
+  type PluginDetails,
+  type PluginDraft,
+  type PluginDraftProgress,
+  type PluginInstallation,
+  type PluginProposal,
+  type PluginRun,
+  pluginSourceCredit,
+} from "@ramulus/core";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { type T, useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
+import { AgentChanges } from "./AgentChanges.tsx";
 import { BuildHistory } from "./BuildHistory.tsx";
-import { type PluginTarget, sendPlugin, usePluginMutation } from "./connection.ts";
+import { pluginCreditLabel } from "./change-routes.ts";
+import { type PluginTarget, sendPlugin, usePluginMutation, usePluginProjection } from "./connection.ts";
 import { DraftSource } from "./DraftSource.tsx";
-import { type DraftActionChoice, draftActions } from "./draft-actions.ts";
+import { canResumeText, type DraftActionChoice, draftActions, inlineInstall } from "./draft-actions.ts";
+import { canRestore, useInstallationActions } from "./InstallationActions.tsx";
 import { PluginProblem, PluginRunView, RunDisplay } from "./PluginView.tsx";
 import { previewProblemMessage } from "./problem.ts";
 import { type DataChoice, RestoreChoices, stateChanges } from "./RetainedData.tsx";
 import { sampleLifetime, sampleRow, sampleSnapshot } from "./sample-snapshot.ts";
 import { TextTrial } from "./TextTrial.tsx";
+import { permissionText as describePermissions, VersionChanges } from "./VersionChanges.tsx";
 import { openedView, useViewOwner } from "./view-owner.ts";
 
 export function stageText(t: T, status: PluginDraft["status"]) {
   switch (status) {
     case "editing":
-      return t("plugins.editing");
+      return t("plugins.awaitFirstSave");
     case "checking":
       return t("recovery.checking");
     case "building":
@@ -67,10 +81,72 @@ function ApprovalSection({ older, children }: { older: string | null; children: 
   );
 }
 
+function UpdatedDraft({
+  target,
+  item,
+  previousDigest,
+  disabled,
+  perform,
+  refresh,
+}: {
+  target: PluginTarget;
+  item: PluginInstallation;
+  previousDigest: string;
+  disabled: boolean;
+  perform: ReturnType<typeof usePluginMutation>["perform"];
+  refresh: () => void;
+}) {
+  const t = useT();
+  const { restore } = useInstallationActions(target, item, perform, refresh);
+  const [previous, setPrevious] = useState<PluginDetails["history"][number]>();
+  const { workspaceId, installationId, generation, digest } = item;
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([target.session, controller.signal]);
+    void target.api
+      .details(workspaceId, installationId, signal)
+      .then((data) => {
+        const current = data.installation;
+        if (
+          signal.aborted ||
+          current.workspaceId !== workspaceId ||
+          current.installationId !== installationId ||
+          current.generation !== generation ||
+          current.digest !== digest ||
+          current.status !== "active" ||
+          current.pinned ||
+          current.dataLocked
+        )
+          return;
+        // Never substitute a different healthy version when this exact one is missing.
+        const candidate = data.history.find((v) => v.generation === generation - 1 && v.digest === previousDigest);
+        if (candidate && canRestore(data, candidate)) setPrevious(candidate);
+      })
+      .catch(() => {
+        // The update succeeded. Recovery remains available from installation details.
+      });
+    return () => controller.abort();
+  }, [target.api, target.session, workspaceId, installationId, generation, digest, previousDigest]);
+  return (
+    <div role="status" className="plugin-line">
+      <span className="plugin-grow">{t("library.plugins.updated", { name: item.title })}</span>
+      {previous ? (
+        <button type="button" className="btn sm" disabled={disabled} onClick={() => restore(previous, true)}>
+          {t("common.undo")}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function DraftCard({
+  conversation,
   openCopy,
   copyToLibrary,
   browseConversation,
+  askAgent,
+  followUp,
+  writing,
   target,
   draft,
   data,
@@ -78,9 +154,13 @@ export function DraftCard({
   refresh,
 }: {
   target: PluginTarget;
+  conversation?: boolean;
   copyToLibrary?: ((id: string) => void) | undefined;
   openCopy?: ((id: string) => void) | undefined;
   browseConversation?: (() => void) | undefined;
+  askAgent?: ((draft: PluginDraft) => void) | undefined;
+  followUp?: ((prompt: string) => void) | undefined;
+  writing?: boolean | undefined;
   draft: PluginDraft;
   data: PluginActivity;
   offline: boolean;
@@ -94,75 +174,179 @@ export function DraftCard({
   const owner = useViewOwner();
   const [trial, setTrial] = useState<{
     runId: string;
+    actionId: string | undefined;
     revision: number;
     mode: "sample" | "read";
     resumed: boolean;
+    page?: string | undefined;
   } | null>(null);
   const { workspaceId } = target;
+  const workspace =
+    workspaceId === PLUGIN_HOME
+      ? null
+      : [target.remoteName, target.workspaceName || workspaceId].filter(Boolean).join(" · ");
   const { installation, run } = data;
   const { draftId, revision, status, previewRevision, diagnostic } = draft;
   const inProgress = ["queued", "checking", "building", "sampling"].includes(status);
   const issue = ["failed", "interrupted", "cancelled"].includes(status);
-  const guidance = previewProblemMessage(diagnostic);
-  const disabled = busy || offline;
+  // Retry rebuilds the same saved files. A source fix needs a new checkpoint.
+  const repair = issue && (diagnostic ? diagnostic.retry === "edit" : status === "failed");
+  const retry = issue && (!diagnostic || diagnostic.retry === "refresh" || diagnostic.retry === "reauthorize");
+  const guidance =
+    previewProblemMessage(diagnostic) ?? (diagnostic?.retry === "reauthorize" ? "plugins.scopeChanged" : null);
+  const [update, setUpdate] = useState<{
+    session: AbortSignal;
+    id: string;
+    revision: number;
+    generation: number;
+    digest: string;
+    previousDigest: string;
+  } | null>(null);
+  const [toggle, setToggle] = useState<{
+    id: string;
+    generation: number;
+    digest: string;
+    enabled: boolean;
+    seq: number;
+  } | null>(null);
+  const waiting =
+    toggle?.id === draftId && (installation ? installation.generation < toggle.generation : data.seq <= toggle.seq);
+  const disabled = busy || offline || waiting;
+  // The subscription usually delivers the new generation before the receipt.
+  // Revalidate only if the projection still trails the accepted command.
+  useEffect(() => {
+    if (!waiting || offline) return;
+    const fallback = setTimeout(refresh, 500);
+    return () => clearTimeout(fallback);
+  }, [waiting, offline, refresh]);
   const actionList = (names: string[]) => new Intl.ListFormat(locale).format(names);
   const version = (n: number) => t("plugins.revision", { n: n.toLocaleString(locale) });
   const { actions, installed, review: proposal } = draftActions(draft, data, choices);
-  const trialText =
+  const primaryText = draft.textActions?.find((action) => action.actionId === draft.previewAction);
+  const trialAction =
+    trial?.mode === "sample" && trial.revision === previewRevision
+      ? trial.resumed
+        ? primaryText
+        : draft.textActions?.find((action) => action.actionId === trial.actionId)
+      : undefined;
+  const renderTextTrial = (example: PluginRun | null, action: typeof primaryText) =>
     target.operator &&
-    draft.textPreview &&
-    draft.previewAction &&
+    action &&
     draft.previewDigest &&
     previewRevision &&
-    run?.status === "succeeded" &&
-    run.mode === "sample" &&
-    run.generation === previewRevision &&
-    run.actionId === draft.previewAction &&
-    run.installationId === draftId &&
-    typeof run.sampleInput === "string" &&
-    typeof run.result === "string" ? (
+    example?.status === "succeeded" &&
+    !example.diagnostic &&
+    example.workspaceId === workspaceId &&
+    example.mode === "sample" &&
+    example.generation === previewRevision &&
+    example.actionId === action.actionId &&
+    example.installationId === draftId &&
+    typeof example.sampleInput === "string" &&
+    typeof example.result === "string" ? (
       <TextTrial
-        key={JSON.stringify([target.id, draftId, draft.previewAction])}
+        key={JSON.stringify([target.id, draftId, action.actionId])}
         target={target}
         draftId={draftId}
         revision={previewRevision}
         digest={draft.previewDigest}
-        actionId={draft.previewAction}
-        maxBytes={draft.textPreview.maxBytes}
-        sample={run.sampleInput}
-        result={run.result}
+        actionId={action.actionId}
+        maxBytes={action.maxBytes}
+        sample={example.sampleInput}
+        result={example.result}
         offline={offline}
       />
     ) : null;
-  const [kept, setKept] = useState<{ id: string; generation: number } | null>(null);
-  const quick = !!trialText && !!draft.quickKeep && !installation && status === "ready" && previewRevision === revision;
-  const keep = () =>
+  // The first sample of a draft built elsewhere belongs to this card.
+  // Mount its text editor in the same slot as the next saved revision.
+  // A conversation can display the Agent's table but cannot borrow its
+  // session to load code. A click opens a fresh, operator-owned sample.
+  const localTrial =
+    target.operator &&
+    trial?.resumed &&
+    trial.revision === previewRevision &&
+    (trial.page || (!draft.runId && !run && trialAction))
+      ? trial
+      : null;
+  const localId = localTrial?.runId;
+  const loadSample = useCallback(
+    async (signal: AbortSignal) => {
+      if (!localId) throw Error("scope_changed");
+      const sample = await target.api.run(workspaceId, localId, signal);
+      return { seq: sample.seq ?? 0, run: sample, target };
+    },
+    [target, workspaceId, localId],
+  );
+  const local = usePluginProjection(localId ? target : null, localId ?? "", loadSample, ({ events }, current) =>
+    events.some(
+      (e) =>
+        (e.resourceId === localId && e.seq > current.seq) ||
+        e.type === "plugin.access.changed" ||
+        e.type === "plugin.installation.changed",
+    ),
+  );
+  const primaryRun = !localTrial
+    ? run
+    : !local.offline && local.data?.target === target && local.data.run.runId === localId
+      ? local.data.run
+      : null;
+  const trialText = renderTextTrial(primaryRun, primaryText);
+  const sampleVersion = (n: number, actionId?: string) =>
+    actionId && (draft.scriptActions?.length ?? 0) > 1 ? `${version(n)} · ${actionId}` : version(n);
+  const kept =
+    toggle?.enabled && toggle.id === draftId && toggle.digest === draft.previewDigest && previewRevision === revision
+      ? toggle
+      : null;
+  const resume =
+    trialText && run && installation && !proposal && canResumeText(draft, installation) ? installation : null;
+  const quick =
+    !!resume ||
+    ((!!trialText || localTrial) &&
+      !!draft.quickKeep &&
+      !installation &&
+      status === "ready" &&
+      previewRevision === revision);
+  const keep = (example: PluginRun) =>
     void perform(async () => {
-      if (!quick || !run || !draft.previewDigest || !draft.previewAction) throw Error("consent_expired");
-      const result = await sendPlugin(target, "plugin.keep", {
-        workspaceId,
-        draftId,
-        revision,
-        digest: draft.previewDigest,
-        actionId: draft.previewAction,
-        runId: run.runId,
-      });
-      if (result.installationId !== draftId || result.generation !== "1") throw Error("outcome_unknown");
-      setKept({ id: draftId, generation: 1 });
-      refresh();
+      if (!quick || !draft.previewDigest || !draft.previewAction) throw Error("consent_expired");
+      const generation = resume ? resume.generation + 1 : 1;
+      const result = resume
+        ? await sendPlugin(target, "plugin.enable", {
+            workspaceId,
+            installationId: draftId,
+            expectedGeneration: resume.generation,
+          })
+        : await sendPlugin(target, "plugin.keep", {
+            workspaceId,
+            draftId,
+            revision,
+            digest: draft.previewDigest,
+            actionId: draft.previewAction,
+            runId: example.runId,
+          });
+      if (result.installationId !== draftId || result.generation !== String(generation)) throw Error("outcome_unknown");
+      setToggle({ id: draftId, generation, digest: draft.previewDigest, enabled: true, seq: data.seq });
     });
+  const keepButton = (example: PluginRun) => (
+    <div className="plugin-line">
+      <button type="button" className="btn sm primary" disabled={disabled} onClick={() => keep(example)}>
+        {t(resume ? "plugins.enableHere" : "plugins.keepHere")}
+      </button>
+    </div>
+  );
   const undo = () =>
     void perform(async () => {
       if (!kept) return;
-      await sendPlugin(target, "plugin.disable", {
+      const result = await sendPlugin(target, "plugin.disable", {
         workspaceId,
         installationId: kept.id,
         expectedGeneration: kept.generation,
       });
-      setKept(null);
-      refresh();
+      const generation = kept.generation + 1;
+      if (result.installationId !== kept.id || result.generation !== String(generation)) throw Error("outcome_unknown");
+      setToggle({ ...kept, generation, enabled: false, seq: data.seq });
     });
   const hasSample = !!run && (!!run.frame || run.result !== undefined);
+  const restoring = !!primaryText && (run?.status === "queued" || run?.status === "running");
   const [lastSample, remember] = useState<ReturnType<typeof sampleSnapshot>>(null);
   useEffect(() => {
     const now = Date.now();
@@ -178,26 +362,66 @@ export function DraftCard({
   }, [lastSample]);
   const snapshot =
     offline || !hasSample ? sampleSnapshot(lastSample, target.session, draft, run, Date.now(), false) : null;
-  // A replacement frame retires a restarted sample. Keep deliberately opened
-  // comparisons and real-data trials separate until the operator closes them.
+  // A newer successful build may not expose its frame to this workspace.
+  // Retire the old default sample so the new one can run. Keep explicit
+  // comparisons and real-data trials open until the operator closes them.
   useEffect(() => {
-    if (!trial?.resumed || !hasSample || !previewRevision || previewRevision <= trial.revision || offline) return;
+    if (!trial?.resumed || !previewRevision || previewRevision <= trial.revision || offline) return;
     const retired = trial;
     owner.clear(true);
     setTrial(null);
     void sendPlugin(target, "plugin.preview.stop", { workspaceId, runId: retired.runId }).catch(() => {
       /* Host also expires inactive frames. */
     });
-  }, [trial, hasSample, previewRevision, offline, target, workspaceId, owner]);
+  }, [trial, previewRevision, offline, target, workspaceId, owner]);
   const act = (type: "plugin.draft.cancel" | "plugin.draft.retry") =>
     void perform(async () => {
       await sendPlugin(target, type, { workspaceId, draftId, revision });
       refresh();
     });
-  const test = (mode: "sample" | "read", rev: number, actionId?: string) =>
+  const test = (mode: "sample" | "read", rev: number, actionId?: string, page?: string) =>
     void perform(async () => {
-      if (mode === "read" && !(await overlays.confirm({ title: t("plugins.tryRead"), body: t("plugins.read") })))
+      if (mode === "read") {
+        if (!workspace) return;
+        const uses = draft.actionPermissions?.find((a) => a.id === draft.previewAction)?.uses;
+        const reads = uses?.filter((cap) => cap === "workspace.directory.read" || cap === "workspace.changes.read");
+        const approved = await overlays.confirm({
+          title: t("plugins.tryRead"),
+          body: (
+            <div className="plugin-stack">
+              <strong>
+                <bdi>{workspace}</bdi> · {version(rev)}
+              </strong>
+              <span>
+                {reads?.length
+                  ? describePermissions(t, reads)
+                  : t(draft.previewSource === "workspace.directory.read" ? "plugins.directoryRead" : "plugins.read")}
+              </span>
+            </div>
+          ),
+        });
+        if (!approved) return;
+      }
+      if (
+        mode === "sample" &&
+        !actionId &&
+        !hasSample &&
+        !inProgress &&
+        rev === previewRevision &&
+        primaryText &&
+        draft.runId &&
+        run?.runId === draft.runId
+      ) {
+        await sendPlugin(target, "plugin.preview.start", {
+          workspaceId,
+          draftId,
+          revision: rev,
+          mode,
+          resumeRunId: draft.runId,
+        });
+        refresh();
         return;
+      }
       const runId = await owner.show(
         sendPlugin(target, "plugin.preview.start", {
           workspaceId,
@@ -209,9 +433,11 @@ export function DraftCard({
       );
       setTrial({
         mode,
+        actionId,
         revision: rev,
         runId,
-        resumed: mode === "sample" && !actionId && !hasSample && rev === previewRevision,
+        page,
+        resumed: mode === "sample" && !actionId && (!hasSample || !!page) && rev === previewRevision,
       });
     });
   const closeTrial = () =>
@@ -221,23 +447,30 @@ export function DraftCard({
       owner.clear(true);
       setTrial(null);
     });
-  const grants = (caps: NonNullable<PluginProposal["capabilities"]>) =>
-    [
-      ...(caps.includes("tool.invoke") ? [t("plugins.operationProgram")] : []),
-      ...(caps.includes("connector.call") ? [t("plugins.operationHealth")] : []),
-      ...(caps.includes("host.full") ? [t("plugins.systemAccess")] : []),
-      ...(caps.includes("workspace.changes.read") ? [t("plugins.read")] : []),
-      ...(caps.includes("workspace.files.read") || caps.includes("workspace.diff.read")
-        ? [t("plugins.selectedRead")]
-        : []),
-      ...(caps.includes("state.read") ? [t("plugins.stateRead")] : []),
-      ...(caps.includes("state.write") ? [t("plugins.stateWrite")] : []),
-      ...(caps.includes("model.request") ? [t("plugins.modelSeparate")] : []),
-      ...(caps.includes("agent.delegate") ? [t("plugins.piSeparate")] : []),
-      ...(caps.includes("task.run") ? [t("plugins.testSeparate")] : []),
-      ...(caps.includes("workspace.patch.apply") ? [t("plugins.editSeparate")] : []),
-      ...(caps.includes("git.pr.draft") ? [t("plugins.pullSeparate")] : []),
-    ].join(" · ") || t("plugins.sample");
+  const expiredTrial = (example: PluginRun) =>
+    trial &&
+    trialAction &&
+    example.diagnostic?.code === "stale_frame" &&
+    example.mode === "sample" &&
+    example.workspaceId === workspaceId &&
+    example.installationId === draftId &&
+    example.generation === trial.revision &&
+    example.actionId === trialAction.actionId ? (
+      <div className="plugin-line">
+        <span className="plugin-grow plugin-caption" role="status">
+          {t("plugins.sampleExpired")}
+        </span>
+        <button
+          type="button"
+          className="btn xs"
+          disabled={disabled}
+          onClick={() => test("sample", trial.revision, trial.actionId)}
+        >
+          {t("plugins.checkSample")}
+        </button>
+      </div>
+    ) : null;
+  const grants = (caps: NonNullable<PluginProposal["capabilities"]>) => describePermissions(t, caps);
   const permissionText = (p: PluginProposal) =>
     p.capabilities ? grants(p.capabilities) : t(p.source === "sample" ? "plugins.sample" : "plugins.read");
   const approve = (p: PluginProposal, retainedData?: DataChoice) =>
@@ -252,7 +485,9 @@ export function DraftCard({
               ? "library.plugins.update"
               : "library.market.install";
       const review = p.systemReview;
+      const inline = !!trialText && !!run && !installation && !retainedData && inlineInstall(draft, p);
       if (
+        !inline &&
         !(await overlays.confirm({
           title: t(key),
           danger: retainedData === "discard" || !!p.systemReview,
@@ -283,6 +518,7 @@ export function DraftCard({
                   <div>{t("plugins.privateScript")}</div>
                 ) : null}
               </div>
+              <VersionChanges proposal={p} />
               {review?.services?.length ? (
                 <div className="plugin-preview">
                   {t("plugins.serviceHandoff", {
@@ -304,12 +540,15 @@ export function DraftCard({
               ) : null}
               {p.stateChange ? <div>{stateChanges(t, p.stateChange, "upgrade").join(" · ")}</div> : null}
               {retainedData === "discard" ? <strong>{t("plugins.irreversible")}</strong> : null}
-              {review ? (
-                <div className="plugin-caption">
-                  <bdi>{target.workspaceName ?? workspaceId}</bdi> · Bun {review.version} ·{" "}
-                  <code>{review.digest.slice(0, 12)}</code>
-                </div>
-              ) : null}
+              <div className="plugin-caption">
+                {t("plugins.workspace")}
+                {review ? (
+                  <>
+                    {" "}
+                    · Bun {review.version} · <code>{review.digest.slice(0, 12)}</code>
+                  </>
+                ) : null}
+              </div>
             </div>
           ),
         }))
@@ -326,11 +565,33 @@ export function DraftCard({
       });
       if (!operationId) throw new Error("outcome_unknown");
       try {
-        await sendPlugin(target, "plugin.activate", { ...scope, operationId });
+        const result = await sendPlugin(target, "plugin.activate", { ...scope, operationId });
+        const generation = expectedGeneration + 1;
+        if (result.installationId !== draftId || result.generation !== String(generation))
+          throw Error("outcome_unknown");
+        if (
+          installation?.status === "active" &&
+          installation.workspaceId === workspaceId &&
+          installation.installationId === draftId &&
+          installation.generation === expectedGeneration &&
+          installation.digest !== digest
+        )
+          setUpdate({
+            session: target.session,
+            id: draftId,
+            revision,
+            generation,
+            digest,
+            previousDigest: installation.digest,
+          });
       } finally {
         refresh();
       }
     });
+  const credit = pluginSourceCredit(
+    draft.provenance,
+    !!draft.sourceDigest && draft.sourceDigest !== draft.provenance?.sourceDigest,
+  );
   return (
     <section className="plugin-card plugin-draft" aria-label={draft.title}>
       <div className="plugin-line">
@@ -352,6 +613,7 @@ export function DraftCard({
           </button>
         ) : null}
       </div>
+      {credit ? <bdi className="plugin-caption">{pluginCreditLabel(t, credit)}</bdi> : null}
       <div className={`plugin-line${issue ? " plugin-warning" : ""}`} role="status" aria-live="polite">
         {inProgress ? <span className="spin" /> : null}
         <span className="plugin-grow">
@@ -359,14 +621,33 @@ export function DraftCard({
             ? t(guidance)
             : draft.progress && inProgress
               ? progressText(t, draft.progress)
-              : stageText(t, status)}
+              : status === "editing" && writing
+                ? t("plugins.editing")
+                : stageText(t, status)}
         </span>
+        {followUp && !inProgress ? (
+          <button
+            className="btn xs"
+            type="button"
+            disabled={disabled}
+            onClick={() =>
+              followUp(
+                t(repair ? "plugins.repairPrompt" : "plugins.continuePrompt", {
+                  id: draftId,
+                  revision: String(revision),
+                }),
+              )
+            }
+          >
+            {t(repair ? "plugins.repairDraft" : "plugins.continueDraft")}
+          </button>
+        ) : null}
         {inProgress ? (
           <button type="button" className="btn xs" disabled={disabled} onClick={() => act("plugin.draft.cancel")}>
             {t("common.cancel")}
           </button>
         ) : null}
-        {issue && !(diagnostic?.code === "digest_mismatch" && diagnostic.retry === "edit") ? (
+        {retry ? (
           <button type="button" className="btn xs" disabled={disabled} onClick={() => act("plugin.draft.retry")}>
             {t("common.retry")}
           </button>
@@ -389,13 +670,17 @@ export function DraftCard({
         <Disclosure
           variant="section"
           className="plugin-build-history"
-          summary={t("plugins.installedGeneration", { n: installation.generation.toLocaleString(locale) })}
+          summary={
+            data.installedRevision
+              ? `${t("library.installedTag")} · ${version(data.installedRevision)}`
+              : t("plugins.installedGeneration", { n: installation.generation.toLocaleString(locale) })
+          }
           trailing={
             installation.pinned ? (
               <Icon name="pin" cls="sm" />
             ) : installed ? (
               <Icon name="check" cls="sm" />
-            ) : (
+            ) : resume ? null : (
               <bdi dir="ltr">{installation.digest.slice(0, 12)}</bdi>
             )
           }
@@ -406,7 +691,7 @@ export function DraftCard({
           </div>
         </Disclosure>
       ) : null}
-      {installation && installation.status !== "active" ? (
+      {installation && installation.status !== "active" && !resume ? (
         <span role="status" className="plugin-warning">
           {t(
             installation.status === "quarantined"
@@ -447,6 +732,7 @@ export function DraftCard({
           target={target}
           draft={draft}
           openCopy={openCopy}
+          askAgent={askAgent}
           copyToLibrary={copyToLibrary}
           offline={offline}
           refresh={refresh}
@@ -467,14 +753,21 @@ export function DraftCard({
           }}
         />
       ) : null}
-      {previewRevision && (hasSample || trial?.mode !== "sample" || trial.revision !== previewRevision) ? (
+      {previewRevision &&
+      (hasSample || localTrial || trial?.mode !== "sample" || trial.revision !== previewRevision) ? (
         <div className="plugin-preview plugin-stack">
           <div className="plugin-line plugin-caption">
             <strong className="plugin-grow">
               {t(previewRevision === revision ? (trialText ? "plugins.plain" : "plugins.sample") : "plugins.previous")}{" "}
-              · {version(previewRevision)}
+              · {sampleVersion(previewRevision, trialText ? draft.previewAction : undefined)}
             </strong>
-            {!hasSample ? (
+            {localTrial ? (
+              <button type="button" className="btn xs" disabled={disabled} onClick={closeTrial}>
+                {t("common.close")}
+              </button>
+            ) : restoring ? (
+              <span role="status">{t("common.loading")}</span>
+            ) : !hasSample ? (
               <button
                 type="button"
                 className="btn xs"
@@ -487,7 +780,7 @@ export function DraftCard({
               <span>{t("plugins.selectedRead")}</span>
             ) : draft.previewSource === "state" ? (
               <span>{t("plugins.privateValues")}</span>
-            ) : draft.previewSource === "sample" ? null : (
+            ) : draft.previewSource === "sample" || !workspace ? null : (
               <button
                 type="button"
                 className="btn xs"
@@ -499,8 +792,35 @@ export function DraftCard({
             )}
           </div>
           {trialText ??
-            (hasSample && run && !offline ? (
-              <RunDisplay run={run} target={target} offline={offline} refresh={refresh} />
+            (localTrial && primaryRun ? expiredTrial(primaryRun) : null) ??
+            (localTrial && local.offline ? (
+              <PluginProblem
+                reason={local.readFailure ?? "offline"}
+                refresh={target.online ? local.refresh : undefined}
+              />
+            ) : localTrial && !primaryRun ? (
+              <span role="status">{t("common.loading")}</span>
+            ) : (hasSample || localTrial) && primaryRun && !offline ? (
+              <RunDisplay
+                run={primaryRun}
+                target={target}
+                offline={offline}
+                draftPage={
+                  localTrial?.page
+                    ? { selected: localTrial.page }
+                    : conversation &&
+                        !localTrial &&
+                        primaryRun.generation === previewRevision &&
+                        primaryRun.installationId === draftId &&
+                        primaryRun.runId === draft.runId
+                      ? {
+                          disabled: disabled || !!trial,
+                          open: (page) => test("sample", previewRevision, undefined, page),
+                        }
+                      : undefined
+                }
+                refresh={localTrial ? local.refresh : refresh}
+              />
             ) : null)}
           {snapshot ? (
             <div className="plugin-stack">
@@ -581,39 +901,74 @@ export function DraftCard({
           ) : null}
         </div>
       ) : null}
-      {trial ? (
+      {trial && !localTrial && (!trial.resumed || trial.revision === previewRevision) ? (
         <div className="plugin-preview plugin-stack">
           <div className="plugin-line">
             <strong className="plugin-grow">
-              {t(trial.mode === "sample" ? "plugins.sample" : "library.workspace")} · {version(trial.revision)}
+              {trial.mode === "sample" ? t(trialAction ? "plugins.plain" : "plugins.sample") : <bdi>{workspace}</bdi>} ·{" "}
+              {sampleVersion(trial.revision, trial.actionId ?? trialAction?.actionId)}
             </strong>
             <button type="button" className="btn xs" disabled={disabled} onClick={closeTrial}>
               {t("common.close")}
             </button>
           </div>
-          <PluginRunView target={target} runId={trial.runId} />
+          <PluginRunView
+            target={target}
+            runId={trial.runId}
+            renderSample={
+              trialAction ? (example) => expiredTrial(example) ?? renderTextTrial(example, trialAction) : undefined
+            }
+          />
         </div>
       ) : null}
-      {kept &&
-      kept.id === draftId &&
-      (!installation || (installation.generation === kept.generation && installation.status === "active")) ? (
+      {target.operator &&
+      !offline &&
+      update &&
+      update.session === target.session &&
+      update.id === draftId &&
+      update.revision === revision &&
+      installation?.workspaceId === workspaceId &&
+      installation.installationId === draftId &&
+      installation.generation === update.generation &&
+      installation.digest === update.digest &&
+      installation.status === "active" &&
+      !installation.pinned &&
+      !installation.dataLocked ? (
+        <UpdatedDraft
+          key={update.generation}
+          target={target}
+          item={installation}
+          previousDigest={update.previousDigest}
+          disabled={disabled}
+          perform={perform}
+          refresh={() => {
+            setUpdate(null);
+            refresh();
+          }}
+        />
+      ) : null}
+      {kept && (waiting || (installation?.generation === kept.generation && installation.status === "active")) ? (
         <div role="status" className="plugin-line">
-          <span className="plugin-grow">
-            {t("plugins.keptHere")} · <bdi>{target.workspaceName ?? workspaceId}</bdi>
-          </span>
+          <span className="plugin-grow">{t("plugins.keptHere")}</span>
           <button type="button" className="btn sm" disabled={disabled} onClick={undo}>
             {t("common.undo")}
           </button>
         </div>
-      ) : quick ? (
-        <div className="plugin-line">
-          <button type="button" className="btn sm primary" disabled={disabled} onClick={keep}>
-            {t("plugins.keepHere")}
-          </button>
-          <bdi className="plugin-caption">{target.workspaceName ?? workspaceId}</bdi>
-        </div>
+      ) : quick && trialText && primaryRun ? (
+        keepButton(primaryRun)
+      ) : null}
+      {data.editOriginal && copyToLibrary ? (
+        <AgentChanges
+          key={JSON.stringify([target.id, draftId, revision, draft.sourceDigest, data.editOriginal.draftId])}
+          target={target}
+          draft={draft}
+          original={data.editOriginal}
+          offline={disabled}
+          openOriginal={copyToLibrary}
+        />
       ) : null}
       {target.operator &&
+      !data.editOriginal &&
       !quick &&
       previewRevision &&
       draft.previewDigest &&
@@ -641,7 +996,7 @@ export function DraftCard({
           {t("plugins.reviewDraft")} · {version(previewRevision)}
         </button>
       ) : null}
-      {target.operator && !quick && proposal ? (
+      {target.operator && !data.editOriginal && !quick && proposal ? (
         <ApprovalSection
           key={proposal.proposalId}
           older={
@@ -656,7 +1011,10 @@ export function DraftCard({
             </strong>
             <code>{proposal.digest.slice(0, 12)}</code>
           </div>
-          {proposal.entry === "script" ? <strong>{t("plugins.privateScript")}</strong> : null}
+          <div>
+            {proposal.entry === "script" ? <div className="plugin-caption">{t("plugins.privateScript")}</div> : null}
+          </div>
+          <VersionChanges proposal={proposal} />
           {installation?.dataLocked || proposal.stateConflict ? (
             <span role="status" className="plugin-warning">
               {t(installation?.dataLocked ? "plugins.dataLocked" : "plugins.stateTypeConflict")}

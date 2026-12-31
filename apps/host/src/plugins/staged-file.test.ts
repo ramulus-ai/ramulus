@@ -133,3 +133,71 @@ it.runIf(process.platform === "darwin")(
     expect(existsSync(file)).toBe(true);
   },
 );
+
+it
+  .runIf(process.platform === "darwin")
+  .each(["apply", "replaced", "other-index", "branch", "locked", "revoked", "cancelled"])(
+  "stages only the previously approved blob with no clean filters or hooks (%s)",
+  async (scenario) => {
+    const { root, git, add, read, signal } = repo();
+    const path = "a file.ts";
+    add(path, "base\n");
+    git("commit", "-qm", "base");
+    const before = "reviewed\n",
+      after = "approved\n";
+    add(path, before);
+    add("other.ts", "also staged\n");
+    writeFileSync(join(root, "other.ts"), "not staged\n");
+    const selected = await read(path, true);
+    const plan = await applyStagedEdit(
+      root,
+      { path, before, after, version: selected.version },
+      true,
+      () => {},
+      signal,
+      true,
+    );
+    expect(plan).toMatchObject({
+      head: git("rev-parse", "HEAD").trim(),
+      branch: git("branch", "--show-current").trim(),
+    });
+    expect(git("show", `:${path}`)).toBe(before);
+    if (scenario === "replaced") {
+      unlinkSync(join(root, path));
+      writeFileSync(join(root, path), after);
+    }
+    if (scenario === "other-index") add("later.ts", "later\n");
+    if (scenario === "branch") git("checkout", "-qb", "new-branch");
+    const lock = join(root, ".git", "index.lock");
+    if (scenario === "locked") writeFileSync(lock, "owned by another writer");
+    writeFileSync(join(root, ".gitattributes"), "*.ts filter=check\n");
+    git("config", "filter.check.clean", "touch filter-ran && cat");
+    const hook = join(root, ".git", "hooks", "post-index-change");
+    writeFileSync(hook, "#!/bin/sh\ntouch hook-ran\n", { mode: 0o755 });
+    const index = join(root, ".git", "index");
+    const saved = readFileSync(index);
+    const call = () =>
+      plan!.apply(
+        () => {
+          if (scenario === "revoked" && existsSync(lock)) throw Error("revoked");
+        },
+        scenario === "cancelled" ? AbortSignal.abort() : signal,
+      );
+    if (scenario === "apply") {
+      await call();
+      expect(git("show", `:${path}`)).toBe(after);
+      await expect(call()).rejects.toThrow();
+    } else {
+      await expect(call()).rejects.toThrow();
+      expect(readFileSync(index)).toEqual(saved);
+    }
+    expect(git("show", ":other.ts")).toBe("also staged\n");
+    expect(readFileSync(join(root, "other.ts"), "utf8")).toBe("not staged\n");
+    expect(existsSync(join(root, "filter-ran"))).toBe(false);
+    expect(existsSync(join(root, "hook-ran"))).toBe(false);
+    if (scenario === "locked") expect(readFileSync(lock, "utf8")).toBe("owned by another writer");
+    else expect(existsSync(lock)).toBe(false);
+    expect(readdirSync(join(root, ".git")).some((name) => name.startsWith("ramulus-stage-"))).toBe(false);
+  },
+  15000,
+);

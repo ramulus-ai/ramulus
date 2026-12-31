@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { restartDelay } from "../application/plugins/trusted-runtime.ts";
+import { restartDelay, ServiceStopped, TrustedRuntimeCooldown } from "../application/plugins/trusted-runtime.ts";
 import { BunReply } from "./bun-reply.ts";
 import { prepareBun } from "./bun-runtime.ts";
 import { createPortableBuilder, readScriptArtifact } from "./portable-builder.ts";
@@ -45,6 +45,15 @@ it("extracts the host tool without evaluating its factory and seals the system g
     expect(readScriptArtifact(result.program).modules).toEqual([]);
     for (const invalid of [
       hostSource.replace('sample:"example"', "sample:5"),
+      hostSource.replace('sample:"example"', 'sample:"example",onRequest:true,stream:"text"'),
+      hostSource.replace("input:schema.string()", "input:schema.integer(),onRequest:true"),
+      hostSource.replace('sample:"example"', 'sample:"example",onRequest:false'),
+      hostSource.replace('sample:"example"', 'sample:"example",onResponse:true,onRequest:true'),
+      hostSource.replace('sample:"example"', 'sample:"example",onResponse:true,stream:"text"'),
+      hostSource.replace('sample:"example"', 'sample:"example",onUsage:true'),
+      hostSource.replace('sample:"example"', 'sample:"example",onEvent:true'),
+      hostSource.replace('sample:"example"', 'sample:"example",onEvent:true,onResponse:true'),
+      hostSource.replace('sample:"example"', 'sample:"example",onResponse:false'),
       hostSource.replace('["host.full"]', "[]"),
       hostSource.replace('sample:"example"', "sample:basename(directory)"),
       hostSource.replace('"node:path"', '"unknown"'),
@@ -55,6 +64,20 @@ export const meta={title:"Split",uses:["host.full"]};
 export const host=defineHost({tools:{revision:{input:schema.string(),output:schema.string(),sample:"example"}}},()=>import("./host"));
 export const echo=defineAction({id:"echo",uses:[],input:schema.string(),output:schema.string(),run(_ctx,text){return text}});
 `;
+    const inline = split.replace('()=>import("./host")', "\n  async () => ({ tools: { revision: async (s) => s } })");
+    for (const source of [inline, inline.replace(/export const echo=.*/, "export default function view() {}")]) {
+      expect(await run(source)).toEqual({
+        ok: false,
+        diagnostic: {
+          code: "incompatible_contract",
+          hint: "split_host",
+          file: "plugin.ts",
+          line: 4,
+          column: 3,
+          retry: "edit",
+        },
+      });
+    }
     const factory =
       'import {basename} from "node:path";export default async function make(){return {tools:{async revision(input:string){return basename(input)}}}}';
     const network =
@@ -152,11 +175,68 @@ it("bounds the durable five-minute group restart budget even across clock rollba
   expect(restartDelay([now - 300000, now - 600], now)).toBe(400);
   expect(restartDelay([now - 600, now - 3000], now)).toBe(4400);
   expect(restartDelay([now - 3000, now - 400], now)).toBe(4600);
-  expect(() => restartDelay([now - 4000, now - 3000, now], now)).toThrow("isolation_unavailable");
+  const crashes = [now - 3000, now - 4000, now];
+  const retryAt = now - 4000 + 300000;
+  expect(() => restartDelay(crashes, now)).toThrow(TrustedRuntimeCooldown);
+  expect(() => restartDelay(crashes, retryAt - 1)).toThrow(
+    expect.objectContaining({ message: "host_cooldown", retryAt }),
+  );
+  expect(restartDelay(crashes, retryAt)).toBe(0);
+  expect(restartDelay([now - 300000, now - 4000, now], now)).toBe(5000);
+  expect(() => restartDelay([now - 4000, now - 3000, now + 1], now)).toThrow("isolation_unavailable");
   expect(() => restartDelay([now + 1000], now)).toThrow("isolation_unavailable");
   expect(() => restartDelay([Number.NaN], now)).toThrow("isolation_unavailable");
   expect(() => restartDelay([], Number.NaN)).toThrow("isolation_unavailable");
 });
+
+it.runIf(supportsDarwinRuntime())(
+  "lets a caller cancel and a workspace retire during the five-second restart delay",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "bun-restart-"));
+    const builder = createPortableBuilder("quickjs-wasm-v1");
+    const failures = { read: vi.fn(() => [Date.now(), Date.now()]), save: vi.fn() };
+    const runtime = (await prepareBun())({ root, workspace: () => root, failures });
+    try {
+      const result = await builder(new Map([["plugin.ts", hostSource]]), AbortSignal.timeout(12000));
+      if (!result.ok || !result.script?.actions[0]) throw Error(JSON.stringify(result));
+      const dispatch = vi.fn();
+      const action = result.script.actions[0];
+      const call = (installation: string, signal: AbortSignal) =>
+        runtime.execute({
+          installation,
+          signal,
+          dispatch,
+          action,
+          hostId: "here",
+          dataEpoch: "data",
+          operator: "person",
+          workspace: "w",
+          generation: 1,
+          digest: result.digest,
+          program: result.program,
+          input: "ok",
+          check() {},
+        });
+      const stop = new AbortController();
+      const settled = vi.fn();
+      void call("a", stop.signal).catch(settled);
+      void call("b", AbortSignal.timeout(10000)).catch(settled);
+      expect(failures.read).toHaveBeenCalled();
+      stop.abort(Error("cancelled"));
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledWith(new Error("cancelled")), { timeout: 1500 });
+      expect(settled).toHaveBeenCalledTimes(1);
+      runtime.retire("w");
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledWith(new Error("scope_changed")), { timeout: 1500 });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(failures.save).not.toHaveBeenCalled();
+    } finally {
+      runtime.close();
+      builder.close?.();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  30000,
+);
 
 it.runIf(supportsDarwinRuntime())(
   "enters safe mode when the durable trusted-runtime budget cannot be read",
@@ -204,15 +284,69 @@ it.runIf(supportsDarwinRuntime())(
 );
 
 it.runIf(supportsDarwinRuntime())(
+  "keeps ten installations on one worker when a new module loses permission before dispatch",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "bun-admission-"));
+    const builder = createPortableBuilder("quickjs-wasm-v1");
+    const failures = { read: () => [], save: vi.fn() };
+    const runtime = (await prepareBun())({ root, workspace: () => root, failures });
+    try {
+      const result = await builder(new Map([["plugin.ts", hostSource]]), AbortSignal.timeout(12000));
+      if (!result.ok || !result.script?.actions[0]) throw Error(JSON.stringify(result));
+      const action = result.script.actions[0];
+      const processes = new Set<number>();
+      const invoke = (installation: string, denied = false) =>
+        runtime.execute({
+          hostId: "here",
+          dataEpoch: "data",
+          operator: "person",
+          workspace: "one",
+          installation,
+          generation: 1,
+          digest: result.digest,
+          program: result.program,
+          action,
+          input: "same",
+          signal: AbortSignal.timeout(8000),
+          check() {},
+          dispatch(stage, pid) {
+            if (denied) throw Error("permission_denied");
+            if (stage === "invoking" && pid) processes.add(pid);
+          },
+        });
+      const ids = Array.from({ length: 10 }, (_, i) => `member-${i}`);
+      const initial = await Promise.all(ids.map((id) => invoke(id)));
+      expect(new Set(initial)).toEqual(new Set(ids.map((_, i) => `${basename(root)}-${i + 1}-same`)));
+      expect(processes.size).toBe(1);
+      // Losing the first caller's grant must not deny an independently
+      // authorized call that joined its not-yet-dispatched load.
+      const [denied, permitted] = await Promise.allSettled([invoke("new", true), invoke("new")]);
+      expect(denied).toMatchObject({ status: "rejected", reason: new Error("permission_denied") });
+      expect(permitted).toEqual({ status: "fulfilled", value: `${basename(root)}-11-same` });
+      expect(failures.save).not.toHaveBeenCalled();
+      expect(await Promise.all(ids.map((id) => invoke(id)))).toEqual(initial);
+      expect(await invoke("new")).toBe(`${basename(root)}-11-same`);
+      expect(processes.size).toBe(1);
+    } finally {
+      runtime.close();
+      builder.close?.();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  30000,
+);
+
+it.runIf(supportsDarwinRuntime())(
   "keeps a live group on a failed or discarded upgrade and drains a peer across commit",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "bun-group-"));
     const builder = createPortableBuilder("quickjs-wasm-v1");
-    const runtime = (await prepareBun())({ root, workspace: () => root });
+    const failures = { read: () => [], save: vi.fn() };
+    const runtime = (await prepareBun())({ root, workspace: () => root, failures });
     try {
-      const build = async (version: string, fail = false) => {
+      const build = async (version: string, setup = "") => {
         const source = hostSource
-          .replace("const shared=", `${fail ? 'if(directory)throw Error("bad factory");' : ""}const shared=`)
+          .replace("const shared=", `${setup}const shared=`)
           .replace("return basename(directory)", `if(input==="slow") await Bun.sleep(600); return "${version}"`);
         const result = await builder(new Map([["plugin.ts", source]]), AbortSignal.timeout(15000));
         if (!result.ok || !result.script?.actions[0]) throw Error(JSON.stringify(result));
@@ -220,7 +354,14 @@ it.runIf(supportsDarwinRuntime())(
       };
       const one = await build("one"),
         two = await build("two"),
-        broken = await build("broken", true);
+        broken = await build("broken", 'if(directory)throw Error("bad factory");'),
+        doomed = await build(
+          "doomed",
+          `setInterval(async()=>{
+          if(await Bun.file(directory+"/stop-candidate").exists())
+            (globalThis as unknown as {process:{exit:(code:number)=>void}}).process.exit(3);
+        },20);`,
+        );
       const group = { workspace: "w", hostId: "h", dataEpoch: "e", operator: "person", check: () => {} };
       const invoke = (installation: string, input = "now", override = one, dispatch = vi.fn()) =>
         runtime.execute({
@@ -261,7 +402,14 @@ it.runIf(supportsDarwinRuntime())(
         });
       await expect(stage(broken)).rejects.toThrow();
       expect(await invoke("a")).toBe("one-1-now");
+      // A candidate can die after preparation and before the database commit.
+      // A new swap must be possible before the old caller returns to discard it.
+      const aborted = await stage(doomed);
+      writeFileSync(join(root, "stop-candidate"), "");
+      await vi.waitFor(() => expect(aborted.check).toThrow(), { timeout: 3000 });
       const stale = await stage();
+      aborted.discard();
+      stale.check();
       stale.discard();
       expect(await invoke("b")).toBe("one-2-now");
       starting.mockClear();
@@ -273,7 +421,7 @@ it.runIf(supportsDarwinRuntime())(
       expect(await invoke("a")).toBe("one-1-now");
       const dispatched = vi.fn();
       const pending = invoke("b", "slow", one, dispatched);
-      await vi.waitFor(() => expect(dispatched).toHaveBeenCalledWith("invoking"));
+      await vi.waitFor(() => expect(dispatched).toHaveBeenCalledWith("invoking", expect.any(Number)));
       prepared.check();
       prepared.commit();
       await expect(stage()).rejects.toThrow("generation_conflict");
@@ -283,6 +431,35 @@ it.runIf(supportsDarwinRuntime())(
       await expect(invoke("a")).rejects.toThrow("generation_conflict");
       runtime.retire("w");
       expect(await invoke("b")).toBe("one-1-now");
+
+      // An active crash also invalidates the prepared worker. The peer can
+      // recover without waiting for the swap deadline.
+      expect(await invoke("a")).toBe("one-2-now");
+      const orphan = await stage();
+      expect(failures.save).not.toHaveBeenCalled();
+      await expect(invoke("a", "crash")).rejects.toThrow("outcome_unknown");
+      expect(orphan.check).toThrow();
+      expect(await invoke("b")).toBe("one-1-now");
+      expect(failures.save).toHaveBeenCalledTimes(1);
+      orphan.discard();
+
+      // The replacement can crash while a third plugin keeps the old
+      // process alive. Revoking idle B must still stop that process.
+      await invoke("a");
+      await invoke("c");
+      const next = await stage();
+      const waiting = vi.fn();
+      const stopped = vi.fn();
+      const slow = invoke("c", "wait", one, waiting).catch(stopped);
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith("invoking", expect.any(Number)));
+      next.check();
+      next.commit();
+      await expect(invoke("a", "crash", two)).rejects.toThrow("outcome_unknown");
+      expect(stopped).not.toHaveBeenCalled();
+      runtime.retire("w", "b");
+      await vi.waitFor(() => expect(stopped).toHaveBeenCalledWith(new Error("outcome_unknown")), { timeout: 2000 });
+      await slow;
+      expect(failures.save).toHaveBeenCalledTimes(2);
     } finally {
       runtime.close();
       builder.close?.();
@@ -297,16 +474,18 @@ it.runIf(supportsDarwinRuntime())(
   async () => {
     const builder = createPortableBuilder("quickjs-wasm-v1");
     const root = mkdtempSync(join(tmpdir(), "bun-two-plugins-"));
-    const runtime = (await prepareBun())({ root, workspace: () => join(root, "workspace") });
+    const dataDirectory = vi.fn((installation: string, group: string) => join(root, "managed", group, installation));
+    const runtime = (await prepareBun())({ root, workspace: () => join(root, "workspace"), dataDirectory });
     const source = (id: string, action: string, version: string, crash = false) => `
 import {defineHost,schema} from "ramulus";
 export const meta={title:"${id}",uses:["host.full"]};
-export const host=defineHost({tools:{${action}:{input:schema.string(),output:schema.string(),sample:"sample"}}},async()=>{
+export const host=defineHost({tools:{${action}:{input:schema.string(),output:schema.string(),sample:"sample"}}},async({dataDirectory})=>{
   const state=globalThis as unknown as {loads?:number};
   state.loads=(state.loads??0)+1;
   const load=state.loads;
   return {tools:{async ${action}(input){
     ${crash ? 'if(input==="crash")(globalThis as unknown as {process:{exit:(code:number)=>void}}).process.exit(3);' : ""}
+    if(input==="where")return dataDirectory;
     return "${version}-"+load+"-"+input;
   }}};
 });`;
@@ -347,6 +526,10 @@ export const host=defineHost({tools:{${action}:{input:schema.string(),output:sch
       // separate at the Host boundary.
       expect(await invoke("alpha-installation", 1, a1)).toBe("a1-1-ok");
       expect(await invoke("beta-installation", 1, b1)).toBe("b1-2-ok");
+      const group = dataDirectory.mock.calls[0]![1];
+      expect(group).toMatch(/^[0-9a-f]{64}$/);
+      const alpha = join(root, "managed", group, "alpha-installation");
+      expect(await invoke("alpha-installation", 1, a1, "where")).toBe(alpha);
 
       const started = vi.fn();
       const swap = await runtime.stage({
@@ -367,6 +550,8 @@ export const host=defineHost({tools:{${action}:{input:schema.string(),output:sch
         ["beta-installation", 1],
       ]);
       swap.commit();
+      expect(await invoke("alpha-installation", 2, a2, "where")).toBe(alpha);
+      expect(await invoke("beta-installation", 1, b1, "where")).toBe(join(root, "managed", group, "beta-installation"));
       expect(await invoke("alpha-installation", 2, a2, "after-swap")).toBe("a2-1-after-swap");
       expect(await invoke("beta-installation", 1, b1, "after-swap")).toBe("b1-2-after-swap");
 
@@ -374,6 +559,106 @@ export const host=defineHost({tools:{${action}:{input:schema.string(),output:sch
       // to start a fresh worker and reload only its own registered module.
       await expect(invoke("alpha-installation", 2, a2, "crash")).rejects.toThrow("outcome_unknown");
       expect(await invoke("beta-installation", 1, b1, "recovered")).toBe("b1-1-recovered");
+    } finally {
+      runtime.close();
+      builder.close?.();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  30000,
+);
+
+it.runIf(supportsDarwinRuntime()).each(["alone", "shared", "unresponsive"])(
+  "stops a service during factory initialization (%s)",
+  async (scenario) => {
+    const source = `import {defineHost,schema} from "ramulus";
+export const meta={title:"Starting service",uses:["host.full"]};
+export const host=defineHost({tools:{
+  serve:{input:schema.object({}),output:schema.boolean(),sample:true,service:true},
+  probe:{input:schema.object({}),output:schema.integer(),sample:1}
+}},async({dataDirectory,signal})=>{
+  await Bun.write(dataDirectory+".entered","yes");
+  while(!signal.aborted && !await Bun.file(dataDirectory+".ready").exists())await Bun.sleep(10);
+  if(signal.aborted && dataDirectory.endsWith("/unresponsive"))await Bun.sleep(15000);
+  return {
+    async dispose(){await Bun.write(dataDirectory+".disposed","yes")},
+    tools:{
+      async probe(){return process.pid},
+      async serve(_input,ctx){
+        await new Promise<void>(resolve=>ctx.signal.addEventListener("abort",()=>resolve(),{once:true}));
+        return true;
+      }
+    }
+  };
+});`;
+    const builder = createPortableBuilder("quickjs-wasm-v1");
+    const root = mkdtempSync(join(tmpdir(), "bun-loading-"));
+    const failures = { read: () => [], save: vi.fn() };
+    const runtime = (await prepareBun())({
+      root,
+      workspace: () => root,
+      dataDirectory: (id) => join(root, id),
+      failures,
+    });
+    try {
+      const built = await builder(new Map([["plugin.ts", source]]), AbortSignal.timeout(12000));
+      if (!built.ok || !built.script) throw Error(JSON.stringify(built));
+      const { actions } = built.script;
+      const run = (installation: string, id: string, signal: AbortSignal, dispatch = vi.fn()) =>
+        runtime.execute({
+          hostId: "h",
+          dataEpoch: "d",
+          operator: "op",
+          workspace: "w",
+          generation: 1,
+          installation,
+          action: actions.find((action) => action.id === id)!,
+          program: built.program,
+          digest: built.digest,
+          input: {},
+          signal,
+          dispatch,
+          ...(id === "serve" ? { serviceExpiresAt: Date.now() + 20000 } : {}),
+          check() {},
+        });
+      const peer = new AbortController();
+      writeFileSync(join(root, "peer.ready"), "yes");
+      const pid = await run("peer", "probe", peer.signal);
+      const active = vi.fn();
+      const healthy = run("peer", "serve", peer.signal, active).catch((error: unknown) => error);
+      await vi.waitFor(() => expect(active).toHaveBeenCalledWith("invoking", pid));
+
+      const stop = new AbortController();
+      const started = vi.fn();
+      const settled = vi.fn();
+      const starting = run(scenario, "serve", stop.signal, started).catch(settled);
+      const joined = vi.fn();
+      const probe = scenario === "shared" ? run(scenario, "probe", peer.signal, joined) : undefined;
+      await vi.waitFor(() => expect(existsSync(join(root, `${scenario}.entered`))).toBe(true), { timeout: 3000 });
+      stop.abort(Error("stop during load"));
+      if (probe) {
+        writeFileSync(join(root, `${scenario}.ready`), "yes");
+        expect(await probe).toBe(pid);
+        expect(joined.mock.calls).toEqual([["invoking", pid]]);
+      }
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledOnce(), { timeout: 4000 });
+      await starting;
+      expect(started.mock.calls).toEqual([["loading"]]);
+      if (scenario === "unresponsive") {
+        expect(failures.save).toHaveBeenCalledOnce();
+        expect(await healthy).toEqual(Error("outcome_unknown"));
+        return;
+      }
+      expect(settled).toHaveBeenCalledWith(Error("stop during load"));
+      expect(existsSync(join(root, `${scenario}.disposed`))).toBe(!probe);
+      // Only an acknowledged cancellation permits a fresh registration.
+      writeFileSync(join(root, `${scenario}.ready`), "yes");
+      const retry = vi.fn();
+      expect(await run(scenario, "probe", peer.signal, retry)).toBe(pid);
+      expect(retry.mock.calls).toEqual(probe ? [["invoking", pid]] : [["loading"], ["invoking", pid]]);
+      expect(failures.save).not.toHaveBeenCalled();
+      peer.abort();
+      expect(await healthy).toBeInstanceOf(ServiceStopped);
     } finally {
       runtime.close();
       builder.close?.();

@@ -12,6 +12,12 @@ The embedded browser keeps a weak reference to the selected node in the owned gu
 
 Ramulus Desktop runs on Electron.
 
+The [Host bundler](scripts/bundle-computer.ts) supports both a [standalone plugin Host](../../docs/en/engineering/plugin-distribution.md#local-standalone-host) and an explicit [local Mac app](../../docs/en/engineering/plugin-distribution.md#local-mac-app). `package:local --private-plugins` creates **Ramulus Plugins.app** with a separate profile and signed Node and Bun executables. Normal packaging rejects private runtime files. Installing a managed Bun alone grants no plugin access.
+
+The preview uses its own data folder at `~/.ramulus-plugins`. Set `RAMULUS_PLUGINS_HOME` to a fresh absolute path for a separate trial. The application checks ownership and directory links before opening Electron storage or starting a Host. Preserve any folder that an older local build marked `official` and choose a new one.
+
+For an isolated [Desktop integration check](../../docs/en/engineering/plugin-distribution.md#check-the-desktop-client-locally), the Electron development client can use a separate plugin-enabled Node Host. Only the local operator can browse a private directory or confirm trust for an exact version. Packaging the ordinary Desktop app does not include that Host variant.
+
 ### Passkey sign-in
 
 The embedded browser uses [Electron WebAuthn](https://www.electronjs.org/docs/latest/api/app/#appconfigurewebauthnoptions-macos). When Electron requests an account or authenticator choice, the main process shows a native dialog for the focused browser tab and checks its frame again before returning the choice. Cancel is the default. Credential IDs stay out of the Workbench.

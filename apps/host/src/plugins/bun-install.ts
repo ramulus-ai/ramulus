@@ -9,7 +9,7 @@ import { resolveRamulusPaths } from "@ramulus/host-service/paths";
 import { unzipSync } from "fflate";
 import { readBytes } from "./github-source.ts";
 
-// Only the source launcher imports the installer. The release pin never comes
+// Only private plugin builds import the installer. The release pin never comes
 // from a plugin, workspace, registry, environment override, or a mutable tag.
 export const release = Object.freeze({
   platform: "darwin",

@@ -1259,7 +1259,8 @@ export function createShellApi(o: {
             if (to.key && isCompanionViewTabKey(to.key)) patch.companionView = companionViewOfTabKey(to.key);
           }
         }
-        if (s.dest !== to.dest && currentFormTier(undefined, api) === "mobile") {
+        // Plugins must still open as a More detail when a desktop history jump is followed by a resize.
+        if (s.dest !== to.dest && (to.dest === "plugins" || currentFormTier(undefined, api) === "mobile")) {
           const tab = mobileTabForDest(to.dest);
           patch.mobileTab = tab;
           patch.mobileReturnTab = null;

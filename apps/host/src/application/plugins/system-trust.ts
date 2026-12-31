@@ -1,4 +1,4 @@
-import type { PluginCommand, PluginSystemAccess } from "@ramulus/core";
+import { PLUGIN_HOME, type PluginCommand, type PluginSystemAccess } from "@ramulus/core";
 import { localToolCaller, toolCandidates } from "./agent-tools.ts";
 import { digestOf } from "./build.ts";
 import type { PluginPackage } from "./catalog.ts";
@@ -6,16 +6,19 @@ import { type PluginActor, type PluginContext, pluginDevice, reject } from "./co
 import type { ServiceLease } from "./trusted-runtime.ts";
 
 const operator = "local-operator";
-type Decision = { binding: string; agents: string[]; change: string; trusted: boolean };
+type Grant = { action: string; agent: string };
+type Decision = { binding: string; grants: Grant[]; change: string; trusted: boolean; loadFailed?: true };
 function authority(ctx: PluginContext, pkg: PluginPackage) {
   const { installationId, workspaceId, digest, generation, actions, status } = pkg.installation;
   const runtime = ctx.options.trusted;
+  if (workspaceId === PLUGIN_HOME) reject("permission_denied");
   const root = ctx.options.workspaceRoot?.(workspaceId);
+  const safety = ctx.safety(workspaceId);
   if (
     !runtime ||
     !root ||
     status !== "active" ||
-    ctx.safety(workspaceId).enabled ||
+    safety.enabled ||
     pkg.installation.origin !== "private" ||
     !pkg.subjects.includes(operator) ||
     !pkg.script ||
@@ -35,29 +38,26 @@ function authority(ctx: PluginContext, pkg: PluginPackage) {
       generation,
       digest,
       actions,
-      ctx.safety(workspaceId).revision,
+      safety.revision,
     ]),
   );
   const row = ctx.repo.plugins.record(workspaceId, "hostTrust", installationId);
-  const decision = row?.owner === operator ? (row.data as Decision) : undefined;
+  const stored = row?.owner === operator ? (row.data as Decision) : undefined;
+  // An older installation-wide Agent list never authorizes a named action.
+  const decision =
+    stored?.binding === binding && stored.trusted === true
+      ? { ...stored, grants: Array.isArray(stored.grants) ? stored.grants : [] }
+      : undefined;
   return {
     runtime,
     binding,
-    change: decision?.change ?? null,
-    decision: decision?.binding === binding && decision.trusted ? decision : undefined,
+    change: stored?.change ?? null,
+    loadFailed: stored?.binding === binding && !stored.trusted && stored.loadFailed === true,
+    decision,
   };
 }
 
-export function systemAccess(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage): PluginSystemAccess {
-  if (
-    actor.id !== operator ||
-    actor.kind !== "operator" ||
-    actor.browserSession ||
-    actor.readOnly ||
-    pluginDevice(actor)
-  )
-    reject("permission_denied");
-  const { binding: scope, decision, runtime, change } = authority(ctx, pkg);
+function trustedPeers(ctx: PluginContext, pkg: PluginPackage) {
   const { workspaceId, installationId } = pkg.installation;
   const members: PluginSystemAccess["members"] = [];
   // Bind the confirmation to the whole reviewed group and the previous
@@ -81,14 +81,59 @@ export function systemAccess(ctx: PluginContext, actor: PluginActor, pkg: Plugin
     members.push({ installationId: row.id, title, digest });
   }
   members.sort((a, b) => (a.installationId < b.installationId ? -1 : 1));
+  return members;
+}
+
+// Scoped to one candidate. Never reuse an authorization decision, service
+// lease, or approval across callbacks, even when the peer list is unchanged.
+export type StagedGroup = {
+  peers?: { scope: string; revision: string; members: PluginSystemAccess["members"] };
+};
+
+function inspectGroup(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage, stage?: StagedGroup) {
+  if (
+    actor.id !== operator ||
+    actor.kind !== "operator" ||
+    actor.browserSession ||
+    actor.readOnly ||
+    pluginDevice(actor)
+  )
+    reject("permission_denied");
+  const { binding: scope, decision, runtime, change, loadFailed } = authority(ctx, pkg);
+  const revision = stage && ctx.repo.plugins.trustRevision();
+  const peers = stage?.peers;
+  const members =
+    peers && peers.scope === scope && peers.revision === revision ? peers.members : trustedPeers(ctx, pkg);
+  if (stage && revision) stage.peers = { scope, revision, members };
   const binding = digestOf(JSON.stringify([scope, change, members]));
-  const eligible = pkg.script?.actions.some((a) => {
-    const entry = a.entries[0];
-    return entry?.kind === "host" && !entry.service && pkg.installation.actions.includes(a.id);
-  })
-    ? toolCandidates(ctx, pkg.installation.workspaceId, decision?.agents ?? [])
-    : [];
-  return { binding, members, ...runtime.identity, trusted: !!decision, agents: decision?.agents ?? [], eligible };
+  return { scope, binding, members, decision, runtime, loadFailed };
+}
+
+export function requestHookIdentity(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage) {
+  checkSystemTrust(ctx, actor, pkg);
+  const { binding, runtime } = inspectGroup(ctx, actor, pkg);
+  return { binding, principal: runtime.identity.principal };
+}
+
+function reviewAction(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage, actionId: string) {
+  const entry = pkg.script?.actions.find((a) => a.id === actionId)?.entries[0];
+  if (entry?.kind !== "host" || !pkg.installation.actions.includes(actionId)) reject("permission_denied");
+  const { scope, binding, members, decision, runtime, loadFailed } = inspectGroup(ctx, actor, pkg);
+  const agents = entry.service ? [] : (decision?.grants.filter((g) => g.action === actionId).map((g) => g.agent) ?? []);
+  const access: PluginSystemAccess = {
+    binding: digestOf(JSON.stringify([binding, actionId])),
+    members,
+    ...runtime.identity,
+    trusted: !!decision,
+    agents,
+    eligible: entry.service ? [] : toolCandidates(ctx, pkg.installation.workspaceId, agents),
+    ...(loadFailed ? { loadFailed: true as const } : {}),
+  };
+  return { scope, decision, access };
+}
+
+export function systemAccess(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage, actionId: string) {
+  return reviewAction(ctx, actor, pkg, actionId).access;
 }
 
 export function setSystemTrust(
@@ -97,8 +142,8 @@ export function setSystemTrust(
   pkg: PluginPackage,
   cmd: Extract<PluginCommand, { type: "plugin.host.trust" }>,
 ) {
-  const access = systemAccess(ctx, actor, pkg);
-  const { workspaceId: workspace, installationId: id, generation, digest } = pkg.installation;
+  const { scope, decision, access } = reviewAction(ctx, actor, pkg, cmd.actionId);
+  const { generation, digest } = pkg.installation;
   if (cmd.binding !== access.binding || cmd.digest !== digest || cmd.expectedGeneration !== generation)
     reject("consent_expired");
   if (!cmd.trusted && cmd.agents.length) reject("permission_denied");
@@ -106,38 +151,51 @@ export function setSystemTrust(
   for (const agentId of cmd.agents) {
     if (!access.eligible.includes(agentId)) reject("permission_denied");
   }
-  const { binding } = authority(ctx, pkg);
-  ctx.repo.plugins.saveRecord({
-    workspace,
-    kind: "hostTrust",
-    id,
-    owner: actor.id,
-    data: { binding, agents: cmd.agents, change: cmd.commandId, trusted: cmd.trusted },
-  });
+  const grants = cmd.trusted ? (decision?.grants.filter((g) => g.action !== cmd.actionId) ?? []) : [];
+  for (const agent of cmd.agents) grants.push({ action: cmd.actionId, agent });
+  return saveDecision(ctx, pkg, decision, { binding: scope, grants, change: cmd.commandId, trusted: cmd.trusted });
+}
 
-  if (access.trusted && (!cmd.trusted || access.agents.some((id) => !cmd.agents.includes(id))))
+// Only the call that dispatched the import can withdraw the corresponding
+// approval. Never change a replacement or a more recent operator decision.
+export function pauseFailedLoad(ctx: PluginContext, pkg: PluginPackage, change: string, runId: string) {
+  const { workspaceId, installationId, generation, digest } = pkg.installation;
+  const current = ctx.repo.plugins.record(workspaceId, "installation", installationId)?.data as
+    | PluginPackage
+    | undefined;
+  if (!current || current.installation.generation !== generation || current.installation.digest !== digest) return;
+  const { binding, decision } = authority(ctx, current);
+  if (!decision || decision.change !== change) return;
+  saveDecision(ctx, current, decision, { binding, change: runId, grants: [], trusted: false, loadFailed: true });
+}
+
+function saveDecision(ctx: PluginContext, pkg: PluginPackage, previous: Decision | undefined, next: Decision) {
+  const { workspaceId: workspace, installationId: id, generation } = pkg.installation;
+  ctx.repo.plugins.saveRecord({ workspace, kind: "hostTrust", id, owner: operator, data: next });
+  const retained = new Set(next.grants.map(({ action, agent }) => `${action}:${agent}`));
+  if (previous && (!next.trusted || previous.grants.some(({ action, agent }) => !retained.has(`${action}:${agent}`))))
     ctx.repo.afterCommit(() => ctx.options.trusted?.retire(workspace, id));
-  for (const subject of new Set([...pkg.subjects, ...[...cmd.agents, ...access.agents].map((id) => `agent:${id}`)]))
-    ctx.notify(subject, {
-      type: "plugin.installation.changed",
-      workspaceId: workspace,
-      resourceId: id,
-      revision: generation,
-      status: "active",
-      commandId: cmd.commandId,
-    });
+  const grants = [...next.grants, ...(previous?.grants ?? [])];
+  for (const subject of new Set([...pkg.subjects, ...grants.map(({ agent }) => `agent:${agent}`)]))
+    ctx.notify(
+      subject,
+      {
+        type: "plugin.installation.changed",
+        workspaceId: workspace,
+        resourceId: id,
+        revision: generation,
+        status: "active",
+        commandId: next.change,
+      },
+      false,
+    );
   return { installationId: id, generation: String(generation) };
 }
 
-export function checkSystemTrust(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage) {
+function trustedCaller(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage) {
   const { runtime, decision } = authority(ctx, pkg);
-  const allowed =
-    actor.kind === "operator"
-      ? actor.id === operator
-      : localToolCaller(ctx, actor, pkg.installation.workspaceId) && decision?.agents.includes(actor.id.slice(6));
   if (
     !decision ||
-    !allowed ||
     actor.readOnly ||
     actor.upstream ||
     actor.browserSession ||
@@ -146,7 +204,33 @@ export function checkSystemTrust(ctx: PluginContext, actor: PluginActor, pkg: Pl
     (actor.delegated && !actor.delegated.includes("host.full"))
   )
     reject("permission_denied");
-  return { runtime, operator };
+  if (actor.kind === "operator" && actor.id === operator) return { runtime, decision, actions: undefined };
+  if (!localToolCaller(ctx, actor, pkg.installation.workspaceId)) reject("permission_denied");
+  const agent = actor.id.slice(6);
+  const actions = new Set(decision.grants.filter((g) => g.agent === agent).map((g) => g.action));
+  return { runtime, decision, actions };
+}
+
+/** All named tools for one discovery pass share the same live decision. */
+export function sharedSystemTools(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage) {
+  return trustedCaller(ctx, actor, pkg).actions;
+}
+
+export function checkSystemTrust(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage, actionId?: string) {
+  const { runtime, decision, actions } = trustedCaller(ctx, actor, pkg);
+  // Whole-group maintenance and service management are operator-only.
+  if (actions) {
+    const entry = pkg.script?.actions.find((a) => a.id === actionId)?.entries[0];
+    if (
+      !actionId ||
+      !actions.has(actionId) ||
+      !pkg.installation.actions.includes(actionId) ||
+      entry?.kind !== "host" ||
+      entry.service
+    )
+      reject("permission_denied");
+  }
+  return { runtime, operator, change: decision.change };
 }
 
 /** Review a replacement against the actual group and the still-active prior
@@ -157,9 +241,13 @@ export function updateReview(
   previous: PluginPackage | undefined,
   proposal: import("@ramulus/core").PluginProposal,
   leases: ServiceLease[],
+  stage?: StagedGroup,
 ) {
   if (
     !previous ||
+    // A catalog-only update replaces the definition and drops all prior
+    // grants. Only an execution workspace can review a live worker swap.
+    previous.installation.workspaceId === PLUGIN_HOME ||
     !ctx.options.trusted ||
     previous.installation.status !== "active" ||
     !proposal.capabilities?.includes("host.full") ||
@@ -169,7 +257,8 @@ export function updateReview(
   )
     return;
   if (!authority(ctx, previous).decision) return;
-  const { binding, principal, version, digest, members } = systemAccess(ctx, actor, previous);
+  const { binding, members, runtime } = inspectGroup(ctx, actor, previous, stage);
+  const { principal, version, digest } = runtime.identity;
   if (previous.installation.generation !== proposal.expectedGeneration || previous.installation.pinned)
     reject("generation_conflict");
   return {
@@ -200,6 +289,6 @@ export function acceptTrustedUpdate(ctx: PluginContext, actor: PluginActor, pkg:
     kind: "hostTrust",
     id: pkg.installation.installationId,
     owner: actor.id,
-    data: { binding, trusted: true, change, agents: [] },
+    data: { binding, trusted: true, change, grants: [] },
   });
 }

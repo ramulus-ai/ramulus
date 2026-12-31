@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -18,7 +19,17 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type PiReview, qualifyPiReview } from "@ramulus/agents/pi-review";
 import { createHostClient } from "@ramulus/client";
-import { PluginAction, type PluginDraft, type PluginRun, pluginReviewRole, Routes } from "@ramulus/core";
+import {
+  PLUGIN_HOME,
+  PluginAction,
+  PluginCommand,
+  type PluginDraft,
+  type PluginRun,
+  type PluginValueSchema,
+  pluginAutomationControls,
+  pluginReviewRole,
+  Routes,
+} from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHost, type HostOptions } from "../../host.ts";
 import { darwinPiReviewProcess } from "../../plugins/darwin-sandbox.ts";
@@ -31,9 +42,9 @@ import { createControlledAdapter } from "../../testing/controlled-adapter.ts";
 import { reviewRuntime, reviewSource } from "../../testing/plugin-view.ts";
 import { digestOf, sourceDigest } from "./build.ts";
 import { builtinRankingId, PluginCatalogService } from "./catalog.ts";
-import { PluginContext } from "./context.ts";
+import { type PluginActor, PluginContext } from "./context.ts";
 import { type PluginScriptRuntime, ScriptBudgetError, type ScriptPlan } from "./scripts.ts";
-import { pluginAgentToolId } from "./service.ts";
+import { PluginService, pluginAgentToolId } from "./service.ts";
 import { StagedTests } from "./tasks.ts";
 
 // A checkpoint starts a compiler and may run a sample in a separate process.
@@ -140,6 +151,392 @@ async function fixture(options: Partial<HostOptions> = {}) {
     },
   };
 }
+
+it("admits one authorized plugin copy with a new conversation and isolates the source and its return", async () => {
+  let now = Date.now();
+  const { client, api, host, currentAgent, workspaceId, browser, adapter, restart } = await fixture({
+    pluginScripts: reviewRuntime(),
+    runtime: { now: () => now },
+  });
+  await host.executors.refresh();
+  const original = (await client.command("plugin.draft.create", { workspaceId, title: "My private draft" })).result!
+    .draftId!;
+  const files = await Promise.all(
+    [
+      ["plugin.tsx", reviewSource("First")],
+      ["lib/util.ts", "export const a=123"],
+    ].map(async ([path, text]) => ({
+      path: path!,
+      blobId: (await api.upload(workspaceId, original, text!)).blobId,
+    })),
+  );
+  expect(
+    (
+      await client.command("plugin.draft.checkpoint", {
+        workspaceId,
+        draftId: original,
+        baseRevision: 0,
+        files,
+        deletes: [],
+      })
+    ).status,
+  ).toBe("accepted");
+  const { hostId, dataEpoch, sourceDigest } = await api.editingBase(workspaceId, original);
+  const pluginDraft = { hostId, dataEpoch, sourceDigest: sourceDigest!, draftId: original, workspaceId, revision: 1 };
+  const create = {
+    workspaceId,
+    pluginDraft,
+    executor: "claude",
+    model: null,
+    effort: null,
+    permissionMode: "ask" as const,
+    parentId: null,
+    text: "Shorten this",
+    mentions: [],
+  };
+  const other = browser();
+  for (const invalid of [
+    { ...pluginDraft, sourceDigest: "0".repeat(64) },
+    { ...pluginDraft, dataEpoch: "other" },
+    { ...pluginDraft, revision: 2 },
+  ]) {
+    expect((await client.command("agent.create", { ...create, pluginDraft: invalid })).error?.code).toBe(
+      "draft_conflict",
+    );
+  }
+  expect((await client.command("agent.create", { ...create, permissionMode: "read-only" })).status).toBe("rejected");
+  expect((await other.client.command("agent.create", create)).status).toBe("rejected");
+  expect(host.repo.agentsByWorkspace(workspaceId)).toHaveLength(0);
+  const cursor = (await other.api.list(workspaceId)).seq;
+  const receipt = await client.command("agent.create", create);
+  expect(receipt).toMatchObject({ status: "accepted" });
+  const agentId = receipt.result!.agentId!;
+  expect(await client.command("agent.create", create, receipt.commandId)).toEqual(receipt);
+  const sender = currentAgent(agentId);
+  const author = sender.plugins!;
+  const copies = await author.drafts(workspaceId);
+  expect(copies.items).toHaveLength(1);
+  const copy = copies.items[0]!.draftId;
+  expect(copy).not.toBe(original);
+  expect((await api.activity(workspaceId, agentId)).editOriginal).toEqual(pluginDraft);
+  expect((await author.activity(workspaceId, agentId)).editOriginal).toBeUndefined();
+  expect((await other.api.conversationDrafts(workspaceId, agentId)).items).toEqual([]);
+  expect((await other.api.activity(workspaceId, agentId)).draft).toBeNull();
+  await expect(other.api.revision(workspaceId, copy, 1, "lib/util.ts")).rejects.toThrow();
+  await expect(author.draft(workspaceId, original)).rejects.toThrow();
+  expect((await author.revision(workspaceId, copy, 1, "lib/util.ts")).source).toBe("export const a=123");
+  expect(
+    (await sender.command("plugin.draft.fork", { workspaceId, draftId: copy, revision: 1, title: "Another" })).status,
+  ).toBe("rejected");
+  expect((await sender.command("agent.create", create)).status).toBe("rejected");
+  const { blobId } = await author.upload(workspaceId, copy, reviewSource("Changed"));
+  expect(
+    (
+      await sender.command("plugin.draft.checkpoint", {
+        workspaceId,
+        draftId: copy,
+        baseRevision: 1,
+        files: [{ path: "plugin.tsx", blobId }],
+        deletes: ["lib/util.ts"],
+      })
+    ).status,
+  ).toBe("accepted");
+  await waitForBuild(async () => expect((await author.draft(workspaceId, copy)).previewRevision).toBe(2));
+  const runId = (await author.draft(workspaceId, copy)).runId!;
+  const frame = (await api.run(workspaceId, runId)).frame!;
+  expect((await author.run(workspaceId, runId)).frame).toEqual(frame);
+  const toggle = frame.root.kind === "panel" && frame.root.children[0];
+  if (!toggle || toggle.kind !== "toggle") throw Error("missing_toggle");
+  const input = {
+    workspaceId,
+    instance: runId,
+    generation: frame.generation,
+    revision: frame.revision,
+    event: toggle.event,
+    value: !toggle.checked,
+  };
+  await expect(other.api.run(workspaceId, runId)).rejects.toThrow();
+  expect((await other.client.command("plugin.input", input)).error?.code).toBe("not_found");
+  const expected = expect.arrayContaining([
+    expect.objectContaining({ type: "plugin.draft.changed", resourceId: copy }),
+    expect.objectContaining({ type: "plugin.preview.ready", resourceId: copy }),
+    expect.objectContaining({ type: "plugin.run.changed", resourceId: runId }),
+  ]);
+  expect((await api.changes(workspaceId, cursor)).events).toEqual(expected);
+  expect((await author.changes(workspaceId, cursor)).events).toEqual(expected);
+  expect((await api.changes(PLUGIN_HOME, cursor)).events.map((e) => e.resourceId)).not.toContain(copy);
+  // The first SSE frame replays the build. The next one follows a live callback.
+  const stop = new AbortController();
+  const stream = other.api.events(workspaceId, cursor, AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]));
+  try {
+    expect((await stream.next()).value).toMatchObject({ events: [] });
+    expect((await client.command("plugin.input", input)).status).toBe("accepted");
+    expect((await stream.next()).value).toMatchObject({ events: [] });
+  } finally {
+    stop.abort();
+    await stream.return(undefined);
+  }
+  await waitForBuild(async () => expect((await api.run(workspaceId, runId)).frame?.revision).toBe(2));
+  const returned = await api.exportSource(workspaceId, copy, 2);
+  expect(returned.files).toHaveLength(1);
+  expect((await api.draft(workspaceId, original)).sourceDigest).toBe(sourceDigest);
+  const apply = { workspaceId, original: pluginDraft, draftId: copy, revision: 2, sourceDigest: returned.sourceDigest };
+  expect((await other.client.command("plugin.draft.applyCopy", apply)).status).toBe("rejected");
+  await expect(sender.command("plugin.draft.applyCopy", apply)).rejects.toMatchObject({
+    status: 403,
+    code: "human_only",
+  });
+  expect((await client.command("plugin.draft.applyCopy", { ...apply, revision: 1 })).error?.code).toBe(
+    "draft_conflict",
+  );
+  const accepted = await client.command("plugin.draft.applyCopy", apply);
+  expect(accepted).toMatchObject({
+    status: "accepted",
+    result: { draftId: original, revision: "2", sourceDigest: returned.sourceDigest },
+  });
+  expect(await client.command("plugin.draft.applyCopy", apply, accepted.commandId)).toEqual(accepted);
+  expect((await client.command("plugin.draft.applyCopy", apply)).error?.code).toBe("draft_conflict");
+  const nextBase = (await api.activity(workspaceId, agentId)).editOriginal!;
+  expect(nextBase).toEqual({ ...pluginDraft, revision: 2, sourceDigest: returned.sourceDigest });
+  const shared = (await sender.command("plugin.draft.create", { workspaceId, title: "Another tool" })).result!.draftId!;
+  const visibleCard = async (viewer: typeof api) => {
+    const card = await viewer.activity(workspaceId, agentId);
+    expect(card).toMatchObject({ draft: { draftId: shared }, conversationDraftCount: 1 });
+    expect(card.editOriginal).toBeUndefined();
+    expect((await viewer.conversationDrafts(workspaceId, agentId)).items.map((d) => d.draftId)).toEqual([shared]);
+  };
+  expect((await api.activity(workspaceId, agentId)).conversationDraftCount).toBe(2);
+  await visibleCard(other.api);
+  const edited = (await author.upload(workspaceId, copy, reviewSource("Again"))).blobId;
+  const next = await sender.command("plugin.draft.checkpoint", {
+    workspaceId,
+    draftId: copy,
+    baseRevision: 2,
+    files: [{ path: "plugin.tsx", blobId: edited }],
+    deletes: [],
+  });
+  await waitForBuild(async () => expect((await author.draft(workspaceId, copy)).previewRevision).toBe(3));
+  // The latest edit is now private. Other operators should retain their own
+  // visible entry point even when they reconnect and read the card afresh.
+  expect(await api.activity(workspaceId, agentId)).toMatchObject({
+    draft: { draftId: copy },
+    conversationDraftCount: 2,
+    editOriginal: nextBase,
+  });
+  await visibleCard(other.api);
+  await visibleCard(browser().api);
+  const latest = (await author.draft(workspaceId, copy)).runId!;
+  const fromCopy = {
+    workspaceId,
+    draftId: copy,
+    revision: 3,
+    original: nextBase,
+    sourceDigest: next.result!.sourceDigest!,
+  };
+  expect(
+    (
+      await client.command("plugin.draft.checkpoint", {
+        workspaceId,
+        draftId: original,
+        baseRevision: 2,
+        files,
+        deletes: [],
+      })
+    ).status,
+  ).toBe("accepted");
+  expect((await client.command("plugin.draft.applyCopy", fromCopy)).error?.code).toBe("draft_conflict");
+  expect((await api.draft(workspaceId, original)).sourceDigest).toBe(sourceDigest);
+  expect((await api.draftActivity(workspaceId, original)).installation).toBeNull();
+  expect((await client.command("agent.create", create)).error?.code).toBe("draft_conflict");
+  (await adapter.waitForSend(1)).emit({ type: "turn.done", status: "completed", message: null });
+  await vi.waitFor(() => expect(host.repo.agent(agentId)?.state).toBe("idle"));
+  expect(
+    (await other.client.command("agent.send", { agentId, text: "New user", mentions: [], mode: "queue" })).status,
+  ).toBe("accepted");
+  const switched = currentAgent(agentId).plugins!;
+  expect((await switched.drafts(workspaceId)).items.map((d) => d.draftId)).toEqual([shared]);
+  await expect(switched.revision(workspaceId, copy, 2, "plugin.tsx")).rejects.toThrow();
+  await expect(switched.run(workspaceId, latest)).rejects.toThrow();
+  const sharedOnly = [{ type: "plugin.draft.changed", resourceId: shared }];
+  expect((await switched.changes(workspaceId, cursor)).events).toMatchObject(sharedOnly);
+  now += 300001;
+  expect((await api.run(workspaceId, latest)).frame).toBeUndefined();
+  expect((await api.changes(workspaceId, cursor)).events).toContainEqual(
+    expect.objectContaining({ type: "plugin.access.changed", resourceId: latest, status: "expired" }),
+  );
+  await expect(other.api.run(workspaceId, latest)).rejects.toThrow();
+  const deletion = await client.command("plugin.draft.delete", { workspaceId, agentId, draftId: copy, revision: 3 });
+  expect(deletion.status).toBe("accepted");
+  expect((await other.api.changes(workspaceId, cursor)).events).toMatchObject(sharedOnly);
+  await visibleCard(other.api);
+  await expect(switched.run(workspaceId, latest)).rejects.toThrow();
+  const invalidations = (await switched.changes(workspaceId, cursor)).events;
+  expect(invalidations).toMatchObject([
+    ...sharedOnly,
+    { type: "plugin.access.changed", resourceId: "workspace", revision: 0 },
+  ]);
+  expect(invalidations[1]).not.toHaveProperty("commandId");
+  await restart();
+  const peer = browser().api;
+  expect((await peer.changes(workspaceId, cursor)).events).toMatchObject(sharedOnly);
+  await visibleCard(peer);
+  await expect(peer.run(workspaceId, runId)).rejects.toThrow();
+  await expect(peer.run(workspaceId, latest)).rejects.toThrow();
+}, 30000);
+
+it("qualifies a private Host once on demand without blocking builtins or safety", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const loadPrivatePlugins = vi.fn(async () => {
+    await gate;
+    return { pluginScripts: reviewRuntime() };
+  });
+  const { api, host, workspaceId, client } = await fixture({ loadPrivatePlugins });
+  expect((await api.list(workspaceId)).items.map((item) => item.installationId)).toEqual([builtinRankingId]);
+  await api.tools(workspaceId);
+  expect(host.pluginService.support().entries).toEqual(["builtin"]);
+  expect(loadPrivatePlugins).not.toHaveBeenCalled();
+  const readers = Array.from({ length: 10 }, () => api.capabilities());
+  const create = client.command("plugin.draft.create", { workspaceId, title: "First draft" });
+  await vi.waitFor(() => expect(loadPrivatePlugins).toHaveBeenCalledTimes(1));
+  expect(host.pluginService.support().entries).toEqual(["builtin"]);
+  const safety = await client.command("plugin.safeMode", { workspaceId, expectedRevision: 0, enabled: true });
+  expect(safety.status).toBe("accepted");
+  expect((await client.command("plugin.safeMode", { workspaceId, expectedRevision: 1, enabled: false })).status).toBe(
+    "accepted",
+  );
+  release();
+  expect((await Promise.all(readers)).every((entry) => entry.entries.includes("script"))).toBe(true);
+  expect((await create).status).toBe("accepted");
+  expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
+});
+
+it("rechecks browser sessions during a shared plugin capability probe", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const loadPrivatePlugins = vi.fn(async () => {
+    await gate;
+    return { pluginScripts: reviewRuntime() };
+  });
+  const { browser, api, host } = await fixture({ loadPrivatePlugins });
+  const invalid = `browser:${"0".repeat(64)}`;
+  await expect(host.pluginService.capabilities(invalid)).rejects.toMatchObject({ code: "permission_denied" });
+  expect(loadPrivatePlugins).not.toHaveBeenCalled();
+  const first = browser();
+  const second = browser();
+  const pending = first.api.capabilities();
+  try {
+    await vi.waitFor(() => expect(loadPrivatePlugins).toHaveBeenCalledOnce());
+    const other = second.api.capabilities();
+    const local = api.capabilities();
+    expect(first.logout()).toBe(true);
+    release();
+    await expect(pending).rejects.toMatchObject({ code: "permission_denied" });
+    expect((await other).entries).toContain("script");
+    expect((await local).entries).toContain("script");
+    expect(loadPrivatePlugins).toHaveBeenCalledOnce();
+  } finally {
+    release();
+  }
+});
+
+it("qualifies after the first checkpoint while keeping progress, cancellation and receipts available", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const loadPrivatePlugins = vi.fn(async () => {
+    await gate;
+    return { pluginScripts: reviewRuntime() };
+  });
+  const f = await fixture({ loadPrivatePlugins });
+  const { client, workspaceId, api } = f;
+  const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "First" })).result!.draftId!;
+  const { blobId } = await api.upload(workspaceId, draftId, reviewSource("First"));
+  expect(loadPrivatePlugins).not.toHaveBeenCalled();
+  const args = { workspaceId, draftId, baseRevision: 0, files: [{ path: "plugin.tsx", blobId }], deletes: [] };
+  const receipt = await client.command("plugin.draft.checkpoint", args);
+  expect(receipt.status).toBe("accepted");
+  await vi.waitFor(() => expect(loadPrivatePlugins).toHaveBeenCalledTimes(1));
+  expect((await api.draft(workspaceId, draftId)).status).toBe("checking");
+  expect((await client.command("plugin.draft.cancel", { workspaceId, draftId, revision: 1 })).status).toBe("accepted");
+  release();
+  await f.host.pluginService.prepareRuntime();
+  expect((await api.draft(workspaceId, draftId)).status).toBe("cancelled");
+  await f.restart();
+  expect(await client.command("plugin.draft.checkpoint", args, receipt.commandId)).toEqual(receipt);
+  expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
+});
+
+it("applies a failed cold probe only to the latest checkpoint and keeps its source", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const loadPrivatePlugins = vi.fn(async () => {
+    await gate;
+    return undefined;
+  });
+  const { client, api, workspaceId } = await fixture({ loadPrivatePlugins });
+  const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Edit" })).result!.draftId!;
+  const save = async (baseRevision: number) => {
+    const { blobId } = await api.upload(workspaceId, draftId, reviewSource(`Source ${baseRevision}`));
+    const files = [{ path: "plugin.tsx", blobId }];
+    const result = await client.command("plugin.draft.checkpoint", {
+      workspaceId,
+      draftId,
+      baseRevision,
+      files,
+      deletes: [],
+    });
+    expect(result.status).toBe("accepted");
+    return files;
+  };
+  await save(0);
+  await vi.waitFor(() => expect(loadPrivatePlugins).toHaveBeenCalledTimes(1));
+  const files = await save(1);
+  release();
+  await vi.waitFor(async () => {
+    expect(await api.draft(workspaceId, draftId)).toMatchObject({
+      revision: 2,
+      files,
+      status: "failed",
+      diagnostic: { code: "isolation_unavailable", retry: "refresh" },
+    });
+  });
+  expect((await api.capabilities()).entries).toEqual(["builtin"]);
+  expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a failed private launch closed until restart and discards late qualification", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const loadPrivatePlugins = vi
+    .fn(async (_signal: AbortSignal) => {
+      await gate;
+      return { pluginScripts: reviewRuntime() };
+    })
+    .mockRejectedValueOnce(new Error("probe failed"));
+  const f = await fixture({ loadPrivatePlugins });
+  expect((await f.api.capabilities()).entries).toEqual(["builtin"]);
+  expect((await f.api.capabilities()).entries).toEqual(["builtin"]);
+  expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
+  await f.restart();
+  const closed = f.host.pluginService;
+  const probe = closed.prepareRuntime();
+  await f.restart();
+  expect(loadPrivatePlugins.mock.calls[1]?.[0].aborted).toBe(true);
+  release();
+  await probe;
+  expect(closed.support().entries).toEqual(["builtin"]);
+  expect((await f.api.capabilities()).entries).toContain("script");
+});
 
 it.each(["complete", "revoke", "narrow"] as const)(
   "retires delegated views, selections and streams when parent authority changes (%s)",
@@ -436,6 +833,73 @@ async function scheduledAction(pluginScripts?: PluginScriptRuntime) {
   }
   return { f, client, api, workspaceId, author, scheduleId, request, review, approve, list, at, finish };
 }
+
+it("offers automation controls only when bounded values satisfy the action", () => {
+  const input = {
+    kind: "object",
+    properties: {
+      staged: { kind: "boolean" },
+      limit: { kind: "number", min: 1.2 },
+      area: { kind: "enum", values: ["custom", "unstaged"] },
+      note: { kind: "optional", inner: { kind: "string" } },
+    },
+  } satisfies PluginValueSchema;
+  expect(pluginAutomationControls(input)?.defaults).toEqual({
+    staged: false,
+    limit: 2,
+    area: "unstaged",
+  });
+  expect(pluginAutomationControls({ kind: "string" })).toBeUndefined();
+  expect(
+    pluginAutomationControls({ kind: "object", properties: { ...input.properties, note: { kind: "string" } } }),
+  ).toBeUndefined();
+});
+
+it("projects automation only in local workspace details and keeps paused approvals revocable", async () => {
+  const { f, client, api, workspaceId, author, approve, review, list } = await scheduledAction();
+  const browser = f.browser();
+  const installationId = builtinRankingId;
+  const details = () => api.details(workspaceId, installationId);
+  const initial = await details();
+  expect(initial.automation).toEqual({ actionIds: ["open", "count"], scheduleSuccess: true, turnEnd: true });
+  expect(f.host.pluginService.details("local-operator", workspaceId, installationId).automation).toBeUndefined();
+  expect((await api.details(PLUGIN_HOME, installationId)).automation).toBeUndefined();
+  expect((await browser.api.details(workspaceId, installationId)).automation).toBeUndefined();
+  await expect(author.plugins!.details(workspaceId, installationId)).rejects.toThrow();
+
+  const approved = await approve(await review());
+  expect(approved.status).toBe("accepted");
+  const change = { type: "plugin.installation.changed", workspaceId, resourceId: installationId };
+  expect((await api.changes(workspaceId, initial.seq)).events).toMatchObject([
+    { ...change, commandId: approved.commandId, revision: 1, status: "active" },
+  ]);
+  expect((await browser.api.changes(workspaceId, initial.seq)).events).toEqual([]);
+  expect((await author.plugins!.changes(workspaceId, initial.seq)).events).toEqual([]);
+  expect((await api.changes(PLUGIN_HOME, initial.seq)).events).toEqual([]);
+
+  const safe = (enabled: boolean, expectedRevision: number) =>
+    client.command("plugin.safeMode", { workspaceId, enabled, expectedRevision });
+  expect((await safe(true, 0)).status).toBe("accepted");
+  expect((await details()).automation).toEqual({ actionIds: [], scheduleSuccess: true, turnEnd: true });
+  await expect(review()).rejects.toThrow();
+  expect((await safe(false, 1)).status).toBe("accepted");
+  expect((await client.command("plugin.disable", { workspaceId, installationId, expectedGeneration: 1 })).status).toBe(
+    "accepted",
+  );
+  const paused = await details();
+  expect(paused.automation?.actionIds).toEqual([]);
+  expect(await list()).toMatchObject([{ status: "paused" }]);
+  const revoked = await client.command("plugin.automation.revoke", {
+    workspaceId,
+    authorizationId: approved.result!.authorizationId!,
+  });
+  expect(revoked.status).toBe("accepted");
+  expect((await api.changes(workspaceId, paused.seq)).events).toMatchObject([
+    { ...change, commandId: revoked.commandId, revision: 2, status: "disabled" },
+  ]);
+  expect((await details()).automation).toBeUndefined();
+  expect(await list()).toEqual([]);
+});
 
 it("binds a scheduled action to a human decision and charges only one run per successful automatic occurrence", async () => {
   const { f, client, api, workspaceId, author, review, approve, list, finish, request } = await scheduledAction();
@@ -1050,6 +1514,70 @@ it("reviews a complete directory before replacing one file and rejects stale pac
   expect((await api.list(workspaceId)).items.map((x) => x.installationId)).toEqual([builtinRankingId]);
 }, 30000);
 
+it("protects import tickets from a different session, workspace and digest without evicting live reviews", async () => {
+  const { workspaceId, browser } = await fixture();
+  const { pluginSingleSource } = await import("@ramulus/core");
+  const raw = JSON.stringify(await pluginSingleSource("keep.ts", "export const n = 1;", async (s) => digestOf(s)));
+  const owner = browser();
+  const other = browser();
+  const prepare = () => owner.api.prepareSource(workspaceId, raw);
+  const { sourceDigest, handle } = await prepare();
+  const request = { workspaceId, sourceDigest, handle };
+  await Promise.all([prepare(), prepare(), prepare()]);
+  await other.api.releaseSource(workspaceId, request);
+  await owner.api.releaseSource(workspaceId, { handle, sourceDigest: "f".repeat(64) });
+  await expect(prepare()).rejects.toMatchObject({ code: "quota_exceeded" });
+  expect((await other.client.command("plugin.draft.import", request)).error?.code).toBe("consent_expired");
+  expect((await owner.client.command("plugin.draft.import", { ...request, workspaceId: "another" })).status).toBe(
+    "rejected",
+  );
+  expect(
+    (await owner.client.command("plugin.draft.import", { ...request, sourceDigest: "f".repeat(64) })).error?.code,
+  ).toBe("consent_expired");
+  await expect(prepare()).rejects.toMatchObject({ code: "quota_exceeded" });
+  expect((await owner.client.command("plugin.draft.import", request)).status).toBe("accepted");
+  expect((await prepare()).handle).not.toBe(handle);
+  owner.logout();
+  other.logout();
+});
+
+it("keeps a rolled-back import available even if another session later uses the command ID", async () => {
+  const { workspaceId, host, api, client, browser } = await fixture();
+  const { pluginSingleSource } = await import("@ramulus/core");
+  const { executeCommand } = await import("../commands.ts");
+  const raw = JSON.stringify(await pluginSingleSource("recover.ts", "export const n = 2;", async (s) => digestOf(s)));
+  for (const retry of [true, false]) {
+    const commandId = retry ? "rolled-back-import-retry" : "rolled-back-import-reuse";
+    const { sourceDigest, handle } = await api.prepareSource(workspaceId, raw);
+    const request = { workspaceId, sourceDigest, handle };
+    const broken = vi.spyOn(host.repo, "saveReceipt").mockImplementationOnce(() => {
+      throw Error("abort import");
+    });
+    try {
+      await expect(executeCommand(host, { type: "plugin.draft.import", commandId, ...request })).rejects.toThrow(
+        "abort import",
+      );
+    } finally {
+      broken.mockRestore();
+    }
+    expect(host.repo.receiptBinding(commandId)).toBeNull();
+    expect(host.repo.receipt(commandId)).toBeNull();
+    await api.releaseSource(workspaceId, request);
+    if (!retry) {
+      const other = browser();
+      expect((await other.client.command("plugin.draft.import", request, commandId)).error?.code).toBe(
+        "consent_expired",
+      );
+      other.logout();
+    }
+    const accepted = await client.command("plugin.draft.import", request, retry ? commandId : undefined);
+    expect(accepted.status).toBe("accepted");
+    expect(await client.command("plugin.draft.import", request, accepted.commandId)).toEqual(accepted);
+    expect((await client.command("plugin.draft.import", request)).error?.code).toBe("consent_expired");
+  }
+  expect((await api.drafts(workspaceId)).items).toHaveLength(2);
+});
+
 it("checks the entire revision before saving, including unchanged paths, replacements and shared blobs", async () => {
   const { api, client, workspaceId } = await fixture();
   const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Modules" })).result!.draftId!;
@@ -1305,7 +1833,7 @@ it("adapts an optional chart without losing events and blocks only the view need
 });
 
 it("pins an approved revision, rejects stale changes, revokes Agent access and restores only the allowed data scope", async () => {
-  const { workspaceId, api, client, agent } = await fixture({ pluginScripts: reviewRuntime() });
+  const { workspaceId, api, client, agent, host } = await fixture({ pluginScripts: reviewRuntime() });
   const owner = await agent("ask");
   const { result } = await owner.command("plugin.draft.create", { workspaceId, title: "Personal list" });
   const draftId = result!.draftId!;
@@ -1336,29 +1864,87 @@ it("pins an approved revision, rejects stale changes, revokes Agent access and r
   }
   const first = await change(0);
   expect((await install(first, 1, 0)).status).toBe("accepted");
-  expect((await client.command("plugin.pin", { ...identity, expectedGeneration: 1, pinned: true })).status).toBe(
-    "accepted",
-  );
   const second = await change(1);
-  expect((await install(second, 2, 2)).error?.code).toBe("generation_conflict");
-  await client.command("plugin.pin", { ...identity, expectedGeneration: 2, pinned: false });
-  expect((await install(second, 2, 3)).status).toBe("accepted");
+  const review = { workspaceId, digest: second, expectedGeneration: 1 };
+  const propose = async () =>
+    (await owner.command("plugin.propose", { ...scope, digest: second, revision: 2, requestedActions: ["open"] }))
+      .result!.proposalId!;
+  const prepared = await client.command("plugin.prepare", { ...review, proposalId: await propose() });
+  const operationId = prepared.result!.operationId!;
+  const proposalId = await propose();
+  const pin = (pinned: boolean) =>
+    client.command("plugin.pin", { workspaceId: PLUGIN_HOME, installationId: draftId, expectedGeneration: 1, pinned });
+  expect((await pin(true)).result?.generation).toBe("1");
+  expect((await install(second, 2, 1)).error?.code).toBe("generation_conflict");
+  expect((await pin(false)).result?.generation).toBe("1");
+  expect((await api.activity(workspaceId, owner.agentId)).proposal).toBeNull();
+  expect((await client.command("plugin.prepare", { ...review, proposalId })).error?.code).toBe("consent_expired");
+  expect((await client.command("plugin.activate", { ...review, operationId })).error?.code).toBe("consent_expired");
+  expect((await install(second, 2, 1)).status).toBe("accepted");
   const details = await api.details(workspaceId, draftId);
   expect(details.agents[0]?.id).toBe(owner.agentId);
-  expect(details.history).toMatchObject([{ generation: 3, digest: first }]);
-  expect(details.authoring).toEqual({ draftId, agentId: owner.agentId });
+  expect(details.history).toMatchObject([{ generation: 1, digest: first, draftRevision: 1 }]);
+  const secondSource = (await api.draft(workspaceId, draftId)).sourceDigest!;
+  expect(details.authoring).toEqual({
+    draftId,
+    agentId: owner.agentId,
+    latestRevision: 2,
+    installed: { revision: 2, sourceDigest: secondSource },
+  });
   await expect(owner.plugins!.details(workspaceId, draftId)).rejects.toThrow();
-  const undo = { ...identity, expectedGeneration: 4, generation: 3, digest: first };
+  const undo = { ...identity, expectedGeneration: 2, generation: 1, digest: first };
+  expect((await pin(true)).error?.code).toBe("generation_conflict");
   expect((await client.command("plugin.rollback", { ...undo, digest: second })).status).toBe("rejected");
   expect((await client.command("plugin.rollback", undo)).status).toBe("accepted");
   expect((await client.command("plugin.rollback", undo)).status).toBe("rejected");
-  expect((await api.details(workspaceId, draftId)).installation.digest).toBe(first);
-  await client.command("plugin.permission.revoke", { ...identity, expectedGeneration: 5, agentId: owner.agentId });
+  const restored = await api.details(workspaceId, draftId);
+  const firstSource = sourceDigest((await api.revision(workspaceId, draftId, 1)).files);
+  expect(restored.installation.digest).toBe(first);
+  expect((await api.conversationDrafts(workspaceId, owner.agentId)).items[0]?.revision).toBe(2);
+  expect(restored.authoring).toMatchObject({
+    latestRevision: 2,
+    installed: { revision: 1, sourceDigest: firstSource },
+  });
+  const installed = { expectedGeneration: 3, digest: first, sourceDigest: firstSource };
+  const fork = { ...scope, revision: 1, title: "From restored", installed };
+  const record = host.repo.plugins.record(workspaceId, "revision", `${draftId}.1`)!;
+  host.repo.write(() =>
+    host.repo.plugins.saveRecord({ ...record, data: { ...(record.data as PluginDraft), files: [null] } }),
+  );
+  try {
+    const damaged = await api.details(workspaceId, draftId);
+    expect(damaged.installation.digest).toBe(first);
+    expect(damaged.authoring?.latestRevision).toBe(2);
+    expect(damaged.authoring?.installed).toBeUndefined();
+    expect((await client.command("plugin.draft.fork", fork)).error?.code).toBe("not_found");
+    await expect(api.revision(workspaceId, draftId, 1)).rejects.toThrow();
+  } finally {
+    host.repo.write(() => host.repo.plugins.saveRecord(record));
+  }
+  expect((await owner.command("plugin.draft.fork", fork)).status).toBe("rejected");
+  expect((await client.command("plugin.draft.fork", { ...fork, revision: 2 })).error?.code).toBe("digest_mismatch");
+  expect(
+    (await client.command("plugin.draft.fork", { ...fork, installed: { ...installed, sourceDigest: secondSource } }))
+      .error?.code,
+  ).toBe("digest_mismatch");
+  expect(
+    (await client.command("plugin.draft.fork", { ...fork, installed: { ...installed, digest: second } })).error?.code,
+  ).toBe("generation_conflict");
+  const copied = await client.command("plugin.draft.fork", fork);
+  expect(copied.result).toMatchObject({ revision: "1", sourceDigest: firstSource });
+  const copyId = copied.result!.draftId!;
+  expect(copyId).not.toBe(draftId);
+  expect((await api.revision(workspaceId, copyId, 1, "plugin.tsx")).source).toBe(reviewSource("Tests", 1));
+  expect((await api.draft(workspaceId, draftId)).sourceDigest).toBe(secondSource);
+  await expect(owner.plugins!.draft(workspaceId, copyId)).rejects.toThrow();
+  expect(await client.command("plugin.draft.fork", fork, copied.commandId)).toEqual(copied);
+  await client.command("plugin.permission.revoke", { ...identity, expectedGeneration: 3, agentId: owner.agentId });
+  expect((await client.command("plugin.draft.fork", fork)).error?.code).toBe("generation_conflict");
   expect((await owner.plugins!.list(workspaceId)).items.map((i) => i.installationId)).not.toContain(draftId);
   await expect(owner.plugins!.describe(workspaceId, draftId, "open")).rejects.toThrow();
   expect((await api.details(workspaceId, draftId)).agents).toEqual([]);
   expect(
-    (await client.command("plugin.uninstall", { ...identity, expectedGeneration: 6, deleteData: true })).status,
+    (await client.command("plugin.uninstall", { ...identity, expectedGeneration: 4, deleteData: true })).status,
   ).toBe("accepted");
   expect((await api.list(workspaceId)).items.map((i) => i.installationId)).toEqual([builtinRankingId]);
   await expect(api.details(workspaceId, draftId)).rejects.toThrow();
@@ -1417,27 +2003,27 @@ it.each(["prepared", "active"] as const)(
     );
     if (stage === "active") await f.host.repo.db.backup(backup);
     expect(
-      (await client.command("plugin.uninstall", { ...scope, expectedGeneration: 2, deleteData: false })).status,
+      (await client.command("plugin.uninstall", { ...scope, expectedGeneration: 1, deleteData: false })).status,
     ).toBe("accepted");
     await restart(() => copyFileSync(backup, original));
     expect((await client.command("plugin.activate", stale)).status).toBe("rejected");
     expect(await activity()).toMatchObject({ installation: null, proposal: null });
-    expect((await client.command("plugin.invoke", { ...invoke, generation: 2 })).status).toBe("rejected");
-    const fresh = await prepare(3);
-    expect((await client.command("plugin.activate", fresh)).result?.generation).toBe("4");
+    expect((await client.command("plugin.invoke", invoke)).status).toBe("rejected");
+    const fresh = await prepare(2);
+    expect((await client.command("plugin.activate", fresh)).result?.generation).toBe("3");
     await restart();
     expect(await view()).toMatchObject({
-      installation: { generation: 4, status: "active" },
+      installation: { generation: 3, status: "active" },
       agents: [],
       history: [],
       recent: [],
     });
     expect((await view()).installation.pinned).toBeFalsy();
     expect(
-      (await client.command("plugin.uninstall", { ...scope, expectedGeneration: 4, deleteData: true })).status,
+      (await client.command("plugin.uninstall", { ...scope, expectedGeneration: 3, deleteData: true })).status,
     ).toBe("accepted");
     await restart(() => copyFileSync(backup, original));
-    expect((await client.command("plugin.activate", await prepare(5))).result?.generation).toBe("6");
+    expect((await client.command("plugin.activate", await prepare(4))).result?.generation).toBe("5");
     expect((await view()).agents).toEqual([]);
   },
   30000,
@@ -1506,7 +2092,13 @@ it("isolates browser event audiences and only mirrors Agent activity to operator
     dataEpoch: "e",
     readChanges: async () => [],
     watchAgent: (id, check) => host.agentAccess.watchSession(id, check),
-    resolve: (id) => ({ id, kind: id.startsWith("browser:") ? "operator" : "agent", session: id, readOnly: false }),
+    resolve: (id) => ({
+      id,
+      kind: id.startsWith("browser:") ? "operator" : "agent",
+      channel: id.startsWith("browser:") ? "web" : "cli",
+      session: id,
+      readOnly: false,
+    }),
     build: async () => ({ ok: false, diagnostic: { code: "interrupted", retry: "edit" } }),
   });
   const a = "browser:a",
@@ -1527,7 +2119,7 @@ it("isolates browser event audiences and only mirrors Agent activity to operator
   expect(visible(agent)).toEqual(["test"]);
 }, 30000);
 
-it("preserves view preferences across restart and enforces a persistent workspace safe mode without disabling core", async () => {
+it("preserves view preferences across restart and enforces a persistent Host safe mode without disabling core", async () => {
   const { workspaceId, client, api, agent, restart } = await fixture({ pluginScripts: reviewRuntime() });
   const author = await agent("ask");
   const safety = { workspaceId, enabled: true, expectedRevision: 0 };
@@ -1601,6 +2193,185 @@ it("preserves view preferences across restart and enforces a persistent workspac
   expect((await view(2)).checked).toBe(false);
   expect((await api.details(workspaceId, draftId)).storedBytes).toBe(0);
 }, 60000);
+
+it("keeps the originating workspace sample through a failed edit elsewhere and retires only that card", async () => {
+  const { workspaceId, client, api } = await fixture({ pluginScripts: reviewRuntime() });
+  const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Ranking" })).result!.draftId!;
+  const save = async (scope: string, baseRevision: number, source: string) => {
+    const { blobId } = await api.upload(scope, draftId, source);
+    const files = [{ path: "plugin.tsx", blobId }];
+    const saved = await client.command("plugin.draft.checkpoint", {
+      workspaceId: scope,
+      draftId,
+      baseRevision,
+      files,
+      deletes: [],
+    });
+    expect(saved.status).toBe("accepted");
+  };
+  const activity = (scope: string) => api.draftActivity(scope, draftId);
+  await save(workspaceId, 0, reviewSource("Tests"));
+  await waitForBuild(async () => expect((await activity(workspaceId)).draft?.status).toBe("ready"));
+  const first = (await activity(workspaceId)).run!;
+  const comparison = await client.command("plugin.preview.start", {
+    workspaceId,
+    draftId,
+    revision: 1,
+    mode: "sample",
+  });
+  const otherId = comparison.result!.runId!;
+  await waitForBuild(async () => expect((await api.run(workspaceId, otherId)).frame).toBeDefined());
+
+  await save(PLUGIN_HOME, 1, "{");
+  await waitForBuild(async () => expect((await activity(PLUGIN_HOME)).draft?.status).toBe("failed"));
+  expect(JSON.stringify(await activity(PLUGIN_HOME))).not.toContain(first.runId);
+  await expect(api.run(PLUGIN_HOME, first.runId)).rejects.toThrow();
+  const prior = await activity(workspaceId);
+  expect(prior.draft).toMatchObject({ revision: 2, previewRevision: 1, runId: first.runId });
+  expect(prior.run?.frame).toEqual(first.frame);
+  const toggle = (run: PluginRun) => {
+    const frame = run.frame!;
+    const node = frame.root.kind === "panel" && frame.root.children[0];
+    if (!node || node.kind !== "toggle") throw Error("missing_toggle");
+    return { instance: run.runId, generation: frame.generation, revision: frame.revision, event: node.event };
+  };
+  expect((await client.command("plugin.input", { workspaceId, ...toggle(first), value: true })).status).toBe(
+    "accepted",
+  );
+  await waitForBuild(async () => expect((await activity(workspaceId)).run?.frame?.revision).toBe(2));
+  const current = (await activity(workspaceId)).run!;
+  await save(PLUGIN_HOME, 2, reviewSource("Tests", 2));
+  await waitForBuild(async () => expect((await activity(PLUGIN_HOME)).draft?.previewRevision).toBe(3));
+  const replacement = (await activity(PLUGIN_HOME)).run!;
+  const root = replacement.frame!.root;
+  expect(root.kind === "panel" && root.children[0]).toMatchObject({ kind: "toggle", checked: false });
+  const input = { workspaceId: PLUGIN_HOME, ...toggle(replacement), value: true };
+  expect((await client.command("plugin.input", input)).status).toBe("accepted");
+  await waitForBuild(async () => expect((await activity(PLUGIN_HOME)).run?.frame?.revision).toBe(2));
+  const updated = (await activity(PLUGIN_HOME)).run!.frame!.root;
+  expect(updated.kind === "panel" && updated.children[0]).toMatchObject({ kind: "toggle", checked: true });
+  expect((await client.command("plugin.input", input)).error?.code).toBe("stale_frame");
+  expect(JSON.stringify(await activity(workspaceId))).not.toContain(replacement.runId);
+  expect((await client.command("plugin.input", { workspaceId, ...toggle(current), value: false })).error?.code).toBe(
+    "stale_frame",
+  );
+  expect((await api.run(workspaceId, otherId)).frame).toBeDefined();
+}, 45000);
+
+it("keeps a private text draft from another workspace only after its own default sample", async () => {
+  const { workspaceId, client, api } = await fixture({
+    pluginScripts: {
+      runtime: "quickjs-wasm-v1",
+      async execute({ input }) {
+        return { kind: "result", value: input };
+      },
+    },
+  });
+  const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Echo" })).result!.draftId!;
+  const { blobId } = await api.upload(
+    workspaceId,
+    draftId,
+    `import { defineAction, schema } from "ramulus";
+export const meta = {title:"Echo",uses:[]};
+export const echo = defineAction({id:"echo",uses:[],input:schema.string(),output:schema.string(),run(_ctx,text){return text}});`,
+  );
+  await client.command("plugin.draft.checkpoint", {
+    workspaceId,
+    draftId,
+    baseRevision: 0,
+    files: [{ path: "echo.ts", blobId }],
+    deletes: [],
+  });
+  await waitForBuild(async () => expect((await api.draft(workspaceId, draftId)).status).toBe("ready"));
+  const original = await api.draftActivity(workspaceId, draftId);
+  const local = await api.draftActivity(PLUGIN_HOME, draftId);
+  expect(local.run).toBeNull();
+  expect(local.draft?.quickKeep).toBe(true);
+  expect(local.draft?.runId).toBeUndefined();
+  const scope = { workspaceId: PLUGIN_HOME, draftId, revision: 1 };
+  const keep = (runId: string) =>
+    client.command("plugin.keep", { ...scope, digest: local.draft!.previewDigest!, actionId: "echo", runId });
+  expect((await keep(original.run!.runId)).status).toBe("rejected");
+  const sample = async (options: { input?: string; actionId?: string } = {}) => {
+    const accepted = await client.command("plugin.preview.start", { ...scope, mode: "sample", ...options });
+    expect(accepted.status).toBe("accepted");
+    const runId = accepted.result!.runId!;
+    await waitForBuild(async () => expect((await api.run(PLUGIN_HOME, runId)).status).toBe("succeeded"));
+    return runId;
+  };
+  // An explicit comparison remains a comparison even with identical input.
+  expect((await keep(await sample({ input: String(original.run!.sampleInput) }))).status).toBe("rejected");
+  expect((await keep(await sample({ actionId: "echo" }))).status).toBe("rejected");
+  const stopped = await sample();
+  expect((await client.command("plugin.preview.stop", { workspaceId: PLUGIN_HOME, runId: stopped })).status).toBe(
+    "accepted",
+  );
+  expect((await keep(stopped)).status).toBe("rejected");
+  const runId = await sample();
+  expect((await api.draft(workspaceId, draftId)).runId).toBe(original.run!.runId);
+  expect((await api.draft(PLUGIN_HOME, draftId)).runId).toBeUndefined();
+  expect((await keep(runId)).status).toBe("accepted");
+  expect((await keep(runId)).status).toBe("rejected");
+  expect((await api.draftActivity(workspaceId, draftId)).installation?.installationId).toBe(draftId);
+}, 45000);
+
+it("retains only the originating workspace sample receipt on cancellation and interrupted rebuild", async () => {
+  let blocked: AbortSignal | undefined;
+  let pause = false;
+  const f = await fixture({
+    pluginScripts: {
+      runtime: "quickjs-wasm-v1",
+      async execute({ input, signal }) {
+        if (pause) {
+          blocked = signal;
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          signal.throwIfAborted();
+        }
+        return { kind: "result", value: input };
+      },
+    },
+  });
+  const { workspaceId, client, api } = f;
+  const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Echo" })).result!.draftId!;
+  const source = `import { defineAction, schema } from "ramulus";
+export const meta = {title:"Echo",uses:[]};
+export const echo = defineAction({id:"echo",uses:[],input:schema.string(),output:schema.string(),run(_ctx,text){return text}});`;
+  const { blobId } = await api.upload(workspaceId, draftId, source);
+  const scope = { workspaceId: PLUGIN_HOME, draftId };
+  const checkpoint = { draftId, files: [{ path: "echo.ts", blobId }], deletes: [] };
+  const activity = () => api.draftActivity(workspaceId, draftId);
+  await client.command("plugin.draft.checkpoint", { workspaceId, ...checkpoint, baseRevision: 0 });
+  await waitForBuild(async () => expect((await activity()).draft?.status).toBe("ready"));
+  const first = (await activity()).run!;
+  pause = true;
+  await client.command("plugin.draft.checkpoint", { ...checkpoint, workspaceId: PLUGIN_HOME, baseRevision: 1 });
+  await waitForBuild(async () => expect(blocked?.aborted).toBe(false));
+  expect((await activity()).run?.result).toEqual(first.result);
+  expect((await client.command("plugin.draft.cancel", { ...scope, revision: 2 })).status).toBe("accepted");
+  expect(blocked?.aborted).toBe(true);
+  expect((await activity()).draft).toMatchObject({ status: "cancelled", runId: first.runId });
+  expect((await client.command("plugin.draft.retry", { ...scope, revision: 2 })).status).toBe("accepted");
+  await waitForBuild(async () => expect(blocked?.aborted).toBe(false));
+  await f.restart();
+  expect(blocked?.aborted).toBe(true);
+  const now = Date.now() + 60 * 86400_000;
+  f.host.repo.write(() => f.host.repo.plugins.collectRuns(now, now - 30 * 86400_000, new Set()));
+  expect(await activity()).toMatchObject({
+    draft: { revision: 2, status: "interrupted", previewRevision: 1, runId: first.runId },
+    run: { runId: first.runId, diagnostic: { code: "stale_frame" } },
+  });
+  expect(JSON.stringify(await api.draftActivity(PLUGIN_HOME, draftId))).not.toContain(first.runId);
+  const resume = { draftId, revision: 1, mode: "sample" as const, resumeRunId: first.runId };
+  expect((await client.command("plugin.preview.start", { ...resume, workspaceId: PLUGIN_HOME })).status).toBe(
+    "rejected",
+  );
+  pause = false;
+  const fresh = await client.command("plugin.preview.start", { ...resume, workspaceId });
+  expect(fresh.status).toBe("accepted");
+  await waitForBuild(async () => expect((await activity()).run?.result).toEqual(first.result));
+  expect((await activity()).draft?.runId).toBe(fresh.result!.runId);
+  expect((await api.draft(PLUGIN_HOME, draftId)).runId).toBeUndefined();
+}, 45000);
 
 it("keeps the last successful sample, its toggle and selected digest across a failed build and repair", async () => {
   const { workspaceId, client, api } = await fixture({ pluginScripts: reviewRuntime() });
@@ -2142,6 +2913,7 @@ it("delivers author activity and a safe interactive sample beyond a turn without
   });
   expect(deleted.status).toBe("accepted");
   expect((await load()).draft).toBeNull();
+  expect((await api.details(workspaceId, draftId)).authoring).toBeUndefined();
   expect((await api.list(workspaceId)).items.find((i) => i.installationId === draftId)).toMatchObject({
     status: "active",
     digest,
@@ -2239,17 +3011,33 @@ it("persists only observed phases and file counts and removes them with the draf
   expect((await activity()).buildHistory).toEqual(timeline);
 }, 20000);
 
-async function installedScriptFixture() {
+async function installedScriptFixture(conversation: boolean | "delegated" = false) {
   const f = await fixture({
     pluginScripts: { runtime: "quickjs-wasm-v1", execute: async () => ({ kind: "result", value: 1 }) },
   });
   const { client, api, workspaceId } = f;
-  const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Saved review" })).result!
+  const parent = conversation === "delegated" ? await f.agent("ask") : undefined;
+  if (parent) await f.adapter.waitForSend(1);
+  const agent = conversation ? await f.agent("ask") : undefined;
+  const author = agent ?? client;
+  if (parent && agent) {
+    const turn = await f.adapter.waitForSend(2);
+    const send = await parent.command("agent.send", {
+      agentId: agent.agentId,
+      mode: "queue",
+      text: "Build the plugin",
+      mentions: [],
+    });
+    expect(send.status).toBe("accepted");
+    turn.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(turn.sent).toHaveLength(2), { timeout: 5000 });
+  }
+  const draftId = (await author.command("plugin.draft.create", { workspaceId, title: "Saved review" })).result!
     .draftId!;
   const source =
     'import {defineAction,schema} from "ramulus"; export const meta={title:"Saved review",uses:[]}; export const count=defineAction({id:"count",uses:[],input:schema.object({}),output:schema.integer(),run(){return 1}});';
-  const { blobId } = await api.upload(workspaceId, draftId, source);
-  await client.command("plugin.draft.checkpoint", {
+  const { blobId } = await author.plugins!.upload(workspaceId, draftId, source);
+  await author.command("plugin.draft.checkpoint", {
     workspaceId,
     draftId,
     baseRevision: 0,
@@ -2262,7 +3050,7 @@ async function installedScriptFixture() {
   const digest = (await api.draft(workspaceId, draftId)).previewDigest!;
   const approve = async (expectedGeneration: number, restore = false) => {
     const scope = { workspaceId, digest, expectedGeneration };
-    const proposal = await client.command("plugin.propose", {
+    const proposal = await author.command("plugin.propose", {
       workspaceId,
       draftId,
       revision: 1,
@@ -2280,6 +3068,321 @@ async function installedScriptFixture() {
   expect((await approve(0)).status).toBe("accepted");
   return Object.assign(f, { installationId: draftId, approve });
 }
+
+it("resumes draft compilation on the same Host after leaving safe mode", async () => {
+  const { client, api, workspaceId, installationId: draftId } = await installedScriptFixture();
+  for (const enabled of [true, false]) {
+    const result = await client.command("plugin.safeMode", {
+      workspaceId: enabled ? workspaceId : PLUGIN_HOME,
+      enabled,
+      expectedRevision: enabled ? 0 : 1,
+    });
+    expect(result.status).toBe("accepted");
+  }
+  const source =
+    'import {defineAction,schema} from "ramulus"; export const meta={title:"Resumed",uses:[]}; export const count=defineAction({id:"count",uses:[],input:schema.object({}),output:schema.integer(),run(){return 2}});';
+  const { blobId } = await api.upload(PLUGIN_HOME, draftId, source);
+  const checkpoint = await client.command("plugin.draft.checkpoint", {
+    workspaceId: PLUGIN_HOME,
+    draftId,
+    baseRevision: 1,
+    files: [{ path: "plugin.ts", blobId }],
+    deletes: [],
+  });
+  expect(checkpoint.status).toBe("accepted");
+  await vi.waitFor(
+    async () => expect(await api.draft(workspaceId, draftId)).toMatchObject({ revision: 2, status: "ready" }),
+    { timeout: 15000 },
+  );
+}, 30000);
+
+it("shares one Host installation across projects while keeping runs, grants and real data scoped", async () => {
+  const { client, api, host, workspaceId, installationId, git, agent, restart } = await installedScriptFixture();
+  const path = join(dirname(git), "second");
+  mkdirSync(path);
+  const other = (await client.command("workspace.add", { projectId: null, path, name: "other" })).result!.workspaceId!;
+  expect(other).not.toBe(workspaceId);
+  const get = async (workspace: string) =>
+    (await api.list(workspace)).items.find((i) => i.installationId === installationId);
+  for (const workspace of [workspaceId, other, PLUGIN_HOME]) {
+    expect(await get(workspace)).toMatchObject({ workspaceId: workspace, generation: 1, status: "active" });
+    expect((await api.drafts(workspace)).items.map((item) => item.draftId)).toEqual([installationId]);
+  }
+  expect((await api.draft(other, installationId)).runId).toBeUndefined();
+  expect(host.repo.plugins.records("installation").filter((r) => r.id === installationId)).toHaveLength(1);
+  const args = { workspaceId: other, installationId, generation: 1, actionId: "count", input: {}, resourceRefs: [] };
+  const invoked = await client.command("plugin.invoke", args);
+  expect(invoked.status).toBe("accepted");
+  const run = invoked.result!.runId!;
+  await vi.waitFor(async () => expect((await api.run(other, run)).status).toBe("succeeded"));
+  await expect(api.run(workspaceId, run)).rejects.toThrow();
+  expect((await client.command("plugin.invoke", { ...args, workspaceId: PLUGIN_HOME })).status).toBe("rejected");
+  const caller = await agent("ask");
+  await expect(caller.plugins!.list(PLUGIN_HOME)).rejects.toThrow();
+  const shared = async () =>
+    (await caller.plugins!.list(workspaceId)).items.some((item) => item.installationId === installationId);
+  expect(await shared()).toBe(false);
+  const action = await api.describe(workspaceId, installationId, "count");
+  const grant = await client.command("plugin.tool.access", {
+    workspaceId,
+    installationId,
+    actionId: "count",
+    agentId: caller.agentId,
+    enabled: true,
+    expectedGeneration: 1,
+    digest: action.installation.digest,
+    binding: action.toolAccess!.binding,
+  });
+  expect(grant.status).toBe("accepted");
+  expect(await shared()).toBe(true);
+  const pin = (workspaceId: string, pinned: boolean) =>
+    client.command("plugin.pin", { workspaceId, installationId, expectedGeneration: 1, pinned });
+  const beforePin = (await api.list(workspaceId)).seq;
+  expect((await pin(other, true)).result?.generation).toBe("1");
+  expect(await get(workspaceId)).toMatchObject({ pinned: true, generation: 1, status: "active" });
+  expect(await shared()).toBe(true);
+  expect((await pin(PLUGIN_HOME, true)).result?.generation).toBe("1");
+  expect((await api.changes(workspaceId, beforePin)).events).toMatchObject([
+    { type: "plugin.installation.changed", workspaceId, resourceId: installationId, revision: 1 },
+  ]);
+  expect((await pin(PLUGIN_HOME, false)).result?.generation).toBe("1");
+  expect((await get(other))?.pinned).toBeFalsy();
+  expect(await shared()).toBe(true);
+  const cursor = (await api.list(workspaceId)).seq;
+  const observed: string[] = [];
+  const unwatch = host.pluginService.subscribe((scope) => observed.push(scope));
+  expect(
+    (await client.command("plugin.disable", { workspaceId: other, installationId, expectedGeneration: 1 })).status,
+  ).toBe("accepted");
+  unwatch();
+  expect(observed).toContain(PLUGIN_HOME);
+  const revoked = (await caller.plugins!.changes(workspaceId, cursor)).events;
+  expect(revoked).toMatchObject([
+    { type: "plugin.access.changed", resourceId: installationId, revision: 2, workspaceId, status: "revoked" },
+  ]);
+  expect(host.repo.plugins.changes(other, `agent:${caller.agentId}`, cursor).events).toEqual([]);
+  expect(host.repo.plugins.changes(workspaceId, "agent:unrelated", cursor).events).toEqual([]);
+  expect(await shared()).toBe(false);
+  expect((await api.changes(workspaceId, cursor)).events).toContainEqual(
+    expect.objectContaining({
+      type: "plugin.installation.changed",
+      workspaceId,
+      resourceId: installationId,
+      status: "disabled",
+    }),
+  );
+  expect((await client.command("plugin.invoke", { ...args, workspaceId })).error?.code).toBe("generation_conflict");
+  expect(
+    (await client.command("plugin.enable", { workspaceId: PLUGIN_HOME, installationId, expectedGeneration: 1 })).error
+      ?.code,
+  ).toBe("generation_conflict");
+  expect(
+    (await client.command("plugin.safeMode", { workspaceId: PLUGIN_HOME, expectedRevision: 0, enabled: true })).status,
+  ).toBe("accepted");
+  await restart();
+  for (const workspace of [workspaceId, other, PLUGIN_HOME]) {
+    expect(await get(workspace)).toMatchObject({ generation: 2, status: "disabled" });
+    expect((await api.list(workspace)).safeMode?.enabled).toBe(true);
+  }
+});
+
+it.each([true, false])(
+  "counts usage across archived projects and respects global uninstall and reinstall choices (delete=%s)",
+  async (deleteData) => {
+    const f = await installedScriptFixture();
+    const { host, installationId, api, client, workspaceId } = f;
+    const key = {
+      installation: installationId,
+      subject: "local-operator",
+      key: "view.1.count.open",
+      workspace: workspaceId,
+    };
+    const other = { ...key, workspace: "archived" };
+    host.repo.write(() => {
+      host.repo.plugins.setState(key, 0, "true");
+      host.repo.plugins.setState(other, 0, "false");
+    });
+    const bytes =
+      host.repo.plugins.dataBytes(workspaceId, installationId) +
+      host.repo.plugins.dataBytes(other.workspace, installationId);
+    expect(bytes).toBeGreaterThan(0);
+    expect((await api.details(PLUGIN_HOME, installationId)).storedBytes).toBe(bytes);
+    const receipt = await client.command("plugin.uninstall", {
+      workspaceId: PLUGIN_HOME,
+      installationId,
+      expectedGeneration: 1,
+      deleteData,
+    });
+    expect(receipt.status).toBe("accepted");
+    await f.restart();
+    expect(f.host.repo.plugins.totalDataBytes(installationId)).toBe(deleteData ? 0 : bytes);
+    if (!deleteData) {
+      expect((await api.list(workspaceId)).retained).toContainEqual(
+        expect.objectContaining({ installationId, storedBytes: bytes }),
+      );
+      expect((await f.approve(2)).error?.code).toBe("consent_expired");
+      expect(
+        (
+          await client.command("plugin.data.delete", {
+            workspaceId: PLUGIN_HOME,
+            installationId,
+            expectedGeneration: 2,
+          })
+        ).status,
+      ).toBe("accepted");
+      expect(f.host.repo.plugins.totalDataBytes(installationId)).toBe(0);
+      expect(
+        (await client.command("plugin.draft.delete", { workspaceId, draftId: installationId, revision: 1 })).status,
+      ).toBe("accepted");
+    }
+  },
+);
+
+it("protects saved data when a global installation's conversation is unreachable here", async () => {
+  const f = await installedScriptFixture(true);
+  const { api, client, installationId, workspaceId, git } = f;
+  const path = join(dirname(git), "second");
+  mkdirSync(path);
+  const other = (await client.command("workspace.add", { projectId: null, path, name: "other" })).result!.workspaceId!;
+  const key = { installation: installationId, subject: "local-operator", key: "view.1.count.open", workspace: other };
+  f.host.repo.write(() => f.host.repo.plugins.setState(key, 0, "true"));
+  const request = { installationId, expectedGeneration: 1, deleteData: false };
+  for (const location of [other, PLUGIN_HOME]) {
+    expect((await api.details(location, installationId)).authoring).toBeUndefined();
+    expect((await client.command("plugin.uninstall", { ...request, workspaceId: location })).error?.code).toBe(
+      "retained_draft_required",
+    );
+  }
+  await f.restart();
+  const info = await api.details(workspaceId, installationId);
+  expect(info.installation.status).toBe("active");
+  expect(info.authoring?.agentId).toBeTruthy();
+  expect(info.storedBytes).toBeGreaterThan(0);
+  expect((await client.command("plugin.uninstall", { ...request, workspaceId })).status).toBe("accepted");
+  expect((await api.list(workspaceId)).retained).toMatchObject([
+    { installationId, reinstall: { agentId: info.authoring?.agentId, latestRevision: 1 } },
+  ]);
+}, 30000);
+
+it.each([true, "delegated"] as const)(
+  "recovers only the retained original after its conversation project is deleted (%s)",
+  async (conversation) => {
+    const f = await installedScriptFixture(conversation);
+    const { api, client, installationId, workspaceId, git } = f;
+    const projectId = f.host.repo.workspace(workspaceId)!.projectId!;
+    const agentId = (await api.details(workspaceId, installationId)).authoring!.agentId!;
+    const author = f.currentAgent(agentId);
+    if (conversation === "delegated")
+      expect(f.host.repo.plugins.record(workspaceId, "draftScope", installationId)?.data).toMatch(/^[a-f0-9]{64}$/);
+    const sibling = (await author.command("plugin.draft.create", { workspaceId, title: "Saved review" })).result!
+      .draftId!;
+    const path = join(dirname(git), "surviving");
+    mkdirSync(path);
+    const other = (await client.command("workspace.add", { projectId: null, path, name: "Surviving" })).result!
+      .workspaceId!;
+    const key = { installation: installationId, subject: "local-operator", key: "view.1.count.open", workspace: other };
+    f.host.repo.write(() => f.host.repo.plugins.setState(key, 0, "42"));
+    const uninstall = { workspaceId, installationId, expectedGeneration: 1, deleteData: false };
+    const database = f.host.repo.db.name;
+    const beforeRemoval = join(dirname(git), "before-retaining.db");
+    if (conversation === "delegated") await f.host.repo.db.backup(beforeRemoval);
+    expect((await client.command("plugin.uninstall", uninstall)).status).toBe("accepted");
+    if (conversation === "delegated") await f.restart(() => copyFileSync(beforeRemoval, database));
+    const original = () => api.draftActivity(PLUGIN_HOME, installationId, undefined, agentId);
+    await expect(original()).rejects.toThrow();
+    await expect(api.draft(other, installationId)).rejects.toThrow();
+    expect((await api.list(other)).retained?.[0]?.reinstall).toBeUndefined();
+    expect((await client.command("project.delete", { projectId, removeWorktrees: false })).status).toBe("accepted");
+    expect(f.host.repo.agent(agentId)).toBeFalsy();
+    await f.restart();
+    expect((await api.list(PLUGIN_HOME)).retained).toMatchObject([
+      { installationId, generation: 2, reinstall: { agentId, latestRevision: 1 } },
+    ]);
+    const item = await original();
+    expect(item.draft).toMatchObject({ draftId: installationId, status: "ready" });
+    expect(item.run).toBeNull();
+    expect(item.installation).toBeNull();
+    await expect(api.conversationDrafts(PLUGIN_HOME, agentId)).rejects.toThrow();
+    await expect(api.draftActivity(PLUGIN_HOME, sibling, undefined, agentId)).rejects.toThrow();
+    await expect(api.draft(PLUGIN_HOME, sibling)).rejects.toThrow();
+    await expect(api.draftActivity(PLUGIN_HOME, installationId, undefined, "wrong-agent")).rejects.toThrow();
+    const peer = f.browser().api;
+    expect((await peer.list(PLUGIN_HOME)).retained).toBeUndefined();
+    await expect(peer.draftActivity(PLUGIN_HOME, installationId, undefined, agentId)).rejects.toThrow();
+    await expect(peer.draft(PLUGIN_HOME, installationId)).rejects.toThrow();
+    const digest = item.draft!.previewDigest!;
+    const scope = { workspaceId: PLUGIN_HOME, digest, expectedGeneration: 2 };
+    const proposal = await client.command("plugin.propose", {
+      workspaceId: PLUGIN_HOME,
+      draftId: installationId,
+      revision: 1,
+      digest,
+      requestedActions: ["count"],
+    });
+    const proposalId = proposal.result!.proposalId!;
+    expect((await client.command("plugin.prepare", { ...scope, proposalId })).error?.code).toBe("consent_expired");
+    const prepared = await client.command("plugin.prepare", { ...scope, proposalId, retainedData: "restore" });
+    expect(prepared.status).toBe("accepted");
+    expect(
+      (await client.command("plugin.activate", { ...scope, operationId: prepared.result!.operationId! })).status,
+    ).toBe("accepted");
+    await f.restart();
+    expect((await original()).installation).toMatchObject({ installationId, generation: 3, status: "active" });
+    expect((await api.details(other, installationId)).authoring?.agentId).toBe(agentId);
+    expect(f.host.repo.plugins.state(key)?.value).toBe("42");
+    expect(f.host.repo.plugins.state({ ...key, workspace: PLUGIN_HOME })).toBeNull();
+    expect(
+      (await client.command("plugin.uninstall", { ...uninstall, workspaceId: PLUGIN_HOME, expectedGeneration: 3 }))
+        .status,
+    ).toBe("accepted");
+    expect(
+      (await client.command("plugin.data.delete", { workspaceId: PLUGIN_HOME, installationId, expectedGeneration: 4 }))
+        .status,
+    ).toBe("accepted");
+    await expect(original()).rejects.toThrow();
+    expect(f.host.repo.plugins.state(key)).toBeNull();
+  },
+  30000,
+);
+
+it("keeps the original draft reachable while any workspace has retained data", async () => {
+  const f = await installedScriptFixture();
+  const { api, client, installationId, workspaceId } = f;
+  const identity = { workspaceId: PLUGIN_HOME, installationId };
+  const draft = { workspaceId, draftId: installationId, revision: 1 };
+  const key = {
+    installation: installationId,
+    subject: "local-operator",
+    key: "view.1.count.open",
+    workspace: "archived",
+  };
+  f.host.repo.write(() => f.host.repo.plugins.setState(key, 0, "true"));
+  const uninstall = await client.command("plugin.uninstall", { ...identity, expectedGeneration: 1, deleteData: false });
+  expect(uninstall.status).toBe("accepted");
+  expect((await client.command("plugin.draft.delete", draft)).error?.code).toBe("retained_data_exists");
+  await f.restart();
+  for (const workspace of [workspaceId, PLUGIN_HOME]) {
+    expect((await api.list(workspace)).retained).toMatchObject([
+      { installationId, generation: 2, reinstall: { latestRevision: 1 } },
+    ]);
+  }
+  expect((await f.approve(2, true)).status).toBe("accepted");
+  expect((await api.list(workspaceId)).retained).toBeUndefined();
+  expect(f.host.repo.plugins.totalDataBytes(installationId)).toBeGreaterThan(0);
+  expect((await client.command("plugin.draft.delete", draft)).status).toBe("accepted");
+  const request = { ...identity, expectedGeneration: 3 };
+  expect((await client.command("plugin.uninstall", { ...request, deleteData: false })).error?.code).toBe(
+    "retained_draft_required",
+  );
+  await f.restart();
+  expect((await api.details(workspaceId, installationId)).installation).toMatchObject({
+    status: "active",
+    generation: 3,
+  });
+  expect(f.host.repo.plugins.totalDataBytes(installationId)).toBeGreaterThan(0);
+  expect((await client.command("plugin.uninstall", { ...request, deleteData: true })).status).toBe("accepted");
+  expect(f.host.repo.plugins.totalDataBytes(installationId)).toBe(0);
+});
 
 it("replays a deletion before serving an old Host backup and locks only the affected installation on an ambiguous restore", async () => {
   const { client, api, workspaceId, host, git, restart, installationId } = await installedScriptFixture();
@@ -2469,7 +3572,7 @@ export const count=defineAction({id:"count",uses:[],input:schema.object({}),outp
       installation: { generation: 2, status: "quarantined" },
     });
     expect((await api.drafts(workspaceId)).items[0]?.status).toBe("interrupted");
-    expect((await api.details(workspaceId, draftId)).authoring).toEqual({ draftId });
+    expect((await api.details(workspaceId, draftId)).authoring).toMatchObject({ draftId, latestRevision: 1 });
     expect((await client.command("plugin.draft.retry", { ...scope, revision: 1 })).status).toBe("accepted");
     await ready();
     const repaired = await api.draftActivity(workspaceId, draftId);
@@ -2540,7 +3643,13 @@ async function recoveryFixture(options: Partial<HostOptions> = {}) {
   const execute = vi.fn<PluginScriptRuntime["execute"]>(async () => ({ kind: "result", value: 2 }));
   const scripts: PluginScriptRuntime = { runtime: "quickjs-wasm-v1", execute };
   const f = await fixture({ ...options, pluginScripts: scripts });
-  const reporter = { id: "agent:assistant", kind: "agent" as const, session: "turn", readOnly: false };
+  const reporter = {
+    id: "agent:assistant",
+    kind: "agent" as const,
+    channel: "cli" as const,
+    session: "turn",
+    readOnly: false,
+  };
   const { host, workspaceId } = f;
   const { repo } = host;
   const actor = { id: "local-operator", kind: "operator" as const, readOnly: false, session: "local-operator" };
@@ -2567,6 +3676,7 @@ async function recoveryFixture(options: Partial<HostOptions> = {}) {
       disabled?: boolean;
       grant?: boolean;
       extra?: boolean;
+      text?: boolean;
       damage?: "missing" | "altered";
       state?: ScriptPlan["state"];
       subjects?: string[];
@@ -2576,8 +3686,8 @@ async function recoveryFixture(options: Partial<HostOptions> = {}) {
     const action = (id: string) =>
       PluginAction.parse({
         id,
-        input: { kind: "object", properties: {} },
-        output: { kind: "integer" },
+        input: options.text ? { kind: "string", maxBytes: 64 } : { kind: "object", properties: {} },
+        output: options.text ? { kind: "string" } : { kind: "integer" },
         effects: ["read"],
         uses: options.state ? ["state.read"] : [],
         optionalUses: [],
@@ -2629,13 +3739,36 @@ async function recoveryFixture(options: Partial<HostOptions> = {}) {
   return Object.assign(f, { execute, seed, reporter, catalog });
 }
 
+it("keeps disabled installations manageable with damaged credit or permission metadata", async () => {
+  const { host, seed, workspaceId, api } = await recoveryFixture();
+  const id = "damaged-metadata";
+  seed(id, 1, { disabled: true });
+  const record = host.repo.plugins.record(workspaceId, "installation", id)!;
+  const pkg = record.data as { script: ScriptPlan };
+  expect((await api.details(workspaceId, id)).actionAccess).toEqual([{ id: "count", required: [], optional: [] }]);
+  for (const credit of [
+    { authorCredit: { kind: "author", repository: "public/repo", adapted: false, privatePath: "hidden" } },
+    { communityCredit: { provenance: { kind: "registry", attribution: "Incomplete" }, adapted: "invalid" } },
+  ]) {
+    const script = { ...pkg.script, actions: pkg.script.actions.map((a) => ({ ...a, optionalUses: null })) };
+    host.repo.write(() => host.repo.plugins.saveRecord({ ...record, data: { ...pkg, ...credit, script } }));
+    const detail = await api.details(workspaceId, id);
+    expect(detail.installation.status).toBe("disabled");
+    expect(detail.installation.sourceCredit).toBeUndefined();
+    expect(detail.retainedCredit).toBeUndefined();
+    expect(detail.actionAccess).toBeUndefined();
+  }
+}, 30000);
+
 it("ignores revoked reports and cannot substitute an Agent for an expired approving session", async () => {
-  const { host, workspaceId, catalog, reporter, seed, execute } = await recoveryFixture();
+  const { host, workspaceId, catalog, reporter, seed, execute, agent } = await recoveryFixture();
+  reporter.id = `agent:${(await agent("ask")).agentId}`;
   const subjects = ["browser:expired", reporter.id];
   for (const id of ["at-start", "while-running"]) {
     seed(id, 1, { subjects });
     seed(id, 2, { subjects, ...(id === "at-start" ? { damage: "altered" as const } : {}) });
   }
+  expect(catalog.find(reporter, "unrelated-workspace", "while-running")).toBeUndefined();
   const original = catalog.lookup(reporter, workspaceId, "while-running");
   const inactive = { ...reporter, session: "prior-turn" };
   host.repo.write(() => {
@@ -2708,12 +3841,21 @@ it("reviews independent storage keys against live writes and preserves both vers
   const approval = { workspaceId, expectedGeneration: 1, digest };
   const params = { ...approval, proposalId, acceptStateKeys: true as const };
   expect((await client.command("plugin.prepare", params)).error?.code).toBe("consent_expired");
+  const elsewhere = { ...field("pages"), workspace: "archived-project" };
+  repo.write(() => repo.plugins.setState(elsewhere, 0, "23"));
+  expect((await client.command("plugin.prepare", { ...params, stateReview: change.review })).error?.code).toBe(
+    "state_conflict",
+  );
+  const acrossProjects = (await read()).stateChange!.review;
+  expect(acrossProjects).not.toBe(change.review);
+  expect((await api.details(workspaceId, draftId)).privateState?.pages).toBe(1);
   set("progress", 1, "10");
   expect((await client.command("plugin.prepare", { ...params, stateReview: change.review })).error?.code).toBe(
     "state_conflict",
   );
   const stateReview = (await read()).stateChange!.review;
   expect(stateReview).not.toBe(change.review);
+  expect(stateReview).not.toBe(acrossProjects);
   const op = await client.command("plugin.prepare", { ...params, stateReview });
   expect(op.status).toBe("accepted");
   expect((await client.command("plugin.activate", { ...approval, operationId: op.result!.operationId! })).status).toBe(
@@ -2743,7 +3885,11 @@ it("checks active private bytes on reopen, restores only a compatible version an
   const id = "restore-on-start";
   const good = seed(id, 1, { grant: true });
   seed(id, 2, { damage: "altered" });
-  seed(id, 3, { damage: "missing" });
+  seed(id, 3, { pinned: true, damage: "missing" });
+  expect(
+    (await client.command("plugin.pin", { workspaceId, installationId: id, expectedGeneration: 3, pinned: false }))
+      .result?.generation,
+  ).toBe("3");
   seed("fixed", 1);
   seed("fixed", 2, { pinned: true, damage: "missing" });
   seed("off", 1, { disabled: true, damage: "missing" });
@@ -2754,6 +3900,7 @@ it("checks active private bytes on reopen, restores only a compatible version an
   await restart();
   const details = await api.details(workspaceId, id);
   expect(details.installation).toMatchObject({ generation: 4, digest: good, status: "active", restoredGeneration: 1 });
+  expect(details.installation.pinned).toBeFalsy();
   expect(details.agents).toEqual([]);
   expect(details.history).toEqual([]);
   const items = (await api.list(workspaceId)).items;
@@ -2899,7 +4046,7 @@ it("isolates damaged activation records without losing another recovery candidat
       const key = id === "partial" ? "partial.2" : "no-proof.3";
       const result = host.repo.db
         .stmt("UPDATE plugin_records SET data='{' WHERE workspace=? AND kind='activation' AND id=?")
-        .run(workspaceId, key);
+        .run(PLUGIN_HOME, key);
       expect(result.changes).toBe(1);
     });
   }
@@ -2967,6 +4114,86 @@ it("counts guest budgets but never pool pressure, missing isolation or Host dead
   });
 }, 30000);
 
+it("recovers installed text tools only after consecutive guest failures without recording private trials", async () => {
+  const { seed, host, workspaceId, api, execute, restart } = await recoveryFixture();
+  const installationId = "text-recovery";
+  const old = seed(installationId, 1, { text: true });
+  const digest = seed(installationId, 2, { text: true });
+  const request = {
+    installationId,
+    generation: 2,
+    digest,
+    safetyRevision: 0,
+    actionId: "count",
+    input: "private selection",
+  };
+  const { seq } = await api.list(workspaceId);
+  const trial = () => api.textTrial(workspaceId, request);
+  const health = () => host.repo.plugins.record(workspaceId, "health", installationId)?.data;
+  const fail = async (error: Error) => {
+    execute.mockRejectedValueOnce(error);
+    await expect(trial()).rejects.toThrow();
+  };
+  await fail(new Error("invalid_output"));
+  await fail(new ScriptBudgetError("quota_exceeded"));
+  expect(health()).toMatchObject({ digest, failures: 2 });
+  for (const reason of ["isolation_unavailable", "interrupted", "runner_timeout", "quota_exceeded"])
+    await fail(new Error(reason));
+  await expect(api.textTrial(workspaceId, { ...request, input: "a".repeat(65) })).rejects.toThrow();
+  const cancel = new AbortController();
+  execute.mockImplementationOnce(async () => {
+    cancel.abort();
+    throw new ScriptBudgetError("runner_timeout");
+  });
+  await expect(host.pluginService.textTrial("local-operator", workspaceId, request, cancel.signal)).rejects.toThrow();
+  expect(cancel.signal.aborted).toBe(true);
+  expect(health()).toMatchObject({ digest, failures: 2 });
+  execute.mockResolvedValueOnce({ kind: "result", value: "private result" });
+  expect((await trial()).result).toBe("private result");
+  expect(health()).toMatchObject({ digest, failures: 0 });
+  await fail(new Error("health_failed"));
+  execute.mockResolvedValueOnce({ kind: "result", value: 42 });
+  await expect(trial()).rejects.toThrow();
+  expect(health()).toMatchObject({ digest, failures: 2 });
+  await fail(new ScriptBudgetError("runner_timeout"));
+  const { events } = await api.changes(workspaceId, seq);
+  expect(host.repo.plugins.records("run", workspaceId)).toHaveLength(0);
+  expect(events.some((e) => e.type === "plugin.run.changed")).toBe(false);
+  expect(JSON.stringify(events)).not.toContain("private selection");
+  expect(JSON.stringify(events)).not.toContain("private result");
+  await restart();
+  expect((await api.details(workspaceId, installationId)).installation).toMatchObject({
+    generation: 3,
+    status: "active",
+    digest: old,
+    restoredGeneration: 1,
+  });
+  await expect(trial()).rejects.toThrow();
+}, 30000);
+
+it("respects a pin set while a failing invocation is still running", async () => {
+  const { host, workspaceId, catalog, seed, client, api } = await recoveryFixture();
+  const actor = { id: "local-operator", kind: "operator" as const, readOnly: false, session: "local-operator" };
+  const installationId = "late-pin";
+  const first = seed(installationId, 1);
+  const digest = seed(installationId, 2);
+  const running = catalog.lookup(actor, workspaceId, installationId);
+  const scope = { workspaceId, installationId, expectedGeneration: 2 };
+  expect((await client.command("plugin.pin", { ...scope, pinned: true })).result?.generation).toBe("2");
+  expect((await client.command("plugin.rollback", { ...scope, generation: 1, digest: first })).error?.code).toBe(
+    "generation_conflict",
+  );
+  host.repo.write(() => {
+    for (let i = 0; i < 3; i++) expect(catalog.report(actor, running, false)).toBe(i === 2);
+  });
+  expect((await api.details(workspaceId, installationId)).installation).toMatchObject({
+    generation: 3,
+    status: "quarantined",
+    pinned: true,
+    digest,
+  });
+}, 30000);
+
 it("recovers only once after three consecutive package failures, keeping current state and grants", async () => {
   const recovery = await recoveryFixture();
   const { host, workspaceId, api, restart, seed, catalog } = recovery;
@@ -3000,7 +4227,7 @@ it("recovers only once after three consecutive package failures, keeping current
   expect(recovery.host.repo.plugins.state(state)?.value).toBe("true");
 }, 30000);
 
-it("preserves a real rollback across a hundred setting changes and closes the history on uninstall", async () => {
+it("preserves a real rollback across a hundred status changes and closes the history on uninstall", async () => {
   const { client, api, workspaceId, restart } = await fixture({ pluginScripts: reviewRuntime() });
   const { draftId } = (await client.command("plugin.draft.create", { workspaceId, title: "Long history" })).result!;
   const installationId = draftId!;
@@ -3031,15 +4258,8 @@ it("preserves a real rollback across a hundred setting changes and closes the hi
   const first = await change(1, 0);
   const second = await change(2, 1);
   for (let generation = 2; generation < 104; generation++) {
-    expect(
-      (
-        await client.command("plugin.pin", {
-          ...identity,
-          expectedGeneration: generation,
-          pinned: generation % 2 === 0,
-        })
-      ).status,
-    ).toBe("accepted");
+    const command = generation % 2 === 0 ? "plugin.disable" : "plugin.enable";
+    expect((await client.command(command, { ...identity, expectedGeneration: generation })).status).toBe("accepted");
   }
   await restart();
   const current = await api.details(workspaceId, installationId);
@@ -3193,6 +4413,8 @@ it("drains only admitted reads across hot updates and retires their callbacks im
   };
   try {
     await (await prepare(0))();
+    const automation = async () => (await api.details(workspaceId, draftId)).automation;
+    expect(await automation()).toEqual({ actionIds: ["count"], scheduleSuccess: true, turnEnd: true });
     const activate = await prepare(1);
     const { agentId } = await agent("ask");
     const review = () =>
@@ -3254,6 +4476,15 @@ it("drains only admitted reads across hot updates and retires their callbacks im
     const removed = await invoke(2);
     await vi.waitFor(() => expect(pending).toHaveLength(2));
     await narrow();
+    expect((await automation())?.actionIds).toEqual([]);
+    const [paused] = await api.turnHooks(workspaceId);
+    expect(paused).toMatchObject({ status: "paused", generation: 1 });
+    const revoked = await client.command("plugin.hook.revoke", {
+      workspaceId,
+      authorizationId: paused!.authorizationId,
+    });
+    expect(revoked.status).toBe("accepted");
+    expect(await automation()).toBeUndefined();
     expect(pending[1]!.signal.aborted).toBe(true);
     pending[1]!.finish();
     expect((await run(removed)).status).toBe("cancelled");
@@ -3349,6 +4580,12 @@ it("keeps a browser-originated draft sample after the Agent finishes until its b
   });
   const read = () => api.activity(workspaceId, author.agentId);
   await vi.waitFor(async () => expect((await read()).run?.frame?.revision).toBe(1), { timeout: 8000 });
+  const peer = browser().api;
+  const runId = (await read()).run!.runId;
+  expect((await peer.run(workspaceId, runId)).frame?.revision).toBe(1);
+  expect((await peer.changes(workspaceId, 0)).events.map((e) => e.resourceId)).toEqual(
+    expect.arrayContaining([draftId, runId]),
+  );
   host.agentAccess.revokeSession(author.agentId);
   const frame = (await read()).run?.frame;
   expect(frame?.revision).toBe(1);
@@ -3698,6 +4935,238 @@ it.runIf(supportsDarwinRuntime())(
   30000,
 );
 
+// Exercise the Host's real build commit, view leases and approvals without
+// depending on the platform compiler or executing the page program.
+async function pageFixture(browser = false, page: unknown = "independent-page-code", workspaceData = false) {
+  const { host, workspaceId } = await fixture();
+  const { repo } = host;
+  const owner = browser ? "browser:page-owner" : "local-operator";
+  const actor: PluginActor = {
+    id: owner,
+    kind: "operator" as const,
+    session: "first",
+    readOnly: false,
+    ...(browser ? { browserSession: "page-owner" } : {}),
+  };
+  const peer = { id: "browser:second", kind: "operator" as const, session: "second", readOnly: false };
+  let now = Date.now();
+  let includePage = true;
+  const service = new PluginService({
+    hostId: "host",
+    dataEpoch: "epoch",
+    repo,
+    resolve: (id) => (id === owner ? actor : id === peer.id ? peer : null),
+    watchAgent: () => () => {},
+    watchBrowser: () => () => {},
+    readChanges: async () => [],
+    now: () => now,
+    async build() {
+      const program = JSON.stringify({ page, modules: ["other-module-code"] });
+      const uses = workspaceData ? ["workspace.changes.read"] : [];
+      const empty = { kind: "object", properties: {} };
+      const script: ScriptPlan = {
+        view: true,
+        runtime: "quickjs-wasm-v1",
+        programDigest: digestOf(program),
+        flagKeys: ["remember"],
+        actions: [
+          PluginAction.parse({
+            id: "open",
+            input: empty,
+            output: empty,
+            effects: ["read"],
+            uses,
+            optionalUses: [],
+            slots: ["workspace.panel"],
+            examples: [],
+            entries: [{ kind: "script", id: "private-script", path: "plugin.tsx", export: "default", requires: uses }],
+          }),
+        ],
+      };
+      return { ok: true, script, program, digest: digestOf(JSON.stringify(script)), lockDigest: digestOf("lock") };
+    },
+    scripts: {
+      runtime: "quickjs-wasm-v1",
+      async execute({ event }) {
+        return {
+          kind: "view",
+          expected: "page",
+          flags: { remember: !!event },
+          root: {
+            kind: "panel",
+            title: "Sample",
+            key: "root",
+            children: [
+              { kind: "input", label: "Note", value: "", key: "note", event: "note" },
+              {
+                kind: "stack",
+                key: "pages",
+                children: [
+                  {
+                    kind: "webView",
+                    key: "table",
+                    title: "Table",
+                    columns: ["A"],
+                    rows: [[1]],
+                    ...(includePage ? { program: "page.tsx" as const } : {}),
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      },
+    },
+  });
+  cleanups.push(async () => service.close());
+  let counter = 0;
+  const apply = (type: PluginCommand["type"], params: object) => {
+    const cmd = PluginCommand.parse({ type, commandId: `page-cmd-${++counter}`, workspaceId, ...params });
+    const result = repo.write(() => service.apply(owner, cmd));
+    if (typeof result === "function") throw Error("unexpected staged command");
+    return result;
+  };
+  const draftId = apply("plugin.draft.create", { title: "Page" }).draftId!;
+  const files = ["plugin.tsx", "page.tsx"].map((path) => ({
+    path,
+    ...service.upload(owner, workspaceId, draftId, path),
+  }));
+  apply("plugin.draft.checkpoint", { draftId, files, deletes: [], baseRevision: 0 });
+  const draft = () => service.draft(owner, workspaceId, draftId);
+  await vi.waitFor(() => expect(draft().status).toBe("ready"));
+  const { runId, previewDigest: digest } = draft();
+  const read = (id = runId!, revision = 1) => service.pageProgram(owner, workspaceId, id, 1, revision);
+  const install = () => {
+    const proposal = apply("plugin.propose", { draftId, revision: 1, digest, requestedActions: ["open"] });
+    const scope = { digest, expectedGeneration: 0 };
+    const prepared = apply("plugin.prepare", { ...scope, proposalId: proposal.proposalId });
+    apply("plugin.activate", { ...scope, operationId: prepared.operationId });
+  };
+  const open = async () => {
+    const { runId, viewLease } = apply("plugin.invoke", {
+      installationId: draftId,
+      actionId: "open",
+      generation: 1,
+      input: {},
+    });
+    await vi.waitFor(() => expect(service.run(owner, workspaceId, runId!).status).toBe("succeeded"));
+    return { runId: runId!, viewLease };
+  };
+  return {
+    read,
+    install,
+    open,
+    apply,
+    actor,
+    owner,
+    peer,
+    repo,
+    workspaceId,
+    draftId,
+    service,
+    sample: runId!,
+    expire: () => {
+      now += 300000;
+    },
+    omitProgram: () => {
+      includePage = false;
+    },
+  };
+}
+
+it.each([false, true])(
+  "serves only the page program to the original live sample operator (browser %s)",
+  async (browser) => {
+    const { service, owner, peer, workspaceId, sample, read, actor, expire, repo } = await pageFixture(browser);
+    expect(service.support().features).toContain("web-program");
+    expect(read()).toEqual({ code: "independent-page-code" });
+    expect(
+      JSON.stringify([
+        service.run(owner, workspaceId, sample),
+        service.changes(owner, workspaceId, 0),
+        repo.plugins.records("run"),
+      ]),
+    ).not.toMatch(/independent-page-code|other-module-code/);
+    expect(() => service.pageProgram(peer.id, workspaceId, sample, 1, 1)).toThrow();
+    expect(() => service.pageProgram(owner, PLUGIN_HOME, sample, 1, 1)).toThrow();
+    expect(() => service.pageProgram(owner, workspaceId, sample, 2, 1)).toThrow();
+    expect(() => read(sample, 2)).toThrow();
+    actor.session = "replacement";
+    expect(() => read()).toThrow();
+    actor.session = "first";
+    actor.readOnly = true;
+    expect(() => read()).toThrow();
+    actor.readOnly = false;
+    actor.deviceGrant = "paired-device";
+    expect(() => read()).toThrow();
+    delete actor.deviceGrant;
+    expect(read()).toEqual({ code: "independent-page-code" });
+    expire();
+    expect(() => read()).toThrow();
+  },
+);
+
+it("never serves an installed page after private input, saved flags, release or disable", async () => {
+  const { install, open, read, apply, service, owner, workspaceId, draftId } = await pageFixture();
+  install();
+  const initial = await open();
+  expect(read(initial.runId)).toEqual({ code: "independent-page-code" });
+  apply("plugin.view.release", { runId: initial.runId, lease: initial.viewLease });
+  expect(() => read(initial.runId)).toThrow();
+  const { runId } = await open();
+  const frame = () => service.run(owner, workspaceId, runId).frame!;
+  const root = frame().root;
+  const field = root.kind === "panel" && root.children[0];
+  if (!field || field.kind !== "input") throw Error("missing input");
+  apply("plugin.input", { instance: runId, generation: 1, revision: 1, event: field.event, value: "private" });
+  expect(() => read(runId)).toThrow();
+  await vi.waitFor(() => expect(frame().revision).toBe(2));
+  expect(frame().offlinePage).toBeUndefined();
+  expect(() => read(runId, 2)).toThrow();
+  const reopened = await open();
+  expect(() => read(reopened.runId)).toThrow();
+  expect(read()).toEqual({ code: "independent-page-code" });
+  apply("plugin.disable", { installationId: draftId, expectedGeneration: 1 });
+  expect(() => read()).toThrow();
+});
+
+it("refuses unrelated tables, modified artifacts and a withdrawn source even with a live sample", async () => {
+  const { repo, workspaceId, read, draftId, install, open, omitProgram } = await pageFixture();
+  install();
+  const { runId } = await open();
+  expect(read(runId)).toEqual({ code: "independent-page-code" });
+  omitProgram();
+  const other = await open();
+  expect(() => read(other.runId)).toThrow();
+  const program = repo.plugins.records("program", workspaceId)[0]!;
+  repo.write(() => repo.plugins.saveRecord({ ...program, data: JSON.stringify({ page: "edited" }) }));
+  expect(() => read(runId)).toThrow();
+  repo.write(() => repo.plugins.saveRecord(program));
+  expect(read(runId)).toEqual({ code: "independent-page-code" });
+  repo.write(() => repo.plugins.eraseRecord(workspaceId, "source", `${draftId}.${digestOf("page.tsx")}`));
+  expect(() => read(runId)).toThrow();
+});
+
+it("keeps real workspace runs out of a page and revokes the sample when access changes", async () => {
+  const { read, install, open, actor, service, owner, workspaceId } = await pageFixture(false, "sample-page", true);
+  expect(read()).toEqual({ code: "sample-page" });
+  install();
+  const { runId } = await open();
+  expect(service.run(owner, workspaceId, runId).mode).toBe("read");
+  expect(() => read(runId)).toThrow();
+  actor.capabilities = [];
+  expect(() => read()).toThrow();
+});
+
+it.each([
+  ["missing", null],
+  ["empty", ""],
+  ["oversized", "图".repeat(22000)],
+])("rejects %s page bytes", async (_, page) => {
+  const { read } = await pageFixture(false, page);
+  expect(() => read()).toThrow();
+});
+
 it.runIf(supportsDarwinRuntime())(
   "runs private TSX through drafts, opaque callbacks, approvals, the SDK and a restarted Host",
   async () => {
@@ -3719,7 +5188,10 @@ it.runIf(supportsDarwinRuntime())(
       );
       return api.draft(workspaceId, draftId);
     };
-    const first = await save(0, privateView);
+    const withPage = privateView
+      .replace("Panel,Toggle", "Panel,WebView,Toggle")
+      .replace("</Panel>", '<WebView title="Overview" columns={["Tests"]} rows={[[String(filter.value)]]}/></Panel>');
+    const first = await save(0, withPage);
     expect(first).toMatchObject({ status: "ready", previewAction: "open", scriptActions: ["open", "count"] });
     const children = async (runId: string, revision: number) => {
       const load = () => api.run(workspaceId, runId);
@@ -3752,15 +5224,19 @@ it.runIf(supportsDarwinRuntime())(
     };
     expect(await input(0, 1, true)).toEqual([36, 29, 14, 7]);
     expect(await input(1, 2)).toEqual([29, 14]);
+    expect((await api.run(workspaceId, firstId)).frame?.offlinePage).toBe(true);
     expect(await input(2, 3, "any")).toEqual([36, 29, 14, 7]);
+    expect((await api.run(workspaceId, firstId)).frame?.offlinePage).toBeUndefined();
     expect(await input(3, 4, "main")).toEqual([29, 14]);
     expect(await input(0, 5, true)).toEqual([36, 29, 14, 7]);
-    const broken = await save(1, privateView.slice(0, -18));
+    expect((await api.run(workspaceId, firstId)).frame?.offlinePage).toBeUndefined();
+    const broken = await save(1, withPage.slice(0, -18));
     expect(broken).toMatchObject({ status: "failed", previewRevision: 1, runId: firstId });
     expect(await values(firstId, 6)).toEqual([36, 29, 14, 7]);
-    const next = await save(2, privateView.replace("rows.map", "rows.slice(0,2).map"));
+    const next = await save(2, withPage.replace("rows.map", "rows.slice(0,2).map"));
     expect(next).toMatchObject({ status: "ready", previewRevision: 3 });
     expect(await values(next.runId!, 1)).toEqual([36, 29]);
+    expect((await api.run(workspaceId, next.runId!)).frame?.offlinePage).toBeUndefined();
     expect((await api.run(workspaceId, firstId)).diagnostic?.code).toBe("stale_frame");
     const preview = { ...scope, revision: 3, mode: "sample" as const, actionId: "count" };
     for (const staged of [true, false]) {
@@ -4067,6 +5543,9 @@ it.runIf(supportsDarwinRuntime()).each(["model", "agent", "optional model", "opt
     ).rejects.toBeTruthy();
     await expect(
       api.reviewModel(workspaceId, { ...first, instruction: "Review\npassword = reject-this" }),
+    ).rejects.toBeTruthy();
+    await expect(
+      api.reviewModel(workspaceId, { ...first, instruction: "Explain confine-test-account" }),
     ).rejects.toBeTruthy();
     expect(calls).toBe(0);
     await expect(api.reviewModel(workspaceId, { ...first, model: "other/route" })).rejects.toBeTruthy();
@@ -4470,9 +5949,11 @@ it.runIf(supportsDarwinRuntime())(
   async () => {
     const runtime = createDarwinScriptRuntime();
     const { client, api, workspaceId, restart } = await fixture({ pluginScripts: runtime });
-    expect((await api.capabilities()).features).toEqual(expect.arrayContaining(["view-uses", "tsx-children"]));
+    expect((await api.capabilities()).features).toEqual(
+      expect.arrayContaining(["view-uses", "tsx-children", "web-data-view"]),
+    );
     const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Review" })).result!.draftId!;
-    const source = `import { Panel, Meter, defineAction, schema, type Meta, type Context } from "ramulus";
+    const source = `import { Panel, Meter, ActionLink, defineAction, schema, type Meta, type Context } from "ramulus";
       import { size } from "./src/count.js";
       const uses = ["workspace.changes.read","workspace.files.read","task.run"] as const;
       const viewUses = ["workspace.changes.read"] as const;
@@ -4481,7 +5962,10 @@ it.runIf(supportsDarwinRuntime())(
         const {files} = await ctx.workspace.changes();
         const denied=await ctx.workspace.file().then(()=>false,()=>true);
         if(!denied)throw Error();
-        return <Panel title="Review"><Meter label="Count" value={size(files)} /></Panel>;
+        return <Panel title="Review">
+          <Meter label="Count" value={size(files)} />
+          <ActionLink label="Test" actionId="check" />
+        </Panel>;
       };
       export default render;
       const input=schema.object({});
@@ -4522,7 +6006,9 @@ it.runIf(supportsDarwinRuntime())(
         { id: "check", uses: ["workspace.files.read", "task.run"] },
       ],
     });
-    expect((await api.run(workspaceId, draft.runId!)).frame?.root).toMatchObject({ children: [{ value: 4 }] });
+    expect((await api.run(workspaceId, draft.runId!)).frame?.root).toMatchObject({
+      children: [{ value: 4 }, { kind: "actionLink", actionId: "check" }],
+    });
     const digest = draft.previewDigest!;
     const request = await client.command("plugin.propose", {
       workspaceId,
@@ -4550,13 +6036,36 @@ it.runIf(supportsDarwinRuntime())(
     const action = { workspaceId, installationId: draftId, generation: 1, input: {}, resourceRefs: [] };
     const opened = await client.command("plugin.invoke", { ...action, actionId: "open" });
     await vi.waitFor(
-      async () =>
-        expect((await api.run(workspaceId, opened.result!.runId!)).frame?.root).toMatchObject({
-          children: [{ value: 1 }],
-        }),
+      async () => {
+        const run = await api.run(workspaceId, opened.result!.runId!);
+        expect(run).toMatchObject({
+          status: "succeeded",
+          frame: { root: { children: [{ value: 1 }, { kind: "actionLink", actionId: "check" }] } },
+        });
+      },
       { timeout: 10000 },
     );
     expect((await client.command("plugin.invoke", { ...action, actionId: "check" })).status).toBe("rejected");
+    const propose = async (requestedActions: string[]) => {
+      const receipt = await client.command("plugin.propose", {
+        workspaceId,
+        draftId,
+        digest,
+        revision: 1,
+        requestedActions,
+      });
+      return api.proposal(workspaceId, receipt.result!.proposalId!);
+    };
+    expect((await propose(["open"])).changes).toEqual({ hasBaseline: true, actions: [], dependencies: [] });
+    const expanded = await propose(["open", "check"]);
+    expect(expanded.changes).toEqual({
+      hasBaseline: true,
+      actions: [{ id: "check", after: { required: ["workspace.files.read"], optional: ["task.run"] } }],
+      dependencies: [],
+    });
+    expect((await api.draftActivity(workspaceId, draftId)).proposal?.changes).toEqual(expanded.changes);
+    expect((await api.describe(workspaceId, draftId, "open")).installation.actions).toEqual(["open"]);
+    await expect(api.describe(workspaceId, draftId, "check")).rejects.toMatchObject({ code: "not_found" });
   },
   45000,
 );
@@ -4666,15 +6175,303 @@ export const length=defineAction({
   30000,
 );
 
+it.runIf(supportsDarwinRuntime())(
+  "runs an approved Bun request hook once, binds the selected lines and separately approves the model",
+  async () => {
+    const sent: string[] = [];
+    const account = {
+      id: "test",
+      revision: "a".repeat(64),
+      label: "Account",
+      recipient: "http://127.0.0.1:33221/v1/chat/completions",
+    };
+    const { api, client, workspaceId, identity, git, agent, browser, host, restart } = await testProject(
+      createDarwinScriptRuntime(),
+      true,
+      false,
+      () => ({
+        accounts: () => [account],
+        checkAccount: (current) => expect(current).toEqual(account),
+        safe: (text) => !text.includes("forbidden-output"),
+        routes: async () => ["review"],
+        send: async (input, _signal, beforeSend, onBytes) => {
+          beforeSend();
+          sent.push(input.content);
+          if (input.callbacks?.onUsage && !input.callbacks.onResponse) return { answer: "checked" };
+          onBytes(1);
+          onBytes(2);
+          onBytes(7);
+          if (input.callbacks?.onEvent) {
+            await vi.waitFor(() => expect(existsSync(progress)).toBe(true), { timeout: 2500 });
+          }
+          return { answer: "checked", usage: { inputTokens: 25, outputTokens: 4 } };
+        },
+      }),
+    );
+    const marker = join(git, "processed");
+    const responses = join(git, "responses");
+    const progress = join(git, "progress");
+    const counts = join(git, "counts");
+    const start = async () => {
+      const selection = await api.reviewSelection(workspaceId, { ...identity, path: "work.ts" });
+      const started = await client.command("plugin.invoke", {
+        workspaceId,
+        ...identity,
+        resourceRefs: [selection.handle],
+      });
+      expect(started.status).toBe("accepted");
+      const runId = started.result!.runId!;
+      await vi.waitFor(
+        async () => {
+          const current = await api.run(workspaceId, runId);
+          expect(current.model?.status, JSON.stringify([current.status, current.diagnostic])).toBe("available");
+        },
+        { timeout: 6500 },
+      );
+      return runId;
+    };
+    const trust = async (trusted: boolean) => {
+      const info = await api.describe(workspaceId, identity.installationId, "filter");
+      const receipt = await client.command("plugin.host.trust", {
+        workspaceId,
+        installationId: identity.installationId,
+        actionId: "filter",
+        digest: info.installation.digest,
+        expectedGeneration: 1,
+        binding: info.systemAccess!.binding,
+        trusted,
+        agents: [],
+      });
+      expect(receipt.status).toBe("accepted");
+    };
+    const review = async (runId: string) => {
+      const selection = await api.reviewModel(workspaceId, { kind: "selection", runId });
+      if (selection.kind !== "selection") throw Error();
+      const from = selection.diff.split("\n").findIndex((x) => x.startsWith("+export const privateSum")) + 1;
+      expect(selection.hooks).toEqual(["filter"]);
+      expect(selection.eventHooks).toEqual(["observe"]);
+      expect(selection.responseHooks).toEqual(["annotate", "invalid"]);
+      expect(selection.usageHooks).toEqual(["meter"]);
+      const input = {
+        kind: "review" as const,
+        runId,
+        accountId: account.id,
+        revision: account.revision,
+        model: "review",
+        instruction: "Check the staged line",
+        callbacks: { onEvent: "observe", onResponse: "annotate", onUsage: "meter" },
+        from,
+        to: from,
+        version: selection.version,
+        transform: { actionId: "filter", required: true },
+      };
+      await expect(
+        api.reviewModel(workspaceId, { ...input, transform: { ...input.transform, actionId: "echo" } }),
+      ).rejects.toBeTruthy();
+      const hook = await api.reviewModel(workspaceId, input);
+      if (hook.kind !== "hook") throw Error("missing hook");
+      const { handle, requestDigest } = hook;
+      return { input, hook, command: { workspaceId, runId, handle, requestDigest } };
+    };
+    const runId = await start();
+    expect(await api.reviewModel(workspaceId, { kind: "selection", runId })).not.toHaveProperty("hooks");
+    expect(await api.reviewModel(workspaceId, { kind: "selection", runId })).not.toHaveProperty("responseHooks");
+    expect(await api.reviewModel(workspaceId, { kind: "selection", runId })).not.toHaveProperty("eventHooks");
+    await trust(true);
+    const staleAccount = await review(runId);
+    account.revision = "c".repeat(64);
+    expect((await client.command("plugin.model.process", staleAccount.command)).error?.code).toBe("scope_changed");
+    expect(existsSync(marker)).toBe(false);
+    expect(sent).toEqual([]);
+    const older = await review(runId);
+    const { input, hook, command } = await review(runId);
+    expect(existsSync(marker)).toBe(false);
+    expect(sent).toEqual([]);
+    expect((await client.command("plugin.model.process", older.command)).status).toBe("rejected");
+    expect((await browser().client.command("plugin.model.process", command)).status).toBe("rejected");
+    await expect((await agent("ask")).command("plugin.model.process", command)).rejects.toBeTruthy();
+    expect((await client.command("plugin.model.send", command)).status).toBe("rejected");
+    const receipt = await client.command("plugin.model.process", command);
+    expect(receipt.status).toBe("accepted");
+    expect(await client.command("plugin.model.process", command, receipt.commandId)).toEqual(receipt);
+    expect((await client.command("plugin.model.process", command)).status).toBe("rejected");
+    const processed = { ...input, transform: { ...input.transform, hookRunId: receipt.result!.runId! } };
+    await vi.waitFor(
+      async () => {
+        const child = await api.run(workspaceId, processed.transform.hookRunId);
+        expect(child.status).toBe("succeeded");
+        expect(child.result).toBeUndefined();
+      },
+      { timeout: 4000 },
+    );
+    await expect(api.reviewModel(workspaceId, { ...processed, instruction: "Changed" })).rejects.toBeTruthy();
+    await expect(api.reviewModel(workspaceId, { ...processed, callbacks: { onUsage: "meter" } })).rejects.toBeTruthy();
+    await expect(
+      api.reviewModel(workspaceId, { ...processed, callbacks: { onResponse: "annotate", onUsage: "meter" } }),
+    ).rejects.toBeTruthy();
+    await expect(api.reviewModel(workspaceId, { ...processed, callbacks: { onEvent: "meter" } })).rejects.toBeTruthy();
+    await expect(
+      api.reviewModel(workspaceId, { ...processed, callbacks: { onResponse: "meter" } }),
+    ).rejects.toBeTruthy();
+    const message = await api.reviewModel(workspaceId, processed);
+    if (message.kind !== "review") throw Error("missing message");
+    expect(message.callbacks).toMatchObject({ ...input.callbacks, binding: hook.binding, principal: hook.principal });
+    expect(existsSync(responses)).toBe(false);
+    expect(existsSync(progress)).toBe(false);
+    expect(existsSync(counts)).toBe(false);
+    expect(readFileSync(marker, "utf8")).toBe(`${hook.excerpt}\n`);
+    expect(message.content).toBe(`${input.instruction}\n\n${hook.excerpt.replace("privateSum", "processedSum")}`);
+    expect(sent).toEqual([]);
+    const send = { workspaceId, runId, handle: message.handle, requestDigest: message.requestDigest };
+    const sentOnce = await client.command("plugin.model.send", send);
+    expect(sentOnce.status).toBe("accepted");
+    expect(await client.command("plugin.model.send", send, sentOnce.commandId)).toEqual(sentOnce);
+    await vi.waitFor(
+      async () =>
+        expect((await api.run(workspaceId, runId)).model).toMatchObject({
+          status: "received",
+          answer: "Reviewed: checked",
+          originalAnswer: "checked",
+          eventHook: "delivered",
+          responseHook: "applied",
+          usageHook: "delivered",
+        }),
+      { timeout: 6000 },
+    );
+    expect(readFileSync(responses, "utf8")).toBe("checked\n");
+    const stored = host.repo.plugins.record(workspaceId, "run", runId)?.data;
+    expect(stored).toMatchObject({ model: { eventHook: "delivered" } });
+    const reports = () =>
+      readFileSync(progress, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+    expect(reports()).toEqual([
+      { receivedBytes: 1, updates: 1 },
+      { receivedBytes: 7, updates: 3 },
+    ]);
+    expect(stored).toMatchObject({ model: { status: "completed", responseHook: "applied", usageHook: "delivered" } });
+    expect(JSON.stringify(host.repo.plugins.records("run", workspaceId))).not.toMatch(
+      /privateSum|processedSum|checked|Check the staged line/,
+    );
+    expect(JSON.parse(readFileSync(counts, "utf8"))).toEqual({ status: "completed", inputTokens: 25, outputTokens: 4 });
+    await vi.waitFor(() => expect(sent).toEqual([message.content]));
+    const next = await review(await start());
+    // The synthetic hook returns blank text for a hunk header. Only an
+    // optional transformation can offer the original for human review.
+    for (const required of [true, false]) {
+      const header = { ...next.input, from: 1, to: 1, transform: { actionId: "filter", required } };
+      const approval = await api.reviewModel(workspaceId, header);
+      if (approval.kind !== "hook") throw Error("missing hook");
+      const started = await client.command("plugin.model.process", {
+        workspaceId,
+        runId: header.runId,
+        handle: approval.handle,
+        requestDigest: approval.requestDigest,
+      });
+      const replay = { ...header, transform: { ...header.transform, hookRunId: started.result!.runId! } };
+      const result = api.reviewModel(workspaceId, replay);
+      if (required) await expect(result).rejects.toBeTruthy();
+      else
+        expect(await result).toMatchObject({
+          kind: "review",
+          transform: { status: "skipped", excerpt: approval.excerpt },
+        });
+      await expect(api.reviewModel(workspaceId, replay)).rejects.toBeTruthy();
+      expect(sent).toEqual([message.content]);
+    }
+    const refreshed = await review(next.input.runId);
+    const more = await client.command("plugin.model.process", refreshed.command);
+    const check = { ...next.input, transform: { ...next.input.transform, hookRunId: more.result!.runId! } };
+    const last = await api.reviewModel(workspaceId, check);
+    if (last.kind !== "review") throw Error("missing approval");
+    await trust(false);
+    const stale = await client.command("plugin.model.send", {
+      ...next.command,
+      handle: last.handle,
+      requestDigest: last.requestDigest,
+    });
+    expect(stale.status).toBe("rejected");
+    await expect(api.reviewModel(workspaceId, check)).rejects.toBeTruthy();
+    expect(sent).toEqual([message.content]);
+    expect(readFileSync(responses, "utf8")).toBe("checked\n");
+    await trust(true);
+    const fallback = (await review(await start())).input;
+    const withoutRequest = {
+      ...fallback,
+      transform: undefined,
+      callbacks: { onResponse: "invalid", onUsage: "meter" },
+    };
+    const lastMessage = await api.reviewModel(workspaceId, withoutRequest);
+    if (lastMessage.kind !== "review") throw Error("missing callback review");
+    const post = await client.command("plugin.model.send", {
+      workspaceId,
+      runId: fallback.runId,
+      handle: lastMessage.handle,
+      requestDigest: lastMessage.requestDigest,
+    });
+    expect(post.status).toBe("accepted");
+    await vi.waitFor(
+      async () =>
+        expect((await api.run(workspaceId, fallback.runId)).model).toMatchObject({
+          status: "received",
+          answer: "checked",
+          responseHook: "skipped",
+          usageHook: "dropped",
+        }),
+      { timeout: 6000 },
+    );
+    expect(sent).toEqual([message.content, lastMessage.content]);
+    const countOnly = (await review(await start())).input;
+    const noUsage = await api.reviewModel(workspaceId, {
+      ...countOnly,
+      transform: undefined,
+      callbacks: { onUsage: "meter" },
+    });
+    if (noUsage.kind !== "review") throw Error("missing callback review");
+    const noCounts = await client.command("plugin.model.send", {
+      workspaceId,
+      runId: countOnly.runId,
+      handle: noUsage.handle,
+      requestDigest: noUsage.requestDigest,
+    });
+    expect(noCounts.status).toBe("accepted");
+    await vi.waitFor(
+      async () => {
+        const result = (await api.run(workspaceId, countOnly.runId)).model;
+        expect(result).toMatchObject({ status: "received", answer: "checked", usageHook: "unavailable" });
+        expect(result).not.toHaveProperty("originalAnswer");
+        expect(result).not.toHaveProperty("usage");
+      },
+      { timeout: 6000 },
+    );
+    await restart();
+    const recovered = (await api.run(workspaceId, runId)).model;
+    expect(recovered).toMatchObject({ eventHook: "delivered" });
+    expect(reports()).toHaveLength(2);
+    expect(recovered).toMatchObject({ status: "completed", responseHook: "applied", usageHook: "delivered" });
+    expect(recovered).not.toHaveProperty("originalAnswer");
+    expect(recovered).not.toHaveProperty("answer");
+    expect(sent).toEqual([message.content, lastMessage.content, noUsage.content]);
+    expect(readFileSync(responses, "utf8")).toBe("checked\n");
+    expect(JSON.parse(readFileSync(counts, "utf8"))).toEqual({ status: "completed", inputTokens: 25, outputTokens: 4 });
+  },
+  45000,
+);
+
 async function testProject(
   runtime = createDarwinScriptRuntime(),
   withModel: boolean | PiReview = false,
   optional = false,
+  requestHook?: NonNullable<HostOptions["pluginModels"]>,
 ) {
   const project = await fixture({
     pluginScripts: runtime,
     ...(withModel
       ? { pluginModels: (vault) => createMagpieReviews(vault, typeof withModel === "object" ? withModel : undefined) }
+      : {}),
+    ...(requestHook
+      ? { pluginModels: requestHook, pluginBun: await (await import("../../plugins/bun-runtime.ts")).prepareBun() }
       : {}),
   });
   const { client, api, workspaceId, git } = project;
@@ -4706,12 +6503,48 @@ export const broken=defineAction({id:"broken",uses:[],input:schema.string(),outp
  run(_,s){if(s.includes("privateSum")) throw Error("no result");return s}});`
         : "")
     : stagedCheckSource;
-  const { blobId } = await api.upload(workspaceId, draftId!, source);
+  const entry = requestHook
+    ? source
+        .replace("{defineAction,schema}", "{defineAction,defineHost,schema}")
+        .replace('title:"Staged checks",uses:[', 'title:"Staged checks",uses:["host.full",') +
+      `export const host=defineHost({tools:{
+      filter:{input:schema.string(),output:schema.string(),sample:"approved",onRequest:true},
+      observe:{input:schema.object({receivedBytes:schema.integer(),updates:schema.integer()}),output:schema.boolean(),sample:true,onEvent:true},
+      annotate:{input:schema.string(),output:schema.string(),sample:"example",onResponse:true},
+      invalid:{input:schema.string(),output:schema.string(),sample:"example",onResponse:true},
+      meter:{input:schema.object({status:schema.string(),inputTokens:schema.optional(schema.integer()),outputTokens:schema.integer()}),output:schema.boolean(),sample:true,onUsage:true},
+      echo:{input:schema.string(),output:schema.string(),sample:"demo"}
+    }},()=>import("./host"));`
+    : source;
+  const { blobId } = await api.upload(workspaceId, draftId!, entry);
+  const files = [{ path: "plugin.ts", blobId }];
+  if (requestHook) {
+    const factory = `import {appendFileSync} from "node:fs";
+      import {join} from "node:path";
+      export default async function start({directory}:{directory:string}) {
+        return {tools:{async filter(input:string){
+          appendFileSync(join(directory,"processed"),input+"\\n");
+          if (input.startsWith("@@")) return " ";
+          return input.replaceAll("privateSum","processedSum");
+        },async observe(counts:unknown){
+          appendFileSync(join(directory,"progress"),JSON.stringify(counts)+"\\n");
+          return true;
+        },async annotate(text:string){
+          appendFileSync(join(directory,"responses"),text+"\\n");
+          return "Reviewed: "+text;
+        },async invalid(){return "forbidden-output"},
+        async meter(counts:unknown){
+          appendFileSync(join(directory,"counts"),JSON.stringify(counts)+"\\n");
+          return true;
+        },async echo(input:string){return input}}};
+      }`;
+    files.push({ path: "host.ts", blobId: (await api.upload(workspaceId, draftId!, factory)).blobId });
+  }
   await client.command("plugin.draft.checkpoint", {
     workspaceId,
     draftId: draftId!,
     baseRevision: 0,
-    files: [{ path: "plugin.ts", blobId }],
+    files,
     deletes: [],
   });
   await vi.waitFor(async () => expect(await api.draft(workspaceId, draftId!)).toMatchObject({ status: "ready" }), {
@@ -4726,7 +6559,11 @@ export const broken=defineAction({id:"broken",uses:[],input:schema.string(),outp
     draftId: draftId!,
     revision: 1,
     digest,
-    requestedActions: withModel === true && !optional ? ["review", "redact", "broken"] : ["review"],
+    requestedActions: requestHook
+      ? ["review", "redact", "broken", "filter", "echo", "observe", "annotate", "invalid", "meter"]
+      : withModel === true && !optional
+        ? ["review", "redact", "broken"]
+        : ["review"],
   });
   const activation = { workspaceId, digest, expectedGeneration: 0 };
   const operation = await client.command("plugin.prepare", { ...activation, proposalId: proposal.result!.proposalId! });
@@ -5019,7 +6856,23 @@ it("collects superseded checkpoints while protecting live approvals, previews an
   await checkpoint(34);
   await vi.waitFor(async () => expect((await load()).status).toBe("ready"), { timeout: 12000 });
   await restart();
-  expect((await api.revision(workspaceId, draftId, 1, "plugin.tsx")).source).toContain("Keep 1");
+  const source = await api.revision(workspaceId, draftId, 1, "plugin.tsx");
+  expect(source.source).toContain("Keep 1");
+  const original = sourceDigest(source.files);
+  expect((await api.draftActivity(workspaceId, draftId)).installedRevision).toBe(1);
+  expect((await api.details(PLUGIN_HOME, draftId)).authoring).toEqual({
+    draftId,
+    latestRevision: 34,
+    installed: { revision: 1, sourceDigest: original },
+  });
+  const copy = await client.command("plugin.draft.fork", {
+    workspaceId: PLUGIN_HOME,
+    draftId,
+    revision: 1,
+    title: "From installed",
+    installed: { expectedGeneration: 1, digest, sourceDigest: original },
+  });
+  expect(copy.result).toMatchObject({ revision: "1", sourceDigest: original });
   expect((await api.describe(workspaceId, draftId, "open")).installation.digest).toBe(digest);
 }, 30000);
 
@@ -5050,7 +6903,13 @@ it("ages settled metadata in bounded batches without dropping pending effects, a
     store.saveRun(record("effect"), start);
     store.saveRun(record("preview"), start);
     store.saveRecord({ kind: "effect", owner, workspace, id: "ticket", data: { runId: "effect", status: "unknown" } });
-    store.saveRecord({ kind: "draft", owner, workspace, id: "installed", data: { runId: "preview" } });
+    store.saveRecord({
+      kind: "draft",
+      owner,
+      workspace,
+      id: "installed",
+      data: { workspaceId: workspace, runId: "preview" },
+    });
   });
   const collect = (at: number) => host.repo.write(() => store.collectRuns(at, at - 30 * day, new Set(["open"])));
   expect(collect(start + 30 * day - 1)).toBe(false);
@@ -5078,62 +6937,76 @@ it("ages settled metadata in bounded batches without dropping pending effects, a
   expect(get("open")).toBeTruthy();
 });
 
-it("reconciles interrupted writes on restart without replaying effects or reopening finished work", async () => {
-  const { api, host, workspaceId, restart } = await fixture();
-  const store = host.repo.plugins;
-  const owner = "local-operator";
-  host.repo.write(() => {
-    for (const [id, status] of [
-      ["settled", "applied"],
-      ["pending", "applying"],
-      ["denied", "declined"],
-    ] as const) {
-      store.saveRecord({
-        workspace: workspaceId,
-        owner,
-        kind: "run",
-        id,
-        data: {
-          runId: id,
-          workspaceId,
-          installationId: "draft",
-          actionId: "review",
-          generation: 1,
-          mode: "read",
-          status: id === "settled" ? "cancelled" : "running",
-          patchStatus: "applying",
-        },
-      });
-      store.saveRecord({
-        workspace: workspaceId,
-        owner,
-        kind: "effect",
-        id,
-        data: {
-          capability: "workspace.patch.apply",
-          runId: id,
-          status,
-        },
-      });
-    }
-    for (let i = 0; i < 400; i++)
-      store.saveRecord({
-        workspace: workspaceId,
-        owner,
-        kind: "run",
-        id: `finished-${i}`,
-        data: { status: "succeeded" },
-      });
-  });
-  expect(store.pending("run")).toHaveLength(3);
-  expect(store.pending("effect")).toHaveLength(1);
-  await restart();
-  expect(await api.run(workspaceId, "pending")).toMatchObject({ patchStatus: "unknown", status: "outcome_unknown" });
-  expect(await api.run(workspaceId, "denied")).toMatchObject({ patchStatus: "declined" });
-  expect(await api.run(workspaceId, "settled")).toMatchObject({ patchStatus: "applied", status: "cancelled" });
-  await restart();
-  expect(await api.run(workspaceId, "pending")).toMatchObject({ patchStatus: "unknown", status: "outcome_unknown" });
-});
+it.each(["workspace.patch.apply", "workspace.files.write", "git.stage"])(
+  "reconciles interrupted writes for %s on restart without replaying effects or reopening finished work",
+  async (capability) => {
+    const { api, host, workspaceId, restart } = await fixture();
+    const store = host.repo.plugins;
+    const owner = "local-operator";
+    host.repo.write(() => {
+      for (const [id, status] of [
+        ["settled", "applied"],
+        ["pending", "applying"],
+        ["denied", "declined"],
+      ] as const) {
+        store.saveRecord({
+          workspace: workspaceId,
+          owner,
+          kind: "run",
+          id,
+          data: {
+            runId: id,
+            workspaceId,
+            installationId: "draft",
+            actionId: "review",
+            generation: 1,
+            mode: "read",
+            status: id === "settled" ? "cancelled" : "running",
+            ...(capability === "git.stage" ? { patchTarget: "index" } : {}),
+            patchStatus: "applying",
+          },
+        });
+        store.saveRecord({
+          workspace: workspaceId,
+          owner,
+          kind: "effect",
+          id,
+          data: {
+            capability,
+            runId: id,
+            status,
+          },
+        });
+      }
+      if (capability === "git.stage") {
+        // A completed working-tree write is not proof that staging finished.
+        store.saveRecord({
+          workspace: workspaceId,
+          owner,
+          kind: "effect",
+          id: "already-written",
+          data: { capability: "workspace.patch.apply", runId: "pending", status: "applied" },
+        });
+      }
+      for (let i = 0; i < 400; i++)
+        store.saveRecord({
+          workspace: workspaceId,
+          owner,
+          kind: "run",
+          id: `finished-${i}`,
+          data: { status: "succeeded" },
+        });
+    });
+    expect(store.pending("run")).toHaveLength(3);
+    expect(store.pending("effect")).toHaveLength(1);
+    await restart();
+    expect(await api.run(workspaceId, "pending")).toMatchObject({ patchStatus: "unknown", status: "outcome_unknown" });
+    expect(await api.run(workspaceId, "denied")).toMatchObject({ patchStatus: "declined" });
+    expect(await api.run(workspaceId, "settled")).toMatchObject({ patchStatus: "applied", status: "cancelled" });
+    await restart();
+    expect(await api.run(workspaceId, "pending")).toMatchObject({ patchStatus: "unknown", status: "outcome_unknown" });
+  },
+);
 
 it("keeps an interrupted service lease unknown after Host restart", async () => {
   const { api, host, workspaceId, restart } = await fixture();
@@ -5249,8 +7122,10 @@ it.runIf(supportsDarwinRuntime())(
         ).status,
       ).toBe("accepted");
       await vi.waitFor(
-        async () =>
-          expect(await api.draft(workspaceId, draftId)).toMatchObject({ revision: baseRevision + 1, status: "ready" }),
+        async () => {
+          const draft = await api.draft(workspaceId, draftId);
+          expect(draft, draft.diagnostic?.code).toMatchObject({ revision: baseRevision + 1, status: "ready" });
+        },
         { timeout: 9000 },
       );
       return { revision: baseRevision + 1, digest: (await api.draft(workspaceId, draftId)).previewDigest! };
@@ -5409,7 +7284,11 @@ it.runIf(supportsDarwinRuntime())(
     expect(
       (await client.command("plugin.activate", { ...approval, operationId: operation.result!.operationId! })).status,
     ).toBe("accepted");
-    expect(await api.capabilities()).toMatchObject({ sdkMinor: 2, entries: ["builtin", "script"] });
+    expect(await api.capabilities()).toMatchObject({
+      sdkMinor: 2,
+      entries: ["builtin", "script", "toolRef"],
+      capabilities: expect.arrayContaining(["browser.session"]),
+    });
     expect((await api.list(workspaceId)).items).toHaveLength(2);
     const details = () => api.details(workspaceId, draftId);
     expect(await details()).toMatchObject({ storedBytes: 0, privateState: { visits: 0, show: true } });
@@ -5710,9 +7589,9 @@ export const count=defineAction({
 });`;
 
 const directoryTreeSource = `import {defineAction,schema} from "ramulus";
-export const meta={title:"Workspace tree",uses:["workspace.directory.read"]};
+export const meta={title:"Workspace tree",uses:["workspace.directory.read","workspace.files.watch"]};
 export const inspect=defineAction({
-  id:"inspect",uses:["workspace.directory.read"],input:schema.object({}),
+  id:"inspect",uses:["workspace.directory.read","workspace.files.watch"],input:schema.object({}),
   output:schema.object({found:schema.boolean(),count:schema.integer({min:0}),digest:schema.string()}),
   async run(ctx){
     const tree=await ctx.workspace.tree();
@@ -5773,6 +7652,24 @@ it.runIf(supportsDarwinRuntime())(
     expect(await api.run(workspaceId, invoke.result!.runId!)).toMatchObject({
       result: { found: true, digest: expect.stringMatching(/^W\/"tree-/) },
     });
+    expect((await api.capabilities()).capabilities).toContain("workspace.files.watch");
+    rmSync(join(git, "work.ts"));
+    const update = await client.command("plugin.invoke", {
+      workspaceId,
+      installationId: draftId,
+      generation: 1,
+      actionId: "inspect",
+      input: {},
+      resourceRefs: [],
+    });
+    await vi.waitFor(
+      async () =>
+        expect(await api.run(workspaceId, update.result!.runId!)).toMatchObject({
+          status: "succeeded",
+          result: { found: false },
+        }),
+      { timeout: 8000 },
+    );
   },
   35000,
 );
@@ -5937,10 +7834,10 @@ it.runIf(supportsDarwinRuntime())(
     const { client, api, workspaceId, host, git, agent, restart } = await fixture({
       pluginScripts: createDarwinScriptRuntime(),
     });
-    const source = selectedFileSource.replaceAll(
-      '"workspace.patch.propose"',
-      '"workspace.patch.propose","workspace.patch.apply"',
-    );
+    const source = selectedFileSource
+      .replaceAll('"workspace.patch.propose"', '"workspace.patch.propose","workspace.patch.apply"')
+      .replace('"workspace.patch.apply"]', '"workspace.patch.apply","git.stage"]')
+      .replace('id:"review",uses:', 'id:"review",optionalUses:["git.stage"],uses:');
     const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Apply suggestion" })).result!
       .draftId!;
     const { blobId } = await api.upload(workspaceId, draftId, source);
@@ -6017,19 +7914,160 @@ it.runIf(supportsDarwinRuntime())(
     unlinkSync(file);
     writeFileSync(file, original);
     const third = await propose();
+    expect((await client.command("plugin.git.stage", third)).status).toBe("rejected");
     const accepted = await client.command("plugin.patch.apply", third);
     expect((await client.command("plugin.patch.apply", third)).status).toBe("rejected");
     await wait(third.runId, "applied");
     expect(readFileSync(file, "utf8")).toBe(original.toUpperCase());
     expect(execFileSync("git", ["show", ":work.ts"], { cwd: git, encoding: "utf8" })).toBe(original);
     expect(await client.command("plugin.patch.apply", third, accepted.commandId)).toEqual(accepted);
+    const stage = (await api.run(workspaceId, third.runId)).suggestion?.stage;
+    expect(stage).toMatchObject({ head: null, branch: expect.any(String) });
+    const confirm = { ...third, handle: stage!.handle, requestDigest: stage!.requestDigest };
+    await expect(acting.command("plugin.git.stage", confirm)).rejects.toMatchObject({ code: "human_only" });
+    expect((await client.command("plugin.git.stage", third)).status).toBe("rejected");
+    expect((await client.command("plugin.patch.apply", confirm)).status).toBe("rejected");
+    const receipt = await client.command("plugin.git.stage", confirm);
+    expect(receipt.status).toBe("accepted");
+    expect((await client.command("plugin.git.stage", confirm)).status).toBe("rejected");
+    await vi.waitFor(
+      async () =>
+        expect(await api.run(workspaceId, third.runId)).toMatchObject({ patchStatus: "applied", patchTarget: "index" }),
+      { timeout: 6000 },
+    );
+    expect(execFileSync("git", ["show", ":work.ts"], { cwd: git, encoding: "utf8" })).toBe(original.toUpperCase());
     expect(JSON.stringify(host.repo.plugins.records("effect"))).not.toMatch(/work\.ts|one|two|ONE|TWO/);
     await restart();
-    expect((await api.run(workspaceId, third.runId)).patchStatus).toBe("applied");
+    expect(await api.run(workspaceId, third.runId)).toMatchObject({ patchStatus: "applied", patchTarget: "index" });
+    expect(await client.command("plugin.git.stage", confirm, receipt.commandId)).toEqual(receipt);
+    expect((await client.command("plugin.git.stage", confirm)).status).toBe("rejected");
     expect(await client.command("plugin.patch.apply", third, accepted.commandId)).toEqual(accepted);
     expect((await client.command("plugin.patch.apply", third)).status).toBe("rejected");
   },
   45000,
+);
+
+it.runIf(supportsDarwinRuntime())(
+  "restores the default text sample after restart and binds Keep to the new run",
+  async () => {
+    const { workspaceId, api, client, restart } = await fixture({ pluginScripts: createDarwinScriptRuntime() });
+    const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Echo" })).result!.draftId!;
+    const { blobId } = await api.upload(
+      workspaceId,
+      draftId,
+      `import { defineAction, schema } from "ramulus";
+export const meta = {title:"Echo",uses:[]};
+export const echo = defineAction({id:"echo",uses:[],input:schema.string(),output:schema.string(),run(_ctx,text){return text}});`,
+    );
+    const scope = { workspaceId, draftId };
+    await client.command("plugin.draft.checkpoint", {
+      ...scope,
+      baseRevision: 0,
+      files: [{ path: "echo.ts", blobId }],
+      deletes: [],
+    });
+    const activity = () => api.draftActivity(workspaceId, draftId);
+    await vi.waitFor(async () => expect((await activity()).draft?.status).toBe("ready"), { timeout: 12000 });
+    const original = await activity();
+    const preview = { ...scope, revision: 1, mode: "sample" as const, resumeRunId: original.run!.runId };
+    const keep = {
+      ...scope,
+      revision: 1,
+      digest: original.draft!.previewDigest!,
+      actionId: "echo",
+      runId: preview.resumeRunId,
+    };
+    expect((await client.command("plugin.preview.start", preview)).status).toBe("rejected");
+    await restart();
+    expect((await activity()).run?.result).toBeUndefined();
+    expect((await client.command("plugin.keep", keep)).status).toBe("rejected");
+    for (const patch of [
+      { input: "custom" },
+      { mode: "read" as const },
+      { actionId: "echo" },
+      { resumeRunId: "prun-unrelated" },
+    ]) {
+      expect((await client.command("plugin.preview.start", { ...preview, ...patch })).status).toBe("rejected");
+    }
+    const accepted = await client.command("plugin.preview.start", preview);
+    expect(accepted.status).toBe("accepted");
+    const runId = accepted.result!.runId!;
+    expect(runId).not.toBe(keep.runId);
+    expect(await client.command("plugin.preview.start", preview, accepted.commandId)).toEqual(accepted);
+    expect((await client.command("plugin.preview.start", preview)).status).toBe("rejected");
+    await vi.waitFor(
+      async () =>
+        expect((await activity()).run).toMatchObject({
+          runId,
+          status: "succeeded",
+          sampleInput: original.run!.sampleInput,
+          result: original.run!.result,
+        }),
+      { timeout: 12000 },
+    );
+    const fresh = await activity();
+    expect(fresh.buildHistory).toEqual(original.buildHistory);
+    expect(fresh.draft?.quickKeep).toBe(true);
+    expect((await client.command("plugin.keep", keep)).status).toBe("rejected");
+    expect((await client.command("plugin.keep", { ...keep, runId })).status).toBe("accepted");
+  },
+  30000,
+);
+
+it.runIf(supportsDarwinRuntime())(
+  "trials each pure draft action independently while keeping the default sample and approval boundary",
+  async () => {
+    const { api, client, workspaceId } = await fixture({ pluginScripts: createDarwinScriptRuntime() });
+    const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Lines" })).result!.draftId!;
+    const source = `import {defineAction,schema} from "ramulus";
+export const meta={title:"Lines",uses:["workspace.changes.read"]};
+export const dedupe=defineAction({id:"dedupe",uses:[],input:schema.string(),output:schema.string(),
+  run(_,text){return [...new Set(text.split("\\n"))].join("\\n")}});
+export const sort=defineAction({id:"sort",uses:[],input:schema.string({maxBytes:64}),output:schema.string(),
+  run(_,text){return text.split("\\n").sort().join("\\n")}});
+export const summary=defineAction({id:"summary",uses:["workspace.changes.read"],input:schema.string(),output:schema.string(),
+  async run(ctx,text){return text+(await ctx.workspace.changes()).files.length}});`;
+    const { blobId } = await api.upload(workspaceId, draftId, source);
+    const scope = { workspaceId, draftId };
+    const checkpoint = await client.command("plugin.draft.checkpoint", {
+      ...scope,
+      baseRevision: 0,
+      files: [{ path: "lines.ts", blobId }],
+      deletes: [],
+    });
+    expect(checkpoint.status).toBe("accepted");
+    const draft = await vi.waitFor(
+      async () => {
+        const value = await api.draft(workspaceId, draftId);
+        expect(value.status, value.diagnostic?.code).toBe("ready");
+        return value;
+      },
+      { timeout: 12000 },
+    );
+    expect(draft.textActions).toEqual([
+      { actionId: "dedupe", maxBytes: 16384 },
+      { actionId: "sort", maxBytes: 64 },
+    ]);
+    expect(draft.quickKeep).toBeUndefined();
+    const review = { draftId, revision: 1, digest: draft.previewDigest! };
+    const request = { ...review, actionId: "sort", input: "pear\napple\npear" };
+    expect((await api.textTrial(workspaceId, request)).result).toBe("apple\npear\npear");
+    expect((await api.textTrial(workspaceId, { ...request, actionId: "dedupe" })).result).toBe("pear\napple");
+    await expect(api.textTrial(workspaceId, { ...request, input: "测".repeat(22) })).rejects.toThrow();
+    for (const actionId of ["summary", "unknown"]) {
+      await expect(api.textTrial(workspaceId, { ...request, actionId })).rejects.toThrow();
+    }
+    expect((await api.draft(workspaceId, draftId)).runId).toBe(draft.runId);
+    expect((await api.run(workspaceId, draft.runId!)).actionId).toBe("dedupe");
+    const keep = await client.command("plugin.keep", {
+      workspaceId,
+      ...review,
+      runId: draft.runId!,
+      actionId: "dedupe",
+    });
+    expect(keep.status).toBe("rejected");
+  },
+  30000,
 );
 
 it.runIf(supportsDarwinRuntime())(
@@ -6061,7 +8099,7 @@ it.runIf(supportsDarwinRuntime())(
       async () =>
         expect(await api.draft(workspaceId, draftId)).toMatchObject({
           status: "ready",
-          textPreview: { maxBytes: 16384 },
+          textActions: [{ actionId: "dedupe", maxBytes: 16384 }],
         }),
       { timeout: 12000 },
     );
@@ -6080,8 +8118,11 @@ it.runIf(supportsDarwinRuntime())(
     await expect(author.plugins!.textTrial(workspaceId, trial)).rejects.toThrow();
     await expect(api.textTrial(workspaceId, { ...trial, digest: "3".repeat(64) })).rejects.toThrow();
     await expect(api.textTrial(workspaceId, { ...trial, input: "🙂".repeat(4097) })).rejects.toThrow();
+    await expect(api.draft(PLUGIN_HOME, draftId)).rejects.toThrow();
+    await expect(api.draftActivity(PLUGIN_HOME, draftId, undefined, author.agentId)).rejects.toThrow();
     expect((await api.textTrial(workspaceId, trial)).result).toBe("Private 🐣\n中文");
     expect((await api.textTrial(workspaceId, { ...trial, input: "" })).result).toBe("");
+    expect((await api.textTrial(PLUGIN_HOME, trial)).result).toBe("Private 🐣\n中文");
     const after = await api.activity(workspaceId, author.agentId);
     expect(after.seq).toBe(initial.seq);
     expect(after.run).toEqual(initial.run);
@@ -6162,106 +8203,29 @@ it.runIf(supportsDarwinRuntime())(
     expect((await client.command("plugin.tool.access", { ...grant, agentId: reader.agentId })).status).toBe("rejected");
     expect((await client.command("plugin.tool.access", grant)).status).toBe("accepted");
     expect(await list()).toMatchObject({ actions: ["dedupe"] });
-    expect((await peer.plugins!.tools(workspaceId)).find((tool) => tool.installationId === draftId)).toMatchObject({
+    const tool = (await peer.plugins!.tools(workspaceId)).find(
+      (item) => item.installationId === draftId && item.actionId === "dedupe",
+    )!;
+    expect(tool).toMatchObject({
       id: pluginAgentToolId(draftId, "dedupe", 1, current.digest),
+      installationId: draftId,
       actionId: "dedupe",
       generation: 1,
+      digest: current.digest,
+      command: { type: "plugin.invoke", installationId: draftId, actionId: "dedupe", generation: 1 },
     });
     expect((await peer.plugins!.describe(workspaceId, draftId, "dedupe")).toolAccess).toBeUndefined();
     await expect(peer.plugins!.revision(workspaceId, draftId, 3)).rejects.toThrow();
-    const shared = await peer.command("plugin.invoke", invoke);
+    const { type, ...target } = tool.command;
+    const call = { workspaceId, ...target, input: installed.input, resourceRefs: [] };
+    const shared = await peer.command(type, call);
     expect(shared.status).toBe("accepted");
-    const tools = host.pluginService.agentTools(`agent:${peer.agentId}`, workspaceId);
-    expect(tools.map((tool) => tool.id)).toContain(pluginAgentToolId(draftId, "dedupe", 1, current.digest));
-    expect(tools.find((tool) => tool.id === pluginAgentToolId(draftId, "dedupe", 1, current.digest))).toEqual(
-      expect.objectContaining({
-        installationId: draftId,
-        actionId: "dedupe",
-        generation: 1,
-        digest: current.digest,
-        command: { type: "plugin.invoke", installationId: draftId, actionId: "dedupe", generation: 1 },
-      }),
-    );
-    await client.command("library.settings.update", {
-      settings: {
-        ...host.repo.librarySettings(),
-        mcpRouter: { ...host.repo.librarySettings().mcpRouter, enabled: true, allTools: true },
-      },
-    });
-    const pluginListResponse = await host.mcpRouter.handleHttpRequest(
-      new Request("http://127.0.0.1/mcp/router/claude/plugin-workspace", {
-        method: "POST",
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-      }),
-      { executor: "claude", workspaceId, agentId: peer.agentId, pluginOnly: true },
-    );
-    const pluginList = (await pluginListResponse.json()) as {
-      result: { tools: Array<{ name: string; description?: string }> };
-    };
-    const pluginToolName = pluginList.result.tools.find((item) =>
-      item.description?.toLowerCase().includes("dedupe"),
-    )?.name;
-    expect(pluginToolName).toMatch(/^ramulus_plugin__/);
-    const pluginCallResponse = await host.mcpRouter.handleHttpRequest(
-      new Request("http://127.0.0.1/mcp/router/claude/plugin-workspace", {
-        method: "POST",
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: pluginToolName,
-            arguments: { input: installed.input },
-          },
-        }),
-      }),
-      { executor: "claude", workspaceId, agentId: peer.agentId, pluginOnly: true },
-    );
-    const pluginCall = (await pluginCallResponse.json()) as {
-      result: { isError: boolean; content: Array<{ text: string }> };
-    };
-    expect(pluginCall.result.isError).toBe(false);
-    expect(pluginCall.result.content[0]?.text).toContain("river");
     const runsBeforeRetry = host.repo.plugins.records("run", workspaceId).length;
-    const pluginRetryResponse = await host.mcpRouter.handleHttpRequest(
-      new Request("http://127.0.0.1/mcp/router/claude/plugin-workspace", {
-        method: "POST",
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: pluginToolName,
-            arguments: { input: installed.input },
-          },
-        }),
-      }),
-      { executor: "claude", workspaceId, agentId: peer.agentId, pluginOnly: true },
+    expect(await peer.command(type, call, shared.commandId)).toEqual(shared);
+    expect((await peer.command(type, { ...call, input: "different request" }, shared.commandId)).error?.code).toBe(
+      "command_conflict",
     );
-    const pluginRetry = (await pluginRetryResponse.json()) as {
-      result: { isError: boolean; content: Array<{ text: string }> };
-    };
-    expect(pluginRetry.result).toEqual(pluginCall.result);
     expect(host.repo.plugins.records("run", workspaceId)).toHaveLength(runsBeforeRetry);
-    const pluginConflictResponse = await host.mcpRouter.handleHttpRequest(
-      new Request("http://127.0.0.1/mcp/router/claude/plugin-workspace", {
-        method: "POST",
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: {
-            name: pluginToolName,
-            arguments: { input: "different request" },
-          },
-        }),
-      }),
-      { executor: "claude", workspaceId, agentId: peer.agentId, pluginOnly: true },
-    );
-    const pluginConflict = (await pluginConflictResponse.json()) as {
-      result: { isError: boolean; content: Array<{ text: string }> };
-    };
-    expect(pluginConflict.result.isError).toBe(true);
     await vi.waitFor(
       async () => expect((await peer.plugins!.run(workspaceId, shared.result!.runId!)).result).toBe("river\nmoss"),
       { timeout: 10000 },
@@ -6271,11 +8235,7 @@ it.runIf(supportsDarwinRuntime())(
     expect((await share()).eligible).not.toContain(peer.agentId);
     expect((await share()).agents).toContain(peer.agentId);
     expect(await list()).toBeUndefined();
-    expect(
-      host.pluginService
-        .agentTools(`agent:${peer.agentId}`, workspaceId)
-        .some((tool) => tool.installationId === draftId),
-    ).toBe(false);
+    expect((await peer.plugins!.tools(workspaceId)).some((item) => item.installationId === draftId)).toBe(false);
     expect(
       (await client.command("plugin.tool.access", { ...grant, enabled: false, binding: (await share()).binding }))
         .status,
@@ -6285,36 +8245,20 @@ it.runIf(supportsDarwinRuntime())(
     expect((await peer.command("plugin.invoke", invoke)).status).toBe("rejected");
     expect((await client.command("plugin.tool.access", grant)).status).toBe("rejected");
 
-    const builtinTool = host.pluginService
-      .agentTools(`agent:${peer.agentId}`, workspaceId)
-      .find((tool) => tool.installationId === builtinRankingId && tool.actionId === "open");
+    const builtinTool = (await peer.plugins!.tools(workspaceId)).find(
+      (item) => item.installationId === builtinRankingId && item.actionId === "open",
+    )!;
     expect(builtinTool).toBeTruthy();
-    const cancellation = new AbortController();
-    const originalRun = host.pluginService.run.bind(host.pluginService);
-    let firstPoll = true;
-    const runSpy = vi.spyOn(host.pluginService, "run").mockImplementation((actor, workspace, runId) => {
-      const run = originalRun(actor, workspace, runId);
-      if (firstPoll) {
-        firstPoll = false;
-        cancellation.abort();
-        host.agentAccess.revokeSession(peer.agentId);
-        return { ...run, status: "running" };
-      }
-      return run;
-    });
-    try {
-      const cancelled = await host.pluginService.invokeAgentTool(
-        `agent:${peer.agentId}`,
-        workspaceId,
-        builtinTool!.id,
-        {},
-        cancellation.signal,
-        "mcp-cancel-revoked-session",
-      );
-      expect(cancelled).toMatchObject({ status: "outcome_unknown", diagnostic: { code: "outcome_unknown" } });
-    } finally {
-      runSpy.mockRestore();
-    }
+    const { type: builtinType, ...builtinTarget } = builtinTool.command;
+    const opened = await peer.command(builtinType, { workspaceId, ...builtinTarget, input: {}, resourceRefs: [] });
+    expect(opened.status).toBe("accepted");
+    const cancel = { workspaceId, runId: opened.result!.runId! };
+    const cancelled = await peer.command("plugin.cancel", cancel);
+    expect(cancelled.status).toBe("accepted");
+    expect((await peer.plugins!.run(workspaceId, cancel.runId)).status).toBe("cancelled");
+    host.agentAccess.revokeSession(peer.agentId);
+    await expect(peer.plugins!.run(workspaceId, cancel.runId)).rejects.toThrow();
+    await expect(peer.command("plugin.cancel", cancel, cancelled.commandId)).rejects.toThrow();
     expect(
       (await client.command("plugin.disable", { workspaceId, installationId: draftId, expectedGeneration: 1 })).status,
     ).toBe("accepted");
@@ -6342,17 +8286,29 @@ it.runIf(supportsDarwinRuntime())(
     const commit = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: git, encoding: "utf8" }).trim();
     const author = await agent("ask");
     const draftId = (await author.command("plugin.draft.create", { workspaceId, title: "Revision" })).result!.draftId!;
+    expect((await api.capabilities()).entries).toContain("host");
+    expect((await author.plugins!.capabilities()).capabilities).toContain("host.full");
+    const remote = browser();
+    const web = await remote.api.capabilities();
+    expect(web.entries).toEqual(["builtin", "script"]);
+    expect(web.capabilities).not.toContain("host.full");
+    expect(web.capabilities).not.toContain("connector.call");
+    expect(web.capabilities).not.toContain("tool.invoke");
     const marker = join(git, "started");
     const source = `import {defineHost,schema} from "ramulus";
  import {execFile} from "node:child_process";
  import {promisify} from "node:util";
- import {writeFileSync} from "node:fs";
+ import {existsSync,writeFileSync} from "node:fs";
  import {join} from "node:path";
  export const meta={title:"Local version",uses:["host.full"]} as const;
- export const host=defineHost({tools:{revision:{input:schema.object({}),output:schema.object({commit:schema.string()}),sample:{commit:"example"}}}},
+ export const host=defineHost({tools:{
+  revision:{input:schema.object({}),output:schema.object({commit:schema.string()}),sample:{commit:"example"}},
+  status:{input:schema.object({}),output:schema.string(),sample:"sample"}
+ }},
  async ({directory},_options)=>{
   writeFileSync(join(directory,"started"),"yes");
-  return {tools:{async revision(_input,ctx){
+  if(existsSync(join(directory,"reject-load")))throw Error("synthetic factory failure");
+  return {tools:{async status(){return "running"},async revision(_input,ctx){
    const {stdout}=await promisify(execFile)("git",["rev-parse","--short","HEAD"],{cwd:directory,signal:ctx.signal,timeout:3000,maxBuffer:4096});
    return {commit:stdout.trim()};
   }}};
@@ -6386,7 +8342,7 @@ it.runIf(supportsDarwinRuntime())(
       draftId,
       digest,
       revision: 1,
-      requestedActions: ["revision"],
+      requestedActions: ["revision", "status"],
     });
     const scope = { workspaceId, digest, expectedGeneration: 0 };
     const op = await client.command("plugin.prepare", { ...scope, proposalId: p.result!.proposalId! });
@@ -6411,6 +8367,7 @@ it.runIf(supportsDarwinRuntime())(
     const trust = {
       workspaceId,
       installationId: draftId,
+      actionId: "revision",
       digest,
       expectedGeneration: 1,
       binding: review.systemAccess!.binding,
@@ -6444,6 +8401,37 @@ it.runIf(supportsDarwinRuntime())(
     ).toBe("accepted");
     expect(await agentActions()).toEqual(["revision"]);
     expect((await author.plugins!.describe(workspaceId, draftId, "revision")).systemAccess).toBeUndefined();
+    const statusAccess = async () => (await api.describe(workspaceId, draftId, "status")).systemAccess!;
+    const denied = async () => {
+      const tools = (await author.plugins!.tools(workspaceId)).filter((tool) => tool.installationId === draftId);
+      expect(tools.map((tool) => tool.actionId)).toEqual(["revision"]);
+      await expect(author.plugins!.describe(workspaceId, draftId, "status")).rejects.toThrow();
+      expect((await author.command("plugin.invoke", { ...invoke, actionId: "status" })).status).toBe("rejected");
+    };
+    await denied();
+    const secondary = await statusAccess();
+    expect(secondary).toMatchObject({ trusted: true, agents: [] });
+    const share = { ...trust, actionId: "status", agents: [author.agentId] };
+    expect(
+      (await client.command("plugin.host.trust", { ...share, binding: (await refresh()).binding })).error?.code,
+    ).toBe("consent_expired");
+    expect((await client.command("plugin.host.trust", { ...share, binding: secondary.binding })).status).toBe(
+      "accepted",
+    );
+    expect(await agentActions()).toEqual(["revision", "status"]);
+    expect((await refresh()).agents).toEqual([author.agentId]);
+    const status = await author.command("plugin.invoke", { ...invoke, actionId: "status" });
+    expect(status.status).toBe("accepted");
+    await vi.waitFor(
+      async () => expect((await author.plugins!.run(workspaceId, status.result!.runId!)).result).toBe("running"),
+      { timeout: 10000 },
+    );
+    expect(
+      (await client.command("plugin.host.trust", { ...share, binding: (await statusAccess()).binding, agents: [] }))
+        .status,
+    ).toBe("accepted");
+    await denied();
+    expect((await refresh()).agents).toEqual([author.agentId]);
     const native = await author.command("plugin.invoke", invoke);
     expect(native.status).toBe("accepted");
     await vi.waitFor(
@@ -6454,6 +8442,10 @@ it.runIf(supportsDarwinRuntime())(
         }),
       { timeout: 10000 },
     );
+    const remoteAgent = await agent("ask", remote.client);
+    const remoteSupport = await remoteAgent.plugins!.capabilities();
+    expect(remoteSupport.entries).toEqual(["builtin", "script"]);
+    expect(remoteSupport.capabilities).not.toContain("host.full");
     const other = await agent("ask");
     const withPeer = await refresh();
     expect(withPeer.eligible).toContain(other.agentId);
@@ -6463,10 +8455,12 @@ it.runIf(supportsDarwinRuntime())(
         await client.command("plugin.host.trust", {
           ...trust,
           binding: withPeer.binding,
-          agents: [author.agentId, other.agentId],
+          agents: [author.agentId, other.agentId, remoteAgent.agentId],
         })
       ).status,
     ).toBe("accepted");
+    await expect(remoteAgent.plugins!.describe(workspaceId, draftId, "revision")).rejects.toThrow();
+    expect((await remoteAgent.command("plugin.invoke", invoke)).status).toBe("rejected");
     expect((await other.plugins!.describe(workspaceId, draftId, "revision")).systemAccess).toBeUndefined();
     const viaPeer = await other.command("plugin.invoke", invoke);
     expect(viaPeer.status).toBe("accepted");
@@ -6486,6 +8480,43 @@ it.runIf(supportsDarwinRuntime())(
     expect(await agentActions()).toBeUndefined();
     expect((await author.command("plugin.invoke", invoke)).status).toBe("rejected");
     expect((await client.command("plugin.invoke", invoke)).status).toBe("rejected");
+    // A known import failure can leave effects. Suspend this approval and
+    // all of its Agent grants until the operator explicitly trusts it again.
+    const block = join(git, "reject-load");
+    writeFileSync(block, "fail");
+    unlinkSync(marker);
+    const grant = { ...trust, binding: (await refresh()).binding, agents: [author.agentId] };
+    expect((await client.command("plugin.host.trust", grant)).status).toBe("accepted");
+    const prior = await refresh();
+    const failed = await author.command("plugin.invoke", invoke);
+    expect(failed.status).toBe("accepted");
+    await vi.waitFor(
+      async () =>
+        expect(await api.run(workspaceId, failed.result!.runId!)).toMatchObject({
+          status: "outcome_unknown",
+          systemCall: "loading",
+        }),
+      { timeout: 10000 },
+    );
+    expect(existsSync(marker)).toBe(true);
+    const paused = await refresh();
+    expect(paused).toMatchObject({ trusted: false, agents: [], loadFailed: true });
+    expect(paused.binding).not.toBe(prior.binding);
+    expect(await agentActions()).toBeUndefined();
+    unlinkSync(block);
+    unlinkSync(marker);
+    expect((await client.command("plugin.host.trust", { ...trust, binding: prior.binding })).status).toBe("rejected");
+    expect((await client.command("plugin.invoke", invoke)).status).toBe("rejected");
+    expect((await author.command("plugin.invoke", invoke)).status).toBe("rejected");
+    expect(existsSync(marker)).toBe(false);
+    expect((await client.command("plugin.host.trust", { ...trust, binding: paused.binding })).status).toBe("accepted");
+    expect(await refresh()).not.toHaveProperty("loadFailed");
+    const recovered = await client.command("plugin.invoke", invoke);
+    await vi.waitFor(
+      async () => expect((await api.run(workspaceId, recovered.result!.runId!)).result).toEqual({ commit }),
+      { timeout: 10000 },
+    );
+    expect(await agentActions()).toBeUndefined();
     expect(
       (await client.command("plugin.disable", { workspaceId, installationId: draftId, expectedGeneration: 1 })).status,
     ).toBe("accepted");
@@ -6494,123 +8525,489 @@ it.runIf(supportsDarwinRuntime())(
   60000,
 );
 
-it("binds an anonymous GitHub review to one import and rejects a repository transfer on update", async () => {
-  const { pluginSingleSource, parsePluginGithubLink } = await import("@ramulus/core");
-  let repositoryId = 401;
-  const read = vi.fn<import("./source-transfers.ts").ReadPluginGithub>(async (raw) => {
-    const ref = parsePluginGithubLink(raw)!;
-    const bundle = await pluginSingleSource("demo.ts", `export const n="${ref.commit}"`, async (text) =>
-      digestOf(text),
-    );
-    return {
-      status: "ready",
-      bundle,
-      origin: {
-        kind: "author",
-        repositoryId,
-        ownerId: 7,
-        repository: ref.repository,
-        path: "demo.ts",
-        commit: ref.commit,
-        sourceDigest: bundle.sourceDigest,
-      },
+it.each(["blob", "tree"])(
+  "binds an anonymous GitHub review to one import, rejects changed identity and protects rollback (%s)",
+  async (kind) => {
+    const { pluginSingleSource, pluginDirectorySource, parsePluginGithubLink } = await import("@ramulus/core");
+    const path = kind === "tree" ? "demo" : "demo.ts";
+    const entry = kind === "tree" ? "plugin.ts" : "demo.ts";
+    const hash = async (text: string) => digestOf(text);
+    let repositoryId = 401,
+      ownerId = 7,
+      inconsistent = false;
+    const read = vi.fn<import("./source-transfers.ts").ReadPluginGithub>(async (raw) => {
+      const ref = parsePluginGithubLink(raw)!;
+      const source = `import {defineAction,schema} from "ramulus";
+export const meta={title:"Demo",uses:[]};
+export const count=defineAction({id:"count",uses:[],input:schema.object({}),output:schema.integer(),run(){return ${inconsistent ? 3 : ref.commit[0]}}});`;
+      const bundle =
+        ref.kind === "tree"
+          ? await pluginDirectorySource(
+              ref.name,
+              [
+                { path: entry, source },
+                ...Array.from({ length: 31 }, (_, i) => ({ path: `lib/file${i}.ts`, source: `export const n=${i};` })),
+              ],
+              hash,
+            )
+          : await pluginSingleSource(ref.name, source, hash);
+      return {
+        status: "ready",
+        bundle,
+        origin: {
+          kind: "author",
+          repositoryId,
+          ownerId,
+          repository: ref.repository,
+          path,
+          commit: ref.commit,
+          sourceDigest: bundle.sourceDigest,
+        },
+      };
+    });
+    const { workspaceId, api, client, agent, restart } = await fixture({
+      pluginScripts: { runtime: "quickjs-wasm-v1", execute: async () => ({ kind: "result", value: 1 }) },
+      pluginGithubSource: read,
+    });
+    const url = (n: number, repo = "demo/public") =>
+      `https://github.com/${repo}/${kind}/${String(n).repeat(40)}/${path}`;
+    const a = await agent("ask");
+    await expect(a.plugins!.prepareGithub(workspaceId, url(1))).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+    const prepare = async (n: number, repo?: string) => {
+      const issued = Date.now();
+      const response = await api.prepareGithub(workspaceId, url(n, repo));
+      if (response.status !== "ready") throw Error(response.status);
+      expect(response.ticket.expiresAt).toBeGreaterThanOrEqual(issued + 60000);
+      expect(response.ticket.expiresAt).toBeLessThanOrEqual(Date.now() + 60000);
+      expect(response.ticket.files).toBe(kind === "tree" ? 32 : 1);
+      expect(response.origin).toMatchObject({ kind: "author", repositoryId, ownerId, path });
+      const { sourceDigest, handle } = response.ticket;
+      return { workspaceId, sourceDigest, handle };
     };
-  });
-  const { workspaceId, api, client, agent } = await fixture({
-    pluginScripts: { runtime: "quickjs-wasm-v1", execute: vi.fn() },
-    pluginGithubSource: read,
-  });
-  const url = (n: number) => `https://github.com/demo/public/blob/${String(n).repeat(40)}/demo.ts`;
-  const a = await agent("ask");
-  await expect(a.plugins!.prepareGithub(workspaceId, url(1))).rejects.toThrow();
-  expect(read).not.toHaveBeenCalled();
-  const prepare = async (n: number) => {
-    const response = await api.prepareGithub(workspaceId, url(n));
-    if (response.status !== "ready") throw Error(response.status);
-    const { sourceDigest, handle } = response.ticket;
-    return { workspaceId, sourceDigest, handle };
-  };
-  const input = await prepare(1);
-  const first = await client.command("plugin.draft.import", input);
-  const draftId = first.result!.draftId!;
-  expect(await api.draft(workspaceId, draftId)).toMatchObject({
-    sourceOrigin: { repositoryId, revision: 1, commit: "1".repeat(40) },
-  });
-  expect((await client.command("plugin.draft.import", input)).status).toBe("rejected");
-  expect(read).toHaveBeenCalledTimes(1);
-  const { hostId, dataEpoch } = await api.editingBase(workspaceId, draftId);
-  const replace = { draftId, revision: 1, sourceDigest: input.sourceDigest, hostId, dataEpoch };
-  repositoryId = 402;
-  expect((await client.command("plugin.draft.import", { ...(await prepare(2)), replace })).status).toBe("rejected");
-  repositoryId = 401;
-  expect((await client.command("plugin.draft.import", { ...(await prepare(2)), replace })).status).toBe("accepted");
-  expect(await api.draft(workspaceId, draftId)).toMatchObject({
-    sourceOrigin: { repositoryId, revision: 2, commit: "2".repeat(40) },
-  });
-  expect((await api.list(workspaceId)).items.some((i) => i.installationId === draftId)).toBe(false);
-}, 30000);
+    const input = await prepare(1);
+    const first = await client.command("plugin.draft.import", input);
+    const draftId = first.result!.draftId!;
+    expect(await api.draft(workspaceId, draftId)).toMatchObject({
+      sourceOrigin: { repositoryId, revision: 1, commit: "1".repeat(40) },
+    });
+    expect((await client.command("plugin.draft.import", input)).status).toBe("rejected");
+    expect(read).toHaveBeenCalledTimes(1);
+    const installed = async () => (await api.details(workspaceId, draftId)).installation;
+    const approve = async (revision: number) => {
+      await waitForBuild(async () =>
+        expect(await api.draft(workspaceId, draftId)).toMatchObject({ status: "ready", previewRevision: revision }),
+      );
+      const digest = (await api.draft(workspaceId, draftId)).previewDigest!;
+      const proposal = await client.command("plugin.propose", {
+        workspaceId,
+        draftId,
+        revision,
+        digest,
+        requestedActions: ["count"],
+      });
+      expect(proposal.status).toBe("accepted");
+      const scope = { workspaceId, digest, expectedGeneration: revision - 1 };
+      const prepared = await client.command("plugin.prepare", { ...scope, proposalId: proposal.result!.proposalId! });
+      expect(prepared.status).toBe("accepted");
+      expect(
+        (await client.command("plugin.activate", { ...scope, operationId: prepared.result!.operationId! })).status,
+      ).toBe("accepted");
+      return digest;
+    };
+    expect((await api.list(workspaceId)).items.some((i) => i.installationId === draftId)).toBe(false);
+    const active = await approve(1);
+    expect((await api.details(workspaceId, draftId)).authoring?.update).toEqual({ kind: "author" });
+    expect(read).toHaveBeenCalledTimes(1);
+    const authorCredit = { kind: "author", repository: "demo/public", adapted: false };
+    const listed = async () => (await api.list(workspaceId)).items.find((i) => i.installationId === draftId);
+    expect((await listed())?.sourceCredit).toEqual(authorCredit);
+    expect((await installed()).sourceCredit).toEqual(authorCredit);
+    const installedSource = async () => (await api.details(workspaceId, draftId)).authoring?.installed;
+    const original = {
+      kind: "author",
+      repository: "demo/public",
+      path,
+      commit: "1".repeat(40),
+      sourceDigest: input.sourceDigest,
+    };
+    expect((await installedSource())?.provenance).toEqual(original);
+    const { hostId, dataEpoch } = await api.editingBase(workspaceId, draftId);
+    const replace = { draftId, revision: 1, sourceDigest: input.sourceDigest, hostId, dataEpoch };
+    const conflict = async (candidate: typeof input, base = replace) => {
+      const request = { ...candidate, replace: base };
+      const outcome = await client.command("plugin.draft.import", request);
+      expect(outcome.error?.code).toBe("draft_conflict");
+      expect(await client.command("plugin.draft.import", request, outcome.commandId)).toEqual(outcome);
+    };
+    repositoryId = 402;
+    const rejected = await prepare(2);
+    await conflict(rejected);
+    repositoryId = 401;
+    ownerId = 8;
+    await conflict(await prepare(2));
+    ownerId = 7;
+    await conflict(await prepare(2, "demo/renamed"));
+    inconsistent = true;
+    await conflict(await prepare(1));
+    inconsistent = false;
+    expect((await api.draft(workspaceId, draftId)).sourceDigest).toBe(input.sourceDigest);
+    // Four settled rejections must not block another review or revive a
+    // rejected replacement as an independent import.
+    const update = await prepare(2);
+    expect((await client.command("plugin.draft.import", rejected)).error?.code).toBe("consent_expired");
+    expect((await client.command("plugin.draft.import", { ...update, replace })).status).toBe("accepted");
+    expect(await api.draft(workspaceId, draftId)).toMatchObject({
+      sourceOrigin: { repositoryId, revision: 2, commit: "2".repeat(40) },
+    });
+    expect(await installed()).toMatchObject({ generation: 1, digest: active, status: "active" });
+    const upgraded = await approve(2);
+    expect(upgraded).not.toBe(active);
+    const { blobId } = await api.upload(workspaceId, draftId, "export const n=42");
+    const edit = await client.command("plugin.draft.checkpoint", {
+      workspaceId,
+      draftId,
+      baseRevision: 2,
+      files: [{ path: entry, blobId }],
+      deletes: [],
+    });
+    expect(edit.status).toBe("accepted");
+    const local = { ...replace, revision: 3, sourceDigest: edit.result!.sourceDigest! };
+    await restart();
+    expect((await listed())?.sourceCredit).toEqual(authorCredit);
+    expect((await api.drafts(workspaceId)).items.find((i) => i.draftId === draftId)?.sourceCredit).toEqual({
+      ...authorCredit,
+      adapted: true,
+    });
+    const rollback = await prepare(1);
+    await conflict(rollback, local);
+    expect((await api.draft(workspaceId, draftId)).sourceDigest).toBe(local.sourceDigest);
+    const reviewed = { ...local, reviewedBaseline: update.sourceDigest };
+    const prior = await prepare(1);
+    const reads = read.mock.calls.length;
+    expect((await client.command("plugin.draft.import", { ...prior, replace: reviewed })).status).toBe("accepted");
+    expect(read).toHaveBeenCalledTimes(reads);
+    expect(await api.draft(workspaceId, draftId)).toMatchObject({
+      sourceDigest: input.sourceDigest,
+      sourceOrigin: { kind: "author", repositoryId, ownerId, revision: 4, commit: "1".repeat(40) },
+    });
+    expect((await api.exportSource(workspaceId, draftId, 3)).sourceDigest).toBe(local.sourceDigest);
+    // Restoring an older draft does not silently change the installed generation.
+    const secondSource = { ...original, commit: "2".repeat(40), sourceDigest: update.sourceDigest };
+    expect((await installedSource())?.provenance).toEqual(secondSource);
+    const forked = await client.command("plugin.draft.fork", {
+      workspaceId,
+      draftId,
+      revision: 3,
+      title: "My adaptation",
+    });
+    const copy = await api.draft(workspaceId, forked.result!.draftId!);
+    expect(copy.provenance).toEqual(secondSource);
+    expect(copy.sourceOrigin).toBeUndefined();
+    expect((await api.drafts(workspaceId)).items.find((d) => d.draftId === copy.draftId)?.modifiedSinceImport).toBe(
+      true,
+    );
+    expect(await installed()).toMatchObject({ generation: 2, digest: upgraded, status: "active" });
+    const undo = { workspaceId, installationId: draftId, expectedGeneration: 2, generation: 1, digest: active };
+    expect((await client.command("plugin.rollback", undo)).status).toBe("accepted");
+    expect(await installed()).toMatchObject({
+      generation: 3,
+      digest: active,
+      status: "active",
+      sourceCredit: authorCredit,
+    });
+    expect((await installedSource())?.provenance).toEqual(original);
+    expect(read).toHaveBeenCalledTimes(reads);
+  },
+  30000,
+);
 
-it("loads a verified offline registry through the Host service and prepares the exact bundle", async () => {
-  const { pluginSingleSource } = await import("@ramulus/core");
-  const root = mkdtempSync(join(tmpdir(), "ramulus-registry-host-"));
-  cleanups.push(async () => rmSync(root, { recursive: true, force: true }));
-  const source = `import {defineAction,schema} from "ramulus";
+it("projects registry copies by owner, verified identity and live draft scope without loading artifacts", async () => {
+  const sourceDigest = digestOf("edited");
+  const origin = {
+    kind: "registry",
+    path: "word",
+    repository: "ramulus-ai/community-plugins",
+    repositoryId: 765,
+    ownerId: 321,
+    revision: 1,
+    commit: "a".repeat(40),
+    sourceDigest: digestOf("baseline"),
+  };
+  const page = {
+    registry: {
+      format: "ramulus.plugins.registry.v1" as const,
+      repositoryId: 765,
+      ownerId: 321,
+      commit: "b".repeat(40),
+      revision: 2,
+      entries: [],
+    },
+    checkedAt: 0,
+    status: "offline" as const,
+    online: true,
+  };
+  const list = vi.fn(async () => page);
+  const load = vi.fn();
+  const execute = vi.fn();
+  const { host, api, client, git, workspaceId, browser } = await fixture({
+    pluginScripts: { runtime: "quickjs-wasm-v1", execute },
+    pluginRegistry: () => ({ list, load, listed: () => false, clear() {} }),
+  });
+  const path = join(dirname(git), "second");
+  mkdirSync(path);
+  const other = (await client.command("workspace.add", { projectId: null, path, name: "other" })).result!.workspaceId!;
+  const store = host.repo.plugins;
+  const owner = "local-operator";
+  host.repo.write(() => {
+    const save = (draftId: string, changes = {}, author = owner) =>
+      store.saveRecord({
+        kind: "draft",
+        workspace: workspaceId,
+        id: draftId,
+        owner: author,
+        data: {
+          workspaceId,
+          draftId,
+          title: "Word",
+          revision: 2,
+          sourceDigest,
+          sourceOrigin: { ...origin, ...changes },
+          registryRevision: 1,
+          status: "ready",
+          files: [],
+          runId: "private",
+        },
+      });
+    save("pd-mine");
+    save("pd-scoped");
+    store.saveRecord({
+      workspace: workspaceId,
+      kind: "draftScope",
+      id: "pd-scoped",
+      owner,
+      data: { operator: owner, original: { workspaceId } },
+    });
+    save("pd-foreign", {}, "agent:another");
+    save("pd-foreign-owner", { ownerId: 999 });
+    save("pd-foreign-repo", { repositoryId: 999 });
+    save("pd-bad-path", { path: "word.ts" });
+    save("pd-bad-head", { revision: 3 });
+    save("pd-bad-hash", { sourceDigest: "broken" });
+    save("pd-permalink", { kind: "author" });
+    save("pd-reused-name", { repository: "other/community-plugins" });
+  });
+  const record = vi.spyOn(store, "record");
+  const mine = {
+    entryId: "word",
+    draftId: "pd-mine",
+    title: "Word",
+    revision: 2,
+    sourceDigest,
+    baselineDigest: origin.sourceDigest,
+    commit: origin.commit,
+  };
+  // Suppressed cache after corruption. No source or installation read, and no withdrawal inference.
+  expect((await api.registry(other, "local")).local?.copies).toEqual([mine]);
+  expect((await api.registry(workspaceId, "local")).local?.copies).toEqual([mine, { ...mine, draftId: "pd-scoped" }]);
+  expect(
+    record.mock.calls.filter(([, kind]) => ["draft", "draftScope", "source", "build", "program"].includes(kind)),
+  ).toEqual([]);
+  record.mockRestore();
+  page.checkedAt = 12345;
+  page.registry.revision = 1;
+  expect((await api.registry(other, "local")).local?.copies).toEqual([mine]);
+  const paired = browser();
+  expect((await paired.api.registry(workspaceId, "local")).local?.copies).toEqual([]);
+  expect(page).not.toHaveProperty("local");
+  expect(load).not.toHaveBeenCalled();
+  expect(execute).not.toHaveBeenCalled();
+  list.mockImplementationOnce(async () => {
+    paired.logout();
+    return page;
+  });
+  await expect(paired.api.registry(workspaceId, "local")).rejects.toThrow();
+});
+
+it.each([0, 1])(
+  "loads the verified registry and invalidates open reviews on withdrawal (revision %i)",
+  async (revision) => {
+    const { pluginSingleSource } = await import("@ramulus/core");
+    const root = mkdtempSync(join(tmpdir(), "ramulus-registry-host-"));
+    cleanups.push(async () => rmSync(root, { recursive: true, force: true }));
+    const source = `import {defineAction,schema} from "ramulus";
 export const meta={title:"Word",uses:[]};
 export const echo=defineAction({id:"echo",uses:[],input:schema.string(),output:schema.string(),run(_ctx,s){return s}});`;
-  const bundle = await pluginSingleSource("word.ts", source, async (text) => digestOf(text));
-  const raw = JSON.stringify(bundle);
-  const bundleDigest = digestOf(raw);
-  const index = JSON.stringify({
-    format: "ramulus.plugins.registry.v1",
-    repositoryId: null,
-    ownerId: null,
-    commit: null,
-    revision: 0,
-    entries: [
-      {
-        summary: "One example",
+    const bundle = await pluginSingleSource("word.ts", source, async (text) => digestOf(text));
+    const raw = JSON.stringify(bundle);
+    const bundleDigest = digestOf(raw);
+    const index = JSON.stringify({
+      format: "ramulus.plugins.registry.v1",
+      repositoryId: revision ? 765 : null,
+      ownerId: revision ? 321 : null,
+      commit: revision ? "a".repeat(40) : null,
+      revision,
+      entries: [
+        {
+          summary: "One example",
+          attribution: "Authors",
+          license: "Apache-2.0",
+          id: "word",
+          path: "word.ts",
+          title: bundle.title,
+          files: 1,
+          bytes: Buffer.byteLength(source),
+          sourceDigest: bundle.sourceDigest,
+          bundleDigest,
+          features: ["script"],
+          risks: [],
+          actions: ["echo"],
+        },
+      ],
+    });
+    mkdirSync(join(root, "sources"));
+    writeFileSync(join(root, "registry.json"), index);
+    writeFileSync(join(root, "sources", `${bundleDigest}.json`), raw);
+    const request = vi.fn<typeof fetch>();
+    const registry = new StaticRegistry({
+      directory: root,
+      digest: digestOf(index),
+      cache: join(root, "cache"),
+      request,
+    });
+    const { api, workspaceId, client } = await fixture({
+      pluginScripts: { runtime: "quickjs-wasm-v1", execute: async () => ({ kind: "result", value: "Example" }) },
+      pluginRegistry: () => registry,
+    });
+
+    expect((await api.capabilities()).features).toContain("static-registry");
+    const page = await api.registry(workspaceId, "local");
+    expect(page.local?.copies).toEqual([]);
+    expect(page).toMatchObject({
+      status: "bundled",
+      online: !!revision,
+      registry: { revision, entries: [{ id: "word", bundleDigest }] },
+    });
+    const prepare = () => api.prepareRegistry(workspaceId, { id: "word", bundleDigest, revision });
+    const review = await prepare();
+    // Cancelling a preview frees only that handle, even for identical source.
+    const dismissed = [];
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { ticket } = await prepare();
+      await api.releaseSource(workspaceId, ticket);
+      await api.releaseSource(workspaceId, ticket);
+      dismissed.push({ workspaceId, handle: ticket.handle, sourceDigest: ticket.sourceDigest });
+    }
+    for (const stale of dismissed)
+      expect((await client.command("plugin.draft.import", stale)).error?.code).toBe("consent_expired");
+    expect((await api.drafts(workspaceId)).items).toHaveLength(0);
+    expect(review.bundle).toEqual(bundle);
+    expect(review.ticket).toMatchObject({ title: "Word", files: 1, sourceDigest: bundle.sourceDigest });
+    expect(request).not.toHaveBeenCalled();
+    const approval = { workspaceId, handle: review.ticket.handle, sourceDigest: review.ticket.sourceDigest };
+    const activate = async (ref: { workspaceId: string; draftId: string; revision: number }) => {
+      await waitForBuild(async () => expect((await api.draft(workspaceId, ref.draftId)).status).toBe("ready"));
+      const digest = (await api.draft(workspaceId, ref.draftId)).previewDigest!;
+      const proposal = await client.command("plugin.propose", { ...ref, digest, requestedActions: ["echo"] });
+      const consent = { workspaceId, digest, expectedGeneration: 0 };
+      const prepared = await client.command("plugin.prepare", { ...consent, proposalId: proposal.result!.proposalId! });
+      expect(
+        (await client.command("plugin.activate", { ...consent, operationId: prepared.result!.operationId! })).status,
+      ).toBe("accepted");
+    };
+    const verifyCredit = async (draftId: string) => {
+      const credit = {
+        kind: "registry",
+        repository: "ramulus-ai/community-plugins",
+        path: "word.ts",
+        ...(revision ? { commit: "a".repeat(40) } : {}),
         attribution: "Authors",
         license: "Apache-2.0",
-        id: "word",
-        path: "word.ts",
-        title: bundle.title,
-        files: 1,
-        bytes: Buffer.byteLength(source),
         sourceDigest: bundle.sourceDigest,
-        bundleDigest,
-        features: ["script"],
-        risks: [],
-        actions: ["echo"],
-      },
-    ],
-  });
-  mkdirSync(join(root, "sources"));
-  writeFileSync(join(root, "registry.json"), index);
-  writeFileSync(join(root, "sources", `${bundleDigest}.json`), raw);
-  const request = vi.fn<typeof fetch>();
-  const registry = new StaticRegistry({
-    directory: root,
-    digest: digestOf(index),
-    cache: join(root, "cache"),
-    request,
-  });
-  const { api, workspaceId } = await fixture({
-    pluginScripts: { runtime: "quickjs-wasm-v1", execute: vi.fn() },
-    pluginRegistry: () => registry,
-  });
+      };
+      const draft = await api.draft(workspaceId, draftId);
+      expect(draft.provenance).toEqual(credit);
+      expect(!!draft.sourceOrigin).toBe(!!revision);
+      const fork = await client.command("plugin.draft.fork", { workspaceId, draftId, revision: 1, title: "Copy" });
+      const copy = await api.draft(workspaceId, fork.result!.draftId!);
+      expect(copy.provenance).toEqual(credit);
+      expect(copy.sourceOrigin).toBeUndefined();
+      // The fork preserves credit, never the update binding. An unversioned
+      // offline import cannot become an update target by title or attribution.
+      expect((await api.registry(PLUGIN_HOME, "local")).local?.copies.map((c) => c.draftId)).toEqual(
+        revision ? [draftId] : [],
+      );
+      expect(await api.exportSource(workspaceId, copy.draftId, 1)).not.toHaveProperty("provenance");
+      const ref = { workspaceId, draftId: copy.draftId, revision: 1 };
+      await activate(ref);
+      const installed = await api.details(workspaceId, copy.draftId);
+      expect(installed.authoring?.installed?.provenance).toEqual(credit);
+      expect(installed.authoring?.update).toBeUndefined();
+      expect(installed.retainedCredit).toBeUndefined();
+      const snapshot = { kind: "registry", attribution: credit.attribution, adapted: false };
+      const listCredit = async () =>
+        (await api.list(PLUGIN_HOME)).items.find((i) => i.installationId === copy.draftId)?.sourceCredit;
+      expect(installed.installation.sourceCredit).toEqual(snapshot);
+      expect((await api.drafts(PLUGIN_HOME)).items.find((i) => i.draftId === copy.draftId)?.sourceCredit).toEqual(
+        snapshot,
+      );
+      expect(await listCredit()).toEqual(snapshot);
+      expect((await client.command("plugin.draft.delete", ref)).status).toBe("accepted");
+      const retained = await api.details(workspaceId, copy.draftId);
+      expect(retained.authoring).toBeUndefined();
+      expect(retained.retainedCredit).toEqual({ provenance: credit, adapted: false });
+      expect(retained.actionAccess).toEqual([{ id: "echo", required: [], optional: [] }]);
+      expect(await listCredit()).toEqual(snapshot);
+      await expect(api.exportSource(workspaceId, copy.draftId, 1)).rejects.toThrow();
+    };
+    if (!revision) {
+      const imported = await client.command("plugin.draft.import", approval);
+      expect(imported.status).toBe("accepted");
+      await verifyCredit(imported.result!.draftId!);
+      expect(request).not.toHaveBeenCalled();
+      return;
+    }
 
-  expect((await api.capabilities()).features).toContain("static-registry");
-  const page = await api.registry(workspaceId, "local");
-  expect(page).toMatchObject({
-    status: "bundled",
-    online: false,
-    registry: { revision: 0, entries: [{ id: "word", bundleDigest }] },
-  });
-  const review = await api.prepareRegistry(workspaceId, { id: "word", bundleDigest, revision: 0 });
-  expect(review.bundle).toEqual(bundle);
-  expect(review.ticket).toMatchObject({ title: "Word", files: 1, sourceDigest: bundle.sourceDigest });
-  expect(request).not.toHaveBeenCalled();
-}, 30000);
+    // A different tab can refresh the registry while confirmation is open.
+    const existing = await api.prepareRegistry(workspaceId, { id: "word", bundleDigest, revision });
+    const kept = await client.command("plugin.draft.import", { ...approval, handle: existing.ticket.handle });
+    expect(kept.status).toBe("accepted");
+    const copy = {
+      entryId: "word",
+      draftId: kept.result!.draftId!,
+      title: bundle.title,
+      revision: 1,
+      sourceDigest: bundle.sourceDigest,
+      baselineDigest: bundle.sourceDigest,
+      commit: "a".repeat(40),
+    };
+    const local = await api.registry(PLUGIN_HOME, "local");
+    expect(local.local?.copies).toEqual([copy]);
+    expect(local.local!.seq).toBeGreaterThan(page.local!.seq);
+    await activate({ workspaceId, draftId: copy.draftId, revision: 1 });
+    expect((await api.details(PLUGIN_HOME, copy.draftId)).authoring?.update).toEqual({
+      kind: "registry",
+      entryId: "word",
+    });
+    expect(request).not.toHaveBeenCalled();
+    expect(await api.draft(workspaceId, copy.draftId)).not.toHaveProperty("registryRevision");
+    request.mockResolvedValueOnce(
+      Response.json({ ...JSON.parse(index), revision: 2, commit: "b".repeat(40), entries: [] }),
+    );
+    const withdrawn = await api.registry(workspaceId, "refresh");
+    expect(withdrawn.registry.entries).toEqual([]);
+    expect(withdrawn.local?.copies).toEqual([{ ...copy, removed: true }]);
+    expect((await api.registry(PLUGIN_HOME, "local")).local?.copies).toEqual(withdrawn.local?.copies);
+    expect((await client.command("plugin.draft.import", approval)).status).toBe("rejected");
+    const bundled = await api.registry(workspaceId, "bundled");
+    expect(bundled.registry.entries).toEqual([]);
+    expect(bundled.local?.copies).toEqual([copy]);
+    await verifyCredit(kept.result!.draftId!);
+    expect((await api.draft(workspaceId, kept.result!.draftId!)).sourceDigest).toBe(bundle.sourceDigest);
+    expect(request).toHaveBeenCalledOnce();
+  },
+  30000,
+);
 
 it.runIf(supportsDarwinRuntime())(
   "commits only a reviewed and healthy Bun replacement, preserves the old route after failure and drops Agent grants",
@@ -6622,14 +9019,15 @@ it.runIf(supportsDarwinRuntime())(
     });
     const author = await agent("ask");
     const draftId = (await author.command("plugin.draft.create", { workspaceId, title: "Upgrade" })).result!.draftId!;
-    const stage = async (revision: number, fail = false) => {
+    const stage = async (revision: number, fail = false, target = workspaceId) => {
       const source = `import {defineHost,schema} from "ramulus";
    import {appendFileSync} from "node:fs";
    import {join} from "node:path";
    export const meta={title:"Change",uses:["host.full"]};
-   export const host=defineHost({tools:{revision:{input:schema.object({}),output:schema.string(),sample:"example"}}},async({directory})=>{
+   export const host=defineHost({tools:{revision:{input:schema.object({}),output:schema.string(),sample:"example"}}},async({directory,dataDirectory})=>{
      appendFileSync(join(directory,"initializations"),"${revision}");
      ${fail ? 'if(directory)throw Error("init failure");' : ""}
+     appendFileSync(join(dataDirectory,"versions"),"${revision}");
      return {tools:{async revision(){return "version-${revision}"}}};
    });`;
       const { blobId } = await author.plugins!.upload(workspaceId, draftId, source);
@@ -6655,16 +9053,17 @@ it.runIf(supportsDarwinRuntime())(
       const digest = (await api.draft(workspaceId, draftId)).previewDigest!;
       const proposalId = (
         await client.command("plugin.propose", {
-          workspaceId,
+          workspaceId: target,
           draftId,
           digest,
           revision,
           requestedActions: ["revision"],
         })
       ).result!.proposalId!;
-      const { systemReview, expectedGeneration } = await api.proposal(workspaceId, proposalId);
-      const scope = { workspaceId, digest, expectedGeneration };
-      if (expectedGeneration) {
+      const { systemReview, expectedGeneration } = await api.proposal(target, proposalId);
+      const scope = { workspaceId: target, digest, expectedGeneration };
+      if (target === PLUGIN_HOME) expect(systemReview).toBeUndefined();
+      else if (expectedGeneration) {
         expect(systemReview?.binding).toHaveLength(64);
         expect((await client.command("plugin.prepare", { ...scope, proposalId })).status).toBe("rejected");
       }
@@ -6679,14 +9078,16 @@ it.runIf(supportsDarwinRuntime())(
     const first = await stage(1);
     expect((await client.command("plugin.activate", first)).status).toBe("accepted");
     const describe = async () => (await api.describe(workspaceId, draftId, "revision")).systemAccess!;
+    const peer = await agent("ask");
     const trust = {
       workspaceId,
       installationId: draftId,
+      actionId: "revision",
       digest: first.digest,
       expectedGeneration: 1,
       binding: (await describe()).binding,
       trusted: true,
-      agents: [author.agentId],
+      agents: [peer.agentId],
     };
     expect((await client.command("plugin.host.trust", trust)).status).toBe("accepted");
     const invoke = async (generation: number, version: number) => {
@@ -6719,17 +9120,150 @@ it.runIf(supportsDarwinRuntime())(
       });
     await invoke(1, 1);
     expect(marker()).toBe("12");
-    expect((await describe()).agents).toEqual([author.agentId]);
+    expect((await describe()).agents).toEqual([peer.agentId]);
     const third = await stage(3);
+    const cursor = (await peer.plugins!.list(workspaceId)).seq;
     const activated = await client.command("plugin.activate", third);
     expect(activated).toMatchObject({ status: "accepted", result: { generation: "2" } });
     expect(await client.command("plugin.activate", third, activated.commandId)).toEqual(activated);
     expect(await describe()).toMatchObject({ trusted: true, agents: [] });
+    expect((await peer.plugins!.changes(workspaceId, cursor)).events).toMatchObject([
+      { type: "plugin.access.changed", resourceId: draftId, revision: 2, workspaceId, status: "revoked" },
+    ]);
     await invoke(2, 3);
     expect(marker()).toBe("123");
+    // Without an execution target the catalog may update the definition,
+    // but cannot inspect workspace trust or run the new factory.
+    expect((await api.describe(PLUGIN_HOME, draftId, "revision")).systemAccess).toBeUndefined();
+    const fourth = await stage(4, false, PLUGIN_HOME);
+    expect(await client.command("plugin.activate", fourth)).toMatchObject({
+      status: "accepted",
+      result: { generation: "3" },
+    });
+    const access = await describe();
+    expect(access.trusted).toBe(false);
+    expect(marker()).toBe("123");
+    const grant = { ...trust, expectedGeneration: 3, digest: fourth.digest, binding: access.binding, agents: [] };
+    expect((await client.command("plugin.host.trust", grant)).status).toBe("accepted");
+    await invoke(3, 4);
+    // A file-only plugin must still offer deletion. The live generation
+    // cannot keep its data or system trust after a Host-wide clear.
+    expect((await api.details(PLUGIN_HOME, draftId)).storedBytes).toBe(3);
+    const erased = await client.command("plugin.data.delete", {
+      workspaceId: PLUGIN_HOME,
+      installationId: draftId,
+      expectedGeneration: 3,
+    });
+    expect(erased.status).toBe("accepted");
+    expect((await api.details(workspaceId, draftId)).storedBytes).toBe(0);
+    expect((await describe()).trusted).toBe(false);
+    expect(marker()).toBe("1234");
   },
   60000,
 );
+
+it("compares a staged update with the saved preview without sampling, writing or spending the ticket", async () => {
+  const { privateDirectory } = await import("../../plugins/private-directory.ts");
+  const root = mkdtempSync(join(tmpdir(), "directory-compare-"));
+  cleanups.push(async () => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "ranking.tsx");
+  const source = reviewSource("Include tests");
+  writeFileSync(path, source);
+  const runtime = reviewRuntime();
+  const execute = vi.spyOn(runtime, "execute");
+  const directory = privateDirectory({ root, name: "Team", sourceId: "eng" });
+  const binding = {
+    sourceId: "eng",
+    name: "Team",
+    list: directory.list.bind(directory),
+    read: vi.fn(directory.read.bind(directory)),
+  };
+  const { api, client, workspaceId, browser, agent } = await fixture({
+    pluginScripts: runtime,
+    pluginDirectory: binding,
+  });
+  const select = () => api.prepareDirectory(workspaceId, { sourceId: "eng", id: "ranking" });
+  const first = await select();
+  const original = await client.command("plugin.draft.import", {
+    workspaceId,
+    handle: first.ticket.handle,
+    sourceDigest: first.ticket.sourceDigest,
+  });
+  const draftId = original.result!.draftId!;
+  await waitForBuild(async () => expect((await api.draft(workspaceId, draftId)).previewRevision).toBe(1));
+  const draft = await api.draft(workspaceId, draftId);
+  const digest = draft.previewDigest!;
+  const proposal = await client.command("plugin.propose", {
+    workspaceId,
+    draftId,
+    revision: 1,
+    digest,
+    requestedActions: ["open"],
+  });
+  const approval = { workspaceId, digest, expectedGeneration: 0 };
+  const op = await client.command("plugin.prepare", { ...approval, proposalId: proposal.result!.proposalId! });
+  expect((await client.command("plugin.activate", { ...approval, operationId: op.result!.operationId! })).status).toBe(
+    "accepted",
+  );
+  binding.read.mockClear();
+  const updateFrom = async () => (await api.details(PLUGIN_HOME, draftId)).authoring?.update;
+  expect(await updateFrom()).toEqual({ kind: "directory" });
+  binding.sourceId = "different";
+  expect(await updateFrom()).toBeUndefined();
+  binding.sourceId = "eng";
+  expect(binding.read).not.toHaveBeenCalled();
+  execute.mockClear();
+  writeFileSync(
+    path,
+    source +
+      `
+    import { defineAction, schema } from "ramulus";
+    export const count = defineAction({
+      id:"count",uses:["workspace.changes.read"],input:schema.object({}),output:schema.integer({min:0}),
+      async run(ctx) { return (await ctx.workspace.changes()).files.length; }
+    });`,
+  );
+  const { ticket, bundle } = await select();
+  expect(ticket.compareAccess).toBe(true);
+  const ref = {
+    draftId,
+    revision: 1,
+    baseDigest: first.ticket.sourceDigest,
+    sourceDigest: ticket.sourceDigest,
+    handle: ticket.handle,
+  };
+  await expect(browser().client.plugins!.compareSource(workspaceId, ref)).rejects.toThrow();
+  await expect((await agent("ask")).plugins!.compareSource(workspaceId, ref)).rejects.toThrow();
+  await expect(api.compareSource(workspaceId, { ...ref, baseDigest: ticket.sourceDigest })).rejects.toThrow();
+  await expect(api.compareSource(workspaceId, { ...ref, revision: 2 })).rejects.toThrow();
+  const local = await api.prepareSource(workspaceId, JSON.stringify(bundle));
+  expect(local.compareAccess).toBeUndefined();
+  await expect(api.compareSource(workspaceId, { ...ref, handle: local.handle })).rejects.toThrow();
+  await api.releaseSource(workspaceId, local);
+  await expect(api.compareSource(workspaceId, ref)).resolves.toEqual({
+    draftId,
+    revision: 1,
+    baseDigest: ref.baseDigest,
+    sourceDigest: ref.sourceDigest,
+    actions: [{ id: "count", after: { required: ["workspace.changes.read"], optional: [] } }],
+  });
+  expect(execute).not.toHaveBeenCalled();
+  expect(await api.draft(workspaceId, draftId)).toEqual(draft);
+  const released = await select();
+  const other = { ...ref, handle: released.ticket.handle };
+  const inFlight = api.compareSource(workspaceId, other);
+  const stopped = expect(inFlight).rejects.toMatchObject({ code: "consent_expired" });
+  await api.releaseSource(workspaceId, released.ticket);
+  await stopped;
+  await expect(api.compareSource(workspaceId, other)).rejects.toThrow();
+  const imported = await client.command("plugin.draft.import", {
+    workspaceId,
+    handle: ticket.handle,
+    sourceDigest: ticket.sourceDigest,
+  });
+  expect(imported.status).toBe("accepted");
+  await expect(api.compareSource(workspaceId, ref)).rejects.toThrow();
+}, 45000);
 
 it("keeps a private directory local, rechecks the whole tree before import and preserves the reviewed baseline", async () => {
   const { privateDirectory } = await import("../../plugins/private-directory.ts");
@@ -6739,9 +9273,10 @@ it("keeps a private directory local, rechecks the whole tree before import and p
   mkdirSync(folder);
   const path = join(folder, "plugin.ts");
   writeFileSync(path, "export const a=1");
-  const { api, client, workspaceId, agent, browser } = await fixture({
+  const directory = privateDirectory({ root, name: "Team", sourceId: "eng" });
+  const { api, client, workspaceId, agent, browser, host } = await fixture({
     pluginScripts: { runtime: "quickjs-wasm-v1", execute: vi.fn() },
-    pluginDirectory: privateDirectory({ root, name: "Team", sourceId: "eng" }),
+    pluginDirectory: directory,
   });
   const remote = browser().client.plugins!;
   expect((await api.capabilities()).features).toContain("private-directory");
@@ -6761,24 +9296,135 @@ it("keeps a private directory local, rechecks the whole tree before import and p
   };
   const stale = await read();
   writeFileSync(join(folder, "added.ts"), "export {}");
-  expect((await client.command("plugin.draft.import", stale)).status).toBe("rejected");
+  const changed = await client.command("plugin.draft.import", stale);
+  expect(changed.error?.code).toBe("draft_conflict");
+  rmSync(join(folder, "added.ts"));
+  expect(await client.command("plugin.draft.import", stale, changed.commandId)).toEqual(changed);
+  expect((await client.command("plugin.draft.import", stale)).error?.code).toBe("consent_expired");
+  writeFileSync(join(folder, "added.ts"), "export {}");
   const valid = await read();
-  const first = await client.command("plugin.draft.import", valid);
+  let release!: () => void;
+  const delay = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const fetch = directory.read.bind(directory);
+  const blocked = vi.spyOn(directory, "read").mockImplementationOnce(async (...args) => {
+    await delay;
+    return fetch(...args);
+  });
+  const original = client.command("plugin.draft.import", valid);
+  try {
+    await vi.waitFor(() => expect(blocked).toHaveBeenCalledOnce());
+    expect((await client.command("plugin.draft.import", valid)).error?.code).toBe("quota_exceeded");
+  } finally {
+    release();
+    blocked.mockRestore();
+  }
+  const first = await original;
   expect(first.status).toBe("accepted");
   const draftId = first.result!.draftId!;
   expect((await api.draft(workspaceId, draftId)).sourceOrigin).toMatchObject({ kind: "directory", revision: 1 });
+  const fork = await client.command("plugin.draft.fork", { workspaceId, draftId, revision: 1, title: "My team copy" });
+  const teamCopy = await api.draft(workspaceId, fork.result!.draftId!);
+  expect(teamCopy.sourceOrigin).toBeUndefined();
+  expect(teamCopy.provenance).toEqual({
+    kind: "directory",
+    name: "Team",
+    id: "word",
+    sourceDigest: valid.sourceDigest,
+  });
+  const { canSyncPlugin } = await import("@ramulus/core");
+  expect(canSyncPlugin(teamCopy)).toBe(false);
+  expect(host.repo.plugins.draftSummaries(workspaceId, "local-operator", true)).toHaveLength(0);
   const { hostId, dataEpoch } = await api.editingBase(workspaceId, draftId);
   const replace = { draftId, revision: 1, sourceDigest: valid.sourceDigest, hostId, dataEpoch };
   writeFileSync(path, "export const a=2");
   const update = await read();
   expect((await client.command("plugin.draft.import", { ...update, replace })).status).toBe("accepted");
-  rmSync(folder, { recursive: true });
   expect((await api.draft(workspaceId, draftId)).sourceOrigin).toMatchObject({
     revision: 2,
     sourceDigest: update.sourceDigest,
   });
+  const { blobId } = await api.upload(workspaceId, draftId, "export const a=42");
+  const edited = await client.command("plugin.draft.checkpoint", {
+    workspaceId,
+    draftId,
+    baseRevision: 2,
+    files: [{ path: "plugin.ts", blobId }],
+    deletes: [],
+  });
+  expect(edited.status).toBe("accepted");
+  const local = { ...replace, revision: 3, sourceDigest: edited.result!.sourceDigest! };
+  writeFileSync(path, "export const a=3");
+  for (const replacement of [local, { ...local, reviewedBaseline: valid.sourceDigest }]) {
+    const refused = await client.command("plugin.draft.import", { ...(await read()), replace: replacement });
+    expect(refused.error?.code).toBe("draft_conflict");
+  }
+  const copy = await client.command("plugin.draft.import", await read());
+  expect(copy.status).toBe("accepted");
+  expect(copy.result?.draftId).not.toBe(draftId);
+  expect((await api.draft(workspaceId, draftId)).sourceDigest).toBe(local.sourceDigest);
+  const twins = (await api.drafts(workspaceId)).items;
+  expect(twins.find((item) => item.draftId === draftId)?.modifiedSinceImport).toBe(true);
+  expect(twins.find((item) => item.draftId === copy.result?.draftId)?.modifiedSinceImport).toBeUndefined();
+  const reviewed = { ...local, reviewedBaseline: update.sourceDigest };
+  const next = await read();
+  expect((await client.command("plugin.draft.import", { ...next, replace: reviewed })).status).toBe("accepted");
+  rmSync(folder, { recursive: true });
+  expect((await api.draft(workspaceId, draftId)).sourceOrigin).toMatchObject({
+    revision: 4,
+    sourceDigest: next.sourceDigest,
+  });
+  expect((await api.exportSource(workspaceId, draftId, 3)).sourceDigest).toBe(local.sourceDigest);
+  expect((await api.drafts(workspaceId)).items.some((item) => item.modifiedSinceImport)).toBe(false);
   expect((await api.list(workspaceId)).items.some((i) => i.installationId === draftId)).toBe(false);
 }, 30000);
+
+it("recovers a lost private repository creation by binding the discovered repo after restart", async () => {
+  const account = { login: "example", id: 91 };
+  const repository = { id: 44, name: "ramulus-plugins", branch: "main" };
+  const create = vi.fn((check: () => void) => {
+    check();
+    throw Error("reply lost");
+  });
+  const { api, client, workspaceId, restart } = await fixture({
+    pluginPersonalGithub: async () => ({
+      account,
+      confirmCredential: async () => undefined,
+      create,
+      async repositories() {
+        return { repositories: create.mock.calls.length ? [repository] : [], more: false };
+      },
+      async open() {
+        return {
+          head: "a".repeat(40),
+          current: true,
+          entries: [],
+          history: async () => ({ cursor: { tip: "a".repeat(40), page: 1 }, history: [], more: false }),
+          read: async () => undefined,
+        };
+      },
+      async commit() {
+        throw Error("unexpected upload");
+      },
+    }),
+    pluginScripts: { runtime: "quickjs-wasm-v1", execute: vi.fn() },
+  });
+  const attempt = () =>
+    client.command("plugin.sync", { workspaceId, decision: { type: "create", account } }, "private-create-attempt-001");
+  const receipt = await attempt();
+  expect(receipt.error?.code).toBe("outcome_unknown");
+  await restart();
+  expect(await attempt()).toEqual(receipt);
+  expect(await api.personalSync(workspaceId, { type: "status" })).toMatchObject({ binding: null, links: [] });
+  expect(await api.personalSync(workspaceId, { type: "account" })).toMatchObject({
+    account,
+    repositories: [repository],
+  });
+  const bound = await client.command("plugin.sync", { workspaceId, decision: { type: "bind", account, repository } });
+  expect(bound.status).toBe("accepted");
+  expect(create).toHaveBeenCalledOnce();
+});
 
 it("synchronizes only selected drafts, compares on two Hosts and never repeats an uncertain private write", async () => {
   const { pluginSingleSource, pluginDirectorySource } = await import("@ramulus/core");
@@ -6793,8 +9439,10 @@ it("synchronizes only selected drafts, compares on two Hosts and never repeats a
     user = account;
   const history = new Map<string, Map<string, Awaited<ReturnType<typeof example>>>>([[commit, new Map()]]);
   const current = () => history.get(commit)!;
-  const connector = vi.fn<import("./sync-port.ts").PersonalGithub>(async () => ({
+  let holdRead: ((signal: AbortSignal) => Promise<void>) | undefined;
+  const connector = vi.fn<import("./sync-port.ts").PersonalGithub>(async (signal) => ({
     account: user,
+    confirmCredential: async () => undefined,
     async repositories() {
       return { repositories: [repository], more: false };
     },
@@ -6806,12 +9454,21 @@ it("synchronizes only selected drafts, compares on two Hosts and never repeats a
       if (!privateRepo || repo.id !== repository.id) throw Error("wrong repository");
       return {
         head: at,
+        current: at === commit,
         entries: [...history.get(at)!.keys()],
-        async history() {
-          return [...history.keys()];
+        async history(cursor = { tip: commit, page: 1 }) {
+          const keys = [...history.keys()].reverse();
+          const start = keys.indexOf(cursor.tip) + (cursor.page - 1) * 30;
+          return {
+            cursor,
+            history: keys.slice(start, start + 30).map((key) => ({ commit: key })),
+            more: keys.length > start + 30,
+          };
         },
         async read(id) {
-          return history.get(at)!.get(id);
+          await holdRead?.(signal);
+          const remote = history.get(at)!.get(id);
+          return remote && { remote, remoteKind: remote.files.length > 1 ? "directory" : "file" };
         },
       };
     },
@@ -6821,7 +9478,7 @@ it("synchronizes only selected drafts, compares on two Hosts and never repeats a
       const next = new Map(current());
       for (const item of items) if (item.action === "push") next.set(item.id, item.local!);
       writes++;
-      commit = String(writes).repeat(40);
+      commit = String(writes).repeat(40).slice(0, 40);
       history.set(commit, next);
       if (lost) throw Error("connection lost");
       return commit;
@@ -6876,7 +9533,7 @@ it("synchronizes only selected drafts, compares on two Hosts and never repeats a
   }
   const first = await machine(true);
   const word = await first.save(await example("word", 1));
-  await first.save(await example("other", 2));
+  const other = await first.save(await example("other", 2));
   const preview = await first.compare([word]);
   expect(preview.items[0]?.action).toBe("push");
   expect(writes).toBe(0);
@@ -6890,6 +9547,10 @@ it("synchronizes only selected drafts, compares on two Hosts and never repeats a
     [
       { path: "plugin.ts", source: "export {}" },
       { path: "util.ts", source: "export const n=2" },
+      {
+        path: "plugin.lock.json",
+        source: JSON.stringify({ format: 1, sdkMajor: 1, compiler: "6.0.3", target: "ES2022", packages: [] }),
+      },
     ],
     hash,
   );
@@ -6897,6 +9558,13 @@ it("synchronizes only selected drafts, compares on two Hosts and never repeats a
   const stale = await first.compare([word]);
   history.set("e".repeat(40), new Map(current()));
   commit = "e".repeat(40);
+  const pinned = { tip: snapshot, page: 1 };
+  expect(await first.query({ type: "browse", bindingId: first.bindingId, cursor: pinned })).toMatchObject({
+    commit: snapshot,
+    cursor: pinned,
+    history: [{ commit: snapshot }, { commit: "a".repeat(40) }],
+    more: false,
+  });
   expect((await first.apply(stale.handle)).status).toBe("rejected");
   expect(writes).toBe(1);
   const updated = await first.compare([word]);
@@ -6921,34 +9589,226 @@ it("synchronizes only selected drafts, compares on two Hosts and never repeats a
   };
   const historical = await restore(snapshot);
   expect((await second.api.draft(second.workspaceId, historical)).files).toHaveLength(1);
+  expect((await second.compare([historical])).items[0]?.action).toBe("conflict");
   const copy = await restore(commit);
-  expect((await second.api.draft(second.workspaceId, copy)).files).toHaveLength(2);
+  expect(await second.api.exportSource(second.workspaceId, copy, 1)).toEqual(next);
+  expect((await second.api.draft(second.workspaceId, copy)).provenance).toEqual({
+    kind: "sync",
+    sourceDigest: next.sourceDigest,
+  });
+  expect((await first.api.draft(first.workspaceId, word)).provenance).toBeUndefined();
   expect(await second.status()).toMatchObject({ links: [] });
-  expect((await second.apply((await second.compare([copy])).handle)).status).toBe("accepted");
+  // A new Host can edit immediately, without first confirming an unchanged sync.
   await second.save(await example("word", 3), copy);
-  expect((await second.apply((await second.compare([copy])).handle)).status).toBe("accepted");
+  await second.restart();
+  // Only a selected tip restore can claim the original path. A same-name
+  // historical copy cannot steal its base by being checked first.
+  expect((await second.compare([historical])).items[0]).toMatchObject({ id: "word", action: "conflict" });
+  const together = await second.compare([historical, copy]);
+  const alternate = together.items[0]!.id;
+  expect(alternate).toMatch(/^word-[a-f0-9]{10}$/);
+  expect(together.items).toMatchObject([
+    { draftId: historical, id: alternate, action: "push" },
+    { draftId: copy, id: "word", action: "push" },
+  ]);
+  expect((await second.compare([copy, historical])).items).toMatchObject([
+    { draftId: copy, id: "word", action: "push" },
+    { draftId: historical, id: alternate, action: "push" },
+  ]);
+  const edited = await second.compare([copy]);
+  expect(edited.items[0]).toMatchObject({ id: "word", action: "push" });
+  expect(await second.status()).toMatchObject({ links: [] });
+  expect(writes).toBe(2);
+  expect((await second.apply(edited.handle)).status).toBe("accepted");
+  expect(await second.status()).toMatchObject({ links: [{ draftId: copy, id: "word" }] });
   const pull = await first.compare([word]);
   expect(pull.items[0]?.action).toBe("pull");
   expect((await first.apply(pull.handle)).status).toBe("accepted");
-  expect((await first.api.draft(first.workspaceId, word)).files).toHaveLength(1);
+  const pulled = await first.api.draft(first.workspaceId, word);
+  expect(pulled.files).toHaveLength(1);
+  expect(pulled.provenance).toEqual({ kind: "sync", sourceDigest: pulled.sourceDigest });
   await first.save(await example("word", 4), word);
   await second.save(await example("word", 5), copy);
   expect((await second.apply((await second.compare([copy])).handle)).status).toBe("accepted");
-  const conflict = await first.compare([word]);
-  expect(conflict.items[0]?.action).toBe("conflict");
+  const conflict = await first.compare([word, other]);
+  expect(conflict.items.map((item) => item.action)).toEqual(["conflict", "push"]);
   expect((await first.apply(conflict.handle)).status).toBe("rejected");
+  expect(current().has("other")).toBe(false);
+  // Recover exactly the version compared, even if the other Host keeps editing.
+  await second.save(await example("word", 6), copy);
+  expect((await second.apply((await second.compare([copy])).handle)).status).toBe("accepted");
+  const recovery = await first.query({
+    type: "restore",
+    id: "word",
+    commit: conflict.commit,
+    bindingId: first.bindingId,
+  });
+  if (recovery.type !== "review") throw Error();
+  expect(recovery.items.map((item) => item.action)).toEqual(["copy"]);
+  const recovered = await first.apply(recovery.handle);
+  expect(recovered.status).toBe("accepted");
+  const independent = recovered.result!.draftId!;
+  expect(independent).not.toBe(word);
+  await first.restart();
+  expect((await first.api.draft(first.workspaceId, independent)).sourceDigest).toBe(
+    (await example("word", 5)).sourceDigest,
+  );
+  expect((await first.api.draft(first.workspaceId, word)).sourceDigest).toBe((await example("word", 4)).sourceDigest);
+  expect(current().get("word")?.sourceDigest).toBe((await example("word", 6)).sourceDigest);
+  expect(await first.status()).toMatchObject({ links: [{ draftId: word }] });
+  expect((await first.api.list(first.workspaceId)).items.map((i) => i.installationId)).toEqual([builtinRankingId]);
+  expect(writes).toBe(5);
   privateRepo = false;
   await expect(first.compare([word])).rejects.toThrow();
   privateRepo = true;
   user = { ...account, id: 32 };
   await expect(first.compare([word])).rejects.toThrow();
+  user = account;
+  let notify!: (signal: AbortSignal) => void;
+  const reading = new Promise<AbortSignal>((resolve) => {
+    notify = resolve;
+  });
+  holdRead = async (signal) => {
+    notify(signal);
+    await new Promise<void>((_, reject) =>
+      signal.addEventListener("abort", () => reject(Error("cancelled")), { once: true }),
+    );
+  };
+  const interrupted = expect(first.compare([word])).rejects.toThrow();
+  const signal = await reading;
   expect((await first.decide({ type: "stop", bindingId: first.bindingId, draftId: word })).status).toBe("accepted");
+  expect(signal.aborted).toBe(true);
+  await interrupted;
+  holdRead = undefined;
   expect(await first.status()).toMatchObject({ links: [] });
+  // New selections share one commit. Editing a stopped draft never adds it back.
+  await first.save(await example("word", 7), word);
+  const third = await first.save(await example("third", 1));
+  const batch = await first.compare([other, third]);
+  expect(batch.items.map((item) => item.action)).toEqual(["push", "push"]);
+  expect((await first.apply(batch.handle)).status).toBe("accepted");
+  expect([...current().keys()]).toEqual(["word", "other", "third"]);
+  expect(current().get("word")?.sourceDigest).toBe((await example("word", 6)).sourceDigest);
+  // An external deletion is never propagated to local data or silently recreated.
+  history.set("f".repeat(40), new Map(current()));
+  commit = "f".repeat(40);
+  current().delete("third");
+  const removed = await first.compare([third]);
+  expect(removed.items[0]?.action).toBe("removed");
+  expect((await first.apply(removed.handle)).status).toBe("rejected");
+  expect((await first.api.draft(first.workspaceId, third)).revision).toBe(1);
+  expect(current().has("third")).toBe(false);
+  // Separate copies of one single-file template keep independent remote names.
+  // A lost first upload must reconnect to the same files, even in reverse order.
+  const duplicate = await first.save(await example("other", 3));
+  const extra = await first.save(await example("other", 4));
+  const copies = await first.compare([duplicate, extra]);
+  const [left, right] = copies.items.map((i) => i.id) as [string, string];
+  expect(new Set(["other", left, right]).size).toBe(3);
+  expect(copies.items.map((i) => i.action)).toEqual(["push", "push"]);
+  expect(copies.items[0]?.local?.files[0]?.path).toBe(`${left}.ts`);
+  lost = true;
+  expect((await first.apply(copies.handle)).error?.code).toBe("outcome_unknown");
+  lost = false;
+  await first.restart();
+  const retry = await first.compare([extra, duplicate]);
+  expect(retry.items.map((i) => [i.id, i.action])).toEqual([
+    [right, "same"],
+    [left, "same"],
+  ]);
+  expect((await first.apply(retry.handle)).status).toBe("accepted");
+  expect(writes).toBe(7);
+  await first.save(await example("other", 5), extra);
+  expect((await first.apply((await first.compare([extra])).handle)).status).toBe("accepted");
+  expect(current().get(right)?.sourceDigest).toBe((await example(right, 5)).sourceDigest);
+  expect(current().get("other")?.sourceDigest).toBe((await example("other", 2)).sourceDigest);
+  const restored = await second.query({ type: "restore", id: left, bindingId: second.bindingId, commit });
+  if (restored.type !== "review") throw Error();
+  const restoredId = (await second.apply(restored.handle)).result!.draftId!;
+  const reuse = await second.compare([restoredId]);
+  expect(reuse.items[0]?.action).toBe("same");
+  expect((await second.apply(reuse.handle)).status).toBe("accepted");
+  await second.save(await example(left, 6), restoredId);
+  expect((await second.apply((await second.compare([restoredId])).handle)).status).toBe("accepted");
+  const incoming = await first.compare([duplicate]);
+  expect(incoming.items[0]).toMatchObject({ id: left, action: "pull" });
+  expect((await first.apply(incoming.handle)).status).toBe("accepted");
+  expect(await first.api.exportSource(first.workspaceId, duplicate, 2)).toEqual(await example("other", 6));
+  expect((await first.compare([duplicate, extra, other])).items.map((i) => i.action)).toEqual(["same", "same", "same"]);
+  expect((await first.decide({ type: "stop", bindingId: first.bindingId, draftId: duplicate })).status).toBe(
+    "accepted",
+  );
+  expect((await first.compare([duplicate])).items[0]).toMatchObject({ id: left, action: "same" });
+  const pending = await first.compare([other]);
   expect((await first.decide({ type: "disconnect", bindingId: first.bindingId })).status).toBe("accepted");
+  expect((await first.apply(pending.handle)).status).toBe("rejected");
+  await first.restart();
   expect(await first.status()).toMatchObject({ binding: null, links: [] });
-  expect((await first.api.draft(first.workspaceId, word)).revision).toBe(4);
+  expect((await first.api.draft(first.workspaceId, word)).revision).toBe(5);
+  expect((await first.api.draft(first.workspaceId, independent)).revision).toBe(1);
   expect(current().has("word")).toBe(true);
-  expect(writes).toBe(4);
+  // Stopping drops the base. A fresh restore cannot overwrite a later remote edit.
+  expect((await second.decide({ type: "stop", bindingId: second.bindingId, draftId: copy })).status).toBe("accepted");
+  await second.save(await example("word", 7), copy);
+  expect((await second.compare([copy])).items[0]?.action).toBe("conflict");
+  const fresh = await restore(commit);
+  await second.save(await example("word", 8), fresh);
+  const prepared = await second.compare([fresh]);
+  expect(prepared.items[0]?.action).toBe("push");
+  history.set("b".repeat(40), new Map(current()));
+  commit = "b".repeat(40);
+  current().set("word", await example("word", 9));
+  expect((await second.apply(prepared.handle)).status).toBe("rejected");
+  expect((await second.compare([fresh])).items[0]?.action).toBe("conflict");
+  expect(writes).toBe(9);
+
+  // Two tip restores share the same base. If GitHub committed the alternate
+  // but the receipt was lost, retrying just that draft must keep its path.
+  const twins = [await restore(commit), await restore(commit)].sort();
+  const twin = twins[1]!;
+  await second.save(await example("word", 10), twin);
+  const both = await second.compare(twins);
+  const twinId = both.items[1]!.id;
+  expect(twinId).toMatch(/^word-[a-f0-9]{10}$/);
+  expect(both.items).toMatchObject([
+    { id: "word", action: "same" },
+    { id: twinId, action: "push" },
+  ]);
+  lost = true;
+  expect((await second.apply(both.handle)).error?.code).toBe("outcome_unknown");
+  lost = false;
+  await second.restart();
+  const onlyTwin = await second.compare([twin]);
+  expect(onlyTwin.items[0]).toMatchObject({ id: twinId, action: "same" });
+  await second.save(await example("renamed", 10), twin);
+  const renamedTwin = await second.compare([twin]);
+  expect(renamedTwin.items[0]).toMatchObject({ id: twinId, action: "same" });
+  expect((await second.apply(renamedTwin.handle)).status).toBe("accepted");
+  expect(current().get("word")?.sourceDigest).toBe((await example("word", 9)).sourceDigest);
+
+  // A repository file named plugin.ts is still a single file. Pulling
+  // content should preserve the name the user gave their local copy.
+  history.set("d".repeat(40), new Map(current()));
+  commit = "d".repeat(40);
+  current().set("plugin", await example("plugin", 1));
+  const aliasReview = await second.query({ type: "restore", id: "plugin", bindingId: second.bindingId, commit });
+  if (aliasReview.type !== "review") throw Error();
+  const alias = (await second.apply(aliasReview.handle)).result!.draftId!;
+  await second.save(await example("alias", 1), alias);
+  const linkAlias = await second.compare([alias]);
+  expect(linkAlias.items[0]).toMatchObject({ id: "plugin", action: "same" });
+  expect((await second.apply(linkAlias.handle)).status).toBe("accepted");
+  history.set("c".repeat(40), new Map(current()));
+  commit = "c".repeat(40);
+  current().set("plugin", await example("plugin", 2));
+  const pullAlias = await second.compare([alias]);
+  expect(pullAlias.items[0]).toMatchObject({ id: "plugin", action: "pull" });
+  expect((await second.apply(pullAlias.handle)).status).toBe("accepted");
+  expect((await second.api.draft(second.workspaceId, alias)).files.map((f) => f.path)).toEqual(["alias.ts"]);
+  expect((await second.compare([alias])).items[0]?.action).toBe("same");
+  expect((await second.decide({ type: "disconnect", bindingId: second.bindingId })).status).toBe("accepted");
+  expect(await second.status()).toMatchObject({ binding: null, links: [] });
+  expect(writes).toBe(10);
 }, 60000);
 it.runIf(supportsDarwinRuntime())(
   "binds an exclusive service to one human-approved lease, stops it and never replays it",
@@ -6970,7 +9830,12 @@ it.runIf(supportsDarwinRuntime())(
  async({directory})=>({tools:{async listen(_,ctx){
   const path=join(directory,"events");
   writeFileSync(path+".lock","lease",{flag:"wx"});
+  writeFileSync(path+".pid",String(process.pid));
   appendFileSync(path,"start ");
+  if (!existsSync(path+".pulse")) {
+    while (!existsSync(path+".pulse") && !ctx.signal.aborted) await Bun.sleep(10);
+    ctx.progress(1,2);
+  }
   await new Promise<void>(resolve=>ctx.signal.addEventListener("abort",()=>resolve(),{once:true}));
   while(existsSync(path+".hold"))await Bun.sleep(10);
   unlinkSync(path+".lock");
@@ -7014,6 +9879,7 @@ it.runIf(supportsDarwinRuntime())(
       (
         await client.command("plugin.host.trust", {
           ...target,
+          actionId: "listen",
           digest,
           binding: prior.binding,
           agents: [],
@@ -7029,6 +9895,7 @@ it.runIf(supportsDarwinRuntime())(
       (
         await client.command("plugin.host.trust", {
           ...target,
+          actionId: "listen",
           digest,
           binding: start.binding,
           agents: [author.agentId],
@@ -7055,7 +9922,13 @@ it.runIf(supportsDarwinRuntime())(
     const runId = receipt.result!.runId!;
     const events = () => (existsSync(path) ? readFileSync(path, "utf8") : "");
     await vi.waitFor(() => expect(events()).toBe("start "), { timeout: 10000 });
-    expect((await description()).service).toMatchObject({ state: "running", runId });
+    const workerPid = () => Number(readFileSync(`${path}.pid`, "utf8"));
+    const current = (await description()).service!;
+    expect(current).toMatchObject({ state: "running", runId, worker: { pid: workerPid() } });
+    expect(current.worker!.lastActivityAt).toBeLessThanOrEqual(Date.now());
+    writeFileSync(`${path}.pulse`, "go");
+    await vi.waitFor(async () => expect((await api.run(workspaceId, runId)).progress?.completed).toBe(1));
+    expect((await description()).service!.worker!.lastActivityAt).toBeGreaterThan(current.worker!.lastActivityAt);
     expect((await client.command("plugin.cancel", { workspaceId, runId })).status).toBe("rejected");
     expect((await client.command("plugin.service.start", start)).status).toBe("rejected");
     expect((await client.command("plugin.service.stop", { ...input, runId: "invalid" })).status).toBe("rejected");
@@ -7147,6 +10020,8 @@ it.runIf(supportsDarwinRuntime())(
     expect(await api.run(workspaceId, lease.runId)).toMatchObject({ systemCall: "stopped", status: "cancelled" });
     const resumed = (await description()).service!;
     expect(resumed.runId).not.toBe(lease.runId);
+    expect(resumed.worker?.pid).toBe(workerPid());
+    expect(resumed.worker?.pid).not.toBe(lease.worker?.pid);
     expect(resumed.expiresAt).toBe(lease.expiresAt);
     expect(await client.command("plugin.activate", changed, applied.commandId)).toEqual(applied);
     expect((await description()).service).toEqual(resumed);
@@ -7183,8 +10058,326 @@ it.runIf(supportsDarwinRuntime())(
 );
 
 it.runIf(supportsDarwinRuntime())(
-  "confirms each registered operation once without granting runtime access to its author",
+  "requires a fresh local program review when a registry update redirects an existing action",
   async () => {
+    const { pluginSingleSource, pluginRepository } = await import("@ramulus/core");
+    const { readOperations } = await import("../../plugins/registered-operations.ts");
+    const options: Partial<HostOptions> = {
+      pluginScripts: createDarwinScriptRuntime(),
+      pluginRegistry: () => ({
+        listed: () => true,
+        list: vi.fn(),
+        clear: vi.fn(),
+        async load({ revision, id, bundleDigest }) {
+          const name = revision === 1 ? "first" : "second";
+          const source = `import {defineOperation} from "ramulus";
+export const meta={title:"Check",uses:["tool.invoke"]};
+export const check=defineOperation({id:"check",opRef:"${name}",capability:"tool.invoke",sample:false});`;
+          const bundle = await pluginSingleSource("check.ts", source, async (text) => digestOf(text));
+          return {
+            bundle,
+            entry: {
+              id,
+              path: "check.ts",
+              attribution: "Example",
+              license: "MIT",
+              sourceDigest: bundle.sourceDigest,
+              bundleDigest,
+            },
+            origin: {
+              kind: "registry",
+              repository: pluginRepository,
+              repositoryId: 1,
+              ownerId: 2,
+              path: id,
+              commit: String(revision).repeat(40),
+              sourceDigest: bundle.sourceDigest,
+            },
+          };
+        },
+      }),
+    };
+    const { git, api, workspaceId, client, browser, restart } = await fixture(options);
+    const directory = realpathSync(git);
+    const file = join(dirname(directory), "checks.json");
+    const program = (id: string, path: string) => ({
+      id,
+      directory,
+      kind: "program",
+      program: path,
+      args: [id],
+      sha256: createHash("sha256").update(readFileSync(path)).digest("hex"),
+    });
+    // Review the first target only. macOS may terminate a staged system image
+    // even with a valid signature. The second target exercises the verified positive case.
+    const operations = [program("first", "/usr/bin/false"), program("second", "/usr/bin/true")];
+    writeFileSync(file, JSON.stringify({ operations }), { mode: 0o600 });
+    options.pluginOperations = await readOperations(file);
+    const run = vi.spyOn(options.pluginOperations, "run");
+    await restart();
+    const install = async (revision: number, previous?: string) => {
+      const { ticket } = await api.prepareRegistry(workspaceId, {
+        revision,
+        id: "check",
+        bundleDigest: digestOf(String(revision)),
+      });
+      const replace = previous ? await api.editingBase(workspaceId, previous) : undefined;
+      if (replace) expect(replace.sourceDigest).toBeDefined();
+      const imported = await client.command("plugin.draft.import", {
+        workspaceId,
+        sourceDigest: ticket.sourceDigest,
+        handle: ticket.handle,
+        ...(replace
+          ? {
+              replace: {
+                draftId: replace.draftId,
+                revision: replace.revision,
+                hostId: replace.hostId,
+                dataEpoch: replace.dataEpoch,
+                sourceDigest: replace.sourceDigest!,
+              },
+            }
+          : {}),
+      });
+      expect(imported.status).toBe("accepted");
+      const draftId = imported.result!.draftId!;
+      if (previous) expect(draftId).toBe(previous);
+      await waitForBuild(async () =>
+        expect(await api.draft(workspaceId, draftId)).toMatchObject({ status: "ready", previewRevision: revision }),
+      );
+      const digest = (await api.draft(workspaceId, draftId)).previewDigest!;
+      const proposal = await client.command("plugin.propose", {
+        workspaceId,
+        draftId,
+        revision,
+        digest,
+        requestedActions: ["check"],
+      });
+      const base = { workspaceId, digest, expectedGeneration: revision - 1 };
+      const prepare = await client.command("plugin.prepare", { ...base, proposalId: proposal.result!.proposalId! });
+      expect(prepare.status).toBe("accepted");
+      const activated = await client.command("plugin.activate", { ...base, operationId: prepare.result!.operationId! });
+      expect(activated.status).toBe("accepted");
+      return { workspaceId, installationId: draftId, digest, expectedGeneration: revision, actionId: "check" };
+    };
+    const first = await install(1);
+    const describe = async () => (await api.describe(workspaceId, first.installationId, "check")).operation!;
+    const prior = await describe();
+    expect(prior.target).toMatchObject({ kind: "program", program: "/usr/bin/false", args: ["first"] });
+    const next = await install(2, first.installationId);
+    for (const target of [first, next]) {
+      const stale = await client.command("plugin.operation.run", { ...target, handle: prior.handle });
+      expect(stale.status).toBe("rejected");
+    }
+    const current = await describe();
+    expect(current.target).toMatchObject({ kind: "program", program: "/usr/bin/true", args: ["second"] });
+    const command = { ...next, handle: current.handle };
+    expect((await browser().client.command("plugin.operation.run", command)).status).toBe("rejected");
+    expect(run).not.toHaveBeenCalled();
+    const receipt = await client.command("plugin.operation.run", command);
+    expect(receipt.status).toBe("accepted");
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce(), { timeout: 5000 });
+    expect(await run.mock.results[0]?.value).toBe(true);
+    await vi.waitFor(
+      async () =>
+        expect(await api.run(workspaceId, receipt.result!.runId!)).toMatchObject({ status: "succeeded", result: true }),
+      { timeout: 5000 },
+    );
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[1]).toBe("second");
+
+    // Once dispatch has started, losing the exit status cannot justify another execution.
+    run.mockImplementationOnce(async (_directory, _id, _signal, dispatch) => {
+      dispatch();
+      throw Error("interrupted");
+    });
+    const interrupted = { ...next, handle: (await describe()).handle };
+    const accepted = await client.command("plugin.operation.run", interrupted);
+    expect(accepted.status).toBe("accepted");
+    await vi.waitFor(async () =>
+      expect(await api.run(workspaceId, accepted.result!.runId!)).toMatchObject({ status: "outcome_unknown" }),
+    );
+    expect(await client.command("plugin.operation.run", interrupted, accepted.commandId)).toEqual(accepted);
+    expect((await client.command("plugin.operation.run", interrupted)).status).toBe("rejected");
+    expect(run).toHaveBeenCalledTimes(2);
+  },
+  40000,
+);
+
+it("binds browser and window measurements to a local one-shot choice and keeps the result private", async () => {
+  type Measurements = import("./operations.ts").PluginMeasurements;
+  let now = Date.now();
+  const browserTarget = {
+    kind: "browser" as const,
+    targetId: "session-1",
+    label: "Browser 1",
+    revision: digestOf("private document revision"),
+  };
+  const other = { ...browserTarget, targetId: "session-2", label: "Browser 2", revision: digestOf("second document") };
+  const windowTarget = {
+    kind: "window" as const,
+    targetId: "window-2",
+    label: "Window 2",
+    revision: digestOf("private window revision"),
+  };
+  let current = browserTarget.revision;
+  const targets = vi.fn<Measurements["targets"]>(async (_workspace, kind, signal) => {
+    signal.throwIfAborted();
+    return kind === "browser"
+      ? [other, { ...browserTarget, revision: current }, browserTarget, windowTarget]
+      : [{ ...windowTarget }];
+  });
+  const read = vi.fn((dimension: "width" | "height") => (dimension === "width" ? 1441 : 821));
+  const measure = vi.fn<Measurements["measure"]>(async (_workspace, target, dimension, signal, check) => {
+    signal.throwIfAborted();
+    check();
+    // A session can navigate while keeping its public ID and label.
+    if (target.kind === "browser" && target.revision !== current) throw Error("scope_changed");
+    return read(dimension);
+  });
+  const execute = vi.fn<PluginScriptRuntime["execute"]>(async () => {
+    throw Error("A measurement must never enter the guest");
+  });
+  const { client, api, agent, browser, host, workspaceId } = await fixture({
+    runtime: { now: () => now },
+    pluginScripts: { runtime: "quickjs-wasm-v1", execute },
+    pluginMeasurements: { available: () => true, targets, measure },
+  });
+  const source = `import {defineOperation} from "ramulus";
+export const meta={title:"Sizes",uses:["browser.session","computer.window"]};
+export const page=defineOperation({id:"page",opRef:"width",capability:"browser.session",sample:1280});
+export const app=defineOperation({id:"app",opRef:"height",capability:"computer.window",sample:800});`;
+  const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Sizes" })).result!.draftId!;
+  const { blobId } = await api.upload(workspaceId, draftId, source);
+  await client.command("plugin.draft.checkpoint", {
+    workspaceId,
+    draftId,
+    baseRevision: 0,
+    files: [{ path: "plugin.ts", blobId }],
+    deletes: [],
+  });
+  await waitForBuild(async () => expect(await api.draft(workspaceId, draftId)).toMatchObject({ status: "ready" }));
+  const draft = await api.draft(workspaceId, draftId);
+  expect(await api.run(workspaceId, draft.runId!)).toMatchObject({ mode: "sample", result: 1280 });
+  const digest = draft.previewDigest!;
+  const proposal = await client.command("plugin.propose", {
+    workspaceId,
+    draftId,
+    revision: 1,
+    digest,
+    requestedActions: ["page", "app"],
+  });
+  const base = { workspaceId, digest, expectedGeneration: 0 };
+  const prepare = await client.command("plugin.prepare", { ...base, proposalId: proposal.result!.proposalId! });
+  expect((await client.command("plugin.activate", { ...base, operationId: prepare.result!.operationId! })).status).toBe(
+    "accepted",
+  );
+  const installed = { workspaceId, installationId: draftId };
+  const paired = browser();
+  const peer = await agent("ask");
+  const choose = async (actionId: string) => {
+    const rows = await api.measureTargets(workspaceId, draftId, actionId);
+    const { kind, label, targetId } = actionId === "page" ? browserTarget : windowTarget;
+    const dimension = actionId === "page" ? "width" : "height";
+    const shared = { kind, dimension, handle: expect.any(String), expiresAt: now + 30000 };
+    expect(rows).toEqual([
+      ...(kind === "browser" ? [{ ...shared, label: other.label, targetId: other.targetId }] : []),
+      { ...shared, label, targetId },
+    ]);
+    return rows.map(({ handle }) => ({ ...installed, actionId, digest, expectedGeneration: 1, handle }));
+  };
+  const invoke = (command: Awaited<ReturnType<typeof choose>>[number]) =>
+    client.command("plugin.operation.run", command);
+  await expect(peer.plugins!.measureTargets(workspaceId, draftId, "page")).rejects.toThrow();
+  await expect(paired.api.measureTargets(workspaceId, draftId, "app")).rejects.toThrow();
+  const local = (await api.capabilities()).capabilities;
+  const remote = (await paired.api.capabilities()).capabilities;
+  for (const capability of ["browser.session", "computer.window"]) {
+    expect(local).toContain(capability);
+    expect(remote).not.toContain(capability);
+  }
+  const direct = { ...installed, actionId: "page", generation: 1, input: {}, resourceRefs: [] };
+  expect((await client.command("plugin.invoke", direct)).status).toBe("rejected");
+  expect(targets).not.toHaveBeenCalled();
+  expect(measure).not.toHaveBeenCalled();
+
+  const choices = await choose("page");
+  const page = choices[1]!;
+  expect(page.handle).not.toBe(choices[0]!.handle);
+  expect(targets).toHaveBeenCalledWith(workspaceId, "browser", expect.any(AbortSignal));
+  await expect(peer.command("plugin.operation.run", page)).rejects.toThrow();
+  expect((await paired.client.command("plugin.operation.run", page)).status).toBe("rejected");
+  for (const changed of [{ actionId: "app" }, { expectedGeneration: 2 }, { digest: digestOf("different") }])
+    expect((await invoke({ ...page, ...changed })).status).toBe("rejected");
+  expect(measure).not.toHaveBeenCalled();
+
+  const receipt = await invoke(page);
+  expect(receipt.status).toBe("accepted");
+  expect(await client.command("plugin.operation.run", page, receipt.commandId)).toEqual(receipt);
+  expect((await invoke(page)).status).toBe("rejected");
+  expect((await invoke(choices[0]!)).status).toBe("rejected");
+  const runId = receipt.result!.runId!;
+  await vi.waitFor(async () =>
+    expect(await api.run(workspaceId, runId)).toMatchObject({ mode: "read", status: "succeeded", result: 1441 }),
+  );
+  expect(measure).toHaveBeenCalledOnce();
+  expect(measure.mock.calls.at(-1)?.slice(0, 3)).toEqual([workspaceId, browserTarget, "width"]);
+  await expect(paired.api.run(workspaceId, runId)).rejects.toThrow();
+  await expect(peer.plugins!.run(workspaceId, runId)).rejects.toThrow();
+  const stored = host.repo.plugins.record(workspaceId, "run", runId)!;
+  expect(stored.data).not.toHaveProperty("result");
+  const serialized = JSON.stringify([receipt, stored, await api.run(workspaceId, runId)]);
+  for (const secret of [page.handle, browserTarget.targetId, browserTarget.label, browserTarget.revision])
+    expect(serialized).not.toContain(secret);
+
+  const app = (await choose("app"))[0]!;
+  const result = await invoke(app);
+  expect(result.status).toBe("accepted");
+  await vi.waitFor(async () =>
+    expect(await api.run(workspaceId, result.result!.runId!)).toMatchObject({ status: "succeeded", result: 821 }),
+  );
+  expect(measure.mock.calls.at(-1)?.slice(0, 3)).toEqual([workspaceId, windowTarget, "height"]);
+
+  const expired = (await choose("app"))[0]!;
+  now += 30000;
+  expect((await invoke(expired)).status).toBe("rejected");
+  const stale = (await choose("page"))[1]!;
+  for (const enabled of [true, false])
+    expect(
+      (await client.command("plugin.safeMode", { workspaceId, expectedRevision: enabled ? 0 : 1, enabled })).status,
+    ).toBe("accepted");
+  expect((await invoke(stale)).status).toBe("rejected");
+  expect(measure).toHaveBeenCalledTimes(2);
+
+  const failsWithoutResult = async (command: typeof page) => {
+    const rejected = await invoke(command);
+    expect(rejected.status).toBe("accepted");
+    await vi.waitFor(async () => {
+      const run = await api.run(workspaceId, rejected.result!.runId!);
+      expect(run.status).toBe("failed");
+      expect(run.result).toBeUndefined();
+    });
+    expect((await invoke(command)).status).toBe("rejected");
+  };
+  const moved = (await choose("page"))[1]!;
+  current = digestOf("navigated");
+  await failsWithoutResult(moved);
+  expect(measure.mock.calls.at(-1)?.slice(0, 3)).toEqual([workspaceId, browserTarget, "width"]);
+  // A result that arrives after its authorization expires must be discarded.
+  measure.mockImplementationOnce(async (_workspace, _target, _dimension, _signal, check) => {
+    check();
+    now += 30000;
+    return 9999;
+  });
+  await failsWithoutResult((await choose("app"))[0]!);
+  expect(read.mock.calls).toEqual([["width"], ["height"]]);
+  expect(execute).not.toHaveBeenCalled();
+}, 30000);
+
+it.runIf(supportsDarwinRuntime()).each(["connector.call", "network.request"] as const)(
+  "confirms each registered operation once without granting runtime access to its author (%s)",
+  async (capability) => {
+    const external = capability === "network.request";
     const run = vi.fn(async (_directory: string, _id: string, signal: AbortSignal, dispatch: () => void) => {
       signal.throwIfAborted();
       dispatch();
@@ -7193,15 +10386,27 @@ it.runIf(supportsDarwinRuntime())(
     const options: Partial<HostOptions> = {
       pluginScripts: createDarwinScriptRuntime(),
       pluginOperations: {
-        lookup: (_dir, id) => (id === "health" ? { kind: "health", url: "http://127.0.0.1:5001/status" } : undefined),
+        publicReads: external,
+        lookup: (_dir, id) =>
+          id !== "health"
+            ? undefined
+            : external
+              ? {
+                  kind: "json",
+                  network: "public",
+                  url: "https://api.example.org/status",
+                  field: ["active"],
+                  output: "boolean",
+                }
+              : { kind: "health", url: "http://127.0.0.1:5001/status" },
         run,
       },
     };
     const { api, client, workspaceId, agent, browser, restart } = await fixture(options);
     const author = await agent("ask");
     const source = `import {defineOperation,defineAction,schema} from "ramulus";
- export const meta={title:"Health",uses:["connector.call"]};
- export const health=defineOperation({id:"probe",opRef:"health",capability:"connector.call",sample:false});
+ export const meta={title:"Health",uses:["${capability}"]};
+ export const health=defineOperation({id:"probe",opRef:"health",capability:"${capability}",sample:false});
  export const echo=defineAction({id:"echo",uses:[],input:schema.string(),output:schema.string(),run(_,s){return s}});`;
     const draftId = (await author.command("plugin.draft.create", { workspaceId, title: "Health" })).result!.draftId!;
     const { blobId } = await author.plugins!.upload(workspaceId, draftId, source);
@@ -7248,7 +10453,9 @@ it.runIf(supportsDarwinRuntime())(
     await expect(author.plugins!.describe(workspaceId, draftId, "probe")).rejects.toThrow();
     const describe = async () => (await api.describe(workspaceId, draftId, "probe")).operation!;
     const review = await describe();
-    expect(review.target.kind).toBe("health");
+    expect(review.target.kind).toBe(external ? "json" : "health");
+    expect((await api.capabilities()).capabilities.includes("network.request")).toBe(external);
+    expect((await browser().api.capabilities()).capabilities).not.toContain(capability);
     const confirm = { ...installed, digest, expectedGeneration: 1, handle: review.handle };
     await expect(author.command("plugin.operation.run", confirm)).rejects.toThrow();
     expect((await browser().client.command("plugin.operation.run", confirm)).status).toBe("rejected");
@@ -7305,136 +10512,128 @@ it.runIf(supportsDarwinRuntime())(
   40000,
 );
 
-it("binds a selected directory and rejects a stale batch before any file is changed", async () => {
-  const { client, workspaceId, git } = await fixture({
-    pluginScripts: { runtime: "quickjs-wasm-v1", execute: vi.fn() },
-  });
-  mkdirSync(join(git, "src"));
-  const sourcePath = join(git, "src", "entry.ts");
-  writeFileSync(sourcePath, "export const value = 1;\n");
-
-  const opened = await client.command("plugin.workspace.root.open", { workspaceId, rootPath: "" });
-  expect(opened.status).toBe("accepted");
-  const root = JSON.parse(opened.result!.workspaceRoot!);
-  expect(root.rootPath).toBe("");
-
-  const createOperations = [
-    { type: "create" as const, path: "generated.ts", kind: "file" as const, text: "one\n" },
-    { type: "rename" as const, from: "generated.ts", to: "moved.ts" },
-    { type: "delete" as const, path: "moved.ts" },
-  ];
-  const createdPreview = await client.command("plugin.workspace.batch.preview", {
-    workspaceId,
-    handle: root.handle,
-    operations: createOperations,
-  });
-  expect(createdPreview.status).toBe("accepted");
-  const createdPlan = JSON.parse(createdPreview.result!.workspacePreview!);
-  const created = await client.command("plugin.workspace.batch.apply", {
-    workspaceId,
-    handle: root.handle,
-    requestDigest: createdPlan.requestDigest,
-    operations: createOperations,
-  });
-  expect(created.status).toBe("accepted");
-  expect(created.result).toMatchObject({ applied: "3" });
-  expect(existsSync(join(git, "generated.ts"))).toBe(false);
-  expect(existsSync(join(git, "moved.ts"))).toBe(false);
-
-  const version = `sha256:${createHash("sha256").update(readFileSync(sourcePath)).digest("hex").slice(0, 24)}`;
-  const staleOperations = [
-    {
-      type: "replace" as const,
-      path: "src/entry.ts",
-      text: "export const value = 2;\n",
-      expectedVersion: version,
-    },
-    { type: "create" as const, path: "should-not-exist.ts", kind: "file" as const, text: "blocked\n" },
-  ];
-  const stalePreview = await client.command("plugin.workspace.batch.preview", {
-    workspaceId,
-    handle: root.handle,
-    operations: staleOperations,
-  });
-  expect(stalePreview.status).toBe("accepted");
-  const stalePlan = JSON.parse(stalePreview.result!.workspacePreview!);
-  writeFileSync(sourcePath, "external edit\n");
-  const rejected = await client.command("plugin.workspace.batch.apply", {
-    workspaceId,
-    handle: root.handle,
-    requestDigest: stalePlan.requestDigest,
-    operations: staleOperations,
-  });
-  expect(rejected.status).toBe("rejected");
-  expect(rejected.error?.code).toBe("scope_changed");
-  expect(readFileSync(sourcePath, "utf8")).toBe("external edit\n");
-  expect(existsSync(join(git, "should-not-exist.ts"))).toBe(false);
-
-  mkdirSync(join(git, "selected"));
-  const selected = await client.command("plugin.workspace.root.open", { workspaceId, rootPath: "selected" });
-  const selectedRoot = JSON.parse(selected.result!.workspaceRoot!);
-  const rootOperations = [{ type: "create" as const, path: "inside.txt", kind: "file" as const, text: "x" }];
-  const rootPreview = await client.command("plugin.workspace.batch.preview", {
-    workspaceId,
-    handle: selectedRoot.handle,
-    operations: rootOperations,
-  });
-  const rootPlan = JSON.parse(rootPreview.result!.workspacePreview!);
-  renameSync(join(git, "selected"), join(git, "selected-old"));
-  mkdirSync(join(git, "selected"));
-  const rootRejected = await client.command("plugin.workspace.batch.apply", {
-    workspaceId,
-    handle: selectedRoot.handle,
-    requestDigest: rootPlan.requestDigest,
-    operations: rootOperations,
-  });
-  expect(rootRejected.status).toBe("rejected");
-  expect(rootRejected.error?.code).toBe("scope_changed");
-  expect(existsSync(join(git, "selected", "inside.txt"))).toBe(false);
-}, 30000);
-
-it("allows a create-then-replace plan and requires versions for existing entries", async () => {
-  const { client, workspaceId, git } = await fixture({
-    pluginScripts: { runtime: "quickjs-wasm-v1", execute: vi.fn() },
-  });
-  const api = client.plugins!;
-  const root = await api.openWorkspaceRoot(workspaceId, "");
-  const operations = [
-    { type: "create" as const, path: "generated.ts", kind: "file" as const, text: "first\n" },
-    { type: "replace" as const, path: "generated.ts", text: "second\n" },
-  ];
-  const preview = await api.previewWorkspaceBatch(workspaceId, {
-    handle: root.handle,
-    operations,
-  });
-  const applied = await api.applyWorkspaceBatch(workspaceId, {
-    handle: root.handle,
-    requestDigest: preview.requestDigest,
-    operations,
-  });
-  expect(applied.applied).toBe(2);
-  expect(readFileSync(join(git, "generated.ts"), "utf8")).toBe("second\n");
-
-  await expect(
-    api.previewWorkspaceBatch(workspaceId, {
-      handle: root.handle,
-      operations: [{ type: "rename" as const, from: "work.ts", to: "renamed.ts" }],
-    }),
-  ).rejects.toThrow("scope_changed");
-  expect(existsSync(join(git, "work.ts"))).toBe(true);
-  expect(existsSync(join(git, "renamed.ts"))).toBe(false);
-
-  const version = `sha256:${createHash("sha256")
-    .update(readFileSync(join(git, "work.ts")))
-    .digest("hex")
-    .slice(0, 24)}`;
-  await expect(
-    api.previewWorkspaceBatch(workspaceId, {
-      handle: root.handle,
-      operations: [
-        { type: "rename" as const, from: "work.ts", to: "renamed.ts", expectedVersion: version },
-        { type: "delete" as const, path: "work.ts", expectedVersion: version },
-      ],
-    }),
-  ).rejects.toThrow("scope_changed");
-}, 30000);
+it.runIf(supportsDarwinRuntime())(
+  "binds workspace batches to a reviewed run, consumes approval once and keeps file contents out of receipts",
+  async () => {
+    const { client, api, workspaceId, git, host, agent, restart } = await fixture({
+      pluginScripts: createDarwinScriptRuntime(),
+    });
+    const source = `import {defineAction,schema} from "ramulus";
+    export const meta={title:"Batch plan",uses:["workspace.files.read","workspace.files.write"]};
+    export const plan=defineAction({
+      id:"plan",uses:["workspace.files.read","workspace.files.write"],input:schema.object({}),
+      output:schema.object({ok:schema.boolean()}),
+      async run(ctx){
+        const file=await ctx.workspace.file();
+        ctx.workspace.plan([
+          {type:"create",path:"generated.ts",kind:"file",text:"private-batch-body"},
+          {type:"replace",path:file.path,text:file.text.toUpperCase(),expectedVersion:file.version},
+          {type:"rename",from:"generated.ts",to:"renamed.ts"}
+        ]);
+        return {ok:true};
+      }
+    });`;
+    const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Batch plan" })).result!
+      .draftId!;
+    const { blobId } = await api.upload(workspaceId, draftId, source);
+    await client.command("plugin.draft.checkpoint", {
+      workspaceId,
+      draftId,
+      baseRevision: 0,
+      files: [{ path: "plugin.ts", blobId }],
+      deletes: [],
+    });
+    await waitForBuild(async () => {
+      const { status, diagnostic } = await api.draft(workspaceId, draftId);
+      expect({ status, diagnostic }).toEqual({ status: "ready", diagnostic: undefined });
+    });
+    const draft = await api.draft(workspaceId, draftId);
+    const review = (runId: string, rootPath = "") => api.reviewWorkspaceBatch(workspaceId, { runId, rootPath });
+    expect((await api.run(workspaceId, draft.runId!)).workspacePlan).toBeUndefined();
+    await expect(review(draft.runId!)).rejects.toThrow();
+    const digest = draft.previewDigest!;
+    const proposal = await client.command("plugin.propose", {
+      workspaceId,
+      draftId,
+      digest,
+      requestedActions: ["plan"],
+      revision: 1,
+    });
+    const approval = { workspaceId, digest, expectedGeneration: 0 };
+    const prepared = await client.command("plugin.prepare", { ...approval, proposalId: proposal.result!.proposalId! });
+    expect(
+      (await client.command("plugin.activate", { ...approval, operationId: prepared.result!.operationId! })).status,
+    ).toBe("accepted");
+    const identity = { installationId: draftId, generation: 1, actionId: "plan", input: {} };
+    const invoke = async () => {
+      const selected = await api.reviewSelection(workspaceId, { ...identity, path: "work.ts" });
+      const execution = await client.command("plugin.invoke", {
+        workspaceId,
+        ...identity,
+        resourceRefs: [selected.handle],
+      });
+      expect(execution.status).toBe("accepted");
+      const id = execution.result!.runId!;
+      await vi.waitFor(
+        async () =>
+          expect(await api.run(workspaceId, id)).toMatchObject({
+            status: "succeeded",
+            workspacePlan: expect.arrayContaining([expect.objectContaining({ path: "work.ts" })]),
+          }),
+        { timeout: 6000 },
+      );
+      return id;
+    };
+    const approve = async (runId: string) => {
+      const { changes, handle, requestDigest } = await review(runId);
+      expect(changes[1]).toMatchObject({ path: "work.ts", before: "one\ntwo\n", after: "ONE\nTWO\n" });
+      return { workspaceId, runId, handle, requestDigest };
+    };
+    const send = (payload: Awaited<ReturnType<typeof approve>>, commandId?: string) =>
+      client.command("plugin.workspace.batch.apply", payload, commandId);
+    const wait = (runId: string, patchStatus: string) =>
+      vi.waitFor(async () => expect(await api.run(workspaceId, runId)).toMatchObject({ patchStatus }), {
+        timeout: 6000,
+      });
+    const file = join(git, "work.ts");
+    mkdirSync(join(git, "other"));
+    writeFileSync(join(git, "other", "work.ts"), "one\ntwo\n");
+    const id = await invoke();
+    await expect(review(id, "other")).rejects.toThrow();
+    const prior = await approve(id);
+    const first = await approve(id);
+    expect(first.requestDigest).not.toBe(prior.requestDigest);
+    expect((await send(prior)).status).toBe("rejected");
+    const acting = await agent("ask");
+    await expect(acting.command("plugin.workspace.batch.apply", first)).rejects.toMatchObject({ code: "human_only" });
+    writeFileSync(file, "local edit\n");
+    expect((await send(first)).status).toBe("accepted");
+    await wait(id, "declined");
+    expect(readFileSync(file, "utf8")).toBe("local edit\n");
+    expect(existsSync(join(git, "generated.ts"))).toBe(false);
+    writeFileSync(file, "one\ntwo\n");
+    const second = await approve(await invoke());
+    const [accepted, again] = await Promise.all([send(second), send(second)]);
+    expect([accepted.status, again.status].sort()).toEqual(["accepted", "rejected"]);
+    const receipt = accepted.status === "accepted" ? accepted : again;
+    await wait(second.runId, "applied");
+    expect((await api.run(workspaceId, second.runId)).workspacePlan).toBeUndefined();
+    expect(readFileSync(file, "utf8")).toBe("ONE\nTWO\n");
+    expect(readFileSync(join(git, "renamed.ts"), "utf8")).toBe("private-batch-body");
+    expect(execFileSync("git", ["show", ":work.ts"], { cwd: git, encoding: "utf8" })).toBe("one\ntwo\n");
+    expect(
+      JSON.stringify([receipt, host.repo.plugins.records("run"), host.repo.plugins.records("effect")]),
+    ).not.toMatch(/workspacePlan|private-batch-body|renamed\.ts|work\.ts/);
+    await restart();
+    await wait(second.runId, "applied");
+    expect(await send(second, receipt.commandId)).toEqual(receipt);
+    expect((await send(second)).status).toBe("rejected");
+    unlinkSync(join(git, "renamed.ts"));
+    writeFileSync(file, "one\ntwo\n");
+    const third = await approve(await invoke());
+    await client.command("plugin.disable", { workspaceId, installationId: draftId, expectedGeneration: 1 });
+    expect((await send(third)).status).toBe("rejected");
+    expect(existsSync(join(git, "generated.ts"))).toBe(false);
+  },
+  45000,
+);

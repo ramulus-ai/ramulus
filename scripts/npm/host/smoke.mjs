@@ -278,6 +278,15 @@ try {
   assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version, version);
   const packageManifest = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
   assert.equal(packageManifest.name, platform.name);
+  assert.equal(packageManifest.privatePlugins, undefined);
+  const hostBuild = JSON.parse(readFileSync(join(pkg, "host/build-manifest.json"), "utf8"));
+  assert.equal(hostBuild.privatePlugins, undefined);
+  assert.doesNotMatch(run(bin, [...entry, "--help"]), /--plugin-scripts|plugin-bun/);
+  for (const args of [["doctor", "--plugin-scripts", "--plugin-connectors=bun"], ["plugin-bun"]]) {
+    const result = spawnSync(bin, [...entry, ...args], { ...options, timeout: 10000, encoding: "utf8" });
+    assert.equal(result.status, 2, "The released Host must reject private plugin commands");
+    assert.match(result.stderr, /ramulus-host/);
+  }
   if (linux) {
     for (const file of [
       "LGPL-2.1.txt",

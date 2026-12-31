@@ -7,6 +7,8 @@ Built-in direct-provider Agent executor (`id: "ramulus"`).
 > [!NOTE]
 > **Product status: Disconnected (preserved in-repo).** The built-in Agent harness (`@ramulus/engine`) is currently disconnected from `apps/host` and all product surfaces (Workbench, Onboarding, Settings, Accounts, Library, CLI, and fixtures). Ramulus currently focuses exclusively on native external Agent CLIs and Custom ACP Agents (`@ramulus/agents`). This package and its unit tests remain intact in the repository for potential future reactivation.
 
+Private Hosts import `@ramulus/engine/providers` for plugin reviews. This entry keeps the Agent executor and Pi runtime out of the plugin bundle. OpenAI-compatible callers can pass the result of `requestOpenAiCompletion` to a bounded response decoder. Native Anthropic and Gemini streams support `requireCompleteText` for explicit completion checks.
+
 Implements the shared `AgentAdapter` / `AgentSession` contract with zero external CLI dependency. When wired, it executes inside the Host using credentials resolved from the Host `SecretVault` (honoring per-workspace/project/agent `authBindingOverride` priority) or local gateways (such as Magpie, Ollama and LM Studio); does not own authorization.
 
 The retained `ask_user` tool supports individual and whole-request skips. A skipped request returns a non-error tool result. A cancelled turn still follows the normal interruption path.

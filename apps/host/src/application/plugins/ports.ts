@@ -4,7 +4,9 @@ import type {
   PluginChanges,
   PluginDraft,
   PluginEvent,
+  PluginInstallation,
   PluginProposal,
+  PluginWorkspaceChange,
 } from "@ramulus/core";
 
 export interface PluginFileStat {
@@ -26,12 +28,8 @@ export interface PluginFileOperations {
   ): Promise<{ tree: { files: string[]; truncated: boolean }; etag: string }>;
   readText(root: string, rel: string): Promise<{ text: string | null; truncated: boolean; version: string }>;
   lstat(path: string): Promise<PluginFileStat | null>;
-  stat(path: string): Promise<PluginFileStat | null>;
   readDirectory(path: string): Promise<string[]>;
-  createEntry(root: string, rel: string, kind: "file" | "dir", text?: string): Promise<unknown>;
-  writeText(root: string, rel: string, text: string, expectedVersion?: string): Promise<unknown>;
-  renameEntry(root: string, fromRel: string, toRel: string, expectedVersion?: string): Promise<unknown>;
-  deleteEntry(root: string, rel: string, expectedVersion?: string): Promise<unknown>;
+  applyWorkspaceChange(root: string, change: PluginWorkspaceChange, check: () => void): Promise<void>;
 }
 
 /** JSON metadata on a committed Library generation. Never sent to an Agent. */
@@ -80,6 +78,7 @@ export interface PluginRemoval {
   generation: number;
   operator: string;
   deleteData: boolean;
+  draftOwner?: string;
 }
 
 export interface PluginStateValue {
@@ -139,10 +138,24 @@ export interface PluginRunAudit {
   commandId?: string;
 }
 
-export type DraftSummary = Pick<PluginDraft, "draftId" | "title" | "revision" | "status" | "progress">;
+export type DraftSummary = Pick<PluginDraft, "draftId" | "title" | "revision" | "status" | "progress"> & {
+  sourceCredit?: PluginInstallation["sourceCredit"];
+  modifiedSinceImport?: true;
+};
+
+export type RegistryDraft = Pick<PluginDraft, "draftId" | "title" | "revision" | "sourceDigest"> & {
+  sourceOrigin: unknown;
+  registryRevision: number | null;
+  scope: Pick<PluginRecord, "data" | "owner"> | null;
+};
 
 export interface PluginStore {
+  /** Connection-local change stamp for installation, system trust and safety records. */
+  trustRevision(): string;
+  /** Authorship is Host-wide. A workspace scopes execution, never the draft quota. */
   draftSummaries(workspace: string, owner: string, personalOnly?: boolean): DraftSummary[];
+  draftScopes(owner: string): { draftId: string; scope: Pick<PluginRecord, "data" | "owner"> | null }[];
+  registryDrafts(owner: string): RegistryDraft[];
   countDrafts(workspace: string, owner: string): number;
   latestProposal(
     workspace: string,
@@ -151,11 +164,15 @@ export interface PluginStore {
     generation: number,
     now: number,
   ): PluginProposal | null;
+  expireApprovals(draftId: string, now: number): void;
   collectApprovals(workspace: string, now: number): void;
   hasAgentActivity(): boolean;
   saveRun(row: PluginRecord, now: number, initial?: PluginRunAudit): void;
   collectRuns(now: number, before: number, live: ReadonlySet<string>): boolean;
   usage(workspace: string, kind: PluginRecordKind, owner: string): { count: number; bytes: number };
+  /** Unprojected head, for preserving or retiring a draft's sample inside a write transaction only. */
+  draftHead(id: string): PluginRecord | null;
+  /** Host definitions are projected into the requested execution context. Runs and grants stay local to it. */
   record(workspace: string, kind: PluginRecordKind, id: string): PluginRecord | null;
   records(kind: PluginRecordKind, workspace?: string, idPrefix?: string): PluginRecord[];
   hasOtherEffect(workspace: string, id: string): boolean;
@@ -180,9 +197,15 @@ export interface PluginStore {
   initialGeneration(workspace: string, installation: string, subject: string): number | null;
   stateLocked(workspace: string, installation: string): boolean;
   dataBytes(workspace: string, installation: string): number;
+  /** Management covers every context, including archived workspaces and locked journals. */
+  dataScopes(installation: string): string[];
+  totalDataBytes(installation: string): number;
   recordRemoval(workspace: string, installation: string, removal: PluginRemoval): void;
   deleteData(workspace: string, installation: string): void;
-  notify(audience: string, update: PluginUpdate): number;
+  deleteAllData(installation: string): void;
+  /** Draft and installation events are shared by default. Pass false for a
+   * local grant change, or true for an access change affecting the whole Host. */
+  notify(audience: string, update: PluginUpdate, global?: boolean): number;
   changes(workspace: string, audience: string, since: number, includeAgentEvents?: boolean): PluginChanges;
   bundles(): BundleHead[];
   bundle(name: string): BundleHead | null;

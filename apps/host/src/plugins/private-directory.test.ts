@@ -44,6 +44,20 @@ it("lists candidates by slug, paginates without paths and leaves unrelated entri
   expect(PluginDirectoryQuery.safeParse({ sourceId: "eng", id: "file43", path: "../it.json" }).success).toBe(false);
   await expect(directory.read({ sourceId: "other", id: "file43" }, signal)).rejects.toThrow();
 });
+it("accepts an OS path alias above the source but refuses a linked root or config file", async () => {
+  const { root, base, file, signal, ref } = source();
+  const alias = join(base, "alias");
+  symlinkSync(base, alias);
+  writeFileSync(join(root, "word.ts"), "export {}");
+  const store = (path: string) => privateDirectory({ sourceId: "eng", root: path, name: "Tools" });
+  expect((await store(join(alias, "store")).read(ref, signal)).title).toBe("Word");
+  const linkedRoot = join(base, "linked");
+  symlinkSync(root, linkedRoot);
+  await expect(store(linkedRoot).list(undefined, signal)).rejects.toThrow();
+  const linkedConfig = join(base, "linked.json");
+  symlinkSync(file, linkedConfig);
+  await expect(readDirectoryConfig(linkedConfig)).rejects.toThrow();
+});
 it("rejects linked files, aliases and a 33rd file without hiding the neighboring plugin", async () => {
   const { root, dir, ref, signal, file } = source();
   const folder = join(root, "word");

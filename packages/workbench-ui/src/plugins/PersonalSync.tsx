@@ -6,9 +6,10 @@ import {
   pluginSyncFiles,
   verifyPluginBundle,
 } from "@ramulus/core";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
-import { openExternalUrl } from "../platform-io.ts";
+import { Icon } from "../icons.tsx";
+import { copyClientText, openExternalUrl } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
@@ -18,8 +19,202 @@ import { hashSource } from "./community-files.ts";
 import { type PluginTarget, sendPlugin, usePluginMutation } from "./connection.ts";
 import { hasUnsavedSource } from "./DraftSource.tsx";
 import { PluginDiff } from "./PluginDiff.tsx";
+import { SourceDependencies } from "./VersionChanges.tsx";
+
+const loginCommand = "gh auth login --hostname github.com --web";
+
+function SyncProblem({ failure }: { failure: string }) {
+  const t = useT();
+  const { openSettings, platform } = useShell();
+  const overlays = useOverlays();
+  const message =
+    failure === "github_cli_missing"
+      ? "plugins.sync.missing"
+      : failure === "github_login_required"
+        ? "plugins.sync.login"
+        : failure === "github_unavailable"
+          ? "plugins.sync.network"
+          : failure === "outcome_unknown"
+            ? "plugins.unknown"
+            : failure === "draft_conflict" || failure === "consent_expired"
+              ? "plugins.reviewStale"
+              : failure === "github_repo_empty"
+                ? "plugins.sync.emptyRepo"
+                : "plugins.sync.unavailable";
+  return (
+    <div className="plugin-stack">
+      <span role="status" className={failure === "github_login_required" ? undefined : "plugin-warning"}>
+        {t(message)}
+      </span>
+      {failure === "github_cli_missing" ? (
+        <div className="plugin-line">
+          <button type="button" className="btn sm" onClick={() => openSettings("nativeCli", "nativeCli.gh")}>
+            {t("nativeCli.title")}
+          </button>
+        </div>
+      ) : failure === "github_login_required" ? (
+        <div className="plugin-line">
+          <code dir="ltr">{loginCommand}</code>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={async () => {
+              const copied = await copyClientText(loginCommand, platform);
+              overlays.toast(t(copied ? "set.copied" : "common.copyFailed"), { kind: copied ? "ok" : "err" });
+            }}
+          >
+            {t("set.copyCommand")}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 type Reply<K extends PluginSyncReply["type"]> = Extract<PluginSyncReply, { type: K }>;
+function CommitHistory({
+  browse,
+  disabled,
+  visit,
+}: {
+  browse: Reply<"browse">;
+  disabled: boolean;
+  visit: (commit: string, cursor: Reply<"browse">["cursor"]) => void;
+}) {
+  const t = useT();
+  const locale = useLocale();
+  const date = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" });
+  const { commit, history, cursor, more } = browse;
+  const { tip, page } = cursor;
+  // Keep the selected snapshot visible across pages and unrelated branch commits.
+  const inPage = history.some((entry) => entry.commit === commit);
+  return (
+    <>
+      <label className="plugin-stack">
+        {t("plugins.history")}
+        <select
+          className="input"
+          value={commit}
+          disabled={disabled || !history.length}
+          onChange={(event) => visit(event.currentTarget.value, cursor)}
+        >
+          {!inPage ? <option value={commit}>{commit.slice(0, 12)}</option> : null}
+          {history.map((entry) => (
+            <option key={entry.commit} value={entry.commit}>
+              {entry.at === undefined ? null : `${date.format(entry.at)} · `}
+              {entry.commit.slice(0, 12)}
+            </option>
+          ))}
+        </select>
+      </label>
+      {page > 1 || more ? (
+        <div className="plugin-line">
+          <button
+            type="button"
+            className="btn sm"
+            disabled={disabled || page === 1}
+            onClick={() => visit(commit, { tip, page: page - 1 })}
+          >
+            {t("plugins.sync.newer")}
+          </button>
+          <span className="plugin-caption num" role="status">
+            {t("plugins.sync.page", { n: page.toLocaleString(locale) })}
+          </span>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={disabled || !more}
+            onClick={() => visit(commit, { tip, page: page + 1 })}
+          >
+            {t("plugins.sync.older")}
+          </button>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+function Repositories({
+  result,
+  disabled,
+  next,
+  decide,
+}: {
+  result: Reply<"account">;
+  disabled: boolean;
+  next: () => void;
+  decide: (decision: PluginSyncDecision) => void;
+}) {
+  const t = useT();
+  const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(6);
+  const { account, repositories, more } = result;
+  const dedicated = repositories.find((r) => r.name.toLowerCase() === "ramulus-plugins");
+  const options = repositories.filter(
+    (r) => r !== dedicated && r.name.toLowerCase().includes(query.trim().toLowerCase()),
+  );
+  const option = (repository: (typeof repositories)[number]) => (
+    <button
+      key={repository.id}
+      type="button"
+      className="btn sm"
+      disabled={disabled}
+      onClick={() => decide({ type: "bind", account, repository })}
+    >
+      <bdi dir="ltr">{repository.name}</bdi>
+    </button>
+  );
+  return (
+    <>
+      <div className="plugin-line">
+        <bdi className="plugin-grow" dir="ltr">
+          {account.login}
+        </bdi>
+        {dedicated ? (
+          option(dedicated)
+        ) : (
+          <button
+            type="button"
+            className="btn sm"
+            disabled={disabled}
+            onClick={() => decide({ type: "create", account })}
+          >
+            {t("plugins.sync.create")}
+          </button>
+        )}
+      </div>
+      {repositories.length > 6 || more ? (
+        <input
+          type="search"
+          className="input"
+          aria-label={t("plugins.sync.filter")}
+          placeholder={t("plugins.sync.filter")}
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setLimit(6);
+          }}
+        />
+      ) : null}
+      {options.slice(0, limit).map(option)}
+      {query && !options.length && !more ? <span role="status">{t("library.noMatches")}</span> : null}
+      {options.length > limit || more ? (
+        <button
+          type="button"
+          className="btn sm"
+          disabled={disabled}
+          onClick={() => {
+            if (options.length <= limit) next();
+            setLimit(limit + 6);
+          }}
+        >
+          {t("plugins.moreEntries")}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
 function FileDiff({ path, before, after }: { path: string; before?: string | undefined; after?: string | undefined }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -41,10 +236,10 @@ function FileDiff({ path, before, after }: { path: string; before?: string | und
     </Disclosure>
   );
 }
-function Changes({ item }: { item: PluginSyncItem }) {
+function Changes({ item, children }: { item: PluginSyncItem; children?: ReactNode }) {
   const t = useT();
   const sources = (side: "local" | "remote") =>
-    new Map(pluginSyncFiles(item.id, item[side]).map((file) => [file.path, file.source]));
+    new Map(pluginSyncFiles(item, side).map((file) => [file.path, file.source]));
   const push = item.action === "push";
   const before = sources(push ? "remote" : "local"),
     after = sources(push ? "local" : "remote");
@@ -53,6 +248,7 @@ function Changes({ item }: { item: PluginSyncItem }) {
       <strong dir="auto">
         {item.local?.title ?? item.remote?.title} · {t(`plugins.sync.${item.action}`)}
       </strong>
+      <SourceDependencies from={push ? item.remote : item.local} to={push ? item.local : item.remote} />
       {[...new Set([...before.keys(), ...after.keys()])]
         .sort()
         .map((path) =>
@@ -60,6 +256,7 @@ function Changes({ item }: { item: PluginSyncItem }) {
             <FileDiff key={path} path={path} before={before.get(path)} after={after.get(path)} />
           ),
         )}
+      {children}
     </div>
   );
 }
@@ -81,6 +278,7 @@ export function PersonalSync({
   const { busy, failure, perform, clearFailure } = usePluginMutation();
   const [status, setStatus] = useState<Reply<"status">>();
   const [account, setAccount] = useState<Reply<"account">>();
+  const [requestedRepo, setRequestedRepo] = useState<Extract<PluginSyncDecision, { type: "bind" }>>();
   const [page, setPage] = useState(1);
   const [browse, setBrowse] = useState<Reply<"browse">>();
   const [review, setReview] = useState<Reply<"review">>();
@@ -100,13 +298,17 @@ export function PersonalSync({
     if (value.type !== "account") throw Error("invalid_source");
     setAccount((current) =>
       n > 1 && current?.account.id === value.account.id
-        ? { ...value, repositories: [...current.repositories, ...value.repositories] }
+        ? {
+            ...value,
+            repositories: [...new Map([...current.repositories, ...value.repositories].map((r) => [r.id, r])).values()],
+          }
         : value,
     );
     setPage(n);
   };
   const reset = () => {
     setAccount(undefined);
+    setRequestedRepo(undefined);
     setBrowse(undefined);
     setReview(undefined);
     setSelected([]);
@@ -134,6 +336,7 @@ export function PersonalSync({
     void perform(async () => {
       const value = await read(request);
       if (value.type === "browse") {
+        setReview(undefined);
         setBrowse(value);
         return;
       }
@@ -171,6 +374,10 @@ export function PersonalSync({
         if (review.items.some((item) => item.draftId && dirty(item.draftId))) throw Error("draft_conflict");
         setReview(undefined);
       }
+      // Creation can succeed remotely even when its reply is lost. Drop the
+      // old picker so the next attempt checks the binding and the repository list.
+      if (decision.type === "create") setAccount(undefined);
+      if (decision.type === "bind") setRequestedRepo(decision);
       const result = await sendPlugin(target, "plugin.sync", { workspaceId, decision });
       refresh();
       if (result.draftId) {
@@ -186,13 +393,27 @@ export function PersonalSync({
         <button type="button" className="btn sm" disabled={locked} onClick={() => void perform(() => load())}>
           {t(busy ? "common.loading" : "plugins.sync.open")}
         </button>
-        {failure ? <span role="status">{t("plugins.sync.unavailable")}</span> : null}
+        {failure ? <SyncProblem failure={failure} /> : null}
       </div>
     );
   const blocked = review?.items.some(
     (item) => item.action === "removed" || item.action === "conflict" || (item.draftId && dirty(item.draftId)),
   );
   const info = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" });
+  const linkActions = (link: Reply<"status">["links"][number]) =>
+    binding && (
+      <div className="plugin-line">
+        <RepoLink owner={binding.account.login} repo={binding.repository.name} commit={link.commit} />
+        <button
+          type="button"
+          className="btn sm"
+          disabled={locked}
+          onClick={() => decide({ type: "stop", bindingId: binding.bindingId, draftId: link.draftId })}
+        >
+          {t("plugins.sync.stop")}
+        </button>
+      </div>
+    );
   return (
     <div className="plugin-stack plugin-entry">
       <div className="plugin-line">
@@ -202,58 +423,31 @@ export function PersonalSync({
         </button>
       </div>
       {busy ? <span role="status">{t("common.loading")}</span> : null}
-      {failure ? (
-        <span role="status" className="plugin-warning">
-          {t(
-            failure === "outcome_unknown"
-              ? "plugins.unknown"
-              : failure === "draft_conflict" || failure === "consent_expired"
-                ? "plugins.reviewStale"
-                : "plugins.sync.unavailable",
-          )}
-        </span>
-      ) : null}
-      {!binding ? (
+      {failure ? <SyncProblem failure={failure} /> : null}
+      {!binding && failure === "github_repo_empty" && requestedRepo ? (
+        <div className="plugin-line">
+          <button type="button" className="btn sm ghost" onClick={clearFailure}>
+            {t("shell.back")}
+          </button>
+          <RepoLink owner={requestedRepo.account.login} repo={requestedRepo.repository.name} />
+          <button type="button" className="btn sm primary" disabled={locked} onClick={() => decide(requestedRepo)}>
+            {t("common.retry")}
+          </button>
+        </div>
+      ) : !binding ? (
         <>
-          <span>{t("plugins.sync.bindNotice")}</span>
+          {account || (!busy && !failure) ? <span>{t("plugins.sync.bindNotice")}</span> : null}
           {account ? (
-            <>
-              <bdi dir="ltr">{account.account.login}</bdi>
-              {account.repositories.map((repo) => (
-                <button
-                  type="button"
-                  key={repo.id}
-                  className="btn sm"
-                  disabled={locked}
-                  onClick={() => decide({ type: "bind", account: account.account, repository: repo })}
-                >
-                  {repo.name}
-                </button>
-              ))}
-              {account.more ? (
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={locked}
-                  onClick={() => void perform(() => accounts(page + 1))}
-                >
-                  {t("plugins.moreEntries")}
-                </button>
-              ) : null}
-              {!account.repositories.some((r) => r.name === "ramulus-plugins") ? (
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={locked}
-                  onClick={() => decide({ type: "create", account: account.account })}
-                >
-                  {t("plugins.sync.create")}
-                </button>
-              ) : null}
-            </>
+            <Repositories
+              key={account.account.id}
+              result={account}
+              disabled={locked}
+              next={() => void perform(() => accounts(page + 1))}
+              decide={decide}
+            />
           ) : (
-            <button type="button" className="btn sm" disabled={locked} onClick={() => void perform(() => accounts(1))}>
-              {t("plugins.sync.bind")}
+            <button type="button" className="btn sm" disabled={locked} onClick={() => void perform(() => load())}>
+              {t(failure?.startsWith("github_") ? "common.retry" : "plugins.sync.bind")}
             </button>
           )}
         </>
@@ -267,12 +461,37 @@ export function PersonalSync({
             <>
               <code dir="ltr">{review.commit.slice(0, 12)}</code>
               {review.items.map((item) => (
-                <Changes key={item.id} item={item} />
+                <Changes key={item.id} item={item}>
+                  {item.action === "conflict" && item.remote ? (
+                    <div className="plugin-line">
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={locked}
+                        onClick={() =>
+                          compare({ type: "restore", id: item.id, bindingId: binding.bindingId, commit: review.commit })
+                        }
+                      >
+                        {t("plugins.sync.copy")}
+                      </button>
+                    </div>
+                  ) : null}
+                </Changes>
               ))}
-              {review.items.some((item) => item.action === "push") ? (
+              {!blocked && review.items.some((item) => item.action === "push") ? (
                 <span className="plugin-warning">{t("plugins.sync.audience")}</span>
               ) : null}
               <div className="plugin-line">
+                {review.items.some((item) => item.action === "removed") ? (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={locked}
+                    onClick={() => compare({ type: "browse", bindingId: binding.bindingId })}
+                  >
+                    {t("plugins.sync.browse")}
+                  </button>
+                ) : null}
                 {!blocked ? (
                   <button
                     type="button"
@@ -291,11 +510,33 @@ export function PersonalSync({
           ) : browse ? (
             <>
               <div className="plugin-line">
-                <button type="button" className="btn sm" disabled={busy} onClick={() => setBrowse(undefined)}>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={busy}
+                  onClick={() => {
+                    clearFailure();
+                    setBrowse(undefined);
+                  }}
+                >
                   {t("shell.back")}
                 </button>
-                <code dir="ltr">{browse.commit.slice(0, 12)}</code>
+                {browse.commit !== browse.cursor.tip || browse.cursor.page > 1 || failure ? (
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    disabled={locked}
+                    onClick={() => compare({ type: "browse", bindingId: binding.bindingId })}
+                  >
+                    {t("plugins.sync.latest")}
+                  </button>
+                ) : null}
               </div>
+              <CommitHistory
+                browse={browse}
+                disabled={locked}
+                visit={(commit, cursor) => compare({ type: "browse", bindingId: binding.bindingId, commit, cursor })}
+              />
               {browse.entries.map((id) => (
                 <div className="plugin-line" key={id}>
                   <bdi className="plugin-grow">{id}</bdi>
@@ -312,20 +553,6 @@ export function PersonalSync({
                 </div>
               ))}
               {!browse.entries.length ? <span>{t("plugins.empty")}</span> : null}
-              <div className="plugin-line">
-                {browse.history.map((commit) => (
-                  <button
-                    key={commit}
-                    type="button"
-                    className="btn sm"
-                    aria-pressed={browse.commit === commit}
-                    disabled={locked}
-                    onClick={() => compare({ type: "browse", commit, bindingId: binding.bindingId })}
-                  >
-                    {commit.slice(0, 12)}
-                  </button>
-                ))}
-              </div>
             </>
           ) : (
             <>
@@ -335,40 +562,43 @@ export function PersonalSync({
                   const link = status.links.find((l) => l.draftId === d.draftId);
                   const checked = selected.includes(d.draftId);
                   return (
-                    <WizardOptionCard
-                      key={d.draftId}
-                      compact
-                      mode="check"
-                      selected={checked}
-                      title={d.title}
-                      description={
-                        dirty(d.draftId)
-                          ? t("plugins.sync.dirty")
-                          : link
-                            ? `${info.format(link.at)} · ${link.commit.slice(0, 12)}`
-                            : d.draftId.slice(-6)
-                      }
-                      disabled={locked || (!checked && (dirty(d.draftId) || selected.length >= 8))}
-                      onSelect={() =>
-                        setSelected(checked ? selected.filter((id) => id !== d.draftId) : [...selected, d.draftId])
-                      }
-                    />
+                    <fieldset className="plugin-line plugin-sync-choice" aria-label={d.title} key={d.draftId}>
+                      <div className="plugin-grow">
+                        <WizardOptionCard
+                          compact
+                          mode="check"
+                          selected={checked}
+                          title={d.title}
+                          description={
+                            dirty(d.draftId) ? (
+                              t("plugins.sync.dirty")
+                            ) : link ? (
+                              <>
+                                <bdi dir="ltr">{link.id}</bdi> · {info.format(link.at)}
+                              </>
+                            ) : (
+                              d.draftId.slice(-6)
+                            )
+                          }
+                          disabled={locked || (!checked && (dirty(d.draftId) || selected.length >= 8))}
+                          onSelect={() =>
+                            setSelected(checked ? selected.filter((id) => id !== d.draftId) : [...selected, d.draftId])
+                          }
+                        />
+                      </div>
+                      {link && linkActions(link)}
+                    </fieldset>
                   );
                 })}
               </WizardOptionGroup>
-              {status.links.map((link) => (
-                <div className="plugin-line" key={link.draftId}>
-                  <bdi>{link.id}</bdi>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={locked}
-                    onClick={() => decide({ type: "stop", bindingId: binding.bindingId, draftId: link.draftId })}
-                  >
-                    {t("plugins.sync.stop")}
-                  </button>
-                </div>
-              ))}
+              {status.links
+                .filter((link) => !drafts.some((d) => d.draftId === link.draftId))
+                .map((link) => (
+                  <div className="plugin-line" key={link.draftId}>
+                    <bdi className="plugin-grow">{link.id}</bdi>
+                    {linkActions(link)}
+                  </div>
+                ))}
               <div className="plugin-line">
                 <button
                   type="button"
@@ -402,17 +632,19 @@ export function PersonalSync({
     </div>
   );
 }
-function RepoLink({ owner, repo }: { owner: string; repo: string }) {
+function RepoLink({ owner, repo, commit }: { owner: string; repo: string; commit?: string }) {
+  const t = useT();
+  const name = `${owner}/${repo}`;
   const { platform } = useShell();
   return (
     <button
       type="button"
       className="btn sm"
-      onClick={() => openExternalUrl(`https://github.com/${owner}/${repo}`, platform)}
+      title={commit ? t("plugins.sync.viewCommit", { commit }) : name}
+      onClick={() => openExternalUrl(`https://github.com/${name}${commit ? `/commit/${commit}` : ""}`, platform)}
     >
-      <bdi dir="ltr">
-        {owner}/{repo}
-      </bdi>
+      <bdi dir="ltr">{commit ? <code>{commit.slice(0, 12)}</code> : name}</bdi>
+      <Icon name="externalLink" cls="xs" />
     </button>
   );
 }
