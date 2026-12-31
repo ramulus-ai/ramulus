@@ -301,6 +301,7 @@ try {
 }
 let settleUpgrade: (() => void) | undefined;
 const host = createHost(config, {
+  withBlockingCall: (label, fn) => (hangWatchdog ? hangWatchdog.withBlockingCall(label, fn) : fn()),
   onUpgradeValidated(settle) {
     settleUpgrade = settle;
   },

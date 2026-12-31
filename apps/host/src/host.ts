@@ -352,6 +352,8 @@ export interface HostOptions {
   runtimeManager?: RuntimeManager;
   runtimeManagerOptions?: Omit<RuntimeManagerOptions, "runtimesDir" | "env">;
   runtime?: RuntimeOptions;
+  /** Synchronous maintenance work only. Labels must never contain user data. */
+  withBlockingCall?: <T>(label: string, fn: () => T) => T;
   /** Optional overrides for Host-authoritative disconnect/restart auto-resume (e.g. deterministic tests). */
   autoResume?: AutoResumeOverrides;
   agentSoftware?: AgentSoftwareOptions;
@@ -905,6 +907,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   let cloudAccountRef: CloudAccountService | null = null;
   const remoteAccess = new RemoteAccessService({
     db,
+    identity: identity.identity,
     dataDir: config.dataDir,
     hostId,
     hostName: config.hostName,
@@ -1993,10 +1996,13 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   });
 
   const hasInteractiveWork = () => runtime.hasInteractiveWork() || companion.dispatcher.getCapacityCounts().active > 0;
+  let lastMemoryPressure: MemoryPressureLevel = "normal";
+  const withBlockingCall: NonNullable<HostOptions["withBlockingCall"]> = options.withBlockingCall ?? ((_, fn) => fn());
   const historyIndexer = new ConversationSearchIndexer({
     db,
     repo,
-    hasInteractiveWork,
+    hasInteractiveWork: () => lastMemoryPressure !== "normal" || hasInteractiveWork(),
+    withBlockingCall,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     fts: {
       hint: () => historyIndexHint(db),
@@ -2626,7 +2632,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
       () => {
         health.runIsolated("maintenance", "compact_legacy_tool_items", () => {
-          compactLegacyToolItemsBatch(db);
+          withBlockingCall("maintenance.compactLegacyToolItems", () => compactLegacyToolItemsBatch(db));
         });
       },
       async () => {
@@ -2635,14 +2641,15 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
       () => {
         health.runIsolated("maintenance", "fts_and_vacuum", () => {
-          if (!hasInteractiveWork() && !historyIndexer.isReindexing()) runFtsAndVacuumMaintenance(db);
+          if (!hasInteractiveWork() && !historyIndexer.isReindexing())
+            withBlockingCall("maintenance.ftsAndVacuum", () => runFtsAndVacuumMaintenance(db));
         });
         void historyIndexer.checkIntegrity("maintenance");
       },
       () => {
         if (!walCheckpoints?.active) {
           health.runIsolated("maintenance", "wal_checkpoint", () => {
-            runMaintenanceCheckpoint(db, dbPath);
+            withBlockingCall("maintenance.walCheckpoint", () => runMaintenanceCheckpoint(db, dbPath));
           });
         }
         pruneToolOutputs();
@@ -2674,11 +2681,11 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   };
   const prune = setInterval(runStaggeredMaintenance, 10 * 60_000);
   prune.unref();
-  let lastMemoryPressure: MemoryPressureLevel = "normal";
   let memoryPressureProbeInFlight = false;
   const checkMemoryPressure = () => {
     if (memoryPressureProbeInFlight) return;
-    if (runtime.warmIdleSessionCount() === 0 && lastMemoryPressure === "normal") return;
+    if (!historyIndexer.isReindexing() && runtime.warmIdleSessionCount() === 0 && lastMemoryPressure === "normal")
+      return;
     memoryPressureProbeInFlight = true;
     void probeMemoryPressure()
       .then((snap) => {

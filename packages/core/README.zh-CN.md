@@ -108,6 +108,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 `CloudBindingStatus.heartbeatFailure` 可区分需要重新登录、临时网络故障和目录更新被拒绝。`CloudAccountRoutes.localAccess` 接受本机操作端的 `CloudLocalSessionRequest`，返回不含刷新令牌的 `CloudLocalAccess`，独立会话则返回 `null`。
 
+`TailscaleDiscovery.serveIssue` 和 `previousHostPort` 为可选字段，兼容旧版 Host。提供配对链接时应使用 `configuredTailscaleOrigin(status)`。处理转发故障时，仍可编辑保存的地址。
+
 带有 `routes=1` 的已认证身份响应可包含 `HostProof.tailscale`。独立签名覆盖 Host 身份、实例、随机挑战、授权 ID，以及当前 HTTPS 地址或 `null`。原身份凭证保持不变，旧客户端忽略扩展，旧 Host 不返回扩展。设备列表提供 `canAddTailscale` 时，只有操作者可请求 `UpdateDeviceGrant.addTailscale`。
 
 对于已获局域网授权的设备，已认证的 `routes=1` 响应还可携带 `HostProof.lan`。独立签名绑定 Host 身份和实例、随机挑战、授权 ID 及最多八个局域网地址。签名的 `null` 撤回之前同步的地址。旧版 Host 等未返回此字段时保留现有地址。可选字段 `RemoteHostBinding.syncedLanOrigins` 记录该状态，设备授权保持不变。

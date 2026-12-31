@@ -192,7 +192,7 @@ Ramulus CLI 通过 Client SDK 执行全部 Host 操作。
 | `pnpm ramulus agents` | 列出所选 Host 上的执行器及其就绪状态。 |
 | `pnpm ramulus projects` | 显示所选 Host 的 Project、Workspace 与 Agent 层级树。 |
 | `pnpm ramulus extensions` | 显示所选 Host 已注册的扩展及其就绪状态。 |
-| `pnpm ramulus host pair` | 为本机 Host 生成面向 Web/H5 浏览器的一次性配对链接。 |
+| `pnpm ramulus host pair` | 为本机 Host 生成 Web/H5 一次性配对链接，跳过故障的 Tailscale HTTPS 地址。 |
 | `pnpm ramulus voice status` | 显示 Host 的语音提供方、当前模型与词表数量。 |
 | `pnpm ramulus voice terms` | 查看或维护 Host 的语音词表。 |
 

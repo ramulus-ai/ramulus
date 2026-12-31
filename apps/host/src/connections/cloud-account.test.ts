@@ -428,6 +428,8 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
     let current = first;
     let failures = false;
     let conflict = false;
+    let unauthorized = 0;
+    let posts = 0;
     const rotations: string[] = [];
     let lastAuth: string | null = null;
     const host = await createHost(
@@ -460,6 +462,11 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
           }
           if (url.endsWith("/heartbeat")) {
             lastAuth = new Headers(init?.headers).get("authorization");
+            posts++;
+            if (unauthorized > 0) {
+              unauthorized--;
+              return Response.json({ error: { code: "expired" } }, { status: 401 });
+            }
             if (failures) throw new TypeError("offline");
             return Response.json({ ok: lastAuth === `Bearer ${current.accessToken}` });
           }
@@ -550,6 +557,32 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
       failures = false;
       expect(await host.cloudAccount.sendHeartbeat()).toBe(true);
       expect(host.cloudAccount.getStatus().heartbeatFailure).toBeUndefined();
+      // A directory 401 on an unexpired token gets one shared rotation and one retry.
+      const before = posts;
+      unauthorized = 1;
+      expect(await host.cloudAccount.sendHeartbeat()).toBe(true);
+      expect(rotations).toHaveLength(3);
+      expect(posts - before).toBe(2);
+      expect(lastAuth).toBe(`Bearer ${current.accessToken}`);
+      expect(host.cloudAccount.getStatus().heartbeatFailure).toBeUndefined();
+
+      // Even overlapping heartbeats cannot revive the superseded request.
+      unauthorized = 1;
+      const superseded = host.cloudAccount.sendHeartbeat();
+      const latest = host.cloudAccount.sendHeartbeat();
+      expect(await superseded).toBe(false);
+      expect(await latest).toBe(true);
+      expect(rotations).toHaveLength(4);
+
+      // Continued directory rejection must not burn a new refresh token every tick.
+      unauthorized = 3;
+      expect(await host.cloudAccount.sendHeartbeat()).toBe(false);
+      expect(host.cloudAccount.getStatus().heartbeatFailure).toBe("sign_in");
+      expect(await host.cloudAccount.sendHeartbeat()).toBe(false);
+      expect(rotations).toHaveLength(5);
+      expect(unauthorized).toBe(0);
+      expect(await host.cloudAccount.sendHeartbeat()).toBe(true);
+
       clock += hour;
       conflict = true;
       const log = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -563,8 +596,8 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
       expect(host.cloudAccount.getStatus().heartbeatFailure).toBe("sign_in");
       clock += 300_000;
       expect(await host.cloudAccount.sendHeartbeat()).toBe(false);
-      expect(rotations).toHaveLength(3);
-      current = session(4);
+      expect(rotations).toHaveLength(6);
+      current = session(7);
       await host.cloudAccount.bind({ ...current, controlPlaneUrl: origin });
       expect(await host.cloudAccount.sendHeartbeat()).toBe(true);
       expect((await local()).status).toBe(401);
