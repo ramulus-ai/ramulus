@@ -27,6 +27,7 @@ import { DEFAULT_LOCALE_PREFERENCE, isLocalePreference, type LocalePreference } 
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { createStore, type StoreApi, useStore } from "zustand";
 import { pluginPreview } from "../plugins/channel.ts";
+import type { PluginTabState } from "../plugins/tab.ts";
 import {
   CORNER_FIT_DEFAULT,
   GLASS_DARK_DEFAULT,
@@ -63,7 +64,7 @@ import {
   readDraftAccount,
   type StashedNewDraft,
 } from "./draft-store.ts";
-import { createGroup, type Group, panes, replaceKey, restoreGroup } from "./layout.ts";
+import { closeTab, createGroup, type Group, panes, replaceKey, restoreGroup } from "./layout.ts";
 import {
   defaultShortcutPrefs,
   primaryChord,
@@ -528,6 +529,9 @@ export interface Prefs {
   customThemes: CustomThemePreset[];
   /** Active custom theme ID for light / unified mode (`null` = built-in `theme`). */
   customThemeId: string | null;
+  /** Device-local overrides. Keep portable light and dark preferences as fallbacks. */
+  pluginThemeId: string | null;
+  darkPluginThemeId: string | null;
   /** Active custom theme ID for dark mode when dual-palette mode (`darkTheme !== null`) is enabled. */
   darkCustomThemeId: string | null;
   appearance: Appearance;
@@ -985,6 +989,8 @@ export function mobileTabForDest(dest: DestId): MobileTabId {
 }
 
 export interface UiState {
+  /** Live, authorized catalog for this window only. */
+  pluginThemes: CustomThemePreset[];
   prefs: Prefs;
   dest: DestId;
   left: boolean;
@@ -1022,6 +1028,8 @@ export interface UiState {
   terms: Record<string, TerminalTab>;
   /** Open browser tabs keyed by tabKey. */
   browsers: Record<string, BrowserTab>;
+  /** Titles and one-shot launch requests only exist in this window. */
+  pluginTabs: Record<string, PluginTabState>;
   /** Only explicit selections in this window may start device reads. */
   deviceTabs: Record<string, { scope: string; device: NativeDevice }>;
   transferring?: boolean;
@@ -1097,6 +1105,8 @@ export function defaultPrefs(nativeGlass = false): Prefs {
     darkTheme: null,
     customThemes: [],
     customThemeId: null,
+    pluginThemeId: null,
+    darkPluginThemeId: null,
     darkCustomThemeId: null,
     appearance: "light",
     accentColor: null,
@@ -1394,6 +1404,9 @@ export function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): P
     darkTheme: p.darkTheme === null ? null : isPalette(p.darkTheme) ? p.darkTheme : fallback.darkTheme,
     customThemes: sanitizedCustomThemes,
     customThemeId: sanitizedCustomThemeId,
+    pluginThemeId: typeof p.pluginThemeId === "string" && p.pluginThemeId.length <= 1024 ? p.pluginThemeId : null,
+    darkPluginThemeId:
+      typeof p.darkPluginThemeId === "string" && p.darkPluginThemeId.length <= 1024 ? p.darkPluginThemeId : null,
     darkCustomThemeId: sanitizedDarkCustomThemeId,
     appearance,
     accentColor: p.accentColor === null ? null : isValidHexColor(p.accentColor) ? p.accentColor : fallback.accentColor,
@@ -1878,7 +1891,9 @@ export interface UiStore extends StoreApi<UiState> {
 
 type ExcludedUiKeys =
   | "browserLanding"
+  | "pluginThemes"
   | "deviceTabs"
+  | "pluginTabs"
   | "transferring"
   | "drafts"
   | "draftTokens"
@@ -2158,6 +2173,10 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     Object.entries(rawGroups).flatMap(([scope, raw]) => {
       if (scope === "goals" || scope === "wiki") return [];
       let group = restoreGroup(raw);
+      if (group && (!pluginPreview || restrictedPluginBuild)) {
+        for (const pane of panes(group.root))
+          for (const key of pane.tabs) if (key.startsWith("plugin:")) group = closeTab(group, key, pane.id);
+      }
       // Older clients could seed a new Companion's group with the primary
       // thread before its catalog update arrived. Preserve panes and drafts.
       if (group && scope.startsWith("companion@") && scope !== "companion@-") {
@@ -2185,6 +2204,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           typeof entry.key === "string" &&
           entry.scope !== "goals" &&
           entry.scope !== "wiki" &&
+          ((pluginPreview && !restrictedPluginBuild) || !entry.key.startsWith("plugin:")) &&
           !entry.key.startsWith("goal:") &&
           !entry.key.startsWith("goals:") &&
           !entry.key.startsWith("wiki:"),
@@ -2235,6 +2255,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     workspaceRegistration: p.workspaceRegistration ? { ...p.workspaceRegistration, sending: false } : null,
     prefs: sanitizePrefs(p.prefs, current.prefs),
     drafts: { ...(persisted.drafts ?? {}), ...current.drafts },
+    pluginTabs: current.pluginTabs,
     deviceTabs: current.deviceTabs,
     draftTokens: current.draftTokens,
     draftMaterials: current.draftMaterials,
@@ -2336,6 +2357,7 @@ export function createUiStore(
   },
 ): UiStore {
   const init = (set: StoreApi<UiState>["setState"]): UiState => ({
+    pluginThemes: [],
     prefs: defaultPrefs(!storageKey && options?.nativeGlass),
     dest: "workbench",
     left: true,
@@ -2366,6 +2388,7 @@ export function createUiStore(
     fileSrc: {},
     terms: {},
     browsers: {},
+    pluginTabs: {},
     deviceTabs: {},
     browserData: defaultBrowserData(),
     computerPrefs: defaultComputerLocalPrefs(),

@@ -1,4 +1,5 @@
 import {
+  type PluginInstallation,
   type PluginModelAccount,
   type PluginModelInput,
   PluginModelReview,
@@ -19,7 +20,10 @@ import type { SelectedFile } from "./scripts.ts";
 
 export type ModelApproval = Extract<PluginModelReview, { kind: "review" }>;
 export type HookApproval = Extract<PluginModelReview, { kind: "hook" }>;
+export type ProviderLookup = (installationId: string) => PluginInstallation | undefined;
 export interface ModelConnector {
+  /** Scope account discovery and every later dispatch to the same actor and Host catalog. */
+  forProviders?(lookup: ProviderLookup): ModelConnector;
   delegate?: {
     reviewer: PluginReviewer;
     run(turn: { content: string; signal: AbortSignal; complete: () => Promise<string> }): Promise<string>;
@@ -41,6 +45,7 @@ export interface ModelConnector {
   ): Promise<{ answer: string; usage?: PluginModelUsage }>;
 }
 type Scope = {
+  provider: ProviderLookup;
   run: PluginRun;
   access: () => PluginAccess;
   read: (signal: AbortSignal) => Promise<SelectedFile>;
@@ -107,10 +112,10 @@ export class ModelReviews {
     this.#ctx = ctx;
     this.#broker = broker;
   }
-  #port() {
+  #port(scope: Scope) {
     const connector = this.#ctx.options.models;
     if (!connector) reject("isolation_unavailable");
-    return connector;
+    return connector.forProviders?.(scope.provider) ?? connector;
   }
   #intent(run: PluginRun, request: Omit<ModelApproval, "handle" | "requestDigest" | "expiresAt">) {
     const { account, version, from, to, content, model, outputTokens, calls, transform, reviewer } = request;
@@ -153,7 +158,7 @@ export class ModelReviews {
       return live;
     };
     check();
-    const port = this.#port();
+    const port = this.#port(scope);
     if (input.delegate && !port.delegate) reject("isolation_unavailable");
     const delegate = input.delegate && port.delegate ? { reviewer: port.delegate.reviewer } : {};
     const accounts = port.accounts();
@@ -358,14 +363,14 @@ export class ModelReviews {
             (counts, cancel) => {
               const verify = () => {
                 check();
-                this.#port().checkAccount(account);
+                this.#port(scope).checkAccount(account);
               };
               return scope.callback("onEvent", eventId, counts, requestDigest, verify, cancel);
             },
           )
         : undefined;
     try {
-      const port = this.#port();
+      const port = this.#port(scope);
       const models = await port.routes(account, signal, check, "verify");
       if (!models.includes(model)) reject("scope_changed");
       const verifySelection = async () => {
@@ -508,7 +513,7 @@ export class ModelReviews {
         signal.throwIfAborted();
         checkCallbacks(scope, approval.callbacks);
         checkCapability(scope.access(), approval.reviewer ? "agent.delegate" : "model.request");
-        this.#port().checkAccount(approval.account);
+        this.#port(scope).checkAccount(approval.account);
       };
       check();
       const { inputTokens, outputTokens } = received.usage;

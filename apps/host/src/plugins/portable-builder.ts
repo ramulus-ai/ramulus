@@ -9,6 +9,7 @@ import {
   PluginDiagnostic,
   PluginDigest,
   PluginEffects,
+  PluginExtensions,
   PluginLocalId,
   PluginPath,
   PluginPrivateState,
@@ -74,6 +75,7 @@ const action = z
   .refine((a) => !a.optionalUses || uses.safeParse([...a.uses, ...a.optionalUses]).success);
 const compiled = z.strictObject({
   compiler: z.literal("6.0.3"),
+  summaryOnly: z.literal(true).optional(),
   operations: z
     .array(
       z.strictObject({
@@ -110,6 +112,7 @@ const compiled = z.strictObject({
     })
     .optional(),
   meta: z.strictObject({
+    ...PluginExtensions.shape,
     title: z.string().trim().min(1).max(128),
     uses: z
       .array(
@@ -240,6 +243,7 @@ export async function compilePlugin(
     const output = decodePluginJson(await compile(entry, files, lock.entries, signal, runtime), parsed, 4 * maxBytes);
     if ("diagnostic" in output) return { ok: false, diagnostic: output.diagnostic };
     const { actions, views, meta } = output;
+    if (meta.tab && !views.length) return fail("incompatible_contract", entry);
     const requested = new Set<PluginAction["uses"][number]>(
       actions.flatMap((a) => [...a.uses, ...(a.optionalUses ?? [])]),
     );
@@ -337,6 +341,7 @@ function selectBuild(result: Compilation, runtime: ScriptPlan["runtime"] | undef
   if (Buffer.byteLength(program) > 4 * maxBytes)
     return { ok: false, diagnostic: { code: "quota_exceeded", retry: "edit" } };
   const { meta, views, actions } = artifact;
+  const { tab, theme, provider } = meta;
   const empty = { kind: "object", properties: {} };
   const view = views.length > 0;
   const exports = [
@@ -357,6 +362,8 @@ function selectBuild(result: Compilation, runtime: ScriptPlan["runtime"] | undef
   const script: ScriptPlan = {
     runtime: "quickjs-wasm-v1",
     programDigest: digestOf(program),
+    ...(tab || theme || provider ? { extensions: { tab, theme, provider } } : {}),
+    ...(artifact.summaryOnly ? { summaryOnly: true } : {}),
     dependencies: result.dependencies,
     flagKeys: artifact.flagKeys ?? [],
     ...(meta.state ? { state: meta.state } : {}),

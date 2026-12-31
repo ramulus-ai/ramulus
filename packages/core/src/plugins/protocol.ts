@@ -3,6 +3,7 @@ import { PluginAutomationRequest } from "./automation.ts";
 import { PluginDependencyChanges, PluginInstalledAccess, PluginVersionChanges } from "./changes.ts";
 import { restrictedPluginBuild } from "./channel.ts";
 import { PluginSourceBaseline } from "./directory.ts";
+import { PluginExtensions } from "./extensions.ts";
 import { PluginAction, PluginCapability } from "./manifest.ts";
 import { PluginModelState } from "./model-review.ts";
 import { PluginPullState, PluginPushState } from "./pulls.ts";
@@ -392,6 +393,9 @@ export function pluginSourceCredit(provenance: PluginProvenance | undefined, ada
 }
 
 export const PluginInstallation = z.strictObject({
+  ...PluginExtensions.shape,
+  /** Only the compiler-generated sample would open. Offer the preset controls instead. */
+  summaryOnly: (restrictedPluginBuild ? z.never() : z.literal(true)).optional(),
   sourceCredit: PluginSourceCredit.optional(),
   /** First generation since the most recent uninstall. Scoped to an installation and Host. */
   installedGeneration: z.int().positive().optional(),

@@ -1855,6 +1855,12 @@ export class PluginRuns {
     }
     return {
       ...scope,
+      provider: (providerId: string) => {
+        const live = this.#valid(scope.view);
+        const installed = this.#catalog.find(live, workspace, providerId);
+        if (!installed?.script?.extensions?.provider || installed.installation.status !== "active") return;
+        return this.#catalog.present(installed, { extensions: true }, live);
+      },
       transforms,
       hooks,
       eventHooks,
@@ -2013,7 +2019,8 @@ export class PluginRuns {
     const scope = this.#modelScope(actor, workspaceId, runId, !!approval.delegate);
     // Recheck the approved account before releasing a selection to Bun.
     // Keep its identity on the parent view, out of tool arguments and receipts.
-    const models = this.#ctx.options.models;
+    const connector = this.#ctx.options.models;
+    const models = connector?.forProviders?.(scope.provider) ?? connector;
     const account = models?.accounts().find((a) => a.id === accountId && a.revision === revision);
     if (!models || !account) reject("scope_changed");
     const { actionId, binding, from, to, excerpt, version } = approval;

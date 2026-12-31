@@ -39,6 +39,31 @@
   overflow-wrap: anywhere;
 }
 
+.plugin-tab {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  min-inline-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  container: plugin-tab / inline-size;
+}
+.plugin-tab > .plugin-stack {
+  margin-inline: auto;
+  inline-size: min(100%, 68rem);
+  padding: clamp(14px, 4cqi, 36px) clamp(12px, 4cqi, 40px) calc(28px + var(--sab, 0px));
+}
+.plugin-tab .plugin-frame {
+  max-block-size: none;
+  overflow: visible;
+}
+.plugin-tab .plugin-frame .plugin-web-window {
+  block-size: clamp(240px, 65dvh, 760px);
+  max-block-size: none;
+}
+.plugin-tab .plugin-frame .plugin-web-window[data-compact] {
+  max-block-size: 224px;
+}
+
 .plugin-pinned {
   margin: 0 8px 8px;
   min-inline-size: 0;

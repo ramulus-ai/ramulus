@@ -36,6 +36,7 @@ import { isRemoteOnlyPlatform } from "../platform.ts";
 import { pluginSourceLabel, textActionLabel } from "../plugins/change-routes.ts";
 import { storeBuild } from "../plugins/channel.ts";
 import { pluginTitle } from "../plugins/PluginView.tsx";
+import { openPluginTab, pluginTabKey } from "../plugins/tab.ts";
 import { textActions } from "../plugins/text-actions.ts";
 import { openPlugin, usePluginList } from "../plugins/WorkspacePlugins.tsx";
 import { openCloudSignInDialog } from "../settings/host/CloudSignInDialog.tsx";
@@ -676,6 +677,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
       for (const plugin of plugins.items) {
         if (
           plugin.status !== "active" ||
+          plugin.summaryOnly ||
           plugin.unavailable ||
           (plugins.safeMode?.enabled && plugin.origin !== "builtin")
         )
@@ -686,13 +688,17 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
           plugin.actions.every((id) => plugin.textActions?.some((a) => a.actionId === id))
         )
           continue;
+        const tab = pluginTabKey(pluginTarget, plugin);
         common.push({
           group: "palette.groupCommands",
           label,
-          sub: `${t("library.section.plugins")} · ${pluginSourceLabel(t, plugin)}`,
+          sub: `${t(tab ? "plugins.openTab" : "library.section.plugins")} · ${pluginSourceLabel(t, plugin)}`,
           searchText: [plugin.installationId, plugin.digest, ...plugin.actions].join(" "),
           icon: "sparkles",
-          run: () => void openPlugin(api.overlays, pluginWs, pluginTarget, plugin, label, revision),
+          run: () =>
+            tab
+              ? openPluginTab(api, pluginTarget, plugin, revision)
+              : void openPlugin(api.overlays, pluginWs, pluginTarget, plugin, label, revision),
         });
       }
     }

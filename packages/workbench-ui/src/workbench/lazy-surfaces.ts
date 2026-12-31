@@ -5,6 +5,9 @@ import { createElement } from "react";
 import { deferredSurface, recoverableLazy, SurfacePending } from "../ui/lazy-chunk.tsx";
 import { ThreadPanePending } from "./ThreadLoading.tsx";
 
+export const PluginTab = deferredSurface(() =>
+  import("../plugins/PluginTab.tsx").then((m) => ({ default: m.PluginTab })),
+);
 export const TeamTab = deferredSurface(
   () => import("./teams/TeamTab.tsx").then((m) => ({ default: m.TeamTab })),
   createElement(SurfacePending, { labelKey: "team.loading" }),

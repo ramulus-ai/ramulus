@@ -137,6 +137,7 @@ export function pluginSupportForActor(support: PluginSupport, actor?: PluginActo
       case "github-push":
         return capabilities.includes("git.push");
       case "model-review":
+      case "provider-reviews":
         return capabilities.includes("model.request");
       case "pi-review":
         return capabilities.includes("agent.delegate");

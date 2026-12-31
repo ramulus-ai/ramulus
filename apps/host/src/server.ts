@@ -5175,6 +5175,7 @@ export function createApp(
   const actionAvailability = (c: Context<HostEnv>) => {
     const nodes = c.req.query("viewNodes");
     return {
+      extensions: c.req.query("extensions") === "1",
       textActions: true,
       restoreStatus: true,
       recoveryInfo: true,

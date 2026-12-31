@@ -98,7 +98,22 @@ ${methods("ctx", 2)}
 }
 export type Capability = ${authorCapabilities.map((name) => JSON.stringify(name)).join(" | ")};
 export type ViewCapability = Exclude<Capability,${optionalSteps.map((name) => JSON.stringify(name)).join(" | ")}>;
-export type Meta = {title:string;uses:readonly (Capability|"host.full"|"tool.invoke"|"connector.call"|"network.request"|"browser.session"|"computer.window")[];viewUses?:readonly ViewCapability[];state?:Readonly<Record<string,boolean|number>>;stateKeys?:Readonly<Record<string,string>>};
+export type ThemeVariant = {base:string;accent:string;contrast?:number};
+export type PluginTheme = {light:ThemeVariant;dark:ThemeVariant};
+export type PluginProvider = {protocol:"openai"|"anthropic"|"gemini";baseUrl:string;models?:readonly string[]};
+export type Meta = {
+  title:string;
+  uses:readonly (Capability|"host.full"|"tool.invoke"|"connector.call"|"network.request"|"browser.session"|"computer.window")[];
+  viewUses?:readonly ViewCapability[];
+  state?:Readonly<Record<string,boolean|number>>;
+  stateKeys?:Readonly<Record<string,string>>;
+  /** Offer the default view as an independent Workbench tab. */
+  tab?:true;
+  /** Supply six-digit hex colors for both appearances. */
+  theme?:PluginTheme;
+  /** Suggest a gateway for operator setup. Never include credentials. */
+  provider?:PluginProvider;
+};
 export interface Schema<T> { readonly __output?:T }
 type Value<T> = T extends Schema<infer S>?S:never;
 export const schema:{

@@ -19,8 +19,10 @@ import {
   type HostCredentialKind,
   type HostCredentialUpdate,
   isExecutorCompatibleWithProvider,
+  PLUGIN_HOME,
   PROVIDER_CATALOG,
   type ProviderCategory,
+  scopeIdentifier,
   type VaultStatus,
 } from "@ramulus/core";
 import { formatList } from "@ramulus/i18n/runtime";
@@ -31,6 +33,9 @@ import { type T, useLocale, useT } from "../../i18n.tsx";
 import { ExecLogo, Icon, ProviderLogo } from "../../icons.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
 import { openExternalUrl } from "../../platform-io.ts";
+import { pluginPreview, storeBuild } from "../../plugins/channel.ts";
+import { ConnectProvider } from "../../plugins/ProviderSetup.tsx";
+import { usePluginList } from "../../plugins/WorkspacePlugins.tsx";
 import { draftKey, type ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
 import { findExecutorByRawKey, resolvePreferredModelConfig } from "../../state/composer-memory.ts";
@@ -54,7 +59,7 @@ import { accountDraftScope, nativeTarget, switchSharedLogin } from "../../workbe
 import { openAuthWizard } from "../agents/AuthWizard.tsx";
 import { canManageAgentAuth } from "../agents/use-agent-software.ts";
 import { useWebStepUpStatus } from "../agents/use-step-up.ts";
-import { HostPicker, PageHead, SetSection } from "../controls.tsx";
+import { HostPicker, PageHead, Row, SetSection } from "../controls.tsx";
 import { StepUpInlinePanel } from "../host/StepUpInlinePanel.tsx";
 import { AccountCenter } from "./AccountCenter.tsx";
 import { AccountPoolsSection } from "./AccountPoolsSection.tsx";
@@ -2503,6 +2508,12 @@ export function AccountsPage({
               }
             }}
           />
+          {pluginPreview && !storeBuild && connected && !activeSource?.capabilities && targetClient.plugins ? (
+            <PluginProviders
+              client={targetClient}
+              address={activeSource?.reference ? scopeIdentifier(activeSource.reference, PLUGIN_HOME) : PLUGIN_HOME}
+            />
+          ) : null}
           <div ref={advanced}>
             <Disclosure variant="section" summary={t("accountChoice.advanced")} bodyClassName="account-center-advanced">
               {advancedSections}
@@ -3333,5 +3344,28 @@ function AddProfileWizardBody({
         onPrimary={() => void submit()}
       />
     </div>
+  );
+}
+
+function PluginProviders({ address, client }: { address: string; client: HostClient }) {
+  const t = useT();
+  const { target, data, offline } = usePluginList(address);
+  if (!target?.operator || target.client !== client || !data?.canManage || data.safeMode?.enabled) return null;
+  const providers = data.items.filter(
+    (item) => item.provider && item.status === "active" && !item.unavailable && !item.dataLocked,
+  );
+  if (!providers.length) return null;
+  return (
+    <SetSection title={t("plugins.providers")}>
+      {providers.map((item) => (
+        <Row
+          key={item.installationId}
+          title={<bdi>{item.title}</bdi>}
+          sub={<bdi dir="ltr">{item.provider?.baseUrl}</bdi>}
+        >
+          <ConnectProvider item={item} target={target} disabled={offline} />
+        </Row>
+      ))}
+    </SetSection>
   );
 }

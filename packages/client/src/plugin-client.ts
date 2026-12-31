@@ -108,6 +108,7 @@ export function createPluginClient(
 ) {
   const nodes = !restrictedPluginBuild && viewNodes ? new Set(viewNodes) : undefined;
   const availability = {
+    ...(!restrictedPluginBuild ? { extensions: "1" } : {}),
     ...(nodes ? { viewNodes: [...nodes].join(",") } : {}),
   };
   // Preserve a validated run envelope when a newer renderer is required.

@@ -27,6 +27,20 @@ const host: PluginSupport = {
   capabilities: ["workspace.diff.read", "workspace.files.read", "workspace.changes.read"],
 };
 
+it("offers workbench contributions only on compatible Hosts and never templates a credential", () => {
+  const current = { ...host, features: ["workbench-extensions"] };
+  for (const key of ["tabTemplate", "themeTemplate", "providerTemplate"] as const) {
+    const format = key === "tabTemplate" ? "TSX" : "TS";
+    expect(availableFormats(key, host)).toEqual([]);
+    expect(availableFormats(key, current)).toEqual([format]);
+    const source = starterSource(key, format, 'Example "A"', labels, current);
+    expect(source).toContain(JSON.stringify('Example "A"'));
+    expect(source).not.toMatch(/apiKey|authorization|host\.full|fetch\(/i);
+    expect(source).toContain(key === "tabTemplate" ? "tab: true" : "uses: []");
+    if (key === "tabTemplate") expect(source).toContain('rows.length === 0 && <Text text={"No files"}');
+  }
+});
+
 it("offers the section starter only for capable Hosts with changes access", () => {
   const current = { ...host, features: ["web-sections"] };
   expect(availableFormats("changeSections", host)).toEqual([]);

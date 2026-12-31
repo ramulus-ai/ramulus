@@ -573,6 +573,39 @@ it("carries the selected copy into the retained data confirmation", async () => 
   expect(command).not.toHaveBeenCalled();
 });
 
+it("offers a standalone theme without a redundant open action and keeps author views accessible", () => {
+  const { view, data, redraw } = setup();
+  const palette = { base: "#f4f8f4", accent: "#18765c" };
+  const item: PluginInstallation = {
+    ...copy("copy-1", "Amber Finch"),
+    view: "open",
+    actions: ["open"],
+    installedGeneration: 2,
+    theme: { light: palette, dark: palette },
+  };
+  data.items = [{ ...item, summaryOnly: true }];
+  redraw();
+  expect(view.queryByRole("button", { name: /^Open .*Text Stamp/ })).toBeNull();
+  data.items = [item];
+  redraw();
+  expect(view.getByRole("button", { name: /^Open .*Text Stamp/ })).toBeTruthy();
+});
+
+it("opens a declared tab in the execution workspace instead of running it in the plugin dialog", () => {
+  const { view, data, openTab, command, redraw } = setup();
+  data.items = [
+    { ...copy("copy-1", "Amber Finch"), view: "open", actions: ["open"], tab: true, installedGeneration: 2 },
+  ];
+  redraw();
+  fireEvent.click(view.getByRole("button", { name: /Open in tab .*Text Stamp/ }));
+  expect(openTab).toHaveBeenCalledExactlyOnceWith("plugin:w:copy-1:2:host:epoch", {
+    dest: "workbench",
+    forceWorkspace: true,
+  });
+  expect(command).not.toHaveBeenCalled();
+  expect(view.queryByRole("dialog")).toBeNull();
+});
+
 it("launches only the chosen text action on a plugin that also has a default panel", async () => {
   const { target, command } = setup();
   const dialog = vi.fn();

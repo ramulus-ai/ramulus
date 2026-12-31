@@ -3,7 +3,7 @@ import type { PluginSupport } from "@ramulus/core";
 const viewImport = (links = false) =>
   `import { Panel, Toggle, Meter, ${links ? "ActionLink, " : ""}type Context } from "ramulus";`;
 type ReviewLinks = Record<"review" | "test" | "draft", string>;
-function rankingView(label: string, links?: ReviewLinks) {
+function rankingView(label: string, links?: ReviewLinks, empty?: string) {
   return [
     "",
     "export default async function Review(ctx: Context) {",
@@ -21,6 +21,7 @@ function rankingView(label: string, links?: ReviewLinks) {
         )
       : []),
     `    <Toggle label={${JSON.stringify(label)}} checked={tests.value} onChange={tests.set} />`,
+    ...(empty ? [`    {rows.length === 0 && <Text text={${JSON.stringify(empty)}} />}`] : []),
     "    {rows.slice(0, 100).map(r => <Meter label={r.path} area={r.area} value={r.lines} max={rows[0].lines || 1} />)}",
     "  </Panel>;",
     "}",
@@ -134,6 +135,9 @@ function reviewTemplate(
 }
 
 export type Starter =
+  | "tabTemplate"
+  | "themeTemplate"
+  | "providerTemplate"
   | "dedupe"
   | "compareModules"
   | "coverageTrend"
@@ -152,6 +156,9 @@ export type Starter =
   | "changeReview";
 export type SourceFormat = "TS" | "TSX";
 export const starterFormats: Record<Starter, readonly SourceFormat[]> = {
+  tabTemplate: ["TSX"],
+  themeTemplate: ["TS"],
+  providerTemplate: ["TS"],
   dedupe: ["TS"],
   compareModules: ["TSX"],
   coverageTrend: ["TSX"],
@@ -176,6 +183,10 @@ function measurementUses(host: PluginSupport | null) {
 }
 export function availableFormats(starter: Starter, host: PluginSupport | null) {
   if (!host?.entries.includes("script")) return [];
+  if (starter === "tabTemplate" || starter === "themeTemplate" || starter === "providerTemplate") {
+    if (!host.features.includes("workbench-extensions")) return [];
+    if (starter === "tabTemplate" && !host.capabilities.includes("workspace.changes.read")) return [];
+  }
   if (starter === "compareModules" && !host.features.includes("web-program")) return [];
   if (starter === "pushBranch" && !host.capabilities.includes("git.push")) return [];
   if (starter === "checkLayout" && !measurementUses(host).length) return [];
@@ -246,6 +257,39 @@ export function starterSource(
 ) {
   if (!starterFormats[starter].includes(format)) throw Error("incompatible_contract");
   const name = JSON.stringify(title);
+  if (starter === "themeTemplate" || starter === "providerTemplate" || starter === "tabTemplate") {
+    if (!availableFormats(starter, host).length) throw Error("incompatible_contract");
+    if (starter === "tabTemplate")
+      return [
+        'import { Panel, Toggle, Meter, Text, type Context } from "ramulus";',
+        "",
+        `export const meta = { title: ${name}, uses: ["workspace.changes.read"], tab: true };`,
+        rankingView(labels.tests, undefined, labels.changes.empty),
+      ].join("\n");
+    return [
+      'import type { Meta } from "ramulus";',
+      "",
+      "export const meta = {",
+      `  title: ${name},`,
+      "  uses: [],",
+      ...(starter === "themeTemplate"
+        ? [
+            "  theme: {",
+            '    light: { base: "#f4f8f4", accent: "#18765c", contrast: 55 },',
+            '    dark: { base: "#162822", accent: "#77dcb9", contrast: 55 },',
+            "  },",
+          ]
+        : [
+            "  provider: {",
+            '    protocol: "openai",',
+            '    baseUrl: "https://models.example.com/v1",',
+            '    models: ["example-model"],',
+            "  },",
+          ]),
+      "} satisfies Meta;",
+      "",
+    ].join("\n");
+  }
   if (starter === "compareModules") {
     if (!availableFormats(starter, host).length) throw Error("incompatible_contract");
     return [

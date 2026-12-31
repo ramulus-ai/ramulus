@@ -5,6 +5,7 @@ import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useResolvedTheme } from "../model/use-resolved-theme.ts";
 import { copyClientText } from "../platform-io.ts";
+import { withPluginThemes } from "../plugins/theme.ts";
 import { useShell } from "../shell/context.ts";
 import {
   ACCENT_PICKER_CHIPS,
@@ -135,7 +136,12 @@ export function CustomThemesSection({
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const previewAppearance: "light" | "dark" = dualPalette ? activeEditingSlot : resolvedAppearance;
-  const activeCustomId = activeEditingSlot === "dark" && dualPalette ? prefs.darkCustomThemeId : prefs.customThemeId;
+  const effective = withPluginThemes(
+    prefs,
+    useUi((s) => s.pluginThemes),
+  );
+  const activeCustomId =
+    activeEditingSlot === "dark" && dualPalette ? effective.darkCustomThemeId : effective.customThemeId;
   const editingTheme = useMemo(
     () => (editingId ? (prefs.customThemes.find((ct) => ct.id === editingId) ?? null) : null),
     [editingId, prefs.customThemes],
@@ -168,8 +174,8 @@ export function CustomThemesSection({
     const nextList = [...cur.customThemes, nextPreset];
     const slotPatch =
       dualPalette && activeEditingSlot === "dark"
-        ? { darkCustomThemeId: nextPreset.id }
-        : { customThemeId: nextPreset.id };
+        ? { darkCustomThemeId: nextPreset.id, darkPluginThemeId: null }
+        : { customThemeId: nextPreset.id, pluginThemeId: null };
     setPrefs({ customThemes: nextList, ...slotPatch });
     if (openEditor) {
       setStudioMode(previewAppearance);

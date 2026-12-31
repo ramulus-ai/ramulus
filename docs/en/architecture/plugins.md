@@ -12,6 +12,16 @@ Reads, effects, private data, system trust and Agent grants belong to the execut
 
 The [source distribution guide](../engineering/plugin-distribution.md) covers the separate community repository, pinned author links, private directories and optional personal GitHub sync. Reading source never grants access. A qualified Host runs ordinary actions in QuickJS/Wasm. Full system access requires separate [local trust](#trusted-host-tools). Check the channel matrix before enabling either executor in a product build.
 
+### Workbench extensions
+
+With `workbench-extensions`, choose a tab, theme or provider template in Plugins. Each adds literal fields to the same [TypeScript entry](../../../packages/core/src/plugins/author-sdk.ts). The Host validates the fields, binds them to the reviewed program digest and returns active contributions to eligible operator clients that request `extensions=1`. Installation alone does not open a tab, apply a palette or contact a model service.
+
+- `meta.tab: true` exposes the default TSX view in a workspace tab. Opening it again focuses that tab. Restoring a layout does not replay the action.
+- `meta.theme` supplies light and dark palettes with `base`, `accent` and optional `contrast`. Appearance keeps the selection separate from personal themes. Disabling the plugin or losing its Host restores the previous palette.
+- `meta.provider` names an HTTPS service and an OpenAI-compatible, Anthropic or Gemini protocol. The user checks the destination before adding a dedicated account in Vault. With `--plugin-connectors=providers`, the Host advertises `provider-reviews` and filters discovered models by the optional list. Each review checks the live installation, approved account and selected content. A changed address, changed protocol or new installation requires a new binding. Native Agent settings stay independent.
+
+A standalone theme or provider needs only `meta` with `uses: []`. The Host generates a read-only summary for preview. See the [authoring guide](../../../builtins/skills/ramulus-plugin/references/private-scripts.md#workbench-extensions) for an example.
+
 ### Authoring and recovery
 
 A paired browser can upload source and preview a checkpoint on the same origin. Finishing an Agent turn leaves its synthetic draft controls available to the operator until the preview or browser session expires. Logging out stops pending work and drops display caches and unused approvals for that session. If a second browser leaves during an interaction with an Agent’s sample, its pending callback stops and the original preview remains usable. A second operator can install the same community release on the same Host. The Host keeps installation generations, pins and retained data separate. Existing installations keep their original ID for their owner. Pairing again creates a new authority and does not recover the previous browser’s grants.

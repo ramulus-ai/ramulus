@@ -7013,6 +7013,9 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "set.appearance.accentSub": "모든 팔레트 위에서 버튼, 선택 영역 및 포커스 링 색조를 미세 조정합니다.",
   "set.appearance.accentDefault": "팔레트 기본값",
   "set.appearance.accentCustom": "사용자 지정 색상",
+  "set.appearance.pluginThemes": "플러그인 테마",
+  "set.appearance.usePluginTheme": "테마 적용",
+  "set.appearance.restoreTheme": "이전 테마 복원",
   "set.appearance.customThemes": "사용자 지정 테마",
   "set.appearance.customThemesSub":
     "OKLCH 균형으로 나만의 팔레트를 만들고, 개별 슬롯을 미세 조정하고, 공유 코드를 주고받을 수 있습니다.",
@@ -13697,6 +13700,14 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "plugins.moreEntries": "더 보기",
   "plugins.openCopy": "초안으로 체험",
   "plugins.saveSingle": "단일 파일 저장",
+  "plugins.tabTemplate": "워크벤치 탭",
+  "plugins.tabTemplateHint":
+    "작업 공간의 변경 사항을 별도 탭에서 확인하세요. plugin.tsx에서 패널을 편집할 수 있습니다.",
+  "plugins.themeTemplate": "숲 테마",
+  "plugins.themeTemplateHint":
+    "밝은 모드와 어두운 모드의 색상을 편집하세요. 설치 후 모양 설정에서 테마를 선택할 수 있습니다.",
+  "plugins.providerTemplate": "모델 제공자",
+  "plugins.providerTemplateHint": "예시 주소와 모델 ID를 교체하세요. API 키는 계정에서만 입력하세요.",
   "plugins.coverageTrend": "테스트 커버리지 추이",
   "plugins.compareModules": "모듈 비교",
   "plugins.showAllValues": "모든 값 표시",
@@ -13729,6 +13740,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
     "저장된 값의 형식이 다릅니다. 두 값을 모두 유지하려면 meta.stateKeys에 새 키를 지정하세요.",
   "plugins.rollbackHidden": "복원 후 숨겨지지만 저장된 값",
   "plugins.rollbackVisible": "복원 후 다시 표시",
+  "plugins.openTab": "탭에서 열기",
   "plugins.pinPanel": "변경 사항에 고정",
   "plugins.unpinPanel": "변경 사항에서 고정 해제",
   "plugins.auto.title": "자동 실행",

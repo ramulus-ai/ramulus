@@ -7040,6 +7040,9 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "set.appearance.accentSub": "Настройте оттенок кнопок, выделения и рамки фокуса поверх любой палитры.",
   "set.appearance.accentDefault": "По умолчанию для палитры",
   "set.appearance.accentCustom": "Свой цвет",
+  "set.appearance.pluginThemes": "Темы плагинов",
+  "set.appearance.usePluginTheme": "Применить тему",
+  "set.appearance.restoreTheme": "Вернуть прежнюю тему",
   "set.appearance.customThemes": "Пользовательские темы",
   "set.appearance.customThemesSub":
     "Создавайте собственные палитры с балансом OKLCH, точной настройкой слотов и кодами для обмена.",
@@ -13959,6 +13962,15 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "plugins.moreEntries": "Показать ещё",
   "plugins.openCopy": "Проба в черновике",
   "plugins.saveSingle": "Сохранить один файл",
+  "plugins.tabTemplate": "Вкладка рабочего стола",
+  "plugins.tabTemplateHint":
+    "Просматривайте изменения рабочей области на отдельной вкладке. Настройте панель в plugin.tsx.",
+  "plugins.themeTemplate": "Лесная тема",
+  "plugins.themeTemplateHint":
+    "Настройте цвета для светлого и тёмного режимов. После установки выберите тему в разделе «Внешний вид».",
+  "plugins.providerTemplate": "Поставщик моделей",
+  "plugins.providerTemplateHint":
+    "Замените адрес и идентификаторы моделей из примера. Введите ключ API только в разделе «Аккаунты».",
   "plugins.coverageTrend": "Динамика покрытия тестами",
   "plugins.compareModules": "Сравнение модулей",
   "plugins.showAllValues": "Показать все значения",
@@ -13994,6 +14006,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
     "У сохранённого значения другой тип. Укажите новый ключ в meta.stateKeys, чтобы сохранить оба значения.",
   "plugins.rollbackHidden": "Сохранятся, но будут скрыты после восстановления",
   "plugins.rollbackVisible": "Снова будут видны после восстановления",
+  "plugins.openTab": "Открыть во вкладке",
   "plugins.pinPanel": "Закрепить в изменениях",
   "plugins.unpinPanel": "Открепить от изменений",
   "plugins.auto.title": "Автозапуск",

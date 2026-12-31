@@ -175,6 +175,7 @@ export function canAutomate(pkg: PluginPackage, action: PluginAction) {
 /** Only clients opting in to availability hints can receive a partial catalog.
  * Node kinds narrow presentation alone, never authorization. */
 export type ActionAvailability = {
+  extensions?: boolean;
   textActions?: boolean;
   nodes?: ReadonlySet<string>;
   restoreStatus?: boolean;
@@ -265,12 +266,17 @@ export class PluginCatalogService {
               "web-sections",
               "web-graphics",
               "web-program",
+              "workbench-extensions",
             ]
           : []),
         ...(this.#ctx.options.scripts && this.#ctx.options.pulls ? ["github-draft"] : []),
         ...(this.#ctx.options.scripts && supportsPush(this.#ctx.options.pulls) ? ["github-push"] : []),
         ...(this.#ctx.options.scripts && this.#ctx.options.models && this.#ctx.options.readSelectedFile
-          ? ["model-review", ...(this.#ctx.options.models.delegate ? ["pi-review"] : [])]
+          ? [
+              "model-review",
+              ...(this.#ctx.options.models.delegate ? ["pi-review"] : []),
+              ...(this.#ctx.options.models.forProviders ? ["provider-reviews"] : []),
+            ]
           : []),
         ...(this.#ctx.options.scripts?.runTest && this.#ctx.options.readSelectedFile
           ? ["staged-test", ...(this.#ctx.options.scripts.stagedModules ? ["staged-modules"] : [])]
@@ -439,7 +445,15 @@ export class PluginCatalogService {
 
   present(pkg: PluginPackage, availability?: ActionAvailability, actor?: PluginActor): PluginInstallation {
     // Recompute the hint from current Host and caller state on every read.
-    const { bunRepair: _repair, sourceCredit: _credit, ...rest } = pkg.installation;
+    const {
+      bunRepair: _repair,
+      sourceCredit: _credit,
+      tab: _tab,
+      theme: _theme,
+      provider: _provider,
+      summaryOnly: _summary,
+      ...rest
+    } = pkg.installation;
     const installation: PluginInstallation = rest;
     const { workspaceId, installationId } = installation;
     if (this.#ctx.repo.plugins.stateLocked(workspaceId, installationId))
@@ -473,6 +487,25 @@ export class PluginCatalogService {
     const missing = nodes
       ? pkg.installation.actions.filter((id) => disabled.includes(id) || missingView(pkg, id, nodes))
       : disabled;
+    // Project only a current, reviewed revision to a client that understands
+    // these fields. An installation receipt or earlier draft is never a source.
+    if (
+      availability?.extensions &&
+      actor?.kind === "operator" &&
+      pkg.script?.extensions &&
+      installation.status === "active" &&
+      missing.length < installation.actions.length &&
+      this.#canRead(actor, pkg) &&
+      !this.#ctx.safety(workspaceId).enabled &&
+      programDigest(pkg) === installation.digest
+    ) {
+      const { tab, theme, provider } = pkg.script.extensions;
+      if (tab && installation.view === "open" && !missing.includes("open")) visible.tab = true;
+      if (theme) visible.theme = theme;
+      if (provider && !actor.readOnly) visible.provider = provider;
+      if (pkg.script.summaryOnly && (visible.theme || visible.provider)) visible.summaryOnly = true;
+      if (visible.tab || visible.theme || visible.provider) visible.installedGeneration = pkg.installedGeneration ?? 1;
+    }
     if (!missing.length) return visible;
     const repair =
       availability?.restoreStatus && actor && disabled.length ? this.#bunRepair(pkg, actor, disabled) : undefined;

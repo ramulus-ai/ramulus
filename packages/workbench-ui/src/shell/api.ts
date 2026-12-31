@@ -310,6 +310,8 @@ function pruneOrphanedTabState(
   // A reopened device tab must ask for a selection again.
   const deviceTabs = pruneRecord(st.deviceTabs, (k) => liveKeys.has(k));
   if (deviceTabs) patch.deviceTabs = deviceTabs;
+  const pluginTabs = pruneRecord(st.pluginTabs, (k) => liveKeys.has(k));
+  if (pluginTabs) patch.pluginTabs = pluginTabs;
   for (const entry of nextClosed) liveKeys.add(entry.key);
 
   const browsers = pruneRecord(st.browsers, (k) => liveKeys.has(k));
@@ -353,7 +355,7 @@ function tabBelongsToArchivedWorkspace(
     const wsId = sep < 0 ? rest : rest.slice(0, sep);
     return archivedWsIds.has(wsId);
   }
-  if (key.startsWith("file:") || key.startsWith("diff:")) {
+  if (key.startsWith("file:") || key.startsWith("diff:") || key.startsWith("plugin:")) {
     const rest = key.slice(key.indexOf(":") + 1);
     const sep = rest.indexOf(":");
     const wsId = sep < 0 ? rest : rest.slice(0, sep);
@@ -1864,6 +1866,7 @@ function destOfKey(key: string): DestId {
       "context",
       "goal",
       "project",
+      "plugin",
     ].includes(t)
   ) {
     return "workbench";

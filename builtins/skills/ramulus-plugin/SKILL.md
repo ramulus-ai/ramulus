@@ -19,6 +19,8 @@ Scheduled and turn-end actions are operator-only. For review, provide the worksp
 
 ## Create a TypeScript plugin
 
+For a Workbench tab, theme or model provider, check for `workbench-extensions` and follow [Workbench extensions](references/private-scripts.md#workbench-extensions). Leave endpoint approval and account creation to the operator.
+
 Name the tool in the user's language. Check for an existing action or draft first. For a new tool, create the draft before writing the source so the conversation shows progress. Save a working revision early and use synthetic samples only.
 
 When the user wants a page, dashboard or interactive preview, start with a default TSX view in `plugin.tsx`. For custom page controls, follow [Interactive sample pages](references/private-scripts.md#interactive-sample-pages). The view must render a `WebView` with the literal `program="page.tsx"`. Saving a second file alone leaves it unused. Verify the sample shows a view with that program before reporting the page ready.

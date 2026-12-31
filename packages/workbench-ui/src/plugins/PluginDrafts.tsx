@@ -88,6 +88,11 @@ export function StartDraft({
     globalThis.isSecureContext &&
     availableFormats("compareModules", support).length > 0;
   const choices: Starter[] = scripts ? ["dedupe", "ranking", interactive ? "compareModules" : "changeCount"] : [];
+  if (!storeBuild && target.operator) {
+    for (const id of ["tabTemplate", "themeTemplate", "providerTemplate"] as const) {
+      if (availableFormats(id, support).length) choices.push(id);
+    }
+  }
   if (!storeBuild && availableFormats("coverageTrend", support).length) choices.push("coverageTrend");
   if (interactive) choices.push("changeCount");
   if (!storeBuild && availableFormats("offlineReport", support).length) choices.push("offlineReport");
@@ -216,7 +221,9 @@ export function StartDraft({
           ))}
         </WizardOptionGroup>
       ) : null}
-      {starter === "compareModules" ? (
+      {starter === "tabTemplate" || starter === "themeTemplate" || starter === "providerTemplate" ? (
+        <span className="plugin-caption">{t(`plugins.${starter}Hint`)}</span>
+      ) : starter === "compareModules" ? (
         <span className="plugin-caption">
           {t("plugins.explore")} · <code>plugin.tsx + page.tsx</code>
         </span>

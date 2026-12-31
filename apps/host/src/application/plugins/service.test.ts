@@ -33,6 +33,7 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { createHost, type HostOptions } from "../../host.ts";
 import { darwinPiReviewProcess } from "../../plugins/darwin-sandbox.ts";
+import { createEngineReviews } from "../../plugins/engine-review.ts";
 import { createGithubDrafts } from "../../plugins/github-drafts.ts";
 import { createMagpieReviews } from "../../plugins/magpie-review.ts";
 import { createDarwinScriptRuntime, supportsDarwinRuntime } from "../../plugins/quickjs-runner.ts";
@@ -2403,6 +2404,59 @@ export const echo = defineAction({id:"echo",uses:[],input:schema.string(),output
   await waitForBuild(async () => expect((await activity()).run?.result).toEqual(first.result));
   expect((await activity()).draft?.runId).toBe(fresh.result!.runId);
   expect((await api.draft(PLUGIN_HOME, draftId)).runId).toBeUndefined();
+}, 45000);
+
+async function installWorkbenchExtension(
+  { client, api, workspaceId }: Awaited<ReturnType<typeof fixture>>,
+  source: string,
+) {
+  const draftId = (await client.command("plugin.draft.create", { workspaceId, title: "Studio" })).result!.draftId!;
+  const { blobId } = await api.upload(workspaceId, draftId, source);
+  await client.command("plugin.draft.checkpoint", {
+    workspaceId,
+    draftId,
+    baseRevision: 0,
+    files: [{ path: "plugin.tsx", blobId }],
+    deletes: [],
+  });
+  await vi.waitFor(async () => expect(await api.draft(workspaceId, draftId)).toMatchObject({ status: "ready" }), {
+    timeout: 30000,
+  });
+  const digest = (await api.draft(workspaceId, draftId)).previewDigest!;
+  const proposal = await client.command("plugin.propose", {
+    workspaceId,
+    draftId,
+    digest,
+    revision: 1,
+    requestedActions: ["open"],
+  });
+  const approval = { workspaceId, digest, expectedGeneration: 0 };
+  const prepare = await client.command("plugin.prepare", { ...approval, proposalId: proposal.result!.proposalId! });
+  const activated = await client.command("plugin.activate", { ...approval, operationId: prepare.result!.operationId! });
+  expect(activated.status).toBe("accepted");
+  return draftId;
+}
+
+it("projects workbench extensions only for the opted-in operator and withdraws them on disable", async () => {
+  const project = await fixture({ pluginScripts: reviewRuntime() });
+  const { workspaceId, client, api, rawPluginRead } = project;
+  const theme = { light: { base: "#fafafa", accent: "#215d4e" }, dark: { base: "#17221f", accent: "#7dd3bb" } };
+  const provider = { protocol: "openai", baseUrl: "https://models.example.com/v1" };
+  const source = reviewSource("Tests").replace(
+    'title:"Ranking"',
+    `title:"Studio",tab:true,theme:${JSON.stringify(theme)},provider:${JSON.stringify(provider)}`,
+  );
+  const draftId = await installWorkbenchExtension(project, source);
+  const installed = async () => (await api.list(workspaceId)).items.find((item) => item.installationId === draftId);
+  const projected = { tab: true, view: "open", theme, provider, installedGeneration: 1 };
+  expect(await installed()).toMatchObject(projected);
+  expect((await api.details(workspaceId, draftId)).installation).toMatchObject(projected);
+  const legacy = await rawPluginRead(`${Routes.pluginInstallations}?workspaceId=${workspaceId}`);
+  expect(await legacy.text()).not.toContain("models.example.com");
+  await client.command("plugin.disable", { workspaceId, installationId: draftId, expectedGeneration: 1 });
+  const disabled = await installed();
+  expect(disabled?.status).toBe("disabled");
+  for (const field of ["theme", "tab", "provider"]) expect(disabled).not.toHaveProperty(field);
 }, 45000);
 
 it("keeps the last successful sample, its toggle and selected digest across a failed build and repair", async () => {
@@ -5335,6 +5389,104 @@ it.runIf(supportsDarwinRuntime())(
   45000,
 );
 
+it("uses an installed provider in a separate plugin review and drops the route when disabled", async () => {
+  const baseUrl = "https://models.example.com/v1";
+  const requests: string[] = [];
+  const runtime = reviewRuntime();
+  if (!supportsDarwinRuntime()) {
+    // Keep Host authorization and the actual provider adapter covered on non-Darwin CI.
+    const view = runtime.execute;
+    runtime.execute = async (request) => {
+      if (request.action.id === "open") return view(request);
+      return {
+        kind: "result",
+        value: request.action.id === "review" ? (request.selection?.diff?.length ?? 0) : request.input,
+      };
+    };
+  }
+  const project = await testProject(runtime, true, false, undefined, (vault) =>
+    createEngineReviews(vault, undefined, {
+      resolveHost: async () => ["93.184.216.34"],
+      fetch: async (input, init) => {
+        requests.push(String(input));
+        if (String(input) === `${baseUrl}/models`) {
+          return Response.json({ data: [{ id: "sample" }, { id: "unlisted" }] });
+        }
+        expect(String(input)).toBe(`${baseUrl}/chat/completions`);
+        expect(String(init?.body)).toContain("privateSum");
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"Approved sample"}}]}\n\ndata: {"choices":[{"finish_reason":"stop","delta":{}}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    }),
+  );
+  const { workspaceId, client, api, identity, host } = project;
+  const provider = { protocol: "openai", baseUrl, models: ["sample"] };
+  const installationId = await installWorkbenchExtension(
+    project,
+    `export const meta = {title:"Provider",uses:[],provider:${JSON.stringify(provider)}};`,
+  );
+  expect((await api.details(workspaceId, installationId)).installation).toMatchObject({ provider, summaryOnly: true });
+  const account = await client.vault!.create({
+    kind: "custom_gateway",
+    label: "Sample",
+    provider: "openai-compatible",
+    baseUrl,
+    secrets: { apiKey: "synthetic-account" },
+    metadata: {
+      pluginProviderId: installationId,
+      pluginProviderGeneration: "1",
+      pluginProviderUrl: baseUrl,
+      pluginProviderProtocol: "openai",
+    },
+  });
+  expect(requests).toEqual([]);
+  const start = async () => {
+    const selected = await api.reviewSelection(workspaceId, { ...identity, path: "work.ts" });
+    const result = await client.command("plugin.invoke", { workspaceId, ...identity, resourceRefs: [selected.handle] });
+    const runId = result.result!.runId!;
+    await waitForBuild(async () => {
+      const run = await api.run(workspaceId, runId);
+      expect(run, run.diagnostic?.code).toMatchObject({ status: "succeeded", model: { status: "available" } });
+    });
+    return { runId, selected: await api.reviewModel(workspaceId, { kind: "selection", runId }) };
+  };
+  const { runId, selected } = await start();
+  if (selected.kind !== "selection") throw Error();
+  expect(selected.accounts.map((a) => a.id)).toEqual([account.id]);
+  const route = { accountId: account.id, revision: selected.accounts[0]!.revision, runId };
+  expect(await api.reviewModel(workspaceId, { kind: "models", ...route })).toMatchObject({ models: ["sample"] });
+  const from = selected.diff.split("\n").findIndex((s) => s.startsWith("+export const privateSum")) + 1;
+  const consent = await api.reviewModel(workspaceId, {
+    kind: "review",
+    ...route,
+    instruction: "Review this line",
+    version: selected.version,
+    from,
+    to: from,
+    model: "sample",
+  });
+  if (consent.kind !== "review") throw Error();
+  expect(requests.every((url) => url.endsWith("/models"))).toBe(true);
+  const sent = await client.command("plugin.model.send", {
+    workspaceId,
+    runId,
+    handle: consent.handle,
+    requestDigest: consent.requestDigest,
+  });
+  expect(sent.status).toBe("accepted");
+  await waitForBuild(async () =>
+    expect((await api.run(workspaceId, runId)).model).toMatchObject({ status: "received", answer: "Approved sample" }),
+  );
+  expect(requests.filter((url) => url.endsWith("/chat/completions"))).toHaveLength(1);
+  expect((await client.command("plugin.disable", { workspaceId, installationId, expectedGeneration: 1 })).status).toBe(
+    "accepted",
+  );
+  expect(host.vault.get(account.id)).toBeTruthy();
+  expect((await start()).selected).toMatchObject({ accounts: [] });
+}, 90000);
+
 it.runIf(supportsDarwinRuntime()).each(["model", "agent", "optional model", "optional agent"] as const)(
   "sends only approved staged lines once to the selected %s and never resumes a lost response",
   async (kind) => {
@@ -6499,12 +6651,14 @@ async function testProject(
   withModel: boolean | PiReview = false,
   optional = false,
   requestHook?: NonNullable<HostOptions["pluginModels"]>,
+  providers?: NonNullable<HostOptions["pluginModels"]>,
 ) {
   const project = await fixture({
     pluginScripts: runtime,
     ...(withModel
       ? { pluginModels: (vault) => createMagpieReviews(vault, typeof withModel === "object" ? withModel : undefined) }
       : {}),
+    ...(providers ? { pluginModels: providers } : {}),
     ...(requestHook
       ? { pluginModels: requestHook, pluginBun: await (await import("../../plugins/bun-runtime.ts")).prepareBun() }
       : {}),
@@ -6583,7 +6737,7 @@ export const broken=defineAction({id:"broken",uses:[],input:schema.string(),outp
     deletes: [],
   });
   await vi.waitFor(async () => expect(await api.draft(workspaceId, draftId!)).toMatchObject({ status: "ready" }), {
-    timeout: 8000,
+    timeout: providers ? 30000 : 8000,
   });
   const draft = await api.draft(workspaceId, draftId!);
   expect((await api.run(workspaceId, draft.runId!)).task).toBeUndefined();

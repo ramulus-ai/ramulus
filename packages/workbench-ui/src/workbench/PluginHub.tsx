@@ -8,9 +8,12 @@ import { sendPlugin, useDraftSupport, usePluginMutation } from "../plugins/conne
 import { InstallationDetails } from "../plugins/InstallationDetails.tsx";
 import { PinChangeView } from "../plugins/PinnedChangeView.tsx";
 import { DraftIndex, PluginDrafts, StartDraft } from "../plugins/PluginDrafts.tsx";
+import { PluginThemeButton } from "../plugins/PluginThemes.tsx";
 import { PluginProblem, pluginTitle } from "../plugins/PluginView.tsx";
+import { ConnectProvider } from "../plugins/ProviderSetup.tsx";
 import { StoredBytes } from "../plugins/RetainedData.tsx";
 import { OpenPlugins } from "../plugins/SourceTransfer.tsx";
+import { openPluginTab, pluginTabKey } from "../plugins/tab.ts";
 import { openPlugin, UnavailablePlugin, usePluginList } from "../plugins/WorkspacePlugins.tsx";
 import { useShell } from "../shell/context.ts";
 import { composerOf } from "../state/ui-store.ts";
@@ -447,6 +450,8 @@ export function PluginHub({
               const label = item.sourceCredit || repeats.has(key) ? [title, byline].join(" · ") : title;
               const active = status === "active";
               const paused = origin !== "builtin" && safety?.enabled;
+              const tab = pluginTabKey(target, item);
+              const openLabel = t(tab ? "plugins.openTab" : "shell.enterDest");
               const change = () =>
                 void perform(async () => {
                   await sendPlugin(target, active ? "plugin.disable" : "plugin.enable", {
@@ -471,7 +476,19 @@ export function PluginHub({
                   }}
                 >
                   <span className="plugin-hub-emblem" aria-hidden="true">
-                    <Icon name={origin === "builtin" ? "sliders" : "puzzle"} />
+                    <Icon
+                      name={
+                        origin === "builtin"
+                          ? "sliders"
+                          : item.tab
+                            ? "panelL"
+                            : item.theme
+                              ? "palette"
+                              : item.provider
+                                ? "server"
+                                : "puzzle"
+                      }
+                    />
                   </span>
                   <span className="plugin-grow">
                     <strong dir="auto">{title}</strong>
@@ -500,8 +517,14 @@ export function PluginHub({
                   {item.unavailable ? <UnavailablePlugin item={item} target={target} offline={offline} /> : null}
                   {status === "quarantined" ? <span className="plugin-warning">{t("plugins.blocked")}</span> : null}
                   <div className="plugin-line plugin-entry-actions">
+                    {!storeBuild && !paused && item.theme && (
+                      <PluginThemeButton item={item} target={target} disabled={busy || offline} />
+                    )}
                     {!storeBuild && !paused && !offline && hasExecutionTarget ? (
                       <PinChangeView target={target} item={item} />
+                    ) : null}
+                    {!storeBuild && data?.canManage && item.provider ? (
+                      <ConnectProvider item={item} target={target} disabled={busy || offline || !!paused} />
                     ) : null}
                     {!storeBuild && data?.canManage ? (
                       <button
@@ -515,27 +538,32 @@ export function PluginHub({
                         <Icon name="chev" cls="xs" />
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={busy || offline || !active || paused || !!item.unavailable || !hasExecutionTarget}
-                      aria-label={`${t("shell.enterDest")} · ${label}`}
-                      title={hasExecutionTarget ? target.workspaceName : t("studio.noWorkspace")}
-                      onClick={() =>
-                        void perform(() =>
-                          openPlugin(
-                            overlays,
-                            workspaceId,
-                            target,
-                            item,
-                            origin === "builtin" && target.workspaceName ? `${title} · ${target.workspaceName}` : title,
-                            data?.safeMode?.revision,
-                          ),
-                        )
-                      }
-                    >
-                      {t("shell.enterDest")}
-                    </button>
+                    {!item.summaryOnly && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={busy || offline || !active || paused || !!item.unavailable || !hasExecutionTarget}
+                        aria-label={`${openLabel} · ${label}`}
+                        title={hasExecutionTarget ? target.workspaceName : t("studio.noWorkspace")}
+                        onClick={() => {
+                          if (tab) return openPluginTab(api, target, item, data?.safeMode?.revision);
+                          void perform(() =>
+                            openPlugin(
+                              overlays,
+                              workspaceId,
+                              target,
+                              item,
+                              origin === "builtin" && target.workspaceName
+                                ? `${title} · ${target.workspaceName}`
+                                : title,
+                              data?.safeMode?.revision,
+                            ),
+                          );
+                        }}
+                      >
+                        {openLabel}
+                      </button>
+                    )}
                   </div>
                   {!storeBuild && data?.canManage && expanded === installationId ? (
                     <div className="plugin-hub-details plugin-stack" ref={details}>

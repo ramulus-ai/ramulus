@@ -56,6 +56,22 @@ function savedPluginEdit() {
   return { tab, address: "demo", title: "Draft", reference };
 }
 
+it("keeps a Nightly plugin tab without restoring its one-shot request, title or execution handles", () => {
+  const tab = "plugin:demo:one:1:host:epoch";
+  const state = {
+    groups: { [scope]: createGroup([tab]) },
+    pluginTabs: { [tab]: { title: "Old title", request: { generation: 1 } } },
+  };
+  localStorage.setItem(key, JSON.stringify({ state, version: 1 }));
+  const store = createUiStore(key);
+  try {
+    expect(store.getState().groups[scope]).toEqual(createGroup([tab]));
+    expect(store.getState().pluginTabs).toEqual({});
+  } finally {
+    store.dispose();
+  }
+});
+
 it("keeps a plugin request only on the new conversation that started it", () => {
   const tab = "new:demo:one";
   const pluginCreation = { tab, address: "demo", hostId: "host", dataEpoch: "epoch" };
@@ -125,7 +141,14 @@ it("restores ordinary drafts without Nightly plugin navigation or shortcuts in a
   const pluginEdit = savedPluginEdit();
   const { tab } = pluginEdit;
   const comp = { [tab]: { workspaceId: "demo", pluginEdit } };
-  const state = { dest: "plugins", comp, drafts: { [tab]: "My edits" } };
+  const plugin = "plugin:demo:one:1:host:epoch";
+  const state = {
+    dest: "plugins",
+    comp,
+    drafts: { [tab]: "My edits" },
+    groups: { [scope]: createGroup([plugin, tab]) },
+    closed: [{ key: plugin, scope }],
+  };
   localStorage.setItem(key, JSON.stringify({ state, version: 1 }));
   vi.resetModules();
   vi.doMock("../plugins/channel.ts", () => ({ pluginPreview: false, storeBuild: false }));
@@ -136,6 +159,8 @@ it("restores ordinary drafts without Nightly plugin navigation or shortcuts in a
     try {
       const restored = store.getState();
       expect(restored.dest).toBe("workbench");
+      expect(restored.groups[scope]).toEqual(createGroup([tab]));
+      expect(restored.closed).toEqual([]);
       expect(restored.comp[tab]?.pluginEdit).toBeUndefined();
       expect(restored.drafts[tab]).toBe("My edits");
       expect(ui.DESTS).not.toContain("plugins");

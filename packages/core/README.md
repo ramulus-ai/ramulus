@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Workbench extensions](src/plugins/extensions.ts) define literal tab, theme and model provider metadata. The virtual author SDK and installation contract use the same fields. Restricted builds reject all three.
+
 The optional `authoring.update` in [plugin details](src/plugins/protocol.ts) identifies the source an editable original can check. Only `kind: "registry"` carries an `entryId`. The `directory` and `author` variants expose only the kind. Verify the current draft ID, revision and `sourceOrigin` before comparing. Attribution alone grants no update link. Restricted builds reject this field.
 
 [Team preview](../../docs/en/architecture/team-protocol.md) · The optional `requestHost` change stages an identity. `TeamRoute` carries only reviewed direct addresses. Single-origin registrations keep their original signature format. `src/teams.ts` defines the `team.v1` schemas, signing payload, policy lifetime and narrow shared commands.

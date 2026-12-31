@@ -4,6 +4,43 @@ import { compilerProgram } from "./compile-worker.ts";
 import { CompilerPool } from "./compiler-pool.ts";
 import { compilePlugin, createPortableBuilder, readScriptArtifact } from "./portable-builder.ts";
 
+it("builds a literal-only theme or provider into a read-only sample without running author code", async () => {
+  const build = createPortableBuilder("quickjs-wasm-v1");
+  const compile = (text: string) =>
+    build(new Map([["plugin.ts", text]]), new AbortController().signal, { workspace: "w", owner: "o", draft: "s" });
+  const theme = { light: { base: "#fdfdfd", accent: "#466595" }, dark: { base: "#1e2033", accent: "#aabbcc" } };
+  const provider = { protocol: "openai", baseUrl: "https://ai.example.com/v1", models: ["example-01"] };
+  try {
+    for (const extension of [{ theme }, { provider }]) {
+      const source = `import type { Meta } from "ramulus";
+        const unused = () => { throw Error("not part of the preview"); };
+        export const meta = ${JSON.stringify({ title: "Example", uses: [], ...extension })} satisfies Meta;`;
+      const result = await compile(source);
+      if (!result.ok) throw Error(JSON.stringify(result.diagnostic));
+      expect(result.script.extensions).toMatchObject(extension);
+      expect(result.script.summaryOnly).toBe(true);
+      expect(result.script.actions).toMatchObject([{ id: "open", uses: [] }]);
+      const sample = readScriptArtifact(result.program);
+      expect(sample.views).toEqual(["open"]);
+      expect(sample.modules[0]?.[1]).toContain('"kind":"panel"');
+      expect(sample.modules[0]?.[1]).not.toContain("not part of the preview");
+    }
+    for (const bad of [
+      { theme, tab: true },
+      { theme, summaryOnly: true },
+      { theme, uses: ["workspace.changes.read"] },
+      { provider: { ...provider, headers: { test: "custom" } } },
+      { theme: { ...theme, light: { ...theme.light, base: "url(image)" } } },
+    ]) {
+      expect((await compile(`export const meta = ${JSON.stringify({ title: "Bad", uses: [], ...bad })};`)).ok).toBe(
+        false,
+      );
+    }
+  } finally {
+    build.close?.();
+  }
+}, 45000);
+
 it("compiles numeric site and window samples without allowing live navigation or arbitrary queries", async () => {
   const build = createPortableBuilder("quickjs-wasm-v1");
   const source = `import {defineOperation} from "ramulus";

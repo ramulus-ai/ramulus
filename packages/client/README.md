@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+The [plugin client](src/plugin-client.ts) requests `extensions=1` when supported by the distribution channel. Read tab, theme and provider metadata from the current installation projection. Treat missing fields as unavailable.
+
 [Team preview](../../docs/en/architecture/team-protocol.md) · Cloud pairing and team connections share automatic route selection. `activeOrigin` reports the selected address. Team sessions use only operator-approved routes and the member’s device key. `createTeamServiceClient` accepts a static service key or an async credential provider. The client resolves the credential once per request for both authorization and device proof. Callers must bind the provider to its trusted issuer. `generateTeamDevice` and `createTeamConnection` provide direct Host sessions, scoped reads and receipt recovery.
 
 `ComputerStatus.startupBlocker` is optional. A Linux Host can report `no-display` or `disabled` while Computer is unavailable. Older Hosts omit the field and keep the existing reconnect behavior. The optional `ComputerStatus.starting` flag lets clients recheck a pending launch without requesting another start.

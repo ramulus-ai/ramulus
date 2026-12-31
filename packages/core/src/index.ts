@@ -61,6 +61,7 @@ export * from "./plugins/channel.ts";
 export * from "./plugins/contribution-update.ts";
 export * from "./plugins/dependencies.ts";
 export * from "./plugins/directory.ts";
+export * from "./plugins/extensions.ts";
 export * from "./plugins/github-source.ts";
 export * from "./plugins/manifest.ts";
 export * from "./plugins/model-review.ts";

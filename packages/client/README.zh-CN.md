@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+[插件客户端](src/plugin-client.ts)在分发渠道允许时请求 `extensions=1`。从当前安装投影读取标签页、主题和模型提供商信息，缺少对应字段时视为不可用。
+
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 云配对和团队连接共用自动选路。`activeOrigin` 返回实际连接地址。团队会话只使用本机确认的线路和成员自己的设备密钥。`createTeamServiceClient` 支持服务密钥或异步凭据提供函数。每次请求只取一次凭据，用于账号认证与设备证明。调用方需将凭据提供函数绑定到可信签发方。`generateTeamDevice` 与 `createTeamConnection` 负责 Host 直连会话、受限读取与收据恢复。
 
 `ComputerStatus.startupBlocker` 为可选字段。Computer 不可用时，Linux 主机可以返回 `no-display`（无桌面会话）或 `disabled`（关闭自动启动）。旧版主机会省略该字段，保留原有的重连行为。客户端可根据可选的 `ComputerStatus.starting` 标记复查启动进度，无需再次请求启动。

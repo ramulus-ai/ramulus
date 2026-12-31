@@ -6,6 +6,8 @@ import { useShallow } from "zustand/react/shallow";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { usePrefersReducedTransparency, useResolvedTheme } from "../model/use-resolved-theme.ts";
+import { PluginThemeCards } from "../plugins/PluginThemes.tsx";
+import { withPluginThemes } from "../plugins/theme.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import {
@@ -512,13 +514,17 @@ export function Appearance() {
   const dualPalette = prefs.darkTheme !== null;
   const activeEditingSlot: "light" | "dark" = dualPalette ? paletteSlot : "light";
   const selectedPalette: Palette = activeEditingSlot === "dark" ? (prefs.darkTheme ?? prefs.theme) : prefs.theme;
+  const effective = withPluginThemes(
+    prefs,
+    useUi((s) => s.pluginThemes),
+  );
   const activeSlotCustomId =
-    activeEditingSlot === "dark" && dualPalette ? prefs.darkCustomThemeId : prefs.customThemeId;
-  const lightCustomName = prefs.customThemeId
-    ? prefs.customThemes.find((ct) => ct.id === prefs.customThemeId)?.name
+    activeEditingSlot === "dark" && dualPalette ? effective.darkCustomThemeId : effective.customThemeId;
+  const lightCustomName = effective.customThemeId
+    ? effective.customThemes.find((ct) => ct.id === effective.customThemeId)?.name
     : undefined;
-  const darkCustomName = prefs.darkCustomThemeId
-    ? prefs.customThemes.find((ct) => ct.id === prefs.darkCustomThemeId)?.name
+  const darkCustomName = effective.darkCustomThemeId
+    ? effective.customThemes.find((ct) => ct.id === effective.darkCustomThemeId)?.name
     : undefined;
 
   const railCustomized = isRailCustomized(prefs.rail);
@@ -597,7 +603,15 @@ export function Appearance() {
                 setPaletteSlot("light");
               } else {
                 const defaultDark: Palette = prefs.theme === "paper" ? "slate" : prefs.theme;
-                transitionThemePrefs(api.ui, { darkTheme: defaultDark, darkCustomThemeId: prefs.customThemeId }, e);
+                transitionThemePrefs(
+                  api.ui,
+                  {
+                    darkTheme: defaultDark,
+                    darkCustomThemeId: prefs.customThemeId,
+                    darkPluginThemeId: prefs.pluginThemeId,
+                  },
+                  e,
+                );
               }
             }}
           />
@@ -672,6 +686,10 @@ export function Appearance() {
             ))}
           </div>
         </div>
+        <PluginThemeCards
+          darkSlot={activeEditingSlot === "dark"}
+          mode={dualPalette ? activeEditingSlot : resolvedAppearance}
+        />
         <CustomThemesSection
           dualPalette={dualPalette}
           activeEditingSlot={activeEditingSlot}

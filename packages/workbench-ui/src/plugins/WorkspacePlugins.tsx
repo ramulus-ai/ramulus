@@ -138,7 +138,7 @@ export function usePluginList(workspaceId: string | null, selectionTool?: string
   };
 }
 
-async function invoke(
+export async function invoke(
   target: PluginTarget,
   plugin: PluginInstallation,
   paths?: string[],
@@ -261,7 +261,7 @@ function PreviousModelOutcome({
 
 // A panel may open the standard form, never supply a resource handle or
 // invoke a tool. Keep the panel mounted so a cancelled decision loses no text.
-function panelAction(overlays: Overlays, safetyRevision: number | undefined): OpenPanelAction {
+export function panelAction(overlays: Overlays, safetyRevision: number | undefined): OpenPanelAction {
   return (target, plugin, actionId, note) => {
     if (
       storeBuild ||

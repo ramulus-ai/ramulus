@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+[工作台扩展](src/plugins/extensions.ts)定义标签页、主题和模型提供商的静态字段。虚拟创作 SDK 和安装契约沿用同一组字段，受限构建拒绝这三种扩展。
+
 [插件详情](src/plugins/protocol.ts)中的可选字段 `authoring.update` 标明可编辑原稿能从哪里检查更新。仅 `kind: "registry"` 携带 `entryId`，`directory` 和 `author` 只给出来源类型。对比前须核对当前草稿标识、修订号和 `sourceOrigin`。仅凭署名无法建立更新关联。受限构建拒绝该字段。
 
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 可选的 `requestHost` 操作预登记机器身份。`TeamRoute` 仅包含已确认的直连地址。单地址登记沿用原有签名格式。`src/teams.ts` 定义 `team.v1` 契约、签名载荷、策略时限和受限共享命令。

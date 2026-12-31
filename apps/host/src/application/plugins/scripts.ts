@@ -6,6 +6,7 @@ import {
   type PluginAction,
   type PluginCapability,
   type PluginDependencySummary,
+  type PluginExtensions,
   PluginFrame,
   type PluginNode,
   type PluginPrivateState,
@@ -26,6 +27,9 @@ export interface ScriptPlan {
   programDigest: string;
   /** Verified lock metadata, in the plan digest but never sent to the guest. */
   dependencies?: PluginDependencySummary[];
+  extensions?: PluginExtensions;
+  /** The compiler supplied the sample because the author only declared presets. */
+  summaryOnly?: true;
   actions: PluginAction[];
   view: boolean;
   flagKeys?: string[];

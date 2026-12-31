@@ -28,7 +28,7 @@ export function createMagpieReviews(vault: Vault, pi?: PiReview, transport?: typ
     if (!isMagpie(account)) reject("scope_changed");
   };
   return {
-    ...inner,
+    ...(inner.delegate ? { delegate: inner.delegate } : {}),
     accounts: () => inner.accounts().filter(isMagpie),
     checkAccount(account) {
       assertMagpie(account);

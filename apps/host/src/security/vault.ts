@@ -720,6 +720,18 @@ export class SecretVault {
     return cred ? { ...cred, ...this.gatewayHint(cred), usedBy: this.computeUsageRefs(cred.id, cred) } : null;
   }
 
+  /** Lookup for the direct Provider connector. Never open API keys while listing model accounts. */
+  pluginProviderBinding(id: string) {
+    const metadata = this.#secrets[id]?.metadata;
+    if (!metadata || !Object.hasOwn(metadata, "pluginProviderId")) return;
+    return {
+      installationId: metadata.pluginProviderId,
+      installedGeneration: metadata.pluginProviderGeneration,
+      baseUrl: metadata.pluginProviderUrl,
+      protocol: metadata.pluginProviderProtocol,
+    };
+  }
+
   /** Host-internal secret reader. Never serialize its return value to HTTP/SSE/SQLite. */
   readSecrets(id: string): StoredSecretRecord | null {
     const rec = this.#secrets[id];

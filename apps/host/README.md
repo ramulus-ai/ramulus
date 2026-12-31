@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+The [plugin catalog](src/application/plugins/catalog.ts) advertises `workbench-extensions` for script-capable Hosts. The `providers` connector adds `provider-reviews`. The [review adapter](src/plugins/engine-review.ts) checks the active installation and Vault binding before discovery and sending.
+
 Ramulus plugins are experimental in Nightly, development and private preview builds. Stable and Beta omit plugin discovery, read APIs, event subscriptions, commands and automatic task recovery. A different client or launch environment cannot enable them. Library still manages native Agent bundles on all channels.
 
 The Host snapshot advertises `plugin-script-loader-v1` in `compatibility.features` when a script runtime or loader is configured. Clients can use this hint without starting the runtime. The plugin capabilities endpoint still checks readiness and caller access.

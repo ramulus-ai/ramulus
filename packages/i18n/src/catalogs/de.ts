@@ -7282,6 +7282,9 @@ export const de: Record<keyof typeof zhCN, string> = {
   "set.appearance.accentSub": "Passe den Farbton für Buttons, Auswahl und Fokusrahmen über jeder Palette fein an.",
   "set.appearance.accentDefault": "Paletten-Standard",
   "set.appearance.accentCustom": "Eigene Farbe",
+  "set.appearance.pluginThemes": "Plugin-Themes",
+  "set.appearance.usePluginTheme": "Theme anwenden",
+  "set.appearance.restoreTheme": "Vorheriges Theme wiederherstellen",
   "set.appearance.customThemes": "Eigene Themes",
   "set.appearance.customThemesSub":
     "Erstelle eigene Farbpaletten mit OKLCH-Balance, feinjustierbaren Slots und Teil-Codes.",
@@ -14234,6 +14237,15 @@ export const de: Record<keyof typeof zhCN, string> = {
   "plugins.moreEntries": "Mehr anzeigen",
   "plugins.openCopy": "Als Entwurf testen",
   "plugins.saveSingle": "Einzeldatei speichern",
+  "plugins.tabTemplate": "Workbench-Tab",
+  "plugins.tabTemplateHint":
+    "Zeige Änderungen im Arbeitsbereich in einem eigenen Tab an. Passe die Ansicht in plugin.tsx an.",
+  "plugins.themeTemplate": "Waldthema",
+  "plugins.themeTemplateHint":
+    "Passe die hellen und dunklen Farben an. Wähle das Thema nach der Installation unter Erscheinungsbild.",
+  "plugins.providerTemplate": "Modellanbieter",
+  "plugins.providerTemplateHint":
+    "Ersetze die Beispieladresse und die Modell-IDs. Gib den API-Schlüssel nur unter Konten ein.",
   "plugins.coverageTrend": "Verlauf der Testabdeckung",
   "plugins.compareModules": "Module vergleichen",
   "plugins.showAllValues": "Alle Werte anzeigen",
@@ -14269,6 +14281,7 @@ export const de: Record<keyof typeof zhCN, string> = {
     "Der gespeicherte Wert hat einen anderen Typ. Verwende in meta.stateKeys einen neuen Schlüssel, um beide Werte zu behalten.",
   "plugins.rollbackHidden": "Gespeichert, nach Wiederherstellung ausgeblendet",
   "plugins.rollbackVisible": "Nach Wiederherstellung wieder sichtbar",
+  "plugins.openTab": "Im Tab öffnen",
   "plugins.pinPanel": "An Änderungen anheften",
   "plugins.unpinPanel": "Von Änderungen lösen",
   "plugins.auto.title": "Automatische Ausführung",

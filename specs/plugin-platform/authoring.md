@@ -30,6 +30,41 @@ export const dedupe = defineAction({
 
 单文件用实际文件名，例如 `review.tsx`。工作台的“保存单文件”在 Host 审查和摘要核对后仅写出该文件。多文件工程要完整导出，不能只取入口丢掉模块或锁文件。
 
+### 工作台标签页、主题和模型服务
+
+在支持 `workbench-extensions` 的 Host 上，从插件页选「从模板创建」。三种扩展可以写在同一份 `meta` 中，也能单独发布。声明随源码版本一起审核。安装不会打开标签页、替用户换色或连接服务。
+
+- **工作台标签页**。给[下面的 TSX 面板](#需要面板时)的 `meta` 加上 `tab: true`，保留默认导出的视图。安装时选中 `open`，在卡片上点「在标签页打开」。同一工作区重复点击会聚焦已有标签页。布局恢复只还原入口，不自动运行脚本。
+- **主题**。只需一份 `plugin.ts`。浅色和深色都用六位十六进制色值，可选的 `contrast` 范围为 0 到 100。工作台负责生成文字、边框和交互色。用户可以从插件卡片或「设置 → 外观」选择和恢复配色。
+
+```ts
+import type { Meta } from "ramulus";
+
+export const meta = {
+  title: "林间主题", uses: [],
+  theme: {
+    light: { base: "#f4f8f4", accent: "#18765c", contrast: 55 },
+    dark: { base: "#162822", accent: "#77dcb9", contrast: 55 }
+  }
+} satisfies Meta;
+```
+
+- **模型服务**。把下例中的示例地址和模型名换成实际服务的信息。可选协议为 `openai`、`anthropic` 和 `gemini`。可省略 `models` 以使用服务发现结果，或列出最多 32 个互不重复的模型名，取与发现结果的交集。
+
+```ts
+import type { Meta } from "ramulus";
+
+export const meta = {
+  title: "团队模型", uses: [],
+  provider: {
+    protocol: "openai", baseUrl: "https://models.example.com/v1",
+    models: ["example-model"]
+  }
+} satisfies Meta;
+```
+
+选择「添加账号」后先核对 HTTPS 服务地址，再在工作台填写专用密钥。密钥由 Host 的凭据库保管，不能写进源码。模型审查需要 Host 开启 `--plugin-connectors=providers` 并提供 `provider-reviews`。发起审查的动作另需 `model.request` 和用户对所选内容的确认。服务地址或协议改变、卸载后重装都需重新绑定。不会替换原生 Agent 已选的模型或账号。
+
 ### 需要面板时
 
 下面是可用合成样本验证的 `script` 面板。只申请[改动元数据](../../packages/core/src/events.ts#L547-L561)，不读取正文。`flag` 以常量键标识可延续的视图偏好。切换只重算已获准的数据快照，主动刷新才请求新快照。普通面板的 TSX 回调留在 Host 隔离执行器中。

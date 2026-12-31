@@ -106,6 +106,8 @@ function inspect(file,sf){
   resolved.set(file,imports);
 }
 const bindings=new Map(), constants=new Map(), views=[], actions=[], operations=[];
+let summaryView;
+const fieldsText=values=>values.filter(value=>typeof value==="string").join(" · ");
 let remaining=8192;
 // Look through syntax that cannot change the value, and through
 // earlier same-file constants only. Charge every expansion to the
@@ -251,9 +253,20 @@ function metadata(sf){
       constants.set(name.text,d.initializer);
     }
   }
-  if(extra||!meta||(!script&&!host))problem(entry,extra??0);
+  if(extra||!meta)problem(entry,extra??0);
+  // A standalone theme or provider has no executable author entry point.
+  // Give it the same sampled, reviewed and versioned lifecycle as a view.
+  if(!script&&!host){
+    if(!(meta.theme||meta.provider)||meta.tab||meta.uses?.length||meta.viewUses)problem(entry,0);
+    views.push("open");
+    const lines=[];
+    if(meta.theme)for(const v of [meta.theme.light,meta.theme.dark])lines.push(fieldsText([v?.base,v?.accent]));
+    if(meta.provider)lines.push(fieldsText([meta.provider.protocol,meta.provider.baseUrl]));
+    const children=lines.map((text,i)=>({kind:"text",key:"line"+i,text}));
+    summaryView={kind:"panel",key:"root",title:meta.title,children};
+  }
   if(host&&script&&!host.module)problem(entry,hostFactory,"incompatible_contract","split_host");
-  return {meta,host,views,actions,...(operations.length?{operations}:{}),flagKeys:[...flagKeys].sort()};
+  return {meta,host,views,actions,...(summaryView?{summaryOnly:true}:{}),...(operations.length?{operations}:{}),flagKeys:[...flagKeys].sort()};
 }
 // Resolve the actual SDK overload. Imported aliases and helper components
 // work, while an unrelated prop named program cannot publish a source file.
@@ -464,6 +477,10 @@ async function main(){
   }
   for(const file of roots){
     if(!guest.has(file))continue;
+    if(file===entry&&summaryView){
+      modules.push([file.slice(root.length),"export default () => ("+JSON.stringify(summaryView)+");"]);
+      continue;
+    }
     const text=file===entry&&split?read(file).slice(0,hostRange[0])+read(file).slice(hostRange[1]):read(file);
     const output=ts.transpileModule(text,{fileName:file,compilerOptions:emit});
     modules.push([file.slice(root.length),output.outputText]);

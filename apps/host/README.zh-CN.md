@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+支持脚本的 Host 在[插件目录](src/application/plugins/catalog.ts)中声明 `workbench-extensions`。`providers` 连接器增加 `provider-reviews`。[模型审查适配器](src/plugins/engine-review.ts)在发现模型和发送请求前检查当前安装和凭据库绑定。
+
 Ramulus 插件在 Nightly、开发构建和私有预览版中以实验功能提供。稳定版和 Beta 版关闭插件发现、读取接口、事件订阅、命令和任务自动恢复。更换客户端或启动环境无法开启这些功能。所有渠道的资源库都保留原有的 Agent 原生插件包管理。
 
 配置脚本运行时或加载器后，Host 快照会在 `compatibility.features` 中声明 `plugin-script-loader-v1`。客户端读取该提示不会启动运行时。插件能力接口仍负责核实运行时是否就绪以及调用者的权限。

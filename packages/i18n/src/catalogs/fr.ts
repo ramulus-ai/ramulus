@@ -7305,6 +7305,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Ajustez la teinte des boutons, des sélections et du contour de focus par-dessus n’importe quelle palette.",
   "set.appearance.accentDefault": "Par défaut de la palette",
   "set.appearance.accentCustom": "Couleur personnalisée",
+  "set.appearance.pluginThemes": "Thèmes des extensions",
+  "set.appearance.usePluginTheme": "Appliquer le thème",
+  "set.appearance.restoreTheme": "Rétablir le thème précédent",
   "set.appearance.customThemes": "Thèmes personnalisés",
   "set.appearance.customThemesSub":
     "Créez des palettes personnelles équilibrées en OKLCH, ajustez chaque emplacement et partagez des codes.",
@@ -14303,6 +14306,15 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "plugins.moreEntries": "Afficher plus",
   "plugins.openCopy": "Essayer en brouillon",
   "plugins.saveSingle": "Enregistrer un seul fichier",
+  "plugins.tabTemplate": "Onglet de travail",
+  "plugins.tabTemplateHint":
+    "Affichez les modifications de l’espace de travail dans un onglet dédié. Personnalisez la vue dans plugin.tsx.",
+  "plugins.themeTemplate": "Thème Forêt",
+  "plugins.themeTemplateHint":
+    "Modifiez les couleurs claires et sombres. Après installation, sélectionnez le thème dans Apparence.",
+  "plugins.providerTemplate": "Fournisseur de modèles",
+  "plugins.providerTemplateHint":
+    "Remplacez l’adresse et les identifiants de modèle fournis en exemple. Saisissez la clé API uniquement dans Comptes.",
   "plugins.coverageTrend": "Évolution de la couverture des tests",
   "plugins.compareModules": "Comparer les modules",
   "plugins.showAllValues": "Afficher toutes les valeurs",
@@ -14338,6 +14350,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Le type de la valeur enregistrée a changé. Choisissez une nouvelle clé dans meta.stateKeys pour conserver les deux valeurs.",
   "plugins.rollbackHidden": "Conservés mais masqués après la restauration",
   "plugins.rollbackVisible": "À nouveau visibles après la restauration",
+  "plugins.openTab": "Ouvrir dans un onglet",
   "plugins.pinPanel": "Épingler aux modifications",
   "plugins.unpinPanel": "Détacher des modifications",
   "plugins.auto.title": "Exécution automatique",

@@ -38,6 +38,10 @@ export function storePluginChanges(changes: PluginChanges): PluginChanges {
 export function storeRanking(item: PluginInstallation, workspaceId: string) {
   return (
     item.origin === "builtin" &&
+    !item.tab &&
+    !item.theme &&
+    !item.provider &&
+    !item.summaryOnly &&
     !item.sourceCredit &&
     !item.textActions &&
     !item.selectionActions &&

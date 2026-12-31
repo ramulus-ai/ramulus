@@ -208,6 +208,13 @@
   color: var(--brand-accent);
   background: color-mix(in oklab, currentColor 12%, var(--stage-panel));
 }
+.plugin-theme-swatch {
+  width: 1em;
+  height: 1em;
+  flex: none;
+  border-radius: var(--radius-round);
+  border: 1px solid var(--border);
+}
 .plugin-hub-emblem .i {
   width: 23px;
   height: 23px;

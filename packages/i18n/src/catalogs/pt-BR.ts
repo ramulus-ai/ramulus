@@ -7200,6 +7200,9 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "set.appearance.accentSub": "Ajuste fino da cor de botões, seleções e anel de foco sobre qualquer paleta.",
   "set.appearance.accentDefault": "Padrão da paleta",
   "set.appearance.accentCustom": "Cor personalizada",
+  "set.appearance.pluginThemes": "Temas de plugins",
+  "set.appearance.usePluginTheme": "Aplicar tema",
+  "set.appearance.restoreTheme": "Restaurar tema anterior",
   "set.appearance.customThemes": "Temas personalizados",
   "set.appearance.customThemesSub":
     "Crie paletas pessoais com equilíbrio OKLCH, ajuste slots específicos e gere códigos de compartilhamento.",
@@ -14083,6 +14086,14 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "plugins.moreEntries": "Mostrar mais",
   "plugins.openCopy": "Testar no rascunho",
   "plugins.saveSingle": "Salvar arquivo único",
+  "plugins.tabTemplate": "Aba da bancada",
+  "plugins.tabTemplateHint":
+    "Veja as alterações do espaço de trabalho em uma aba própria. Edite o painel em plugin.tsx.",
+  "plugins.themeTemplate": "Tema Floresta",
+  "plugins.themeTemplateHint": "Ajuste as cores claras e escuras. Selecione o tema em Aparência após a instalação.",
+  "plugins.providerTemplate": "Provedor de modelos",
+  "plugins.providerTemplateHint":
+    "Substitua o endereço e os IDs de modelo de exemplo. Insira a chave da API apenas em Contas.",
   "plugins.coverageTrend": "Evolução da cobertura de testes",
   "plugins.compareModules": "Comparar módulos",
   "plugins.showAllValues": "Mostrar todos os valores",
@@ -14118,6 +14129,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "O valor salvo tem outro tipo. Use uma nova chave em meta.stateKeys para manter os dois valores.",
   "plugins.rollbackHidden": "Mantidos e ocultos após restaurar",
   "plugins.rollbackVisible": "Visíveis novamente após restaurar",
+  "plugins.openTab": "Abrir em aba",
   "plugins.pinPanel": "Fixar em Alterações",
   "plugins.unpinPanel": "Desafixar de Alterações",
   "plugins.auto.title": "Execução automática",

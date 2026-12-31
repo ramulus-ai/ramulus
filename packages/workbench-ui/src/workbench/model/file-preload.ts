@@ -16,6 +16,7 @@ import {
   GoalEditorView,
   GraphView,
   NewAgentDraft,
+  PluginTab,
   ProjectDetail,
   TerminalView,
   WorktreeDiffView,
@@ -264,6 +265,9 @@ function preloadWorkbenchTabSurface(tabKey: string): void {
       break;
     case "graph":
       void GraphView.preload();
+      break;
+    case "plugin":
+      void PluginTab.preload();
       break;
     case "project":
       void ProjectDetail.preload();

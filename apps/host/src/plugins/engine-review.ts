@@ -24,19 +24,20 @@ import {
 } from "@ramulus/engine/providers";
 import { digestOf } from "../application/plugins/build.ts";
 import { reject } from "../application/plugins/context.ts";
-import type { ModelConnector } from "../application/plugins/model-review.ts";
+import type { ModelConnector, ProviderLookup } from "../application/plugins/model-review.ts";
 import type { SecretVault } from "../security/vault.ts";
 import { CachedFetcher } from "../util/cached-fetcher.ts";
 import { publicAddress, publicHost, type ResolveHost } from "./public-address.ts";
 import { readReviewResponse } from "./review-response.ts";
 import { safePluginText } from "./source-policy.ts";
 
-type Vault = Pick<SecretVault, "get" | "list" | "readSecrets">;
+type Vault = Pick<SecretVault, "get" | "list" | "readSecrets"> & Partial<Pick<SecretVault, "pluginProviderBinding">>;
 type ProviderTarget = {
   account: PluginModelAccount;
   kind: EngineProviderConfig["kind"];
   baseUrl: string;
   provider: string;
+  models?: string[];
 };
 export type EngineReviewOptions = {
   openAiMaxTokensField?: "max_tokens" | "max_completion_tokens";
@@ -86,7 +87,7 @@ function recipient(protocol: EngineProviderConfig["kind"], base: string) {
   return `${base.replace(/\/+$/, "")}/v1beta`;
 }
 
-function target(credential: HostCredential): ProviderTarget | null {
+function target(vault: Vault, credential: HostCredential, lookup?: ProviderLookup): ProviderTarget | null {
   // An explicitly invalid credential is not a selectable model destination.
   // Include this health state in the revision so an approval issued before
   // invalidation fails during the send-time recheck.
@@ -111,6 +112,27 @@ function target(credential: HostCredential): ProviderTarget | null {
   if (!kind) return null;
   const base = resolveProviderBaseUrl(credential.provider, credential.baseUrl);
   if (!base) return null;
+  // A plugin can suggest an endpoint but cannot retarget a user's saved key.
+  // A fresh installation, a different protocol or an address change needs a new account.
+  const binding = vault.pluginProviderBinding?.(credential.id);
+  const installed = binding?.installationId ? lookup?.(binding.installationId) : undefined;
+  const preset = installed?.provider;
+  if (
+    binding &&
+    (!preset ||
+      !installed ||
+      installed.status !== "active" ||
+      installed.unavailable ||
+      installed.installationId !== binding.installationId ||
+      !installed.installedGeneration ||
+      String(installed.installedGeneration) !== binding.installedGeneration ||
+      credential.kind !== "custom_gateway" ||
+      credential.provider !== `${preset.protocol}-compatible` ||
+      preset.protocol !== binding.protocol ||
+      preset.baseUrl !== binding.baseUrl ||
+      credential.baseUrl !== preset.baseUrl)
+  )
+    return null;
   const url = validBaseUrl(base, credential.provider === "magpie" || credential.kind === "custom_gateway");
   if (!url) return null;
   const hostname = hostnameOf(url);
@@ -122,6 +144,7 @@ function target(credential: HostCredential): ProviderTarget | null {
     kind === "openai-compatible" ? apiRoot(root) : root.replace(kind === "anthropic" ? /\/v1$/ : /\/v1beta$/, "");
   const endpoint = recipient(kind, baseUrl);
   return {
+    ...(preset?.models ? { models: preset.models } : {}),
     provider: credential.provider,
     kind,
     baseUrl,
@@ -141,6 +164,7 @@ function target(credential: HostCredential): ProviderTarget | null {
           kind,
           endpoint,
           credential.verifyStatus,
+          ...(installed ? [installed.installationId, installed.generation, installed.digest] : []),
         ]),
       ),
     },
@@ -168,9 +192,10 @@ function config(
   vault: Vault,
   expected: PluginModelAccount,
   options: EngineReviewOptions,
+  lookup?: ProviderLookup,
 ): { target: ProviderTarget; provider: EngineProviderConfig } {
   const credential = vault.get(expected.id);
-  const current = credential && target(credential);
+  const current = credential && target(vault, credential, lookup);
   if (!current || current.account.revision !== expected.revision || current.account.recipient !== expected.recipient)
     reject("scope_changed");
   const apiKey = secret(vault, expected, current);
@@ -274,15 +299,26 @@ function transport(base: URL, address: string, injected?: typeof globalThis.fetc
 export function createEngineReviews(vault: Vault, pi?: PiReview, options: EngineReviewOptions = {}): ModelConnector {
   const discovery = new CachedFetcher<string, string[]>({ ttlMs: 0 });
   const verification = new CachedFetcher<string, string[]>({ ttlMs: 0 });
+  return scopedEngineReviews(vault, pi, options, discovery, verification);
+}
+
+function scopedEngineReviews(
+  vault: Vault,
+  pi: PiReview | undefined,
+  options: EngineReviewOptions,
+  discovery: CachedFetcher<string, string[]>,
+  verification: CachedFetcher<string, string[]>,
+  lookup?: ProviderLookup,
+): ModelConnector {
   const accounts = () =>
     vault
       .list()
       .flatMap((credential) => {
-        const entry = target(credential);
+        const entry = target(vault, credential, lookup);
         return entry ? [entry.account] : [];
       })
       .slice(0, 64);
-  const resolve = (expected: PluginModelAccount) => config(vault, expected, options);
+  const resolve = (expected: PluginModelAccount) => config(vault, expected, options, lookup);
   return {
     ...(pi
       ? {
@@ -297,6 +333,7 @@ export function createEngineReviews(vault: Vault, pi?: PiReview, options: Engine
           },
         }
       : {}),
+    forProviders: (live) => scopedEngineReviews(vault, pi, options, discovery, verification, live),
     accounts,
     checkAccount(account) {
       resolve(account);
@@ -337,7 +374,7 @@ export function createEngineReviews(vault: Vault, pi?: PiReview, options: Engine
       signal.throwIfAborted();
       check();
       resolve(account);
-      return list.slice();
+      return target.models ? target.models.filter((id) => list.includes(id)) : list.slice();
     },
     async send(input, signal, beforeSend, onBytes) {
       signal.throwIfAborted();
@@ -347,7 +384,12 @@ export function createEngineReviews(vault: Vault, pi?: PiReview, options: Engine
         url.protocol === "http:" ? "127.0.0.1" : await publicAddress(hostnameOf(url), signal, options.resolveHost);
       signal.throwIfAborted();
       const model = input.model;
-      if (!PluginModelRoute.safeParse(model).success || !safePluginText(model)) reject("scope_changed");
+      if (
+        !PluginModelRoute.safeParse(model).success ||
+        !safePluginText(model) ||
+        (target.models && !target.models.includes(model))
+      )
+        reject("scope_changed");
       const fetchSafe = transport(url, address, options.fetch);
       let dispatched = false;
       const fetchImpl: typeof globalThis.fetch = async (request, init) => {

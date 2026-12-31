@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { verifyLocalMagpieModels } from "@ramulus/agents";
-import { HostCredential } from "@ramulus/core";
+import { HostCredential, type PluginInstallation } from "@ramulus/core";
 import { build } from "esbuild";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ModelApproval } from "../application/plugins/model-review.ts";
@@ -569,4 +569,71 @@ it("uses the checked loopback connection and rejects redirects", async () => {
       server.close((error) => (error ? rejectPromise(error) : resolve())),
     );
   }
+});
+
+it("binds plugin accounts to their reviewed installation, HTTPS endpoint and discovered models", async () => {
+  const baseUrl = "https://gateway.example.com/v1";
+  const saved = credential("custom-account", "openai-compatible", "custom_gateway", baseUrl);
+  const binding = { installationId: "provider", installedGeneration: "2", baseUrl, protocol: "openai" };
+  const active: PluginInstallation = {
+    workspaceId: "test",
+    installationId: binding.installationId,
+    installedGeneration: 2,
+    generation: 3,
+    status: "active",
+    title: "Example",
+    origin: "private",
+    actions: ["open"],
+    digest: "a".repeat(64),
+    provider: { protocol: "openai", baseUrl, models: ["approved", "unavailable"] },
+  };
+  let installed: PluginInstallation | undefined = active;
+  const readSecrets = vi.fn(() => ({ secrets: { apiKey: "synthetic-key" } }));
+  const fetch = vi.fn(async (request: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(request);
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer synthetic-key");
+    if (url === `${baseUrl}/models`) return Response.json({ data: [{ id: "approved" }, { id: "other" }] });
+    expect(url).toBe(`${baseUrl}/chat/completions`);
+    return new Response(
+      'data: {"choices":[{"delta":{"content":"safe answer"}}]}\n\ndata: {"choices":[{"finish_reason":"stop","delta":{}}]}\n\ndata: [DONE]\n\n',
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+  const engine = createEngineReviews(
+    {
+      get: () => saved,
+      list: () => [saved],
+      readSecrets,
+      pluginProviderBinding: () => binding,
+    },
+    undefined,
+    { resolveHost: publicResolver, fetch },
+  );
+  expect(engine.accounts()).toEqual([]);
+  const reviews = engine.forProviders!((id) => (id === active.installationId ? installed : undefined));
+  const account = reviews.accounts()[0]!;
+  expect(account.recipient).toBe(`${baseUrl}/chat/completions`);
+  expect(readSecrets).not.toHaveBeenCalled();
+  const signal = new AbortController().signal;
+  for (const purpose of ["discover", "verify"] as const) {
+    expect(await reviews.routes(account, signal, () => {}, purpose)).toEqual(["approved"]);
+  }
+  await expect(reviews.send(approval(account, "other"), signal, vi.fn(), vi.fn())).rejects.toThrow();
+  await expect(reviews.send(approval(account, "approved"), signal, vi.fn(), vi.fn())).resolves.toMatchObject({
+    answer: "safe answer",
+  });
+  installed = { ...active, generation: 4, digest: "b".repeat(64) };
+  expect(reviews.accounts()[0]?.revision).not.toBe(account.revision);
+  expect(() => reviews.checkAccount(account)).toThrow();
+  for (installed of [
+    { ...active, status: "disabled" as const },
+    { ...active, installedGeneration: 4 },
+    { ...active, provider: { protocol: "openai" as const, baseUrl: "https://new.example.com/v1" } },
+    { ...active, provider: { protocol: "anthropic" as const, baseUrl } },
+    undefined,
+  ]) {
+    expect(reviews.accounts()).toEqual([]);
+    await expect(reviews.send(approval(account, "approved"), signal, vi.fn(), vi.fn())).rejects.toThrow();
+  }
+  expect(fetch).toHaveBeenCalledTimes(3);
 });
