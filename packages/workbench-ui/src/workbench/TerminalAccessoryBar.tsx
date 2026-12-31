@@ -3,6 +3,7 @@
 //   virtual keys and typed keyboard/IME characters via `keydown` / `beforeinput` interception.
 // - Calls `preventDefault()` on `onPointerDown` / `onMouseDown` so tapping keys NEVER steals focus from xterm's textarea.
 import {
+  type RefObject,
   type MouseEvent as RMouseEvent,
   type PointerEvent as RPointerEvent,
   useCallback,
@@ -18,6 +19,7 @@ type TerminalAccessoryHapticCue = "selection" | "light";
 
 export interface TerminalAccessoryBarProps {
   mode?: TerminalAccessoryMode;
+  inputHost?: RefObject<HTMLElement | null>;
   onSend: (data: string) => void;
   onPaste?: () => void;
   onDismissKeyboard?: () => void;
@@ -89,6 +91,7 @@ function preventFocusSteal(e: RPointerEvent<HTMLElement> | RMouseEvent<HTMLEleme
 
 export function TerminalAccessoryBar({
   mode = "terminal",
+  inputHost,
   onSend,
   onPaste,
   onDismissKeyboard,
@@ -141,7 +144,10 @@ export function TerminalAccessoryBar({
   useEffect(() => {
     if (mode !== "terminal") return;
     if (ctrl === "off" && alt === "off") return;
-    if (typeof window === "undefined") return;
+    // Kept-alive tabs and other split panes may each have a locked modifier.
+    // Capture only this xterm's input, leaving search and other editors alone.
+    const host = inputHost?.current;
+    if (!host) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (ctrlRef.current === "off" && altRef.current === "off") return;
@@ -163,13 +169,13 @@ export function TerminalAccessoryBar({
       sendWithModifiers(ie.data, true);
     };
 
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("beforeinput", onBeforeInput, true);
+    host.addEventListener("keydown", onKeyDown, true);
+    host.addEventListener("beforeinput", onBeforeInput, true);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("beforeinput", onBeforeInput, true);
+      host.removeEventListener("keydown", onKeyDown, true);
+      host.removeEventListener("beforeinput", onBeforeInput, true);
     };
-  }, [mode, ctrl, alt, sendWithModifiers]);
+  }, [mode, inputHost, ctrl, alt, sendWithModifiers]);
 
   const toggleCtrl = () => {
     setCtrl((cur) => {

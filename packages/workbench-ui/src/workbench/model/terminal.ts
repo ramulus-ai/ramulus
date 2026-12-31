@@ -315,22 +315,30 @@ export function resolveXtermColor(raw: string, fallback: string): string {
   return resolved;
 }
 
+// Let the pane draw the entire surface, including partial rows. Keep the RGB
+// channels even at alpha zero: xterm uses them for contrast and inverse text.
+function gridBackground(color: string): string {
+  if (color.startsWith("#")) return color.length <= 5 ? `${color.slice(0, 4)}0` : `${color.slice(0, 7)}00`;
+  const rgb = /^rgba?\(([^,]+,[^,]+,[^,)]+)/i.exec(color);
+  return rgb ? `rgba(${rgb[1]}, 0)` : color;
+}
+
 export function buildTerminalTheme(
   appearance: "light" | "dark",
   readVar: (name: string, fallback: string) => string,
-  backgroundToken = "--terminal-fill",
+  options?: { transparentGrid: boolean },
 ): ITheme {
   const dark = appearance === "dark";
   const bgFallback = dark ? "#121316" : "#f4f4f6";
   const fgFallback = dark ? "#f1f2f5" : "#1d1e21";
-  const background = resolveXtermColor(readVar(backgroundToken, bgFallback), bgFallback);
+  const background = resolveXtermColor(readVar("--terminal-fill", bgFallback), bgFallback);
   const foreground = resolveXtermColor(readVar("--text", fgFallback), fgFallback);
   const cursor = resolveXtermColor(readVar("--brand-accent", foreground), foreground);
   const selectionBackground = dark ? "#3b425299" : "#2d5ea82e";
   const selectionInactiveBackground = dark ? "#3b425259" : "#2d5ea81a";
   return {
     ...(dark ? DARK_ANSI : LIGHT_ANSI),
-    background,
+    background: options?.transparentGrid ? gridBackground(background) : background,
     foreground,
     cursor,
     cursorAccent: background,

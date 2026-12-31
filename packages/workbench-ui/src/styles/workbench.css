@@ -1646,7 +1646,16 @@
   color: var(--status-error);
 }
 
-/* Match the grid through the padding and any leftover fraction of a row. */
+/* Let the pane own the tint and its rounded clip. Limit the match to
+   active tab hosts so a parked terminal cannot color another view. */
+.app .pane:not(.is-mobile-folded):has(> .pane-body > [data-tab-panel^="term:"]:not([data-inactive])) {
+  background: var(--terminal-glass, var(--terminal-fill));
+  background-clip: padding-box;
+  & > :is(.tabs, .mob-pane-bar) {
+    background: transparent;
+    border-bottom-color: transparent;
+  }
+}
 .term-shell {
   --term-jump-bottom: 14px;
   position: relative;
@@ -1654,11 +1663,10 @@
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   min-height: 0;
-  background: var(--terminal-fill);
 }
 /* Constrain floating controls to the terminal's row. Recovery actions,
    keyboard hints and the accessory bar each get their own measured row. */
-.term-shell > :is(.xterm-host, .term-split-bar, .term-find, .term-jump, .conv-loading) {
+.term-shell > :is(.xterm-host, .term-find, .term-jump, .conv-loading) {
   grid-area: 1 / 1 / 2 / 2;
 }
 :root[data-tier="mobile"] .term-shell,
@@ -1691,13 +1699,11 @@
   height: 100%;
 }
 .xterm-host .xterm .xterm-scrollable-element > .scrollbar > .slider {
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
 }
-/* xterm 6.0's xterm.css sets background-color: #000 on .xterm-viewport while applying theme.background
-   only to .xterm-scrollable-element (sized to whole rows). Keep the viewport transparent so the
-   sub-row margin beneath the last terminal row seamlessly matches the stage surface in every theme. */
-.xterm-host .xterm .xterm-viewport,
-.xterm-host .xterm-viewport {
+/* The theme clears the scroll layer. xterm.css also paints the viewport
+   black, including the fraction of a row below the grid. */
+.xterm-host .xterm .xterm-viewport {
   background-color: transparent;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in oklab, var(--text) 20%, transparent) transparent;
@@ -1710,7 +1716,7 @@
 }
 .xterm-host .xterm-viewport::-webkit-scrollbar-thumb {
   background: color-mix(in oklab, var(--text) 18%, transparent);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   border: 2px solid transparent;
   background-clip: padding-box;
 }
@@ -1720,15 +1726,42 @@
     background-clip: padding-box;
   }
 }
-@supports not ((backdrop-filter: saturate(1)) or (-webkit-backdrop-filter: saturate(1))) {
-  .xterm-canvas {
-    background: transparent;
+:root[data-tier="mobile"] .xterm-host {
+  padding: var(--space-3) max(var(--space-3), var(--sar)) var(--space-3) max(var(--space-3), var(--sal));
+}
+.term-shell > .coach-hint {
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+}
+/* In a split, a hint in each pane can cost more space than the keys. */
+.grp[data-multi="true"] .term-shell > .coach-hint {
+  display: none;
+}
+@media (max-height: 500px) {
+  .term-shell > .coach-hint {
+    display: none;
   }
 }
-@media (max-width: 719px) {
-  .xterm-host {
-    padding: var(--space-2) max(var(--space-2), var(--sar)) var(--space-3) max(var(--space-2), var(--sal));
-  }
+.term-shell > .term-kb-bar {
+  gap: var(--space-1);
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  /* Feather clipped keys inside the scroll gutter, clear of the key labels. */
+  mask-image: linear-gradient(90deg, transparent, black var(--space-3), black calc(100% - var(--space-3)), transparent);
+}
+.term-shell .term-kb-key {
+  padding-inline: var(--space-2);
+}
+.term-shell .term-kb-key:not(:active, [aria-pressed="true"]) {
+  background: var(--hover);
+  border-color: transparent;
+  box-shadow: none;
 }
 .term-loading {
   display: grid;
@@ -1757,7 +1790,8 @@
     display: none;
   }
 }
-.term-tools,
+/* Searching and selecting output must never resize the grid. A row change
+   clears xterm's selection and also forces a redraw of the remote program. */
 .term-find {
   flex: none;
   display: flex;
@@ -1765,10 +1799,6 @@
   justify-content: flex-end;
   gap: var(--space-1);
   color: var(--secondary);
-}
-/* Searching and selecting output must never resize the grid. A row change
-   clears xterm's selection and also forces a redraw of the remote program. */
-.term-find {
   position: absolute;
   z-index: 12;
   top: var(--space-2);
@@ -1782,25 +1812,16 @@
   background: var(--raised);
   box-shadow: var(--elevation-pop);
 }
-.term-split-bar {
-  display: none;
-  align-self: start;
-  height: var(--workspace-header-height);
-  padding-inline: max(var(--space-3), var(--sal)) max(var(--space-3), var(--sar));
-}
 .term-find[data-below] {
   top: auto;
+  bottom: var(--space-2);
+}
+.term-shell[data-scrolled] .term-find[data-below] {
   bottom: calc(var(--term-jump-bottom) + var(--workspace-header-height));
 }
-.grp[data-multi="true"] .term-split-bar {
-  display: flex;
-}
-.grp[data-multi="true"] .xterm-host {
-  margin-top: var(--workspace-header-height);
-}
 .term-find > input {
-  min-width: 80px;
-  flex: 1 1 80px;
+  min-width: 8ch;
+  flex: 1 1 8ch;
   border: 0;
   background: none;
   font-size: var(--text-caption);
@@ -1824,10 +1845,11 @@
   align-items: center;
   gap: var(--space-1);
 }
-/* Keep the navigation buttons together as the count or error changes. */
+/* Wrap the buttons as a group only when they no longer fit. Forcing
+   another row in a narrow split covers the first line of output. */
 @container pane (max-width: 440px) {
   .term-find-actions {
-    flex-basis: 100%;
+    flex: 1 0 auto;
     justify-content: space-around;
   }
 }
@@ -1905,11 +1927,13 @@
     inset: -4px;
   }
 }
-.term-recovery {
+.term-in.term-recovery {
   flex: none;
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px 12px;
+  background: transparent;
+  border-top: 0;
   overflow-wrap: anywhere;
   font-family: var(--font-sans);
   font-size: var(--text-caption);

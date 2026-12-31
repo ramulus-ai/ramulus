@@ -2963,10 +2963,12 @@
   }
 }
 
+/* The workbench terminal already has a solid pane behind its keys
+   when transparency is reduced. Auth has its own toolbar surface. */
 :root[data-native-reduced-transparency="true"] .rsheet,
 :root[data-native-reduced-transparency="true"] .dlg.is-mobile-sheet .dlg-b[data-scroll-more] .dlg-f,
 :root[data-native-reduced-transparency="true"] .ptr-indicator,
-:root[data-native-reduced-transparency="true"] .term-kb-bar {
+:root[data-native-reduced-transparency="true"] .term-kb-bar.is-auth {
   background: var(--raised);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -2976,7 +2978,7 @@
   .rsheet,
   .dlg.is-mobile-sheet .dlg-b[data-scroll-more] .dlg-f,
   .ptr-indicator,
-  .term-kb-bar {
+  .term-kb-bar.is-auth {
     background: var(--raised);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

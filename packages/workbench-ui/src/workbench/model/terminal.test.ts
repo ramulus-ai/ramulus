@@ -110,6 +110,19 @@ describe("terminal theme, fonts and runtime registry", () => {
     expect(resolveXtermColor("color-mix(in oklab, #276952 66%, #ffffff)", "#84cfa8")).toMatch(/^(?:#|rgba?\()/);
   });
 
+  it.each([
+    ["#123", "#1230"],
+    ["#abcdef", "#abcdef00"],
+    ["rgb(120, 30, 72)", "rgba(120, 30, 72, 0)"],
+    ["rgba(120, 30, 72, 0.9)", "rgba(120, 30, 72, 0)"],
+  ])("retains the RGB channels of %s for contrast and inverse video", (fill, transparent) => {
+    const read = (name: string, fallback: string) => (name === "--terminal-fill" ? fill : fallback);
+    const grid = buildTerminalTheme("dark", read, { transparentGrid: true });
+    expect(grid.background).toBe(transparent);
+    expect(grid.cursorAccent).toBe(fill);
+    expect(buildTerminalTheme("dark", read).background).toBe(fill);
+  });
+
   it("keeps the terminal background transparent when the stage owns the glass surface", () => {
     const theme = buildTerminalTheme("dark", (name, fallback) =>
       name === "--terminal-fill" ? "transparent" : fallback,
