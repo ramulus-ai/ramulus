@@ -284,6 +284,30 @@ describe("Tailscale Serve reconciliation", () => {
       f.db.close();
     }
   });
+  it.each(["manual", "managed"] as const)("handles a %s route before the listener port is known", async (kind) => {
+    const f = fixture();
+    const first = f.start();
+    try {
+      await first.enableTailscaleServe();
+      if (kind === "manual") await first.update({ tailscaleOrigin: origin });
+      first.close();
+      const next = f.start(0);
+      try {
+        const route = { kind: "tailscale", origin };
+        expect(next.effectiveDirectRoutes()).toEqual(kind === "manual" ? [route] : []);
+        next.setBoundPort(24784);
+        expect(next.effectiveDirectRoutes()).toEqual([]);
+        await expect.poll(() => next.effectiveDirectRoutes()).toEqual([route]);
+        expect(f.writes).toHaveLength(1);
+      } finally {
+        next.close();
+      }
+    } finally {
+      first.close();
+      f.db.close();
+    }
+  });
+
   it("recovers after daemon startup and cancels pending reads on close", async () => {
     const f = fixture();
     const svc = f.start();

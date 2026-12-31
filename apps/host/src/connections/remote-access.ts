@@ -827,9 +827,9 @@ export class RemoteAccessService {
     if (this.boundPort !== port) {
       this.invalidateServe();
       this.bindingVersion++;
+      this.boundPort = port;
       this.serveBlocked = this.needsServeCheck(this.readStored());
     }
-    this.boundPort = port;
     this.checkServeAfterBind();
     this.onRoutesChanged?.(this.effectiveDirectRoutes());
   }
@@ -865,10 +865,13 @@ export class RemoteAccessService {
   }
 
   private needsServeCheck(stored: StoredRemoteAccessConfig): boolean {
+    // Embedded Hosts may never bind a local listener. Preserve operator-provided
+    // routes there, but always withhold a managed rule until it is verified.
     return Boolean(
       !this.envLocked().tailscaleOrigin &&
         stored.tailscaleOrigin &&
-        (stored.managedServe || URL.parse(stored.tailscaleOrigin)?.hostname.endsWith(".ts.net")),
+        (stored.managedServe ||
+          (this.boundPort > 0 && URL.parse(stored.tailscaleOrigin)?.hostname.endsWith(".ts.net"))),
     );
   }
 
