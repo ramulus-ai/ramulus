@@ -153,6 +153,68 @@ describe("UsagePage", () => {
     }
   });
 
+  it("delays the cold scaffold and carries chart and breakdown choices into the first report", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const report = await fixture.getUsageSummary!("30d");
+    let finish!: (value: typeof report) => void;
+    const getUsageSummary = vi.fn(
+      () =>
+        new Promise<typeof report>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const view = renderUsagePage({ ...fixture, getUsageSummary });
+    try {
+      const refresh = screen.getByRole<HTMLButtonElement>("button", { name: "刷新" });
+      expect(refresh.disabled).toBe(true);
+      expect(view.container.querySelector(".usage-skeleton")).toBeNull();
+      await screen.findByText("正在扫描并统计用量数据…");
+      expect(view.container.querySelectorAll(".usage-skeleton .usage-kpi-card")).toHaveLength(4);
+      expect(view.container.querySelector("[data-kpi], .usage-bar-btn, .swr-bar")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Token" }));
+      fireEvent.click(screen.getByRole("button", { name: "按模型" }));
+      await act(async () => finish(report));
+      expect(await screen.findByText("GPT-6 Luna")).toBeTruthy();
+      expect(screen.getByText("缓存命中")).toBeTruthy();
+      expect(view.container.querySelector(".usage-skeleton")).toBeNull();
+      expect(refresh.disabled).toBe(false);
+      expect(getUsageSummary).toHaveBeenCalledTimes(1);
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("keeps precise token readings accessible when the overview abbreviates large numbers", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const base = await fixture.getUsageSummary!("30d");
+    const totals = {
+      ...base.totals,
+      estimatedCostUsd: 4321.5,
+      inputTokens: 12_345_678_901,
+      outputTokens: 54_321_098,
+      cacheReadTokens: 10_876_543_210,
+      reasoningTokens: 4_567_890,
+    };
+    const view = renderUsagePage({ ...fixture, getUsageSummary: async () => ({ ...base, totals }) });
+    try {
+      expect(await screen.findByText("12.40B")).toBeTruthy();
+      expect(screen.getByText("$4,321.5")).toBeTruthy();
+      expect(screen.getByText("输入 12.35B · 输出 54.32M")).toBeTruthy();
+      const info = screen.getByRole("button", { name: /输入 12,345,678,901 · 输出 54,321,098/ });
+      expect(info.getAttribute("aria-label")).toContain("命中缓存 10,876,543,210");
+      fireEvent.click(info);
+      expect(view.api.overlays.popover).toHaveBeenCalledWith(
+        info,
+        expect.any(Function),
+        expect.objectContaining({ role: "dialog" }),
+      );
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
   it("shows exact counts before quotas settle and reuses a fresh range without another read", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     if (!fixture.getUsageSummary) throw new Error("Missing fixture summary");
@@ -183,6 +245,7 @@ describe("UsagePage", () => {
       expect(await screen.findByText(text)).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "近 30 天" }));
       expect(screen.getByText(text)).toBeTruthy();
+      expect(view.container.querySelector(".usage-skeleton, .swr-bar")).toBeNull();
       expect(getUsageSummary).toHaveBeenCalledTimes(2);
       expect(getUsageQuotas).toHaveBeenCalledTimes(1);
     } finally {
@@ -235,8 +298,11 @@ describe("UsagePage", () => {
       await waitFor(() => expect(getUsageSummary).toHaveBeenCalledTimes(2));
       expect(view.container.querySelector('[data-kpi="tokens"]')).toBeTruthy();
       expect(view.container.querySelector(".usage-skeleton")).toBeNull();
+      expect(view.container.querySelector(".usage-toolbar .swr-bar")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "正在刷新…" }).getAttribute("aria-busy")).toBe("true");
       finishRefresh({ ...base, totals: { ...base.totals, inputTokens: 12345, outputTokens: 67 } });
       expect(await screen.findByText("输入 12,345 · 输出 67")).toBeTruthy();
+      expect(view.container.querySelector(".swr-bar")).toBeNull();
       expect(input.value).toBe("42");
       const otherKey = "usageSummary:local:7d:ramulus:0";
       view.api.host.resources.prime(otherKey, base);
