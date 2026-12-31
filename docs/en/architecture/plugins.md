@@ -20,7 +20,7 @@ With `workbench-extensions`, choose a tab, theme or provider template in Plugins
 - `meta.theme` supplies light and dark palettes with `base`, `accent` and optional `contrast`. Appearance keeps the selection separate from personal themes. Disabling the plugin or losing its Host restores the previous palette.
 - `meta.provider` names an HTTPS service and an OpenAI-compatible, Anthropic or Gemini protocol. The user checks the destination before adding a dedicated account in Vault. With `--plugin-connectors=providers`, the Host advertises `provider-reviews` and filters discovered models by the optional list. Each review checks the live installation, approved account and selected content. A changed address, changed protocol or new installation requires a new binding. Native Agent settings stay independent.
 
-A standalone theme or provider needs only `meta` with `uses: []`. The Host generates a read-only summary for preview. See the [authoring guide](../../../builtins/skills/ramulus-plugin/references/private-scripts.md#workbench-extensions) for an example.
+A standalone theme or provider needs only `meta` with `uses: []`. The Host generates a read-only summary for preview. See the [authoring guide](../../../builtins/skills/ramulus-plugin/references/workbench-extensions.md) for an example.
 
 ### Authoring and recovery
 

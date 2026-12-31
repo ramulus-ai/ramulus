@@ -2,7 +2,8 @@
 // plus dynamic `<meta name="theme-color">` and native mobile/tablet status-bar chrome synchronization.
 import { flushSync } from "react-dom";
 import type { ResolvedWindowAppearance, SystemChromeOptions, WindowAppearance } from "./platform.ts";
-import { withPluginThemes } from "./plugins/theme.ts";
+import { storeBuild } from "./plugins/channel.ts";
+import { withPluginThemes as applyPluginThemes } from "./plugins/theme.ts";
 import {
   buildCustomThemeCss,
   CUSTOM_THEME_STYLE_ID,
@@ -19,6 +20,9 @@ import {
 
 export type ResolvedAppearance = ResolvedWindowAppearance;
 export { PALETTE_CHROME_COLORS };
+
+// The mobile palette must remain entirely local even with restored preferences.
+export const withPluginThemes: typeof applyPluginThemes = storeBuild ? (prefs) => prefs : applyPluginThemes;
 
 export interface SystemChromeOverride {
   id: string;

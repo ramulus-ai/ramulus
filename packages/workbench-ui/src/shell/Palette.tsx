@@ -688,7 +688,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
           plugin.actions.every((id) => plugin.textActions?.some((a) => a.actionId === id))
         )
           continue;
-        const tab = pluginTabKey(pluginTarget, plugin);
+        const tab = storeBuild ? null : pluginTabKey(pluginTarget, plugin);
         common.push({
           group: "palette.groupCommands",
           label,
@@ -696,7 +696,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
           searchText: [plugin.installationId, plugin.digest, ...plugin.actions].join(" "),
           icon: "sparkles",
           run: () =>
-            tab
+            !storeBuild && tab
               ? openPluginTab(api, pluginTarget, plugin, revision)
               : void openPlugin(api.overlays, pluginWs, pluginTarget, plugin, label, revision),
         });

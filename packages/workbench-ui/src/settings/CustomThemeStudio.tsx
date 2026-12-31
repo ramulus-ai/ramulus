@@ -5,7 +5,6 @@ import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useResolvedTheme } from "../model/use-resolved-theme.ts";
 import { copyClientText } from "../platform-io.ts";
-import { withPluginThemes } from "../plugins/theme.ts";
 import { useShell } from "../shell/context.ts";
 import {
   ACCENT_PICKER_CHIPS,
@@ -31,7 +30,7 @@ import {
   type Prefs,
   useUi,
 } from "../state/ui-store.ts";
-import { transitionThemePrefs } from "../theme-transition.ts";
+import { transitionThemePrefs, withPluginThemes } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { useColorInput } from "../ui/use-color-input.ts";

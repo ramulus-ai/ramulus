@@ -450,7 +450,7 @@ export function PluginHub({
               const label = item.sourceCredit || repeats.has(key) ? [title, byline].join(" · ") : title;
               const active = status === "active";
               const paused = origin !== "builtin" && safety?.enabled;
-              const tab = pluginTabKey(target, item);
+              const tab = storeBuild ? null : pluginTabKey(target, item);
               const openLabel = t(tab ? "plugins.openTab" : "shell.enterDest");
               const change = () =>
                 void perform(async () => {
@@ -546,7 +546,7 @@ export function PluginHub({
                         aria-label={`${openLabel} · ${label}`}
                         title={hasExecutionTarget ? target.workspaceName : t("studio.noWorkspace")}
                         onClick={() => {
-                          if (tab) return openPluginTab(api, target, item, data?.safeMode?.revision);
+                          if (!storeBuild && tab) return openPluginTab(api, target, item, data?.safeMode?.revision);
                           void perform(() =>
                             openPlugin(
                               overlays,

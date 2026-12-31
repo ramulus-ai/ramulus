@@ -2,12 +2,13 @@
 // Sharing one `deferredSurface` / `recoverableLazy` wrapper across Workbench, Companion, Right Sidebar,
 // and the preload engine ensures preloaded chunks render synchronously on frame 0 everywhere.
 import { createElement } from "react";
+import { storeBuild } from "../plugins/channel.ts";
 import { deferredSurface, recoverableLazy, SurfacePending } from "../ui/lazy-chunk.tsx";
 import { ThreadPanePending } from "./ThreadLoading.tsx";
 
-export const PluginTab = deferredSurface(() =>
-  import("../plugins/PluginTab.tsx").then((m) => ({ default: m.PluginTab })),
-);
+export const PluginTab = storeBuild
+  ? null
+  : deferredSurface(() => import("../plugins/PluginTab.tsx").then((m) => ({ default: m.PluginTab })));
 export const TeamTab = deferredSurface(
   () => import("./teams/TeamTab.tsx").then((m) => ({ default: m.TeamTab })),
   createElement(SurfacePending, { labelKey: "team.loading" }),

@@ -2,7 +2,6 @@ import { useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useResolvedTheme } from "../model/use-resolved-theme.ts";
-import { withPluginThemes } from "../plugins/theme.ts";
 import {
   CUSTOM_THEME_MAX_COUNT,
   createCustomThemeId,
@@ -11,7 +10,12 @@ import {
   PALETTES,
   useUi,
 } from "../state/ui-store.ts";
-import { resolveThemeSelection, type ThemeTransitionPatch, transitionThemePrefs } from "../theme-transition.ts";
+import {
+  resolveThemeSelection,
+  type ThemeTransitionPatch,
+  transitionThemePrefs,
+  withPluginThemes,
+} from "../theme-transition.ts";
 import { useShell } from "./context.ts";
 import { triggerHaptic } from "./environment.ts";
 

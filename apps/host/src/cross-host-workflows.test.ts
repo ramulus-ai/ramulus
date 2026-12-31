@@ -159,6 +159,7 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
       workspaceId,
       executor: "fake",
       permissionMode: "ask",
+      coordinationId: "remote-coordination",
       assignmentId: "remote-assignment",
       model: null,
       effort: null,
@@ -168,7 +169,17 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
     });
     expect(receipt.status, receipt.error?.message).toBe("accepted");
     const agentId = receipt.result!.agentId!;
-    await destination.adapter.waitForSend(1);
+    // A dispatch receipt can precede account admission. Surface a rejection before waiting for a send.
+    await expect
+      .poll(
+        () => {
+          const turn = host.repo.latestTurn(agentId);
+          if (turn?.status === "failed") return turn.message ?? "failed";
+          return destination.adapter.sessions[0]?.sent.length;
+        },
+        { timeout: 8000 },
+      )
+      .toBe(1);
     const agent = createHostClient({
       baseUrl: origin,
       agentToken: host.agentAccess.issueSessionToken(agentId),

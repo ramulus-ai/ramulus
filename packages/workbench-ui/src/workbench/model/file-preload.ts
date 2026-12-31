@@ -267,7 +267,7 @@ function preloadWorkbenchTabSurface(tabKey: string): void {
       void GraphView.preload();
       break;
     case "plugin":
-      void PluginTab.preload();
+      void PluginTab?.preload();
       break;
     case "project":
       void ProjectDetail.preload();

@@ -6,8 +6,8 @@ import { useShallow } from "zustand/react/shallow";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { usePrefersReducedTransparency, useResolvedTheme } from "../model/use-resolved-theme.ts";
+import { storeBuild } from "../plugins/channel.ts";
 import { PluginThemeCards } from "../plugins/PluginThemes.tsx";
-import { withPluginThemes } from "../plugins/theme.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import {
@@ -40,7 +40,7 @@ import {
 } from "../state/ui-store.ts";
 import { chooseWorkbenchView, savedWorkbenchView } from "../state/workbench-view.ts";
 import { glassPatch, glassPreset } from "../theme-chrome.ts";
-import { transitionThemePrefs } from "../theme-transition.ts";
+import { transitionThemePrefs, withPluginThemes } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { LanguagePickerSheet, LanguagePickerTrigger } from "../ui/LanguagePicker.tsx";
@@ -686,10 +686,12 @@ export function Appearance() {
             ))}
           </div>
         </div>
-        <PluginThemeCards
-          darkSlot={activeEditingSlot === "dark"}
-          mode={dualPalette ? activeEditingSlot : resolvedAppearance}
-        />
+        {!storeBuild && (
+          <PluginThemeCards
+            darkSlot={activeEditingSlot === "dark"}
+            mode={dualPalette ? activeEditingSlot : resolvedAppearance}
+          />
+        )}
         <CustomThemesSection
           dualPalette={dualPalette}
           activeEditingSlot={activeEditingSlot}

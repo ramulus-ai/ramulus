@@ -19,7 +19,7 @@ Scheduled and turn-end actions are operator-only. For review, provide the worksp
 
 ## Create a TypeScript plugin
 
-For a Workbench tab, theme or model provider, check for `workbench-extensions` and follow [Workbench extensions](references/private-scripts.md#workbench-extensions). Leave endpoint approval and account creation to the operator.
+For a Workbench tab, theme or model provider, check for `workbench-extensions` and follow [Workbench extensions](references/workbench-extensions.md). Leave endpoint approval and account creation to the operator.
 
 Name the tool in the user's language. Check for an existing action or draft first. For a new tool, create the draft before writing the source so the conversation shows progress. Save a working revision early and use synthetic samples only.
 

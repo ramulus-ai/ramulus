@@ -77,7 +77,6 @@ import {
 } from "./platform.ts";
 import { registerActivePlatform } from "./platform-io.ts";
 import { pluginPreview, storeBuild } from "./plugins/channel.ts";
-import { withPluginThemes } from "./plugins/theme.ts";
 import { SettingsPending } from "./settings/SettingsPending.tsx";
 import { createShellApi, DRAFT_PREFIX, draftKey, observeArchivedAgentTabs, type ShellApi } from "./shell/api.ts";
 import { resolveDisplayScale, ShellContext, setActiveCssZoom, syncViewportNow, useFormTier } from "./shell/context.ts";
@@ -126,6 +125,7 @@ import {
   registerSystemChromeBridge,
   resolveEffectivePalette,
   syncSystemChromeColor,
+  withPluginThemes,
 } from "./theme-transition.ts";
 import { BackdropPhoto } from "./ui/BackdropPhoto.tsx";
 import { ErrorBoundary } from "./ui/errors.tsx";
@@ -212,16 +212,15 @@ function headerHeightForDensity(density: "compact" | "standard" | "comfortable")
   return density === "compact" ? 40 : density === "comfortable" ? 48 : 44;
 }
 
-const PluginThemeSync = deferredSurface(
-  () => import("./plugins/PluginThemes.tsx").then((m) => ({ default: m.PluginThemeSync })),
-  null,
-);
+const PluginThemeSync = storeBuild
+  ? null
+  : deferredSurface(() => import("./plugins/PluginThemes.tsx").then((m) => ({ default: m.PluginThemeSync })), null);
 
 function ThemeCatalog() {
   const needed = useUi((s) =>
     Boolean(s.settings === "appearance" || s.dest === "plugins" || s.prefs.pluginThemeId || s.prefs.darkPluginThemeId),
   );
-  return needed ? <PluginThemeSync /> : null;
+  return needed && PluginThemeSync ? <PluginThemeSync /> : null;
 }
 
 /** Applies palette, dual dark palette, accent tint, 4-role typography, density, display scale, reading width, and system chrome to :root. */

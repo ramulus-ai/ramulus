@@ -150,6 +150,11 @@ describe("mobile plugin channels", () => {
     const check = (id: string, renderedLength = 1) => checkMobilePluginModules({ [id]: { renderedLength } }, "lazy.js");
     for (const name of [
       "PluginPage.tsx",
+      "PluginTab.tsx",
+      "tab.ts",
+      "PluginThemes.tsx",
+      "theme.ts",
+      "ProviderSetup.tsx",
       "plugin-page.html?raw",
       "templates.ts",
       "author-completion.ts",
