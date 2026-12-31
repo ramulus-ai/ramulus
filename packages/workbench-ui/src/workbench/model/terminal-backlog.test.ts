@@ -1,5 +1,23 @@
 import { expect, it, vi } from "vitest";
-import { terminalBacklog } from "./terminal-backlog.ts";
+import { terminalBacklog, writeTerminalOutput } from "./terminal-backlog.ts";
+
+it("splits long replays on code point boundaries and credits only the final slice", () => {
+  const data = `${"x".repeat(16383)}🚀\x1b[31m${"界".repeat(32768)}\x1b[0m`;
+  const writes: string[] = [];
+  const ack = vi.fn();
+  const term = {
+    write(chunk: string | Uint8Array, done?: () => void) {
+      expect(ack).not.toHaveBeenCalled();
+      writes.push(String(chunk));
+      done?.();
+    },
+  };
+  writeTerminalOutput(term, data, ack);
+  expect(writes.join("")).toBe(data);
+  expect(writes[1]?.startsWith("🚀")).toBe(true);
+  expect(writes.every((chunk) => chunk.length <= 16384)).toBe(true);
+  expect(ack).toHaveBeenCalledOnce();
+});
 
 it("waits for acknowledged output below the threshold before reconnecting", async () => {
   const buffer = terminalBacklog();

@@ -1,3 +1,21 @@
+import type { Terminal } from "@xterm/xterm";
+
+const PARSER_CHUNK = 16 * 1024;
+
+// xterm checks its time budget between writes. Give it yield points during
+// large replays, but acknowledge the transport cursor only after the last slice.
+export function writeTerminalOutput(term: Pick<Terminal, "write">, data: string, parsed: () => void): void {
+  let start = 0;
+  while (data.length - start > PARSER_CHUNK) {
+    let end = start + PARSER_CHUNK;
+    const last = data.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+    term.write(data.slice(start, end));
+    start = end;
+  }
+  term.write(start ? data.slice(start) : data, parsed);
+}
+
 /** xterm parses asynchronously. Applies high/low-water hysteresis during live streaming
  * to avoid sawtooth drain-to-zero stalls, while `drain()` waits for all writes already
  * handed to xterm before reconnecting or closing so cursor replay stays exact. */

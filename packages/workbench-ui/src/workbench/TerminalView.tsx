@@ -41,7 +41,7 @@ import {
   terminalDisconnectStatus,
   useTerminalGeneration,
 } from "./model/terminal.ts";
-import { terminalBacklog } from "./model/terminal-backlog.ts";
+import { terminalBacklog, writeTerminalOutput } from "./model/terminal-backlog.ts";
 import { findTerminalMatch, TERMINAL_HIGHLIGHT_LIMIT, terminalMatchLabel } from "./model/terminal-search.ts";
 import { fitTerminalViewport, terminalPixelScaleMatches } from "./model/terminal-viewport.ts";
 import {
@@ -59,9 +59,14 @@ import { openWebLink } from "./model/web-links.ts";
 import { TerminalAccessoryBar } from "./TerminalAccessoryBar.tsx";
 import { useStreamHidden } from "./use-now.ts";
 
-function cssVar(name: string, fallback: string): string {
-  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return v || fallback;
+function readTerminalStyle(appearance: "light" | "dark") {
+  const style = getComputedStyle(document.documentElement);
+  const read = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
+  const theme = buildTerminalTheme(appearance, read, { transparentGrid: true });
+  return {
+    theme,
+    signature: [appearance, theme.background, theme.foreground, theme.cursor].join("|"),
+  };
 }
 
 type TerminalFrameWork = {
@@ -187,6 +192,7 @@ export default function TerminalView({ localId, paneId }: { localId: string; pan
         key={`${localId}:${meta.generation ?? 0}:${generation}`}
         localId={localId}
         meta={meta}
+        unreadAt={hostTerm?.activity?.unread ? hostTerm.activity.updatedAt : undefined}
         paneId={paneId}
       />
     );
@@ -212,7 +218,17 @@ export default function TerminalView({ localId, paneId }: { localId: string; pan
   );
 }
 
-function TerminalSession({ localId, meta, paneId }: { localId: string; meta: TerminalTab; paneId: string }) {
+function TerminalSession({
+  localId,
+  meta,
+  paneId,
+  unreadAt,
+}: {
+  localId: string;
+  meta: TerminalTab;
+  paneId: string;
+  unreadAt: number | undefined;
+}) {
   const api = useShell();
   const tier = useFormTier();
   const isMobileTier = tier === "mobile";
@@ -230,6 +246,8 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
   const showAccessoryBar = isVirtualKb || env.input.primaryPointer === "coarse" || kbOpen;
   const envRef = useRef(env);
   envRef.current = env;
+  const desktopRenderer = env.formFactor === "desktop" || env.runtime === "electron";
+  const desktopRendererRef = useRef(desktopRenderer);
   const isVirtualKbRef = useRef(isVirtualKb);
   isVirtualKbRef.current = isVirtualKb;
   const ws = useHostTree((s) => s.workspaces.find((w) => w.id === meta.workspaceId));
@@ -237,11 +255,13 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
   const box = useRef<HTMLDivElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const styleRef = useRef<ReturnType<typeof readTerminalStyle> | null>(null);
   const syncRendererRef = useRef<(() => void) | null>(null);
   const atlasDirtyRef = useRef(false);
   const frameSchedulerRef = useRef<TerminalFrameScheduler | null>(null);
   const prevHiddenRef = useRef(hidden);
   const connRef = useRef<TerminalConnection | null>(null);
+  const flushOutputRef = useRef<(() => void) | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const linkSource = useRef({ workspaceId: meta.workspaceId, paneId });
   linkSource.current = { workspaceId: meta.workspaceId, paneId };
@@ -252,7 +272,6 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
   const replayingRef = useRef(false);
   const replayGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const claimedSizeRef = useRef(false);
-  const updateScrollStateRef = useRef<() => void>(() => {});
   const hasOutputRef = useRef(false);
   const backoffAttemptRef = useRef(0);
   const [status, setStatus] = useState<TerminalStatus>({ kind: "starting" });
@@ -266,7 +285,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
   const [hasSelection, setHasSelection] = useState(false);
   const [scrolledUp, setScrolledUp] = useState(false);
   const [touchSelectMode, setTouchSelectMode] = useState(false);
-  const { theme: resolvedTheme, appearance } = useResolvedTheme();
+  const { appearance } = useResolvedTheme();
   const appearanceRef = useRef(appearance);
   appearanceRef.current = appearance;
   const tRef = useRef(t);
@@ -284,6 +303,22 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
   const [matches, setMatches] = useState<{ index: number; count: number; invalid?: boolean }>({ index: -1, count: 0 });
 
   const title = displayTerminalTitle(meta, t("tab.terminal"));
+
+  // The parent already projects this terminal from the Host tree. Avoid a
+  // second list scan per key and coalesce reads until the next notification.
+  const activityRef = useRef({ unreadAt, requested: false });
+  useEffect(() => {
+    activityRef.current = { unreadAt, requested: false };
+  }, [unreadAt]);
+  const markActivityRead = useCallback(() => {
+    const activity = activityRef.current;
+    const id = terminalIdRef.current;
+    if (!id || activity.unreadAt === undefined || activity.requested) return;
+    activity.requested = true;
+    void api.host.client.markTerminalActivityRead?.(id).catch(() => {
+      activity.requested = false;
+    });
+  }, [api.host.client]);
 
   const sendInput = useCallback(
     (data: string) => {
@@ -375,8 +410,15 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
   }, [api, meta.workspaceId, paneId, t, title, ws]);
 
   const openSearch = useCallback(() => {
-    const selected = termRef.current?.hasSelection() ? termRef.current.getSelection().trim() : "";
+    const term = termRef.current;
+    const selected = term?.hasSelection() ? term.getSelection().trim() : "";
     if (selected && !selected.includes("\n") && selected.length <= 120) setQuery(selected);
+    // A short transcript leaves room below the prompt. Keep the first
+    // command visible in narrow splits while the user starts typing.
+    if (term && !searchInput.current) {
+      const buffer = term.buffer.active;
+      setFindBelow(buffer.baseY + buffer.cursorY - buffer.viewportY < term.rows - 5);
+    }
     setSearchOpen(true);
     requestAnimationFrame(() => {
       searchInput.current?.focus();
@@ -478,8 +520,10 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
     const initTermPrefs = initPrefs.terminal;
     const initStageScale = tierRef.current === "mobile" ? 1 : initPrefs.stageScale;
     const initFontSize = Math.max(9, Math.min(28, Math.round(initTermPrefs.fontSize * initStageScale)));
+    styleRef.current = readTerminalStyle(appearanceRef.current);
     const term = new Terminal({
       allowProposedApi: true,
+      allowTransparency: true,
       minimumContrastRatio: 4.5,
       disableStdin: true,
       scrollback: initTermPrefs.scrollback,
@@ -495,7 +539,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       rescaleOverlappingGlyphs: true,
       macOptionIsMeta: initTermPrefs.macOptionIsMeta,
       rightClickSelectsWord: false,
-      theme: buildTerminalTheme(appearanceRef.current, cssVar, "--terminal-fill"),
+      theme: styleRef.current.theme,
     });
     termRef.current = term;
 
@@ -521,8 +565,9 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       searchSelection.current = !!selection && r.resultCount > 0;
       if (!selection || r.resultCount <= 0) return;
       const row = selection.start.y - term.buffer.active.viewportY;
-      if (row < 5) setFindBelow(true);
-      else if (row >= term.rows - 5) setFindBelow(false);
+      const edge = Math.min(5, Math.floor(term.rows / 2));
+      if (row < edge) setFindBelow(true);
+      else if (row >= term.rows - edge) setFindBelow(false);
     });
 
     term.open(el);
@@ -531,15 +576,19 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
     const webglToken = Symbol(`term-webgl:${localId}`);
     let pixelScaleMatches = true;
     let webgl: WebglAddon | null = null;
+    let requestedWebgl: boolean | undefined;
     const syncRenderer = () => {
       if (hiddenRef.current) {
+        requestedWebgl = undefined;
         markTerminalWebglHidden(webglToken);
         return;
       }
-      const desktop = envRef.current.formFactor === "desktop" || envRef.current.runtime === "electron";
       // CSS zoom can clip the WebGL drawing buffer or leave a blank band.
-      // Disposing just the addon restores xterm's DOM renderer in place.
-      if (!desktop || getActiveCssZoom() !== 1 || !pixelScaleMatches) {
+      // Material changes only repaint the CSS inset, never swap renderers.
+      const eligible = desktopRendererRef.current && getActiveCssZoom() === 1 && pixelScaleMatches;
+      if (eligible === requestedWebgl) return;
+      requestedWebgl = eligible;
+      if (!eligible) {
         releaseTerminalWebgl(webglToken);
         webgl = null;
         return;
@@ -572,7 +621,26 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
     syncRendererRef.current = syncRenderer;
     syncRenderer();
 
-    if (el.clientWidth > 0 && el.clientHeight > 0) fit.fit();
+    // Connect, focus and pointer claims can all run for one layout. Reuse
+    // the measured grid for those paths. Observers and font/renderer changes
+    // always force a fresh measurement, including fractional CSS changes.
+    let fittedWidth = 0;
+    let fittedHeight = 0;
+    const fitGrid = (force = false) => {
+      const width = el.clientWidth;
+      const height = el.clientHeight;
+      if (!width || !height) return false;
+      if (!force && width === fittedWidth && height === fittedHeight) return true;
+      const size = fit.proposeDimensions();
+      if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return false;
+      const keepMatch = searchSelection.current;
+      fitTerminalViewport(term, size, keepMatch);
+      if (keepMatch) searchSelection.current = term.hasSelection();
+      fittedWidth = width;
+      fittedHeight = height;
+      return true;
+    };
+    if (!hiddenRef.current) fitGrid();
 
     const plat = navigator.platform || navigator.userAgent || "";
     const ua = navigator.userAgent || "";
@@ -678,22 +746,17 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
     let disposed = false;
     lastSizeRef.current = "";
 
-    let scrollRaf: number | null = null;
-    const syncScrollStateNow = () => {
-      scrollRaf = null;
-      if (disposed) return;
+    // xterm can emit a scroll event per line. Its render event already
+    // coalesces the visible viewport and pauses for offscreen terminals.
+    let showingJump = false;
+    const renderSub = term.onRender(() => {
+      if (disposed || hiddenRef.current) return;
       const buf = term.buffer.active;
-      setScrolledUp(buf.viewportY < buf.baseY);
-    };
-    const updateScrollState = () => {
-      if (disposed || scrollRaf !== null) return;
-      if (typeof requestAnimationFrame === "function") {
-        scrollRaf = requestAnimationFrame(syncScrollStateNow);
-      } else {
-        syncScrollStateNow();
-      }
-    };
-    updateScrollStateRef.current = updateScrollState;
+      const up = buf.viewportY < buf.baseY;
+      if (up === showingJump) return;
+      showingJump = up;
+      setScrolledUp(up);
+    });
 
     // A window resize has no pointer-up in the page. Keep the existing grid
     // through the burst, just as for splitter drags and keyboard transitions.
@@ -709,21 +772,23 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
         isShellResizing()
       );
     };
-    const resize = (opts?: { claim?: boolean }) => {
+    const resize = (opts?: { claim?: boolean; measure?: boolean }) => {
       if (disposed) return;
-      if (isDeferringFit() || !el.clientWidth || !el.clientHeight) {
+      if (isDeferringFit()) {
         pendingFit = true;
         return;
       }
-      pendingFit = false;
-      const keepMatch = searchSelection.current;
-      fitTerminalViewport(term, fit.proposeDimensions(), keepMatch);
-      if (keepMatch) searchSelection.current = term.hasSelection();
-      updateScrollState();
+      syncRenderer();
+      pendingFit = !fitGrid(opts?.measure);
+      if (pendingFit) return;
       const { cols, rows } = term;
       const size = `${cols}:${rows}`;
       const id = terminalIdRef.current;
       if (!id) return;
+      // Mount and autofocus can run before connect(). The connection queues
+      // the latest dimensions until open, including for its SSE fallback.
+      const conn = connRef.current;
+      if (!conn && client.connectTerminal) return;
       const currentPane = el.closest<HTMLElement>(".pane");
       const paneFocused = !currentPane || currentPane.dataset.focus === "true";
       if (
@@ -740,7 +805,6 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       if (claim) claimedSizeRef.current = true;
       if (size === lastSizeRef.current && !opts?.claim) return;
       lastSizeRef.current = size;
-      const conn = connRef.current;
       const req = conn ? conn.resize(cols, rows, { claim }) : client.terminalResize(id, { cols, rows, claim });
       void req.catch(() => {
         if (lastSizeRef.current === size) lastSizeRef.current = "";
@@ -754,23 +818,21 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
           atlasDirtyRef.current = false;
           term.clearTextureAtlas();
         }
-        if (work.resize) resize();
+        if (work.resize) resize({ measure: true });
         if (work.refresh && term.rows > 0) term.refresh(0, term.rows - 1);
       },
     );
     frameSchedulerRef.current = frameScheduler;
 
-    const claimOnInteraction = () => {
+    const claimOnInteraction = (event: Event) => {
       if (disposed || (api.platform.desktop?.windows && !document.hasFocus())) return;
-      claimedSizeRef.current = true;
-      resize({ claim: true });
-      const id = terminalIdRef.current;
-      if (id) {
-        const live = api.host.getState().terminals?.find((t) => t.id === id);
-        if (live?.activity?.unread) {
-          void client.markTerminalActivityRead?.(id).catch(() => {});
-        }
+      // Input already renews ownership at the Host. Claim on the first key
+      // after blur or a failed resize, and on explicit pointer/focus claims.
+      if (event.type !== "keydown" || !claimedSizeRef.current || !lastSizeRef.current) {
+        claimedSizeRef.current = true;
+        resize({ claim: true });
       }
+      markActivityRead();
     };
     el.addEventListener("pointerdown", claimOnInteraction, { passive: true });
     if (api.platform.desktop?.windows) el.addEventListener("keydown", claimOnInteraction, true);
@@ -781,11 +843,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
     if (api.platform.desktop?.windows) window.addEventListener("blur", releaseClaim);
 
     const dataSub = term.onData((data) => {
-      if (
-        api.platform.desktop?.windows &&
-        (!document.hasFocus() || !claimedSizeRef.current || !el.contains(document.activeElement))
-      )
-        return;
+      if (api.platform.desktop?.windows && !el.contains(document.activeElement)) return;
       // Suppress automatic xterm device-query responses (DA1/CPR/OSC/DCS) emitted during initial scrollback replay.
       if (
         replayingRef.current &&
@@ -794,29 +852,25 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       ) {
         return;
       }
-      claimedSizeRef.current = true;
-      const id = terminalIdRef.current;
-      if (id) {
-        const conn = connRef.current;
-        const req = conn ? conn.sendInput(data) : client.terminalInput(id, data);
-        void req.then(
-          () => {
-            if (!disposed) setInputError((prev) => (prev !== null ? null : prev));
-          },
-          (error: unknown) => {
-            if (!disposed) setInputError(formatUserError(error, tRef.current));
-          },
-        );
-      }
+      if (!api.platform.desktop?.windows) claimedSizeRef.current = true;
+      sendInputRef.current(data);
     });
+    let titleFrame: number | undefined;
+    let pendingTitle: string | undefined;
     const titleSub = term.onTitleChange((raw) => {
       if (disposed) return;
       const formatted = formatOscTitle(raw);
       if (!formatted) return;
-      api.ui.getState().set((s) => {
-        const cur = s.terms[localId];
-        if (!cur || cur.oscTitle === formatted) return {};
-        return { terms: { ...s.terms, [localId]: { ...cur, oscTitle: formatted } } };
+      // A replay or a progress loop can change the OSC title hundreds of
+      // times in one write. Publish only the last valid title per paint.
+      pendingTitle = formatted;
+      titleFrame ??= requestAnimationFrame(() => {
+        titleFrame = undefined;
+        const oscTitle = pendingTitle;
+        const { terms, set } = api.ui.getState();
+        const cur = terms[localId];
+        if (disposed || !oscTitle || !cur || cur.oscTitle === oscTitle) return;
+        set(() => ({ terms: { ...terms, [localId]: { ...cur, oscTitle } } }));
       });
     });
     const selectionSub = term.onSelectionChange(() => {
@@ -833,16 +887,17 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
         });
       }
     });
-    const scrollSub = term.onScroll(updateScrollState);
 
-    void document.fonts?.ready.then(() => {
-      if (disposed) return;
-      if (hiddenRef.current) {
-        atlasDirtyRef.current = true;
-        return;
-      }
-      frameScheduler.schedule({ atlas: true, resize: true });
-    });
+    if (document.fonts?.status === "loading") {
+      void document.fonts.ready.then(() => {
+        if (disposed) return;
+        if (hiddenRef.current) {
+          atlasDirtyRef.current = true;
+          return;
+        }
+        frameScheduler.schedule({ atlas: true, resize: true });
+      });
+    }
 
     // xterm reflows its scrollback and resizes the remote PTY. Fit once at the
     // settled size during keyboard motion or shell drag-resize, including a reversal with no final resize.
@@ -852,6 +907,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       frameScheduler.schedule({ resize: true });
     };
     const onWindowResize = () => {
+      if (hiddenRef.current) return;
       clearTimeout(windowResizeTimer);
       windowResizeTimer = setTimeout(() => {
         windowResizeTimer = undefined;
@@ -866,10 +922,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
         entry?.devicePixelContentBoxSize?.[0],
         window.devicePixelRatio,
       );
-      if (matches !== pixelScaleMatches) {
-        pixelScaleMatches = matches;
-        syncRenderer();
-      }
+      pixelScaleMatches = matches;
       pendingFit = isDeferringFit();
       if (!pendingFit) frameScheduler.schedule({ resize: true });
     });
@@ -881,7 +934,6 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
         atlasDirtyRef.current = true;
         return;
       }
-      syncRenderer();
       frameScheduler.schedule({ atlas: true, resize: true });
     };
     window.addEventListener("ramulus:zoom-change", onZoomChange);
@@ -903,7 +955,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
         clearTimeout(replayGuardTimerRef.current);
         replayGuardTimerRef.current = null;
       }
-      if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
+      if (titleFrame !== undefined) cancelAnimationFrame(titleFrame);
       window.removeEventListener("resize", onWindowResize);
       clearTimeout(windowResizeTimer);
       window.removeEventListener("ramulus:zoom-change", onZoomChange);
@@ -916,14 +968,22 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       dataSub.dispose();
       titleSub.dispose();
       selectionSub.dispose();
-      scrollSub.dispose();
+      renderSub.dispose();
       releaseTerminalWebgl(webglToken, true);
       syncRendererRef.current = null;
       term.dispose();
       termRef.current = null;
       searchRef.current = null;
     };
-  }, [api, localId]);
+  }, [api, localId, markActivityRead]);
+
+  // Form factor can change without a pixel-scale change. Reconsider the
+  // renderer at the settled fit, including when a drag crosses the tier twice.
+  useEffect(() => {
+    if (desktopRendererRef.current === desktopRenderer) return;
+    desktopRendererRef.current = desktopRenderer;
+    frameSchedulerRef.current?.schedule({ resize: true });
+  }, [desktopRenderer]);
 
   // Rebind `.pane[data-focus]` observation whenever this live terminal tab moves across split panes.
   // Only resync PTY dimensions on focus changes when multiple panes share the same terminal session,
@@ -955,21 +1015,14 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
     prevHiddenRef.current = hidden;
     syncRendererRef.current?.();
     if (hidden || !termRef.current) return;
+    flushOutputRef.current?.();
     const needsFullRefresh = wasHidden || atlasDirtyRef.current;
     frameSchedulerRef.current?.schedule({
       atlas: atlasDirtyRef.current,
       refresh: needsFullRefresh,
       resize: true,
     });
-    updateScrollStateRef.current();
-
-    const visibleTermId = terminalIdRef.current;
-    if (visibleTermId) {
-      const live = api.host.getState().terminals?.find((t) => t.id === visibleTermId);
-      if (live?.activity?.unread) {
-        void api.host.client.markTerminalActivityRead?.(visibleTermId).catch(() => {});
-      }
-    }
+    markActivityRead();
 
     if (
       wasHidden &&
@@ -987,7 +1040,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
         return () => cancelAnimationFrame(raf);
       }
     }
-  }, [api.host, api.overlays, hidden]);
+  }, [api.overlays, hidden, markActivityRead]);
 
   // Apply live Terminal, Typography & Stage Scale preferences without recreating PTY.
   const typography = useUi((s) => s.prefs.typography);
@@ -1067,21 +1120,14 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       }, 5000);
     };
 
-    // Leading-edge immediate write for 0ms interactive echo + rAF batching during rapid bursts.
+    // xterm already queues parsing and paints on the next frame. Another
+    // animation frame before write() delays every follow-up in a TUI redraw.
+    // Only coalesce background output, where frames may be suspended.
     const pendingChunks: string[] = [];
     let pendingLen = 0;
     let pendingCursor: number | undefined;
-    let flushFrame: number | undefined;
     let flushTimer: ReturnType<typeof setTimeout> | undefined;
-    let lastImmediateWriteAt = 0;
     const isBackground = () => hiddenRef.current || document.hidden;
-
-    const cancelPendingFlush = () => {
-      if (flushFrame !== undefined) cancelAnimationFrame(flushFrame);
-      clearTimeout(flushTimer);
-      flushFrame = undefined;
-      flushTimer = undefined;
-    };
 
     const commitToXterm = (data: string, cursor: number | undefined): Promise<void> | undefined => {
       if (cancelled || !data) return undefined;
@@ -1089,7 +1135,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       return backlog.enqueue(
         chunkLen,
         (ack) =>
-          term.write(data, () => {
+          writeTerminalOutput(term, data, () => {
             ack();
             if (cancelled) return;
             activeConn?.ack(chunkLen);
@@ -1106,48 +1152,42 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
               hasOutputRef.current = true;
               setHasOutput(true);
             }
-            if (!hiddenRef.current) updateScrollStateRef.current();
           }),
         isBackground(),
       );
     };
 
     const flushPendingChunks = (): Promise<void> | undefined => {
-      cancelPendingFlush();
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
       if (pendingLen === 0) return undefined;
       const merged = pendingChunks.length === 1 ? (pendingChunks[0] ?? "") : pendingChunks.join("");
       const cursor = pendingCursor;
       pendingChunks.length = 0;
       pendingLen = 0;
       pendingCursor = undefined;
-      lastImmediateWriteAt = performance.now();
       return commitToXterm(merged, cursor);
     };
+
+    // A throttled background timer can outlive the tab switch. Hand off
+    // the last burst on reveal even if the PTY has already gone quiet.
+    const flushOnReveal = () => {
+      if (pendingLen && !isBackground()) void flushPendingChunks();
+    };
+    flushOutputRef.current = flushOnReveal;
+    document.addEventListener("visibilitychange", flushOnReveal);
 
     const enqueueOutput = (data: string, cursor: number | undefined): Promise<void> | undefined => {
       if (cancelled || !data) return undefined;
       markOpen();
       backoffAttemptRef.current = 0;
-      const now = performance.now();
-      // Leading-edge write when quiet so keystroke echoes hit xterm with 0ms frame delay.
-      if (pendingLen === 0 && !isBackground() && now - lastImmediateWriteAt >= 12) {
-        lastImmediateWriteAt = now;
-        return commitToXterm(data, cursor);
-      }
+      const background = isBackground();
+      if (!background && pendingLen === 0) return commitToXterm(data, cursor);
       pendingChunks.push(data);
       pendingLen += data.length;
       if (cursor !== undefined) pendingCursor = cursor;
-      if (pendingLen >= 65_536) {
-        return flushPendingChunks();
-      }
-      if (flushTimer === undefined) {
-        // The browser can suspend frames after scheduling one, even for the
-        // active tab. Keep parsing and returning PTY credits while occluded.
-        flushTimer = setTimeout(flushPendingChunks, 32);
-        if (!isBackground() && typeof requestAnimationFrame === "function") {
-          flushFrame = requestAnimationFrame(flushPendingChunks);
-        }
-      }
+      if (!background || pendingLen >= 32_768) return flushPendingChunks();
+      flushTimer ??= setTimeout(flushPendingChunks, 32);
       return undefined;
     };
 
@@ -1252,7 +1292,9 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
 
     return () => {
       cancelled = true;
-      cancelPendingFlush();
+      document.removeEventListener("visibilitychange", flushOnReveal);
+      flushOutputRef.current = null;
+      clearTimeout(flushTimer);
       pendingChunks.length = 0;
       pendingLen = 0;
       clearTimeout(stableTimer);
@@ -1286,37 +1328,36 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
     return () => clearTimeout(timer);
   }, [hostConnection, status, streamHidden]);
 
-  // Rebuild xterm's rasterized background when the palette or glass mode changes.
-  // Root inline styles also carry viewport, zoom, font and keyboard-inset updates.
-  // They must stay out of this observer because rebuilding the WebGL atlas is expensive.
+  // Root style also carries viewport and keyboard insets. Only a changed
+  // custom accent needs a computed style read for an inline style mutation.
   useEffect(() => {
-    let previousSignature = "";
-    const applyTerminalTheme = () => {
+    const root = document.documentElement;
+    let accent = root.style.getPropertyValue("--accent-custom");
+    const applyTerminalTheme = (changes: MutationRecord[]) => {
       const term = termRef.current;
       if (!term) return;
-      const signature = [
-        resolvedTheme,
-        appearance,
-        cssVar("--terminal-fill", ""),
-        cssVar("--text", ""),
-        cssVar("--brand-accent", ""),
-      ].join("|");
-      if (signature === previousSignature) return;
-      previousSignature = signature;
-      term.options.theme = buildTerminalTheme(appearance, cssVar, "--terminal-fill");
-      if (hiddenRef.current) atlasDirtyRef.current = true;
-      frameSchedulerRef.current?.schedule({ atlas: true });
+      const nextAccent = root.style.getPropertyValue("--accent-custom");
+      if (accent === nextAccent && changes.every((change) => change.attributeName === "style")) return;
+      accent = nextAccent;
+      const previous = styleRef.current;
+      const next = readTerminalStyle(root.dataset.appearance === "dark" ? "dark" : "light");
+      styleRef.current = next;
+      // xterm refreshes the glyph atlas itself on a theme change.
+      if (previous?.signature !== next.signature) term.options.theme = next.theme;
     };
 
-    applyTerminalTheme();
     if (typeof MutationObserver === "undefined") return;
     const observer = new MutationObserver(applyTerminalTheme);
-    observer.observe(document.documentElement, {
+    observer.observe(root, {
       attributes: true,
       attributeFilter: [
         "style",
+        "data-appearance",
+        "data-theme",
         "data-glass",
         "data-stage-glass",
+        "data-backdrop-active",
+        "data-native-translucency",
         "data-native-reduced-transparency",
         "data-custom-theme",
         "data-custom-theme-rev",
@@ -1325,7 +1366,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
       ],
     });
     return () => observer.disconnect();
-  }, [resolvedTheme, appearance]);
+  }, []);
 
   const canGive = (hasSelection || hasOutput) && !!ws && !ws.archived;
 
@@ -1379,7 +1420,11 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
   });
 
   return (
-    <div className="term-shell" data-select-mode={touchSelectMode ? "true" : undefined}>
+    <div
+      className="term-shell"
+      data-scrolled={scrolledUp || undefined}
+      data-select-mode={touchSelectMode ? "true" : undefined}
+    >
       {searchOpen ? (
         <search className="term-find" data-below={findBelow || undefined} aria-label={t("term.search")}>
           <Icon name="search" cls="xs" />
@@ -1467,80 +1512,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
             </button>
           </div>
         </search>
-      ) : hasSelection ? (
-        <div className="term-tools term-split-bar" role="toolbar" aria-label={t("term.actions")}>
-          <button
-            type="button"
-            className="btn xs ghost"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              copySelection();
-              termRef.current?.clearSelection();
-              if (!isVirtualKbRef.current) termRef.current?.focus();
-            }}
-          >
-            <Icon name="copy" cls="xs" />
-            {t("term.copy")}
-          </button>
-          <button
-            type="button"
-            className="btn xs ghost"
-            disabled={!ws || ws.archived}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={giveToAgent}
-          >
-            <Icon name="agent" cls="xs" />
-            {t("wb.giveToAgent")}
-          </button>
-        </div>
-      ) : (
-        <div className="term-tools term-split-bar" role="toolbar" aria-label={t("term.actions")}>
-          <button
-            type="button"
-            className="ibtn sm"
-            data-tip={t("wb.giveToAgent")}
-            aria-label={t("wb.giveToAgent")}
-            disabled={!canGive}
-            onClick={giveToAgent}
-          >
-            <Icon name="agent" cls="sm" />
-          </button>
-          <button
-            type="button"
-            className="ibtn sm"
-            data-tip={t("term.search")}
-            data-kbd={isVirtualKb ? undefined : "⌘F"}
-            aria-label={t("term.search")}
-            onClick={openSearch}
-          >
-            <Icon name="search" cls="sm" />
-          </button>
-          <button
-            type="button"
-            className="ibtn sm"
-            data-tip={t("term.actions")}
-            aria-label={t("term.actions")}
-            aria-haspopup="menu"
-            onClick={(e) =>
-              api.overlays.menu(
-                e.currentTarget,
-                terminalMenuItems(api, localId, {
-                  paneId,
-                  includeClipboard: true,
-                  surface: "topbar",
-                  hideGive: true,
-                  hideSearch: true,
-                }),
-                {
-                  align: "end",
-                },
-              )
-            }
-          >
-            <Icon name="more" cls="sm" />
-          </button>
-        </div>
-      )}
+      ) : null}
 
       <div
         className="xterm-host"
@@ -1599,7 +1571,6 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
           className="jump term-jump"
           onClick={() => {
             termRef.current?.scrollToBottom();
-            setScrolledUp(false);
             if (!isVirtualKbRef.current) termRef.current?.focus();
           }}
         >
@@ -1691,6 +1662,7 @@ function TerminalSession({ localId, meta, paneId }: { localId: string; meta: Ter
           />
           <TerminalAccessoryBar
             mode="terminal"
+            inputHost={box}
             onSend={sendInput}
             onPaste={() => void pasteClipboard()}
             selectionMode={touchSelectMode}
