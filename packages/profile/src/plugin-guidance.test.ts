@@ -9,7 +9,7 @@ const tool = (id: string, actionId: string, uses: string[] = ["workspace.changes
 
 describe("plugin action guidance", () => {
   it("selects relevant verified actions without copying plugin metadata", () => {
-    const hint = formatPluginActionHints("Please review the git diff and summarize the changes.", [
+    const hint = formatPluginActionHints("Use a plugin action to review the git diff and summarize the changes.", [
       tool("plugin-open", "open"),
       tool("plugin-count", "count"),
       {

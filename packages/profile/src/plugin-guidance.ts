@@ -122,8 +122,8 @@ type PluginActionHintTool = {
 function scoreTool(tool: Pick<PluginActionHintTool, "actionId" | "uses">, prompt: Set<string>, pluginIntent: boolean) {
   const actionOverlap = [...actionTerms(tool.actionId)].filter((term) => prompt.has(term)).length;
   const capabilityOverlap = [...capabilityTerms(tool.uses)].filter((term) => prompt.has(term)).length;
-  const score = actionOverlap * 4 + capabilityOverlap * 2;
-  return score || (pluginIntent ? 1 : 0);
+  if (actionOverlap > 0) return actionOverlap * 4 + capabilityOverlap * 2;
+  return pluginIntent ? 1 + capabilityOverlap : 0;
 }
 
 /**
