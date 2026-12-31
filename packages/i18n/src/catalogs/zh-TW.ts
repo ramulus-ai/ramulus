@@ -1316,6 +1316,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "tool.exitCompact": "exit {code}",
   "tool.process": "執行過程",
   "tool.openDiff": "開啟完整差異",
+  "tool.diffTotals": "工具回報的累計新增與刪除行數。同一行修改多次會分別計入。",
   "tool.diffTruncated": "差異已截斷",
   "tool.codemode.label": "程式碼模式",
   "tool.codemode.calls": "{n} 次呼叫",

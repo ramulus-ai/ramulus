@@ -745,7 +745,7 @@ describe("History Destination UI & Fixture Client (M5)", () => {
     expect(rows[0]?.querySelector(".prose-a")?.textContent).toContain("Checking the index");
     expect(rows[0]?.querySelector(".turn-foot")).toBeNull();
     expect(container.querySelector(".hist-preview .tool .tg")?.textContent).toContain("pnpm test");
-    expect(container.querySelector(".hist-preview .tool .tm")?.textContent).toContain("exit 0");
+    expect(container.querySelector(".hist-preview .tool .tool-status")?.textContent).toContain("exit 0");
     expect(rows[1]?.querySelector(".prose-a")?.textContent).toContain("All tests passed.");
     expect(rows[1]?.querySelector(".turn-foot .msg-acts")).toBeTruthy();
     expect(commandSpy).not.toHaveBeenCalled();

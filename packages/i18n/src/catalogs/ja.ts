@@ -1348,6 +1348,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "tool.exitCompact": "exit {code}",
   "tool.process": "作業プロセス",
   "tool.openDiff": "完全な差分を開く",
+  "tool.diffTotals": "ツールによる追加・削除の合計行数です。同じ行の変更もその都度数えます。",
   "tool.diffTruncated": "差分は省略されました",
   "tool.codemode.label": "コードモード",
   "tool.codemode.calls": "{n} 回の呼び出し",

@@ -139,7 +139,7 @@ export function LiveActivity({
         </span>
       </span>
       <span className="live-activity">
-        <b key={phaseIcon}>
+        <b key={phaseIcon} className="ell">
           <ActivityLabel active={active}>{verbLabel}</ActivityLabel>
         </b>
         {detailText ? <span className={`live-detail${detailMono ? " mono" : ""}`}>{detailText}</span> : null}

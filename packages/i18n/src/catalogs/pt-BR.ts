@@ -1355,6 +1355,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "tool.exitCompact": "saída {code}",
   "tool.process": "Processo de trabalho",
   "tool.openDiff": "Abrir diff completo",
+  "tool.diffTotals": "Linhas adicionadas e removidas pelas ferramentas. Edições repetidas são contadas separadamente.",
   "tool.diffTruncated": "Diff truncado",
   "tool.codemode.label": "Modo código",
   "tool.codemode.calls": "{n, plural, one {# chamada} other {# chamadas}}",

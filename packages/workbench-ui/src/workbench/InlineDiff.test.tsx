@@ -3,6 +3,31 @@ import { buildInlineDiffRows } from "./InlineDiff.tsx";
 import { diffLineArrays } from "./preview/diff.ts";
 
 describe("diffLineArrays & buildInlineDiffRows", () => {
+  it("renders plain native creations, deletions and headerless patches as actual changes", () => {
+    const diff = { path: "x", oldText: null, newText: "", patch: "one\r\n++two\r\n" };
+    expect(buildInlineDiffRows({ ...diff, changeKind: "create" }).rows).toMatchObject([
+      { kind: "add", lineNo: 1, text: "one" },
+      { kind: "add", lineNo: 2, text: "++two" },
+    ]);
+    expect(buildInlineDiffRows({ ...diff, changeKind: "delete" }).rows.every((row) => row.kind === "del")).toBe(true);
+    const clipped = buildInlineDiffRows({ ...diff, patch: "--- a/x\n+++ b/x\n---old\n+++new\n…[diff truncated]" });
+    expect(clipped.truncated).toBe(true);
+    expect(clipped.rows).toMatchObject([
+      { kind: "del", text: "--old" },
+      { kind: "add", text: "++new" },
+    ]);
+  });
+
+  it("keeps CRLF and truncation markers out of native diff lines", () => {
+    const diff = { path: "x", oldText: null, newText: "", changeKind: "create" as const };
+    for (const patch of ["+one\r\n+two\r\n", "@@ -0,0 +1,2 @@\r\n+one\r\n+two\r\n", "+one\n+two\n…[diff truncated]"]) {
+      expect(buildInlineDiffRows({ ...diff, patch }).rows).toMatchObject([
+        { kind: "add", lineNo: 1, text: "one" },
+        { kind: "add", lineNo: 2, text: "two" },
+      ]);
+    }
+  });
+
   it("computes minimal separated hunks for 838-line files with two far-apart edits (no fake red lines)", () => {
     const beforeLines = Array.from({ length: 838 }, (_, i) => `const line_${i + 1} = ${i + 1};`);
     beforeLines[36] = 'import { resolveUserShellEnv } from "./shell-env.ts";';

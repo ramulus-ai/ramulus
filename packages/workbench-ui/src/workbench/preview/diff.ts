@@ -1,6 +1,8 @@
 // Pure unified diff parser: structured hunks, old/new line numbers, addition/deletion counts,
 // intra-line word-diff highlights and side-by-side split alignment.
 
+import { diffLineRanges, splitDiffTextLines } from "@ramulus/core";
+
 export interface DiffSegment {
   text: string;
   changed: boolean;
@@ -41,193 +43,34 @@ export interface LineDiffOp {
   text: string;
 }
 
-const DEFAULT_MAX_MYERS_D = 1024;
+export { splitDiffTextLines };
 
-/** Splits a file snapshot into lines, normalizing CRLF and ignoring one trailing newline. */
-export function splitDiffTextLines(text: string | null): string[] {
-  if (text === null || text === "") return [];
-  return text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
-}
-
-function normalizeDelBeforeAdd(ops: LineDiffOp[]): LineDiffOp[] {
-  const out: LineDiffOp[] = [];
-  let i = 0;
-  while (i < ops.length) {
-    const cur = ops[i];
-    if (!cur) break;
-    if (cur.kind === "equal") {
-      out.push(cur);
-      i++;
-      continue;
-    }
-    const dels: LineDiffOp[] = [];
-    const adds: LineDiffOp[] = [];
-    while (i < ops.length) {
-      const op = ops[i];
-      if (!op || op.kind === "equal") break;
-      if (op.kind === "del") dels.push(op);
-      else adds.push(op);
-      i++;
-    }
-    out.push(...dels, ...adds);
-  }
-  return out;
-}
-
-/**
- * Computes a minimal line-level edit script using common prefix/suffix trimming + compact-trace
- * Myers O((N + M) * D) search. Keeps memory O(D^2) independent of file length so scattered edits
- * in multi-thousand-line files stay exact and sub-millisecond.
- */
+/** Expand only for a visible preview. Collapsed counters use the shared ranges directly. */
 export function diffLineArrays(
   before: readonly string[],
   after: readonly string[],
-  maxEditDistance = DEFAULT_MAX_MYERS_D,
+  maxEditDistance?: number,
 ): LineDiffOp[] {
-  const totalBefore = before.length;
-  const totalAfter = after.length;
-  if (totalBefore === 0 && totalAfter === 0) return [];
-
-  let pre = 0;
-  while (pre < totalBefore && pre < totalAfter && before[pre] === after[pre]) pre++;
-  let suf = 0;
-  while (
-    suf < totalBefore - pre &&
-    suf < totalAfter - pre &&
-    before[totalBefore - 1 - suf] === after[totalAfter - 1 - suf]
-  ) {
-    suf++;
-  }
-
   const out: LineDiffOp[] = [];
-  for (let i = 0; i < pre; i++) {
-    out.push({ kind: "equal", oldLine: i + 1, newLine: i + 1, text: after[i] ?? "" });
-  }
-
-  const n = totalBefore - pre - suf;
-  const m = totalAfter - pre - suf;
-
-  if (n === 0) {
-    for (let j = 0; j < m; j++) {
-      out.push({ kind: "add", oldLine: null, newLine: pre + j + 1, text: after[pre + j] ?? "" });
+  let old = 0;
+  let next = 0;
+  const context = (end: number) => {
+    while (old < end) {
+      out.push({ kind: "equal", oldLine: old + 1, newLine: next + 1, text: before[old] ?? "" });
+      old++;
+      next++;
     }
-  } else if (m === 0) {
-    for (let i = 0; i < n; i++) {
-      out.push({ kind: "del", oldLine: pre + i + 1, newLine: null, text: before[pre + i] ?? "" });
+  };
+  for (const change of diffLineRanges(before, after, maxEditDistance)) {
+    context(change.oldStart);
+    for (; old < change.oldEnd; old++) {
+      out.push({ kind: "del", oldLine: old + 1, newLine: null, text: before[old] ?? "" });
     }
-  } else {
-    const maxD = Math.min(n + m, maxEditDistance);
-    const trace: Int32Array[] = [];
-    let finalD = -1;
-
-    // Compact V storage: at depth d, only diagonals k in [-d, d] are reachable -> index = k + d.
-    const v0 = new Int32Array(1);
-    let x0 = 0;
-    let y0 = 0;
-    while (x0 < n && y0 < m && before[pre + x0] === after[pre + y0]) {
-      x0++;
-      y0++;
-    }
-    v0[0] = x0;
-    trace.push(v0);
-    if (x0 === n && y0 === m) {
-      finalD = 0;
-    }
-
-    for (let d = 1; d <= maxD && finalD === -1; d++) {
-      const prev = trace[d - 1];
-      if (!prev) break;
-      const cur = new Int32Array(2 * d + 1).fill(-1);
-      for (let k = -d; k <= d; k += 2) {
-        const prevIns = k < d ? (prev[k + 1 + d - 1] ?? -1) : -1;
-        const canIns = prevIns >= 0 && prevIns - (k + 1) < m;
-        const prevDel = k > -d ? (prev[k - 1 + d - 1] ?? -1) : -1;
-        const canDel = prevDel >= 0 && prevDel < n;
-        if (!canIns && !canDel) continue;
-
-        let x: number;
-        if (canIns && (!canDel || prevDel < prevIns)) {
-          x = prevIns;
-        } else {
-          x = prevDel + 1;
-        }
-        let y = x - k;
-        while (x < n && y < m && before[pre + x] === after[pre + y]) {
-          x++;
-          y++;
-        }
-        cur[k + d] = x;
-        if (x === n && y === m) {
-          finalD = d;
-          break;
-        }
-      }
-      trace.push(cur);
-    }
-
-    if (finalD !== -1) {
-      const midRev: LineDiffOp[] = [];
-      let x = n;
-      let y = m;
-      for (let d = finalD; d > 0; d--) {
-        const prev = trace[d - 1];
-        if (!prev) break;
-        const k = x - y;
-        const prevIns = k < d ? (prev[k + 1 + d - 1] ?? -1) : -1;
-        const canIns = prevIns >= 0 && prevIns - (k + 1) < m;
-        const prevDel = k > -d ? (prev[k - 1 + d - 1] ?? -1) : -1;
-        const canDel = prevDel >= 0 && prevDel < n;
-        const choseIns = canIns && (!canDel || prevDel < prevIns);
-        const prevK = choseIns ? k + 1 : k - 1;
-        const prevX = choseIns ? prevIns : prevDel;
-        const prevY = prevX - prevK;
-        while (x > prevX && y > prevY) {
-          x--;
-          y--;
-          midRev.push({
-            kind: "equal",
-            oldLine: pre + x + 1,
-            newLine: pre + y + 1,
-            text: after[pre + y] ?? "",
-          });
-        }
-        if (choseIns) {
-          y--;
-          midRev.push({ kind: "add", oldLine: null, newLine: pre + y + 1, text: after[pre + y] ?? "" });
-        } else {
-          x--;
-          midRev.push({ kind: "del", oldLine: pre + x + 1, newLine: null, text: before[pre + x] ?? "" });
-        }
-      }
-      while (x > 0 && y > 0) {
-        x--;
-        y--;
-        midRev.push({
-          kind: "equal",
-          oldLine: pre + x + 1,
-          newLine: pre + y + 1,
-          text: after[pre + y] ?? "",
-        });
-      }
-      midRev.reverse();
-      out.push(...normalizeDelBeforeAdd(midRev));
-    } else {
-      // Bounded fallback only when edit distance itself exceeds maxEditDistance (>1000 changed lines).
-      for (let i = 0; i < n; i++) {
-        out.push({ kind: "del", oldLine: pre + i + 1, newLine: null, text: before[pre + i] ?? "" });
-      }
-      for (let j = 0; j < m; j++) {
-        out.push({ kind: "add", oldLine: null, newLine: pre + j + 1, text: after[pre + j] ?? "" });
-      }
+    for (; next < change.newEnd; next++) {
+      out.push({ kind: "add", oldLine: null, newLine: next + 1, text: after[next] ?? "" });
     }
   }
-
-  for (let s = 0; s < suf; s++) {
-    const oldIdx = totalBefore - suf + s;
-    const newIdx = totalAfter - suf + s;
-    out.push({ kind: "equal", oldLine: oldIdx + 1, newLine: newIdx + 1, text: after[newIdx] ?? "" });
-  }
-
+  context(before.length);
   return out;
 }
 
@@ -289,7 +132,7 @@ function attachInlineDiffs(lines: DiffLine[]) {
 }
 
 export function parseUnifiedDiff(patch: string, maxLines = 5000): ParsedDiff {
-  const rawLines = patch.replace(/\n$/, "").split("\n");
+  const rawLines = splitDiffTextLines(patch);
   const truncated = rawLines.length > maxLines;
   const slice = rawLines.slice(0, maxLines);
 

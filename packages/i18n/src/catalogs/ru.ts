@@ -1387,6 +1387,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "tool.exitCompact": "код {code}",
   "tool.process": "Ход работы",
   "tool.openDiff": "Открыть полный diff",
+  "tool.diffTotals": "Строки, добавленные и удалённые инструментами. Повторные правки учитываются отдельно.",
   "tool.diffTruncated": "Diff обрезан",
   "tool.codemode.label": "Режим кода",
   "tool.codemode.calls": "{n, plural, one {# вызов} few {# вызова} many {# вызовов} other {# вызова}}",

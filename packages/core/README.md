@@ -298,6 +298,8 @@ Terminal replay cursors count UTF-16 units in the original PTY output, including
 
 `ToolOutputChunk.offset` and `nextOffset` are byte positions in the original UTF-8 output. Continue from the exclusive `nextOffset` when `hasMore` is true. The field is optional for compatibility with older Hosts.
 
+Use `computeFileDiffLineStats` for tool-reported additions and deletions. An existing count pair survives preview truncation and compact reads. With snapshots, `splitDiffTextLines` normalizes CRLF and treats a final newline as a terminator. `diffLineRanges` returns ordered, zero-based half-open edits for counts, patch generation and previews. The search falls back to a linear alignment for large rewrites, which can produce a longer edit script.
+
 File and diff links preserve the workspace and optional Host. A file fragment such as `#L18C7-L26` carries the starting line and column and the last line. Artifact links preserve the Companion ID. Encoded spaces, parentheses and non-ASCII characters round-trip as path data.
 
 Unified identifier and markup rules (`identifiers.ts`) define built-in executor IDs, multi-Host `<source>~<encoded>` scoping helpers, Ramulus & Native Session ID parsing/formatting (including `custom:<slug>` executors and colons/slashes), prefixed entity classification, canonical `ramulus://` / `artifact:` URI parsing/formatting, generic `::directive{...}` parsing, fence-safe protocol envelope scanning (`<ramulus-*>`, `<carried_context>`, `<system-reminder>`, `<!-- ramulus:human:start -->`), and single-source plain-text/speech/preview/rich-export degradation. See [Identifiers and references](../../docs/en/architecture/identifiers-and-references.md).

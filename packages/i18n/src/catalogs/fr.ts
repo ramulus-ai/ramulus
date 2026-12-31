@@ -1367,6 +1367,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "tool.exitCompact": "sortie {code}",
   "tool.process": "Processus de travail",
   "tool.openDiff": "Ouvrir le diff complet",
+  "tool.diffTotals": "Lignes ajoutées et supprimées par les outils. Chaque modification est comptée séparément.",
   "tool.diffTruncated": "Diff tronqué",
   "tool.codemode.label": "Mode code",
   "tool.codemode.calls": "{n, plural, one {# appel} other {# appels}}",

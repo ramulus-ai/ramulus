@@ -3,6 +3,7 @@
 // multi-megabyte SQLite items/events and IndexedDB blobs.
 import type { ExecutorInfo, FileDiff, ModelOption } from "./agent-protocol.ts";
 import type { Item, ItemOf } from "./items.ts";
+import { diffLineRanges, splitDiffTextLines } from "./line-diff.ts";
 import type { Agent } from "./model.ts";
 
 /** Small diffs at or below this combined `oldText + newText` length stay inline verbatim. */
@@ -11,8 +12,7 @@ export const INLINE_DIFF_TEXT_MAX_CHARS = 8 * 1024;
 export const MAX_COMPACT_PATCH_CHARS = 48 * 1024;
 /** Context lines preserved above and below each changed hunk when compacting full-file diffs. */
 const COMPACT_DIFF_CONTEXT_LINES = 3;
-/** Maximum Myers edit distance before falling back to a single bounded replacement hunk. */
-const COMPACT_DIFF_MAX_EDIT_DISTANCE = 600;
+const PATCH_TRUNCATION_SUFFIX = "\n…[diff truncated]";
 /** Default per-string cap for persisted `tool_call.input` leaf strings. */
 export const MAX_TOOL_INPUT_STRING_CHARS = 16 * 1024;
 /** Inline thresholds for compact conversation read projections (`?compact=1`). */
@@ -27,263 +27,153 @@ function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).byteLength;
 }
 
-/** Compute added and removed line counts for a `FileDiff` without requiring full Myers diffing. */
-export function computeFileDiffLineStats(diff: FileDiff): { addedLines: number; removedLines: number } {
-  if (typeof diff.addedLines === "number" && typeof diff.removedLines === "number") {
-    return { addedLines: diff.addedLines, removedLines: diff.removedLines };
-  }
-  if (diff.patch && diff.patch.trim().length > 0) {
-    let addedLines = 0;
-    let removedLines = 0;
-    for (const line of diff.patch.split("\n")) {
-      if (line.startsWith("+++") || line.startsWith("---")) continue;
-      if (line.startsWith("+")) addedLines++;
-      else if (line.startsWith("-")) removedLines++;
-    }
-    return { addedLines, removedLines };
-  }
-  if (diff.oldText === null && diff.newText === "") {
-    return { addedLines: 0, removedLines: 0 };
-  }
-  const before = diff.oldText === null ? [] : diff.oldText.split("\n");
-  const after = diff.newText === "" ? [] : diff.newText.split("\n");
-  if (before.length === 0) return { addedLines: after.length, removedLines: 0 };
-  if (after.length === 0) return { addedLines: 0, removedLines: before.length };
-  const pool = new Map<string, number>();
-  for (const line of before) pool.set(line, (pool.get(line) ?? 0) + 1);
+type LineStats = { addedLines: number; removedLines: number };
+
+function storedStats(diff: FileDiff): LineStats | null {
+  const { addedLines, removedLines } = diff;
+  return typeof addedLines === "number" && typeof removedLines === "number" ? { addedLines, removedLines } : null;
+}
+
+function countChanges(changes: ReturnType<typeof diffLineRanges>): LineStats {
   let addedLines = 0;
-  for (const line of after) {
-    const remaining = pool.get(line) ?? 0;
-    if (remaining > 0) pool.set(line, remaining - 1);
-    else addedLines++;
-  }
   let removedLines = 0;
-  for (const remaining of pool.values()) removedLines += remaining;
+  for (const change of changes) {
+    addedLines += change.newEnd - change.newStart;
+    removedLines += change.oldEnd - change.oldStart;
+  }
   return { addedLines, removedLines };
 }
 
-function splitLines(text: string | null | undefined): string[] {
-  if (!text) return [];
-  const normalized = text.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  return lines;
+/** Count physical lines without allocating an array for a large creation or deletion. */
+function lineCount(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; ) {
+    count++;
+    const end = text.indexOf("\n", i);
+    if (end === -1) break;
+    i = end + 1;
+  }
+  return count;
+}
+
+/** Some native create/delete events carry the whole file in the patch field. */
+export function isFileContentPatch(diff: FileDiff): boolean {
+  const { changeKind } = diff;
+  if (!diff.patch || (changeKind !== "create" && changeKind !== "delete")) return false;
+  const patch = diff.patch.endsWith(PATCH_TRUNCATION_SUFFIX)
+    ? diff.patch.slice(0, -PATCH_TRUNCATION_SUFFIX.length)
+    : diff.patch;
+  if (/^(?:GIT binary patch|Binary files .+ differ)\r?$/m.test(patch)) return false;
+  if (
+    /^(?:@@(?: |$)|diff --git |---[ \t].*\r?\n\+\+\+[ \t]|\*\*\* (?:Begin Patch|Add File:|Delete File:)|\\ No newline)/m.test(
+      patch,
+    )
+  )
+    return false;
+  // Also accept headerless, marker-prefixed native patches.
+  return changeKind === "create" ? /(?:^|\n)[^+]/.test(patch) : /(?:^|\n)[^-]/.test(patch);
+}
+
+function patchStats(patch: string): LineStats {
+  let addedLines = 0;
+  let removedLines = 0;
+  let inHunk = false;
+  // Scan without building rows or slicing the text of potentially huge lines.
+  for (let i = 0; i < patch.length; ) {
+    const end = patch.indexOf("\n", i);
+    const next = end === -1 ? patch.length : end + 1;
+    if (patch.startsWith("@@", i)) inHunk = true;
+    else if (patch.startsWith("diff --git ", i)) inHunk = false;
+    else if (
+      !inHunk &&
+      (patch.startsWith("--- ", i) || patch.startsWith("---\t", i)) &&
+      (patch.startsWith("+++ ", next) || patch.startsWith("+++\t", next))
+    ) {
+      // Skip a header pair only outside the hunk. Source lines can start with ++ or --.
+      const secondEnd = patch.indexOf("\n", next);
+      i = secondEnd === -1 ? patch.length : secondEnd + 1;
+      continue;
+    } else if (patch[i] === "+") addedLines++;
+    else if (patch[i] === "-") removedLines++;
+    i = next;
+  }
+  return { addedLines, removedLines };
+}
+
+/** Use complete counts when available, including on projections with omitted or truncated bodies. */
+export function computeFileDiffLineStats(diff: FileDiff): LineStats {
+  const stored = storedStats(diff);
+  if (stored) return stored;
+  const { oldText, newText, patch } = diff;
+  if (patch && isFileContentPatch(diff)) {
+    const count = lineCount(patch) - Number(patch.endsWith(PATCH_TRUNCATION_SUFFIX));
+    return diff.changeKind === "create"
+      ? { addedLines: count, removedLines: 0 }
+      : { addedLines: 0, removedLines: count };
+  }
+  if (patch?.trim()) return patchStats(patch);
+  if (!oldText) return { addedLines: lineCount(newText), removedLines: 0 };
+  if (!newText) return { addedLines: 0, removedLines: lineCount(oldText) };
+  if (oldText === newText) return { addedLines: 0, removedLines: 0 };
+  return countChanges(diffLineRanges(splitDiffTextLines(oldText), splitDiffTextLines(newText)));
 }
 
 function truncatePatch(patch: string, maxChars: number): string {
   if (patch.length <= maxChars) return patch;
-  const suffix = "\n…[diff truncated]";
-  const budget = Math.max(0, maxChars - suffix.length);
+  if (maxChars <= PATCH_TRUNCATION_SUFFIX.length) return PATCH_TRUNCATION_SUFFIX.slice(0, Math.max(0, maxChars));
+  const budget = maxChars - PATCH_TRUNCATION_SUFFIX.length;
   let cut = patch.lastIndexOf("\n", budget);
   if (cut < Math.floor(budget * 0.5)) cut = budget;
-  return `${patch.slice(0, cut)}${suffix}`;
+  return `${patch.slice(0, cut)}${PATCH_TRUNCATION_SUFFIX}`;
 }
 
-interface LineOp {
-  kind: "equal" | "del" | "add";
-  oldLine: number | null;
-  newLine: number | null;
-  text: string;
-}
-
-function computeLineOps(before: readonly string[], after: readonly string[]): LineOp[] {
-  const totalBefore = before.length;
-  const totalAfter = after.length;
-  let pre = 0;
-  const minLen = Math.min(totalBefore, totalAfter);
-  while (pre < minLen && before[pre] === after[pre]) pre++;
-  let suf = 0;
-  while (suf < minLen - pre && before[totalBefore - 1 - suf] === after[totalAfter - 1 - suf]) {
-    suf++;
-  }
-
-  const out: LineOp[] = [];
-  for (let i = 0; i < pre; i++) {
-    out.push({ kind: "equal", oldLine: i + 1, newLine: i + 1, text: before[i] ?? "" });
-  }
-
-  const n = totalBefore - pre - suf;
-  const m = totalAfter - pre - suf;
-
-  if (n === 0) {
-    for (let j = 0; j < m; j++) {
-      out.push({ kind: "add", oldLine: null, newLine: pre + j + 1, text: after[pre + j] ?? "" });
-    }
-  } else if (m === 0) {
-    for (let i = 0; i < n; i++) {
-      out.push({ kind: "del", oldLine: pre + i + 1, newLine: null, text: before[pre + i] ?? "" });
-    }
-  } else {
-    const maxD = Math.min(n + m, COMPACT_DIFF_MAX_EDIT_DISTANCE);
-    const trace: Int32Array[] = [];
-    let finalD = -1;
-
-    let initX = 0;
-    while (initX < n && initX < m && before[pre + initX] === after[pre + initX]) initX++;
-    trace.push(new Int32Array([initX]));
-    if (initX === n && initX === m) finalD = 0;
-
-    for (let d = 1; d <= maxD && finalD === -1; d++) {
-      const prev = trace[d - 1];
-      if (!prev) break;
-      const cur = new Int32Array(2 * d + 1).fill(-1);
-      for (let k = -d; k <= d; k += 2) {
-        const prevIns = k < d ? (prev[k + 1 + d - 1] ?? -1) : -1;
-        const canIns = prevIns >= 0 && prevIns - (k + 1) < m;
-        const prevDel = k > -d ? (prev[k - 1 + d - 1] ?? -1) : -1;
-        const canDel = prevDel >= 0 && prevDel < n;
-        if (!canIns && !canDel) continue;
-
-        let x = canIns && (!canDel || prevDel < prevIns) ? prevIns : prevDel + 1;
-        let y = x - k;
-        while (x < n && y < m && before[pre + x] === after[pre + y]) {
-          x++;
-          y++;
-        }
-        cur[k + d] = x;
-        if (x === n && y === m) {
-          finalD = d;
-          break;
-        }
-      }
-      trace.push(cur);
-    }
-
-    if (finalD !== -1) {
-      const midRev: LineOp[] = [];
-      let x = n;
-      let y = m;
-      for (let d = finalD; d > 0; d--) {
-        const prev = trace[d - 1];
-        if (!prev) break;
-        const k = x - y;
-        const prevIns = k < d ? (prev[k + 1 + d - 1] ?? -1) : -1;
-        const canIns = prevIns >= 0 && prevIns - (k + 1) < m;
-        const prevDel = k > -d ? (prev[k - 1 + d - 1] ?? -1) : -1;
-        const canDel = prevDel >= 0 && prevDel < n;
-        const choseIns = canIns && (!canDel || prevDel < prevIns);
-        const prevK = choseIns ? k + 1 : k - 1;
-        const prevX = choseIns ? prevIns : prevDel;
-        const prevY = prevX - prevK;
-        while (x > prevX && y > prevY) {
-          x--;
-          y--;
-          midRev.push({
-            kind: "equal",
-            oldLine: pre + x + 1,
-            newLine: pre + y + 1,
-            text: after[pre + y] ?? "",
-          });
-        }
-        if (choseIns) {
-          y--;
-          midRev.push({ kind: "add", oldLine: null, newLine: pre + y + 1, text: after[pre + y] ?? "" });
-        } else {
-          x--;
-          midRev.push({ kind: "del", oldLine: pre + x + 1, newLine: null, text: before[pre + x] ?? "" });
-        }
-      }
-      while (x > 0 && y > 0) {
-        x--;
-        y--;
-        midRev.push({
-          kind: "equal",
-          oldLine: pre + x + 1,
-          newLine: pre + y + 1,
-          text: after[pre + y] ?? "",
-        });
-      }
-      midRev.reverse();
-      out.push(...midRev);
-    } else {
-      for (let i = 0; i < n; i++) {
-        out.push({ kind: "del", oldLine: pre + i + 1, newLine: null, text: before[pre + i] ?? "" });
-      }
-      for (let j = 0; j < m; j++) {
-        out.push({ kind: "add", oldLine: null, newLine: pre + j + 1, text: after[pre + j] ?? "" });
-      }
-    }
-  }
-
-  for (let s = 0; s < suf; s++) {
-    const oldIdx = totalBefore - suf + s;
-    const newIdx = totalAfter - suf + s;
-    out.push({ kind: "equal", oldLine: oldIdx + 1, newLine: newIdx + 1, text: after[newIdx] ?? "" });
-  }
-
-  return out;
-}
-
-function buildUnifiedPatch(before: readonly string[], after: readonly string[], maxChars: number): string {
-  const ops = computeLineOps(before, after);
-  const changedIndices: number[] = [];
-  for (let i = 0; i < ops.length; i++) {
-    if (ops[i]?.kind !== "equal") changedIndices.push(i);
-  }
-  if (changedIndices.length === 0) return "";
-
-  const ranges: Array<[number, number]> = [];
-  for (const idx of changedIndices) {
-    const lo = Math.max(0, idx - COMPACT_DIFF_CONTEXT_LINES);
-    const hi = Math.min(ops.length - 1, idx + COMPACT_DIFF_CONTEXT_LINES);
-    const prev = ranges[ranges.length - 1];
-    if (prev && lo <= prev[1] + 1) {
-      prev[1] = Math.max(prev[1], hi);
-    } else {
-      ranges.push([lo, hi]);
-    }
-  }
-
+function buildUnifiedPatch(
+  before: readonly string[],
+  after: readonly string[],
+  changes: ReturnType<typeof diffLineRanges>,
+  maxChars: number,
+): string {
   const lines: string[] = [];
-  let charCount = 0;
-  let truncated = false;
-  for (const [lo, hi] of ranges) {
-    let oldStart = 0;
-    let newStart = 0;
-    let oldCount = 0;
-    let newCount = 0;
-    const body: string[] = [];
-    for (let i = lo; i <= hi; i++) {
-      const op = ops[i];
-      if (!op) continue;
-      if (op.kind === "equal") {
-        if (oldStart === 0 && op.oldLine !== null) oldStart = op.oldLine;
-        if (newStart === 0 && op.newLine !== null) newStart = op.newLine;
-        oldCount++;
-        newCount++;
-        body.push(` ${op.text}`);
-      } else if (op.kind === "del") {
-        if (oldStart === 0 && op.oldLine !== null) oldStart = op.oldLine;
-        oldCount++;
-        body.push(`-${op.text}`);
-      } else {
-        if (newStart === 0 && op.newLine !== null) newStart = op.newLine;
-        newCount++;
-        body.push(`+${op.text}`);
+  let chars = 0;
+  const append = (line: string) => {
+    chars += line.length + 1;
+    if (chars > maxChars) return false;
+    lines.push(line);
+    return true;
+  };
+  const truncated = () => truncatePatch(`${lines.join("\n")}${PATCH_TRUNCATION_SUFFIX}`, maxChars);
+  const context = COMPACT_DIFF_CONTEXT_LINES;
+  // Coalesce nearby changes. Only materialize rows that fit in the preview.
+  for (let i = 0; i < changes.length; ) {
+    const first = changes[i];
+    if (!first) break;
+    let end = i + 1;
+    let last = first;
+    while (end < changes.length) {
+      const next = changes[end];
+      if (!next || next.oldStart - last.oldEnd > 2 * context) break;
+      last = next;
+      end++;
+    }
+    const oldStart = Math.max(0, first.oldStart - context);
+    const newStart = Math.max(0, first.newStart - context);
+    const oldEnd = Math.min(before.length, last.oldEnd + context);
+    const newEnd = Math.min(after.length, last.newEnd + context);
+    const header = `@@ -${before.length ? oldStart + 1 : 0},${oldEnd - oldStart} +${after.length ? newStart + 1 : 0},${newEnd - newStart} @@`;
+    if (!append(header)) return truncated();
+    let old = oldStart;
+    for (; i < end; i++) {
+      const change = changes[i];
+      if (!change) continue;
+      while (old < change.oldStart) if (!append(` ${before[old++]}`)) return truncated();
+      while (old < change.oldEnd) if (!append(`-${before[old++]}`)) return truncated();
+      for (let j = change.newStart; j < change.newEnd; j++) {
+        if (!append(`+${after[j]}`)) return truncated();
       }
     }
-    if (oldStart === 0) oldStart = oldCount === 0 ? 0 : 1;
-    if (newStart === 0) newStart = newCount === 0 ? 0 : 1;
-    const header = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
-    if (charCount + header.length + 1 > maxChars) {
-      truncated = true;
-      break;
-    }
-    lines.push(header);
-    charCount += header.length + 1;
-    for (const row of body) {
-      if (charCount + row.length + 1 > maxChars) {
-        truncated = true;
-        break;
-      }
-      lines.push(row);
-      charCount += row.length + 1;
-    }
-    if (truncated) break;
+    while (old < oldEnd) if (!append(` ${before[old++]}`)) return truncated();
   }
-
-  const joined = lines.join("\n");
-  return truncated ? `${joined}\n…[diff truncated]` : joined;
+  return lines.join("\n");
 }
 
 /**
@@ -297,7 +187,7 @@ export function compactFileDiff(diff: FileDiff, opts?: { inlineMaxChars?: number
   const oldLen = diff.oldText?.length ?? 0;
   const newLen = diff.newText.length;
 
-  if (diff.patch && diff.patch.trim().length > 0) {
+  if (diff.patch && (diff.patch.trim() || isFileContentPatch(diff))) {
     const nextPatch = truncatePatch(diff.patch, maxPatch);
     if (oldLen + newLen <= inlineMax && nextPatch === diff.patch) return diff;
     return {
@@ -305,6 +195,7 @@ export function compactFileDiff(diff: FileDiff, opts?: { inlineMaxChars?: number
       oldText: null,
       newText: "",
       patch: nextPatch,
+      ...computeFileDiffLineStats(diff),
     };
   }
 
@@ -318,43 +209,13 @@ export function compactFileDiff(diff: FileDiff, opts?: { inlineMaxChars?: number
     };
   }
 
-  const before = splitLines(diff.oldText);
-  const after = splitLines(diff.newText);
-  let patch: string;
-  if (diff.oldText === null) {
-    const header = `@@ -0,0 +1,${after.length} @@`;
-    const body = [header];
-    let chars = header.length + 1;
-    let cut = false;
-    for (const line of after) {
-      if (chars + line.length + 2 > maxPatch) {
-        cut = true;
-        break;
-      }
-      body.push(`+${line}`);
-      chars += line.length + 2;
-    }
-    patch = cut ? `${body.join("\n")}\n…[diff truncated]` : body.join("\n");
-  } else if (diff.newText === "") {
-    const header = `@@ -1,${before.length} +0,0 @@`;
-    const body = [header];
-    let chars = header.length + 1;
-    let cut = false;
-    for (const line of before) {
-      if (chars + line.length + 2 > maxPatch) {
-        cut = true;
-        break;
-      }
-      body.push(`-${line}`);
-      chars += line.length + 2;
-    }
-    patch = cut ? `${body.join("\n")}\n…[diff truncated]` : body.join("\n");
-  } else {
-    patch = buildUnifiedPatch(before, after, maxPatch);
-  }
+  const before = splitDiffTextLines(diff.oldText);
+  const after = splitDiffTextLines(diff.newText);
+  const changes = diffLineRanges(before, after);
+  const patch = buildUnifiedPatch(before, after, changes, maxPatch);
+  const stats = storedStats(diff) ?? countChanges(changes);
 
   const inferredKind = diff.changeKind ?? (diff.oldText === null ? "create" : diff.newText === "" ? "delete" : "edit");
-  const stats = computeFileDiffLineStats(diff);
 
   return {
     path: diff.path,

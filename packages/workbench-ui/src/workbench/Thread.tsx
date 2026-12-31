@@ -106,7 +106,6 @@ import {
 import { isCodemodeToolCall } from "./model/codemode.ts";
 import {
   buildEntries,
-  diffCounts,
   type Entry,
   entryKey,
   formatToolInput,
@@ -115,6 +114,7 @@ import {
   planProgress,
   sameEntry,
   shouldShowTurnStatus,
+  sumDiffCounts,
   type ToolCallItem,
   tailLines,
   textExcerpt,
@@ -534,11 +534,12 @@ function stripLeadingVerb(title: string, verb: string): string {
 
 /** Inline diff summary chips shared by ProcessGroup headers. */
 function WorkBadges({ stats }: { stats: WorkStats }) {
+  const t = useT();
   const hasDiff = stats.diffStats.add > 0 || stats.diffStats.del > 0;
   if (!hasDiff) return null;
   return (
     <span className="work-badges">
-      <span className="diffn work-diff">
+      <span className="diffn work-diff" title={t("tool.diffTotals")}>
         {stats.diffStats.add > 0 ? <span className="p">+{stats.diffStats.add}</span> : null}
         {stats.diffStats.del > 0 ? <span className="m">−{stats.diffStats.del}</span> : null}
       </span>
@@ -1269,17 +1270,7 @@ const DiffRow = memo(function DiffRow({
     Boolean(open && detailOmitted && actions.loadItemDetail),
     actions.loadItemDetail,
   );
-  const counts = useMemo(() => {
-    const list = allDiffs && allDiffs.length > 1 ? allDiffs : [diff];
-    let add = 0;
-    let del = 0;
-    for (const d of list) {
-      const c = diffCounts(d);
-      add += c.add;
-      del += c.del;
-    }
-    return { add, del };
-  }, [allDiffs, diff]);
+  const counts = sumDiffCounts(allDiffs?.length ? allDiffs : [diff]);
   const resolvedTarget = useMemo(
     () => resolveToolPathTarget(diff.path, diff.external, actions.agent.workspaceId, workspaces),
     [actions.agent.workspaceId, diff.external, diff.path, workspaces],
@@ -1817,9 +1808,9 @@ const ToolRowBody = memo(function ToolRowBody({
         {argPreview ? <span className="tool-arg ell">{argPreview}</span> : null}
         {background}
         {running ? (
-          <Elapsed since={item.createdAt} cls="tm run" />
+          <Elapsed since={item.createdAt} cls="tool-status run" />
         ) : (
-          <span className={`tm ${failed ? "bad" : ""}`}>
+          <span className={`tool-status${failed ? " bad" : ""}`}>
             {failed
               ? item.exitCode !== null
                 ? t("tool.exitCompact", { code: item.exitCode })
@@ -2429,7 +2420,8 @@ function ProcessGroup({
       })()
     : "";
   const isPureReasoning = e.reasoningCount === e.steps.length;
-  const countsDigest = formatWorkCounts(t, e.stats);
+  const countsDigest =
+    formatWorkCounts(t, e.stats) || (e.stats.stepCount ? t("live.stepsDone", { n: e.stats.stepCount }) : "");
   const workDigest = [countsDigest, planDigest].filter(Boolean).join(" · ");
   let primaryTitle: string;
   let secondaryDigest: string;
@@ -2989,7 +2981,7 @@ function Live({
   reconnecting?: boolean;
 }) {
   const t = useT();
-  const a = useSettledActivity(e.activity);
+  const a = useSettledActivity(e.activity, "thread");
   const showReconnect = useDelayedPending(reconnecting, LIVE_MIN_DWELL_MS);
   // Keep an already visible command with its settled verb through short gaps.
   // Its own group still controls disclosure, even after the next call arrives.
@@ -3076,7 +3068,8 @@ function Live({
     ariaLabel: verbLabel,
     render: (ctx) => (actions ? <LiveActivityHoverPeek entry={e} actions={actions} ctx={ctx} /> : null),
   });
-  const hasStats = !replying && !showReconnect && e.stats.stepCount > 0;
+  // Progress messages can stream between calls. The counters belong to the entire turn.
+  const hasStats = !showReconnect && e.stats.stepCount > 0;
   const hasDiff = e.stats.diffStats.add > 0 || e.stats.diffStats.del > 0;
 
   return (
@@ -3102,7 +3095,7 @@ function Live({
         <span className="live-digest" aria-hidden="true">
           <span>{t("live.stepsDone", { n: e.stats.stepCount })}</span>
           {hasDiff ? (
-            <span className="diffn">
+            <span className="diffn" title={t("tool.diffTotals")}>
               {e.stats.diffStats.add > 0 ? <span className="p">+{e.stats.diffStats.add}</span> : null}
               {e.stats.diffStats.del > 0 ? <span className="m">−{e.stats.diffStats.del}</span> : null}
             </span>
@@ -3110,7 +3103,7 @@ function Live({
           <span className="live-digest-sep">·</span>
         </span>
       ) : null}
-      {replying || showReconnect ? null : <Elapsed since={e.startedAt} cls="el" />}
+      {showReconnect ? null : <Elapsed since={e.startedAt} cls="el" />}
     </div>
   );
 }
