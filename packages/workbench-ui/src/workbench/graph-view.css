@@ -302,6 +302,10 @@
 .graph-canvas.is-animating {
   transition: transform 340ms var(--ease-expo);
 }
+/* Reflow with the spokes rather than sliding cards through the coordinator. */
+.graph-canvas.is-hub {
+  --graph-reflow: 0ms;
+}
 
 /* Soft botanical atmosphere glow anchored softly behind root coordinator */
 .graph-origin-aura {
@@ -371,6 +375,10 @@
   stroke-width: 1.4;
   opacity: 0.52;
 }
+.graph-edge.is-spoke {
+  stroke: color-mix(in oklab, var(--text) 34%, var(--surface));
+  stroke-width: 1.65;
+}
 .graph-edge.is-crit {
   stroke: var(--brand-accent);
   stroke-width: 2.35;
@@ -389,6 +397,11 @@
 }
 .graph-edge.is-dim {
   opacity: 0.16;
+}
+/* Overlapping paths should still read as one quiet line when tracing a sibling. */
+.graph-edge.is-spoke.is-dim {
+  stroke: color-mix(in oklab, var(--text) 10%, var(--surface));
+  opacity: 1;
 }
 
 /* Keep the arrow and dependency dashes static. Only the small signal moves. */
@@ -435,8 +448,8 @@
     opacity 200ms var(--ease-standard),
     border-color 200ms var(--ease-standard),
     color 200ms var(--ease-standard),
-    left 340ms var(--ease-expo),
-    top 340ms var(--ease-expo);
+    left var(--graph-reflow, 340ms) var(--ease-expo),
+    top var(--graph-reflow, 340ms) var(--ease-expo);
 }
 .graph-edge-pill .i {
   width: 11px;
@@ -477,8 +490,8 @@
   animation: graph-node-in 300ms var(--ease-expo) backwards;
   animation-delay: calc(var(--wave-i, 0) * 42ms);
   transition:
-    left 340ms var(--ease-expo),
-    top 340ms var(--ease-expo),
+    left var(--graph-reflow, 340ms) var(--ease-expo),
+    top var(--graph-reflow, 340ms) var(--ease-expo),
     transform var(--motion-feedback) var(--ease-standard),
     border-color var(--motion-surface) var(--ease-standard),
     background var(--motion-surface) var(--ease-standard),
@@ -503,6 +516,23 @@
     inset 0 1px 0 var(--glass-rim),
     0 2px 10px -2px color-mix(in oklab, var(--brand-accent) 12%, transparent),
     var(--elevation-raised);
+}
+.graph-canvas.is-hub .graph-node.is-root {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--brand-accent) 13%, var(--raised)),
+    color-mix(in oklab, var(--brand-accent) 5%, var(--raised))
+  );
+  outline: 5px solid color-mix(in oklab, var(--brand-accent) 8%, transparent);
+  outline-offset: 2px;
+}
+.graph-canvas.is-hub .graph-node.is-root .graph-node-title {
+  font-size: var(--text-body);
+  font-weight: 650;
+}
+.graph-canvas.is-hub .graph-root-tag {
+  color: var(--raised);
+  background: var(--brand-accent);
 }
 .graph-node[data-tone="run"] {
   border-color: color-mix(in oklab, var(--brand-accent) 32%, var(--border));
@@ -570,6 +600,8 @@
 /* Tactile circular connection ports — whisper-quiet at rest, blooming gracefully on approach or connect */
 .graph-port {
   position: absolute;
+  translate: -50% -50%;
+  transform: scale(0.75);
   width: 8px;
   height: 8px;
   border-radius: var(--radius-round);
@@ -584,43 +616,32 @@
     background var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard);
 }
-.graph-stage[data-orient="lr"] .graph-port.is-in {
-  left: -4.5px;
+.graph-port[data-side="left"] {
+  left: -1px;
   top: 50%;
-  transform: translateY(-50%) scale(0.75);
 }
-.graph-stage[data-orient="lr"] .graph-port.is-out {
-  right: -4.5px;
+.graph-port[data-side="right"] {
+  left: calc(100% + 1px);
   top: 50%;
-  transform: translateY(-50%) scale(0.75);
 }
-.graph-stage[data-orient="tb"] .graph-port.is-in {
-  top: -4.5px;
+.graph-port[data-side="top"] {
+  top: -1px;
   left: 50%;
-  transform: translateX(-50%) scale(0.75);
 }
-.graph-stage[data-orient="tb"] .graph-port.is-out {
-  bottom: -4.5px;
+.graph-port[data-side="bottom"] {
+  top: calc(100% + 1px);
   left: 50%;
-  transform: translateX(-50%) scale(0.75);
+}
+.graph-port.is-hub-port {
+  opacity: 1;
+  border-color: color-mix(in oklab, var(--brand-accent) 64%, var(--border));
 }
 .graph-node.is-selected .graph-port,
 .graph-node.is-hovered .graph-port,
 .graph-port.is-target,
 .graph-port.is-dragging-port {
   opacity: 1;
-}
-.graph-stage[data-orient="lr"] .graph-node.is-selected .graph-port,
-.graph-stage[data-orient="lr"] .graph-node.is-hovered .graph-port,
-.graph-stage[data-orient="lr"] .graph-port.is-target,
-.graph-stage[data-orient="lr"] .graph-port.is-dragging-port {
-  transform: translateY(-50%) scale(1);
-}
-.graph-stage[data-orient="tb"] .graph-node.is-selected .graph-port,
-.graph-stage[data-orient="tb"] .graph-node.is-hovered .graph-port,
-.graph-stage[data-orient="tb"] .graph-port.is-target,
-.graph-stage[data-orient="tb"] .graph-port.is-dragging-port {
-  transform: translateX(-50%) scale(1);
+  transform: scale(1);
 }
 .graph-node.is-selected .graph-port,
 .graph-node.is-hovered .graph-port {
@@ -758,6 +779,16 @@
   font-size: var(--text-micro);
   line-height: 1.3;
   flex-shrink: 1;
+}
+/* At overview scale use the report row's space for the task, state and branch.
+   The outer dimensions stay fixed so zooming never moves the branch ports. */
+.graph-canvas.is-hub[data-overview] .graph-node .graph-node-title {
+  font-size: calc((var(--text-heading) + var(--text-title)) / 2);
+}
+.graph-canvas[data-overview] .graph-node-subline .orch-pill,
+.graph-canvas[data-overview] .graph-node-meta .orch-chip,
+.graph-canvas[data-overview] .graph-root-tag {
+  font-size: var(--text-meta);
 }
 .graph-root-tag {
   display: inline-flex;
@@ -1992,12 +2023,6 @@
     box-shadow: 0 0 0 4.5px color-mix(in oklab, var(--brand-accent) 30%, transparent);
   }
 }
-.graph-stage[data-orient="lr"] .graph-port.is-connectable.is-out {
-  right: -6px;
-}
-.graph-stage[data-orient="tb"] .graph-port.is-connectable.is-out {
-  bottom: -6px;
-}
 .graph-port.is-dragging-port {
   background: var(--brand-accent);
   border-color: var(--raised);
@@ -2035,12 +2060,6 @@
   background: var(--status-accepted);
   border-color: var(--raised);
   box-shadow: 0 0 0 4px color-mix(in oklab, var(--status-accepted) 30%, transparent);
-}
-.graph-stage[data-orient="lr"] .graph-port.is-in.is-target {
-  left: -5.5px;
-}
-.graph-stage[data-orient="tb"] .graph-port.is-in.is-target {
-  top: -5.5px;
 }
 
 /* Live rubber-band connection Bézier wire */
@@ -2085,8 +2104,8 @@
     background var(--motion-feedback) var(--ease-standard),
     border-color var(--motion-feedback) var(--ease-standard),
     color var(--motion-feedback) var(--ease-standard),
-    left 340ms var(--ease-expo),
-    top 340ms var(--ease-expo);
+    left var(--graph-reflow, 340ms) var(--ease-expo),
+    top var(--graph-reflow, 340ms) var(--ease-expo);
 }
 .graph-edge-unlink-pill .i {
   width: 11px;
