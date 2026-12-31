@@ -4521,14 +4521,13 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "host.deferredScheduled": "Planifié — le Host local redémarrera une fois les Agents actifs terminés",
   "host.deferredCancelled": "Redémarrage planifié à l’inactivité annulé",
   "host.deferredSkipped": "Aucun redémarrage planifié — le Host local est déjà à jour ou en pause pour cette version.",
-  "host.autoUpgrade": "Mettre à niveau automatiquement le Host local lorsqu’il est inactif",
+  "host.autoUpgrade": "Mise à jour automatique en cas d’inactivité",
   "host.autoUpgradeDesc":
     "Passer à la version plus récente déjà installée une fois les agents et les tâches de fond terminés.",
   "host.silentPatches": "Télécharger automatiquement les correctifs de Host",
   "host.silentPatchesDesc":
     "Installe les correctifs vérifiés au repos. Le mode manuel ou la mise en pause des mises à jour bloque le téléchargement automatique.",
-  "host.autoUpgradeFailed":
-    "La mise à niveau automatique ne s’est pas terminée : {reason}. Vous pouvez réessayer manuellement ci-dessous.",
+  "host.autoUpgradeFailed": "La mise à niveau automatique ne s’est pas terminée : {reason}.",
   "host.autoUpgradeDismissed":
     "La mise à niveau automatique est suspendue pour cette version après l’annulation de l’attente. Redémarrez manuellement quand vous le souhaitez.",
   "host.impactCoverage": "Couverture de l’impact · Partielle",
@@ -4545,7 +4544,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "host.home": "Répertoire principal",
   "host.chipBlocked": "Récupération requise",
   "host.chipPortBusy": "Port {port} occupé",
-  "host.diag.title": "Diagnostic rapide et récupération",
+  "host.refreshStatus": "Actualiser l’état",
+  "host.diag.title": "Diagnostic",
   "host.diag.troubleshoot": "Diagnostiquer",
   "host.diag.recheck": "Revérifier",
   "host.diag.checking": "Vérification…",
@@ -4894,8 +4894,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "set.providers.lead": "Comptes de modèles et clés API.",
   "set.providers.later": "Les Agents externes utilisent leurs propres connexions ou les identifiants partagés du Host.",
   "set.providers.openAgents": "Voir les Agents externes",
-  "set.host.lead":
-    "Gérez le service Host local, les connexions distantes et l’accès réseau. Les tâches continuent de s’exécuter hors connexion.",
+  "set.host.lead": "Vos tâches continuent de s’exécuter sur le Host après la déconnexion.",
   "set.host.manageAgents": "Gérer dans Agents",
   "set.host.service": "Host",
   "set.host.serviceSub": "{kind} · version {version}",

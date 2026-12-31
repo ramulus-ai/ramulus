@@ -4498,14 +4498,13 @@ export const es: Record<keyof typeof zhCN, string> = {
   "host.deferredCancelled": "Se canceló el reinicio programado al quedar inactivo",
   "host.deferredSkipped":
     "No hay reinicio programado — el Host local ya está actualizado o en pausa para esta compilación.",
-  "host.autoUpgrade": "Actualizar automáticamente el Host local al quedar inactivo",
+  "host.autoUpgrade": "Actualizar automáticamente al quedar inactivo",
   "host.autoUpgradeDesc":
     "Usar la versión más reciente instalada cuando terminen los agentes y las tareas en segundo plano.",
   "host.silentPatches": "Descargar parches de Host automáticamente",
   "host.silentPatchesDesc":
     "Instala correcciones verificadas durante la inactividad. El modo manual y las actualizaciones en pausa impiden la descarga automática.",
-  "host.autoUpgradeFailed":
-    "La actualización automática no se completó: {reason}. Puedes reintentarlo manualmente abajo.",
+  "host.autoUpgradeFailed": "La actualización automática no se completó: {reason}.",
   "host.autoUpgradeDismissed":
     "La actualización automática está en pausa para esta compilación tras cancelar la espera. Reinicia manualmente cuando quieras.",
   "host.impactCoverage": "Cobertura de impacto · Parcial",
@@ -4522,7 +4521,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "host.home": "Directorio base",
   "host.chipBlocked": "Requiere recuperación",
   "host.chipPortBusy": "Puerto {port} ocupado",
-  "host.diag.title": "Diagnóstico rápido y recuperación",
+  "host.refreshStatus": "Actualizar estado",
+  "host.diag.title": "Diagnóstico",
   "host.diag.troubleshoot": "Diagnosticar",
   "host.diag.recheck": "Volver a comprobar",
   "host.diag.checking": "Comprobando…",
@@ -4870,8 +4870,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "set.providers.lead": "Cuentas de modelos y claves de API.",
   "set.providers.later": "Los Agentes externos usan sus propios inicios de sesión o credenciales compartidas del Host.",
   "set.providers.openAgents": "Ver Agentes externos",
-  "set.host.lead":
-    "Gestiona el servicio de Host local, las conexiones remotas y el acceso de red. Las tareas siguen ejecutándose al desconectarse.",
+  "set.host.lead": "Si te desconectas, tus tareas siguen ejecutándose en el Host.",
   "set.host.manageAgents": "Gestionar en Agentes",
   "set.host.service": "Host",
   "set.host.serviceSub": "{kind} · versión {version}",

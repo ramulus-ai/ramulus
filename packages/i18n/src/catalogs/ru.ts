@@ -4316,13 +4316,13 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "host.deferredCancelled": "Запланированный перезапуск при простое отменён",
   "host.deferredSkipped":
     "Перезапуск не запланирован — локальный Host уже актуален или автообновление приостановлено для этой сборки.",
-  "host.autoUpgrade": "Автообновлять локальный Host при простое",
+  "host.autoUpgrade": "Автообновление при простое",
   "host.autoUpgradeDesc":
     "Переключаться на новую установленную версию после завершения работы агентов и фоновых задач.",
   "host.silentPatches": "Скачивать исправления Host автоматически",
   "host.silentPatchesDesc":
     "Проверенные исправления устанавливаются во время простоя. При ручном режиме и приостановке обновлений автоматическая загрузка отключена.",
-  "host.autoUpgradeFailed": "Автоматическое обновление не завершилось: {reason}. Вы можете повторить вручную ниже.",
+  "host.autoUpgradeFailed": "Автоматическое обновление не завершилось: {reason}.",
   "host.autoUpgradeDismissed":
     "Автообновление для этой сборки приостановлено после отмены ожидания. Перезапустите вручную, когда будете готовы.",
   "host.impactCoverage": "Охват влияния · Частичный",
@@ -4338,7 +4338,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "host.home": "Домашний каталог",
   "host.chipBlocked": "Требуется восстановление",
   "host.chipPortBusy": "Порт {port} занят",
-  "host.diag.title": "Быстрая диагностика и восстановление",
+  "host.refreshStatus": "Обновить статус",
+  "host.diag.title": "Диагностика",
   "host.diag.troubleshoot": "Диагностика",
   "host.diag.recheck": "Проверить снова",
   "host.diag.checking": "Проверка…",
@@ -4682,8 +4683,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "set.providers.lead": "Аккаунты моделей и ключи API.",
   "set.providers.later": "Внешние агенты используют собственный вход или общие учётные данные Host.",
   "set.providers.openAgents": "Посмотреть внешних агентов",
-  "set.host.lead":
-    "Управление локальной службой Host, удалёнными подключениями и сетевым доступом. Задачи продолжают выполняться при отключении.",
+  "set.host.lead": "После отключения задачи продолжают выполняться на Host.",
   "set.host.manageAgents": "Управлять в разделе «Агенты»",
   "set.host.service": "Host",
   "set.host.serviceSub": "{kind} · версия {version}",

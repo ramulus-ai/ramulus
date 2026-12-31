@@ -4502,14 +4502,13 @@ export const de: Record<keyof typeof zhCN, string> = {
   "host.deferredScheduled": "Geplant – lokaler Host startet neu, sobald aktive Agenten fertig sind",
   "host.deferredCancelled": "Geplanter Leerlauf-Neustart abgebrochen",
   "host.deferredSkipped": "Kein Neustart geplant – der lokale Host ist bereits aktuell oder für diesen Build pausiert.",
-  "host.autoUpgrade": "Lokalen Host bei Leerlauf automatisch aktualisieren",
+  "host.autoUpgrade": "Automatische Updates im Leerlauf",
   "host.autoUpgradeDesc":
     "Nach Abschluss aller Agenten und Hintergrundaufgaben zu neueren installierten Versionen wechseln.",
   "host.silentPatches": "Host-Patches automatisch herunterladen",
   "host.silentPatchesDesc":
     "Geprüfte Korrekturen im Leerlauf installieren. Im manuellen Modus oder bei pausierten Updates erfolgt kein automatischer Download.",
-  "host.autoUpgradeFailed":
-    "Automatisches Upgrade nicht abgeschlossen: {reason}. Du kannst es unten manuell erneut versuchen.",
+  "host.autoUpgradeFailed": "Automatisches Upgrade nicht abgeschlossen: {reason}.",
   "host.autoUpgradeDismissed":
     "Nach dem Abbrechen des Wartens ist das automatische Upgrade für diesen Build pausiert. Starte manuell neu, sobald es passt.",
   "host.impactCoverage": "Auswirkungserfassung · Teilweise",
@@ -4526,7 +4525,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "host.home": "Home-Verzeichnis",
   "host.chipBlocked": "Wiederherstellung nötig",
   "host.chipPortBusy": "Port {port} belegt",
-  "host.diag.title": "Schnelldiagnose & Wiederherstellung",
+  "host.refreshStatus": "Status aktualisieren",
+  "host.diag.title": "Diagnose",
   "host.diag.troubleshoot": "Diagnose",
   "host.diag.recheck": "Erneut prüfen",
   "host.diag.checking": "Wird geprüft…",
@@ -4879,8 +4879,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "set.providers.lead": "Modellkonten und API-Schlüssel.",
   "set.providers.later": "Externe Agents nutzen ihre eigenen Anmeldungen oder geteilte Host-Zugangsdaten.",
   "set.providers.openAgents": "Externe Agents ansehen",
-  "set.host.lead":
-    "Verwalte den lokalen Host-Dienst, Remote-Verbindungen und den Netzwerkzugriff. Aufgaben laufen bei getrennter Verbindung weiter.",
+  "set.host.lead": "Deine Aufgaben laufen auf dem Host weiter, wenn du die Verbindung trennst.",
   "set.host.manageAgents": "Unter „Agents“ verwalten",
   "set.host.service": "Host",
   "set.host.serviceSub": "{kind} · Version {version}",
