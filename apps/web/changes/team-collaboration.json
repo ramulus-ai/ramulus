@@ -1,5 +1,5 @@
 {
   "level": "quiet",
-  "en": "In Nightly, use Settings → Teams to try shared Hosts with a self-hosted team service. Open shared conversations and files beside personal tabs, see who started a conversation or sent a message, and manage access per Host.",
-  "zh-CN": "在 Nightly 的「设置 → 团队」中，可通过自托管团队服务试用共享 Host。共享对话和文件可与个人标签并排查看，列表和气泡显示创建者和发言人，支持按 Host 管理权限。"
+  "en": "Try self-hosted Teams in Nightly. Manage access per Host in Settings and open shared conversations and files alongside personal tabs.",
+  "zh-CN": "Nightly 支持试用自托管团队。在设置中按 Host 管理权限，在工作台并排打开共享对话、文件和个人标签。"
 }

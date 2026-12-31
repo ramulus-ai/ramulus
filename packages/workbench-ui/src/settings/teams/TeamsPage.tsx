@@ -349,7 +349,7 @@ function TeamSettings({ account }: { account: CloudAccountSnapshot }) {
               onClick={(event) => {
                 const pick = (id?: string) => {
                   if (id === team?.teamId) return;
-                  run(async () => {
+                  void run(async () => {
                     await select(login, id);
                     setPickedHost("");
                     setTab("hosts");
@@ -592,7 +592,7 @@ function TeamSettings({ account }: { account: CloudAccountSnapshot }) {
               busy={busy}
               login={(url, key) => {
                 setCloudState("idle");
-                run(async () => {
+                void run(async () => {
                   const service = createTeamServiceClient(url, key);
                   const list = await service.list();
                   await select({ issuer: url, service, list }, list.teams[0]?.teamId);

@@ -310,8 +310,8 @@ import { createWorkspaceLocalAssetResolver, GenuiConflictError, GenuiValidationE
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
 import { studioFor, studioResponse } from "./studio/service.ts";
 import { StudioStore } from "./studio/store.ts";
-import { teamRoutes } from "./teams/host.ts";
 import { TeamFault } from "./teams/proofs.ts";
+import { teamRoutes } from "./teams/routes.ts";
 import { createStreamingVoiceWsHandler, StreamingVoiceCoordinator } from "./voice/streaming-stt.ts";
 import { VoiceError } from "./voice/stt-manager.ts";
 import {
