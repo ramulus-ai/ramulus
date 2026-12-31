@@ -31,7 +31,7 @@ import { buildConnectionGuidance, useConnectionOverview } from "../host/use-conn
 import { useLocalHostControl } from "../host/use-local-host.ts";
 import { runCommand, useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { BrandEmblem, ExecLogo, Icon } from "../icons.tsx";
+import { ExecLogo, Icon } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import { updateComposerMemory, useComposerMemory } from "../model/host-composer-memory.ts";
 import { permissionHostKey, useHostPermissionPrefs } from "../model/host-permission-settings.ts";
@@ -72,6 +72,7 @@ import {
   DraftWorktreeFields,
   type DraftWorktreeState,
 } from "./DraftTargetPickers.tsx";
+import { DraftWelcome } from "./DraftWelcome.tsx";
 import { agentKey, wsAndRest } from "./keys.ts";
 import { preloadConversation } from "./lazy-surfaces.ts";
 import {
@@ -816,22 +817,6 @@ export function NewAgentDraft({
     })
     .slice(0, 2);
 
-  const mascotEl = (
-    <div className="newwrap-mascot">
-      <span className="ramulus" aria-hidden="true">
-        <BrandEmblem size={isMobileHub ? 32 : 34} variant="hero" />
-      </span>
-    </div>
-  );
-
-  const headingEl = (
-    <h2>
-      {t("draft.headPre")}
-      <b>{where}</b>
-      {t("draft.headPost")}
-    </h2>
-  );
-
   const zeroReadyCard =
     executors.length > 0 && !hasReadyExecutor ? (
       <section className="zero-agent-card" aria-label={t("agents.store.zeroReadyTitle")}>
@@ -920,8 +905,7 @@ export function NewAgentDraft({
 
   const welcome = openingPrompt ? null : (
     <>
-      {mascotEl}
-      {headingEl}
+      <DraftWelcome where={where} compact={isMobileHub} />
       <DraftTargetBar
         project={project}
         workspace={ws}
@@ -1708,8 +1692,7 @@ export function NewAgentDraft({
           ) : (
             <div className="mob-create-body">
               <div className="mob-create-hero">
-                {mascotEl}
-                {headingEl}
+                <DraftWelcome where={where} compact={isMobileHub} />
               </div>
               {zeroReadyCard}
               <fieldset className="mob-create-quick" aria-label={t("mobile.create.quickActions")}>

@@ -213,9 +213,12 @@ import {
   SystemDoctorRoutes,
   studioCameraLimits,
   TailscaleServeEnableInput,
+  TEAM_ENDPOINT,
+  TEAM_SHARING,
   TERMINAL_INPUT_MAX_LENGTH,
   TERMINAL_WS_PING_PACKET,
   TERMINAL_WS_PONG_PACKET,
+  TeamSharingInput,
   TerminalActivityState,
   tailscaleRoutePayload,
   UpdateDeviceGrant,
@@ -330,6 +333,8 @@ import { createWorkspaceLocalAssetResolver, GenuiConflictError, GenuiValidationE
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
 import { studioFor, studioResponse } from "./studio/service.ts";
 import { StudioStore } from "./studio/store.ts";
+import { TeamFault } from "./teams/proofs.ts";
+import { teamRoutes } from "./teams/routes.ts";
 import { createStreamingVoiceWsHandler, StreamingVoiceCoordinator } from "./voice/streaming-stt.ts";
 import { VoiceError } from "./voice/stt-manager.ts";
 import {
@@ -629,6 +634,7 @@ function isPublicInvitePairingRoute(path: string): boolean {
 }
 
 function isOperatorOnlyRoute(path: string, method?: string): boolean {
+  if (path === TEAM_SHARING) return true;
   if (isPublicInvitePairingRoute(path)) return false;
   if (path === ConnectivityRoutes.remoteAccess && method === "PUT") return true;
   if (path === ConnectivityRoutes.relayProvision && method === "POST") return true;
@@ -1789,7 +1795,11 @@ export function createApp(
     };
   };
 
+  // Team devices can reach only this projection. Never accept personal credentials as fallback.
+  if (!agentSocket && !relay) app.route(TEAM_ENDPOINT, teamRoutes(host.team));
   app.use("/api/*", async (c, next) => {
+    if (c.req.header("DPoP") || /^DPoP /i.test(c.req.header("authorization") ?? ""))
+      return fail(c, 401, "unauthorized", "Invalid team route");
     const maintenance = c.req.path === HOST_MAINTENANCE_PATH;
     const operatorOnly = isOperatorOnlyRoute(c.req.path, c.req.method);
     const softwareRoute = isSoftwareRoute(c.req.path);
@@ -2478,6 +2488,19 @@ export function createApp(
     isLoopback(c) &&
     !c.get("access")?.externalPrincipal &&
     ["local-operator", "browser"].includes(c.get("access")?.actorKind ?? "");
+  app.get(TEAM_SHARING, (c) =>
+    localManager(c) ? c.json(host.team.policy.status()) : fail(c, 403, "forbidden", "Local operator required"),
+  );
+  app.put(TEAM_SHARING, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    if (!localManager(c)) return fail(c, 403, "forbidden", "Local operator required");
+    const input = TeamSharingInput.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Invalid sharing settings");
+    try {
+      return c.json(await host.team.policy.configure(input.data));
+    } catch (e) {
+      return e instanceof TeamFault ? c.json({ code: e.message }, e.status) : c.json({ code: "team_unavailable" }, 503);
+    }
+  });
   const managementError = (c: Context, error: unknown) => {
     if (error instanceof ManagementError) {
       if (error.status === 429) c.header("Retry-After", "60");

@@ -48,6 +48,7 @@ const NotificationsPage = settingsPage(() =>
 const DataPage = settingsPage(() => import("./DataPage.tsx").then((m) => ({ default: m.DataPage })));
 
 const hostSettingsPages = settingsModule(() => import("./HostSettingsPages.tsx"));
+const TeamsPage = settingsPage(() => import("./teams/TeamsPage.tsx"));
 const HostPage = hostSettingsPages.pick("HostPage");
 const Peers = hostSettingsPages.pick("Peers");
 
@@ -92,6 +93,7 @@ const PAGE_PRELOADERS: Record<PageId, () => Promise<void>> = {
   voice: VoiceSettingsPage.preload,
   computer: ComputerPage.preload,
   host: hostSettingsPages.preload,
+  teams: TeamsPage.preload,
   peers: hostSettingsPages.preload,
   systemPermissions: SystemPermissionsPage.preload,
   data: DataPage.preload,
@@ -170,6 +172,8 @@ export function SettingsPage({
       return <VoiceSettingsPage hostKey={hostKey} setHostKey={setHostKey} onNavigate={onNavigate} />;
     case "computer":
       return <ComputerPage hostKey={hostKey} setHostKey={setHostKey} />;
+    case "teams":
+      return <TeamsPage />;
     case "host":
       return <HostPage target={target} onConsumeTarget={onConsumeTarget} />;
     case "peers":

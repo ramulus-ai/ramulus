@@ -91,6 +91,14 @@ import { agentKey } from "./keys.ts";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
 import { formatCompactDuration, formatHumanDuration, formatWorkCounts, noteLabel, verbKey } from "./labels.ts";
 import {
+  AnswerActions,
+  AssistantMessage,
+  CopyButton,
+  LiveActivity,
+  MessageBubble,
+  TurnFooter,
+} from "./MessageParts.tsx";
+import {
   approvalGuidanceKey,
   approvalReason,
   approvalSummary,
@@ -124,9 +132,8 @@ import {
 import type { ThreadTasks } from "./model/native-tasks.ts";
 import { toolOutputPage } from "./model/tool-output.ts";
 import { PlanChecklist } from "./PlanDock.tsx";
-import { hasRichUserMarkdown, UserMessageContent } from "./UserMessageContent.tsx";
+import { hasRichUserMarkdown } from "./UserMessageContent.tsx";
 import { useItemDetailHydration } from "./use-item-detail-hydration.ts";
-import { useMessageTap } from "./use-message-tap.ts";
 
 const orchestrationCardsMod = lazyModule(() => import("./OrchestrationCards.tsx"));
 const AgentReportCard = orchestrationCardsMod.pick("AgentReportCard", null);
@@ -493,46 +500,6 @@ function useFindAwareOpen(
   return [open, toggle];
 }
 
-/** Copy icon button that smoothly morphs into a spring checkmark on click for instant feedback. */
-function CopyButton({ text, label, onCopy }: { text: string; label: string; onCopy: (text: string) => void }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-    },
-    [],
-  );
-
-  return (
-    <button
-      type="button"
-      className="ibtn copy-btn"
-      data-copied={copied ? "true" : undefined}
-      data-tip={label}
-      aria-label={label}
-      onClick={(e) => {
-        e.stopPropagation();
-        onCopy(text);
-        setCopied(true);
-        if (timerRef.current !== null) clearTimeout(timerRef.current);
-        timerRef.current = setTimeout(() => {
-          timerRef.current = null;
-          setCopied(false);
-        }, 1500);
-      }}
-    >
-      <span className="copy-ic is-copy" aria-hidden="true">
-        <Icon name="copy" />
-      </span>
-      <span className="copy-ic is-check" aria-hidden="true">
-        <Icon name="check" />
-      </span>
-    </button>
-  );
-}
-
 function clock(t: ReturnType<typeof useT>, ts: number): string {
   const d = new Date(ts);
   const now = new Date();
@@ -822,8 +789,6 @@ function UserBubble({
     return index < 0 ? { sources: imageSources, index: clickedIndex } : { sources, index };
   };
 
-  const tap = useMessageTap(() => setActsOpen((v) => !v));
-
   if (e.turnOrigin === "auto_resume") {
     return (
       <div
@@ -936,31 +901,23 @@ function UserBubble({
       ) : (
         <>
           {e.item.text ? (
-            /* biome-ignore lint/a11y/useKeyWithClickEvents: reveals touch action bar when hovering is unavailable */
-            /* biome-ignore lint/a11y/noStaticElementInteractions: bubble tap toggles touch action bar without hijacking inner controls */
-            <div
-              className="bubble"
-              data-rich={hasRichMd && !rawMode ? "true" : undefined}
-              onPointerDown={tap.onPointerDown}
-              onClick={tap.onRelease}
-            >
-              <UserMessageContent
-                text={e.item.text}
-                mentions={e.item.mentions}
-                rawMode={rawMode}
-                goalCaption="none"
-                forceExpanded={findState === "active" || findState === "match"}
-                workspaceId={actions.agent?.workspaceId}
-                workspacePath={actions.agent?.workspacePath}
-                workspaces={actions.workspaces}
-                knownFiles={actions.knownFiles}
-                onOpenFile={actions.openFile}
-                onOpenAgent={actions.openAgent}
-                onOpenWorkspace={actions.openWorkspace}
-                onLink={actions.onLink}
-                onCopy={actions.copy}
-              />
-            </div>
+            <MessageBubble
+              rich={hasRichMd && !rawMode}
+              onToggleActions={() => setActsOpen((v) => !v)}
+              text={e.item.text}
+              mentions={e.item.mentions}
+              rawMode={rawMode}
+              forceExpanded={findState === "active" || findState === "match"}
+              workspaceId={actions.agent?.workspaceId}
+              workspacePath={actions.agent?.workspacePath}
+              workspaces={actions.workspaces}
+              knownFiles={actions.knownFiles}
+              onOpenFile={actions.openFile}
+              onOpenAgent={actions.openAgent}
+              onOpenWorkspace={actions.openWorkspace}
+              onLink={actions.onLink}
+              onCopy={actions.copy}
+            />
           ) : null}
           {imageSources.length > 0 || materialChips.length > 0 ? (
             <div className="message-materials">
@@ -3136,17 +3093,14 @@ function Live({
       aria-label={ariaLabel}
       {...liveHoverProps}
     >
-      <span className="live-mark">
-        <span key={phaseIcon} className="live-glyph">
-          <ThreadIcon kind={phaseIcon} live={!waiting} />
-        </span>
-      </span>
-      <span className="live-activity">
-        <b key={phaseIcon}>
-          <ActivityLabel active={!waiting && !replying && !e.optimistic}>{verbLabel}</ActivityLabel>
-        </b>
-        {detailText ? <span className={`live-detail${detailMono ? " mono" : ""}`}>{detailText}</span> : null}
-      </span>
+      <LiveActivity
+        phaseIcon={phaseIcon}
+        waiting={waiting}
+        active={!waiting && !replying && !e.optimistic}
+        verbLabel={verbLabel}
+        detailText={detailText}
+        detailMono={detailMono}
+      />
       {hasStats ? (
         <span className="live-digest" aria-hidden="true">
           <span>{t("live.stepsDone", { n: e.stats.stepCount })}</span>
@@ -3988,16 +3942,14 @@ const ProseEntryBody = memo(function ProseEntryBody({
   }, [api.host?.client, api.overlays, speechId, e.item.text, t]);
 
   return (
-    <div
-      className="m prose"
+    <AssistantMessage
       ref={followLines ? followReplyLines : undefined}
-      data-msg-turn-id={e.item.turnId}
+      turnId={e.item.turnId}
       data-msg-entry-id={e.id}
-      data-msg-role="assistant"
       data-find-entry={e.id}
       data-find-hit={findState}
-      data-has-foot={e.foot ? "true" : undefined}
-      data-streaming={e.item.streaming ? "true" : undefined}
+      hasFoot={!!e.foot}
+      streaming={e.item.streaming}
       data-stream-start={fresh && wasStreamingRef.current && !e.foot ? "true" : undefined}
       data-fresh={fresh && !wasStreamingRef.current ? "true" : undefined}
       data-forking-turn={forkingTurn ? "true" : undefined}
@@ -4027,13 +3979,8 @@ const ProseEntryBody = memo(function ProseEntryBody({
         </Suspense>
       ) : null}
       {e.foot ? (
-        <div
-          className="turn-foot"
-          data-latest={e.foot.latest ? "true" : undefined}
-          data-fresh-foot={fresh || (e.foot.latest && wasStreamingRef.current) ? "true" : undefined}
-        >
-          <fieldset className="msg-acts" aria-label={t("msg.answerActions")}>
-            <CopyButton text={e.item.text} label={t("msg.copyAnswer")} onCopy={actions.copyRich ?? actions.copy} />
+        <TurnFooter latest={e.foot.latest} fresh={fresh || (e.foot.latest && wasStreamingRef.current)}>
+          <AnswerActions text={e.item.text} onCopy={actions.copyRich ?? actions.copy}>
             {ttsEnabled ? (
               <button
                 type="button"
@@ -4087,7 +4034,7 @@ const ProseEntryBody = memo(function ProseEntryBody({
                 </button>
               )
             ) : null}
-          </fieldset>
+          </AnswerActions>
           {completedGoal ? (
             <button
               type="button"
@@ -4116,9 +4063,9 @@ const ProseEntryBody = memo(function ProseEntryBody({
           {!e.foot.suppressStatus ? (
             <TurnStatus status={e.foot.status} message={e.foot.message} interruptionKind={e.foot.interruptionKind} />
           ) : null}
-        </div>
+        </TurnFooter>
       ) : null}
-    </div>
+    </AssistantMessage>
   );
 });
 

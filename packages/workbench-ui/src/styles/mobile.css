@@ -2074,6 +2074,7 @@ button.mob-title-btn:active {
 .mob-tree-project {
   min-width: 0;
 }
+.mob-tree-project-actions,
 .mob-tree-project-head,
 .mob-tree-label,
 .mob-tree-head {
@@ -2110,6 +2111,7 @@ button.mob-title-btn:active {
   padding-inline-end: 5px;
   background: color-mix(in oklab, var(--text) 2%, transparent);
 }
+.mob-tree-project-actions .mob-ibtn,
 .mob-tree-head .mob-ibtn {
   min-width: 40px;
   min-height: 40px;

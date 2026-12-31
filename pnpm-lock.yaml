@@ -234,6 +234,9 @@ catalogs:
     intl-messageformat:
       specifier: 12.2.1
       version: 12.2.1
+    jose:
+      specifier: 6.3.1
+      version: 6.3.1
     jsqr:
       specifier: 1.4.0
       version: 1.4.0
@@ -507,6 +510,9 @@ importers:
       hono:
         specifier: 'catalog:'
         version: 4.13.26
+      jose:
+        specifier: 'catalog:'
+        version: 6.3.1
       mammoth:
         specifier: 'catalog:'
         version: 1.13.0
@@ -764,6 +770,9 @@ importers:
       '@ramulus/relay-transport':
         specifier: workspace:*
         version: link:../relay-transport
+      jose:
+        specifier: 'catalog:'
+        version: 6.3.1
       zod:
         specifier: 'catalog:'
         version: 4.6.7
@@ -3866,6 +3875,9 @@ packages:
   jiti@2.7.0:
     resolution: {integrity: sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ==}
     hasBin: true
+
+  jose@6.3.1:
+    resolution: {integrity: sha512-mk93iX+xGxYGLrE4ClUZQ7ejfBIr6BO8ZZJ0/sFHlMAA1lJJRkVTN1eOOf+OWHvX6d0yEAixxyPOE7P6oZhOEg==}
 
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
@@ -8101,6 +8113,8 @@ snapshots:
   it-stream-types@2.0.4: {}
 
   jiti@2.7.0: {}
+
+  jose@6.3.1: {}
 
   js-tokens@4.0.0: {}
 

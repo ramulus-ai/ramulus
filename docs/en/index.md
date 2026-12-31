@@ -26,6 +26,7 @@
 - [Source organization](architecture/source-organization.md) — every app and package
 - [Clients](architecture/clients.md) — Desktop, Mobile, Web/H5 and CLI over one contract
 - [Remote access and trusted devices](architecture/remote-device-access.md) — device grants, previews, passkeys and revocation
+- [Open-source team collaboration](architecture/teams.md) — centralized team access, multi-Host collaboration and local execution · [Protocol and acceptance](architecture/team-protocol.md)
 - [Local drafts and recovery](architecture/retire-draft-sync.md) — local editing, offline delivery and upgrades
 - [Host stability, upgrades and recovery](architecture/host-continuity.md) — proposal for outage prevention, guided recovery, multi-Host handoff and safe database migrations
 - [Host execution layer and process continuity](architecture/host-execution-layer.md) — atomic IPC endpoint ownership, independent PTY Execution Holder, multi-Host/remote/multi-OS execution boundaries, and Phase 2/3 roadmap

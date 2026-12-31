@@ -136,6 +136,8 @@ import { SidebarAgentList } from "./SidebarAgentList.tsx";
 import { SidebarAgentRow } from "./SidebarAgentRow.tsx";
 import { PreviewStat, SidebarPreviewRow } from "./SidebarPreviewRow.tsx";
 import { SidebarWorkspaceRow } from "./SidebarWorkspaceRow.tsx";
+import { canStartThread, useTeamSource } from "./teams/sessions.ts";
+import { useTeamTree } from "./teams/TeamTree.tsx";
 import { useSettledRecentTimestamps } from "./use-settled-recent.ts";
 import { useSidebarScroll } from "./use-sidebar-scroll.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
@@ -286,6 +288,9 @@ function useLocationLabels(filter: string, labels: ReturnType<typeof useHostLabe
 
 export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
   const api = useShell();
+  const current = useUi((s) => (s.dest === "workbench" ? activeKey(api.group(s)) : null));
+  const source = useTeamSource(current);
+  const blocked = !!current?.startsWith("team:") && !canStartThread(source, current);
   const t = useT();
   const agents = useVisibleStableAgents();
   const projects = useVisibleHostTree((s) => s.projects);
@@ -394,7 +399,15 @@ export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
         onChange={(v) => api.ui.getState().set((s) => ({ filter: { ...s.filter, workbench: v } }))}
       />
       <div className="sb-create">
-        <button type="button" className="act act-primary" onClick={() => api.actions.newAgent()}>
+        <button
+          type="button"
+          className="act act-primary"
+          disabled={blocked}
+          title={
+            blocked ? t(source?.session?.view.level === "read" ? "team.readHint" : "team.disconnected") : undefined
+          }
+          onClick={() => api.actions.newAgent()}
+        >
           <span className="act-ic" aria-hidden="true">
             <Icon name="edit" />
           </span>
@@ -1672,7 +1685,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
   function isOpen(id: string, dflt = !threads || !id.startsWith("a:")) {
     const key = prefix + id;
     const saved = filtering ? (filtered?.open[key] ?? true) : (open[key] ?? dflt);
-    const project = id.startsWith("p:") || id.startsWith("cp:");
+    const project = id.startsWith("p:") || id.startsWith("cp:") || (id.startsWith("team:") && id.endsWith("::"));
     // Threads list conversations directly under projects. Only Worktrees keeps active paths visible.
     if (folds) {
       if (folds[id] !== undefined) return folds[id];
@@ -1684,6 +1697,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
   const onSelectedPath = (agent: Agent) => agentKey(agent.id) === current || foldView.expanded.has(`a:${agent.id}`);
   const onlySelection = (id: string) => folded && foldView.expanded.has(id) && folds?.[id] === undefined;
 
+  const shared = useTeamTree({ mobile: false, query: q, status, isOpen, onToggle: toggle });
   const renderHead = (projectNodes?: string[]) => {
     const groups = threads ? (projectNodes ?? visibleProjects.map(({ project }) => `p:${project.id}`)) : [];
     if (threads && standaloneUnboundSessions.length) groups.push("host-sessions");
@@ -1750,13 +1764,14 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
       return (
         <>
           {renderHead()}
-          <WaitingForProjects />
+          {shared ?? <WaitingForProjects />}
         </>
       );
     }
     return (
       <>
         {renderHead()}
+        {shared}
         {hasRemoteHost && hostSources
           ? hostSources
               .filter((src) => src.enabled && src.connection !== "live")
@@ -1767,7 +1782,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                 </div>
               ))
           : null}
-        {hasLiveSource ? (
+        {hasLiveSource && !shared ? (
           <SidebarEmptyCard
             art="workspace"
             title={t("wb.emptyProjects")}
@@ -3374,6 +3389,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
               : undefined,
           )}
           {reconcileBanner}
+          {shared}
           {/* biome-ignore lint/a11y/noStaticElementInteractions: clears drag drop indicators when pointer exits sidebar */}
           <div
             className="sb-wb-tree"
@@ -3514,7 +3530,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
             ))}
             {unboundHostSessionsSection}
           </div>
-          {filtering && !visibleProjects.length && !visibleUnboundSessions.length ? (
+          {filtering && !shared && !visibleProjects.length && !visibleUnboundSessions.length ? (
             <SidebarEmptyCard
               art={q ? "search" : "filter"}
               title={q ? t("wb.noMatch", { q }) : t("wb.noStatusMatch")}
@@ -3549,6 +3565,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
       <>
         {renderHead()}
         {reconcileBanner}
+        {shared}
         {/* biome-ignore lint/a11y/noStaticElementInteractions: clears drag drop indicators when pointer exits sidebar */}
         <div
           className="sb-wb-tree"
@@ -3582,7 +3599,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
           })}
           {unboundHostSessionsSection}
         </div>
-        {filtering && !visibleProjects.length && !visibleUnboundSessions.length ? (
+        {filtering && !shared && !visibleProjects.length && !visibleUnboundSessions.length ? (
           <SidebarEmptyCard
             art={q ? "search" : "filter"}
             title={q ? t("wb.noMatch", { q }) : t("wb.noStatusMatch")}
@@ -3605,6 +3622,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     <>
       {renderHead()}
       {reconcileBanner}
+      {shared}
       {/* biome-ignore lint/a11y/noStaticElementInteractions: clears drag drop indicators when pointer exits sidebar */}
       <div
         className="sb-wb-tree"
@@ -3623,7 +3641,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
         </FlipList>
         {unboundHostSessionsSection}
       </div>
-      {filtering && !visibleProjects.length && !visibleUnboundSessions.length ? (
+      {filtering && !shared && !visibleProjects.length && !visibleUnboundSessions.length ? (
         <SidebarEmptyCard
           art={q ? "search" : "filter"}
           title={q ? t("wb.noMatch", { q }) : t("wb.noStatusMatch")}

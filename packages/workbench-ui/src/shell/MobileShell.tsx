@@ -5,6 +5,7 @@
 // - Streamlined Mobile Workbench Hub (workspace scope sheet, calm quick-rail, segmented status filter, interactive sort)
 // - Draggable two-detent Inspector Bottom Sheet (half ↔ full)
 // - Clean 3-slot Detail header with Open-Tabs Bottom Sheet (no desktop split/group jargon)
+
 import { type ConnectionStatus, type HostSourceSummary, newCommandId } from "@ramulus/client";
 import {
   type Agent,
@@ -128,13 +129,16 @@ import {
   type RuntimeSessionView,
 } from "../workbench/model/runtime-sessions.ts";
 import { useWorktreeDiscovery } from "../workbench/model/worktree-telemetry.ts";
+import { useTeamTree } from "../workbench/teams/TeamTree.tsx";
 import { useAuthorizedSubmission } from "../workbench/use-draft-submission.ts";
 import { useSettledRecentTimestamps } from "../workbench/use-settled-recent.ts";
 import { useSidebarScroll } from "../workbench/use-sidebar-scroll.ts";
 import type { ShellApi } from "./api.ts";
 import { useCssZoom, useShell, useStageSplitCapability } from "./context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "./environment.ts";
+import { InspectorTitle, rtabOf } from "./InspectorTabs.tsx";
 import { keyboardVisible, useKeyboardValue } from "./keyboard.ts";
+import { MobileConversationRow } from "./MobileConversationRow.tsx";
 import { MobileWorktrees } from "./MobileWorktrees.tsx";
 import { SubagentList } from "./SubagentList.tsx";
 import { parseTabKeyMention, useTouchDragLongPress } from "./touch-drag.ts";
@@ -195,11 +199,6 @@ import { MOBILE_CREATE_TARGET, mobileHubCoversStage, mobileTopBarFloats, PLAN_DE
 import { ThemeSwatches } from "./ThemeSwatches.tsx";
 
 export { MOBILE_CREATE_TARGET, mobileHubCoversStage, mobileTopBarFloats, PLAN_DESTS };
-
-function rtabOf(dest: DestDef, stored: string | undefined): string {
-  const tabs = dest.right?.tabs ?? [];
-  return tabs.find((x) => x.id === stored)?.id ?? tabs[0]?.id ?? "";
-}
 
 // A retry must sit beside the Workspace or Agent button, never inside its tap target.
 function MobileHostRetry({ source, name }: { source: HostSourceSummary; name: string }) {
@@ -1294,7 +1293,8 @@ function MobileDetailTitle({
   const title = tabKey ? info.title : t("shell.emptyPane");
   const labels = useHostLabels();
   const draftWs = useUi((s) => (tabKey.startsWith("new:") ? s.comp[tabKey]?.workspaceId : undefined));
-  const wsId = useHostTree((s) => draftWs ?? tabs.wsOf?.(tabKey, s, api.ui.getState())) ?? api.ui.getState().ws;
+  const targetWs = useHostTree((s) => draftWs ?? tabs.wsOf?.(tabKey, s, api.ui.getState()));
+  const wsId = info.location ? null : (targetWs ?? api.ui.getState().ws);
   const ws = useHostTree((s) => s.workspaces.find((w) => w.id === wsId));
   const projectId = tabKey.startsWith("project:") ? tabKey.slice(8) : null;
   const tabProject = useHostTree((s) => (projectId ? s.projects.find((p) => p.id === projectId) : undefined));
@@ -1325,15 +1325,19 @@ function MobileDetailTitle({
     return companions.find((p) => p.companionId === s.primaryCompanionId) ?? companions[0];
   });
   const showSubBranch = Boolean(!isProjectTab && ws?.branch && !sameCrumbName(ws.name, ws.branch));
-  const sub = isCompanionDest
-    ? [tabCompanion?.name, tabCount > 1 ? t("mobile.openTabsHint", { n: tabCount }) : null].filter(Boolean).join(" · ")
-    : [
-        isProjectTab || !ws ? null : labels.workspace(ws),
-        showSubBranch ? ws?.branch : null,
-        tabCount > 1 ? t("mobile.openTabsHint", { n: tabCount }) : null,
-      ]
-        .filter(Boolean)
-        .join(" · ");
+  const sub =
+    info.location ??
+    (isCompanionDest
+      ? [tabCompanion?.name, tabCount > 1 ? t("mobile.openTabsHint", { n: tabCount }) : null]
+          .filter(Boolean)
+          .join(" · ")
+      : [
+          isProjectTab || !ws ? null : labels.workspace(ws),
+          showSubBranch ? ws?.branch : null,
+          tabCount > 1 ? t("mobile.openTabsHint", { n: tabCount }) : null,
+        ]
+          .filter(Boolean)
+          .join(" · "));
   const showDetailHost = Boolean(
     !isCompanionDest && wsSource && !wsSource.local && hostSourceCount >= 2 && !labels.personal(tabProject, wsSource),
   );
@@ -1395,7 +1399,7 @@ function MobileDetailTitle({
           </span>
         ) : null}
       </span>
-      {connectionLabel === undefined && !showDetailHost && wsConn !== "live" ? (
+      {!info.location && connectionLabel === undefined && !showDetailHost && wsConn !== "live" ? (
         <span className="mob-title-conn-dot" data-conn={wsConn} aria-hidden="true" />
       ) : null}
       <Icon name="down" cls="sm" />
@@ -1598,11 +1602,11 @@ function MobileTabRow({
     keyType(tabKey) === "agent" ? s.agents.find((a) => a.id === keyArg(tabKey)) : undefined,
   );
   const archiveWhy = useHostTree((s) => (agent ? archiveBlockReason(t, agent, s) : false));
-  const agentSub = useMemo(() => {
-    if (!agent) return null;
+  const subtitle = useMemo(() => {
+    if (!agent) return info.location;
     const display = agentForList(agent);
     return label.state(display);
-  }, [agent, label]);
+  }, [agent, label, info.location]);
   const agentTone = agent
     ? agent.attention
       ? "att"
@@ -1765,7 +1769,7 @@ function MobileTabRow({
               <span className="mob-tab-title ell">{info.title}</span>
               {current ? <span className="mob-tab-cur-pill">{t("mobile.activeTab")}</span> : null}
             </span>
-            {agentSub ? <span className={`mob-tab-sub ell${agentTone ? ` ${agentTone}` : ""}`}>{agentSub}</span> : null}
+            {subtitle ? <span className={`mob-tab-sub ell${agentTone ? ` ${agentTone}` : ""}`}>{subtitle}</span> : null}
           </span>
         </button>
         <div className="mob-tab-acts">
@@ -2383,9 +2387,17 @@ const MobileAgentCard = memo(function MobileAgentCard({
         onContextMenu={(e) => openPointerMenu(e, openAgentMenu)}
       >
         <div className="mob-agent-card-head">
-          <button
-            type="button"
-            className="mob-agent-main"
+          <MobileConversationRow
+            mark={
+              <AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />
+            }
+            label={
+              <>
+                {agent.pinned ? <Icon name="pin" cls="xs" /> : null}
+                <span>{agent.title}</span>
+              </>
+            }
+            time={formatRelativeShort(agent.updatedAt, locale)}
             onKeyDown={(e) => openKeyboardMenu(e, openAgentMenu)}
             onPointerDown={(e) => {
               if (!agent.archived && e.button === 0 && !e.ctrlKey && !api.host.getState().conversations[agent.id]) {
@@ -2401,60 +2413,46 @@ const MobileAgentCard = memo(function MobileAgentCard({
               api.openTab(agentKey(agent.id), { dest: "workbench" });
             }}
           >
-            <span className="mob-agent-mark">
-              <AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />
-            </span>
-            <span className="mob-agent-copy">
-              <span className="mob-agent-top">
-                <b className="mob-agent-title">
-                  {agent.pinned ? <Icon name="pin" cls="xs" /> : null}
-                  <span>{agent.title}</span>
-                </b>
-                <time className="num">{formatRelativeShort(agent.updatedAt, locale)}</time>
-              </span>
-              <span className="mob-agent-meta">
-                <span className={`mob-pill ${statusCls}`}>{label.state(displayAgent)}</span>
-                {ownedSessions && ownedSessions.length > 0
-                  ? (() => {
-                      const sum = summarizeOwnedSessions(ownedSessions);
-                      const toneCls = sum.error ? " is-err" : sum.attention ? " is-att" : "";
-                      return (
-                        <span className={`mob-agent-sess-badges${toneCls}`}>
-                          {sum.terminals > 0 ? (
-                            <span className="mob-agent-sess-badge num">
-                              <Icon name="term" cls="xs" />
-                              <span>{sum.terminals}</span>
-                            </span>
-                          ) : null}
-                          {sum.browsers > 0 ? (
-                            <span className="mob-agent-sess-badge num">
-                              <Icon name="globe" cls="xs" />
-                              <span>{sum.browsers}</span>
-                            </span>
-                          ) : null}
-                          {sum.computers > 0 ? (
-                            <span className="mob-agent-sess-badge num">
-                              <Icon name="monitor" cls="xs" />
-                              <span>{sum.computers}</span>
-                            </span>
-                          ) : null}
+            <span className={`mob-pill ${statusCls}`}>{label.state(displayAgent)}</span>
+            {ownedSessions && ownedSessions.length > 0
+              ? (() => {
+                  const sum = summarizeOwnedSessions(ownedSessions);
+                  const toneCls = sum.error ? " is-err" : sum.attention ? " is-att" : "";
+                  return (
+                    <span className={`mob-agent-sess-badges${toneCls}`}>
+                      {sum.terminals > 0 ? (
+                        <span className="mob-agent-sess-badge num">
+                          <Icon name="term" cls="xs" />
+                          <span>{sum.terminals}</span>
                         </span>
-                      );
-                    })()
-                  : null}
-                {hostName ? <MobileHostLabel name={hostName} status={hostStatus} /> : null}
-                {wsName ? (
-                  <span className="mob-ws-cap ell">
-                    {ws ? <WorkspaceAvatar workspace={ws} size="xs" /> : null}
-                    <span className="ell">
-                      {wsName}
-                      {wsBranch ? ` · ${wsBranch}` : ""}
+                      ) : null}
+                      {sum.browsers > 0 ? (
+                        <span className="mob-agent-sess-badge num">
+                          <Icon name="globe" cls="xs" />
+                          <span>{sum.browsers}</span>
+                        </span>
+                      ) : null}
+                      {sum.computers > 0 ? (
+                        <span className="mob-agent-sess-badge num">
+                          <Icon name="monitor" cls="xs" />
+                          <span>{sum.computers}</span>
+                        </span>
+                      ) : null}
                     </span>
-                  </span>
-                ) : null}
+                  );
+                })()
+              : null}
+            {hostName ? <MobileHostLabel name={hostName} status={hostStatus} /> : null}
+            {wsName ? (
+              <span className="mob-ws-cap ell">
+                {ws ? <WorkspaceAvatar workspace={ws} size="xs" /> : null}
+                <span className="ell">
+                  {wsName}
+                  {wsBranch ? ` · ${wsBranch}` : ""}
+                </span>
               </span>
-            </span>
-          </button>
+            ) : null}
+          </MobileConversationRow>
           {hostName && wsSource && hostStatus !== "live" ? <MobileHostRetry source={wsSource} name={hostName} /> : null}
         </div>
 
@@ -2690,7 +2688,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const view = useUi(workbenchView);
   const tree = view === "worktrees";
   // Filters reveal matching rows without overwriting the folds in the full tree.
-  const savedOpen = useUi((s) => (tree && status === "all" ? s.open : null));
+  const savedOpen = useUi((s) => (status === "all" ? s.open : null));
   const [filteredOpen, setFilteredOpen] = useState<Record<string, boolean>>({});
   const disclosures = tree ? (savedOpen ?? filteredOpen) : null;
   const sortKey = tree ? "wbSort" : "threadSort";
@@ -2853,7 +2851,20 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     { id: "done", label: t("wb.status.done"), count: byStatus.done.length },
   ];
 
-  const isNoHostEmpty = conn.phase === "no_host" && rootAgents.length === 0;
+  const toggleGroup = (key: string) => {
+    const toggle = (open: Record<string, boolean>) => ({ ...open, [key]: open[key] === false });
+    if (status === "all") api.ui.getState().set((s) => ({ open: toggle(s.open) }));
+    else setFilteredOpen(toggle);
+  };
+  const shared = useTeamTree({
+    mobile: true,
+    status,
+    query: "",
+    isOpen: (key) => (savedOpen ?? filteredOpen)[key] !== false,
+    onToggle: toggleGroup,
+  });
+  const teamRows = mobileScopeAll ? shared : null;
+  const isNoHostEmpty = !teamRows && conn.phase === "no_host" && rootAgents.length === 0;
   const isDemoActive = Boolean(api.platform.demoMode?.active);
   const showWelcomeBanner = !onboarded && !welcomeDismissed && !isNoHostEmpty && !isDemoActive;
   const showFab = !isNoHostEmpty && (workspaces.length > 0 || !conn.isDegraded);
@@ -3341,6 +3352,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                   {showArchived ? <span className="mob-sort-dot" aria-hidden="true" /> : null}
                 </button>
               </div>
+              {teamRows}
               {disclosures &&
               mobileScopeAll &&
               railWorkspaces.length > 0 &&
@@ -3351,17 +3363,13 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                   displayWorktrees={displayWorktrees}
                   filtering={status !== "all"}
                   open={disclosures}
-                  onToggle={(key) => {
-                    const toggle = (open: Record<string, boolean>) => ({ ...open, [key]: open[key] === false });
-                    if (status === "all") api.ui.getState().set((s) => ({ open: toggle(s.open) }));
-                    else setFilteredOpen(toggle);
-                  }}
+                  onToggle={toggleGroup}
                   onCreate={startInWorkspace}
                   renderCard={renderCard}
                 />
               ) : visible.length ? (
                 <div className="mob-card-list">{visible.map(renderCard)}</div>
-              ) : (
+              ) : teamRows ? null : (
                 <EmptyState
                   surface="stage"
                   scene={status !== "all" ? "search" : "stage"}
@@ -4196,7 +4204,7 @@ export function MobileInspectorSheet({
   const right = dest.right;
   const activeTab = right ? rtabOf(dest, rtabStored) : "";
   const tabsThumb = useSlidingThumb<HTMLDivElement>(activeTab, {
-    active: Boolean(right && open),
+    active: open && (right?.tabs.length ?? 0) > 1,
     measureDeps: `${dest.id}:${right?.tabs.length ?? 0}`,
   });
 
@@ -4209,23 +4217,27 @@ export function MobileInspectorSheet({
 
   const header = (
     <div className="mob-insp-head" style={{ flex: 1, minWidth: 0, padding: 0, borderBottom: 0 }}>
-      <div ref={tabsThumb.trackRef} className="mob-insp-tabs" data-inspector={dest.id} role="tablist">
-        <span ref={tabsThumb.thumbRef} className="mob-insp-thumb" aria-hidden="true" />
-        {right.tabs.map((tab) => (
-          <MobileRightTabButton
-            key={`${dest.id}:${tab.id}`}
-            dest={dest}
-            tab={tab}
-            pressed={tab.id === activeTab}
-            buttonRef={tabsThumb.setItemRef(tab.id)}
-            onClick={() => {
-              tab.preload?.();
-              triggerHaptic(api.platform, api.ui, "selection");
-              api.setRtab(tab.id);
-            }}
-          />
-        ))}
-      </div>
+      {right.tabs.length <= 1 ? (
+        <InspectorTitle tab={right.tabs[0]} />
+      ) : (
+        <div ref={tabsThumb.trackRef} className="mob-insp-tabs" data-inspector={dest.id} role="tablist">
+          <span ref={tabsThumb.thumbRef} className="mob-insp-thumb" aria-hidden="true" />
+          {right.tabs.map((tab) => (
+            <MobileRightTabButton
+              key={`${dest.id}:${tab.id}`}
+              dest={dest}
+              tab={tab}
+              pressed={tab.id === activeTab}
+              buttonRef={tabsThumb.setItemRef(tab.id)}
+              onClick={() => {
+                tab.preload?.();
+                triggerHaptic(api.platform, api.ui, "selection");
+                api.setRtab(tab.id);
+              }}
+            />
+          ))}
+        </div>
+      )}
       <button type="button" className="mob-ibtn glass" aria-label={t("shell.closeRight")} onClick={close}>
         <Icon name="x" cls="sm" />
       </button>

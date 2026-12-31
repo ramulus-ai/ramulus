@@ -77,6 +77,7 @@ import { usePendingForks } from "./model/pending-forks.ts";
 import { promoteIdInOrder } from "./model/sidebar-order.ts";
 import { displayTerminalTitle, getTerminalRuntime, notifyTerminalRestart } from "./model/terminal.ts";
 import { browserLocation } from "./model/web-links.ts";
+import { newTeamTab } from "./teams/sessions.ts";
 
 // Per-entity in-flight guards prevent duplicate menu/shortcut mutations on high-RTT remote links.
 const inFlightAgentStop = new Set<string>();
@@ -175,6 +176,10 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
   return {
     newAgent(ws, opts) {
       const explicitPaneId = opts?.paneId;
+      if (ws === undefined && api.ui.getState().dest === "workbench") {
+        const pane = explicitPaneId ? findPane(api.group(), explicitPaneId) : undefined;
+        if (newTeamTab(api, pane ? (pane.tabs[pane.act] ?? null) : api.activeKey(), explicitPaneId)) return;
+      }
       const target = ws ?? currentWs(api, explicitPaneId);
       if (!target) {
         api.actions.addWorkspace();

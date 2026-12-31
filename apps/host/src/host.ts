@@ -158,6 +158,8 @@ import { SchedulingRepo } from "./storage/scheduling.ts";
 import { ToolOutputStore } from "./storage/tool-outputs.ts";
 import { runMaintenanceCheckpoint, startWalCheckpoints } from "./storage/wal-checkpoints.ts";
 import { studioRuntime } from "./studio/runtime.ts";
+import { type TeamHost, teamHost } from "./teams/host.ts";
+import type { TeamRunner } from "./teams/runner.ts";
 import { CachedFetcher } from "./util/cached-fetcher.ts";
 import { ensureHostCliShim, resolveCliEntry } from "./util/cli-shim.ts";
 import { newId } from "./util/ids.ts";
@@ -214,6 +216,7 @@ interface HostCaches {
 }
 
 export interface HostInstance {
+  team: TeamHost;
   config: ResolvedHostConfig;
   health: HostHealthRegistry;
   hostId: string;
@@ -375,6 +378,7 @@ export interface PrivatePluginAdapters {
 
 export interface HostOptions extends PrivatePluginAdapters {
   loadPrivatePlugins?: (signal: AbortSignal) => Promise<PrivatePluginAdapters | undefined>;
+  teamRunner?: TeamRunner;
   loginSessionId?: string | undefined;
   adapters: AgentAdapter[];
   /** Environment for Vault, ProfileService, AuthService, and built-in engine. */
@@ -972,6 +976,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     return relayRoutes.length ? [...direct, ...relayRoutes] : direct;
   };
   const devices = new DeviceAccess(db, identity.identity, config.hostName, effectiveAllRoutes);
+  const team = teamHost({
+    repo,
+    identity,
+    config,
+    routes: effectiveDirectRoutes,
+    socket: env.RAMULUS_TEAM_SOCKET,
+    runner: options.teamRunner,
+  });
   const cloudAccount = new CloudAccountService({
     db,
     vault,
@@ -3107,6 +3119,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     runtimeManager,
     identity,
     devices,
+    team,
     remoteAccess,
     cloudAccount,
     push,
@@ -3585,6 +3598,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     runtimeItem: (agentId, itemId) => runtime.getItem(agentId, itemId),
     runtimeLiveItems: (agentId) => runtime.liveItems(agentId),
     async close() {
+      team.close();
       await studioRuntime(this).shutdown();
       if (startupGcTimer) {
         clearTimeout(startupGcTimer);

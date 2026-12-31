@@ -126,12 +126,12 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         pages: ["account", "general", "notifications", "appearance", "typography", "editor", "keys"],
       },
       { g: "set.group.ai", pages: ["agents", "providers", "permissions", "usage", "voice", "computer"] },
-      { g: "set.group.device", pages: ["host", "peers", "systemPermissions"] },
+      { g: "set.group.device", pages: ["host", "teams", "peers", "systemPermissions"] },
       { g: "set.group.system", pages: ["data", "nativeCli", "system", "about"] },
     ]);
 
     const flattened = SETTING_GROUPS.flatMap((group) => group.pages);
-    const allVisible = visibleSettingPages(false, { remoteOnly: false, hasSystemPermissions: true });
+    const allVisible = visibleSettingPages(false, { remoteOnly: false, hasSystemPermissions: true, nightly: true });
     expect(allVisible.map((p) => p.id)).toEqual(flattened);
 
     for (const group of SETTING_GROUPS) {
@@ -154,6 +154,17 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
       "设备与连接",
       "数据与系统",
     ]);
+  });
+
+  it("only exposes the Teams preview in Nightly navigation and search", () => {
+    const i18n = createI18n("zh-CN");
+    const t: T = (key, values) => translate(i18n, key, values);
+    const ctx = { t, isVirtualKb: true, remoteOnly: true, executors: [], shortcuts: defaultShortcutPrefs() };
+    expect(visibleSettingPages(true, ctx).some((p) => p.id === "teams")).toBe(false);
+    expect(searchSettings("团队", ctx).some((h) => h.page === "teams")).toBe(false);
+    const preview = { ...ctx, nightly: true };
+    expect(visibleSettingPages(true, preview).some((p) => p.id === "teams")).toBe(true);
+    expect(searchSettings("团队", preview).some((h) => h.page === "teams")).toBe(true);
   });
 
   it("indexes previously missing settings and deduplicates multi-Host executors", () => {

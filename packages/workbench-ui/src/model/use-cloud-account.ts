@@ -27,6 +27,8 @@ export interface CloudAccountSnapshot {
   session: CloudSessionTokens | null;
   hostStatus: CloudBindingStatus | null;
   hosts: readonly CloudHostDirectoryEntry[];
+  /** Only an account-authenticated directory may populate a team's own-Host picker. */
+  hostsAccountId?: string | null;
   loadingHosts: boolean;
   lastHostsError: string | null;
   vaultConfigured: boolean | null;
@@ -231,6 +233,7 @@ export function broadcastCloudAuthUpdated(detail: BroadcastCloudAuthDetail = {})
     return {
       ...prev,
       session: nextSession,
+      hostsAccountId: accountChanged ? null : (prev.hostsAccountId ?? null),
       hosts: accountChanged || (!nextSession && !prev.hostStatus?.bound) ? [] : prev.hosts,
       vaultConfigured,
       ...sync,
@@ -288,6 +291,7 @@ export function setCloudHostStatusSnapshot(hostStatus: CloudBindingStatus | null
 export function setCloudDirectoryHostsSnapshot(
   hosts: readonly CloudHostDirectoryEntry[],
   error: string | null = null,
+  hostsAccountId: string | null = null,
 ): void {
   setSnapshot((prev) => {
     if (!prev.loadingHosts && prev.lastHostsError === error && prev.hosts.length === 0 && hosts.length === 0) {
@@ -296,6 +300,7 @@ export function setCloudDirectoryHostsSnapshot(
     return {
       ...prev,
       hosts,
+      hostsAccountId,
       loadingHosts: false,
       lastHostsError: error,
     };
@@ -454,10 +459,12 @@ export async function refreshCloudDirectoryAndHeal(
   directoryRefreshInFlight = (async () => {
     try {
       let list: CloudHostDirectoryEntry[] | null = null;
+      let directoryOwner: string | null = null;
       if (curSession) {
         const fresh = await ensureFreshCloudSession(cloud, options.signal);
         if (fresh) {
           list = await cloud.listHosts(fresh.accessToken, options.signal);
+          directoryOwner = fresh.user.id;
           if (
             options.alsoProbeVault &&
             !loadStoredSyncKey(fresh.user.id, distribution ? { distribution } : undefined)
@@ -481,7 +488,7 @@ export async function refreshCloudDirectoryAndHeal(
       }
       const resolved = list ?? [];
       lastDirectoryRefreshAt = Date.now();
-      setCloudDirectoryHostsSnapshot(resolved, null);
+      setCloudDirectoryHostsSnapshot(resolved, null, directoryOwner);
       if (resolved.length > 0) {
         void hostStore.directory?.reconcileCloudHostRoutes?.(resolved).catch(() => {});
       }

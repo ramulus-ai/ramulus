@@ -4,6 +4,8 @@
 
 [插件详情](src/plugins/protocol.ts)中的可选字段 `authoring.update` 标明可编辑原稿能从哪里检查更新。仅 `kind: "registry"` 携带 `entryId`，`directory` 和 `author` 只给出来源类型。对比前须核对当前草稿标识、修订号和 `sourceOrigin`。仅凭署名无法建立更新关联。受限构建拒绝该字段。
 
+[团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 可选的 `requestHost` 操作预登记机器身份。`TeamRoute` 仅包含已确认的直连地址。单地址登记沿用原有签名格式。`src/teams.ts` 定义 `team.v1` 契约、签名载荷、策略时限和受限共享命令。
+
 `ComputerCapabilities.viewerAnnotations` 独立于原生 `liveAnnotations`，表示支持在客户端会话画面内标注。启动实时引导时可提示模型即将打开会话画面。只有通过已鉴权的流发送 `overlay.viewer` 并登记当前 `geometryEpoch`，才会收到 `overlay.annotations.upsert` 和 `overlay.annotations.clear`。旧客户端可省略提示和登记。
 
 使用 HTTP 流时，`overlay.viewer` 的 `viewerId` 必须对应同一操作者、同一会话的特定 `stream-http` 响应。其他传输方式直接绑定当前连接。标注的 `ttlMs` 省略或为零时，五秒后自动过期。

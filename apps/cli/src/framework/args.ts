@@ -10,6 +10,11 @@ export interface ParsedArgs {
 
 const VALUE_FLAGS = new Set([
   "graph-launch",
+  "device-file",
+  "team-id",
+  "issuer",
+  "host-id",
+  "workspace-id",
   "builtins",
   "account-input",
   "if-version",

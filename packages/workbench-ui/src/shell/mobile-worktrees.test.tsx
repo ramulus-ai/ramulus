@@ -1,9 +1,13 @@
-import { createHostStore } from "@ramulus/client";
+import { createHostStore, type TeamConnection } from "@ramulus/client";
+import type { TeamHostEntry } from "@ramulus/core";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createStore } from "zustand/vanilla";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
+import * as uiStore from "../state/ui-store.ts";
 import { Workbench } from "../Workbench.tsx";
+import { type Draft, teamDirectoryFor } from "../workbench/teams/sessions.ts";
 import * as mobileShell from "./lazy-mobile-shell.tsx";
 
 const original = [window.innerWidth, window.innerHeight] as const;
@@ -59,6 +63,80 @@ describe("phone Workbench presentation", () => {
       expect(el(mark)).toBeNull();
     } finally {
       hub.mockRestore();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("uses the same Host, thread and read access in the mobile list, detail and tab switcher", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    const ui = uiStore.createUiStore(null);
+    const create = vi.spyOn(uiStore, "createUiStore").mockReturnValue(ui);
+    const directory = teamDirectoryFor({ ui });
+    directory.store.setState(
+      [
+        {
+          id: "binding",
+          scope: "account",
+          team: "Design",
+          host: { name: "Studio", hostId: "studio" } as TeamHostEntry,
+          session: {
+            paths: new Map(),
+            drafts: createStore<Record<string, Draft>>(() => ({})),
+            connection: { files: vi.fn(async () => ({ text: null, entries: [] })) } as unknown as TeamConnection,
+            view: {
+              protocol: "team.v1",
+              memberId: "member",
+              level: "read",
+              authorityId: "auth",
+              sharingRevision: 1,
+              expiresAt: Date.now() + 60000,
+              version: "1",
+              members: [{ memberId: "member", name: "Alex" }],
+              workspaces: [{ id: "shared", name: "Documents" }],
+              threads: [
+                {
+                  workspaceId: "shared",
+                  threadId: "one",
+                  createdByMemberId: "member",
+                  createdAt: 1,
+                  turns: [
+                    {
+                      turnId: "t",
+                      authorMemberId: "member",
+                      startedByMemberId: "member",
+                      text: "Review notes",
+                      reply: "Ready",
+                      at: 2,
+                      status: "completed",
+                      requests: [],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      ],
+      true,
+    );
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const row = '.mob-tree-project[aria-label="Design · Studio"] .mob-agent-main';
+      await waitFor(() => expect(el(row)?.textContent).toContain("Review notes"));
+      fireEvent.click(el(row)!);
+      await waitFor(() => expect(el(".team-conv")?.textContent).toContain("Ready"));
+      expect(el(".team-conv .composer")).toBeNull();
+      const title = await screen.findByRole("button", { name: /^切换标签，当前 Review notes/ });
+      expect(title.textContent).toContain("只读 · Design · Studio · Documents");
+      fireEvent.click(title);
+      await waitFor(() => expect(el(".mob-tab-row.is-cur .mob-tab-title")?.textContent).toContain("Review notes"));
+      expect(el(".mob-tab-row.is-cur .mob-tab-sub")?.textContent).toContain("只读 · Design · Studio · Documents");
+    } finally {
+      cleanup();
+      create.mockRestore();
+      directory.dispose();
       store.stop();
       client.dispose();
     }

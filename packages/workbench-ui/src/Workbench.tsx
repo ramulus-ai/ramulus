@@ -128,6 +128,7 @@ import { clearFileSessions } from "./workbench/model/file-sessions.ts";
 import { ImageLightboxProvider } from "./workbench/rich/ImageLightbox.tsx";
 import { MediaPreviewProvider } from "./workbench/rich/MediaPreviewOverlay.tsx";
 import { mediaUrlPool } from "./workbench/rich/media-pool.ts";
+import { useTeamDevices } from "./workbench/teams/sessions.ts";
 import { isWindowInactive, subscribeWindowInactive } from "./workbench/use-now.ts";
 
 export interface WorkbenchProps {
@@ -717,6 +718,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   const notifications = useHostTree((s) => s.notifications);
   const host = useHostTree((s) => s.host);
   useSettingsControl(api);
+  useTeamDevices(api);
   const localePref = useUi((s) => s.prefs.locale);
   const locale = useResolvedLocale(localePref);
   const notifPrefs = useUi((s) => s.prefs.notifications);
@@ -1109,6 +1111,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
     // then would hide the preview, as it would for an explicitly opened archived workspace.
     if (s.dest === "workbench") {
       const currentTab = activeKey(api.group(s, "workbench"));
+      if (currentTab?.startsWith("team:")) return;
       if (currentTab && !currentTab.startsWith(DRAFT_PREFIX)) {
         const currentTabWs = destinations.workbench.tabs?.wsOf?.(currentTab, store.getState(), s) ?? null;
         if (isVirtualFileRoot(currentTabWs) || (matched?.archived && currentTabWs === matched.id)) return;

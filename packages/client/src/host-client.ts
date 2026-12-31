@@ -355,6 +355,9 @@ import {
   studioCaptureMatches,
   studioRoute,
   type TailscaleServeEnableInput,
+  TEAM_SHARING,
+  type TeamSharingInput,
+  TeamSharingStatus,
   TerminalBuffer,
   TerminalInfo,
   TerminalStreamTicket,
@@ -1662,6 +1665,10 @@ export interface HostClient {
   getCloudAccountProviders?(signal?: AbortSignal): Promise<CloudProvidersDiscovery>;
   bindCloudAccount?(input: CloudBindRequest, signal?: AbortSignal): Promise<CloudBindingStatus>;
   unbindCloudAccount?(input?: CloudUnbindRequest, signal?: AbortSignal): Promise<CloudBindingStatus>;
+  teamSharing?: {
+    status(signal?: AbortSignal): Promise<TeamSharingStatus>;
+    update(input: TeamSharingInput, signal?: AbortSignal): Promise<TeamSharingStatus>;
+  };
   localCloudAccess?(input: CloudLocalSessionRequest, signal?: AbortSignal): Promise<CloudLocalAccess | null>;
   refreshCloudAccount?(signal?: AbortSignal): Promise<CloudBindingStatus>;
   listCloudAccountHosts?(signal?: AbortSignal): Promise<CloudHostDirectoryEntry[]>;
@@ -5021,6 +5028,13 @@ export function createHostClient(options: HostClientOptions): HostClient {
         options?.fresh ? `${ConnectivityRoutes.remoteAccess}?fresh=1` : ConnectivityRoutes.remoteAccess,
         operator(signal),
       ),
+    ...((operatorAvailable || browserStepUpCapable) && {
+      teamSharing: {
+        status: (signal?: AbortSignal) => json(TeamSharingStatus, TEAM_SHARING, operator(signal)),
+        update: (input: TeamSharingInput, signal?: AbortSignal) =>
+          json(TeamSharingStatus, TEAM_SHARING, { ...operator(signal, "PUT", input), retry: false }),
+      },
+    }),
     getCloudAccount: (signal) => json(CloudBindingStatus, CloudAccountRoutes.status, operator(signal)),
     getCloudAccountProviders: (signal) => json(CloudProvidersDiscovery, CloudAccountRoutes.providers, operator(signal)),
     bindCloudAccount: (input, signal) =>
