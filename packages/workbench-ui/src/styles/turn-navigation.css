@@ -3,7 +3,8 @@
   scroll-margin-block: 12px;
 }
 .turn-nav {
-  --tick-inset: 12px;
+  /* Include the column's 32px padding and leave room for the scrollbar. */
+  --track-width: clamp(32px, (100% - var(--reading-width)) / 2 + 26px, 50px);
   position: absolute;
   inset: 0;
   pointer-events: none;
@@ -13,10 +14,12 @@
 }
 .turn-track {
   max-height: 50%;
-  width: 28px;
-  pointer-events: auto;
+  width: var(--track-width);
+  container: turn-track / inline-size;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
+  contain: strict;
   scrollbar-width: none;
   overscroll-behavior: contain;
 }
@@ -24,19 +27,28 @@
   display: none;
 }
 .turn-nav[data-open="true"] .turn-track {
-  width: calc(var(--tick-inset) + 38px);
+  pointer-events: auto;
+}
+.turn-scale {
+  position: relative;
 }
 .turn-tick {
+  position: absolute;
+  left: 0;
   display: flex;
   align-items: center;
-  width: calc(var(--tick-inset) + 16px);
-  padding: 0 0 0 var(--tick-inset);
+  width: 28px;
+  padding: 0 0 0 12px;
+  pointer-events: auto;
   color: color-mix(in oklab, var(--text) 21%, transparent);
   background: none;
   border: 0;
   border-radius: var(--radius-pill);
   cursor: pointer;
-  transition: color var(--motion-feedback) var(--ease-standard);
+  transition:
+    top var(--motion-surface) var(--ease-expo),
+    height var(--motion-surface) var(--ease-expo),
+    color var(--motion-feedback) var(--ease-standard);
 }
 .turn-tick:focus-visible {
   outline-offset: -1px;
@@ -68,34 +80,59 @@
   border-radius: var(--radius-round);
   background: currentColor;
 }
-.turn-tick[aria-current]:not([data-distance]),
+.turn-tick[aria-current],
 .turn-handle i[data-current="true"] {
   color: color-mix(in oklab, var(--text) 68%, transparent);
 }
+.turn-tick > span {
+  width: 6px;
+}
+.turn-tick[aria-current]:not([data-distance]) > span {
+  width: 11px;
+}
 .turn-tick[data-distance="4"] > span {
-  width: 10px;
+  width: 8px;
 }
 .turn-tick[data-distance="3"] > span {
-  width: 13px;
+  width: 10px;
 }
 .turn-tick[data-distance="2"] > span {
-  width: 16px;
+  width: 14px;
 }
 .turn-tick[data-distance="1"] > span {
-  width: 22px;
+  width: 20px;
 }
 .turn-tick[data-distance="0"] > span {
-  width: 28px;
+  /* Keep the active line visible even on a partly scrolled edge button. */
+  position: sticky;
+  inset-block: 0;
+  width: 26px;
 }
 .turn-tick[data-distance="0"] {
   color: var(--text);
   width: 100%;
 }
+/* A full-width column or a split may leave only its own padding. Keep the
+   longest mark and its bookmark dot clear of the first letter. */
+@container turn-track (width < 50px) {
+  .turn-tick {
+    padding-left: 6px;
+  }
+  .turn-tick[data-distance="2"] > span {
+    width: 12px;
+  }
+  .turn-tick[data-distance="1"] > span {
+    width: 15px;
+  }
+  .turn-tick[data-distance="0"] > span {
+    width: 18px;
+  }
+}
 
 .turn-pop {
   position: absolute;
-  left: calc(var(--tick-inset) + 36px);
-  width: min(352px, calc(100% - var(--tick-inset) - 48px));
+  left: calc(var(--track-width) - 2px);
+  width: 352px;
   max-height: calc(100% - 12px);
   padding-left: 2px;
   transform: translateY(-50%);
@@ -199,27 +236,8 @@
   margin: 5px 0;
   width: 65%;
 }
-@container pane (max-width: 760px) {
-  .turn-nav {
-    --tick-inset: 6px;
-  }
-  .turn-track {
-    width: 20px;
-  }
-}
-@container pane (max-width: 590px) {
-  .turn-nav {
-    --tick-inset: 2px;
-  }
-  .turn-track {
-    width: 14px;
-  }
-  .turn-tick > span {
-    width: 6px;
-  }
-}
 
-/* A single touch target replaces the fine ticks on tablets. */
+/* A single touch target replaces the fine ticks on roomy touchscreens. */
 .turn-handle {
   display: none;
   position: absolute;

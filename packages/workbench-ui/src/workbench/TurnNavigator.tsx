@@ -1,32 +1,81 @@
 import type { ConversationState } from "@ramulus/client";
-import { type KeyboardEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  memo,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useT } from "../i18n.tsx";
-import { useShell } from "../shell/context.ts";
+import { reobserveOnTabMove, useShell } from "../shell/context.ts";
 import { usePresence } from "../ui/use-presence.ts";
 import { readTurnBookmarks } from "./model/turn-navigation.ts";
 import { TurnHandle, TurnScrubber } from "./TouchTurnNavigation.tsx";
 import { TurnPreviewCard } from "./TurnPreview.tsx";
 
-const STEP = 12;
+const STEP = 8;
 const VISIBLE = 21;
+// Move shared row boundaries outwards from the preview. The centre stays under
+// the pointer, adjacent buttons meet, and distant marks stay put. One empty
+// step at either end absorbs the spread without changing the scroll range.
+const SPREAD = [3, 5, 6, 6, 5, 4, 3, 2, 1];
+function spread(distance: number) {
+  return Math.sign(distance) * (SPREAD[Math.floor(Math.abs(distance))] ?? 0);
+}
 
 interface TurnNavigatorProps {
   agentId: string;
   scope: string;
   conversation: ConversationState;
+  viewportRef: RefObject<HTMLElement | null>;
+  hidden?: boolean;
   reading: number | undefined;
   live: boolean;
   onJump: (index: number) => void;
 }
 
-export const TurnNavigator = memo(function TurnNavigator({
+export const TurnNavigator = memo(function TurnNavigator(props: TurnNavigatorProps) {
+  // The scoped reader outlives its controls. Hiding a tab, searching, or rotating
+  // into phone layout should dismiss a preview without losing the known tail.
+  const { conversation, hidden, viewportRef } = props;
+  const newest = conversation.turns.at(-1)?.index ?? 0;
+  const [extent, setExtent] = useState(newest);
+  const count = conversation.hasNewer ? Math.max(extent, newest) : newest;
+  if (extent !== count) setExtent(count);
+  const eligible = !hidden && count >= 2;
+  const [compact, setCompact] = useState(false);
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (!eligible || !el) return;
+    // A wide window can still contain a narrow split or a very short reader.
+    // The 760px column breakpoint leaves no gutter for the expanded marks.
+    const measure = () => {
+      const { offsetWidth: width, offsetHeight: height } = el;
+      if (width && height) setCompact(width <= 760 || height < 320);
+    };
+    measure();
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [eligible, viewportRef]);
+  if (!eligible || compact) return null;
+  return <TurnControls {...props} extent={count} />;
+});
+
+function TurnControls({
   agentId,
   scope,
   conversation,
+  extent,
   reading,
   live,
   onJump,
-}: TurnNavigatorProps) {
+}: TurnNavigatorProps & { extent: number }) {
   const t = useT();
   const { overlays } = useShell();
   const root = useRef<HTMLElement>(null);
@@ -40,18 +89,20 @@ export const TurnNavigator = memo(function TurnNavigator({
     [marks, ids],
   );
   const newest = conversation.turns.at(-1)?.index ?? 0;
-  // A jump to a historical page replaces the window. Retain the known extent so the way back stays visible.
-  const [extent, setExtent] = useState(newest);
   const lastBookmark = useMemo(() => {
     let last = 0;
     for (const index of bookmarks.keys()) last = Math.max(last, index);
     return last;
   }, [bookmarks]);
-  const count = conversation.hasNewer ? Math.max(extent, newest, lastBookmark) : newest;
-  if (extent !== count) setExtent(count);
+  const count = conversation.hasNewer ? Math.max(extent, lastBookmark) : newest;
   const current = Math.min(count, reading || newest);
-  const [preview, setPreview] = useState({ index: current, open: false, touch: false });
-  const { open, touch } = preview;
+  const [preview, setPreview] = useState<{ index: number; open: boolean; source: "pointer" | "keyboard" | "touch" }>({
+    index: current,
+    open: false,
+    source: "pointer",
+  });
+  const { open, source } = preview;
+  const touch = source === "touch";
   const selected = Math.min(count, preview.index);
   const presence = usePresence(open);
   const [scroll, setScroll] = useState(0);
@@ -131,8 +182,11 @@ export const TurnNavigator = memo(function TurnNavigator({
         return;
       }
       if (!height) return;
-      const y = (active - 0.5) * STEP;
-      if (!open || y < el.scrollTop || y > el.scrollTop + height) {
+      const y = (active + 0.5) * STEP;
+      // Hover can land on a partially visible tick. Recentering it would put
+      // another turn under the stationary pointer and start a second preview.
+      const revealFocus = source === "keyboard" && (y < el.scrollTop + STEP || y > el.scrollTop + height - STEP);
+      if (!open || revealFocus) {
         el.scrollTop = y - height / 2;
         setScroll(el.scrollTop);
       }
@@ -142,8 +196,12 @@ export const TurnNavigator = memo(function TurnNavigator({
     if (typeof ResizeObserver !== "function") return;
     const observer = new ResizeObserver(position);
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [active, open, touch, close]);
+    const stopMove = reobserveOnTabMove(el, observer);
+    return () => {
+      stopMove?.();
+      observer.disconnect();
+    };
+  }, [active, open, source, touch, close]);
 
   useLayoutEffect(() => {
     if (!open || !focusAfterScroll.current || active < first || active > last) return;
@@ -170,32 +228,44 @@ export const TurnNavigator = memo(function TurnNavigator({
     event.stopPropagation();
     const fromHandle = event.target === handle.current || (open && touch);
     focusAfterScroll.current = !fromHandle;
-    setPreview({ index: Math.min(count, Math.max(1, next)), open: true, touch: fromHandle });
+    setPreview({ index: Math.min(count, Math.max(1, next)), open: true, source: fromHandle ? "touch" : "keyboard" });
   };
 
-  const previewTouch = (index: number) => setPreview({ index, open: true, touch: true });
+  const previewTouch = (index: number) => setPreview({ index, open: true, source: "touch" });
+  const previewPointer = (index: number) => {
+    if (!open || source !== "pointer" || index !== selected) setPreview({ index, open: true, source: "pointer" });
+  };
   const ticks = [];
   for (let index = first; index <= last; index++) {
     const saved = bookmarks.has(index);
     const line = t("context.consumerJumpTip", { n: index });
+    const distance = index - selected;
+    const start = open ? spread(distance - 0.5) : 0;
+    const end = open ? spread(distance + 0.5) : 0;
     ticks.push(
       <button
         key={index}
         type="button"
         className="turn-tick"
-        style={{ height: STEP }}
+        style={{ top: index * STEP + start, height: STEP + end - start }}
         data-index={index}
         data-saved={saved || undefined}
-        data-distance={open ? Math.abs(selected - index) : undefined}
+        data-distance={open ? Math.abs(distance) : undefined}
         tabIndex={index === active ? 0 : -1}
         aria-current={index === current ? "location" : undefined}
         aria-label={saved ? `${line} · ${t("thread.bookmarked")}` : line}
         aria-disabled={!live && !ids.has(index)}
         onPointerDown={(e) => e.preventDefault()}
-        onPointerEnter={(e) => {
-          if (e.pointerType !== "touch") setPreview({ index, open: true, touch: false });
+        onPointerMove={(e) => {
+          if (e.pointerType !== "touch" && !e.buttons) previewPointer(index);
         }}
-        onFocus={() => setPreview({ index, open: true, touch: false })}
+        onWheel={() => previewPointer(index)}
+        onPointerEnter={(e) => {
+          // Follow a wheel sweep, but never reopen after a jump or steal
+          // keyboard selection when the rail scrolls under the pointer.
+          if (open && source === "pointer" && e.pointerType !== "touch" && !e.buttons) previewPointer(index);
+        }}
+        onFocus={() => setPreview({ index, open: true, source: "keyboard" })}
         onClick={() => jump(index)}
       >
         <span />
@@ -226,10 +296,12 @@ export const TurnNavigator = memo(function TurnNavigator({
       <div
         className="turn-track"
         ref={track}
-        style={{ height: Math.min(count, VISIBLE) * STEP }}
+        style={{ height: (Math.min(count, VISIBLE) + 2) * STEP }}
         onScroll={(event) => setScroll(event.currentTarget.scrollTop)}
       >
-        <div style={{ height: count * STEP, paddingTop: (first - 1) * STEP }}>{ticks}</div>
+        <div className="turn-scale" style={{ height: (count + 2) * STEP }}>
+          {ticks}
+        </div>
       </div>
       <TurnHandle
         ref={handle}
@@ -266,4 +338,4 @@ export const TurnNavigator = memo(function TurnNavigator({
       )}
     </nav>
   );
-});
+}

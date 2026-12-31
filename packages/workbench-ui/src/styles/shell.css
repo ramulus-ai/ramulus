@@ -3469,6 +3469,16 @@ img.wm {
     transition: color var(--motion-feedback) var(--ease-standard);
   }
 }
+/* Reading a tab swaps the dot for its close action in the same space.
+   Keep both the title and the next pointer target stationary. */
+.tab-end {
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.tab-end > * {
+  grid-area: 1 / 1;
+}
 .tab .x {
   width: 18px;
   height: 18px;
@@ -3493,7 +3503,13 @@ img.wm {
   opacity: 0.72;
   pointer-events: auto;
 }
+.tab:focus-within .udot {
+  opacity: 0;
+}
 @media (hover: hover) and (pointer: fine) {
+  .tab:hover .udot {
+    opacity: 0;
+  }
   .tab:hover .x {
     opacity: 0.72;
     pointer-events: auto;
@@ -3655,9 +3671,10 @@ img.wm {
 .tab .udot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: var(--radius-round);
   background: var(--status-running);
-  flex: none;
+  pointer-events: none;
+  transition: opacity var(--motion-feedback) var(--ease-standard);
 }
 /* tab drag (shell.js stage drag): the lifted tab rides the pointer, neighbours slide aside, then it settles */
 .tabs .strip[data-reorder] .tab::after {

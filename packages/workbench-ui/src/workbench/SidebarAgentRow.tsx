@@ -10,7 +10,7 @@ import { useShell } from "../shell/context.ts";
 import { type AncestorGuide, buildRowRails } from "../shell/rails.ts";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
-import { agentMenuItems, forkLineageLabel } from "./actions.tsx";
+import { agentMenuItems, forkLineageLabel, openListedTab } from "./actions.tsx";
 import { agentKey, graphKey } from "./keys.ts";
 import type { useAgentLabel } from "./labels.ts";
 import type { OwnedSessionSummary } from "./model/agent-ownership.ts";
@@ -349,7 +349,7 @@ const AgentRowView = memo(function AgentRowView({
       open={expanded}
       branchActive={childrenContainActive}
       onToggle={() => toggle(`a:${agent.id}`)}
-      onOpen={() => api.openTab(key, { dest: "workbench" })}
+      onOpen={() => openListedTab(api, key)}
       preview={() => ({
         icon: <ExecLogo executor={agent.executor} />,
         summary: (
@@ -363,7 +363,7 @@ const AgentRowView = memo(function AgentRowView({
             <AgentExcerpt id={agent.id} title={agent.title} />
           </>
         ),
-        action: { label: t("hover.openSession"), open: () => api.openTab(key, { dest: "workbench" }) },
+        action: { label: t("hover.openSession"), open: () => openListedTab(api, key) },
       })}
       onPointerMove={(event) => {
         if (

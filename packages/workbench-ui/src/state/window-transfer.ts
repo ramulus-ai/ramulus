@@ -20,6 +20,7 @@ import {
   focusedPane,
   type Group,
   insertSubtree,
+  paneOfKey,
   panes,
   replaceKey,
   selectTab,
@@ -229,7 +230,7 @@ export function bindWindowOwners(state: UiState, id: string, host: HostStore, ex
   }
   if (JSON.stringify(previous) !== JSON.stringify(owners)) localStorage.setItem(ownersKey(id), JSON.stringify(owners));
 }
-function collectExtras(keys: string[], copy = false): Extras {
+function collectExtras(keys: string[], copy = false, group?: Group): Extras {
   const selections: Record<string, ComposerSelection> = {};
   const files: Extras["files"] = {};
   const bookmarks: Extras["bookmarks"] = {};
@@ -238,14 +239,18 @@ function collectExtras(keys: string[], copy = false): Extras {
     const selection = !copy && composerSelection(target);
     if (selection) selections[target] = selection;
     if (key.startsWith("file:")) files[key] = fileWindowState(key, copy);
-    if (key.startsWith("agent:") && !copy) bookmarks[arg(key)] = readScrollMemory(arg(key));
+    if (key.startsWith("agent:") && !copy) {
+      bookmarks[arg(key)] = readScrollMemory(arg(key), group && paneOfKey(group, key)?.id);
+    }
   }
   return { files, bookmarks, selections };
 }
-function loadExtras(data: Extras) {
+function loadExtras(data: Extras, group?: Group) {
   for (const [target, selection] of Object.entries(data.selections ?? {})) rememberSelection(target, selection);
   for (const [key, file] of Object.entries(data.files)) restoreFileWindowState(key, file);
-  for (const [agent, bookmark] of Object.entries(data.bookmarks)) if (bookmark) saveScrollMemory(agent, bookmark);
+  for (const [agent, bookmark] of Object.entries(data.bookmarks)) {
+    if (bookmark) saveScrollMemory(agent, bookmark, group && paneOfKey(group, `agent:${agent}`)?.id);
+  }
 }
 function tabKeys(state: UiState) {
   return Object.values(state.groups).flatMap(allKeys);
@@ -348,7 +353,7 @@ export function snapshotTransfer(
     authority: grants,
     data,
     queue: { byAgent, answersByAgent },
-    extras: collectExtras(keys, copy),
+    extras: collectExtras(keys, copy, group),
     views: Object.fromEntries(
       keys.map((key) => [key, copy ? crypto.randomUUID() : (views[key] ?? crypto.randomUUID())]),
     ),
@@ -542,7 +547,7 @@ export function resolveTransfer(ui: UiStore, id: string, token: string, host?: H
     const keys = allKeys(transfer.group);
     if (receiving) {
       for (const key of keys) rememberSelection(targetOf(key));
-      loadExtras(transfer.extras);
+      loadExtras(transfer.extras, target.group);
       patch.browserLanding = null;
       patch.groups = { ...state.groups, [target.scope]: target.group };
       patch.ws = target.ws;

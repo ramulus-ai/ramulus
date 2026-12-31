@@ -51,6 +51,7 @@ import type { ShellApi } from "./api.ts";
 import {
   getActiveCssZoom,
   type StageSplitCapability,
+  TAB_REPARENT,
   TabVisibilityContext,
   useCssZoom,
   useFormTier,
@@ -133,6 +134,15 @@ interface ActiveTabRenderEntry extends TabInstanceEntry {
 
 function attachPreservingState(parent: HTMLElement, child: HTMLElement): void {
   if (child.parentNode === parent) return;
+  if (child.isConnected && !child.hasAttribute("data-inactive")) {
+    // Parked panels and whole touch panes both retain their React trees.
+    if (child.hasAttribute("data-tab-panel")) child.dispatchEvent(new Event(TAB_REPARENT));
+    else {
+      for (const panel of child.querySelectorAll("[data-tab-panel]:not([data-inactive])")) {
+        panel.dispatchEvent(new Event(TAB_REPARENT));
+      }
+    }
+  }
   // Moving a live layout box between size containers can crash Blink during
   // style recalc. Ordinary insertion rebuilds the box and keeps the React portal.
   // Only an embedded document, media or keyboard focus needs an atomic move.
@@ -2551,11 +2561,16 @@ const Pane = memo(function Pane(p: {
     };
   }, [paneHidden, tier, tabRows, updateStripOverflow]);
 
-  // Reveal the newly selected tab on the next animation frame instead of forcing a
-  // synchronous commit-phase document layout during tab switch.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const strip = stripRef.current;
     if (!strip || !key || paneHidden || tier === "mobile") return;
+    // Both global shortcuts and arrow keys change selection. Only move
+    // focus when it was already on a tab in this strip.
+    const current = document.activeElement;
+    if (current?.parentElement === strip && current.matches('.tab[aria-selected="false"]')) {
+      strip.querySelector<HTMLElement>('.tab[aria-selected="true"]')?.focus({ preventScroll: true });
+    }
+    // Measure overflow after the commit, before painting the new selection.
     const raf = requestAnimationFrame(() => {
       const active = strip.querySelector<HTMLElement>('.tab[aria-selected="true"]');
       if (active) revealTab(strip, active);
@@ -3511,10 +3526,7 @@ const TabView = memo(function TabView(p: {
         if (next === undefined) return;
         e.preventDefault();
         const key = p.paneTabs[next];
-        if (key) {
-          api.updateGroup((g) => selectTab(g, p.paneId, key));
-          e.currentTarget.parentElement?.querySelectorAll<HTMLElement>(".tab")[next]?.focus({ preventScroll: true });
-        }
+        if (key) api.updateGroup((g) => selectTab(g, p.paneId, key));
       }}
     >
       <div className="tab-content">
@@ -3522,20 +3534,21 @@ const TabView = memo(function TabView(p: {
         <span className="tt">{activeMenu?.label ?? info.title}</span>
         {activeMenu ? <Icon name="chev" cls="xs tab-chevron" /> : null}
         {info.badge ? <span className="tab-badge">{info.badge}</span> : null}
-        {info.dirty ? (
-          <span className="tab-dirty" role="img" aria-label={t("file.unsaved")} />
-        ) : info.unread && !p.selected ? (
-          <span className="udot" role="img" aria-label={t("shell.unread")} />
-        ) : null}
-        <button
-          type="button"
-          className="x"
-          aria-label={t("shell.closeTab", { title: info.title })}
-          tabIndex={-1}
-          onClick={() => api.closeTab(p.tabKey, p.paneId)}
-        >
-          <Icon name="x" />
-        </button>
+        {info.dirty ? <span className="tab-dirty" role="img" aria-label={t("file.unsaved")} /> : null}
+        <span className="tab-end">
+          {info.unread && !info.dirty && !p.selected ? (
+            <span className="udot" role="img" aria-label={t("shell.unread")} />
+          ) : null}
+          <button
+            type="button"
+            className="x"
+            aria-label={t("shell.closeTab", { title: info.title })}
+            tabIndex={-1}
+            onClick={() => api.closeTab(p.tabKey, p.paneId)}
+          >
+            <Icon name="x" />
+          </button>
+        </span>
       </div>
     </div>
   );
