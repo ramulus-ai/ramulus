@@ -17,7 +17,7 @@ Exact versions are pinned in the `catalog` of [pnpm-workspace.yaml](../../../pnp
 | Schema / validation | zod 4.6.7 |
 | Host service | Hono 4.13.16 + `@hono/node-server` 2.1.8 |
 | Local persistence | SQLite via `better-sqlite3` 13.0.3 |
-| Client communication | HTTP/SSE through the shared Client SDK, Relay & media via `@libp2p/*` Noise, `ws` 8.23.2, `werift` 0.29.2 |
+| Client communication | HTTP/SSE through the shared Client SDK, Relay & media via `@libp2p/*` Noise, `ws` 8.23.4, `werift` 0.29.2 |
 | Agent protocols | `@agentclientprotocol/sdk` 2.0.1 (ACP v1); Codex app-server JSON-RPC, Claude Code stream-json and Pi RPC spoken directly |
 | Frontend | React 19.3.0, React DOM 19.3.0 |
 | UI styling | Workbench design tokens and CSS, shared React controls, bundled Fontsource variable fonts and icon assets |
